@@ -176,8 +176,9 @@ impl Target {
 fn pg_ssl(value: &str) -> Result<Option<(bool, Verify)>, DriverError> {
     Ok(match value.to_lowercase().as_str() {
         "disable" | "false" | "0" => None,
-        "allow" | "prefer" => Some((false, Verify::Full)),
-        "require" | "no-verify" | "true" | "1" | "verify-full" => Some((true, Verify::Full)),
+        "allow" | "prefer" => Some((false, Verify::None)),
+        "require" | "no-verify" | "true" | "1" => Some((true, Verify::None)),
+        "verify-full" => Some((true, Verify::Full)),
         "verify-ca" => Some((true, Verify::Chain)),
         _ => return Err(DriverError::plain(format!("Unknown sslmode \"{value}\" — use disable, prefer, require, verify-ca or verify-full"))),
     })
@@ -187,7 +188,8 @@ fn my_ssl(value: &str, name: &str) -> Result<Option<Verify>, DriverError> {
     Ok(match value.to_lowercase().as_str() {
         // mysql2 has no "TLS when the server offers it": PREFERRED connects in plain text, as it does.
         "disable" | "disabled" | "false" | "0" | "prefer" | "preferred" => None,
-        "require" | "required" | "no-verify" | "true" | "1" | "verify-full" | "verify-identity" | "verify_identity" => Some(Verify::Full),
+        "require" | "required" | "no-verify" | "true" | "1" => Some(Verify::None),
+        "verify-full" | "verify-identity" | "verify_identity" => Some(Verify::Full),
         "verify-ca" | "verify_ca" => Some(Verify::Chain),
         _ => return Err(DriverError::plain(format!("Unknown {name} \"{value}\" — use disabled, required, verify_ca or verify_identity"))),
     })
@@ -299,8 +301,10 @@ async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_a
         if let Some(ca) = &t.files.ca {
             ssl = ssl.with_root_certs(vec![std::path::PathBuf::from(ca).into()]);
         }
-        if verify == Verify::Chain {
-            ssl = ssl.with_danger_skip_domain_validation(true);
+        match verify {
+            Verify::None => ssl = ssl.with_danger_accept_invalid_certs(true),
+            Verify::Chain => ssl = ssl.with_danger_skip_domain_validation(true),
+            Verify::Full => {}
         }
         b = b.ssl_opts(Some(ssl));
     }

@@ -2,6 +2,23 @@
   "engine": "mysql",
   "suite": "connections",
   "image": "mysql:8.4",
-  "steps": 80,
-  "pending": []
+  "steps": 86,
+  "pending": [
+    {
+      "label": "export fifth wrong password locks",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "wrong-5"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 429,
+        "rs": 403
+      },
+      "rust": "{\"status\":403,\"type\":\"application/json\",\"body\":{\"error\":\"Wrong PPM password\",\"ok\":false}}"
+    }
+  ]
 }

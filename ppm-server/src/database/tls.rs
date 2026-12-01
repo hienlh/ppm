@@ -1,8 +1,7 @@
-//! Validated TLS for the server drivers. Every mode checks the certificate chain; none turns certificate checks off.
-//!
-//! The pinned TypeScript server maps `sslmode=require` / `no-verify` to "encrypted, certificate not checked". This
-//! port deliberately does not: those modes verify the chain and the name like `verify-full`, and `verify-ca` verifies the
-//! chain but not the name. A server with a self-signed certificate needs its CA given in the SSL tab.
+//! TLS for the server drivers, matching the pinned TypeScript server mode by mode (manager ruling 2026-12-01):
+//! PostgreSQL `require` / `no-verify` and MySQL `REQUIRED` encrypt and accept any peer certificate; `verify-ca` checks
+//! the chain only; `verify-full` / `VERIFY_IDENTITY` check the chain and the host name. Handshake signatures are always
+//! checked. A CA given in the SSL tab replaces the built-in roots, as Node's `ca` option does.
 use rustls::{
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -15,6 +14,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Verify {
+    /// Encrypted, the certificate is not checked (`require`, `no-verify`, `REQUIRED`).
+    None,
     /// Chain and host name.
     Full,
     /// Chain only.
@@ -26,6 +27,23 @@ pub(crate) struct Files {
     pub ca: Option<String>,
     pub cert: Option<String>,
     pub key: Option<String>,
+}
+
+#[derive(Debug)]
+struct Unchecked(Arc<rustls::crypto::CryptoProvider>);
+impl ServerCertVerifier for Unchecked {
+    fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 #[derive(Debug)]
@@ -70,7 +88,9 @@ fn read_host_file(path: &str, what: &str) -> Result<Vec<u8>, String> {
 pub(crate) fn client_config(verify: Verify, files: &Files) -> Result<ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if files.ca.is_none() {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
     if let Some(ca) = &files.ca {
         let pem = read_host_file(ca, "CA certificate")?;
         let mut added = 0;
@@ -84,10 +104,10 @@ pub(crate) fn client_config(verify: Verify, files: &Files) -> Result<ClientConfi
     }
     let roots = Arc::new(roots);
     let builder = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
-    let inner = WebPkiServerVerifier::builder_with_provider(roots, provider).build().map_err(|e| e.to_string())?;
     let verifier: Arc<dyn ServerCertVerifier> = match verify {
-        Verify::Full => inner,
-        Verify::Chain => Arc::new(ChainOnly(inner)),
+        Verify::None => Arc::new(Unchecked(provider)),
+        Verify::Full => WebPkiServerVerifier::builder_with_provider(roots, provider).build().map_err(|e| e.to_string())?,
+        Verify::Chain => Arc::new(ChainOnly(WebPkiServerVerifier::builder_with_provider(roots, provider).build().map_err(|e| e.to_string())?)),
     };
     let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
     match (&files.cert, &files.key) {

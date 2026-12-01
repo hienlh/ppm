@@ -24,27 +24,39 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// `None` to go on; else the status and the words to answer.
+fn locked_text(wait_secs: u128) -> String {
+    format!("Too many wrong PPM passwords. Try again in {} min.", wait_secs.div_ceil(60).max(1))
+}
+
+/// Seconds until wrong guesses are accepted again; 0 when the password can be tried now.
+fn lock_seconds(st: &State, now: u128) -> u128 {
+    if st.locked_until > now { (st.locked_until - now).div_ceil(1000) } else { 0 }
+}
+
+/// `None` to go on; else the status and the words to answer. Like the pinned `ppmPasswordRefusal`: the lock is
+/// looked at again after the check, so the fifth wrong guess already answers 429, not 403.
 pub(crate) fn refusal(typed: Option<&serde_json::Value>, token: &str) -> Option<(u16, String)> {
-    let now = now_ms();
+    refusal_at(typed, token, now_ms())
+}
+
+fn refusal_at(typed: Option<&serde_json::Value>, token: &str, now: u128) -> Option<(u16, String)> {
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if st.locked_until > now {
-        let wait = (st.locked_until - now).div_ceil(1000);
-        return Some((429, format!("Too many wrong PPM passwords. Try again in {} min.", wait.div_ceil(60).max(1))));
+    if lock_seconds(&st, now) == 0 {
+        let right = typed
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| !t.is_empty() && t.chars().count() <= 1_000 && constant_time_eq(&digest(t), &digest(token)));
+        if right {
+            st.failures = 0;
+            return None;
+        }
+        st.failures += 1;
+        if st.failures >= MAX_FAILURES {
+            st.failures = 0;
+            st.locked_until = now + LOCK_MS;
+        }
     }
-    let right = typed
-        .and_then(|v| v.as_str())
-        .is_some_and(|t| !t.is_empty() && t.chars().count() <= 1_000 && constant_time_eq(&digest(t), &digest(token)));
-    if right {
-        st.failures = 0;
-        return None;
-    }
-    st.failures += 1;
-    if st.failures >= MAX_FAILURES {
-        st.failures = 0;
-        st.locked_until = now + LOCK_MS;
-    }
-    Some((403, "Wrong PPM password".into()))
+    let wait = lock_seconds(&st, now);
+    Some(if wait > 0 { (429, locked_text(wait)) } else { (403, "Wrong PPM password".into()) })
 }
 
 #[cfg(test)]
@@ -52,16 +64,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn locks_after_five_wrong_guesses_even_for_the_right_one() {
+    fn the_fifth_wrong_guess_already_answers_429_and_the_right_one_is_locked_out_too() {
         *STATE.lock().unwrap() = State { failures: 0, locked_until: 0 };
-        assert!(refusal(Some(&json!("tok")), "tok").is_none());
+        let t = 1_000_000u128;
+        assert!(refusal_at(Some(&json!("tok")), "tok", t).is_none());
         for _ in 0..4 {
-            assert_eq!(refusal(Some(&json!("x")), "tok").unwrap().0, 403);
+            assert_eq!(refusal_at(Some(&json!("x")), "tok", t).unwrap(), (403, "Wrong PPM password".into()));
         }
-        assert_eq!(refusal(None, "tok").unwrap().0, 403);
-        let locked = refusal(Some(&json!("tok")), "tok").unwrap();
-        assert_eq!(locked.0, 429);
-        assert!(locked.1.starts_with("Too many wrong PPM passwords. Try again in "));
+        let fifth = refusal_at(None, "tok", t).unwrap();
+        assert_eq!(fifth, (429, "Too many wrong PPM passwords. Try again in 5 min.".into()));
+        assert_eq!(refusal_at(Some(&json!("tok")), "tok", t + 1_000).unwrap().0, 429);
+        // The lock ends after five minutes, and the right password clears the count.
+        assert!(refusal_at(Some(&json!("tok")), "tok", t + LOCK_MS + 1).is_none());
+        assert_eq!(refusal_at(Some(&json!("x")), "tok", t + LOCK_MS + 2).unwrap().0, 403);
         *STATE.lock().unwrap() = State { failures: 0, locked_until: 0 };
     }
 }

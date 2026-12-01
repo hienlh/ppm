@@ -158,7 +158,6 @@ async function http(side, method, path, body, options = {}) {
     try {
       const parsed = JSON.parse(text);
       result.body = normalize(parsed);
-      if (path.startsWith("/api/db/drivers")) result.body = driverFacts(result.body);
       // The raw one-use ticket of an export, kept off the transcript (non-enumerable) for the suite that downloads it.
       if (parsed?.data?.ticket) Object.defineProperty(result, "ticket", { value: parsed.data.ticket, enumerable: false });
     } catch { result.text = normText(text); }
@@ -172,14 +171,18 @@ async function http(side, method, path, body, options = {}) {
  * What `/api/db/drivers` says that does not depend on how a server ships its driver: the TypeScript server installs a pinned
  * npm package (name, version, bytes, sha256), the Rust one links its driver in. Only the facts a user acts on are compared.
  */
-function driverFacts(body) {
+function driverFacts(res) {
+  const body = res?.body;
+  if (body?.data === undefined) return res;
+  return { ...res, body: factsOfBody(body) };
+}
+function factsOfBody(body) {
   const one = (d) => d && typeof d === "object" && "id" in d
     ? { id: d.id, displayName: d.displayName, engines: d.engines, usedFor: d.usedFor, state: d.state, installing: d.installing, removing: d.removing, installed: d.installed ? true : null }
     : d;
   // A PostgreSQL run installs no MySQL bundle in the TypeScript server, whereas the Rust server links that driver in:
   // whether it is installed says nothing about the PostgreSQL driver under test.
   const hide = (d) => (engine === "postgres" && d?.id === "mysql" ? { ...d, state: undefined, installed: undefined } : d);
-  if (body?.data === undefined) return body;
   return { ...body, data: Array.isArray(body.data) ? body.data.map((d) => hide(one(d))) : hide(one(body.data)) };
 }
 
@@ -197,8 +200,12 @@ function firstDifference(a, b, path = "$") {
   return { path, ts: a, rs: b };
 }
 function record(label, request, ts, rs) {
-  const diff = rs === undefined ? null : firstDifference(ts, rs);
-  steps.push({ label, request, ts, ...(rs === undefined ? {} : { rs }), same: rs === undefined ? null : diff === null, ...(diff ? { diff } : {}) });
+  // The upstream transcript is kept whole. For the driver catalogue, `same` compares the facts a user acts on and
+  // `nativeMetadata` labels, apart, what differs because the Rust server links its drivers in (package name, version, size).
+  const catalogue = rs !== undefined && request.path.startsWith("/api/db/drivers");
+  const diff = rs === undefined ? null : firstDifference(catalogue ? driverFacts(ts) : ts, catalogue ? driverFacts(rs) : rs);
+  const native = catalogue && !firstDifference(ts, rs) ? undefined : catalogue ? { ts: ts.body?.data, rs: rs.body?.data, note: "implementation metadata, excluded from `same`" } : undefined;
+  steps.push({ label, request, ts, ...(rs === undefined ? {} : { rs }), same: rs === undefined ? null : diff === null, ...(diff ? { diff } : {}), ...(native ? { nativeMetadata: native } : {}) });
 }
 
 const ctx = {

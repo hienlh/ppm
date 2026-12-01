@@ -2202,25 +2202,35 @@
         "body": {
           "data": [
             {
-              "id": "mysql",
               "displayName": "MySQL / MariaDB",
               "engines": [
                 "mysql",
                 "mariadb"
               ],
-              "usedFor": "MySQL and MariaDB connections",
+              "homepage": "https://sidorares.github.io/node-mysql2/docs",
+              "id": "mysql",
+              "installed": null,
               "installing": false,
-              "removing": false
+              "license": "MIT",
+              "package": "mysql2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "MySQL and MariaDB connections",
+              "version": "3.24.4"
             },
             {
-              "id": "ssh",
               "displayName": "SSH tunnel",
               "engines": [],
-              "usedFor": "connections through an SSH tunnel",
-              "state": "missing",
+              "homepage": "https://github.com/mscdex/ssh2",
+              "id": "ssh",
+              "installed": null,
               "installing": false,
+              "license": "MIT",
+              "package": "ssh2",
               "removing": false,
-              "installed": null
+              "state": "missing",
+              "usedFor": "connections through an SSH tunnel",
+              "version": "1.17.0"
             }
           ],
           "ok": true
@@ -2410,6 +2420,114 @@
             }
           ],
           "ok": true
+        }
+      }
+    },
+    {
+      "label": "export wrong password 1 of 5",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "wrong-1"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Wrong PPM password",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "export wrong password 2 of 5",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "wrong-2"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Wrong PPM password",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "export wrong password 3 of 5",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "wrong-3"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Wrong PPM password",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "export wrong password 4 of 5",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "wrong-4"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Wrong PPM password",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "export fifth wrong password locks",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "wrong-5"
+        }
+      },
+      "response": {
+        "status": 429,
+        "type": "application/json",
+        "body": {
+          "error": "Too many wrong PPM passwords. Try again in 5 min.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "export right password while locked",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "%TOKEN%"
+        }
+      },
+      "response": {
+        "status": 429,
+        "type": "application/json",
+        "body": {
+          "error": "Too many wrong PPM passwords. Try again in 5 min.",
+          "ok": false
         }
       }
     }

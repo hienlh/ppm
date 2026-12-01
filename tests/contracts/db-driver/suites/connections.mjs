@@ -110,4 +110,10 @@ export default async function (ctx) {
   await step("delete", "DELETE", base + "/{main}", undefined, { expect: 200 });
   await step("delete again", "DELETE", base + "/{main}", undefined, { expect: 404 });
   await step("final list", "GET", base, undefined, { expect: 200 });
+
+  // Five wrong guesses in a row lock every check for five minutes: the fifth already answers 429, and so does the right password.
+  // Last on purpose: the lock outlives this suite's servers only, and nothing after it needs the password.
+  for (let n = 1; n <= 4; n++) await step("export wrong password " + n + " of 5", "POST", base + "/export", { ppmPassword: "wrong-" + n });
+  await step("export fifth wrong password locks", "POST", base + "/export", { ppmPassword: "wrong-5" });
+  await step("export right password while locked", "POST", base + "/export", { ppmPassword: "%TOKEN%" });
 }
