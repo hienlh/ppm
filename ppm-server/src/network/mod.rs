@@ -1,3 +1,4 @@
+pub mod cloud;
 pub mod cloudflared;
 pub mod forward_hop;
 pub mod frame_ancestors;
@@ -18,7 +19,7 @@ pub mod tunnels;
 use crate::Server;
 use axum::Router;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NetworkState {
     pub ppm_port: u16,
     pub active_tunnels: tunnel_spawn::ActiveTunnels,
@@ -29,13 +30,30 @@ pub struct NetworkState {
     pub named_tunnel: named_tunnel::NamedTunnelState,
     pub share_host: share_host::ShareHostState,
     pub tailscale: tailscale::TailscaleState,
+    pub cloud: cloud::CloudState,
+}
+
+impl Default for NetworkState {
+    fn default() -> Self {
+        Self::with_port(0)
+    }
 }
 
 impl NetworkState {
     pub fn with_port(port: u16) -> Self {
+        let cloud = cloud::CloudState::default();
+        let tunnel_service = tunnel_service::TunnelService::with_cloud(cloud.clone());
         Self {
             ppm_port: port,
-            ..Self::default()
+            active_tunnels: Default::default(),
+            frame_ancestors: Default::default(),
+            registry: Default::default(),
+            tailscale_forwards: Default::default(),
+            tunnel_service,
+            named_tunnel: Default::default(),
+            share_host: Default::default(),
+            tailscale: Default::default(),
+            cloud,
         }
     }
 }
@@ -66,4 +84,5 @@ pub fn routes() -> Router<Server> {
         )
         .nest("/api/share-host", finish(share_host::routes()))
         .nest("/api/tailscale", finish(tailscale::routes()))
+        .nest("/api/cloud", finish(cloud::routes()))
 }

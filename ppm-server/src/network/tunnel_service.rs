@@ -1,4 +1,5 @@
 use crate::network::{
+    cloud::CloudState,
     cloudflared,
     supervisor_state::{parse_positive_pid, read_status, update_status_if_exists},
 };
@@ -167,9 +168,17 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct TunnelService {
     inner: Arc<Mutex<Inner>>,
+    cloud: CloudState,
 }
 
 impl TunnelService {
+    pub fn with_cloud(cloud: CloudState) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner::default())),
+            cloud,
+        }
+    }
+
     pub fn get_tunnel_url(&self, home: &Path) -> Option<String> {
         let mut g = self.inner.lock().unwrap();
         if g.child_pid.is_some() && g.url.is_some() {
@@ -177,7 +186,9 @@ impl TunnelService {
         }
         // Sync from status.json when supervisor-managed or not owned by this server.
         let status = read_status(home);
+        let mut changed_url: Option<String> = None;
         if let Some(share_url) = status.get("shareUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let changed = g.url.as_deref() != Some(share_url);
             g.url = Some(share_url.to_owned());
             g.supervisor_managed = true;
             if let Some(pid) = status
@@ -186,8 +197,16 @@ impl TunnelService {
             {
                 g.external_pid = Some(pid.as_raw_nonzero().get() as u32);
             }
+            if changed {
+                changed_url = Some(share_url.to_owned());
+            }
         }
-        g.url.clone()
+        let out = g.url.clone();
+        drop(g);
+        if let Some(u) = changed_url {
+            self.cloud.sync_if_linked(home, &u);
+        }
+        out
     }
 
     pub async fn start_tunnel(&self, home: &Path, port: u16) -> Result<String, String> {
@@ -250,10 +269,30 @@ impl TunnelService {
             g.supervisor_managed = false;
             Self::persist_to_status_file(home, Some(&url), Some(pid));
         }
+        self.cloud.sync_if_linked(home, &url);
 
+        let inner_exit = self.inner.clone();
+        let cloud_exit = self.cloud.clone();
+        let home_exit = home.to_path_buf();
         tokio::spawn(async move {
             tokio::select! {
-                _ = child.wait() => {}
+                _ = child.wait() => {
+                    let lost = {
+                        let mut g = inner_exit.lock().unwrap();
+                        if g.child_pid == Some(pid) {
+                            g.child_pid = None;
+                            g.stop_tx = None;
+                            g.url = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if lost {
+                        Self::persist_to_status_file(&home_exit, None, None);
+                        cloud_exit.stop_heartbeat();
+                    }
+                }
                 _ = stop_rx => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
@@ -279,9 +318,12 @@ impl TunnelService {
         g.child_pid = None;
         g.external_pid = None;
         g.url = None;
-        if !g.supervisor_managed {
+        let sup_managed = g.supervisor_managed;
+        drop(g);
+        if !sup_managed {
             Self::persist_to_status_file(home, None, None);
         }
+        self.cloud.stop_heartbeat();
     }
 
     fn persist_to_status_file(home: &Path, url: Option<&str>, pid: Option<u32>) {
