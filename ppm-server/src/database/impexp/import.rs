@@ -198,23 +198,36 @@ pub(crate) async fn start(
         for (i, (item, mut params)) in items.into_iter().zip(params).enumerate() {
             let started = Instant::now();
             params["job"] = json!(id);
-            let mut sql = format!("INSERT INTO {}", item.target);
+            let label = schema.as_ref().map_or_else(||item.target.clone(),|s|format!("{s}.{}",item.target));
+            let mut sql = format!("INSERT INTO {label}");
+            let mut session = ImportSession::default();
             job.lock().unwrap().items[i]["state"] = json!("running");
-            let result = write_file(&s, &target, &item, &body, &job, i, &mut sql);
+            let result = write_file(&s, &target, &item, &body, &job, i, &mut sql, &mut session);
             let mut j = job.lock().unwrap();
             let stopped = *j.stop.borrow();
             let rows = result.as_ref().copied().unwrap_or(0);
-            let error = result.err();
+            let mut error = result.err();
+            let kept = if session.ddl_committed {
+                format!(" (the table change {} committed stays)",if target.kind=="mariadb"{"MariaDB"}else{"MySQL"})
+            } else { String::new() };
+            if stopped && error.is_some() {
+                let n = crate::database::export_routes::with_commas(j.items[i]["rowsRead"].as_u64().unwrap_or(0));
+                error = Some(format!("Stopped after {n} rows"));
+            }
             if let Some(reason) = &error {
                 j.items[i]["state"] = json!(if stopped { "stopped" } else { "error" });
                 j.items[i]["rowsWritten"] = json!(0);
                 if !stopped {
                     j.items[i]["error"] = json!(reason);
                 }
-                j.message(
-                    if stopped { "info" } else { "error" },
-                    &format!("{}: {reason}", item.source),
-                );
+                if stopped {
+                    j.message("info",&format!("{}: {}; none of them were kept{kept}",item.source,reason.to_ascii_lowercase()));
+                } else {
+                    j.message("error",&format!("{}: {reason}",item.source));
+                    if session.opened {
+                        j.message("info",&format!("{}: rolled back, {label} holds none of the file's rows{kept}",item.source));
+                    }
+                }
             } else {
                 j.items[i]["state"] = json!("done");
                 j.items[i]["rowsWritten"] = json!(rows);
@@ -253,6 +266,12 @@ pub(crate) async fn start(
     Ok(answer.into_response())
 }
 
+#[derive(Default)]
+struct ImportSession {
+    opened: bool,
+    ddl_committed: bool,
+}
+
 fn write_file(
     s: &Server,
     target: &Ready,
@@ -261,6 +280,7 @@ fn write_file(
     job: &Arc<Mutex<Job>>,
     i: usize,
     sql: &mut String,
+    session: &mut ImportSession,
 ) -> Result<usize, String> {
     let upload = s
         .uploads
@@ -410,9 +430,15 @@ fn write_file(
             )
         }
     }
+    if *job.lock().unwrap().stop.borrow() {return Err("Stopped".into())}
     if dialect.postgres { db.execute("BEGIN", vec![])?; }
+    session.opened = true;
+    let result = (|| {
     for step in &steps { jmsg("info",step.clone()); }
-    for stmt in &ddl { db.execute(stmt,vec![])?; }
+    for stmt in &ddl {
+        db.execute(stmt,vec![])?;
+        session.ddl_committed = !dialect.sqlite && !dialect.postgres;
+    }
     if !dialect.postgres && !dialect.sqlite {
         if !ddl.is_empty() {
             let engine = if target.kind == "mariadb" { "MariaDB" } else { "MySQL" };
@@ -443,7 +469,8 @@ fn write_file(
         }
         count += 1;
         job.lock().unwrap().items[i]["rowsRead"] = json!(count);
-        let values=mapped.iter().zip(&kinds).map(|((index,_),kind)|bind_value(&row[*index],*kind,opts.format!="csv")).collect::<Result<Vec<_>,_>>()?;
+        let values=mapped.iter().zip(&kinds).map(|((index,name),kind)|bind_value(row.get(*index).unwrap_or(&Value::Null),*kind,opts.format!="csv")
+            .map_err(|reason|format!("Row {}, column {name}: the value {reason}",crate::database::export_routes::with_commas(count as u64)))).collect::<Result<Vec<_>,_>>()?;
         db.execute(&insert,values)?;
         Ok(())
     };
@@ -459,6 +486,9 @@ fn write_file(
         jmsg("warning", format!("{}: {warning}", item.source))
     }
     Ok(count)
+    })();
+    if result.is_err() { let _ = db.execute("ROLLBACK",vec![]); }
+    result
 }
 
 fn bind_value(value:&Value,kind:crate::database::grid::Kind,from_json:bool)->Result<rusqlite::types::Value,String>{

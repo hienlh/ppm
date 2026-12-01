@@ -893,6 +893,65 @@
           "name": "An"
         }
       ]
+    },
+    {
+      "label": "roll back a duplicate primary key",
+      "request": {
+        "target": "numbers"
+      },
+      "response": {
+        "items": [
+          {
+            "error": "UNIQUE constraint failed: numbers.n",
+            "rowsRead": 2,
+            "rowsWritten": 0,
+            "source": "rows.csv",
+            "state": "error",
+            "target": "numbers"
+          }
+        ],
+        "messages": [
+          "Reading file rows.csv",
+          "Writing rows to numbers",
+          "rows.csv: UNIQUE constraint failed: numbers.n",
+          "rows.csv: rolled back, numbers holds none of the file's rows"
+        ]
+      }
+    },
+    {
+      "label": "roll back a duplicate primary key preserves existing rows",
+      "request": {
+        "dbCheck": "SELECT COUNT(*) AS n, MAX(n) AS last FROM numbers"
+      },
+      "response": [
+        {
+          "last": 1500,
+          "n": 1500
+        }
+      ]
+    },
+    {
+      "label": "cancel running import",
+      "request": {
+        "target": "numbers"
+      },
+      "response": {
+        "state": "stopped",
+        "itemState": "stopped",
+        "rowsWritten": 0
+      }
+    },
+    {
+      "label": "cancel running import preserves existing rows",
+      "request": {
+        "dbCheck": "SELECT COUNT(*) AS n, MAX(n) AS last FROM numbers"
+      },
+      "response": [
+        {
+          "last": 1500,
+          "n": 1500
+        }
+      ]
     }
   ]
 }

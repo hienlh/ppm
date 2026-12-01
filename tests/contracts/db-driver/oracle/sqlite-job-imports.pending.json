@@ -2,6 +2,6 @@
   "engine": "sqlite",
   "suite": "job-imports",
   "image": "none",
-  "steps": 25,
+  "steps": 29,
   "pending": []
 }
