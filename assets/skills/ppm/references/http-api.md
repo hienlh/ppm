@@ -103,6 +103,7 @@ JSON responses are wrapped: `{ "ok": true, "data": … }` or `{ "ok": false, "er
 ## /api/approval-rules
 
 - `GET    /api/approval-rules`
+- `PUT    /api/approval-rules/hard-limits-in-bypass`
 - `PUT    /api/approval-rules/enabled`
 - `DELETE /api/approval-rules/:id`
 
@@ -958,4 +959,4 @@ Authenticate with `?token=<token>` (see Authentication).
 - `/ws/android`
 - `/ws/project/<project>/<type>/<id>` — `<type>`: `terminal`, `chat`, `group`, `lsp` (for `chat`, `<id>` is the session id)
 
-<!-- Generated from src/server/routes/ for PPM v0.26.51 -->
+<!-- Generated from src/server/routes/ for PPM v0.26.52 -->
