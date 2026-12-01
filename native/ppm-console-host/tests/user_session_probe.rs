@@ -9,6 +9,7 @@
 use ppm_console_host::surface::{classify, Observation, SurfaceKind};
 use ppm_console_host::windows::capture::{capture_gdi, virtual_screen, Duplication};
 use ppm_console_host::windows::desktop::DesktopFollower;
+use ppm_console_host::windows::session::{console_session, session_locked};
 
 fn jpeg(frame: &ppm_console_host::windows::capture::Frame) -> usize {
     let mut out = Vec::new();
@@ -60,11 +61,25 @@ fn a_normal_user_sees_the_default_desktop_and_never_a_served_surface_without_ele
     }
     let unreadable = windows.iter().filter(|w| w.integrity.is_none()).count();
     println!("{} visible windows; elevated: {:?}; integrity unreadable for {unreadable}", windows.len(), elevated);
+    let front = follower.foreground_owner().map(|w| w.image);
+    let session = console_session().expect("a console session");
+    let locked = session_locked(session);
+    println!("front: {front:?}; console session {session}; Windows lock flag: {locked:?}");
+    // An agent may run this while nobody is at the keyboard, so either answer is possible; what
+    // must hold is that Windows answers at all. Measured 01/12/2026 on Windows 11: `Some(true)`
+    // while LogonUI.exe ran in the console session (screen locked), i.e. 0 means locked there.
+    assert!(locked.is_some(), "WTSSessionInfoEx should report the lock state");
     let kind = classify(&Observation {
         desktop: follower.name().map(str::to_string),
         secure_window_processes: vec![],
         user_signed_in: true,
         elevated_window: !elevated.is_empty(),
+        foreground_image: front,
+        session_locked: locked,
     });
-    assert!(matches!(kind, SurfaceKind::None | SurfaceKind::Elevated));
+    if locked == Some(true) {
+        assert_eq!(kind, SurfaceKind::Lock, "a locked session is the lock screen");
+    } else {
+        assert!(matches!(kind, SurfaceKind::None | SurfaceKind::Elevated));
+    }
 }

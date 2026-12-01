@@ -1,13 +1,14 @@
-//! Whether the spike may start at all, and when this run must end.
+//! Whether the service may start at all, and when this run must end.
 //!
-//! Two limits, both enforced by the service itself:
+//! A test install has two limits, both enforced by the service itself:
 //! - every run stops after at most 15 minutes ([`MAX_RUN_SECS`]);
 //! - after `expiresAt` (written by `install.ps1`, 2 hours after install by default) the service
 //!   refuses to start and a running one stops.
 //!
-//! The expiry is read from a file in the admin-only install folder; nothing is written back.
+//! A real install (`mode: real`, written only by the installer's `-Real`) has neither: it runs until
+//! it is stopped. The mode is read from a file in the admin-only install folder; nothing is written back.
 
-use crate::config::SpikeConfig;
+use crate::config::{Mode, SpikeConfig};
 
 /// One run of the service never lasts longer than this.
 pub const MAX_RUN_SECS: u64 = 15 * 60;
@@ -35,10 +36,14 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Unix time (seconds) at which this run must stop, or why it may not start.
-pub fn run_deadline(now: u64, cfg: &SpikeConfig) -> Result<u64, Refusal> {
+/// Unix time (seconds) at which this run must stop (`None`: a real install, no deadline), or why
+/// it may not start.
+pub fn run_deadline(now: u64, cfg: &SpikeConfig) -> Result<Option<u64>, Refusal> {
     if cfg.installed_at > now + CLOCK_SLACK_SECS {
         return Err(Refusal::InstalledInFuture);
+    }
+    if cfg.mode == Mode::Real {
+        return Ok(None);
     }
     let lifetime = cfg.expires_at.saturating_sub(cfg.installed_at);
     if lifetime > MAX_LIFETIME_SECS {
@@ -48,7 +53,7 @@ pub fn run_deadline(now: u64, cfg: &SpikeConfig) -> Result<u64, Refusal> {
         return Err(Refusal::Expired { expired_secs_ago: now - cfg.expires_at });
     }
     let run = cfg.max_run_secs.unwrap_or(MAX_RUN_SECS).clamp(1, MAX_RUN_SECS);
-    Ok((now + run).min(cfg.expires_at))
+    Ok(Some((now + run).min(cfg.expires_at)))
 }
 
 pub fn unix_now() -> u64 {
@@ -71,26 +76,27 @@ mod tests {
             expires_at,
             max_run_secs,
             capture: "gdi".into(),
+            mode: Mode::Test,
         }
     }
 
     #[test]
     fn a_run_lasts_at_most_fifteen_minutes() {
         let c = cfg(1_000, 1_000 + 7_200, None);
-        assert_eq!(run_deadline(1_100, &c), Ok(1_100 + 900));
+        assert_eq!(run_deadline(1_100, &c), Ok(Some(1_100 + 900)));
     }
 
     #[test]
     fn a_run_never_outlives_the_install() {
         let c = cfg(1_000, 8_200, None);
-        assert_eq!(run_deadline(8_000, &c), Ok(8_200));
+        assert_eq!(run_deadline(8_000, &c), Ok(Some(8_200)));
     }
 
     #[test]
     fn config_can_shorten_but_not_lengthen_a_run() {
-        assert_eq!(run_deadline(1_100, &cfg(1_000, 8_200, Some(2))), Ok(1_102));
-        assert_eq!(run_deadline(1_100, &cfg(1_000, 8_200, Some(99_999))), Ok(2_000));
-        assert_eq!(run_deadline(1_100, &cfg(1_000, 8_200, Some(0))), Ok(1_101));
+        assert_eq!(run_deadline(1_100, &cfg(1_000, 8_200, Some(2))), Ok(Some(1_102)));
+        assert_eq!(run_deadline(1_100, &cfg(1_000, 8_200, Some(99_999))), Ok(Some(2_000)));
+        assert_eq!(run_deadline(1_100, &cfg(1_000, 8_200, Some(0))), Ok(Some(1_101)));
     }
 
     #[test]
@@ -104,6 +110,16 @@ mod tests {
     fn refuses_a_hand_lengthened_lifetime() {
         let c = cfg(1_000, 1_000 + MAX_LIFETIME_SECS + 1, None);
         assert!(matches!(run_deadline(1_100, &c), Err(Refusal::LifetimeTooLong { .. })));
+    }
+
+    #[test]
+    fn a_real_install_has_no_deadline_and_no_expiry() {
+        let mut c = cfg(1_000, 0, Some(2));
+        c.mode = Mode::Real;
+        assert_eq!(run_deadline(1_100, &c), Ok(None));
+        assert_eq!(run_deadline(1_000 + 10 * 365 * 86_400, &c), Ok(None), "years later it still starts");
+        c.installed_at = 1_000_000;
+        assert_eq!(run_deadline(1_000, &c), Err(Refusal::InstalledInFuture));
     }
 
     #[test]

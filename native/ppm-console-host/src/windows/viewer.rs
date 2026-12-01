@@ -5,13 +5,17 @@
 use super::hub::Hub;
 use super::log;
 use super::sas;
-use crate::auth::{AuthGate, AuthOutcome};
-use crate::lifecycle::{StopReason, StopSignal};
+use crate::auth::AuthGate;
+use crate::expiry::unix_now;
+use crate::handshake::Path;
+use crate::lifecycle::StopSignal;
+use crate::path_lockout::{Gate, Lockouts};
 use crate::limits::InputLimiter;
 use crate::protocol::{parse_client, ClientMsg, ServerMsg, PROTOCOL_VERSION};
 use crate::wire::WorkerCommand;
 use rustls::{ServerConnection, StreamOwned};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tungstenite::protocol::{Role, WebSocketConfig};
@@ -20,9 +24,26 @@ use tungstenite::{Message, WebSocket};
 type Ws = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
 
 pub struct ViewerContext {
-    pub auth: Mutex<AuthGate>,
+    pub auth: AuthGate,
+    pub lockouts: Mutex<Lockouts>,
+    pub lockout_file: PathBuf,
     pub run_ends_at: u64,
     pub expires_at: u64,
+}
+
+/// Where the direct port stands right now, read under the lock.
+fn direct_gate(ctx: &ViewerContext) -> Gate {
+    ctx.lockouts.lock().unwrap_or_else(|e| e.into_inner()).path(Path::Direct).gate(unix_now())
+}
+
+/// Record a wrong code for the direct port, save the state, and say what the port does now.
+fn record_failure(ctx: &ViewerContext) -> Gate {
+    let mut all = ctx.lockouts.lock().unwrap_or_else(|e| e.into_inner());
+    let gate = all.path(Path::Direct).record_failure(unix_now());
+    if let Err(e) = all.save(&ctx.lockout_file) {
+        log::line(&format!("could not save the lockout state: {e}"));
+    }
+    gate
 }
 
 const AUTH_WINDOW: Duration = Duration::from_secs(10);
@@ -72,6 +93,14 @@ pub fn run(stream: StreamOwned<ServerConnection, TcpStream>, ctx: &ViewerContext
 }
 
 fn authenticate(ws: &mut Ws, ctx: &ViewerContext, signal: &StopSignal) -> bool {
+    match direct_gate(ctx) {
+        Gate::Open => {}
+        gate => {
+            log::throttled(&format!("refusing a viewer: the direct port is locked ({gate:?})"));
+            send_json(ws, &ServerMsg::Bye { reason: "locked out".into() });
+            return false;
+        }
+    }
     let started = Instant::now();
     while started.elapsed() < AUTH_WINDOW && !signal.is_stopped() {
         let Ok(text) = next_text(ws) else { return false };
@@ -80,21 +109,20 @@ fn authenticate(ws: &mut Ws, ctx: &ViewerContext, signal: &StopSignal) -> bool {
             send_json(ws, &ServerMsg::Error { message: "sign in first".into() });
             return false;
         };
-        let outcome = ctx.auth.lock().unwrap_or_else(|e| e.into_inner()).check(&code);
-        return match outcome {
-            AuthOutcome::Accepted => {
-                log::line("access code accepted");
-                true
-            }
-            AuthOutcome::Rejected { failures } => {
-                log::line(&format!("wrong access code ({failures} this run)"));
+        if ctx.auth.check(&code) {
+            ctx.lockouts.lock().unwrap_or_else(|e| e.into_inner()).path(Path::Direct).record_success();
+            log::line("access code accepted");
+            return true;
+        }
+        return match record_failure(ctx) {
+            Gate::Open => {
+                log::line("wrong access code");
                 send_json(ws, &ServerMsg::Error { message: "wrong code".into() });
                 false
             }
-            AuthOutcome::LockedOut => {
-                log::line("too many wrong access codes: stopping");
+            gate => {
+                log::line(&format!("wrong access code: the direct port is now locked ({gate:?})"));
                 send_json(ws, &ServerMsg::Bye { reason: "locked out".into() });
-                signal.request(StopReason::Lockout);
                 false
             }
         };

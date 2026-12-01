@@ -94,8 +94,10 @@ if ($state -and $state.sasPolicy) {
 
 # 5. Folder (logs and config with it). Keep a copy of the log for the report first.
 $logCopy = $null
-$log = Join-Path $InstallDir 'logs\spike.log'
-if (Test-Path -LiteralPath $log) {
+# service.log is the current name; spike.log is what earlier builds wrote.
+$log = @('logs\service.log', 'logs\spike.log') | ForEach-Object { Join-Path $InstallDir $_ } |
+  Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($log) {
   $logCopy = Join-Path $env:TEMP ("ppm-console-host-spike-{0}.log" -f (Get-Date -Format 'yyMMdd-HHmmss'))
   Copy-Item -LiteralPath $log -Destination $logCopy
 }

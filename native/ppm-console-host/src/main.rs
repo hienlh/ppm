@@ -44,7 +44,8 @@ fn main() {
             let exe = std::env::current_exe().unwrap_or_default();
             match SpikeConfig::load(&InstallPaths::from_exe(&exe).config()) {
                 Ok(cfg) => match run_deadline(unix_now(), &cfg) {
-                    Ok(d) => println!("config ok; a run started now would end in {} s", d - unix_now()),
+                    Ok(Some(d)) => println!("config ok (test install); a run started now would end in {} s", d - unix_now()),
+                    Ok(None) => println!("config ok (real install): no expiry, no run limit"),
                     Err(r) => println!("config present but the spike would refuse to start: {r}"),
                 },
                 Err(e) => println!("no usable config next to this exe: {e}"),

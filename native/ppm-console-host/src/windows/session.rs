@@ -16,7 +16,7 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSUserName, WTSINFOEXW,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
@@ -44,6 +44,27 @@ pub fn user_signed_in(session: u32) -> bool {
         let signed_in = bytes > 2 && *buf.0 != 0;
         WTSFreeMemory(buf.0.cast());
         signed_in
+    }
+}
+
+/// The lock flag Windows keeps for `session` (`WTSSessionInfoEx`), `None` when it cannot be read.
+/// Read-only: nothing here changes the session.
+pub fn session_locked(session: u32) -> Option<bool> {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(None, session, WTSSessionInfoEx, &mut buf, &mut bytes).is_err() || buf.is_null() {
+            return None;
+        }
+        let mut flags = None;
+        if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*(buf.0 as *const WTSINFOEXW);
+            if info.Level == 1 {
+                flags = Some(info.Data.WTSInfoExLevel1.SessionFlags as u32);
+            }
+        }
+        WTSFreeMemory(buf.0.cast());
+        flags.and_then(crate::surface::lock_flag)
     }
 }
 

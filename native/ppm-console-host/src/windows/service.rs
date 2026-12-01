@@ -15,6 +15,7 @@ use crate::auth::AuthGate;
 use crate::config::{InstallPaths, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
 use crate::expiry::{run_deadline, unix_now};
 use crate::lifecycle::{run_until_stopped, StopReason, StopSignal};
+use crate::path_lockout::Lockouts;
 use crate::protocol::CaptureMethod;
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
@@ -81,12 +82,15 @@ pub fn run(signal: &StopSignal) -> StopReason {
         Ok(a) => a,
         Err(e) => return stop(signal, StopReason::Fatal(e)),
     };
-    log::line(&format!(
-        "started v{}; this run ends at {deadline} (in {} s); install expires at {}",
-        env!("CARGO_PKG_VERSION"),
-        deadline.saturating_sub(unix_now()),
-        cfg.expires_at
-    ));
+    match deadline {
+        Some(d) => log::line(&format!(
+            "started v{} (test install); this run ends at {d} (in {} s); install expires at {}",
+            env!("CARGO_PKG_VERSION"),
+            d.saturating_sub(unix_now()),
+            cfg.expires_at
+        )),
+        None => log::line(&format!("started v{} (real install: no expiry, no run limit)", env!("CARGO_PKG_VERSION"))),
+    }
 
     // No kill switch, no run: the control pipe must exist before anything else starts.
     let control = match pipes::bind_control(CONTROL_PIPE, SDDL_CONTROL) {
@@ -101,13 +105,23 @@ pub fn run(signal: &StopSignal) -> StopReason {
     let (h, s, e) = (hub.clone(), signal.clone(), exe.clone());
     let supervisor = std::thread::spawn(move || worker_link::supervise(e, h, s));
 
-    let ctx = Arc::new(ViewerContext { auth: Mutex::new(auth), run_ends_at: deadline, expires_at: cfg.expires_at });
+    // 0 tells the viewer page there is no end; a real install has neither limit.
+    let expires_at = if deadline.is_some() { cfg.expires_at } else { 0 };
+    let lockout_file = paths.lockout_file();
+    let lockouts = Lockouts::load(&lockout_file);
+    let ctx = Arc::new(ViewerContext {
+        auth,
+        lockouts: Mutex::new(lockouts),
+        lockout_file,
+        run_ends_at: deadline.unwrap_or(0),
+        expires_at,
+    });
     let (h, s) = (hub.clone(), signal.clone());
     let port = cfg.port;
     std::thread::spawn(move || net::serve(NetConfig { port, ctx }, h, s));
 
     // Measured on the monotonic clock: a wall-clock step cannot lengthen the run.
-    let run_for = Duration::from_secs(deadline.saturating_sub(unix_now()));
+    let run_for = deadline.map(|d| Duration::from_secs(d.saturating_sub(unix_now())));
     let reason = run_until_stopped(signal, run_for);
     log::line(&format!("stopping: {reason:?}"));
     let _ = supervisor.join();

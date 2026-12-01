@@ -8,7 +8,7 @@ use super::capture::{capture_gdi, virtual_screen, Duplication, Frame};
 use super::desktop::DesktopFollower;
 use super::input;
 use super::pipes::{open_client, Direction};
-use super::session::user_signed_in;
+use super::session::{session_locked, user_signed_in};
 use crate::protocol::{Button, CaptureMethod, InputEvent};
 use crate::surface::{classify, Observation, SurfaceKind};
 use crate::wire::{self, WorkerCommand, WorkerReport, KIND_COMMAND, KIND_FRAME, KIND_REPORT};
@@ -247,16 +247,19 @@ impl State {
             Vec::new()
         };
         let secure: Vec<String> = if on_default { Vec::new() } else { windows.iter().map(|w| w.image.clone()).collect() };
+        let front = if on_default { self.follower.foreground_owner() } else { None };
         let kind = classify(&Observation {
             desktop: desktop.clone(),
             secure_window_processes: secure.clone(),
             user_signed_in: user_signed_in(self.session),
             elevated_window: !elevated.is_empty(),
+            foreground_image: front.as_ref().map(|w| w.image.clone()),
+            session_locked: session_locked(self.session),
         });
-        // For the trial report: which elevated windows are open, and which window is in front
-        // (covered versus foreground elevated windows are measured, not acted on differently).
-        let detail = if on_default && !elevated.is_empty() {
-            let front = self.follower.foreground_owner().map(|w| format!("{}:{:#x}", w.image, w.integrity.unwrap_or(0)));
+        // For the log: which elevated windows are open, and which window is in front (covered
+        // versus foreground elevated windows matter to the relay's limits).
+        let detail = if on_default && (!elevated.is_empty() || kind == SurfaceKind::Lock) {
+            let front = front.map(|w| format!("{}:{:#x}", w.image, w.integrity.unwrap_or(0)));
             Some(format!("elevated=[{}] front={}", elevated.join(","), front.unwrap_or_else(|| "-".into())))
         } else if !secure.is_empty() {
             Some(secure.join(","))
