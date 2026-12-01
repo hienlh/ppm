@@ -84,6 +84,8 @@ pub struct Caps {
     pub clipboard: bool,
     pub privacy: bool,
     pub sas: bool,
+    /// The pictures can carry the console's mouse pointer, switched by `cursor{on}`.
+    pub cursor: bool,
     /// The session may ask for a relay enrollment code (direct path only).
     pub enroll_code: bool,
     /// Actions on sensitive surfaces need a passkey confirmation each (the relay).
@@ -158,6 +160,7 @@ pub enum ServiceMsg {
     Quality(QualityState),
     Audio { on: bool },
     Privacy { on: bool },
+    Cursor { on: bool },
     Clipboard { text: String },
     #[serde(rename_all = "camelCase")]
     Stats { fps: f32, kbps: u32, encoder: String, width: u32, height: u32, queue_ms: u32, dropped: u32 },

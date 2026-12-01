@@ -142,6 +142,13 @@ impl Screen for DevScreen {
         false
     }
 
+    /// The test pattern has no pointer to draw.
+    fn draws_cursor(&self) -> bool {
+        false
+    }
+
+    fn cursor(&self, _on: bool) {}
+
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {
         let guarded = approval.is_some_and(|a| !a.confirmed);
         let kind = match &ev {

@@ -25,6 +25,7 @@ Encodings used everywhere:
 Every WebSocket message is **binary**. Its first byte is the kind.
 
 | Kind | Name | Layout | Who |
+| `cursor{on}` | Draw the host's mouse pointer into the pictures. On at the start of every session, whatever the previous viewer chose; only `on: false` hides it. Answered `cursor{on}`, or `blocked{unsupported}` when `caps.cursor` is false |
 |---|---|---|---|
 | `0x01` | plain | `0x01 \|\| UTF-8 JSON`, JSON ≤ 4096 bytes | `hello`, `challenge`, a `bye` before keys exist |
 | `0x10` | control | sealed, plaintext = UTF-8 JSON | both |
@@ -209,7 +210,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
 | `blocked{reason, surface}` | `reason` ∈ needs-direct (relay on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
-| `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}` | State actually in force |
+| `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}`, `cursor{on}` | State actually in force |
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
 | `resume-ticket{ticketId, secret, expiresInMs}` | Section 2.3 |

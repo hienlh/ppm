@@ -107,6 +107,8 @@ pub enum ViewerMsg {
     Clipboard { text: String },
     ClipboardPull {},
     Privacy { on: bool },
+    /// Draw the console's mouse pointer into the pictures (on unless a viewer asks otherwise).
+    Cursor { on: bool },
     Ack { seq: u32 },
     Keyframe {},
     Ping { n: u32 },

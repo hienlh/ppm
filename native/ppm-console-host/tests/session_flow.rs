@@ -44,6 +44,7 @@ struct FakeScreen {
     quality: Mutex<Vec<(f64, u32)>>,
     displays: Mutex<Vec<DisplayInfo>>,
     display: Mutex<usize>,
+    cursor: Mutex<Vec<bool>>,
 }
 
 impl Screen for FakeScreen {
@@ -80,6 +81,12 @@ impl Screen for FakeScreen {
     fn codecs(&self) -> Vec<&'static str> {
         vec!["h264", "jpeg"]
     }
+    fn draws_cursor(&self) -> bool {
+        true
+    }
+    fn cursor(&self, on: bool) {
+        self.cursor.lock().unwrap().push(on);
+    }
     /// Like the worker: switches at once and starts the new display on a key frame.
     fn select_display(&self, id: &str) -> bool {
         let list = self.displays.lock().unwrap().clone();
@@ -115,7 +122,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -453,4 +460,23 @@ fn with_no_monitor_known_the_whole_picture_is_one_entry() {
     assert_eq!((session["displays"][0]["id"].as_str(), session["displays"].as_array().unwrap().len()), (Some("all"), 1));
     link.send(&v.seal(&json!({"t":"display","id":"all"}))).unwrap();
     assert_eq!(next(&mut link, &mut v, "displays")["display"], 0);
+}
+/// The pointer is drawn unless a viewer asks otherwise, and each new session starts with it shown.
+#[test]
+fn the_pointer_is_shown_by_default_and_a_viewer_can_hide_it() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(7);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 7, &auth);
+    assert_eq!(session["caps"]["cursor"], true);
+    link.send(&v.seal(&json!({"t":"cursor","on":false}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "cursor")["on"], false);
+    assert_eq!(*w.screen.cursor.lock().unwrap(), vec![true, false], "shown at the start, then hidden");
+    // The next viewer gets the pointer back whatever the previous one chose.
+    let (mut l2, theirs) = memory_pair();
+    let _svc2 = w.serve(theirs, Path::Direct, Some("nPHONE"));
+    let mut v2 = Viewer::new(Path::Direct, 8);
+    handshake(&mut l2, &mut v2);
+    l2.send(&v2.seal(&auth.assert(&v2.th(), RP, ORIGIN))).unwrap();
+    next(&mut l2, &mut v2, "session");
+    assert_eq!(w.screen.cursor.lock().unwrap().last(), Some(&true));
 }

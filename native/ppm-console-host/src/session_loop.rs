@@ -34,6 +34,10 @@ pub trait Screen {
     fn codecs(&self) -> Vec<&'static str>;
     /// Show the display with this id; false when there is no such display.
     fn select_display(&self, id: &str) -> bool;
+    /// Whether the pictures can carry the mouse pointer (`caps.cursor`).
+    fn draws_cursor(&self) -> bool;
+    /// Draw the pointer into the pictures, or stop.
+    fn cursor(&self, on: bool);
     /// `approval`: a relay input, injected only if the console still matches it at that moment.
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>);
     fn sas(&self) -> Result<(), String>;
@@ -156,7 +160,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: shown(&view) as u16,
-        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
+        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: false, privacy: false, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
         quality,
         expires_at: gate.expires_at_ms(g),
         core_version: gate.core_version(),
@@ -166,6 +170,10 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     let mut out = Out { link, g };
     if !out.msg(&session) || !out.msg(&ticket) {
         return ByeReason::Closed;
+    }
+    // Every session starts with the pointer shown, whatever the previous viewer chose.
+    if screen.draws_cursor() {
+        screen.cursor(true);
     }
     screen.streaming(true);
     let mut limiter = InputLimiter::new();
@@ -348,6 +356,11 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 let state = apply_quality(screen, choice);
                 out.msg(&ServiceMsg::Quality(state));
             }
+            ViewerMsg::Cursor { on } if screen.draws_cursor() => {
+                screen.cursor(*on);
+                out.msg(&ServiceMsg::Cursor { on: *on });
+            }
+            ViewerMsg::Cursor { .. } => blocked(&mut out, BlockedReason::Unsupported),
             ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
                 blocked(&mut out, BlockedReason::Unsupported)
             }

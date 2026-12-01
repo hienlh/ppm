@@ -63,6 +63,13 @@ impl Screen for Hub {
         true
     }
 
+    /// The worker does not draw the pointer into its pictures yet.
+    fn draws_cursor(&self) -> bool {
+        false
+    }
+
+    fn cursor(&self, _on: bool) {}
+
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {
         self.send(&match approval {
             Some(approval) => WorkerCommand::BoundInput { ev, approval },
