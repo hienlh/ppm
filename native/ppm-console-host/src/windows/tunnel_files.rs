@@ -11,21 +11,18 @@
 //! - A file is written next to its final name and renamed over it: a crash never leaves half a
 //!   credentials file. Nothing written here is ever logged.
 
+use super::folder_trust::{check_path, wide};
 use crate::tunnel_config::{check_credentials, config_yml, service_sid, TunnelSettings, TUNNEL_SERVICE_NAME};
-use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use windows::core::{PCWSTR, PWSTR};
+use std::path::PathBuf;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL};
-use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
-use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{CreateDirectoryW, CreateFileW, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_NONE};
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 pub const SETTINGS_FILE: &str = "tunnel.json";
 pub const CONFIG_FILE: &str = "config.yml";
 pub const CREDENTIALS_FILE: &str = "credentials.json";
-/// Owners a folder on the path may have: SYSTEM, Administrators, TrustedInstaller.
-const TRUSTED_OWNERS: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"];
 
 /// SDDL for the folder (inherited by what is created in it) or for one file. `owner_admins` is off
 /// only for tests run as a normal user, who may not hand ownership to Administrators and is given
@@ -48,60 +45,6 @@ fn with_attributes<T>(sddl: &str, f: impl FnOnce(&SECURITY_ATTRIBUTES) -> Result
         let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
     out
-}
-
-fn wide(p: &Path) -> Vec<u16> {
-    p.as_os_str().encode_wide_vec()
-}
-
-trait EncodeWideVec {
-    fn encode_wide_vec(&self) -> Vec<u16>;
-}
-
-impl EncodeWideVec for std::ffi::OsStr {
-    fn encode_wide_vec(&self) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        self.encode_wide().chain(std::iter::once(0)).collect()
-    }
-}
-
-/// The string SID of whoever owns `path`.
-fn owner_of(path: &Path) -> Result<String, String> {
-    let w = wide(path);
-    let mut owner = PSID::default();
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    let err = unsafe { GetNamedSecurityInfoW(PCWSTR(w.as_ptr()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, &mut sd) };
-    if err.0 != 0 {
-        return Err(format!("reading the owner of {}: error {}", path.display(), err.0));
-    }
-    let mut text = PWSTR::null();
-    let r = unsafe { ConvertSidToStringSidW(owner, &mut text) };
-    let s = if r.is_ok() { unsafe { text.to_string() }.map_err(|e| e.to_string()) } else { Err("owner SID".into()) };
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        let _ = LocalFree(Some(HLOCAL(sd.0)));
-    }
-    s
-}
-
-/// Every existing part of `path` from its root: none a reparse point, and the folders under
-/// `trusted_from` owned by a trusted account (when `check_owner`).
-fn check_path(path: &Path, trusted_from: &Path, check_owner: bool) -> Result<(), String> {
-    let mut at = PathBuf::new();
-    for part in path.components() {
-        at.push(part);
-        let Ok(meta) = std::fs::symlink_metadata(&at) else { continue };
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(format!("{} is a link or junction; refusing to write through it", at.display()));
-        }
-        if check_owner && at.starts_with(trusted_from) && meta.is_dir() {
-            let owner = owner_of(&at)?;
-            if !TRUSTED_OWNERS.contains(&owner.as_str()) {
-                return Err(format!("{} is owned by {owner}, not by SYSTEM or Administrators", at.display()));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Where the files go and how they are protected.

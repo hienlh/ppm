@@ -99,6 +99,11 @@ pub fn run(signal: &StopSignal, launched: bool) -> StopReason {
             return stop(signal, StopReason::Fatal(refusal.to_string()));
         }
     };
+    // Passkeys, the static key and the launcher's state live here: a folder anyone but SYSTEM and
+    // Administrators made or may change is not trusted with them, and every door stays closed.
+    if let Err(e) = super::folder_trust::check_data_dir(&paths.dir) {
+        return stop(signal, StopReason::Fatal(format!("the data folder cannot be trusted: {e}")));
+    }
     let gate = match build_gatekeeper(&paths, cfg.relay) {
         Ok(g) => Arc::new(g),
         Err(e) => return stop(signal, StopReason::Fatal(e)),
