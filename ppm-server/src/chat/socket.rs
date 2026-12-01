@@ -22,7 +22,9 @@ fn assistant_tool_allowed(name: &Value) -> bool {
         | "mcp__ppm-assistant__settings_get" | "mcp__ppm-assistant__settings_history"
         // The endpoint asks the user itself (`assistant/approval_broker.rs`), so the provider shows no second card.
         | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"
-        | "mcp__ppm-assistant__project_add" | "mcp__ppm-assistant__project_update" | "mcp__ppm-assistant__project_remove"))
+        | "mcp__ppm-assistant__project_add" | "mcp__ppm-assistant__project_update" | "mcp__ppm-assistant__project_remove"
+        | "mcp__ppm-assistant__schedules_list" | "mcp__ppm-assistant__schedule_get" | "mcp__ppm-assistant__schedule_save"
+        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"))
 }
 
 #[derive(Clone, Default)]
