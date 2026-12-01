@@ -580,11 +580,11 @@ async fn run_setup_inner(s: &Server, mode: &str, hostname: &str) -> Result<Value
 
 pub fn routes() -> Router<Server> {
     Router::new()
-        .route("/api/share-host/status", get(status))
-        .route("/api/share-host/zone", get(zone))
-        .route("/api/share-host/enabled", post(set_enabled))
-        .route("/api/share-host/quick", post(quick))
-        .route("/api/share-host/setup", post(setup))
+        .route("/status", get(status))
+        .route("/zone", get(zone))
+        .route("/enabled", post(set_enabled))
+        .route("/quick", post(quick))
+        .route("/setup", post(setup))
 }
 
 #[cfg(test)]

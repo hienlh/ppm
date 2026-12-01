@@ -6,6 +6,7 @@ pub mod named_tunnel_core;
 pub mod preview;
 pub mod share_host;
 pub mod supervisor_state;
+pub mod tailscale;
 pub mod tailscale_cli;
 pub mod tailscale_forward;
 pub mod tunnel;
@@ -19,6 +20,7 @@ use axum::Router;
 
 #[derive(Clone, Default)]
 pub struct NetworkState {
+    pub ppm_port: u16,
     pub active_tunnels: tunnel_spawn::ActiveTunnels,
     pub frame_ancestors: frame_ancestors::FrameAncestors,
     pub registry: tunnel_registry::TunnelRegistry,
@@ -26,13 +28,42 @@ pub struct NetworkState {
     pub tunnel_service: tunnel_service::TunnelService,
     pub named_tunnel: named_tunnel::NamedTunnelState,
     pub share_host: share_host::ShareHostState,
+    pub tailscale: tailscale::TailscaleState,
+}
+
+impl NetworkState {
+    pub fn with_port(port: u16) -> Self {
+        Self {
+            ppm_port: port,
+            ..Self::default()
+        }
+    }
+}
+
+async fn unmatched(
+    method: axum::http::Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if method == axum::http::Method::GET {
+        return crate::app_shell(uri, headers).await;
+    }
+    (axum::http::StatusCode::NOT_FOUND, "404 Not Found").into_response()
+}
+
+fn finish(r: Router<Server>) -> Router<Server> {
+    r.fallback(unmatched).method_not_allowed_fallback(unmatched)
 }
 
 pub fn routes() -> Router<Server> {
     Router::new()
-        .merge(preview::routes())
-        .merge(tunnels::routes())
-        .merge(tunnel::routes())
-        .merge(named_tunnel::routes())
-        .merge(share_host::routes())
+        .nest("/api/preview", finish(preview::routes()))
+        .nest("/api/tunnels", finish(tunnels::routes()))
+        .nest(
+            "/api/tunnel",
+            finish(tunnel::routes().merge(named_tunnel::routes())),
+        )
+        .nest("/api/share-host", finish(share_host::routes()))
+        .nest("/api/tailscale", finish(tailscale::routes()))
 }
