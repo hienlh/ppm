@@ -50,7 +50,7 @@ pub(crate) async fn apply_manager(s:Server, project:String,input:Value,decision:
 }
 
 async fn apply(s: Server, input: Value, decision: bool, project:Option<String>) -> Reply {
-    api::db(s,move|db|{
+    let (response,cards)=api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (kind,id,before)=if let Some(name)=&project {
             let key=crate::assistant::manager_project_key(&tx,name)?;
@@ -98,7 +98,26 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>) 
         tx.execute("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES(?,?,?,?,'user',?)",params![kind,id,text,change,now])?;
         tx.execute("DELETE FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 AND id NOT IN (SELECT id FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 ORDER BY at DESC,id DESC LIMIT 200)",params![kind,id])?;
         let response=if project.is_some(){json!({"rules":manager_rules_view(&tx,&id)?})}else{json!({"layer":layer::view(&tx,kind,&id)?})};
+        let mut cards=Vec::new();
+        if let Some(hash)=before["held"]["hash"].as_str() {
+            let (status,by,note)=match change {
+                "approved"=>("answered","user","Change approved"),
+                "declined"=>("answered","user","Change reverted"),
+                _=>("resolved","ppm","The rules were edited, so there is nothing left to decide"),
+            };
+            let answer=json!({"by":by,"channel":"ppm","at":now,"note":note});
+            let mut q=tx.prepare("SELECT id FROM assistant_cards WHERE status='open' AND kind='rules_change' AND json_extract(payload_json,'$.rulesHash')=?")?;
+            let ids=q.query_map([hash],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in ids {
+                let moved=crate::assistant::card_store::cas_in(&tx,&id,"open",status,Some(&answer),now)?;
+                if let Some(card)=moved.card.filter(|_|moved.ok){cards.push((card,moved.waiting_moved));}
+            }
+        }
         tx.commit()?;
-        Ok(api::ok(response))
-    }).await
+        Ok((response,cards))
+    }).await?;
+    for (card,waiting) in cards {
+        crate::assistant::card_store::announce(&s,&card,waiting,"changed").await;
+    }
+    Ok(api::ok(response))
 }

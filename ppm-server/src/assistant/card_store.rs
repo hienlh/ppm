@@ -60,6 +60,12 @@ pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
 /// Moves a card from `from` to `to`, storing `answer` (null clears it).
 pub fn cas(db: &mut Connection, id: &str, from: &str, to: &str, answer: Option<&Value>, now: i64) -> rusqlite::Result<Moved> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let moved = cas_in(&tx, id, from, to, answer, now)?;
+    tx.commit()?;
+    Ok(moved)
+}
+
+pub(crate) fn cas_in(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &str, answer: Option<&Value>, now: i64) -> rusqlite::Result<Moved> {
     let Some(before) = read(&tx, id)? else { return Ok(Moved { ok: false, card: None, waiting_moved: false }) };
     let changed = tx.execute(
         "UPDATE assistant_cards SET status=?,answer_json=?,updated_at=? WHERE id=? AND status=?",
@@ -69,7 +75,6 @@ pub fn cas(db: &mut Connection, id: &str, from: &str, to: &str, answer: Option<&
         return Ok(Moved { ok: false, card: read(&tx, id)?, waiting_moved: false });
     }
     let after = read(&tx, id)?;
-    tx.commit()?;
     Ok(Moved { ok: true, card: after, waiting_moved: is_waiting(&before) })
 }
 

@@ -18,6 +18,7 @@ for(const [port,home,file,sql] of [
   const api=async (method,route,body)=>{
     const response=await fetch("http://127.0.0.1:"+port+"/api/"+route,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     const result=await response.json();
+    assert.ok(response.status<500,JSON.stringify({port,method,route,result}));
     const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["at","createdAt","updatedAt","archivedAt"].includes(k) && v!==null ? "<"+k+">" : k==="childCounts"?Object.fromEntries(Object.entries(v).map(([id,n])=>[norm(id),n])):v===path?"<project>":norm(v)));
     steps.push([method,route.replace(/[0-9a-f-]{36}/g,"<id>"),response.status,normalized]);
     return [response.status,result.data];
@@ -33,6 +34,15 @@ for(const [port,home,file,sql] of [
   await api("PUT","org/settings",{enabled:true});
   for (const query of ["","?kind=global","?kind=global&id=no","?kind=self&id=missing","?kind=dept&id=missing","?kind=reports&id=missing"]) await api("GET",history+query);
   const scratch=new Database(home+"/"+file);
+  function seedCard(db,hash){
+    db.query("INSERT INTO assistant_cards(id,kind,status,title,payload_json,created_at,updated_at) VALUES(?,'rules_change','open','Check rules',?,1,1)").run(hash,JSON.stringify({rulesHash:hash,rulesScope:{kind:"global",id:"*"}}));
+  }
+  function checkCard(hash,note){
+    const reader=new Database(home+"/"+file,{readonly:true});
+    try {
+      assert.deepEqual(reader.query("SELECT status,json_extract(answer_json,'$.by') AS actor,json_extract(answer_json,'$.note') AS note FROM assistant_cards WHERE id=?").get(hash),{status:"answered",actor:"user",note});
+    } finally {reader.close();}
+  }
   for (const text of ["older","newer"]) scratch.query("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES('global','*',?,'user_edit','user',10)").run(text);
   scratch.query("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,proposed,pending_hash,updated_at) VALUES('global','*',?,?,?,?,10)").run("# Purpose\nCheck input","Check input\nRecord it","Record it\nAsk first","held-global");
   scratch.close();
@@ -114,10 +124,21 @@ for(const [port,home,file,sql] of [
   const managed=new Database(home+"/"+file);
   managed.query("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?,?,?,'claude','user',10)").run(path,path,lead);
   managed.close();
-  const managedLayer=(await api("PUT","org/rules/layer",{kind:"project",id:path,text:"Review the release."}))[1].layer;
+  const [managedStatus,managedResult]=await api("PUT","org/rules/layer",{kind:"project",id:path,text:"Review the release."});
+  assert.equal(managedStatus,200,JSON.stringify({port,last:steps.at(-1)}));
+  const managedLayer=managedResult.layer;
   assert.equal(managedLayer.accepted,"Review the release.");
   assert.equal(readFileSync(path+"/.ppm/manager.md","utf8"),managedLayer.accepted);
   assert.ok(readFileSync(path+"/.ppm/.gitignore","utf8").includes("/manager.md"));
+  for(const [action,note] of [["approve","Change approved"],["revert","Change reverted"]]){
+    const hash="card-"+action;
+    const seeds=new Database(home+"/"+file);
+    seeds.query("UPDATE org_rules SET proposed='Review release',pending_hash=? WHERE scope_kind='global'").run(hash);
+    seedCard(seeds,hash);
+    seeds.close();
+    assert.equal((await api("POST",decision,{...scope,action,hash}))[0],200);
+    checkCard(hash,note);
+  }
   if(reference)assert.deepEqual(steps,reference);else reference=steps;
   console.log("PASS Org settings and department lifecycle",port,steps.length);
 }
