@@ -1,0 +1,904 @@
+//! Codex rollouts for the session-history tools (`turn-index-codex.ts`, `turn-boundary-check.ts`, `codex-turn-tracker.ts`,
+//! `codex-rollout-items.ts` and the parts of `codex-history.ts` they use, of the pinned reference): which turn each record of a rollout
+//! belongs to, the byte ranges that hold each visible turn, a check that a line is still the record the index saw begin there, the
+//! owned rollout of a thread, and a rollout read back as the messages a reader renders.
+//!
+//! Turn boundaries come from `Tracker`, codex's own rules (`ThreadHistoryBuilder`): `task_started` opens an explicit turn, a user
+//! message outside one opens an implicit turn, a rollback removes whole turns, and a turn with no real prompt (a manual `/compact`)
+//! belongs to the visible turn before it.
+use super::turn_view::{Boundary, View, ViewTurn};
+use crate::basic::{
+    appearance::js_trim,
+    turns::{self, first_line, fingerprint_at, prompt_text_of, strip_shared_context, Stamp},
+};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+// ---- the turn tracker
+
+struct Open {
+    raw: String,
+    explicit: bool,
+    items: usize,
+    saw_compaction: bool,
+}
+
+/// Id of a turn codex did not name, stable while the rollout is append-only.
+fn implicit_turn_id(line_no: usize) -> String {
+    format!("u:L{line_no:07}")
+}
+
+#[derive(Default)]
+pub(crate) struct Tracker {
+    /// Every turn still in the thread, in order, by raw id.
+    turns: Vec<String>,
+    current: Option<Open>,
+}
+
+impl Tracker {
+    fn current_id(&self) -> Option<&str> {
+        self.current.as_ref().map(|c| c.raw.as_str())
+    }
+
+    /// The open turn, else the newest one: where a tool call outside any turn is shown.
+    fn latest_id(&self) -> Option<&str> {
+        self.current_id().or_else(|| self.turns.last().map(String::as_str))
+    }
+
+    fn task_started(&mut self, raw: &str) {
+        self.finish();
+        self.open(raw.to_owned(), true);
+    }
+
+    /// `task_complete` / `turn_aborted`: closes the open turn when it is the one named.
+    fn task_ended(&mut self, raw: Option<&str>) {
+        let raw = raw.filter(|r| !r.is_empty());
+        if self.current.as_ref().is_some_and(|c| raw.is_none_or(|r| c.raw == r)) {
+            self.finish();
+        }
+    }
+
+    /// A user message on `line_no`; returns the turn it belongs to.
+    fn user_message(&mut self, line_no: usize) -> String {
+        if self.current.as_ref().is_some_and(|t| !t.explicit && !(t.saw_compaction && t.items == 0)) {
+            self.finish();
+        }
+        self.item(line_no)
+    }
+
+    /// An answer; returns its turn. Tool calls are not counted.
+    fn item(&mut self, line_no: usize) -> String {
+        let turn = self.ensure(line_no);
+        turn.items += 1;
+        turn.raw.clone()
+    }
+
+    fn compacted(&mut self, line_no: usize) -> String {
+        let turn = self.ensure(line_no);
+        turn.saw_compaction = true;
+        turn.raw.clone()
+    }
+
+    /// Removes the last `n` turns; returns their raw ids.
+    fn rollback(&mut self, n: i64) -> Vec<String> {
+        self.finish();
+        if n <= 0 {
+            return vec![];
+        }
+        let keep = self.turns.len().saturating_sub(n as usize);
+        self.turns.split_off(keep)
+    }
+
+    fn ensure(&mut self, line_no: usize) -> &mut Open {
+        if self.current.is_none() {
+            self.open(implicit_turn_id(line_no), false);
+        }
+        self.current.as_mut().unwrap()
+    }
+
+    fn open(&mut self, raw: String, explicit: bool) {
+        self.turns.push(raw.clone());
+        self.current = Some(Open { raw, explicit, items: 0, saw_compaction: false });
+    }
+
+    fn finish(&mut self) {
+        let Some(turn) = self.current.take() else { return };
+        if turn.explicit || turn.items > 0 || turn.saw_compaction {
+            return;
+        }
+        if let Some(at) = self.turns.iter().rposition(|t| *t == turn.raw) {
+            self.turns.remove(at);
+        }
+    }
+}
+
+// ---- rollout items
+
+fn text_from(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|c| c["text"].as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+/// `file:///C:/Users/...` → a path a person recognises.
+fn plain_codex_path(cwd: &Value) -> Option<String> {
+    let cwd = cwd.as_str().filter(|c| !c.is_empty())?;
+    let Some(rest) = cwd.strip_prefix("file://") else { return Some(cwd.to_owned()) };
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else { return Some(cwd.to_owned()) };
+    let decoded = decoded.into_owned();
+    let drive = decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) && decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':');
+    Some(if drive { decoded[1..].to_owned() } else { decoded })
+}
+
+/// What a rollout item contributes to the reconstructed transcript (`RolloutItemMapping`).
+enum Mapped {
+    User(String),
+    Assistant(String),
+    Events(Vec<Value>),
+    /// A spawned thread: the card of its spawn, or of its completion.
+    Subagent { thread_id: String, path: String, done: bool },
+    Ignore,
+}
+
+fn item_id(item: &Value) -> Value {
+    item["id"].as_str().map(|s| json!(s)).unwrap_or(Value::Null)
+}
+
+fn with_id(mut event: Value, id: Value) -> Value {
+    if !id.is_null() {
+        event["toolUseId"] = id;
+    }
+    event
+}
+
+fn is_shell_powershell(command: &Value) -> bool {
+    let raw = match command {
+        Value::Array(parts) => parts.iter().map(|p| p.as_str().map(str::to_owned).unwrap_or_else(|| p.to_string())).collect::<Vec<_>>().join(" "),
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)powershell|pwsh").unwrap());
+    RE.is_match(&raw)
+}
+
+fn shell_tool_name(command: &Value) -> &'static str {
+    if is_shell_powershell(command) { "PowerShell" } else { "Bash" }
+}
+
+/// The command text to show: the unwrapped script of `parsed_cmd`, else the raw command.
+fn command_text(item: &Value) -> String {
+    let parts: Vec<&str> = item["parsed_cmd"].as_array().into_iter().flatten().filter_map(|e| e["cmd"].as_str()).filter(|c| !js_trim(c).is_empty()).collect();
+    if !parts.is_empty() {
+        return parts.join("\n");
+    }
+    match &item["command"] {
+        Value::Array(parts) => parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+        Value::String(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Whether an item's status says it did not succeed: failed, or declined by the user.
+fn status_is_error(status: &Value) -> bool {
+    let s = if status.is_object() { &status["type"] } else { status };
+    s.as_str().is_some_and(|s| s.eq_ignore_ascii_case("failed") || s.eq_ignore_ascii_case("declined"))
+}
+
+fn command_events(item: &Value) -> Vec<Value> {
+    let id = item_id(item);
+    let exit_failed = item["exit_code"].as_f64().is_some_and(|c| c != 0.0);
+    let mut input = Map::new();
+    input.insert("command".into(), json!(command_text(item)));
+    if let Some(cwd) = plain_codex_path(&item["cwd"]) {
+        input.insert("cwd".into(), json!(cwd));
+    }
+    vec![
+        with_id(json!({"type":"tool_use","tool":shell_tool_name(&item["command"]),"input":Value::Object(input)}), id.clone()),
+        with_id(json!({"type":"tool_result","isError":exit_failed || status_is_error(&item["status"])}), id),
+    ]
+}
+
+fn image_generation_events(item: &Value) -> Vec<Value> {
+    let id = item_id(item);
+    vec![
+        with_id(
+            json!({"type":"tool_use","tool":"ImageGen","input":{"file_path":item["savedPath"],"prompt":item["revisedPrompt"],"transparentBackground":item["transparentBackground"].as_bool().unwrap_or(false)}}),
+            id.clone(),
+        ),
+        with_id(json!({"type":"tool_result","isError":!item["failure"].is_null()}), id),
+    ]
+}
+
+/// The path and operation of every change of a patch the rollout recorded as `FileChange.changes`: `{ [path]: { type, … } }`.
+fn rollout_file_changes(changes: &Value) -> Vec<(String, &'static str)> {
+    let Some(map) = changes.as_object() else { return vec![] };
+    map.iter()
+        .filter(|(path, _)| !path.is_empty())
+        .map(|(path, v)| (path.clone(), match v["type"].as_str() { Some("add") => "add", Some("delete") => "delete", _ => "update" }))
+        .collect()
+}
+
+/// A patch → the Write/Edit tool_use the chat renders: the first file on the card.
+fn change_tool_use(path: &str, op: &str, id: Value) -> Value {
+    with_id(json!({"type":"tool_use","tool": if op == "add" { "Write" } else { "Edit" },"input":{"file_path":path}}), id)
+}
+
+fn file_change_events(item: &Value) -> Vec<Value> {
+    let changes = rollout_file_changes(&item["changes"]);
+    let Some((path, op)) = changes.first() else { return generic_events(item) };
+    let id = item_id(item);
+    vec![change_tool_use(path, op, id.clone()), with_id(json!({"type":"tool_result","isError":status_is_error(&item["status"])}), id)]
+}
+
+/// Everything the mapping does not know, shown rather than silently dropped.
+fn generic_events(item: &Value) -> Vec<Value> {
+    let mut rest = item.as_object().cloned().unwrap_or_default();
+    rest.shift_remove("result");
+    vec![with_id(json!({"type":"tool_use","tool":js_string(&item["type"], "tool"),"input":Value::Object(rest)}), item_id(item))]
+}
+
+/// `String(v ?? fallback)`.
+fn js_string(v: &Value, fallback: &str) -> String {
+    match v {
+        Value::Null => fallback.to_owned(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// An agent message that asks the user something (`codexAsyncQuestionEvent`).
+fn async_question(item: &Value) -> Option<Value> {
+    let id = item["id"].as_str()?;
+    let questions: Vec<&Value> = item["questions"]
+        .as_array()?
+        .iter()
+        .filter(|q| q.is_object() && q["question"].as_str().or_else(|| q["title"].as_str()).is_some_and(|t| !js_trim(t).is_empty()))
+        .collect();
+    (!questions.is_empty()).then(|| json!({"type":"tool_use","tool":"RequestUserInput","toolUseId":id,"input":{"questions":questions}}))
+}
+
+fn map_item(item: &Value) -> Mapped {
+    if !item.is_object() {
+        return Mapped::Ignore;
+    }
+    let kind = item["type"].as_str().unwrap_or("");
+    if matches!(kind, "Reasoning" | "DeveloperMessage") {
+        return Mapped::Ignore;
+    }
+    if matches!(kind, "SubAgentActivity" | "subAgentActivity") {
+        let named = |a: &str, b: &str| item[a].as_str().filter(|s| !s.is_empty()).or_else(|| item[b].as_str().filter(|s| !s.is_empty())).map(str::to_owned);
+        if let Some(thread_id) = named("agent_thread_id", "agentThreadId") {
+            let path = named("agent_path", "agentPath").unwrap_or_else(|| "subagent".into());
+            let k = item["kind"].as_str().unwrap_or("");
+            return Mapped::Subagent { thread_id, path, done: k == "completed" || k == "failed" };
+        }
+    }
+    match kind {
+        "UserMessage" => {
+            let mut text = strip_shared_context(&text_from(&item["content"]));
+            // Native attachments have no text marker: their paths are kept so a reader sees an image-only message.
+            let mut paths: Vec<String> = vec![];
+            for part in item["content"].as_array().into_iter().flatten() {
+                if !matches!(part["type"].as_str(), Some("local_image" | "localImage")) {
+                    continue;
+                }
+                let Some(path) = plain_codex_path(&part["path"]) else { continue };
+                if !text.contains(&format!(": {path}]")) && !text.contains(&format!("\n{path}\n")) && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            if !paths.is_empty() {
+                let marks = paths.iter().map(|p| format!("[Attached image (contents included in this message): {p}]")).collect::<Vec<_>>().join("\n\n");
+                text = if text.is_empty() { marks } else { format!("{marks}\n\n{text}") };
+            }
+            if text.is_empty() { Mapped::Ignore } else { Mapped::User(text) }
+        }
+        "AgentMessage" => {
+            if let Some(question) = async_question(item) {
+                return Mapped::Events(vec![question]);
+            }
+            let text = text_from(&item["content"]);
+            if text.is_empty() { Mapped::Ignore } else { Mapped::Assistant(text) }
+        }
+        "CommandExecution" => Mapped::Events(command_events(item)),
+        "ImageView" => {
+            let path = plain_codex_path(&item["path"]);
+            let id = item_id(item);
+            Mapped::Events(vec![
+                with_id(json!({"type":"tool_use","tool":"Read","input":{"file_path":path}}), id.clone()),
+                with_id(json!({"type":"tool_result","isError":false}), id),
+            ])
+        }
+        "FileChange" => Mapped::Events(file_change_events(item)),
+        "Extension" if item["kind"].as_str().is_some_and(|k| k.starts_with("image_gen")) => Mapped::Events(image_generation_events(item)),
+        _ => Mapped::Events(generic_events(item)),
+    }
+}
+
+/// The text of a user message record's payload, or `None` when the record is not one.
+fn user_text(p: &Value) -> Option<String> {
+    match p["type"].as_str()? {
+        "user_message" => p["message"].as_str().map(str::to_owned),
+        "item_completed" if p["item"]["type"] == "UserMessage" => match map_item(&p["item"]) {
+            Mapped::User(text) => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An answer, exactly as the history parser counts one.
+fn is_answer(p: &Value) -> bool {
+    match p["type"].as_str() {
+        Some("agent_message") => p["message"].is_string(),
+        Some("item_completed") => p["item"]["type"] == "AgentMessage" && matches!(map_item(&p["item"]), Mapped::Assistant(_)),
+        _ => false,
+    }
+}
+
+// ---- the scan
+
+struct Info {
+    raw: String,
+    start: u64,
+    end: Option<u64>,
+    started_at: String,
+    prompt: Option<String>,
+    messages: usize,
+    closed: bool,
+    compacted: bool,
+}
+
+#[derive(Default)]
+struct State {
+    tracker: Tracker,
+    info: HashMap<String, Info>,
+    /// Raw ids in the order their turn was entered.
+    entered: Vec<String>,
+    rolled_back: HashSet<String>,
+    /// Non-empty complete lines seen: what an implicit turn id is numbered by.
+    line_no: usize,
+    /// The turn whose range is still open.
+    open_raw: Option<String>,
+}
+
+impl State {
+    /// Note a turn the tracker just put a record in; a new one starts its range on this line.
+    fn enter(&mut self, raw: &str, start: u64, at: &str) -> &mut Info {
+        if !self.info.contains_key(raw) {
+            if let Some(previous) = self.open_raw.as_ref().and_then(|r| self.info.get_mut(r)) {
+                if previous.end.is_none() {
+                    previous.end = Some(start);
+                }
+            }
+            self.info.insert(raw.to_owned(), Info { raw: raw.to_owned(), start, end: None, started_at: at.to_owned(), prompt: None, messages: 0, closed: false, compacted: false });
+            self.entered.push(raw.to_owned());
+            self.open_raw = Some(raw.to_owned());
+        }
+        self.info.get_mut(raw).unwrap()
+    }
+
+    fn record(&mut self, rec: &Value, start: u64, line_no: usize) {
+        let at = rec["timestamp"].as_str().unwrap_or("");
+        if rec["type"] == "compacted" {
+            let raw = self.tracker.compacted(line_no);
+            self.enter(&raw, start, at).compacted = true;
+            return;
+        }
+        if rec["type"] != "event_msg" {
+            return;
+        }
+        let p = &rec["payload"];
+        let kind = p["type"].as_str().unwrap_or("");
+        if kind == "task_started" && p["turn_id"].is_string() {
+            let raw = p["turn_id"].as_str().unwrap();
+            self.tracker.task_started(raw);
+            self.enter(raw, start, at);
+        } else if kind == "task_complete" || kind == "turn_aborted" {
+            if let Some(raw) = self.tracker.current_id().map(str::to_owned) {
+                if p["turn_id"].as_str().is_none_or(|t| t == raw) {
+                    if let Some(info) = self.info.get_mut(&raw) {
+                        info.closed = true;
+                    }
+                }
+            }
+            self.tracker.task_ended(p["turn_id"].as_str());
+        } else if kind == "thread_rolled_back" {
+            if let Some(open) = self.open_raw.as_ref().and_then(|r| self.info.get_mut(r)) {
+                if open.end.is_none() {
+                    open.end = Some(start);
+                }
+            }
+            self.open_raw = None;
+            let n = p["num_turns"].as_f64().map(|n| n as i64).unwrap_or(0);
+            for raw in self.tracker.rollback(n) {
+                self.rolled_back.insert(raw);
+            }
+        } else if let Some(text) = user_text(p) {
+            let raw = self.tracker.user_message(line_no);
+            let info = self.enter(&raw, start, at);
+            info.messages += 1;
+            let prompt = if info.prompt.is_none() { prompt_text_of(&text) } else { None };
+            if let Some(prompt) = prompt {
+                info.prompt = Some(first_line(&prompt, 200));
+                if !at.is_empty() {
+                    info.started_at = at.to_owned();
+                }
+            }
+        } else if is_answer(p) {
+            let raw = self.tracker.item(line_no);
+            self.enter(&raw, start, at).messages += 1;
+        }
+    }
+}
+
+/// The records whose line the scan need not parse at all.
+fn skipped(line: &str) -> bool {
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^\{"timestamp":"[^"]*","type":"([a-z_]+)""#).unwrap());
+    let head: String = line.chars().take(120).collect();
+    HEAD.captures(&head).is_some_and(|c| matches!(&c[1], "response_item" | "turn_context" | "session_meta" | "world_state"))
+}
+
+/// A rollout scanned into turns, as a `View` readers check ranges against.
+pub(crate) fn scan(path: &Path) -> std::io::Result<View> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let mut stamp = Stamp { size: meta.len(), modified: meta.modified().ok(), fingerprint: String::new() };
+    let mut reader = BufReader::new(file);
+    let mut state = State::default();
+    let mut offset = 0u64;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let start = offset;
+        if reader.read_until(b'\n', &mut buf)? == 0 || buf.last() != Some(&b'\n') {
+            break;
+        }
+        offset += buf.len() as u64;
+        buf.pop();
+        let text = String::from_utf8_lossy(&buf);
+        if js_trim(&text).is_empty() {
+            continue;
+        }
+        let line_no = state.line_no;
+        state.line_no += 1;
+        if skipped(&text) {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<Value>(&text) {
+            if rec.is_object() {
+                state.record(&rec, start, line_no);
+            }
+        }
+    }
+    stamp.fingerprint = fingerprint_at(path, offset).unwrap_or_default();
+    Ok(into_view(state, offset, stamp))
+}
+
+/// The visible turns of a scan: turns with a prompt, each owning the prompt-less ones after it (`codexTurnView`).
+fn into_view(state: State, indexed_to: u64, file: Stamp) -> View {
+    let mut turns: Vec<ViewTurn> = vec![];
+    for raw in &state.tracker.turns {
+        let Some(info) = state.info.get(raw) else { continue };
+        let range = (info.start, info.end);
+        if let Some(prompt) = &info.prompt {
+            turns.push(ViewTurn { id: raw.clone(), anchor: raw.clone(), started_at: info.started_at.clone(), prompt: prompt.clone(), messages: info.messages, closed: info.closed, ranges: vec![range] });
+        } else if let Some(owner) = turns.last_mut() {
+            owner.ranges.push(range);
+            owner.messages += info.messages;
+            owner.closed = info.closed;
+        }
+    }
+    let starts = state.info.values().map(|i| (i.start, (i.raw.clone(), i.prompt.clone()))).collect();
+    View { provider: "codex", turns, rolled_back: state.rolled_back, indexed_to, file, starts, summaries: HashSet::new() }
+}
+
+// ---- the boundary check
+
+/// Whether `line`, the one at a recorded offset, is still the record the index saw begin there (`lineOpensBoundary`, Codex): a named
+/// turn opens on its `task_started`; an implicit one is recognised by content — the user message whose prompt is its label, or a
+/// compaction; a prompt-less implicit turn (only ever a range's far end) opened on whatever the tracker counted first.
+pub(crate) fn opens(line: &str, boundary: Option<Boundary>) -> bool {
+    let Some(boundary) = boundary else { return false };
+    let Ok(rec) = serde_json::from_str::<Value>(line) else { return false };
+    if !rec.is_object() {
+        return false;
+    }
+    let p = &rec["payload"];
+    let Boundary::Turn { anchor, prompt } = boundary else {
+        return rec["type"] == "event_msg" && p["type"] == "thread_rolled_back";
+    };
+    if !anchor.starts_with("u:L") {
+        return rec["type"] == "event_msg" && p["type"] == "task_started" && p["turn_id"] == anchor;
+    }
+    if rec["type"] == "compacted" {
+        return true;
+    }
+    if rec["type"] != "event_msg" {
+        return false;
+    }
+    let text = user_text(p);
+    let Some(prompt) = prompt else { return text.is_some() || is_answer(p) };
+    let Some(text) = text else { return false };
+    prompt_text_of(&text).is_some_and(|t| first_line(&t, 200) == prompt)
+}
+
+// ---- the rollout as messages
+
+fn safe_args(raw: &Value) -> Value {
+    match raw {
+        Value::Object(_) => raw.clone(),
+        Value::String(s) => serde_json::from_str::<Value>(s).ok().filter(Value::is_object).unwrap_or_else(|| json!({})),
+        _ => json!({}),
+    }
+}
+
+fn call_id(p: &Value) -> Value {
+    p["call_id"].as_str().map(|s| json!(s)).unwrap_or(Value::Null)
+}
+
+/// A rollout `function_call` (Responses format) → a tool_use.
+fn fn_call_to_tool_use(p: &Value) -> Value {
+    let args = safe_args(&p["arguments"]);
+    let command = args["command"].as_str().unwrap_or("");
+    if p["name"] == "shell_command" || !command.is_empty() {
+        static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)powershell|pwsh").unwrap());
+        let tool = if RE.is_match(command) { "PowerShell" } else { "Bash" };
+        return with_id(json!({"type":"tool_use","tool":tool,"input":{"command":command,"cwd":args["workdir"]}}), call_id(p));
+    }
+    with_id(json!({"type":"tool_use","tool":js_string(&p["name"], "tool"),"input":args}), call_id(p))
+}
+
+/// The first change of an `apply_patch` input: its path and whether it adds the file.
+fn first_patch_change(input: &str) -> Option<(String, bool)> {
+    for line in input.split('\n') {
+        let (rest, add) = if let Some(r) = line.strip_prefix("*** Add File: ") {
+            (r, true)
+        } else if let Some(r) = line.strip_prefix("*** Update File: ").or_else(|| line.strip_prefix("*** Delete File: ")) {
+            (r, false)
+        } else {
+            continue;
+        };
+        let path = js_trim(rest);
+        if !path.is_empty() {
+            return Some((path.to_owned(), add));
+        }
+    }
+    None
+}
+
+/// A rollout `custom_tool_call` (apply_patch and other custom tools) → a tool_use.
+fn custom_tool_call_to_tool_use(p: &Value) -> Value {
+    if p["name"] == "apply_patch" {
+        if let Some((path, add)) = p["input"].as_str().and_then(first_patch_change) {
+            return change_tool_use(&path, if add { "add" } else { "update" }, call_id(p));
+        }
+    }
+    let input = if p["input"].is_null() { json!({}) } else { p["input"].clone() };
+    with_id(json!({"type":"tool_use","tool":js_string(&p["name"], "tool"),"input":input}), call_id(p))
+}
+
+/// An unknown `*_call` record → a visible tool_use (never dropped).
+fn generic_call_to_tool_use(p: &Value) -> Value {
+    let tool = if !p["name"].is_null() { js_string(&p["name"], "tool") } else { js_string(&p["type"], "tool") };
+    let input = if p["input"].is_null() { safe_args(&p["arguments"]) } else { p["input"].clone() };
+    with_id(json!({"type":"tool_use","tool":tool,"input":input}), call_id(p))
+}
+
+/// A rollout `function_call_output` / `custom_tool_call_output` → a tool_result.
+fn fn_output_to_tool_result(p: &Value) -> Value {
+    let output = match &p["output"] {
+        Value::String(s) => s.clone(),
+        Value::Null => "\"\"".into(),
+        other => other.to_string(),
+    };
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)exit code:\s*(\d+)").unwrap());
+    let failed = RE.captures(&output).is_some_and(|m| &m[1] != "0");
+    with_id(json!({"type":"tool_result","isError":failed}), call_id(p))
+}
+
+const COMPACTED_MARKER: &str = "(context compacted here)";
+
+struct Parser {
+    messages: Vec<Value>,
+    tracker: Tracker,
+    pending: Vec<Value>,
+}
+
+impl Parser {
+    fn flush_assistant(&mut self, content: &str) {
+        if content.is_empty() && self.pending.is_empty() {
+            return;
+        }
+        let mut msg = json!({"role":"assistant","content":content});
+        if !self.pending.is_empty() {
+            let mut events = std::mem::take(&mut self.pending);
+            if !content.is_empty() {
+                events.push(json!({"type":"text","content":content}));
+            }
+            msg["events"] = Value::Array(events);
+        }
+        if let Some(turn) = self.tracker.latest_id() {
+            msg["turnId"] = json!(turn);
+        }
+        self.pending.clear();
+        self.messages.push(msg);
+    }
+
+    fn push_user(&mut self, text: &str, line_no: usize) {
+        if !self.pending.is_empty() {
+            self.flush_assistant("");
+        }
+        let turn = self.tracker.user_message(line_no);
+        self.messages.push(json!({"role":"user","content":strip_shared_context(text),"turnId":turn}));
+    }
+}
+
+/// A rollout's complete lines → the messages a reader renders, the whole thread rather than the resumable conversation: a compaction
+/// leaves one marker where it happened (`parseRolloutJsonl` with `full`, then `collapseCompactions`). Subagent transcripts are not
+/// loaded, so a spawned agent is a card with no children. Output text is not kept: a reader shows only what each call was and whether
+/// it failed.
+pub(crate) fn rollout_messages(lines: &[String]) -> Vec<Value> {
+    let lines: Vec<&String> = lines.iter().filter(|l| !js_trim(l).is_empty()).collect();
+    let has_item_events = lines.iter().any(|l| l.contains("\"item_completed\""));
+    let mut parser = Parser { messages: vec![], tracker: Tracker::default(), pending: vec![] };
+    for (line_no, line) in lines.iter().enumerate() {
+        let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+        let p = &rec["payload"];
+        match rec["type"].as_str() {
+            Some("event_msg") => match p["type"].as_str() {
+                Some("task_started") if p["turn_id"].is_string() => {
+                    if !parser.pending.is_empty() {
+                        parser.flush_assistant("");
+                    }
+                    parser.tracker.task_started(p["turn_id"].as_str().unwrap());
+                }
+                Some("task_complete" | "turn_aborted") => parser.tracker.task_ended(p["turn_id"].as_str()),
+                Some("user_message") if p["message"].is_string() => parser.push_user(p["message"].as_str().unwrap(), line_no),
+                Some("agent_message") if p["message"].is_string() => {
+                    parser.tracker.item(line_no);
+                    parser.flush_assistant(p["message"].as_str().unwrap());
+                }
+                Some("item_completed") => match map_item(&p["item"]) {
+                    Mapped::User(text) => parser.push_user(&text, line_no),
+                    Mapped::Assistant(text) => {
+                        parser.tracker.item(line_no);
+                        parser.flush_assistant(&text);
+                    }
+                    Mapped::Events(events) => parser.pending.extend(events),
+                    Mapped::Subagent { thread_id, path, done } => {
+                        let id = format!("subagent-{thread_id}");
+                        parser.pending.push(if done {
+                            json!({"type":"tool_result","output":format!("{path} finished"),"toolUseId":id})
+                        } else {
+                            json!({"type":"tool_use","tool":"Agent","input":{"description":path},"toolUseId":id})
+                        });
+                    }
+                    Mapped::Ignore => {}
+                },
+                Some("thread_rolled_back") => {
+                    let n = p["num_turns"].as_f64().map(|n| n as i64).unwrap_or(0);
+                    if n > 0 {
+                        parser.pending.clear();
+                        let removed: HashSet<String> = parser.tracker.rollback(n).into_iter().collect();
+                        parser.messages.retain(|m| m["turnId"].as_str().is_none_or(|t| !removed.contains(t)));
+                    }
+                }
+                _ => {}
+            },
+            Some("response_item") => {
+                if has_item_events {
+                    continue;
+                }
+                let kind = p["type"].as_str().unwrap_or("");
+                let event = match kind {
+                    "function_call" => fn_call_to_tool_use(p),
+                    "function_call_output" | "custom_tool_call_output" => fn_output_to_tool_result(p),
+                    "custom_tool_call" => custom_tool_call_to_tool_use(p),
+                    k if k.ends_with("_call_output") => fn_output_to_tool_result(p),
+                    k if k.ends_with("_call") => generic_call_to_tool_use(p),
+                    _ => continue,
+                };
+                parser.pending.push(event);
+            }
+            Some("compacted") => {
+                parser.tracker.compacted(line_no);
+                if !parser.pending.is_empty() {
+                    parser.flush_assistant("");
+                }
+                let last_is_marker = parser.messages.last().is_some_and(|m| m["synthetic"] == true && m["content"] == COMPACTED_MARKER);
+                if !last_is_marker {
+                    parser.messages.push(json!({"role":"system","content":COMPACTED_MARKER,"synthetic":true}));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !parser.pending.is_empty() {
+        parser.flush_assistant("");
+    }
+    parser.messages
+}
+
+// ---- which rollout a session is
+
+fn header_of(path: &Path) -> Option<Value> {
+    let mut reader = BufReader::new(std::io::Read::take(File::open(path).ok()?, 2 * 1024 * 1024));
+    let mut line = String::new();
+    for _ in 0..8 {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 || !line.ends_with('\n') {
+            return None;
+        }
+        if let Ok(rec) = serde_json::from_str::<Value>(&line) {
+            if rec["type"] == "session_meta" {
+                return Some(rec["payload"].clone());
+            }
+        }
+    }
+    None
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    a.parse::<PathBuf>().ok().zip(b.parse::<PathBuf>().ok()).is_some_and(|(a, b)| a.components().eq(b.components()))
+}
+
+/// The rollouts of one thread under `root`, named for it.
+fn named_rollouts(root: &Path, thread_id: &str) -> Vec<PathBuf> {
+    let suffix = format!("-{thread_id}.jsonl");
+    let mut found: Vec<PathBuf> = ignore::WalkBuilder::new(root)
+        .standard_filters(false)
+        .follow_links(false)
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.file_name().to_str().is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix)))
+        .map(|e| e.into_path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Where a thread's rollout is for a chat in `project_path`: in an account home's sessions first, then the default sessions folder,
+/// and only a rollout whose own `session_meta` records that folder as its `cwd` — one for another project is never returned.
+pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, project_path: &str, thread_id: &str) -> Option<PathBuf> {
+    if uuid::Uuid::parse_str(thread_id).is_err() {
+        return None;
+    }
+    let mut roots: Vec<PathBuf> = vec![];
+    if let Ok(entries) = std::fs::read_dir(ppm_home.join("codex-accounts")) {
+        let mut homes: Vec<PathBuf> = entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path().join("sessions")).collect();
+        homes.sort();
+        roots.extend(homes);
+    }
+    roots.extend(default_root);
+    for root in roots {
+        for file in named_rollouts(&root, thread_id) {
+            if header_of(&file).and_then(|h| h["cwd"].as_str().map(str::to_owned)).is_some_and(|cwd| same_dir(&cwd, project_path)) {
+                return Some(file);
+            }
+        }
+    }
+    None
+}
+
+/// The thread's turns as a reader sees them, read from the start (convenience for tests and the tools).
+pub(crate) fn scan_rollout(path: &Path) -> std::io::Result<View> {
+    let _ = turns::MAX_TURN_READ_BYTES;
+    scan(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(kind: &str, payload: Value) -> String {
+        json!({"timestamp":"2026-12-01T10:00:00.000Z","type":kind,"payload":payload}).to_string()
+    }
+
+    fn write(name: &str, lines: &[String]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tt-codex-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        path
+    }
+
+    fn started(id: &str) -> String {
+        rec("event_msg", json!({"type":"task_started","turn_id":id}))
+    }
+    fn said(text: &str) -> String {
+        rec("event_msg", json!({"type":"user_message","message":text}))
+    }
+    fn answered(text: &str) -> String {
+        rec("event_msg", json!({"type":"agent_message","message":text}))
+    }
+    fn done(id: &str) -> String {
+        rec("event_msg", json!({"type":"task_complete","turn_id":id}))
+    }
+
+    #[test]
+    fn a_steered_message_stays_in_its_turn_and_a_rollback_removes_whole_turns() {
+        let path = write(
+            "tracker",
+            &[started("turn-00000001"), said("first"), answered("a1"), said("steer"), done("turn-00000001"), started("turn-00000002"), said("second"), answered("a2"), done("turn-00000002"), rec("event_msg", json!({"type":"thread_rolled_back","num_turns":1}))],
+        );
+        let view = scan(&path).unwrap();
+        assert_eq!(view.turns.len(), 1);
+        assert_eq!(view.turns[0].id, "turn-00000001");
+        assert_eq!(view.turns[0].messages, 3);
+        assert!(view.rolled_back.contains("turn-00000002"));
+        assert!(view.turns[0].closed);
+    }
+
+    #[test]
+    fn a_turn_with_no_prompt_belongs_to_the_one_before_it() {
+        let path = write("compact", &[started("turn-00000001"), said("hello"), answered("hi"), done("turn-00000001"), started("turn-00000002"), rec("compacted", json!({"message":"s"})), done("turn-00000002")]);
+        let view = scan(&path).unwrap();
+        assert_eq!(view.turns.len(), 1);
+        assert_eq!(view.turns[0].ranges.len(), 2);
+    }
+
+    #[test]
+    fn a_rollout_without_turn_ids_numbers_its_turns_by_line() {
+        let path = write("implicit", &[said("one"), answered("a"), said("two"), answered("b")]);
+        let view = scan(&path).unwrap();
+        assert_eq!(view.turns.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["u:L0000000", "u:L0000002"]);
+        let opens_second = opens(&said("two"), view.boundary_at(view.starts.iter().find(|(_, (a, _))| a == "u:L0000002").map(|(o, _)| *o).unwrap()));
+        assert!(opens_second);
+        // The same line with another prompt is not the record that opened the turn.
+        assert!(!opens(&said("other"), Some(Boundary::Turn { anchor: "u:L0000002", prompt: Some("two") })));
+    }
+
+    #[test]
+    fn a_line_opens_a_named_turn_only_by_its_task_started_and_a_rollback_by_its_record() {
+        assert!(opens(&started("turn-00000001"), Some(Boundary::Turn { anchor: "turn-00000001", prompt: Some("x") })));
+        assert!(!opens(&started("turn-00000002"), Some(Boundary::Turn { anchor: "turn-00000001", prompt: Some("x") })));
+        assert!(opens(&rec("event_msg", json!({"type":"thread_rolled_back","num_turns":1})), Some(Boundary::Rollback)));
+        assert!(!opens(&said("x"), Some(Boundary::Rollback)));
+        assert!(!opens(&said("x"), None));
+    }
+
+    #[test]
+    fn item_events_replace_the_raw_exchange_and_each_call_is_one_event() {
+        let lines = vec![
+            said("run it"),
+            rec("event_msg", json!({"type":"item_completed","item":{"type":"CommandExecution","id":"c1","command":["bash","-lc","ls"],"parsed_cmd":[{"cmd":"ls -la"}],"exit_code":2,"cwd":"/tmp"}})),
+            rec("response_item", json!({"type":"function_call","name":"shell_command","arguments":"{\"command\":\"duplicate\"}","call_id":"c1"})),
+            answered("done"),
+        ];
+        let out = rollout_messages(&lines);
+        assert_eq!(out.len(), 2);
+        let events = out[1]["events"].as_array().unwrap();
+        assert_eq!(events[0]["input"]["command"], "ls -la");
+        assert_eq!(events[1]["isError"], true);
+        assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn without_item_events_the_raw_calls_are_read_and_a_compaction_is_one_marker() {
+        let lines = vec![
+            said("go"),
+            rec("response_item", json!({"type":"function_call","name":"shell_command","arguments":"{\"command\":\"pwsh -c x\"}","call_id":"c1"})),
+            rec("response_item", json!({"type":"function_call_output","call_id":"c1","output":"Exit code: 1"})),
+            rec("compacted", json!({"message":"m"})),
+            rec("compacted", json!({"message":"m"})),
+            answered("fin"),
+        ];
+        let out = rollout_messages(&lines);
+        assert_eq!(out[1]["events"][0]["tool"], "PowerShell");
+        assert_eq!(out[1]["events"][1]["isError"], true);
+        assert_eq!(out.iter().filter(|m| m["synthetic"] == true).count(), 1);
+    }
+}

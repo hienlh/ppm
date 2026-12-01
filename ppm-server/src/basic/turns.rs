@@ -362,12 +362,12 @@ pub(crate) fn fingerprint_at(path: &std::path::Path, offset: u64) -> std::io::Re
 }
 
 /// Whether the transcript is still the one the scan read: unchanged, or only appended to.
-pub(crate) fn unchanged(path: &std::path::Path, scan: &Scan) -> bool {
+pub(crate) fn unchanged(path: &std::path::Path, file: &Stamp, indexed_to: u64) -> bool {
     let Ok(now) = std::fs::metadata(path) else { return false };
-    if now.len() == scan.file.size && now.modified().ok() == scan.file.modified {
+    if now.len() == file.size && now.modified().ok() == file.modified {
         return true;
     }
-    now.len() >= scan.indexed_to && fingerprint_at(path, scan.indexed_to).is_ok_and(|f| f == scan.file.fingerprint)
+    now.len() >= indexed_to && fingerprint_at(path, indexed_to).is_ok_and(|f| f == file.fingerprint)
 }
 
 fn turn_id_ok(id: &str) -> bool {
