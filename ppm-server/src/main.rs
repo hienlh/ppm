@@ -262,6 +262,14 @@ async fn run() -> storage::Result<()> {
         port,
     });
     let state=(*root).clone();
+    let _assistant_perm_sub = {
+        let s = state.clone();
+        state.assistant_saves.subscribe(move |before, after| {
+            if assistant::save_listeners::startup_permissions_changed(before, after) {
+                s.chats.on_assistant_permissions_changed(&s);
+            }
+        })
+    };
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let protected = Router::new()
         .merge(network::routes())

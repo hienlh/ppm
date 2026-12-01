@@ -225,7 +225,7 @@ pub fn record_server_event(
     let provider = provider_id.map(str::to_owned);
     let kind = kind.to_owned();
     let ts = now_ms();
-    let _ = tokio::task::spawn_blocking(move || {
+    let write = move || {
         let Ok(mut db) = open(&home) else { return };
         let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else { return };
         let trace_id: String = tx
@@ -237,7 +237,12 @@ pub fn record_server_event(
             params![trace_id, turn, ts, source, origin, provider, kind, payload_json],
         );
         let _ = tx.commit();
-    });
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let _ = handle.spawn_blocking(write);
+    } else {
+        write();
+    }
 }
 
 // ---- rate limit: a fixed window per device id, never per address

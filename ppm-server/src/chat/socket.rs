@@ -183,6 +183,131 @@ impl Chats {
         if let Some(error)=state["lastError"].as_str(){result["lastError"]=json!(error);}
         result
     }
+    /// Marks every open Assistant session for an `assistant_permissions` restart at its first idle point,
+    /// mirroring `onAssistantSettingsSaved` / `restartForBindingIfIdle` in `ws/chat.ts`. Ordinary chats are untouched.
+    pub(crate) fn on_assistant_permissions_changed(&self, server: &Server) {
+        let targets: Vec<(String, Handle)> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, h)| {
+                k.strip_prefix("__assistant__/")
+                    .map(|id| (id.to_owned(), h.clone()))
+            })
+            .collect();
+        for (id, handle) in targets {
+            let aborted = {
+                let state = handle.state.lock().unwrap();
+                let mut preview = handle.preview.lock().unwrap();
+                preview.binding_restart_pending = true;
+                preview.restart_why = Some("assistant_permissions".into());
+                consume_idle_restart(&state, &mut preview, handle.provider.as_str(), &id)
+            };
+            if let Some((trace_id, provider_id, reason)) = aborted {
+                crate::session_trace::record_server_event(
+                    server,
+                    &trace_id,
+                    None,
+                    "server",
+                    "ws",
+                    Some(provider_id),
+                    "turn_aborted",
+                    &json!({"type": "turn_aborted", "reason": reason}),
+                );
+            }
+        }
+    }
+    /// Completes a deferred restart once `project/id` is idle with no pending approval or queued messages.
+    pub(crate) fn restart_if_idle(&self, server: &Server, project: &str, id: &str) {
+        let Some(handle) = self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else {
+            return;
+        };
+        let aborted = {
+            let state = handle.state.lock().unwrap();
+            let mut preview = handle.preview.lock().unwrap();
+            consume_idle_restart(&state, &mut preview, handle.provider.as_str(), id)
+        };
+        if let Some((trace_id, provider_id, reason)) = aborted {
+            crate::session_trace::record_server_event(
+                server,
+                &trace_id,
+                None,
+                "server",
+                "ws",
+                Some(provider_id),
+                "turn_aborted",
+                &json!({"type": "turn_aborted", "reason": reason}),
+            );
+        }
+    }
+}
+
+/// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
+fn task_status(frame: &Value) -> Option<&str> {
+    frame["status"]
+        .as_str()
+        .or_else(|| frame["patch"]["status"].as_str())
+}
+
+/// Terminal background task statuses matching `TERMINAL_TASK_STATUSES` in `chat-background-tasks.ts`.
+fn is_terminal_task_status(status: Option<&str>) -> bool {
+    matches!(status, Some("completed" | "failed" | "stopped" | "killed"))
+}
+
+/// Folds one `task_started` / `task_updated` / `task_notification` event into a tracked task set,
+/// matching `noteTaskEvent` in `chat-background-tasks.ts`: terminal statuses remove the id; non-terminal
+/// statuses add only on `task_started` and preserve tracked tasks on `task_updated` / `task_notification`.
+fn note_task_event(
+    running: &mut std::collections::HashSet<String>,
+    subtype: &str,
+    task_id: Option<&str>,
+    status: Option<&str>,
+) -> bool {
+    let Some(id) = task_id.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if is_terminal_task_status(status) {
+        return running.remove(id);
+    }
+    if subtype != "task_started" {
+        return false;
+    }
+    running.insert(id.to_owned())
+}
+
+fn consume_idle_restart(
+    state: &Value,
+    preview: &mut Preview,
+    provider_id: &'static str,
+    session_id: &str,
+) -> Option<(String, &'static str, String)> {
+    if !preview.binding_restart_pending {
+        return None;
+    }
+    let busy = state["phase"] != "idle"
+        || !state["pendingApproval"].is_null()
+        || state["queue"].as_array().is_some_and(|q| !q.is_empty())
+        || !preview.running_tasks.is_empty()
+        || preview.background_followup_active;
+    if busy {
+        return None;
+    }
+    preview.binding_restart_pending = false;
+    let reason = preview
+        .restart_why
+        .take()
+        .unwrap_or_else(|| "extension_binding".into());
+    if !preview.warm {
+        return None;
+    }
+    preview.warm = false;
+    preview.teardown_reason = Some(reason.clone());
+    let trace_id = preview
+        .canonical
+        .clone()
+        .unwrap_or_else(|| session_id.to_owned());
+    Some((trace_id, provider_id, reason))
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Offer {
@@ -204,6 +329,18 @@ struct Preview {
     space: bool,
     /// Who opened the running turn, as the server saw its first message (`None` between turns).
     origin: Option<crate::assistant::full_mode::TurnOrigin>,
+    /// Whether this session has completed a turn and holds warm state (mirrors TS `hasStreamingSession`).
+    warm: bool,
+    /// Deferred subprocess restart waiting for the session's next idle moment.
+    binding_restart_pending: bool,
+    /// Why a pending restart was requested (e.g. `"assistant_permissions"`).
+    restart_why: Option<String>,
+    /// Why the session was last torn down; reported once as `coldReason` on the next turn's usage.
+    teardown_reason: Option<String>,
+    /// SDK background task ids currently running in the live CLI subprocess (mirrors TS `runningTaskIds`).
+    running_tasks: std::collections::HashSet<String>,
+    /// Set once a background task notification arrives after `done` until the follow-up turn ends.
+    background_followup_active: bool,
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -253,6 +390,95 @@ async fn a_wake_yields_to_user_commands_and_is_refused_during_their_turn() {
         ok = result => assert!(!ok.unwrap()),
         _ = &mut busy => panic!("the busy provider received a wake"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_busy() {
+    let idle = json!({"phase":"idle","pendingApproval":null,"queue":[]});
+    let thinking = json!({"phase":"thinking","pendingApproval":null,"queue":[]});
+    let waiting_card = json!({"phase":"idle","pendingApproval":{"requestId":"r1"},"queue":[]});
+
+    // Cold (never ran a turn): no restart reason or abort recorded.
+    let mut cold = Preview::default();
+    cold.binding_restart_pending = true;
+    cold.restart_why = Some("assistant_permissions".into());
+    assert_eq!(consume_idle_restart(&idle, &mut cold, "claude", "s-cold"), None);
+    assert!(!cold.binding_restart_pending);
+    assert_eq!(cold.teardown_reason, None);
+
+    // Idle & warm: restarts at once with reason `assistant_permissions` and consumes warm flag.
+    let mut warm_idle = Preview { warm: true, ..Default::default() };
+    warm_idle.binding_restart_pending = true;
+    warm_idle.restart_why = Some("assistant_permissions".into());
+    assert_eq!(
+        consume_idle_restart(&idle, &mut warm_idle, "claude", "s-idle"),
+        Some(("s-idle".into(), "claude", "assistant_permissions".into()))
+    );
+    assert!(!warm_idle.warm);
+    assert!(!warm_idle.binding_restart_pending);
+    assert_eq!(warm_idle.teardown_reason.as_deref(), Some("assistant_permissions"));
+
+    // Busy (mid-turn or pending card): deferred until idle with no pending card.
+    let mut busy = Preview { warm: true, ..Default::default() };
+    busy.binding_restart_pending = true;
+    busy.restart_why = Some("assistant_permissions".into());
+    assert_eq!(consume_idle_restart(&thinking, &mut busy, "claude", "s-busy"), None);
+    assert!(busy.binding_restart_pending);
+    assert_eq!(busy.teardown_reason, None);
+    assert_eq!(consume_idle_restart(&waiting_card, &mut busy, "claude", "s-busy"), None);
+    assert!(busy.binding_restart_pending);
+    assert_eq!(
+        consume_idle_restart(&idle, &mut busy, "claude", "s-busy"),
+        Some(("s-busy".into(), "claude", "assistant_permissions".into()))
+    );
+    assert_eq!(busy.teardown_reason.as_deref(), Some("assistant_permissions"));
+
+    // Background task outstanding after `done` (phase == "idle"): neither a first cold turn nor an
+    // already-warm session may consume or drop the pending restart until background work completes.
+    for (label, initial_warm) in [("bg-cold", false), ("bg-warm", true)] {
+        let mut bg = Preview { warm: initial_warm, ..Default::default() };
+        bg.running_tasks.insert("task-1".into());
+        bg.binding_restart_pending = true;
+        bg.restart_why = Some("assistant_permissions".into());
+        assert_eq!(consume_idle_restart(&idle, &mut bg, "claude", label), None);
+        assert!(bg.binding_restart_pending, "{label}: pending restart was dropped while task ran");
+        assert_eq!(bg.teardown_reason, None);
+        // Task notification transitions to follow-up turn before result arrives: still deferred.
+        bg.running_tasks.remove("task-1");
+        bg.background_followup_active = true;
+        assert_eq!(consume_idle_restart(&idle, &mut bg, "claude", label), None);
+        assert!(bg.binding_restart_pending);
+        // Follow-up turn ends: warm = true, followup_active = false -> exactly one restart.
+        bg.background_followup_active = false;
+        bg.warm = true;
+        assert_eq!(
+            consume_idle_restart(&idle, &mut bg, "claude", label),
+            Some((label.into(), "claude", "assistant_permissions".into()))
+        );
+        assert!(!bg.binding_restart_pending);
+        assert_eq!(bg.teardown_reason.as_deref(), Some("assistant_permissions"));
+        // Calling again once idle does not fire a second restart.
+        assert_eq!(consume_idle_restart(&idle, &mut bg, "claude", label), None);
+    }
+
+    // note_task_event + task_status parity with TS:
+    // - `patch.status` terminal update removes tracked id without any later notification.
+    // - non-terminal `task_notification` preserves tracked id.
+    let mut tracked = std::collections::HashSet::new();
+    let started = json!({"subtype":"task_started","task_id":"t-patch"});
+    assert!(note_task_event(&mut tracked, "task_started", started["task_id"].as_str(), task_status(&started)));
+    assert!(tracked.contains("t-patch"));
+    let nonterm = json!({"subtype":"task_notification","task_id":"t-patch","status":"running"});
+    assert!(!note_task_event(&mut tracked, "task_notification", nonterm["task_id"].as_str(), task_status(&nonterm)));
+    assert!(tracked.contains("t-patch"), "non-terminal notification must preserve tracked task");
+    let nonterm_missing = json!({"subtype":"task_notification","task_id":"t-patch"});
+    assert!(!note_task_event(&mut tracked, "task_notification", nonterm_missing["task_id"].as_str(), task_status(&nonterm_missing)));
+    assert!(tracked.contains("t-patch"));
+    let patched_done = json!({"subtype":"task_updated","task_id":"t-patch","patch":{"status":"completed"}});
+    assert_eq!(task_status(&patched_done), Some("completed"));
+    assert!(note_task_event(&mut tracked, "task_updated", patched_done["task_id"].as_str(), task_status(&patched_done)));
+    assert!(tracked.is_empty(), "patched terminal task_updated must clear tracked task");
 }
 
 impl Preview {
@@ -580,7 +806,45 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
     };
     let mut offered=std::collections::HashSet::<String>::new();
     let mut rx = h.events.subscribe();
-    let initial = h.state.lock().unwrap().clone();
+    let mut initial = h.state.lock().unwrap().clone();
+    let prov_id = h.provider.as_str();
+    if let Ok((def_model, def_effort)) = api::db(server.clone(), move |db| {
+        use rusqlite::OptionalExtension;
+        let ai_raw: Option<String> = db
+            .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
+            .optional()?;
+        let ai: Value = serde_json::from_str(ai_raw.as_deref().unwrap_or("{}"))?;
+        let (a_model, a_effort) = if assistant {
+            let cfg = crate::assistant::settings::current(db)?;
+            crate::assistant::persona::provider_defaults(&cfg, prov_id)
+        } else {
+            (None, None)
+        };
+        let p_model = ai["providers"][prov_id]["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let p_effort = ai["providers"][prov_id]["effort"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok((a_model.or(p_model), a_effort.or(p_effort)))
+    })
+    .await
+    {
+        if initial.get("model").is_none_or(Value::is_null) {
+            if let Some(m) = def_model {
+                initial["model"] = json!(m);
+            }
+        }
+        if initial.get("effort").is_none_or(Value::is_null) {
+            if let Some(e) = def_effort {
+                initial["effort"] = json!(e);
+            }
+        }
+    }
     if ws
         .send(Message::Text(initial.to_string().into()))
         .await
@@ -749,8 +1013,11 @@ impl Turn {
         }
     }
     fn finish_provider_card(&self,id:&str,resolved:Option<Value>){
-        let mut state=self.state.lock().unwrap();
-        self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+        {
+            let mut state=self.state.lock().unwrap();
+            self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+        }
+        self.server.chats.restart_if_idle(&self.server,&self.project,&self.id);
     }
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
@@ -916,7 +1183,7 @@ impl Turn {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,assistant_model,recovery_on,design,binding,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on,design,binding,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -926,22 +1193,17 @@ impl Turn {
             db.execute("DELETE FROM chat_turn_stops WHERE id=?",[&id])?;
             let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
-            let assistant_model = if project == "__assistant__" {
-                let aset = crate::assistant::settings::current(db)?;
-                aset["providers"]["claude"]["model"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            } else {
-                None
-            };
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let sessions_on=crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound);
-            Ok((ai["providers"]["claude"].clone(),assistant_model,ai["resume_recovery"]!=false,design,binding,sessions_on,crate::tab_tools::any_on(&ai)))
+            let assistant_cfg = if project == "__assistant__" {
+                crate::assistant::settings::current(db)?
+            } else {
+                Value::Null
+            };
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on,crate::tab_tools::any_on(&ai),assistant_cfg))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -955,17 +1217,29 @@ impl Turn {
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         let selected_mode=mode;
         let restricted = self.project == "__assistant__";
+        let (assistant_model, assistant_effort) = if restricted {
+            crate::assistant::persona::provider_defaults(&assistant_cfg, "claude")
+        } else {
+            (None, None)
+        };
+        let effective_model = msg["model"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(assistant_model.as_deref())
+            .or(provider["model"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or("claude-opus-5-5")
+            .to_owned();
+        let effective_effort = msg["effort"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(assistant_effort.as_deref())
+            .or(provider["effort"].as_str().filter(|s| !s.is_empty()))
+            .filter(|e| crate::assistant::persona::EFFORT_LEVELS.contains(e))
+            .map(str::to_owned);
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
         let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
         self.state.lock().unwrap()["turnStop"]=Value::Null;
-        let chosen_model = msg["model"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(assistant_model.as_deref())
-            .or_else(|| provider["model"].as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .unwrap_or("claude-opus-5-5");
-        self.preview.lock().unwrap().model=Some(chosen_model.to_owned());
+        self.preview.lock().unwrap().model=Some(effective_model.clone());
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
         if !msg["content"].as_str().unwrap_or("").trim_start().starts_with('/') {
             crate::org::check_manager_rules(&self.server, &self.id).await;
@@ -1007,8 +1281,11 @@ impl Turn {
             "--permission-mode",
             mode,
             "--model",
-            chosen_model,
+            effective_model.as_str(),
         ];
+        if let Some(effort) = effective_effort.as_deref() {
+            args.extend(["--effort", effort]);
+        }
         let extension_access=if binding["toolsets"].as_array().is_some_and(|v|!v.is_empty()){
             Some(crate::extensions::mcp::Access::new(&self.server,&self.id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?,if msg["_extension"].is_string(){"extension"}else{"ws"})?)
         }else{None};
@@ -1025,22 +1302,48 @@ impl Turn {
         if let Some(access)=&tab_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
+        let assistant_disallowed = if restricted {
+            crate::assistant::persona::disallowed_tools(&assistant_cfg).join(",")
+        } else {
+            String::new()
+        };
+        let assistant_instructions = if restricted {
+            Some(crate::assistant::persona::build_instructions(
+                &assistant_cfg,
+                assistant_access.is_some(),
+            ))
+        } else {
+            None
+        };
         if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
+        if !assistant_disallowed.is_empty() {
+            args.extend(["--disallowedTools", assistant_disallowed.as_str()]);
+        }
+        if let Some(instructions) = assistant_instructions.as_deref() {
+            args.extend(["--append-system-prompt", instructions]);
+        }
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
-        let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &login, &args)?;
+        let mut conn = Connection::spawn_with_options(cli.as_ref(), &self.cwd, &login, &args, restricted)?;
         struct LiveStream(Arc<Mutex<Preview>>);
         impl Drop for LiveStream {
             fn drop(&mut self) {
-                self.0.lock().unwrap().stream_start = None;
+                let mut p = self.0.lock().unwrap();
+                p.stream_start = None;
+                p.running_tasks.clear();
+                p.background_followup_active = false;
             }
         }
         let _stream = LiveStream(self.preview.clone());
-        self.preview.lock().unwrap().stream_start = Some(jiff::Timestamp::now().as_millisecond());
+        let mut cold_reason = {
+            let mut p = self.preview.lock().unwrap();
+            p.stream_start = Some(jiff::Timestamp::now().as_millisecond());
+            p.teardown_reason.take()
+        };
         conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
@@ -1085,7 +1388,7 @@ impl Turn {
                         if let Some(flag)=args.iter_mut().find(|arg|**arg=="--session-id"){*flag="--resume";}
                     }
                     drop(conn);
-                    conn=Connection::spawn(cli.as_ref(),&self.cwd,&login,&args)?;
+                    conn=Connection::spawn_with_options(cli.as_ref(),&self.cwd,&login,&args,restricted)?;
                     conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
                     // Whatever the old CLI was waiting on or about to do went with it.
                     self.held_cards.extend(pending.drain().map(|(id,_)|id));
@@ -1119,6 +1422,7 @@ impl Turn {
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         {let mut state=self.state.lock().unwrap();state["pendingApproval"]=Value::Null;*self.cards.lock().unwrap()=Cards::default();}
+                        {let mut p=self.preview.lock().unwrap();p.warm=false;p.teardown_reason=Some("ws_cancel".into());}
                         self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
@@ -1253,15 +1557,23 @@ impl Turn {
                             }
                         }
                     }
-                    Some("system") if matches!(f["subtype"].as_str(),Some("task_started"|"task_notification"))=>{
-                        if let Some(id)=f["task_id"].as_str() {
-                            if f["subtype"]=="task_started"{live_tasks.insert(id.to_owned());}
-                            else{
-                                live_tasks.remove(id);
-                                if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                                if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":f["status"]}));}
-                                if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
+                    Some("system") if matches!(f["subtype"].as_str(),Some("task_started"|"task_updated"|"task_notification"))=>{
+                        let subtype = f["subtype"].as_str().unwrap_or("");
+                        let task_id = f["task_id"].as_str();
+                        let status = task_status(&f);
+                        let terminal = is_terminal_task_status(status);
+                        note_task_event(&mut live_tasks, subtype, task_id, status);
+                        {
+                            let mut p = self.preview.lock().unwrap();
+                            note_task_event(&mut p.running_tasks, subtype, task_id, status);
+                            if subtype == "task_notification" && terminal && ended {
+                                p.background_followup_active = true;
                             }
+                        }
+                        if subtype == "task_notification" && terminal {
+                            if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
+                            if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":status}));}
+                            if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
                         }
                     }
                     Some("system") if f["subtype"]=="init"=>{
@@ -1342,11 +1654,16 @@ impl Turn {
                         let recorded_turn=turn.clone();let answer=std::mem::take(&mut answer);let tools=std::mem::take(&mut tools);
                         api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
                         self.server.usage.add_cost(f["total_cost_usd"].as_f64());
-                        {
-                            // The turn's token split, kept for the session's usage list.
-                            let (id,result)=(self.id.clone(),f.clone());
-                            let _=api::db(self.server.clone(),move|db|{crate::basic::turn_usage::record(db,&id,&result)?;Ok(())}).await;
-                        }
+                        let turn_usage = {
+                            // The turn's token split, kept for the session's usage list and attached to `done`.
+                            let (id, result, turn_cold) = (self.id.clone(), f.clone(), cold_reason.take());
+                            api::db(self.server.clone(), move |db| {
+                                Ok(crate::basic::turn_usage::record(db, &id, &result, turn_cold.as_deref())?)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        };
                         if f["subtype"]!="success" && !queue_interrupt{
                             let subtype=f["subtype"].as_str().unwrap_or("error_during_execution");
                             let mut message=match subtype{
@@ -1363,7 +1680,11 @@ impl Turn {
                             self.record_provider_stop(&message,Some(subtype)).await?;
                         }
                         if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                        self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
+                        let mut done_ev = json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]});
+                        if let Some(usage) = turn_usage {
+                            done_ev["usage"] = usage;
+                        }
+                        self.claude_done(done_ev);
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
                             self.store_mode(&next).await?;
@@ -1372,7 +1693,13 @@ impl Turn {
                             continue;
                         }
                         ended=true;
+                        {
+                            let mut p = self.preview.lock().unwrap();
+                            p.warm = true;
+                            p.background_followup_active = false;
+                        }
                         if !live_tasks.is_empty(){continue;}
+                        self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
                         let _=conn.finish().await;return Ok(())},
                     _=>{}
                 }}
@@ -1619,30 +1946,45 @@ impl Turn {
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut CommandInbox)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,default_model,default_effort,thread,design,extension,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
+        let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
-            let codex_model = |v: Option<&str>| -> Option<String> {
-                v.map(str::trim)
-                    .filter(|m| !m.is_empty() && !m.to_ascii_lowercase().starts_with("claude"))
-                    .map(str::to_owned)
-            };
-            let (assistant_model, assistant_effort) = if project == "__assistant__" {
-                let aset = crate::assistant::settings::current(db)?;
-                (
-                    codex_model(aset["providers"]["codex"]["model"].as_str()),
-                    aset["providers"]["codex"]["effort"].as_str().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned),
-                )
-            } else {
-                (None, None)
-            };
-            let default_model = assistant_model.or_else(|| codex_model(ai["providers"]["codex"]["model"].as_str()));
-            let default_effort = assistant_effort.or_else(|| ai["providers"]["codex"]["effort"].as_str().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned));
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__'))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),default_model,default_effort,thread,design,extension,crate::collab::any_enabled(&ai),crate::tab_tools::any_on(&ai)))
+            let assistant_cfg = if project == "__assistant__" {
+                crate::assistant::settings::current(db)?
+            } else {
+                Value::Null
+            };
+            Ok((
+                ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),
+                ai["providers"]["codex"]["model"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                ai["providers"]["codex"]["effort"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                thread,
+                design,
+                extension,
+                crate::collab::any_enabled(&ai),
+                crate::tab_tools::any_on(&ai),
+                assistant_cfg,
+            ))
         }).await.map_err(|e|io::Error::other(e.1))?;
+        let is_assistant = self.project == "__assistant__";
+        let (assistant_model, assistant_effort) = if is_assistant {
+            crate::assistant::persona::provider_defaults(&assistant_cfg, "codex")
+        } else {
+            (None, None)
+        };
+        let effective_codex_model = [msg["model"].as_str(), assistant_model.as_deref(), codex_model.as_deref()]
+            .into_iter().flatten().map(str::trim)
+            .find(|m| !m.is_empty() && !m.to_ascii_lowercase().starts_with("claude"))
+            .map(str::to_owned);
+        let effective_codex_effort = msg["effort"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(assistant_effort.as_deref())
+            .or(codex_effort.as_deref())
+            .map(str::to_owned);
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
@@ -1651,6 +1993,7 @@ impl Turn {
         };
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
+        self.preview.lock().unwrap().teardown_reason = None;
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let spec_access = if self.project == "__assistant__" {
             Some(crate::specs::mcp::Access::new_scoped(&self.server, &self.project, &self.id, false, true)?)
@@ -1662,7 +2005,10 @@ impl Turn {
             if access.has_specs() {params["config"]["mcp_servers.ppm_specs"] = access.thread_config();}
         }
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
-        if let Some(access)=&assistant_access{params["config"]["mcp_servers.ppm_assistant"]=access.config();}
+        if let Some(access)=&assistant_access{
+            params["config"]["mcp_servers.ppm_assistant"]=access.config();
+            params["developerInstructions"]=json!(crate::assistant::persona::build_instructions(&assistant_cfg, true));
+        }
         let db_access = if spec_access.as_ref().is_some_and(|a| a.has_specs()) {crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await?} else {None};
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
@@ -1677,16 +2023,10 @@ impl Turn {
         }
         let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
-        let chosen_model = msg["model"]
-            .as_str()
-            .map(str::trim)
-            .filter(|m| !m.is_empty() && !m.to_ascii_lowercase().starts_with("claude"))
-            .map(str::to_owned)
-            .or(default_model);
-        if let Some(m) = &chosen_model {params["model"]=json!(m);}
+        if let Some(ref m) = effective_codex_model {params["model"]=json!(m);}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
         let response=rpc.request(method,params.clone()).await?;
-        self.preview.lock().unwrap().model=chosen_model.clone().or_else(||response["model"].as_str().map(str::to_owned));
+        self.preview.lock().unwrap().model=effective_codex_model.clone().or_else(||response["model"].as_str().map(str::to_owned));
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
         if self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
@@ -1715,19 +2055,11 @@ impl Turn {
         let mut refusal=None::<(Value,bool)>;
         let mut turn=String::new();
         let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
-        if let Some(m) = &chosen_model {
-            turn_params["model"] = json!(m);
+        if let Some(ref model) = effective_codex_model { turn_params["model"] = json!(model); }
+        if let Some(ref effort) = effective_codex_effort {
+            turn_params["effort"] = json!(effort);
         }
-        let chosen_effort = msg["effort"]
-            .as_str()
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-            .map(str::to_owned)
-            .or(default_effort);
-        if let Some(e) = chosen_effort {
-            turn_params["effort"] = json!(e);
-        }
-        match rpc.request("turn/start",turn_params).await{
+        match rpc.request("turn/start", turn_params).await{
             Ok(start)=>{
                 turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
@@ -1758,7 +2090,12 @@ impl Turn {
                             pending.clear();steer_calls.clear();
                             params["threadId"]=json!(canonical);
                             rpc.request("thread/resume",params.clone()).await?;
-                            match rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await{
+                            let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
+        if let Some(ref model) = effective_codex_model { turn_params["model"] = json!(model); }
+        if let Some(ref effort) = effective_codex_effort {
+            turn_params["effort"] = json!(effort);
+        }
+        match rpc.request("turn/start", turn_params).await{
                                 Ok(start)=>{
                                     turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
                                     self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
@@ -1838,6 +2175,8 @@ impl Turn {
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             self.emit(done);
+                            self.preview.lock().unwrap().warm = true;
+                            self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
                             let codex_canonical = canonical.clone();
                             let codex_self_id = self.id.clone();
                             self.server.vault.redactor.schedule_turn_ended(canonical.clone(), move || {

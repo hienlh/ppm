@@ -19,6 +19,9 @@ export interface ScriptedToolResult {
 }
 export interface ScriptedRequest {
   at: number;
+  model: string;
+  system: string;
+  effort?: string;
   /** Names of the tools the CLI offered in this request. */
   tools: string[];
   /** Every tool result the request carries, in message order. */
@@ -109,6 +112,7 @@ function callsOf(kind: string, rest: string): ToolCall[] {
   ];
   if (kind === "EXT") return [{name:"mcp__ppm-ext__sample_echo",input:{marker:rest}}];
   if (kind === "MCP") return [{ name: "mcp__fixture__echo", input: { marker: rest } }];
+  if (kind === "TOOL") { const {name,input}=JSON.parse(rest); return [{name,input}]; }
   if (kind === "RUN") return [{ name: "Bash", input: { command: rest, description: "scripted" } }];
   if (kind === "PS") return [{ name: "PowerShell", input: { command: rest, description: "scripted" } }];
   const [path, oldText, newText] = rest.split(" | ");
@@ -134,8 +138,16 @@ export function startBashScriptApi(): BashScriptApi {
       if (path !== "/v1/messages" || req.method !== "POST") return Response.json({});
       const body: any = await req.json();
       const messages: any[] = body.messages ?? [];
+      const system = typeof body.system === "string"
+        ? body.system
+        : Array.isArray(body.system)
+          ? body.system.map((b: any) => b?.text ?? "").join("\n")
+          : "";
       const record: ScriptedRequest = {
         at: Date.now(),
+        model: String(body.model ?? ""),
+        system,
+        ...(body.output_config?.effort ? { effort: String(body.output_config.effort) } : {}),
         tools: Array.isArray(body.tools) ? body.tools.map((t: any) => String(t?.name ?? "")) : [],
         results: messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
           .filter((b: any) => b?.type === "tool_result")
@@ -150,7 +162,7 @@ export function startBashScriptApi(): BashScriptApi {
       let calls: ToolCall[] = [];
       messages.forEach((m, i) => {
         const found = m.role === "user"
-          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|VAULTTOOL|TABTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
+          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|TOOL|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|VAULTTOOL|TABTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
           : [];
         if (found.length) [scriptAt, calls] = [i, found];
       });

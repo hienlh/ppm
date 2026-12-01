@@ -1,4 +1,5 @@
 pub(crate) mod settings;
+pub(crate) mod persona;
 pub(crate) mod mcp;
 pub(crate) mod approval_broker;
 // The Assistant's screen tools reach the user's device through these; the chat sockets register with `requesting_device`.
