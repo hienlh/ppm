@@ -269,6 +269,7 @@ for (const [port,home,file,query] of [
   assert.equal(reply.projectName,"managed");
   transcript.push(["forward to live manager",reply.to,reply.projectName,reply.card.status]);
   const followDb=new Database(home+"/"+file,{readonly:true});
+  followDb.exec("PRAGMA busy_timeout=3000");
   let follow;
   try {
     const query=followDb.query("SELECT json_extract(answer_json,'$.followUp.text') AS text FROM assistant_cards WHERE id=?");

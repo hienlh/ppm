@@ -38,18 +38,29 @@ fn limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Resu
     Ok(())
 }
 
-pub(in crate::org) async fn save(State(s): State<Server>, raw: Bytes) -> Reply {
-    apply(s, body(&raw)?, false,None).await
+pub(in crate::org) async fn save(State(s): State<Server>, headers:axum::http::HeaderMap, raw: Bytes) -> Reply {
+    apply(s, body(&raw)?, false,None,site(&headers)).await
 }
-pub(in crate::org) async fn decide(State(s): State<Server>, raw: Bytes) -> Reply {
-    apply(s, body(&raw)?, true,None).await
-}
-
-pub(crate) async fn apply_manager(s:Server, project:String,input:Value,decision:bool)->Reply{
-    apply(s,input,decision,Some(project)).await
+pub(in crate::org) async fn decide(State(s): State<Server>, headers:axum::http::HeaderMap, raw: Bytes) -> Reply {
+    apply(s, body(&raw)?, true,None,site(&headers)).await
 }
 
-async fn apply(s: Server, input: Value, decision: bool, project:Option<String>) -> Reply {
+fn site(headers:&axum::http::HeaderMap)->Option<String>{
+    headers.get("sec-fetch-site").and_then(|v|v.to_str().ok()).map(str::to_owned)
+}
+
+pub(crate) async fn apply_manager(s:Server, project:String,input:Value,decision:bool,headers:axum::http::HeaderMap)->Reply{
+    apply(s,input,decision,Some(project),site(&headers)).await
+}
+
+fn clean(text:&str,limit:usize)->String{
+    let text=crate::schedules::neutralize_ppm_tags(text);
+    let text=crate::assistant::telegram::card_format::escape_hidden_characters(text.trim());
+    let units:Vec<u16>=text.encode_utf16().collect();
+    if units.len()<=limit{text}else{format!("{}…",String::from_utf16_lossy(&units[..limit-1]))}
+}
+
+async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,site:Option<String>) -> Reply {
     let (response,cards)=api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (kind,id,before)=if let Some(name)=&project {
@@ -66,6 +77,7 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>) 
         };
         let base=before["accepted"].as_str().unwrap_or_default();
         let managed=kind=="project" && tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[&id],|r|r.get::<_,bool>(0))?;
+        let stored_manager=if managed && !decision{Some(manager_rules_view(&tx,&id)?)}else{None};
         let (change,text)=if decision{
             let action=input["action"].as_str().filter(|s|matches!(*s,"approve"|"revert")).ok_or_else(||api::bad("action must be approve or revert"))?;
             let hash=input["hash"].as_str().filter(|s|!s.is_empty()).ok_or_else(||api::bad("hash is required"))?;
@@ -110,14 +122,36 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>) 
             let ids=q.query_map([hash],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
                 let moved=crate::assistant::card_store::cas_in(&tx,&id,"open",status,Some(&answer),now)?;
-                if let Some(card)=moved.card.filter(|_|moved.ok){cards.push((card,moved.waiting_moved));}
+                if let Some(card)=moved.card.filter(|_|moved.ok){cards.push((card,moved.waiting_moved,"changed"));}
             }
+        }
+        let foreign=project.is_none() && site.as_deref()!=Some("same-origin");
+        if managed && !decision || foreign {
+            let previous=stored_manager.as_ref().map(|rules|rules["accepted"].as_str().unwrap_or_default()).unwrap_or(base);
+            let (added,removed)=if decision{(vec![],vec![])}else{diff::changes(previous,text)};
+            let lines=|v:Vec<String>|v.iter().take(40).map(|l|clean(l,500)).collect::<Vec<_>>();
+            let mut payload=json!({"added":lines(added),"removed":lines(removed)});
+            let (key,session,title,body)=if managed && !decision{
+                let session:String=tx.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [&id],|r|r.get(0))?;
+                payload["projectName"]=json!(tx.query_row("SELECT name FROM projects WHERE path=?", [&id],|r|r.get::<_,String>(0))?);
+                let body=site.as_deref().filter(|s|!s.is_empty() && *s!="same-origin").map(|s|format!("Sent from a {} page.",clean(s,40))).unwrap_or_default();
+                (Some(id.as_str()),Some(session),"The rules were edited in Settings".to_owned(),body)
+            }else{
+                let action=match change{"approved"=>"approved a change to","declined"=>"kept the rules against a change to",_=>"edited"};
+                let label=clean(before["label"].as_str().unwrap_or_default(),80);
+                let who=site.as_deref().filter(|s|!s.is_empty()).map(|s|format!("a {} page",clean(s,40))).unwrap_or_else(||"no page at all".into());
+                (None,None,format!("Something outside the PPM page {action} the \"{label}\" rules"),format!("The request did not come from the Rules screen ({who}). If you did not do it, a script with PPM's token did."))
+            };
+            let card_id=uuid::Uuid::new_v4().to_string();
+            tx.execute("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at) VALUES(?,'rules_note',?,?,?,?,?,'info',?,?)",
+                params![card_id,key,session,title,body,payload.to_string(),now,now])?;
+            if let Some(card)=crate::assistant::card_store::read(&tx,&card_id)?{cards.push((card,false,"created"));}
         }
         tx.commit()?;
         Ok((response,cards))
     }).await?;
-    for (card,waiting) in cards {
-        crate::assistant::card_store::announce(&s,&card,waiting,"changed").await;
+    for (card,waiting,change) in cards {
+        crate::assistant::card_store::announce(&s,&card,waiting,change).await;
     }
     Ok(api::ok(response))
 }

@@ -139,6 +139,13 @@ for(const [port,home,file,sql] of [
     assert.equal((await api("POST",decision,{...scope,action,hash}))[0],200);
     checkCard(hash,note);
   }
+  const notesDb=new Database(home+"/"+file,{readonly:true});
+  const notes=notesDb.query("SELECT title,body,payload_json FROM assistant_cards WHERE kind='rules_note' ORDER BY created_at,rowid").all()
+    .map(({title,body,payload_json})=>({title,body,payload:JSON.parse(payload_json)}));
+  notesDb.close();
+  assert.ok(notes.some(n=>n.title.includes('approved a change to the "Global" rules')));
+  assert.ok(notes.some(n=>n.title==="The rules were edited in Settings"));
+  steps.push(["rules notes",notes]);
   if(reference)assert.deepEqual(steps,reference);else reference=steps;
   console.log("PASS Org settings and department lifecycle",port,steps.length);
 }
