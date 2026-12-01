@@ -93,7 +93,7 @@ struct ExportJob {
 }
 
 /// `Number.prototype.toLocaleString("en-US")` of a whole number.
-fn with_commas(n: u64) -> String {
+pub(super) fn with_commas(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

@@ -88,6 +88,7 @@ fn key<R: Read>(s: &mut Text<R>) -> Result<String, String> {
 pub(super) fn scan<R: Read>(
     s: &mut Text<R>,
     opt: &Preview,
+    limit: Option<usize>,
     mut row: impl FnMut(usize, Option<String>, &str) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut objects = 0;
@@ -117,7 +118,7 @@ pub(super) fn scan<R: Read>(
                     row(place, None, raw)?;
                     if raw.starts_with('{') {
                         objects += 1;
-                        if objects == 1000 {
+                        if Some(objects) == limit {
                             break;
                         }
                     }
@@ -194,7 +195,7 @@ pub(super) fn scan<R: Read>(
             row(place, k, &raw)?;
             if raw.starts_with('{') {
                 objects += 1;
-                if objects == 1000 {
+                if Some(objects) == limit {
                     return Ok(());
                 }
             }

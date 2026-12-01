@@ -188,7 +188,7 @@ pub(crate) async fn start(
         }
         return Err(Failure(StatusCode::FORBIDDEN, MSG.into()));
     }
-    if target.sqlite.is_none() || body["format"] != "csv" {
+    if target.sqlite.is_none() {
         return Err(Failure(
             StatusCode::NOT_IMPLEMENTED,
             "Feature unavailable in this build".into(),
@@ -226,7 +226,7 @@ pub(crate) async fn start(
                 j.items[i]["rowsWritten"] = json!(rows);
                 j.message(
                     "info",
-                    &format!("{}: {rows} rows written to {}", item.source, item.target),
+                    &format!("{}: {} rows written to {}", item.source, crate::database::export_routes::with_commas(rows as u64), item.target),
                 );
             }
             drop(j);
@@ -280,7 +280,8 @@ fn write_file(
             offset: 0,
         })
     };
-    let columns = csv::read(&mut reader()?, &opts, |_, _| Ok(false))?.columns;
+    let columns = if opts.format=="csv"{csv::read(&mut reader()?, &opts, |_, _| Ok(false))?.columns}
+        else{super::json::preview(&mut reader()?,&opts)?.columns};
     if columns.is_empty() {
         return Err("The file has no columns to import".into());
     }
@@ -438,7 +439,11 @@ fn write_file(
     jmsg("info", format!("Writing rows to {label}"));
     let mut count = 0;
     let mut stmt = tx.prepare(&insert).map_err(fail)?;
-    let result = csv::read(&mut reader()?, &opts, |_, row| {
+    let kinds=mapped.iter().map(|(_,name)|{
+        let ty=structure.as_ref().filter(|_|item.action!="dropCreateTable").and_then(|s|s["columns"].as_array()).and_then(|c|c.iter().find(|c|c["name"].as_str()==Some(name))).and_then(|c|c["type"].as_str()).unwrap_or("TEXT");
+        crate::database::grid::classify_sqlite(ty)
+    }).collect::<Vec<_>>();
+    let mut visit = |row: Vec<Value>| {
         if *job.lock().unwrap().stop.borrow() {
             return Err(format!(
                 "stopped after {count} rows; none of them were kept"
@@ -446,12 +451,13 @@ fn write_file(
         }
         count += 1;
         job.lock().unwrap().items[i]["rowsRead"] = json!(count);
-        stmt.execute(rusqlite::params_from_iter(
-            mapped.iter().map(|(index, _)| row[*index].as_str()),
-        ))
+        let values=mapped.iter().zip(&kinds).map(|((index,_),kind)|bind_value(&row[*index],*kind,opts.format!="csv")).collect::<Result<Vec<_>,_>>()?;
+        stmt.execute(rusqlite::params_from_iter(values))
         .map_err(fail)?;
-        Ok(true)
-    })?;
+        Ok(())
+    };
+    let warnings=if opts.format=="csv"{csv::read(&mut reader()?, &opts, |_,row|{visit(row)?;Ok(true)})?.warnings}
+        else{super::json::read_all(&mut reader()?,&opts,&columns,visit)?};
     drop(stmt);
     if *job.lock().unwrap().stop.borrow() {
         return Err(format!(
@@ -459,8 +465,32 @@ fn write_file(
         ));
     }
     tx.commit().map_err(fail)?;
-    for warning in result.warnings {
+    for warning in warnings {
         jmsg("warning", format!("{}: {warning}", item.source))
     }
     Ok(count)
+}
+
+fn bind_value(value:&Value,kind:crate::database::grid::Kind,from_json:bool)->Result<rusqlite::types::Value,String>{
+    use crate::database::grid::Kind;
+    use rusqlite::types::Value as Bound;
+    use base64::{Engine,engine::general_purpose::STANDARD};
+    if value.is_null(){return Ok(Bound::Null)}
+    let raw=value["raw"].as_str();
+    let text=match value{
+        Value::String(s)=>s.clone(),Value::Bool(v)=>v.to_string(),_=>raw.unwrap_or("").into(),
+    };
+    match kind{
+        Kind::Binary=>{
+            let encoded=if raw.is_some(){
+                let object:Value=serde_json::from_str(&text).map_err(|e|e.to_string())?;
+                if object["truncated"]==true{return Err("holds only the start of its bytes (\"truncated\": true)".into())}
+                object["$binary"].as_str().map(str::to_owned)
+            }else{value.as_str().map(str::to_owned)};
+            encoded.and_then(|v|STANDARD.decode(v).ok()).map(Bound::Blob).ok_or_else(||"is not base64, nor a {\"$binary\": …} object".into())
+        }
+        Kind::Boolean=>match text.trim().to_ascii_lowercase().as_str(){"true"|"1"=>Ok(Bound::Integer(1)),"false"|"0"=>Ok(Bound::Integer(0)),_=>Ok(Bound::Text(text))},
+        Kind::Json if from_json && value.is_string()=>Ok(Bound::Text(value.to_string())),
+        _=>Ok(Bound::Text(text))
+    }
 }

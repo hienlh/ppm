@@ -151,6 +151,26 @@ for (const [port,home,file,lookup] of [
     assert.equal((await fetch(link)).status,401);
     assert.equal((await fetch(link,{headers})).status,404);
   }
+  for(const format of ["json","jsonl"]){
+    const table="from_"+format;
+    const data=Array.from({length:1003},(_,i)=>({id:i,active:i%2===0,meta:{n:i},...(i===100?{afterPreview:"present"}:{})}));
+    const upload=await fetch(url+"?name=entries."+format,{method:"PUT",headers,body:format==="json"?JSON.stringify(data):data.map(v=>JSON.stringify(v)).join("\n")});
+    const uploaded=(await upload.json()).data.id;
+    const [code,start]=await request("/connections/file/impexp/import?path="+library,"POST",{format,files:[{upload:uploaded,action:"createTable",target:table}]});
+    assert.equal(code,200,JSON.stringify(start));
+    let state;
+    for(let i=0;i<400;i++){
+      state=(await request("/impexp/jobs/"+start.data.jobId))[1].data;
+      if(state.state!=="running")break;
+      await Bun.sleep(25);
+    }
+    assert.equal(state.state,"done",JSON.stringify(state));
+    assert.equal(state.items[0].rowsWritten,1003);
+    const db=new Database(library,{readonly:true});
+    steps.push(db.query("SELECT * FROM "+table+" WHERE id IN ('100','1002') ORDER BY id").all());
+    db.close();
+    steps.push(state.items,state.messages.map(m=>m.text));
+  }
   const archive=await request("/connections/file/impexp/export?path="+library,"POST",{
     format:"csv",zip:{name:"writers"},source:{type:"database",tables:[{name:"people",target:"people.csv"},{name:"initial",target:"empty.csv"}]}
   });
