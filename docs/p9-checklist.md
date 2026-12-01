@@ -1,0 +1,18 @@
+# P9 acceptance checklist
+
+Each item stays open until the paired fixtures pass after rebasing on main. HEAD c5588a7 covers SQLite file browsing, paging, CSV/JSON export, typed query results, atomic changeset rollback, standalone design preview and invalid share pages.
+
+- [ ] Database cascade discovery and application
+- [ ] Changeset preview
+- [ ] Query and edit auditing
+- [ ] Database MCP tools and approval flow
+- [ ] External database drivers (PostgreSQL, MySQL)
+- [ ] Canvas preview and refresh
+- [ ] Print preview
+- [ ] Design system aliases
+- [ ] Project design CRUD and listing
+- [ ] Valid share links and guest scope
+- [ ] Owner and guest comments
+- [ ] Design snapshots and restore
+- [ ] Design MCP tools
+- [ ] Design shots
