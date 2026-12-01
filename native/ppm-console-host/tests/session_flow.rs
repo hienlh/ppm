@@ -666,7 +666,7 @@ fn the_tunnel_door_acts_with_the_users_rights_unless_an_admin_gave_it_full_right
     assert_eq!(w.screen.presses(), 0);
 
     // An admin gives the door full rights: the next session clicks the UAC prompt.
-    w.gate.set_tunnel(Some(tunnel_door(true)));
+    w.gate.set_tunnel(Some(tunnel_door(true)), &|_| {});
     *w.screen.surface.lock().unwrap() = SurfaceKind::Uac;
     let (mut l2, theirs) = memory_pair();
     let _svc2 = w.serve(theirs, Path::Tunnel, None);
@@ -787,4 +787,45 @@ fn failed_sign_ins_on_the_tunnel_door_withdraw_its_codes_but_never_close_it() {
     // The door itself is open: a fresh code enrolls and opens a session.
     let (_link, _v, session, _svc) = enroll(&w, Path::Tunnel, None, 198, &Authenticator::new(198));
     assert_eq!(session["path"], "tunnel");
+}
+/// Changing the tunnel door revokes what the old setting granted: the open session ends at once
+/// (so full rights taken away do not linger for eight hours), and a new hostname or a removed door
+/// takes the old hostname's passkeys with it.
+#[test]
+fn changing_the_tunnel_door_ends_its_session_and_a_new_hostname_drops_its_passkeys() {
+    let w = World::new(SurfaceKind::Uac);
+    w.gate.set_tunnel(Some(tunnel_door(true)), &|_| {});
+    let mut auth = Authenticator::new(60);
+    let (mut link, mut v, _session, svc) = enroll(&w, Path::Tunnel, None, 60, &auth);
+    // Full rights are taken away: the open session ends now.
+    let change = w.gate.set_tunnel(Some(tunnel_door(false)), &|_| {});
+    assert_eq!((change.ended_session, change.removed_passkeys), (true, 0));
+    assert_eq!(next(&mut link, &mut v, "bye")["reason"], "replaced");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::Replaced));
+    // Same hostname: the passkey still signs in, now with the user's rights.
+    let sign_in = |auth: &mut Authenticator, seed: u8| {
+        let (mut l, theirs) = memory_pair();
+        let svc = w.serve(theirs, Path::Tunnel, None);
+        let mut v = Viewer::new(Path::Tunnel, seed);
+        handshake(&mut l, &mut v);
+        l.send(&v.seal(&auth.assert(&v.th(), TUNNEL_RP, TUNNEL_ORIGIN))).unwrap();
+        (l, v, svc)
+    };
+    let (mut l, mut v2, _s) = sign_in(&mut auth, 61);
+    next(&mut l, &mut v2, "session");
+    l.send(&v2.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut l, &mut v2, "control");
+    l.send(&v2.seal(&press())).unwrap();
+    assert_eq!(next(&mut l, &mut v2, "blocked")["reason"], "needs-direct");
+    // Another hostname: the old one's passkeys are gone.
+    let mut other = tunnel_door(false);
+    other.rp_id = "other.example.com".into();
+    other.origin = "https://other.example.com".into();
+    let change = w.gate.set_tunnel(Some(other), &|_| {});
+    assert_eq!((change.ended_session, change.removed_passkeys), (true, 1));
+    w.gate.set_tunnel(Some(tunnel_door(false)), &|_| {});
+    let (mut l, mut v3, s3) = sign_in(&mut auth, 62);
+    assert_eq!(next(&mut l, &mut v3, "bye")["reason"], "auth-failed", "the passkey went with its hostname");
+    assert!(s3.join().unwrap().is_none());
+    assert_eq!(w.gate.set_tunnel(None, &|_| {}).removed_passkeys, 0, "nothing left to remove");
 }

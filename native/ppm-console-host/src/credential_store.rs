@@ -24,6 +24,13 @@ impl CredentialStore {
         self.credentials.iter().find(|c| c.id == id)
     }
 
+    /// Removes every passkey enrolled on `path`; returns how many there were.
+    pub fn remove_path(&mut self, path: Path) -> usize {
+        let before = self.credentials.len();
+        self.credentials.retain(|c| c.path != path);
+        before - self.credentials.len()
+    }
+
     pub fn set_sign_count(&mut self, id: &str, count: u32) {
         if let Some(c) = self.credentials.iter_mut().find(|c| c.id == id) {
             c.sign_count = count;

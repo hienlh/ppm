@@ -109,7 +109,7 @@ pub fn run(signal: &StopSignal, launched: bool) -> StopReason {
         Ok(Some(s)) => {
             log::line(&format!("tunnel door: {} with {}", s.hostname, if s.full { "full rights" } else { "the signed-in user's rights" }));
             let origin = s.origin();
-            gate.set_tunnel(Some(TunnelDoor { rp_id: s.hostname, origin, full: s.full, ppm_origins: s.ppm_origins }));
+            gate.load_tunnel(Some(TunnelDoor { rp_id: s.hostname, origin, full: s.full, ppm_origins: s.ppm_origins }));
         }
         Ok(None) => {}
         Err(e) => log::line(&format!("tunnel door closed: {e}")),

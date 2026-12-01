@@ -144,11 +144,11 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
 fn tunnel_command(cmd: &str, v: &serde_json::Value, files: &TunnelFiles, gate: &Gatekeeper, log: &dyn Fn(&str)) -> String {
     let refuse = |why: &str| serde_json::json!({"ok": false, "error": why}).to_string();
     if cmd == "clear-tunnel" {
-        gate.set_tunnel(None);
+        let change = gate.set_tunnel(None, log);
         return match files.clear() {
             Ok(()) => {
-                log("admin pipe: the tunnel door was removed");
-                serde_json::json!({"ok": true, "tunnel": null}).to_string()
+                log(&format!("admin pipe: the tunnel door was removed (open session ended: {}, passkeys removed: {})", change.ended_session, change.removed_passkeys));
+                serde_json::json!({"ok": true, "tunnel": null, "endedSession": change.ended_session, "removedPasskeys": change.removed_passkeys}).to_string()
             }
             Err(e) => refuse(&e),
         };
@@ -162,10 +162,10 @@ fn tunnel_command(cmd: &str, v: &serde_json::Value, files: &TunnelFiles, gate: &
         return refuse(&e);
     }
     let origin = settings.origin();
-    gate.set_tunnel(Some(TunnelDoor { rp_id: settings.hostname.clone(), origin, full: settings.full, ppm_origins: settings.ppm_origins.clone() }));
+    let change = gate.set_tunnel(Some(TunnelDoor { rp_id: settings.hostname.clone(), origin, full: settings.full, ppm_origins: settings.ppm_origins.clone() }), log);
     let rights = if settings.full { "full rights" } else { "the signed-in user's rights" };
-    log(&format!("admin pipe: the tunnel door is now {} with {rights}", settings.hostname));
-    serde_json::json!({"ok": true, "hostname": settings.hostname, "full": settings.full}).to_string()
+    log(&format!("admin pipe: the tunnel door is now {} with {rights} (open session ended: {}, passkeys removed: {})", settings.hostname, change.ended_session, change.removed_passkeys));
+    serde_json::json!({"ok": true, "hostname": settings.hostname, "full": settings.full, "endedSession": change.ended_session, "removedPasskeys": change.removed_passkeys}).to_string()
 }
 
 fn handle(mut pipe: File, gate: &Gatekeeper, tunnel: Option<&TunnelFiles>, log: &dyn Fn(&str)) {

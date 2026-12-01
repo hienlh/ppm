@@ -125,9 +125,34 @@ impl Gatekeeper {
         id.direct_origin = origin.to_string();
     }
 
-    /// The tunnel door's hostname and rights, or `None` to close it (an admin's `set-tunnel`).
-    pub fn set_tunnel(&self, tunnel: Option<crate::handshake_server::TunnelDoor>) {
+    /// The tunnel door as saved, at start: nothing else changes.
+    pub fn load_tunnel(&self, tunnel: Option<crate::handshake_server::TunnelDoor>) {
         self.identity.write().unwrap_or_else(|e| e.into_inner()).tunnel = tunnel;
+    }
+
+    /// An administrator set the tunnel door up again (`Some`) or removed it (`None`). Whatever was
+    /// granted under the old setting ends: the open tunnel session (its loop then sees it was
+    /// replaced), its resume tickets and open enrollment codes. Passkeys enrolled under the old
+    /// hostname go too when the door is removed or its hostname changes; a revocation that left
+    /// anything working would revoke nothing.
+    pub fn set_tunnel(&self, tunnel: Option<crate::handshake_server::TunnelDoor>, log: &dyn Fn(&str)) -> TunnelChange {
+        let old_host = {
+            let mut id = self.identity.write().unwrap_or_else(|e| e.into_inner());
+            let old = id.tunnel.as_ref().map(|t| t.rp_id.clone());
+            id.tunnel = tunnel.clone();
+            old
+        };
+        let mut st = self.lock();
+        let ended_session = st.current.as_ref().is_some_and(|c| c.policy.path == Path::Tunnel);
+        if ended_session {
+            st.current = None;
+        }
+        st.tickets.retain(|t| t.path != Path::Tunnel);
+        st.codes.revoke(Path::Tunnel);
+        let host_changed = tunnel.as_ref().map(|t| Some(&t.rp_id) != old_host.as_ref()).unwrap_or(true);
+        let removed_passkeys = if host_changed { st.credentials.remove_path(Path::Tunnel) } else { 0 };
+        self.save(&st, log);
+        TunnelChange { ended_session, removed_passkeys }
     }
 
     pub fn core_version(&self) -> String {
@@ -483,6 +508,13 @@ impl Gatekeeper {
         let locked_tunnel = locked(st.lockouts.path(Path::Tunnel).gate(now));
         Overview { session, locked_direct, locked_relay, locked_tunnel, tunnel, direct_origin: (!direct_origin.is_empty()).then_some(direct_origin) }
     }
+}
+
+/// What changing the tunnel door ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelChange {
+    pub ended_session: bool,
+    pub removed_passkeys: usize,
 }
 
 pub struct Overview {

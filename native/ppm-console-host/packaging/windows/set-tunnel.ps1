@@ -102,6 +102,7 @@ if ($CheckOnly) {
 if ($Clear) {
   $reply = Send-AdminRequest '{"cmd":"clear-tunnel"}'
   if (-not $reply.ok) { throw "The core refused: $($reply.error)" }
+  Write-Host ("Open tunnel session ended: {0}. Tunnel passkeys removed: {1}." -f $reply.endedSession, $reply.removedPasskeys)
   Stop-Service -Name $TunnelServiceName -ErrorAction SilentlyContinue
   Stop-TunnelProcesses
   # Back to starting by hand: with no door there is nothing for it to carry.
@@ -115,6 +116,8 @@ $reply = Send-AdminRequest ($request | ConvertTo-Json -Compress)
 $credText = $null
 $request = $null
 if (-not $reply.ok) { throw "The core refused: $($reply.error)" }
+if ($reply.endedSession) { Write-Host 'The open tunnel session was ended: it was granted under the old setting.' }
+if ($reply.removedPasskeys -gt 0) { Write-Host ("{0} passkey(s) of the old hostname were removed; enroll again with a tunnel code." -f $reply.removedPasskeys) }
 
 # The core holds its own copy now; a copy left in a user folder counts as known to that user.
 try {
