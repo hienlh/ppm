@@ -113,7 +113,7 @@ fn validate_open(open: &Value, manifest: &Value) -> Result<(), String> {
             );
         }
         if args.to_string().len() > 1024 {
-            return Err("open.args may be at most 1024 bytes as JSON".into());
+            return Err("open.args must be at most 1024 bytes as JSON".into());
         }
     }
     Ok(())
@@ -184,17 +184,65 @@ fn validate(s: &Context, p: &Value, manifest: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn send(s: &Context, p: &Value, manifest: &Value) -> Value {
-    if let Err(message) = validate(s, p, manifest) {
-        return json!({"ok":false,"error":{"code":"BAD_REQUEST","message":message}});
+/// Checks one `notify:send` call and, when it is good, charges the extension's budget and builds what the
+/// dispatcher sends. A refused call sends nothing and costs nothing. The error is the wire answer.
+pub fn prepare(s: &Context, p: &Value, manifest: &Value) -> Result<crate::notifications::Payload, Value> {
+    let refused = |code: &str, message: &str| json!({"ok":false,"error":{"code":code,"message":message}});
+    validate(s, p, manifest).map_err(|m| refused("BAD_REQUEST", &m))?;
+    let id = p["extensionId"].as_str().unwrap();
+    if !s.notify_budget.take(id, Instant::now()) {
+        return Err(refused("RATE_LIMITED", "At most 30 notifications an hour per extension"));
     }
-    if !s
-        .notify_budget
-        .take(p["extensionId"].as_str().unwrap(), Instant::now())
-    {
-        return json!({"ok":false,"error":{"code":"RATE_LIMITED","message":"At most 30 notifications an hour per extension"}});
+    let project = p["projectName"].as_str().unwrap_or("");
+    let mut provider = p["providerId"].as_str().filter(|v| !v.is_empty()).map(str::to_owned);
+    if let Some(session) = p["sessionId"].as_str() {
+        if provider.is_none() {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).map_err(|e| refused("BAD_REQUEST", &e.to_string()))?;
+            let codex = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1)", [session], |r| r.get::<_, bool>(0))
+                .unwrap_or(false);
+            provider = Some(if codex { "codex" } else { "claude" }.into());
+        }
     }
-    json!({"ok":true,"result":"off"})
+    let explicit = match p.get("open") {
+        Some(open) => Some(crate::notifications::extension_deep_link(Some(project), open)),
+        None => p["path"].as_str().map(str::to_owned),
+    };
+    let name = manifest["displayName"].as_str().filter(|v| !v.is_empty()).unwrap_or(id);
+    Ok(crate::notifications::Payload {
+        title: format!("{name}: {}", p["title"].as_str().unwrap()),
+        body: p["body"].as_str().unwrap().to_owned(),
+        project: project.to_owned(),
+        provider_id: provider.clone(),
+        path: Some(crate::notifications::notification_path(
+            project,
+            p["sessionId"].as_str().unwrap_or(""),
+            provider.as_deref(),
+            explicit.as_deref(),
+        )),
+        ..Default::default()
+    })
+}
+
+/// How long `notify:send` waits for the dispatcher's own answer. Its delay (60 s by default) is far past the
+/// extension RPC's 10 s timeout, so a slow outcome answers "queued" while the real send goes on in the background.
+const ANSWER_MS: u64 = 2_000;
+
+pub async fn dispatch(server: &Server, extension_id: &str, payload: crate::notifications::Payload) -> Value {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let s = server.clone();
+    let opts = crate::notifications::Options {
+        coalesce_key: Some(format!("ext:{extension_id}:{}", uuid::Uuid::new_v4())),
+        ..Default::default()
+    };
+    tokio::spawn(async move {
+        let _ = tx.send(crate::notifications::broadcast(&s, "extension", payload, opts).await);
+    });
+    let outcome = match tokio::time::timeout(Duration::from_millis(ANSWER_MS), rx).await {
+        Ok(Ok(outcome)) => outcome.as_str(),
+        _ => "queued",
+    };
+    json!({"ok":true,"result":outcome})
 }
 
 #[cfg(test)]
@@ -213,12 +261,14 @@ mod tests {
         let m = json!({"id":"sample","contributes":{"commands":[{"command":"show"}],"deepLinkCommands":["show"]}});
         let mut p = json!({"extensionId":"sample","title":"hi","body":"","open":{"command":"show","args":[true]}});
         p["path"] = json!("/double");
-        assert_eq!(send(&ctx, &p, &m)["error"]["code"], "BAD_REQUEST");
+        assert_eq!(prepare(&ctx, &p, &m).unwrap_err()["error"]["code"], "BAD_REQUEST");
         p.as_object_mut().unwrap().remove("path");
         for _ in 0..30 {
-            assert_eq!(send(&ctx, &p, &m)["result"], "off");
+            let payload = prepare(&ctx, &p, &m).unwrap();
+            assert_eq!(payload.title, "sample: hi");
+            assert_eq!(payload.path.as_deref(), Some("/?extCommand=show&extArgs=W3RydWVd"));
         }
-        assert_eq!(send(&ctx, &p, &m)["error"]["code"], "RATE_LIMITED");
+        assert_eq!(prepare(&ctx, &p, &m).unwrap_err()["error"]["code"], "RATE_LIMITED");
     }
     #[test]
     fn a_full_budget_expires_one_hour_after_the_first_send() {

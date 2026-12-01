@@ -29,3 +29,8 @@ flate2 = "1"
 portable-pty = "0.9"
 uuid = { version = "1", features = ["v4"] }
 serde_yaml_ng = "0.10.0"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+hkdf = "0.12"
+aes-gcm = "0.10"
+ring = "0.17"
+url = "2"
