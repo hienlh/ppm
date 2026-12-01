@@ -47,11 +47,12 @@ export const CONFIRM_SURFACE_BYTE = { desktop: 0, login: 1, lock: 2, uac: 3, cad
 /** Surfaces where the relay must confirm each action. */
 export const SENSITIVE_SURFACES = ["login", "lock", "uac", "secure", "elevated"] as const;
 
-export const PATH_BYTE = { direct: 0x01, relay: 0x02 } as const;
+export const PATH_BYTE = { direct: 0x01, relay: 0x02, tunnel: 0x03 } as const;
 
 /** base64url without padding. */
 export type B64u = string;
-export type Path = "direct" | "relay";
+/** The door the page was served on: `tunnel` is the service's own page on the owner's Cloudflare hostname (user rights unless an admin gave it full rights). */
+export type Path = "direct" | "relay" | "tunnel";
 
 // ---- Viewer → service ----------------------------------------------------------------------
 
@@ -120,6 +121,7 @@ export interface ConsoleCaps {
   codecs: Array<"h264" | "jpeg">;
   audio: boolean;
   clipboard: boolean;
+  /** `privacy{on}` is offered. A relay session is answered `blocked{needs-direct}` all the same; it is off at the start of every session. */
   privacy: boolean;
   sas: boolean;
   /** The pictures can carry the host's mouse pointer, switched by `cursor{on}`. `false` means a `cursor` message is answered `blocked{unsupported}`. */
@@ -229,6 +231,8 @@ export type ControlResponse =
       direct: { listening: boolean; url: string | null };
       relay: { enabled: boolean; pipe: string };
       session: { path: Path; since: number } | null;
-      lockout: { direct: boolean; relay: boolean };
+      /** The tunnel door when an administrator set one up: `user` rights unless given `full`. */
+      tunnel: { hostname: string; rights: "user" | "full" } | null;
+      lockout: { direct: boolean; relay: boolean; tunnel: boolean };
     }
   | { ok: true };

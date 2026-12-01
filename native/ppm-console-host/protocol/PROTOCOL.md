@@ -65,7 +65,21 @@ viewer                                                 service
    `active: true` means a session is open; a successful `auth` replaces it (`bye{reason:"replaced"}` to the old one).
 3. **Transcript hash**, fixed-length fields only:
    `th = SHA-256("ppm-console-host/1 transcript" || 0x00 || pathByte || clientEph || serviceEph || serviceStatic || nonce)`,
-   `pathByte` = `0x01` direct, `0x02` relay.
+   `pathByte` = `0x01` direct, `0x02` relay, `0x03` tunnel. `hello.path` names the door the page was served on: `direct`
+   for the service's own page over Tailscale, `tunnel` for the service's own page on the owner's Cloudflare hostname,
+   `relay` through PPM. A `hello.path` other than the door it arrived on is refused (`bye{protocol}`) before any key is made.
+   The tunnel door has its own passkeys (enrolled under its hostname), codes, tickets and limits (section 2.4). By
+   default a tunnel session acts with the signed-in user's rights, like the relay: input on sign-in, lock, UAC, the secure
+   desktop and admin windows, Ctrl+Alt+Del and privacy mode get `blocked{needs-direct}`. An administrator can give the door
+   full rights (`set-tunnel --full`, admin pipe); then it acts like the direct path.
+   The tunnel door is served at `https://<hostname>/` through the owner's Cloudflare tunnel, which reaches the service
+   on `127.0.0.1:8445` only from the tunnel service's own `cloudflared.exe`. Its page carries
+   `<meta name="ppm-console-door" content="tunnel">`, written by the service: the viewer reads its door there, never
+   from the address. The page may be framed only by the PPM origins given to `set-tunnel` (`frame-ancestors`), the
+   WebSocket `Origin` must be `https://<hostname>`, and each visitor address holds at most 2 open connections and gets 20 connections a minute and a 15-minute
+   hold after 5 failed sign-ins (IPv6 counted per /64). A failure before sign-in on the tunnel door never locks or turns
+   off the door itself, since anyone on the Internet can fail there; 20 of them from anywhere withdraw its open
+   enrollment codes.
 4. **Static signature**: ECDSA P-256/SHA-256 over `"ppm-console-host/1 static-sig" || 0x00 || th`, sent as the
    64-byte `r || s` (WebCrypto `verify({name:"ECDSA", hash:"SHA-256"}, …)`). The viewer **must** compare
    `serviceStatic` with the key it pinned at enrollment for this machine and path, and verify `staticSig`,
@@ -82,10 +96,10 @@ All labels are ASCII. `vectors/handshake.json` has both paths with fixed private
 
 `navigator.credentials.get({publicKey:{challenge: auth, rpId, userVerification:"required"}})`, then send the
 four fields of the assertion. The service checks, in this order (`vectors/passkeys.json`):
-- the credential exists and was enrolled for **this path** (a direct passkey never opens the relay, nor the reverse);
+- the credential exists and was enrolled for **this path** (a passkey of one door never opens another);
 - `clientDataJSON.type == "webauthn.get"`, `challenge` matches, `origin` equals the enrolled origin
-  (`crossOrigin: true` is allowed on the direct path only, where the viewer runs framed inside PPM; on the relay it is
-  refused);
+  (`crossOrigin: true` is allowed on the direct path, where the viewer runs framed inside PPM; on the tunnel door only
+  when `topOrigin` is one of the PPM origins given to `set-tunnel`; on the relay it is refused);
 - `authenticatorData`: rpIdHash = SHA-256(enrolled rpId), flags UP **and** UV;
 - signature counter goes up when either side is non-zero (otherwise refused);
 - signature over `authenticatorData || SHA-256(clientDataJSON)`: ES256 (DER, either `s` form) or EdDSA.
@@ -131,11 +145,14 @@ path, and a fresh ticket follows. After 60 s, scan again.
 
 Any failure → `bye{reason:"auth-failed"}` (sealed if keys exist) and close; the reason is in the service's
 log, never on the wire. Failures are counted **per path**: after 5, the path is closed 15 minutes, doubling
-each time; 20 in a day turns that path off until an admin turns it back on. The other path is not affected.
+each time; 20 in a day turns that path off until an admin turns it back on. The other paths are not affected.
+The **tunnel door** is the exception: anyone on the Internet can fail there, so a failure before sign-in counts only
+against the sender's address (20 connections a minute, at most 2 open at once, a 15-minute hold after 5 failed sign-ins,
+IPv6 counted per /64) and never closes the door; 20 such failures from anywhere withdraw its open enrollment codes.
 Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more → plain `bye{reason:"busy"}`.
 A wrong `version` counts toward the short block only, never toward turning the path off for the day. Before
 sign-in, frames over 16 KiB are refused (on the relay pipe, from the record header, before the body is read).
-An administrator clears a lockout with `ppm-console-host.exe reopen <direct|relay>` (admin pipe).
+An administrator clears a lockout with `ppm-console-host.exe reopen <direct|relay|tunnel>` (admin pipe).
 
 ## 3. Session
 
@@ -187,14 +204,14 @@ that surface is open. Releases always pass. The direct path never asks.
 | Message | Meaning / limits |
 |---|---|
 | `input{e}` | `e.k`: `pointer{x,y,button?,down?}` (x, y fractions 0..1 of the shown display; `button` ∈ left/right/middle, with `down`), `wheel{dy,dx?}` (\|v\| ≤ 12000), `key{code,down}` (`KeyboardEvent.code`, ASCII alnum ≤ 32), `text{text}` (1-256 chars, no control chars except `\n` `\t`), `release-all`. ≤ 120 events/s |
-| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, on either path |
+| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, with full rights only (the direct path, or the tunnel door when an administrator gave it full rights); a capped session gets `blocked{needs-direct}` |
 | `control{enabled}` | Turn input on or off |
 | `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
 | `display{id}` | Choose a display by `displays[].id` |
-| `audio{on}` | Speaker loopback on/off (off by default) |
-| `clipboard{text}` | Paste into the host, ≤ 1 MB, normal desktop only |
-| `clipboard-pull` | Ask for the host clipboard (answered by `clipboard{text}`) |
-| `privacy{on}` | Black screen at the machine |
+| `audio{on}` | Speaker loopback on/off: what the machine's speakers play, never a microphone. Off at the start of every session, a resume included; answered `audio{on}`, or `blocked{unsupported}` when `caps.audio` is false. No control needed. Nothing is sent while sign-in, lock, UAC or the secure desktop shows, for any session (Narrator reads a typed PIN aloud): sound stops as soon as the service sees the surface change, at most about a quarter of a second later (the console is observed every 250 ms), and what was captured meanwhile is skipped, never sent late. Audio frames (`0x12`) follow from that moment: Opus, stereo, 48 kHz, 20 ms, about 64 kbit/s, nothing while nothing plays |
+| `clipboard{text}` | Paste into the host, ≤ 1 MB. Needs control on (else `blocked{view-only}`), the normal desktop only (sign-in, lock, UAC: `blocked{not-desktop}`; an admin window in front on a capped session, the relay or the tunnel door by default: `blocked{needs-direct}`). One paste or pull per 250 ms (`blocked{rate-limited}`). Not answered |
+| `clipboard-pull` | Ask for the host clipboard, same rules as `clipboard`. Answered by `clipboard{text}`, or `blocked{unsupported}` when it holds no text, is over 1 MB, or the clipboard or the console does not answer in time |
+| `privacy{on}` | Black screen and blocked mouse and keyboard at the machine; the pictures still show the desktop. Full rights only (the relay, and the tunnel door by default: `blocked{needs-direct}`), control on, from the normal desktop (`blocked{not-desktop}`); `on: false` always passes. Answered `privacy{on}` with what actually happened (`on: false` if the machine could not do it, e.g. Windows older than 10 2004). Off at the start of every session, a resume included; turned off when the session that turned it on ends, when that session is no longer the open one, and by the machine itself after 10 s with nobody watching. Sign-in, lock and UAC are not covered: they show on their own desktop. Privacy mode ends (answered `privacy{on:false}`) when the console leaves the normal desktop: Ctrl+Alt+Del at the machine, locking, or a UAC prompt; Ctrl+Alt+Del also lifts the input block |
 | `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
@@ -209,7 +226,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `expiresAt` = Unix ms of the 8-hour cap |
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
-| `blocked{reason, surface}` | `reason` ∈ needs-direct (relay on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
+| `blocked{reason, surface}` | `reason` ∈ needs-direct (a capped session, the relay or the tunnel door by default, on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
 | `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}`, `cursor{on}` | State actually in force |
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
@@ -267,7 +284,7 @@ Any signed-in user may connect; only these five commands exist.
 | Request | Response |
 |---|---|
 | `{"cmd":"hello"}` | `{"ok":true,"coreVersion","uiVersion","protocolVersion":1,"minProtocol":1,"relay":bool}` |
-| `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"lockout":{"direct","relay"}}` (no secrets) |
+| `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"tunnel":{"hostname","rights":"user"\|"full"}\|null,"lockout":{"direct","relay","tunnel"}}` (no secrets) |
 | `{"cmd":"off"}` | `{"ok":true}`, then the service stops |
 | `{"cmd":"stage-ui","dir":"C:\\…"}` / `{"cmd":"stage-core","dir":"C:\\…"}` | `{"ok":true,"kind":"ui","version"}`. `dir` is a local folder (`X:\…`, no `\\` paths) holding `manifest.json` (`name`, `version`, `minProtocol`, `files[]` with `path`, `size`, `sha256`), `manifest.json.minisig` (minisign signature of the manifest by a release key) and the listed files, nothing else. The service reads it as the user who asked, checks the signature first, refuses a version not newer than the installed one, and serves a staged viewer package at once. `stage-core` (package name `ppm-console-host`, must carry `ppm-console-host.exe`) answers `{"ok":true,"kind":"core","version"}`, then the service ends its run and its launcher starts the new core, going back to the previous one by itself after three quick failures; refused when the service does not run under the launcher |
 
@@ -276,8 +293,15 @@ while the service serves no UI package.
 A bare `off` line (earlier clients) still turns the service off. `ppm-console-host.exe status` prints both answers.
 
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
-`{"cmd":"enroll-code","path":"direct|relay"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
-`{"cmd":"reopen","path":"direct|relay"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`), only when the
+`{"cmd":"enroll-code","path":"direct|relay|tunnel"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
+`{"cmd":"reopen","path":"direct|relay|tunnel"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`),
+`{"cmd":"set-tunnel","hostname","tunnelId","ppmOrigins":["https://…"],"full":false,"credentials":"<cloudflared credentials JSON>"}`
+(answered `{"ok":true,"hostname","full","endedSession","removedPasskeys"}`; checks the hostname (not `*.ts.net`, not `*.trycloudflare.com`), the tunnel id,
+the origins and that the credentials belong to that tunnel, then writes `ProgramData\PPM Console Host\tunnel\` with its own
+DACL and opens the tunnel door at once; `full` defaults to false, the signed-in user's rights) or `{"cmd":"clear-tunnel"}`
+(closes the door and removes that folder). Either one ends the open tunnel session and withdraws its resume tickets
+and enrollment codes; removing the door or changing its hostname also removes the passkeys enrolled under the old
+hostname. The credentials never appear in a reply or the log. All only when the
 caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
 caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`. PPM has no
 reason to open it.

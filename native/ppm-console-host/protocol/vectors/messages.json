@@ -278,6 +278,7 @@
   ],
   "viewerValid": [
     "{\"t\":\"hello\",\"v\":1,\"path\":\"direct\",\"clientEph\":\"BAAA\"}",
+    "{\"t\":\"hello\",\"v\":1,\"path\":\"tunnel\",\"clientEph\":\"BAAA\"}",
     "{\"t\":\"auth\",\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"MEU\"}",
     "{\"t\":\"enroll-begin\",\"codeProof\":\"cHJvb2Y\"}",
     "{\"t\":\"enroll-begin\",\"codeProof\":\"cHJvb2Y\",\"rpId\":\"ppm.example.com\",\"origin\":\"https://ppm.example.com\"}",
