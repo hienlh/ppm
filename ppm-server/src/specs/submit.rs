@@ -100,6 +100,9 @@ pub(super) fn apply(
     let _ = s
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+    if approved && phase == "tasks" {
+        testing::baseline(s, name, slug, &path, &spec);
+    }
     let message = if approved {
         format!("{phase} approved.")
     } else {

@@ -63,6 +63,36 @@ async fn report(s: &Server, path: &str, command: &str, seconds: u64) -> Result<V
     read::view(output).await
 }
 
+pub(super) fn baseline(s: &Server, name: &str, slug: &str, path: &str, view: &Value) {
+    if view["checks"] != "thorough"
+        || view["current"] != "execution"
+        || view["phases"]["design"]["status"] != "approved"
+    {
+        return;
+    }
+    let Some(command) = view["testCommand"]["suite"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let Ok(active) = Active::begin(s, name, slug, "baseline") else {
+        return;
+    };
+    let (s, name, slug, path) = (s.clone(), name.to_owned(), slug.to_owned(), path.to_owned());
+    let approval = view["approvals"]["design"].clone();
+    tokio::spawn(async move {
+        if let Ok(run) = report(&s, &path, &command, 1200).await {
+            let _ = tasks::update(s, name, slug, move |state| {
+                if state["approvals"]["design"] != approval {
+                    return false;
+                }
+                state["baseline"] = run["record"].clone();
+                true
+            })
+            .await;
+        }
+        drop(active);
+    });
+}
+
 pub(super) async fn suite_route(
     State(s): State<Server>,
     Path((name, slug)): Path<(String, String)>,
@@ -72,6 +102,17 @@ pub(super) async fn suite_route(
 pub(super) async fn suite(s: Server, name: String, slug: String) -> Result<Value, Failure> {
     let project = name.clone();
     let path = api::db(s.clone(), move |db| api::project_path(db, &project)).await?;
+    let mut events = s.events.subscribe();
+    while s
+        .spec_runs
+        .active(&name, &slug)
+        .iter()
+        .any(|k| k == "baseline")
+    {
+        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = events.recv().await {
+            return Err(internal("Spec event stream closed"));
+        }
+    }
     let view = read::detail(s.clone(), name.clone(), slug.clone()).await?;
     let Some(command) = view["testCommand"]["suite"]
         .as_str()

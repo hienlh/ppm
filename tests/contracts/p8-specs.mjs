@@ -220,4 +220,20 @@ for(const [port,home,file,sql] of [
             }
         }
     }
+    const thorough="baseline-case";
+    const created=await create({title:thorough,checks:"thorough"});
+    assert.equal(created[0],201);
+    const action=path=>post("project/demo/specs/"+thorough+"/"+path,{});
+    assert.equal((await action("approve/requirements"))[0],200);
+    const designFile=project+"/specs/"+thorough+"/design.md";
+    writeFileSync(designFile,readFileSync(designFile,"utf8").replace("suite: bun test","suite: printf baseline"));
+    assert.equal((await action("approve/design"))[0],200);
+    const tasksFile=project+"/specs/"+thorough+"/tasks.md";
+    writeFileSync(tasksFile,"# Tasks\n\n- [ ] 1. Fixture\n  - _Requirements: 1.1_\n  - _Files: result.txt_\n  - _Test: check.test.js_\n");
+    const taskApproval=await action("approve/tasks");
+    assert.equal(taskApproval[0],200,JSON.stringify(taskApproval));
+    const [,afterBaseline]=await action("suite/check");
+    assert.equal(afterBaseline.data.ok,true);
+    assert.equal(afterBaseline.data.spec.baseline.output,"baseline");
+    console.log("PASS Thorough task approval starts the baseline before suite comparison",port);
 }
