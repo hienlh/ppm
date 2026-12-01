@@ -281,6 +281,72 @@ for (const [port,home,file,query] of [
     assert.ok(follow,"missing manager follow-up on "+port);
   }finally{followDb.close();}
 
+  // --- Report attribution (provenance), concurrent compare-and-set answers, ok-with-draftSha256 & choose forwarding + follow-up ---
+  {
+    const cid=n=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+    const hasher=new Bun.CryptoHasher("sha256");
+    hasher.update("team@example.com\nDeploy ready.");
+    const draftHash=hasher.digest("hex");
+    const nowTs=Date.now();
+    const provDb=new Database(home+"/"+file);
+    const insDone=provDb.query("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,'answered',?,?,?)");
+    insDone.run(cid(61),"needs_decision",folder,createdManager.sessionId,"Manager decision","Body",JSON.stringify({projectName:"managed"}),nowTs-6,nowTs-6);
+    insDone.run(cid(62),"urgent",folder,createdManager.sessionId,"Urgent alert","Body",JSON.stringify({projectName:"managed"}),nowTs-5,nowTs-5);
+    insDone.run(cid(63),"done",folder,createdManager.sessionId,"Subagent report","Body",JSON.stringify({projectName:"managed",subagent:"research"}),nowTs-4,nowTs-4);
+    insDone.run(cid(64),"needs_decision",folder,createdManager.sessionId,"Assistant note","Body",JSON.stringify({projectName:"managed",byAssistant:true}),nowTs-3,nowTs-3);
+    insDone.run(cid(65),"done",folder,createdManager.sessionId,"Detected event","Body",JSON.stringify({projectName:"managed",detected:true}),nowTs-2,nowTs-2);
+    insDone.run(cid(66),"digest",null,null,"Morning digest","",JSON.stringify({date:"2026-12-01"}),nowTs-1,nowTs-1);
+    const insOpen=provDb.query("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,'open',?,?,?)");
+    insOpen.run(cid(67),"needs_decision",folder,createdManager.sessionId,"Approve draft","Check message",JSON.stringify({projectName:"managed",draft:{to:"team@example.com",text:"Deploy ready.",sha256:draftHash}}),nowTs,nowTs);
+    insOpen.run(cid(68),"needs_decision",folder,createdManager.sessionId,"Pick rollout","Choose one",JSON.stringify({projectName:"managed",options:[{id:"ship",label:"Ship now"},{id:"hold",label:"Hold"}]}),nowTs+1,nowTs+1);
+    provDb.close();
+    const allCards=(await (await fetch(base+"assistant/cards?limit=50",{headers})).json()).data.cards;
+    const provs=[61,62,63,64,65,66].map(n=>{const c=allCards.find(x=>x.id===cid(n));assert.ok(c,"missing card "+n);return [n,c.provenance];});
+    transcript.push(["provenance variants",provs]);
+
+    const sendRaw=(path,body)=>fetch(base+"assistant/"+path,{method:"POST",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify(body)}).then(async r=>[r.status,await r.json()]);
+    const okRace=await Promise.all([
+      sendRaw("cards/"+cid(67)+"/ok",{draftSha256:draftHash}),
+      sendRaw("cards/"+cid(67)+"/ok",{draftSha256:draftHash}),
+    ]);
+    const okWin=okRace.find(([s])=>s===200),okLose=okRace.find(([s])=>s===409);
+    assert.ok(okWin && okLose,JSON.stringify(okRace));
+    assert.equal(okWin[1].data.to,"manager");
+    assert.equal(okWin[1].data.projectName,"managed");
+    assert.equal(okWin[1].data.card.status,"answered");
+    assert.equal(okWin[1].data.card.answer.draftSha256,draftHash);
+    assert.equal(okLose[1].error,"already_answered");
+    assert.equal(okLose[1].data.card.status,"answered");
+    assert.equal(okLose[1].data.card.answer.draftSha256,draftHash);
+
+    const waitFollow=async id=>{
+      const fdb=new Database(home+"/"+file,{readonly:true});
+      fdb.exec("PRAGMA busy_timeout=3000");
+      try{
+        const q=fdb.query("SELECT json_extract(answer_json,'$.followUp.text') AS text FROM assistant_cards WHERE id=?");
+        for(let i=0;i<100;i++){const t=q.get(id)?.text;if(t)return t;await Bun.sleep(100);}
+        assert.fail("missing manager follow-up for "+id+" on "+port);
+      }finally{fdb.close();}
+    };
+    const okFollow=await waitFollow(cid(67));
+    assert.ok(okFollow.length>0);
+
+    const chooseRace=await Promise.all([
+      sendRaw("cards/"+cid(68)+"/choose",{optionId:"ship"}),
+      sendRaw("cards/"+cid(68)+"/choose",{optionId:"hold"}),
+    ]);
+    const chWin=chooseRace.find(([s])=>s===200),chLose=chooseRace.find(([s])=>s===409);
+    assert.ok(chWin && chLose,JSON.stringify(chooseRace));
+    assert.equal(chWin[1].data.to,"manager");
+    assert.ok(["ship","hold"].includes(chWin[1].data.card.answer.optionId));
+    assert.equal(chLose[1].error,"already_answered");
+    assert.equal(chLose[1].data.card.status,"answered");
+    assert.equal(chLose[1].data.card.answer.optionId,chWin[1].data.card.answer.optionId);
+    const chFollow=await waitFollow(cid(68));
+    assert.ok(chFollow.length>0);
+    transcript.push(["concurrent ok+choose+followup",okWin[0],okLose[0],okLose[1].error,chWin[0],chLose[0],chLose[1].error,true]);
+  }
+
   // --- Manager replacement, modes, delegation, disk rules guard (existing_file, recovery, keyword hold/approve, symlink unreadable) & deletion ---
   {
     const guardedFolder="/scratch/manager-guarded-"+port;

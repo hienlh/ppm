@@ -136,7 +136,7 @@ impl Access {
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn sessions_config(&self) -> Value {
-        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session","create_session","vault_list","vault_read","vault_propose"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
+        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session","create_session","report_to_assistant","report_withdraw","vault_list","vault_read","vault_propose"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
@@ -199,18 +199,26 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         |r| r.get(0),
                     )
                     .unwrap_or(false);
+                let is_manager: bool =
+                    crate::assistant::report_tools::is_reporting_manager(db, &sess_lookup)
+                        .unwrap_or(false);
                 Ok((
                     serde_json::from_str::<Value>(raw.as_deref().unwrap_or("{}"))?,
                     bound,
+                    is_manager,
                 ))
             })
             .await;
-            let Ok((ai, bound)) = settings else {
+            let Ok((ai, bound, is_manager)) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
             let is_assistant = project == "__assistant__";
             let enabled=|name:&str| if sessions {
-                if crate::vault::tools::is_vault_tool(name) {
+                if name == "report_to_assistant" {
+                    is_manager && !is_assistant
+                } else if name == "report_withdraw" {
+                    is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
+                } else if crate::vault::tools::is_vault_tool(name) {
                     crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
                 } else {
                     crate::collab::enabled(&ai,name)
@@ -234,7 +242,11 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     .into_response();
                 }
                 if !enabled(tool) {
-                    text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
+                    if sessions && (tool == "report_to_assistant" || (tool == "report_withdraw" && (!is_manager || is_assistant))) {
+                        text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
+                    } else {
+                        text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
+                    }
                 } else {
                     let args=params["arguments"].clone();
                     let result=if sessions {
@@ -245,6 +257,10 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                                 &format!("Refused: this contains the value of the vault item \"{leaked}\". Vault values never go to another chat, a report or a schedule; refer to the item by name instead."),
                                 true,
                             ))
+                        } else if tool == "report_to_assistant" {
+                            crate::assistant::report_tools::call_report(s, session, args).await
+                        } else if tool == "report_withdraw" {
+                            crate::assistant::report_tools::call_withdraw(s, session, args).await
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }

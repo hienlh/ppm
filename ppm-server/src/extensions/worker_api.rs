@@ -5,20 +5,35 @@ use serde_json::{json, Value};
 #[derive(Clone)]
 pub struct Presence {
     last: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    last_ppm_msg: std::sync::Arc<std::sync::atomic::AtomicI64>,
     window_ms: i64,
+    telegram_quiet_ms: i64,
 }
 impl Default for Presence {
     fn default() -> Self {
         Self {
             last: Default::default(),
+            last_ppm_msg: Default::default(),
             window_ms: std::env::var("PPM_PRESENCE_ACTIVE_MS").ok()
                 .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(600_000),
+            telegram_quiet_ms: std::env::var("PPM_TELEGRAM_QUIET_MS").ok()
+                .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(300_000),
         }
     }
 }
 impl Presence {
     pub fn record(&self) {
         self.last.store(jiff::Timestamp::now().as_millisecond(), std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn note_ppm_message(&self) {
+        self.last_ppm_msg.store(jiff::Timestamp::now().as_millisecond(), std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn telegram_in_ppm(&self) -> bool {
+        let now = jiff::Timestamp::now().as_millisecond();
+        let last_input = self.last.load(std::sync::atomic::Ordering::Relaxed);
+        let last_msg = self.last_ppm_msg.load(std::sync::atomic::Ordering::Relaxed);
+        let latest = last_input.max(last_msg);
+        latest != 0 && now - latest <= self.telegram_quiet_ms
     }
     fn snapshot(&self) -> Value {
         let ms = self.last.load(std::sync::atomic::Ordering::Relaxed);

@@ -106,6 +106,21 @@ for (const [port,home,file,query] of [
   transcript.at(-1)[3]=JSON.parse(named(transcript.at(-1)[3]));
   assert.deepEqual(bound.map(c=>[c.chatId,c.sessionId,c.sessionTitle]),[["1005",codex.id,null],["1001",one.id,"Renamed one"]]);
 
+  // Replacing the main Assistant chat moves Telegram chats bound to the previous main, leaving chats bound to other sessions alone.
+  const mainBefore=await call("GET","assistant/main-session");
+  last();
+  assert.deepEqual(mainBefore.data.main,{sessionId:one.id,providerId:"claude"});
+  assert.equal((await call("PUT","assistant/main-session",{sessionId:two.id})).ok,true);
+  last();
+  const afterMain=await tg("GET","");
+  last();
+  assert.deepEqual(afterMain.data.chats.map(c=>[c.chatId,c.sessionId]),[["1005",codex.id],["1001",two.id]]);
+  assert.equal((await call("PUT","assistant/main-session",{sessionId:one.id})).ok,true);
+  last();
+  const afterBack=await tg("GET","");
+  last();
+  assert.deepEqual(afterBack.data.chats.map(c=>[c.chatId,c.sessionId]),[["1005",codex.id],["1001",one.id]]);
+
   // "Quiet while I'm at PPM" is a stored switch.
   if(port===8305){
     assert.equal((await fetch(base+"settings/clawbot",{method:"PUT",headers,body:JSON.stringify({quiet_while_in_ppm:false})})).status,200);
@@ -124,9 +139,9 @@ for (const [port,home,file,query] of [
   transcript.at(-1)[3]=JSON.parse(named(transcript.at(-1)[3]));
   assert.deepEqual(after.map(c=>[c.chatId,c.sessionId]),[["1005",codex.id],["1001",null]]);
 
-  for(let i=0;i<100 && events.length<3;i++)await Bun.sleep(10);
+  for(let i=0;i<100 && events.length<5;i++)await Bun.sleep(10);
   ws.close();
-  assert.deepEqual(events.map(e=>[e.chatId,e.sessionId===one.id?"one":e.sessionId===two.id?"two":"codex",e.providerId]),[["1001","one","claude"],["1005","two","claude"],["1005","codex","codex"]]);
+  assert.deepEqual(events.map(e=>[e.chatId,e.sessionId===one.id?"one":e.sessionId===two.id?"two":"codex",e.providerId]),[["1001","one","claude"],["1005","two","claude"],["1005","codex","codex"],["1001","two","claude"],["1001","one","claude"]]);
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant Telegram",port,transcript.length,"steps");

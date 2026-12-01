@@ -65,6 +65,17 @@ pub fn in_quiet(now_ms: i64, quiet: &Quiet, zone_name: Option<&str>) -> bool {
     }
 }
 
+/// When the quiet window `now_ms` falls in began (ms, to the minute); `None` outside one.
+pub fn window_start(now_ms: i64, quiet: &Quiet, zone_name: Option<&str>) -> Option<i64> {
+    if !in_quiet(now_ms, quiet, zone_name) {
+        return None;
+    }
+    let tz = zone(zone_name);
+    let elapsed = (minutes_of_day(now_ms, &tz) - to_minutes(&quiet.start) + 1440).rem_euclid(1440);
+    let minute_start = now_ms - now_ms.rem_euclid(60_000);
+    Some(minute_start - elapsed * 60_000)
+}
+
 /// When the window `now_ms` falls in ends (ms, to the minute); `None` outside one. A clock change inside the window is
 /// corrected once by reading the zone's own clock at the first guess, so the end lands on the wall-clock time set.
 pub fn window_end(now_ms: i64, quiet: &Quiet, zone_name: Option<&str>) -> Option<i64> {

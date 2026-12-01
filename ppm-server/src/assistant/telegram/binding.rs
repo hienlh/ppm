@@ -148,3 +148,49 @@ pub fn announce(s: &crate::Server, chat_id: &str, session_id: Option<&str>, prov
         serde_json::json!({"type":BINDING_CHANGED_EVENT,"chatId":chat_id,"sessionId":session_id,"providerId":provider_id}).to_string(),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn follow_main_session_moves_only_chats_bound_to_previous_main() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE assistant_sessions(id TEXT PRIMARY KEY, provider TEXT NOT NULL);
+             CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT);
+             CREATE TABLE assistant_telegram_bindings(telegram_chat_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, provider_id TEXT NOT NULL, updated_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO assistant_sessions VALUES ('old-main','claude'),('new-main','claude'),('one-off-codex','codex')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO assistant_telegram_bindings VALUES ('1001','old-main','claude',10),('1005','one-off-codex','codex',10)",
+            [],
+        )
+        .unwrap();
+        let moved = follow_main_session(&db, "old-main", "new-main", 20).unwrap();
+        assert_eq!(moved, vec![("1001".into(), "new-main".into(), "claude".into())]);
+        let rows: Vec<(String, String, String)> = db
+            .prepare("SELECT telegram_chat_id,session_id,provider_id FROM assistant_telegram_bindings ORDER BY telegram_chat_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("1001".into(), "new-main".into(), "claude".into()),
+                ("1005".into(), "one-off-codex".into(), "codex".into()),
+            ]
+        );
+        // Same main session is a no-op.
+        let noop = follow_main_session(&db, "new-main", "new-main", 30).unwrap();
+        assert!(noop.is_empty());
+    }
+}

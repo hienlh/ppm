@@ -213,41 +213,75 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         let handle = m.spawn(p.lifecycle.subscribe());
         (m, handle)
     });
-    // The cards the Assistant files go to every connected chat once the gate lets them through (quiet hours hold them).
-    let outbound = s.map(|s| {
-        let reachable = backend.clone();
-        let (detail_server, store_server) = (s.clone(), s.clone());
-        let relay: Arc<dyn Sink> = Arc::new(Relay {
-            queue: queue.clone(),
-            codes: codes.clone(),
-            recipients: Arc::new(move || reachable.reachable_chat_ids()),
-            detail_of: Arc::new(move |card| live_detail(&detail_server, card)),
-            // Nothing tells this build whether the user is at PPM yet: a card always rings.
-            silent: Arc::new(|| false),
-            store: Arc::new(LiveStore(store_server)),
-        });
-        let gate = CardOutbound::new(Arc::new(LiveDeps { s: s.clone(), clock: Arc::new(SystemClock) }));
-        gate.attach(relay.clone());
-        gate.catch_up();
-        (gate, relay)
+    // Whether the user is actively at PPM and "quiet while at PPM" is on.
+    let in_ppm_flag = s.map(|s| {
+        let s = s.clone();
+        Arc::new(move || {
+            if !s.presence.telegram_in_ppm() {
+                return false;
+            }
+            crate::storage::open_known(&s.home, Some(s.db_id))
+                .map(|db| super::quiet_while_in_ppm(&db))
+                .unwrap_or(false)
+        }) as Arc<dyn Fn() -> bool + Send + Sync>
     });
+    // The cards the Assistant files go to every connected chat once the gate lets them through (quiet hours hold them).
+    let (outbound, relay_ref) = match s {
+        Some(s) => {
+            let reachable = backend.clone();
+            let (detail_server, store_server, link_server) = (s.clone(), s.clone(), s.clone());
+            let relay_concrete = Arc::new(Relay {
+                queue: queue.clone(),
+                codes: codes.clone(),
+                recipients: Arc::new(move || reachable.reachable_chat_ids()),
+                detail_of: Arc::new(move |card| live_detail(&detail_server, card)),
+                silent: in_ppm_flag.clone().unwrap(),
+                store: Arc::new(LiveStore(store_server)),
+                home: Some((*s.home).clone()),
+                chat_link: Some(Arc::new(move |card| {
+                    if let Some(sid) = card["sessionId"].as_str().filter(|s| !s.is_empty()) {
+                        if let Some(url) = live_chat_link(&link_server, card, sid) {
+                            return Some(url);
+                        }
+                    }
+                    let db = crate::storage::open_known(&link_server.home, Some(link_server.db_id)).ok()?;
+                    let main = crate::assistant::sessions::main_id(&db).ok().flatten()?;
+                    Some(format!(
+                        "http://localhost:{}{}",
+                        crate::notifications::port(),
+                        crate::notifications::format::notification_path("__assistant__", &main, Some("claude"), None)
+                    ))
+                })),
+                file_link_base: Some(Arc::new(|| Some(format!("http://localhost:{}", crate::notifications::port())))),
+                answering: Some(Arc::new(|sid| card_followup::tracker().map(|t| t.answering(sid)).unwrap_or_default())),
+                threaded: Arc::default(),
+            });
+            let relay: Arc<dyn Sink> = relay_concrete.clone();
+            let gate = CardOutbound::new(Arc::new(LiveDeps { s: s.clone(), clock: Arc::new(SystemClock) }));
+            gate.attach(relay.clone());
+            gate.catch_up();
+            (Some((gate, relay)), Some(relay_concrete))
+        }
+        None => (None, None),
+    };
     // The manager's answer to a reply on a card goes back under that card's message. Replies are followed from here on,
     // whether or not the main process started the tracker itself.
     let followups = s.map(|s| {
         let (link_server, detail_server) = (s.clone(), s.clone());
         let (quiet, sendable) = (backend.clone(), backend.clone());
+        let threaded_relay = relay_ref.clone();
         let sink: Arc<dyn CardFollowupSink> = Arc::new(CardFollowups::new(FollowupDeps {
             queue: queue.clone(),
             refs: Arc::new(LiveStore(s.clone())),
             chat_link: Arc::new(move |card, session| live_chat_link(&link_server, card, session)),
-            // Nothing tells this build whether the user is at PPM yet: an answer always rings.
-            in_ppm: Arc::new(|| false),
+            in_ppm: in_ppm_flag.clone().unwrap(),
             detail_of: Arc::new(move |card| live_detail(&detail_server, card)),
             quiet: Arc::new(move || quiet.in_quiet_hours()),
             can_send: Arc::new(move |chat| sendable.reachable_chat_ids().iter().any(|c| c == chat)),
             now: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
-            // No card is threaded under the user's reply in this build: a new card is always named in a pointer line.
-            threaded_in: Arc::new(|_, _| false),
+            threaded_in: Arc::new(move |card, chat| {
+                threaded_relay.as_ref().is_some_and(|r| r.threaded_in(card, chat))
+            }),
         }));
         card_followup::attach_sink(sink.clone());
         card_followup::ensure_started(s.clone());

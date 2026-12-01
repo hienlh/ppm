@@ -225,7 +225,66 @@ impl Backend for ServerBackend {
         }
     }
     fn status_html(&self) -> BoxFut<String> {
-        // Gap: the cards and chat-attention services are not in Rust yet; with none open this is TS's own answer.
-        Box::pin(async { "Nothing needs you today: no card is open, and no chat is waiting, running or finished since midnight.".into() })
+        let s = self.0.clone();
+        Box::pin(async move {
+            const STATUS_MAX_CARDS: usize = 5;
+            const TITLE_MAX: usize = 60;
+            let open_cards = crate::api::db(s, |db| {
+                let mut stmt = db.prepare(
+                    "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+                      WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget')
+                      ORDER BY c.created_at, c.rowid",
+                )?;
+                let rows = stmt
+                    .query_map([], crate::assistant::cards::render)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap_or_default();
+            if open_cards.is_empty() {
+                return "Nothing needs you today: no card is open, and no chat is waiting, running or finished since midnight.".into();
+            }
+            let kind_text = |kind: &str| match kind {
+                "needs_decision" => "needs your decision",
+                "urgent" => "urgent",
+                "approval" => "waiting for your approval",
+                "question" => "waiting for your answer",
+                "rules_change" => "a rules change to approve",
+                "budget" => "the Assistant paused",
+                _ => "waiting for you",
+            };
+            let mut lines = vec!["<b>Waiting on you in the PPM Assistant</b>".to_owned(), String::new()];
+            for card in open_cards.iter().take(STATUS_MAX_CARDS) {
+                let title = crate::notifications::format::truncate_text(
+                    &redact_for_telegram(card["title"].as_str().unwrap_or("")),
+                    TITLE_MAX,
+                );
+                let project = card["projectName"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| format!(" · {}", crate::notifications::escape_html(&redact_for_telegram(p))))
+                    .unwrap_or_default();
+                let kind = kind_text(card["kind"].as_str().unwrap_or(""));
+                lines.push(format!(
+                    "📌 <b>{}</b>{project} — {kind}",
+                    crate::notifications::escape_html(&title)
+                ));
+            }
+            if open_cards.len() > STATUS_MAX_CARDS {
+                lines.push(format!(
+                    "<i>{} more cards in the PPM Assistant.</i>",
+                    open_cards.len() - STATUS_MAX_CARDS
+                ));
+            }
+            lines.push(String::new());
+            let home = format!("http://localhost:{}/", crate::notifications::port());
+            lines.push(format!(
+                "{}: {}",
+                crate::notifications::escape_html(super::followup_format::OPEN_IN_PPM),
+                crate::notifications::escape_html(&home)
+            ));
+            lines.join("\n").trim().to_owned()
+        })
     }
 }
