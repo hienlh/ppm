@@ -461,7 +461,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 out.msg(&ServiceMsg::Cursor { on: *on });
             }
             ViewerMsg::Cursor { .. } => blocked(&mut out, BlockedReason::Unsupported),
-            ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} => match clipboard_decision(gate.control(out.g), path, surface) {
+            ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} => match clipboard_decision(gate.control(out.g), out.g.capped, surface) {
                 Err(reason) => blocked(&mut out, reason),
                 Ok(()) if now.saturating_sub(last_clipboard) < CLIPBOARD_EVERY_MS || pull_since.is_some() => blocked(&mut out, BlockedReason::RateLimited),
                 Ok(()) => {
@@ -477,7 +477,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 }
             },
             ViewerMsg::Privacy { on: false } => screen.privacy(false),
-            ViewerMsg::Privacy { on: true } => match privacy_decision(gate.control(out.g), path, surface) {
+            ViewerMsg::Privacy { on: true } => match privacy_decision(gate.control(out.g), out.g.capped, surface) {
                 Err(reason) => blocked(&mut out, reason),
                 Ok(()) => {
                     log("privacy mode asked for");

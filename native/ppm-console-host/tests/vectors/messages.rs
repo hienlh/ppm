@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 const VIEWER_VALID: &[&str] = &[
     r#"{"t":"hello","v":1,"path":"direct","clientEph":"BAAA"}"#,
+    r#"{"t":"hello","v":1,"path":"tunnel","clientEph":"BAAA"}"#,
     r#"{"t":"auth","credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","signature":"MEU"}"#,
     r#"{"t":"enroll-begin","codeProof":"cHJvb2Y"}"#,
     r#"{"t":"enroll-begin","codeProof":"cHJvb2Y","rpId":"ppm.example.com","origin":"https://ppm.example.com"}"#,

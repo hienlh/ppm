@@ -65,7 +65,13 @@ viewer                                                 service
    `active: true` means a session is open; a successful `auth` replaces it (`bye{reason:"replaced"}` to the old one).
 3. **Transcript hash**, fixed-length fields only:
    `th = SHA-256("ppm-console-host/1 transcript" || 0x00 || pathByte || clientEph || serviceEph || serviceStatic || nonce)`,
-   `pathByte` = `0x01` direct, `0x02` relay.
+   `pathByte` = `0x01` direct, `0x02` relay, `0x03` tunnel. `hello.path` names the door the page was served on: `direct`
+   for the service's own page over Tailscale, `tunnel` for the service's own page on the owner's Cloudflare hostname,
+   `relay` through PPM. A `hello.path` other than the door it arrived on is refused (`bye{protocol}`) before any key is made.
+   The tunnel door has its own passkeys (enrolled under its hostname), codes, tickets and lockout, like the other two. By
+   default a tunnel session acts with the signed-in user's rights, like the relay: input on sign-in, lock, UAC, the secure
+   desktop and admin windows, Ctrl+Alt+Del and privacy mode get `blocked{needs-direct}`. An administrator can give the door
+   full rights (`set-tunnel --full`, admin pipe); then it acts like the direct path.
 4. **Static signature**: ECDSA P-256/SHA-256 over `"ppm-console-host/1 static-sig" || 0x00 || th`, sent as the
    64-byte `r || s` (WebCrypto `verify({name:"ECDSA", hash:"SHA-256"}, …)`). The viewer **must** compare
    `serviceStatic` with the key it pinned at enrollment for this machine and path, and verify `staticSig`,
@@ -82,7 +88,7 @@ All labels are ASCII. `vectors/handshake.json` has both paths with fixed private
 
 `navigator.credentials.get({publicKey:{challenge: auth, rpId, userVerification:"required"}})`, then send the
 four fields of the assertion. The service checks, in this order (`vectors/passkeys.json`):
-- the credential exists and was enrolled for **this path** (a direct passkey never opens the relay, nor the reverse);
+- the credential exists and was enrolled for **this path** (a passkey of one door never opens another);
 - `clientDataJSON.type == "webauthn.get"`, `challenge` matches, `origin` equals the enrolled origin
   (`crossOrigin: true` is allowed on the direct path only, where the viewer runs framed inside PPM; on the relay it is
   refused);
@@ -135,7 +141,7 @@ each time; 20 in a day turns that path off until an admin turns it back on. The 
 Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more → plain `bye{reason:"busy"}`.
 A wrong `version` counts toward the short block only, never toward turning the path off for the day. Before
 sign-in, frames over 16 KiB are refused (on the relay pipe, from the record header, before the body is read).
-An administrator clears a lockout with `ppm-console-host.exe reopen <direct|relay>` (admin pipe).
+An administrator clears a lockout with `ppm-console-host.exe reopen <direct|relay|tunnel>` (admin pipe).
 
 ## 3. Session
 
@@ -276,8 +282,8 @@ while the service serves no UI package.
 A bare `off` line (earlier clients) still turns the service off. `ppm-console-host.exe status` prints both answers.
 
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
-`{"cmd":"enroll-code","path":"direct|relay"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
-`{"cmd":"reopen","path":"direct|relay"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`), only when the
+`{"cmd":"enroll-code","path":"direct|relay|tunnel"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
+`{"cmd":"reopen","path":"direct|relay|tunnel"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`), only when the
 caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
 caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`. PPM has no
 reason to open it.

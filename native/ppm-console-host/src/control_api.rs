@@ -65,6 +65,7 @@ fn path_name(p: Path) -> &'static str {
     match p {
         Path::Direct => "direct",
         Path::Relay => "relay",
+        Path::Tunnel => "tunnel",
     }
 }
 

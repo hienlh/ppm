@@ -35,12 +35,20 @@ const USER_HANDLE_LABEL: &[u8] = b"ppm-console-host/1 user-handle";
 pub const POINT_LEN: usize = 65;
 pub const NONCE_LEN: usize = 32;
 
-/// Which door the viewer came through. A passkey enrolled on one path never opens the other.
+/// Which door the viewer came through. A passkey, enrollment code, resume ticket or lockout of one
+/// door never counts at another, and each door has its own byte in the transcript hash, so two
+/// doors' handshakes can never be confused.
+///
+/// - `Direct`: the service's own page over Tailscale. Full rights.
+/// - `Relay`: through PPM. The signed-in user's rights only (security design D18.4).
+/// - `Tunnel`: the service's own page on the owner's Cloudflare hostname (D19). The user's rights
+///   unless an admin turned full rights on for it; see `TunnelDoor::full`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Path {
     Direct,
     Relay,
+    Tunnel,
 }
 
 impl Path {
@@ -48,6 +56,7 @@ impl Path {
         match self {
             Path::Direct => 1,
             Path::Relay => 2,
+            Path::Tunnel => 3,
         }
     }
 }

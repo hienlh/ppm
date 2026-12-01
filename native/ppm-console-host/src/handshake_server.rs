@@ -33,6 +33,19 @@ pub struct ServiceIdentity {
     /// Developer mode only: let a relay passkey be enrolled on `http://localhost:<port>`, which a
     /// browser treats as a secure context. Never set by the installed service.
     pub allow_localhost_relay: bool,
+    /// The `tunnel` door, when an admin set one up; `None` refuses every tunnel hello.
+    pub tunnel: Option<TunnelDoor>,
+}
+
+/// The service's own page on the owner's Cloudflare hostname (security design D19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelDoor {
+    /// The hostname, and `https://<hostname>`: what tunnel passkeys are enrolled under.
+    pub rp_id: String,
+    pub origin: String,
+    /// Full rights, as on Tailscale. Off unless an admin turned it on for an account of its own
+    /// (D19.0); off, a tunnel session acts with the signed-in user's rights, like the relay.
+    pub full: bool,
 }
 
 /// Everything the handshake reads or changes besides its own state.
@@ -146,6 +159,13 @@ impl Handshake {
                                 Ok(("localhost".to_string(), origin.clone().unwrap_or_default()))
                             }
                             Path::Relay => relay_enrollment_origin(rp_id.as_deref(), origin.as_deref()),
+                            // Like the direct page: served by the service on its own hostname.
+                            Path::Tunnel => match &id.tunnel {
+                                None => Err("the tunnel door is not set up".to_string()),
+                                Some(t) if rp_id.as_deref().is_some_and(|r| r != t.rp_id) => Err("rpId is not this tunnel's hostname".to_string()),
+                                Some(t) if origin.as_deref().is_some_and(|o| o != t.origin) => Err("origin is not this tunnel's hostname".to_string()),
+                                Some(t) => Ok((t.rp_id.clone(), t.origin.clone())),
+                            },
                         };
                         let (rp_id, origin) = match place {
                             Ok(p) => p,
@@ -233,6 +253,9 @@ impl Handshake {
         if path == Path::Direct && id.direct_rp_id.is_empty() {
             return (vec![plain_bye(ByeReason::ServiceStopping)], reject(ByeReason::ServiceStopping, false, "the direct name is not known yet"));
         }
+        if path == Path::Tunnel && id.tunnel.is_none() {
+            return (vec![plain_bye(ByeReason::ServiceStopping)], reject(ByeReason::ServiceStopping, false, "the tunnel door is not set up"));
+        }
         if path == Path::Relay && !id.relay_enabled {
             return (vec![plain_bye(ByeReason::RelayDisabled)], reject(ByeReason::RelayDisabled, false, "relay is off"));
         }
@@ -254,15 +277,21 @@ impl Handshake {
         let service_static = point_bytes(&id.static_key.verifying_key().into());
         let th = transcript_hash(path, &client_bytes, &service_eph, &service_static, &nonce);
         let keys = derive_session_keys(&ecdh_shared(&eph, &client_point.1), &th);
-        let direct = path == Path::Direct;
+        // The page states where passkeys live on the doors the service serves itself; the relay's
+        // passkeys keep the origin each was enrolled on.
+        let place = match path {
+            Path::Direct => Some((id.direct_rp_id.clone(), id.direct_origin.clone())),
+            Path::Tunnel => id.tunnel.as_ref().map(|t| (t.rp_id.clone(), t.origin.clone())),
+            Path::Relay => None,
+        };
         let challenge = ServiceMsg::Challenge {
             v: PROTOCOL_VERSION,
             service_eph: b64(&service_eph),
             service_static: b64(&service_static),
             static_sig: b64(&sign_transcript(&id.static_key, &th)),
             nonce: b64(&nonce),
-            rp_id: direct.then(|| id.direct_rp_id.clone()),
-            origin: direct.then(|| id.direct_origin.clone()),
+            rp_id: place.as_ref().map(|p| p.0.clone()),
+            origin: place.map(|p| p.1),
             active: st.session_active,
             core_version: id.core_version.clone(),
         };

@@ -42,6 +42,9 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPolicy {
     pub path: Path,
+    /// Acts with the signed-in user's rights only: the relay always, the tunnel door unless an
+    /// admin gave it full rights (security design D18.4, D19.0).
+    capped: bool,
     pub control: bool,
     credential_id: String,
     /// Tailscale node of the device that opened it; `None` on the relay, where PPM is the peer.
@@ -54,7 +57,19 @@ pub struct SessionPolicy {
 
 impl SessionPolicy {
     pub fn open(path: Path, credential_id: &str, node_id: Option<&str>, now_ms: u64) -> Self {
-        Self { path, control: false, credential_id: credential_id.into(), node_id: node_id.map(str::to_string), started_ms: now_ms, dropped_at_ms: None, confirmed: None }
+        Self { path, capped: path != Path::Direct, control: false, credential_id: credential_id.into(), node_id: node_id.map(str::to_string), started_ms: now_ms, dropped_at_ms: None, confirmed: None }
+    }
+
+    /// Full rights for a tunnel session whose door an admin set up for them; nothing else changes.
+    pub fn with_full_rights(mut self) -> Self {
+        if self.path == Path::Tunnel {
+            self.capped = false;
+        }
+        self
+    }
+
+    pub fn capped(&self) -> bool {
+        self.capped
     }
 
     pub fn started_ms(&self) -> u64 {
@@ -75,7 +90,7 @@ impl SessionPolicy {
 
     /// Whether acting on `surface` needs a confirmation in this session.
     pub fn needs_confirm(&self, surface: SurfaceKind) -> bool {
-        self.path == Path::Relay && surface.is_sensitive()
+        self.capped && surface.is_sensitive()
     }
 
     /// A confirmation for one appearance of `surface` checked out: act there until `until_ms`.
@@ -95,7 +110,7 @@ impl SessionPolicy {
     /// the admin process the last refused click aimed at (`refused_target`), if there was one.
     pub fn confirm_target(&self, surface: SurfaceKind, instance: u64, refused_target: u64) -> Option<(SurfaceKind, u64)> {
         match surface {
-            _ if self.path != Path::Relay || !RELAY_CONFIRMATIONS => None,
+            _ if !self.capped || !RELAY_CONFIRMATIONS => None,
             s if s.is_sensitive() => Some((s, instance)),
             SurfaceKind::None if refused_target != 0 => Some((SurfaceKind::Elevated, refused_target)),
             _ => None,
@@ -114,9 +129,9 @@ impl SessionPolicy {
         }
     }
 
-    /// The approval a relay input carries down to the worker (`None` on the direct path).
+    /// The approval a capped session's input carries down to the worker (`None` with full rights).
     pub fn approval(&self, surface: SurfaceKind, instance: u64, now_ms: u64) -> Option<Approval> {
-        if self.path != Path::Relay {
+        if !self.capped {
             return None;
         }
         Some(match self.covering(surface, instance, now_ms) {
@@ -201,13 +216,13 @@ impl SessionPolicy {
 /// Whether a session may paste into or read the console's clipboard now (security design D13):
 /// with control on, on the normal desktop only, so a password typed at sign-in, lock or UAC never
 /// leaves through it. An admin window in front is the direct path's alone, as for input.
-pub fn clipboard_decision(control: bool, path: Path, surface: SurfaceKind) -> Result<(), BlockedReason> {
+pub fn clipboard_decision(control: bool, capped: bool, surface: SurfaceKind) -> Result<(), BlockedReason> {
     if !control {
         return Err(BlockedReason::ViewOnly);
     }
     match surface {
         SurfaceKind::None => Ok(()),
-        SurfaceKind::Elevated if path == Path::Direct => Ok(()),
+        SurfaceKind::Elevated if !capped => Ok(()),
         SurfaceKind::Elevated => Err(BlockedReason::NeedsDirect),
         _ => Err(BlockedReason::NotDesktop),
     }
@@ -216,11 +231,11 @@ pub fn clipboard_decision(control: bool, path: Path, surface: SurfaceKind) -> Re
 /// Whether a session may turn privacy mode on now (security design D16): it blocks the machine's
 /// own mouse and keyboard, which the signed-in user cannot do, so the relay never may (D18.4);
 /// with control on, from the normal desktop. Turning it off is always allowed.
-pub fn privacy_decision(control: bool, path: Path, surface: SurfaceKind) -> Result<(), BlockedReason> {
+pub fn privacy_decision(control: bool, capped: bool, surface: SurfaceKind) -> Result<(), BlockedReason> {
     if !control {
         return Err(BlockedReason::ViewOnly);
     }
-    if path != Path::Direct {
+    if capped {
         return Err(BlockedReason::NeedsDirect);
     }
     match surface {
@@ -389,23 +404,23 @@ mod tests {
     #[test]
     fn the_clipboard_is_the_normal_desktop_s_and_needs_control() {
         use SurfaceKind::*;
-        assert_eq!(clipboard_decision(false, Path::Direct, None), Err(BlockedReason::ViewOnly));
-        assert_eq!(clipboard_decision(true, Path::Direct, None), Ok(()));
-        assert_eq!(clipboard_decision(true, Path::Relay, None), Ok(()));
-        assert_eq!(clipboard_decision(true, Path::Direct, Elevated), Ok(()));
-        assert_eq!(clipboard_decision(true, Path::Relay, Elevated), Err(BlockedReason::NeedsDirect));
+        assert_eq!(clipboard_decision(false, false, None), Err(BlockedReason::ViewOnly));
+        assert_eq!(clipboard_decision(true, false, None), Ok(()));
+        assert_eq!(clipboard_decision(true, true, None), Ok(()));
+        assert_eq!(clipboard_decision(true, false, Elevated), Ok(()));
+        assert_eq!(clipboard_decision(true, true, Elevated), Err(BlockedReason::NeedsDirect));
         for s in [Login, Lock, Uac, Secure, Unknown] {
-            assert_eq!(clipboard_decision(true, Path::Direct, s), Err(BlockedReason::NotDesktop), "{s:?}");
+            assert_eq!(clipboard_decision(true, false, s), Err(BlockedReason::NotDesktop), "{s:?}");
         }
     }
 
     #[test]
     fn privacy_mode_is_the_direct_path_s_with_control_on_the_desktop() {
         use SurfaceKind::*;
-        assert_eq!(privacy_decision(false, Path::Direct, None), Err(BlockedReason::ViewOnly));
-        assert_eq!(privacy_decision(true, Path::Relay, None), Err(BlockedReason::NeedsDirect));
-        assert_eq!(privacy_decision(true, Path::Direct, None), Ok(()));
-        assert_eq!(privacy_decision(true, Path::Direct, Elevated), Ok(()));
-        assert_eq!(privacy_decision(true, Path::Direct, Lock), Err(BlockedReason::NotDesktop));
+        assert_eq!(privacy_decision(false, false, None), Err(BlockedReason::ViewOnly));
+        assert_eq!(privacy_decision(true, true, None), Err(BlockedReason::NeedsDirect));
+        assert_eq!(privacy_decision(true, false, None), Ok(()));
+        assert_eq!(privacy_decision(true, false, Elevated), Ok(()));
+        assert_eq!(privacy_decision(true, false, Lock), Err(BlockedReason::NotDesktop));
     }
 }

@@ -283,7 +283,7 @@ fn build_gatekeeper(paths: &InstallPaths, relay: bool) -> Result<Gatekeeper, Str
     let machine_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "this PC".into());
     // The direct name is filled in once Tailscale answers (net::serve); until then only the relay
     // can open a session.
-    let identity = ServiceIdentity { static_key, direct_rp_id: String::new(), direct_origin: String::new(), machine_name, core_version: env!("CARGO_PKG_VERSION").into(), relay_enabled: relay, allow_localhost_relay: false };
+    let identity = ServiceIdentity { static_key, direct_rp_id: String::new(), direct_origin: String::new(), machine_name, core_version: env!("CARGO_PKG_VERSION").into(), relay_enabled: relay, allow_localhost_relay: false, tunnel: None };
     let random = Box::new(|b: &mut [u8]| getrandom::getrandom(b).expect("system randomness"));
     Ok(Gatekeeper::new(identity, credentials, lockouts, Some(files), random))
 }

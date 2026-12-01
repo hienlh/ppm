@@ -83,7 +83,8 @@ pub struct Gatekeeper {
     state: Mutex<State>,
     files: Option<StateFiles>,
     random: Mutex<Random>,
-    pending: [AtomicUsize; 2],
+    /// Handshakes in progress, one count per door (indexed by `Path::byte() - 1`).
+    pending: [AtomicUsize; 3],
     /// (minute, logged, skipped): someone hammering the doors must not flush the log.
     refusal_log: Mutex<(u64, u32, u32)>,
 }
@@ -93,6 +94,8 @@ pub struct Grant {
     pub session_id: String,
     pub holder: u64,
     pub path: Path,
+    /// The session acts with the signed-in user's rights only (see `SessionPolicy::capped`).
+    pub capped: bool,
     pub resumed: bool,
     pub ticket: ResumeTicket,
     pub sealer: Sealer,
@@ -104,7 +107,7 @@ pub struct Grant {
 impl Gatekeeper {
     pub fn new(identity: ServiceIdentity, credentials: CredentialStore, lockouts: Lockouts, files: Option<StateFiles>, random: Random) -> Self {
         let state = State { credentials, codes: EnrollCodes::default(), tickets: vec![], lockouts, current: None, next_holder: 1 };
-        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0)], refusal_log: Mutex::new((0, 0, 0)) }
+        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)], refusal_log: Mutex::new((0, 0, 0)) }
     }
 
     /// The MagicDNS name and `https://<name>:<port>` direct passkeys are enrolled under.
@@ -112,6 +115,11 @@ impl Gatekeeper {
         let mut id = self.identity.write().unwrap_or_else(|e| e.into_inner());
         id.direct_rp_id = rp_id.to_string();
         id.direct_origin = origin.to_string();
+    }
+
+    /// The tunnel door's hostname and rights, or `None` to close it (an admin's `set-tunnel`).
+    pub fn set_tunnel(&self, tunnel: Option<crate::handshake_server::TunnelDoor>) {
+        self.identity.write().unwrap_or_else(|e| e.into_inner()).tunnel = tunnel;
     }
 
     pub fn core_version(&self) -> String {
@@ -245,6 +253,8 @@ impl Gatekeeper {
     }
 
     fn grant(&self, o: Opened, path: Path, node_id: Option<&str>, now: u64, log: &dyn Fn(&str)) -> Option<Grant> {
+        // A tunnel session gets full rights only if an admin gave the door them (D19.0).
+        let full_tunnel = path == Path::Tunnel && self.identity.read().unwrap_or_else(|e| e.into_inner()).tunnel.as_ref().is_some_and(|t| t.full);
         let mut st = self.lock();
         let holder = st.next_holder;
         st.next_holder += 1;
@@ -278,7 +288,7 @@ impl Gatekeeper {
                 if st.current.is_some() {
                     log("a newer sign-in replaces the open session");
                 }
-                st.current = Some(Current { id: id.clone(), policy: SessionPolicy::open(path, &o.credential_id, node_id, now), holder, next_confirm: 0, pending_confirm: None });
+                st.current = Some(Current { id: id.clone(), policy: if full_tunnel { SessionPolicy::open(path, &o.credential_id, node_id, now).with_full_rights() } else { SessionPolicy::open(path, &o.credential_id, node_id, now) }, holder, next_confirm: 0, pending_confirm: None });
                 id
             }
         };
@@ -295,15 +305,18 @@ impl Gatekeeper {
         st.tickets.push(ticket.clone());
         self.save(&st, log);
         log(&format!("{path:?} session {} for passkey {}", if resumed { "resumed" } else { "opened" }, short(&o.credential_id)));
-        Some(Grant { session_id, holder, path, resumed, ticket, sealer: o.sealer, opener: o.opener, th: o.th })
+        // Read back from the session itself; one that is somehow not ours any more stays capped.
+        let capped = st.current.as_ref().filter(|c| c.id == session_id).is_none_or(|c| c.policy.capped());
+        drop(st);
+        Some(Grant { session_id, holder, path, capped, resumed, ticket, sealer: o.sealer, opener: o.opener, th: o.th })
     }
 
-    /// Why this connection must stop, if it must: replaced by a newer sign-in, or past eight hours.
     /// Whether `g` is still the open session (expired or not): false once another sign-in has replaced it.
     pub fn holds(&self, g: &Grant) -> bool {
         self.lock().current.as_ref().is_some_and(|c| c.id == g.session_id && c.holder == g.holder)
     }
 
+    /// Why this connection must stop, if it must: replaced by a newer sign-in, or past eight hours.
     pub fn still_holds(&self, g: &Grant, now_ms: u64) -> Result<(), ByeReason> {
         let st = self.lock();
         match &st.current {
@@ -347,7 +360,7 @@ impl Gatekeeper {
         self.random(&mut nonce);
         let mut st = self.lock();
         let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or(BlockedReason::Unsupported)?;
-        if c.policy.path == Path::Relay && !RELAY_CONFIRMATIONS {
+        if c.policy.capped() && !RELAY_CONFIRMATIONS {
             return Err(BlockedReason::NeedsDirect);
         }
         let (target, target_instance) = c.policy.confirm_target(surface, instance, refused_target).ok_or(BlockedReason::Unsupported)?;

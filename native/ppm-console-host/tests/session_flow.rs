@@ -31,6 +31,12 @@ const RP: &str = "hien-pc.tail1234.ts.net";
 const ORIGIN: &str = "https://hien-pc.tail1234.ts.net:8444";
 const RELAY_RP: &str = "ppm.example.com";
 const RELAY_ORIGIN: &str = "https://ppm.example.com";
+const TUNNEL_RP: &str = "console.example.com";
+const TUNNEL_ORIGIN: &str = "https://console.example.com";
+
+fn tunnel_door(full: bool) -> ppm_console_host::handshake_server::TunnelDoor {
+    ppm_console_host::handshake_server::TunnelDoor { rp_id: TUNNEL_RP.into(), origin: TUNNEL_ORIGIN.into(), full }
+}
 
 struct FakeScreen {
     surface: Mutex<SurfaceKind>,
@@ -159,7 +165,7 @@ struct World {
 
 impl World {
     fn new(surface: SurfaceKind) -> Self {
-        let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
+        let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false, tunnel: Some(tunnel_door(false)) };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
         Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_calls: Mutex::new(vec![]), privacy_calls: Mutex::new(vec![]), streaming_calls: Mutex::new(vec![]), audio: Mutex::new(Default::default()) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
@@ -213,7 +219,11 @@ fn enroll(w: &World, path: Path, node: Option<&str>, seed: u8, auth: &Authentica
     handshake(&mut mine, &mut v);
     let th = v.th();
     let mut begin = json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code.code, &th), &th))});
-    let (rp, origin) = if path == Path::Relay { (RELAY_RP, RELAY_ORIGIN) } else { (RP, ORIGIN) };
+    let (rp, origin) = match path {
+        Path::Relay => (RELAY_RP, RELAY_ORIGIN),
+        Path::Tunnel => (TUNNEL_RP, TUNNEL_ORIGIN),
+        Path::Direct => (RP, ORIGIN),
+    };
     if path == Path::Relay {
         begin["rpId"] = json!(rp);
         begin["origin"] = json!(origin);
@@ -635,4 +645,74 @@ fn a_replaced_session_leaves_the_new_sessions_screen_alone() {
     assert_eq!(*w.screen.streaming_calls.lock().unwrap(), vec![true, true], "A starts, B starts: A's end stopped nothing");
     assert_eq!(*w.screen.audio_calls.lock().unwrap(), vec![false, true, false, true], "A's fresh start, A on, B's fresh start, B on");
     assert_eq!(*w.screen.privacy_calls.lock().unwrap(), vec![true, false, true], "A on, B's fresh start, B on: nothing from A's end");
+}
+/// The tunnel door (security design D19) is a door of its own: by default it acts with the
+/// signed-in user's rights, like the relay, and only an admin's full-rights setting changes that.
+#[test]
+fn the_tunnel_door_acts_with_the_users_rights_unless_an_admin_gave_it_full_rights() {
+    let w = World::new(SurfaceKind::Uac);
+    let mut auth = Authenticator::new(15);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Tunnel, None, 15, &auth);
+    assert_eq!((session["path"].as_str(), session["caps"]["enrollCode"].as_bool()), (Some("tunnel"), Some(false)));
+    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut link, &mut v, "control");
+    link.send(&v.seal(&press())).unwrap();
+    let b = next(&mut link, &mut v, "blocked");
+    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-direct"), Some("uac")));
+    *w.screen.surface.lock().unwrap() = SurfaceKind::None;
+    std::thread::sleep(Duration::from_millis(60));
+    link.send(&v.seal(&json!({"t":"privacy","on":true}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "needs-direct", "privacy mode blocks input the user cannot block");
+    assert_eq!(w.screen.presses(), 0);
+
+    // An admin gives the door full rights: the next session clicks the UAC prompt.
+    w.gate.set_tunnel(Some(tunnel_door(true)));
+    *w.screen.surface.lock().unwrap() = SurfaceKind::Uac;
+    let (mut l2, theirs) = memory_pair();
+    let _svc2 = w.serve(theirs, Path::Tunnel, None);
+    let mut v2 = Viewer::new(Path::Tunnel, 16);
+    handshake(&mut l2, &mut v2);
+    l2.send(&v2.seal(&auth.assert(&v2.th(), TUNNEL_RP, TUNNEL_ORIGIN))).unwrap();
+    next(&mut l2, &mut v2, "session");
+    l2.send(&v2.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut l2, &mut v2, "control");
+    l2.send(&v2.seal(&press())).unwrap();
+    l2.send(&v2.seal(&json!({"t":"ping","n":1}))).unwrap();
+    next(&mut l2, &mut v2, "pong");
+    assert_eq!(w.screen.presses(), 1, "with full rights the press reaches the UAC prompt");
+}
+
+/// A passkey or enrollment code of one door never opens another: each door has its own byte in
+/// the transcript hash and its own passkeys and codes.
+#[test]
+fn a_passkey_or_code_from_one_door_never_opens_the_tunnel_door() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(17);
+    let (_d, _dv, _, _dsvc) = enroll(&w, Path::Direct, Some("nPHONE"), 17, &auth);
+    // The direct passkey, signed for the tunnel's hostname, on the tunnel door: no such passkey there.
+    let (mut l, theirs) = memory_pair();
+    let svc = w.serve(theirs, Path::Tunnel, None);
+    let mut v = Viewer::new(Path::Tunnel, 18);
+    handshake(&mut l, &mut v);
+    l.send(&v.seal(&auth.assert(&v.th(), TUNNEL_RP, TUNNEL_ORIGIN))).unwrap();
+    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-failed");
+    assert!(svc.join().unwrap().is_none());
+    // A tunnel enrollment code on the direct door: refused.
+    let code = w.gate.issue_code(Path::Tunnel, w.now());
+    let (mut l, theirs) = memory_pair();
+    let svc = w.serve(theirs, Path::Direct, Some("nPHONE"));
+    let mut v = Viewer::new(Path::Direct, 19);
+    handshake(&mut l, &mut v);
+    let th = v.th();
+    l.send(&v.seal(&json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code.code, &th), &th))}))).unwrap();
+    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-failed");
+    assert!(svc.join().unwrap().is_none());
+    // A viewer that says "direct" on the tunnel door is refused before any key is made.
+    let (mut l, theirs) = memory_pair();
+    let svc = w.serve(theirs, Path::Tunnel, None);
+    l.send(&Viewer::new(Path::Direct, 20).hello()).unwrap();
+    let f = l.recv(Duration::from_secs(5)).unwrap().unwrap();
+    let bye: Value = serde_json::from_str(parse_plain_frame(&f).unwrap()).unwrap();
+    assert_eq!((bye["t"].as_str(), bye["reason"].as_str()), (Some("bye"), Some("protocol")));
+    assert!(svc.join().unwrap().is_none());
 }

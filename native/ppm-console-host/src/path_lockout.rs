@@ -93,11 +93,14 @@ impl PathLockout {
     }
 }
 
-/// Both doors' state, as saved on disk.
+/// Every door's state, as saved on disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lockouts {
     pub direct: PathLockout,
     pub relay: PathLockout,
+    /// Missing from files written before the tunnel door existed: a clean slate.
+    #[serde(default)]
+    pub tunnel: PathLockout,
 }
 
 impl Lockouts {
@@ -105,11 +108,12 @@ impl Lockouts {
         match path {
             Path::Direct => &mut self.direct,
             Path::Relay => &mut self.relay,
+            Path::Tunnel => &mut self.tunnel,
         }
     }
 
     /// A missing or unreadable file counts as a clean slate only when it is missing: an unreadable
-    /// one keeps both doors shut, so corrupting it never reopens a disabled path.
+    /// one keeps every door shut, so corrupting it never reopens a disabled path.
     pub fn load(file: &std::path::Path) -> Self {
         match std::fs::read_to_string(file) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| Self::both_disabled()),
@@ -120,7 +124,7 @@ impl Lockouts {
 
     fn both_disabled() -> Self {
         let off = PathLockout { disabled: true, ..PathLockout::default() };
-        Self { direct: off.clone(), relay: off }
+        Self { direct: off.clone(), relay: off.clone(), tunnel: off }
     }
 
     /// Write a temporary file next to it, then rename over: a crash never leaves half a file.

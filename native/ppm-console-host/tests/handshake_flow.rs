@@ -39,6 +39,7 @@ impl Service {
             core_version: "1.0.0".into(),
             relay_enabled: true,
             allow_localhost_relay: false,
+            tunnel: None,
         };
         let mut codes = EnrollCodes::default();
         codes.issue(DIRECT_CODE.into(), Path::Direct, 0);

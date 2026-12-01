@@ -103,11 +103,12 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
     let path = match parsed.as_ref().map(|v| &v["path"]) {
         Some(p) if p == "direct" => Path::Direct,
         Some(p) if p == "relay" => Path::Relay,
-        _ => return refuse("commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay\"}"),
+        Some(p) if p == "tunnel" => Path::Tunnel,
+        _ => return refuse("commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"}"),
     };
     let cmd = parsed.as_ref().and_then(|v| v["cmd"].as_str()).unwrap_or("").to_string();
     if cmd != "enroll-code" && cmd != "reopen" {
-        return refuse("commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay\"}");
+        return refuse("commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"}");
     }
     match caller_ok {
         Ok(true) => {}
@@ -199,6 +200,7 @@ mod tests {
             core_version: "0".into(),
             relay_enabled: true,
             allow_localhost_relay: false,
+            tunnel: None,
         };
         Arc::new(Gatekeeper::new(identity, Default::default(), Default::default(), None, Box::new(|b: &mut [u8]| getrandom::getrandom(b).unwrap())))
     }

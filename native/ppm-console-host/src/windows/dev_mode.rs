@@ -210,7 +210,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     let lockouts = Lockouts::load(&files.lockouts);
-    let identity = ServiceIdentity { static_key, direct_rp_id: "localhost".into(), direct_origin: origin.clone(), machine_name: "DEV".into(), core_version: env!("CARGO_PKG_VERSION").into(), relay_enabled: true, allow_localhost_relay: true };
+    let identity = ServiceIdentity { static_key, direct_rp_id: "localhost".into(), direct_origin: origin.clone(), machine_name: "DEV".into(), core_version: env!("CARGO_PKG_VERSION").into(), relay_enabled: true, allow_localhost_relay: true, tunnel: None };
     let gate = Arc::new(Gatekeeper::new(identity, credentials, lockouts, Some(files), Box::new(|b: &mut [u8]| getrandom::getrandom(b).expect("system randomness"))));
     let source = if opts.desktop { desktop_frames() } else { Box::new(test_pattern) as FrameSource };
     let open_h264 = opts.h264.then(super::h264_mft::opener);
