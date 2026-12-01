@@ -1,0 +1,27 @@
+{
+  "cases": [
+    {"name": "a watch report, restart news and manager news in one turn", "watch": [
+      {"watchId": "w1", "kind": "interrupted", "project": "ppm", "sessionId": "s1", "providerId": "claude", "title": "Cut off by the restart", "at": 1767225600000}
+    ], "news": [
+      {"kind": "report", "key": "card-1", "project": "ppm", "sessionId": "m1", "at": 1767225700000, "reportKind": "done", "title": "Shipped"},
+      {"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "manual", "toVersion": "1.0.0"}],
+        "chats": [{"sessionId": "s1", "providerId": "claude", "projectName": "ppm", "title": "Cut off by the restart", "lastAt": 1767225500000, "restartAt": 1767225600000, "prompt": "Do the thing"}]}},
+      {"kind": "late_reply", "key": "late-1", "project": "ppm", "sessionId": "m1", "at": 1767225800000, "text": "Answer"}
+    ]},
+    {"name": "restart news comes before manager news whatever the order they arrived in", "news": [
+      {"kind": "report", "key": "card-1", "project": "ppm", "sessionId": "m1", "at": 1767225700000, "reportKind": "urgent", "title": "Look"},
+      {"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "boot", "toVersion": "1.0.0"}], "chats": []}}
+    ]},
+    {"name": "only restart news", "news": [
+      {"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "boot", "toVersion": "1.0.0"}], "chats": []}}
+    ]},
+    {"name": "only manager news", "news": [
+      {"kind": "late_reply", "key": "late-1", "project": "ppm", "sessionId": "m1", "at": 1767225800000, "text": "Answer"}
+    ]},
+    {"name": "only a watch report", "watch": [
+      {"watchId": "w1", "kind": "done", "project": "ppm", "sessionId": "s1", "providerId": "claude", "title": "T", "finalText": "ok", "at": 1767225600000}
+    ], "news": []},
+    {"name": "the watch report and the news are cut on their own, not together", "watch": {"$each": [10, {"watchId": "w{i}", "kind": "done", "project": {"$repeat": ["p", 100]}, "sessionId": {"$repeat": ["s", 80]}, "providerId": "claude", "title": {"$repeat": ["t", 120]}, "finalText": {"$repeat": ["answer ", 100]}, "at": 1767225600000}]},
+     "news": {"$each": [12, {"kind": "report", "key": "k{i}", "project": {"$repeat": ["p", 100]}, "sessionId": "m{i}", "at": 1767225600000, "reportKind": "urgent", "title": {"$repeat": ["t", 120]}, "body": {"$repeat": ["b", 500]}}]}}
+  ]
+}
