@@ -27,6 +27,7 @@ const MAX_KEYS: usize = 2000;
 const MAX_ANCESTORS: usize = 20;
 const CRASH: &str = "\0crash";
 const ANSWER_ERROR: &str = "answer must be keep, open or revert, and files must name each file's path and version";
+mod turn_calls;
 
 pub fn routes() -> Router<Server> {
     const B: &str = "/api/project/{name}/chat/sessions/{id}/file-changes";
@@ -371,10 +372,16 @@ async fn turns(State(server): State<Server>, Path((name, id)): Path<(String, Str
             let s = session(c, &home, &name, &id)?;
             let query = super::query_first(raw.as_deref());
             let provider = query.get("providerId").filter(|p| !p.is_empty()).cloned().unwrap_or_else(|| (if s.codex { "codex" } else { "claude" }).to_string());
-            if has_history(&shared, &s, &name, &provider) {
-                return Err(unsupported());
-            }
-            Ok(json!({"turns":[],"total":0,"paths":[]}))
+            let messages=match provider.as_str() {
+                "claude"=>super::turns::session_file(&s.project_path,&s.id).ok()
+                    .map(|p|crate::chat::history::parse_transcript(&shared,&p,&s.id)).transpose()?
+                    .flatten().map(|(messages,_)|messages).unwrap_or_default(),
+                "codex"=>crate::chat::rollout::read(&shared,&name,&s.id)?,
+                _=>Vec::new(),
+            };
+            let limit=query.get("limit").and_then(|s|s.trim().parse::<f64>().ok())
+                .filter(|n|n.is_finite() && *n>=1. && n.fract()==0.).map_or(20,|n|n.min(50.) as usize);
+            Ok(turn_calls::summarize(&messages,limit))
         })
         .await,
     )
