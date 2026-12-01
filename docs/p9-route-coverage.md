@@ -1,5 +1,7 @@
 # P9 route coverage
 
+At local merge `b1677c3`, the paired sweep on ports 8303/8305 matched all 108 route statuses against TypeScript. The tested Rust binary had SHA-256 `f7c18d220ad9bacc6d42dd5de1b86157a01efaf905a7d171d18272a204e19165`.
+
 The fixture enumerates the Hono routes mounted by the TypeScript reference at `b22b8718`. It sends each method to both servers with a scratch project, disposable design, empty request bodies and unknown record IDs. The MCP endpoints use POST and the guest catch-all uses GET. A matching refusal checks routing. Successful operations have separate contract suites.
 
 | Route | Method | Rust HTTP | TS HTTP | Fixture |

@@ -1,6 +1,6 @@
 # P8 route coverage
 
-**Route sweep passed at `0bce40b`.** All 193 HTTP method and route pairs have a named fixture. None returned 501, 405 or an unexpected HTML response. The group WebSocket upgraded. The paired suites matched 124 Assistant steps, 85 settings steps and 17 notify-manager steps per server. The P8 feature gate remains open in [the checklist](p8-checklist.md).
+**Route sweep passed on the P9 merge at `b1677c3`.** All 193 HTTP method and route pairs have a named fixture. None returned 501, 405 or an unexpected HTML response. The group WebSocket upgraded. The P8 feature gate remains open in [the checklist](p8-checklist.md).
 
 The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `799de1bb4fde7b936ae5a0fb1beda369b53926c1338dfb25514fabbabbea767c`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
