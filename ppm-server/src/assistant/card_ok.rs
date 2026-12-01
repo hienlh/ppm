@@ -1,0 +1,147 @@
+//! When a needs-decision card may take the user's OK, or a press on one of its choices (TS `card-ok-rule.ts`).
+//!
+//! An OK is an approval: it tells the manager to send exactly the draft the user saw; a choice tells it which of the
+//! actions the card offered to take. So it meets the same bar as Allow on an approval card: the title, body and draft
+//! fit a phone message whole, and nothing in them — the choices included — was hidden as a secret. "Fits" is measured
+//! on the Telegram message as it would be sent (hidden characters revealed, the label, provenance and hint around it),
+//! so a card offering OK is never one Telegram refuses as too long. The same rule holds in PPM and on Telegram.
+use super::telegram::card_format::{format_manager_card, units, CardView, Detail, Op, REVIEW_FIT_MAX};
+use super::telegram::redact::redact_secrets;
+use serde_json::Value;
+
+/// Kinds that may take the user's OK (`POST /cards/:id/ok`).
+pub const OK_CARD_KINDS: [&str; 2] = ["needs_decision", "urgent"];
+
+/// Whether the card's whole decision fits and shows nothing hidden. A choice's description says what pressing it does:
+/// it must hide nothing, but it does not count towards the fit, because a card too long for one message keeps its
+/// buttons and has its descriptions cut on Telegram instead.
+pub fn card_ok_offered(card: &Value) -> bool {
+    let kind = card["kind"].as_str().unwrap_or("");
+    if !OK_CARD_KINDS.contains(&kind) {
+        return false;
+    }
+    let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
+    let draft = &card["payload"]["draft"];
+    let options = card["payload"]["options"].as_array().cloned().unwrap_or_default();
+    let mut parts = vec![text(&card["title"]), text(&card["body"])];
+    if draft.is_object() {
+        parts.push(text(&draft["to"]));
+        parts.push(text(&draft["text"]));
+    }
+    parts.extend(options.iter().map(|o| text(&o["label"])));
+    let mut hidden = 0;
+    let mut shown_length = 0;
+    for part in &parts {
+        let (shown, n) = redact_secrets(part);
+        hidden += n;
+        shown_length += units(&shown);
+    }
+    for option in &options {
+        hidden += redact_secrets(&text(&option["description"])).1;
+    }
+    let length: usize = parts.iter().map(|p| units(p)).sum();
+    if hidden != 0 || length > REVIEW_FIT_MAX || shown_length > REVIEW_FIT_MAX {
+        return false;
+    }
+    // The whole card as Telegram would get it, OK offered: the formatter sends the preview instead, without the OK or
+    // the choices, when that would not fit one message.
+    let whole = format_manager_card(CardView { card, ok_offered: true, file_link_base: None }, Detail::Full);
+    whole.buttons.iter().any(|b| matches!(b.op, Op::Ok | Op::Choose))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::telegram::card_format::{card_end_line, escape_hidden_characters, format_file_size, Formatted};
+    use serde_json::{json, Map};
+
+    /// `{"$repeat": ["ab ", 3]}` stands for `"ab ab ab "`, as the TS runner reads it.
+    fn resolve(v: Value) -> Value {
+        match v {
+            Value::Object(o) if o.get("$repeat").is_some_and(Value::is_array) => {
+                let r = o["$repeat"].as_array().unwrap();
+                Value::String(r[0].as_str().unwrap().repeat(r[1].as_u64().unwrap() as usize))
+            }
+            Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, resolve(v))).collect()),
+            Value::Array(a) => Value::Array(a.into_iter().map(resolve).collect()),
+            other => other,
+        }
+    }
+
+    fn shown(f: Formatted) -> Value {
+        let op = |o: Op| match o {
+            Op::Ok => "ok",
+            Op::Choose => "choose",
+            Op::Approve => "approve",
+            Op::Revert => "revert",
+        };
+        let buttons: Vec<Value> = f
+            .buttons
+            .iter()
+            .map(|b| {
+                let mut v = json!({"text": b.text, "op": op(b.op)});
+                if let Some(id) = &b.option_id {
+                    v["optionId"] = json!(id);
+                }
+                v
+            })
+            .collect();
+        json!({"html": f.html, "buttons": buttons})
+    }
+
+    /// The corpus in tests/contracts/card-format-traces, recorded from the pinned TypeScript formatter.
+    fn replay(scenario: &str) -> Value {
+        let scenario = resolve(serde_json::from_str(scenario).unwrap());
+        let list = |key: &str| scenario[key].as_array().cloned().unwrap_or_default();
+        let mut cards = Vec::new();
+        for (i, input) in list("cards").iter().enumerate() {
+            let mut candidate: Map<String, Value> = json!({"projectName": null, "provenance": null, "status": "open", "answer": null}).as_object().unwrap().clone();
+            for (k, v) in input.as_object().unwrap() {
+                if k != "fileLinkBase" {
+                    candidate.insert(k.clone(), v.clone());
+                }
+            }
+            let candidate = Value::Object(candidate);
+            let ok_offered = card_ok_offered(&candidate);
+            let base = input["fileLinkBase"].as_str();
+            let view = CardView { card: &candidate, ok_offered, file_link_base: base };
+            cards.push(json!({"i": i, "name": input.get("name").cloned().unwrap_or(Value::Null), "okOffered": ok_offered,
+                "full": shown(format_manager_card(view, Detail::Full)), "title": shown(format_manager_card(view, Detail::Title))}));
+        }
+        let texts: Vec<Value> = list("texts")
+            .iter()
+            .map(|t| {
+                let text = t.as_str().unwrap();
+                let (redacted, hidden) = redact_secrets(text);
+                json!({"text": text, "redacted": {"text": redacted, "hidden": hidden}, "revealed": escape_hidden_characters(text)})
+            })
+            .collect();
+        let sizes: Vec<Value> = list("sizes").iter().map(|b| json!({"bytes": b, "text": format_file_size(b.as_u64().unwrap())})).collect();
+        let ends: Vec<Value> = list("ends")
+            .iter()
+            .map(|c| {
+                let mut card = json!({"answer": null});
+                card.as_object_mut().unwrap().extend(c.as_object().unwrap().clone());
+                json!(card_end_line(&card))
+            })
+            .collect();
+        json!({"cards": cards, "texts": texts, "sizes": sizes, "ends": ends})
+    }
+
+    /// Compares one entry at a time so a failure names the card or text that differs.
+    fn same(got: &Value, want: &Value, what: &str) {
+        for (i, (g, w)) in got[what].as_array().unwrap().iter().zip(want[what].as_array().unwrap()).enumerate() {
+            assert_eq!(g, w, "{what} #{i} {}", w["name"]);
+        }
+        assert_eq!(got[what].as_array().unwrap().len(), want[what].as_array().unwrap().len(), "{what} count");
+    }
+
+    #[test]
+    fn decision_cards_match_the_pinned_formatter() {
+        let got = replay(include_str!("../../../tests/contracts/card-format-traces/decision-cards.json"));
+        let want: Value = serde_json::from_str(include_str!("../../../tests/contracts/card-format-traces/decision-cards.golden.json")).unwrap();
+        for what in ["sizes", "ends", "texts", "cards"] {
+            same(&got, &want, what);
+        }
+    }
+}

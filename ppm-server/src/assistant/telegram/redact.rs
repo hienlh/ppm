@@ -15,7 +15,10 @@ struct Rule {
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     let r = |pattern: &str, keep: bool, tail: &'static str| Rule { re: Regex::new(pattern).unwrap(), keep, tail };
     vec![
-        r(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:[\s\\rn]*[A-Za-z0-9+/=]{1,16384}|[\s\\rn]*(?:Proc-Type|DEK-Info):[^\r\n\\]{0,200})*(?:[\s\\rn]*-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----)?", false, ""),
+        // A PEM private key keeps its BEGIN line and hides the key material up to the END line, or, for a key cut off
+        // before it, the base64 lines that follow. TS caps the lines at 512 of 16384 characters; the `regex` crate's size
+        // limit refuses counted repeats that large, so they are unbounded here.
+        r(r"(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----)(?:(?:(?:\s|\\[rn])+(?:[A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info):[^\r\n\\]{0,200}))*(?:\s|\\[rn])+-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|(?:(?:\r?\n|\\r?\\n)(?:[A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info):[^\r\n\\]{0,200}))+)", true, ""),
         r(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", false, ""),
         r(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}", false, ""),
         r(r"\bxox[abprs]-[A-Za-z0-9-]{10,}", false, ""),
@@ -32,8 +35,21 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     ]
 });
 
-pub fn redact_for_telegram(text: &str) -> String {
-    let mut out = text.to_owned();
+/// A `*.trycloudflare.com` host is PPM's own link back to the person; the Logs rules would rename it, Telegram keeps it.
+static TUNNEL_HOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com\b").unwrap());
+static HELD: LazyLock<Regex> = LazyLock::new(|| Regex::new("\u{3}(\\d+)\u{3}").unwrap());
+
+/// Secrets taken out of `text`, and how many stretches were hidden (what a card says as "N secret-looking values hidden").
+pub fn redact_secrets(text: &str) -> (String, usize) {
+    let mut held: Vec<String> = Vec::new();
+    let stripped: String = text.chars().filter(|c| !matches!(c, '\u{1}'..='\u{3}')).collect();
+    let mut out = TUNNEL_HOST
+        .replace_all(&stripped, |c: &Captures| {
+            held.push(c[0].to_owned());
+            format!("\u{3}{}\u{3}", held.len() - 1)
+        })
+        .into_owned();
+    let mut hidden = 0;
     for rule in RULES.iter() {
         out = rule
             .re
@@ -42,11 +58,17 @@ pub fn redact_for_telegram(text: &str) -> String {
                 if keep.ends_with("[REDACTED]") {
                     return c[0].to_owned();
                 }
+                hidden += 1;
                 format!("{keep}[REDACTED]{}", rule.tail)
             })
             .into_owned();
     }
-    out
+    let out = HELD.replace_all(&out, |c: &Captures| held.get(c[1].parse::<usize>().unwrap_or(usize::MAX)).cloned().unwrap_or_default()).into_owned();
+    (out, hidden)
+}
+
+pub fn redact_for_telegram(text: &str) -> String {
+    redact_secrets(text).0
 }
 
 #[cfg(test)]

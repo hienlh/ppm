@@ -276,7 +276,7 @@ fn base64_lenient(text: &str) -> Vec<u8> {
     out
 }
 
-fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
     let be32 = |o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     let le16 = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as u32;
     let be16 = |o: usize| u16::from_be_bytes([b[o], b[o + 1]]) as u32;

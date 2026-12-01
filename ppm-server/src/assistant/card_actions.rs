@@ -1,0 +1,1008 @@
+//! What the user can do to a card: answer a manager chat's approval or question it mirrors, give an OK on a
+//! needs-decision card, press one of its choices, or reply in their own words (TS `assistant-card-actions.ts` and
+//! `card-reply-actions.ts`). Each checks the card's kind and status on the server and acts only on the exact request the
+//! card mirrors. The first answer on any surface wins; a later one learns the card is already answered, and when.
+//!
+//! - **OK** is an approval. It is offered only where the whole decision is shown and nothing hidden (`card_ok.rs`), names
+//!   the exact draft by its hash, and is compare-and-set on the card: the first OK forwards once.
+//! - **A choice** works the same on a card that offers several: the button names one option by its id, the server looks
+//!   that option up on the stored card and forwards its id and label.
+//! - **A reply** goes word for word to the card's manager chat. A card that no longer waits, or is older than a day,
+//!   asks first. The card is marked answered before the words leave, so a second surface cannot forward too; if the
+//!   forward fails, the card is opened again and the error said.
+//!
+//! The card store, the clock and the forward are injected, so a test replays the pinned TS scenarios against fakes.
+use super::card_images::{validate_reply_images, ValidImage};
+use super::card_ok::{card_ok_offered, OK_CARD_KINDS};
+use super::telegram::card_format::{js_space, units};
+use super::telegram::ports::BoxFut;
+use serde_json::{json, Map, Value};
+
+/// A reply to a card older than this (or no longer open) is sent only after the user confirms.
+pub const STALE_REPLY_MS: i64 = 24 * 60 * 60_000;
+/// The longest reply to a card PPM forwards word for word.
+pub const CARD_REPLY_MAX_CHARS: usize = 8000;
+/// A browser's recorder stops a beat after the limit; anything longer was not recorded by PPM.
+const VOICE_DURATION_SLACK_SEC: f64 = 5.0;
+pub const VOICE_MAX_SECONDS: f64 = 120.0;
+const ANSWERABLE_CARD_KINDS: [&str; 2] = ["approval", "question"];
+/// Kinds whose reply goes to the card's manager chat; any other card's reply goes to the Assistant.
+const MANAGER_REPLY_CARD_KINDS: [&str; 6] = ["needs_decision", "urgent", "approval", "question", "done", "failed"];
+/// Why a card whose pressed answer never left waits again; the note sends it out once more.
+pub const PRESS_NOT_SENT_NOTE: &str = "Your answer was not sent to the manager chat. Press it again, or reply.";
+
+/// Who sent the words, for the trace: a device in PPM or a Telegram chat.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Actor {
+    /// `ppm` or `telegram`.
+    pub channel: String,
+    pub device_id: Option<String>,
+    pub fetch_site: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    /// The card's message in that Telegram chat the user replied to.
+    pub telegram_reply_to: Option<i64>,
+    /// The user's own message in that chat (the reply itself).
+    pub telegram_message_id: Option<i64>,
+}
+
+impl Actor {
+    pub fn ppm() -> Self {
+        Self { channel: "ppm".into(), ..Self::default() }
+    }
+    pub fn telegram(chat: &str) -> Self {
+        Self { channel: "telegram".into(), telegram_chat_id: Some(chat.into()), ..Self::default() }
+    }
+    fn where_(&self) -> &'static str {
+        where_(&self.channel)
+    }
+}
+
+/// How the words went in, and what the forward must carry beside them.
+#[derive(Clone, Debug, Default)]
+pub struct How {
+    pub actor: Actor,
+    pub ok: bool,
+    /// The choice the user pressed on a card that offered several (never with `ok`).
+    pub choice: Option<(String, String)>,
+    pub draft_sha256: Option<String>,
+    pub draft_to: Option<String>,
+    /// The words answer the request the manager chat waits on (a reply to an approval or question card).
+    pub supersede: bool,
+    /// The manager's answer to these words goes back here once its turn ends (a reply, not an OK).
+    pub follow_up: Option<Value>,
+    /// Images sent with a reply, already checked; written to disk only by the forward.
+    pub images: Vec<ValidImage>,
+    /// The words were a voice message, the text its transcript: `{path, durationSec}`.
+    pub voice: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Forwarded {
+    /// `delivered` is how the words went in (`queued`: behind the running turn, in that process's memory until the next
+    /// turn opens with them, under `client_message_id`).
+    Manager { project_name: String, session_id: String, delivered: Option<String>, client_message_id: Option<String> },
+    Assistant,
+    Failed(String),
+}
+
+/// A card change that was refused, with what the caller needs to say why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fail {
+    pub status: u16,
+    pub error: String,
+    pub card: Option<Value>,
+    pub question: Option<String>,
+}
+
+fn fail(status: u16, error: impl Into<String>) -> Fail {
+    Fail { status, error: error.into(), card: None, question: None }
+}
+
+/// What a compare-and-set did: whether this caller changed the card, and the card as it is now.
+pub struct Transition {
+    pub ok: bool,
+    pub card: Option<Value>,
+}
+
+pub trait Cards: Send + Sync {
+    fn get(&self, id: &str) -> BoxFut<Option<Value>>;
+    /// Moves an open card to `to`; the second caller gets `ok: false` and the card as it is.
+    fn transition(&self, id: &str, to: &'static str, answer: Option<Value>) -> BoxFut<Transition>;
+    /// Puts a card this caller just answered back to open (only from `answered`).
+    fn reopen(&self, id: &str, note: Option<&str>) -> BoxFut<bool>;
+    /// Adds to the answer of a card still answered (how its words were delivered).
+    fn amend_answer(&self, id: &str, patch: Value) -> BoxFut<bool>;
+    /// Brings back a card its author withdrew: only from `dismissed`, only when it was withdrawn, compare-and-set.
+    fn restore(&self, id: &str) -> BoxFut<Transition>;
+}
+
+pub trait Env: Send + Sync {
+    fn now(&self) -> i64;
+    /// The user's time zone (Settings), for the times the user is told.
+    fn zone(&self) -> Option<String>;
+    /// Whether a turn already opened with the words sent under this id (they were taken in).
+    fn turn_started(&self, _client_message_id: &str) -> bool {
+        false
+    }
+}
+
+pub trait Forward: Send + Sync {
+    fn forward(&self, card: &Value, text: &str, how: How) -> BoxFut<Forwarded>;
+    /// An OK on a card the handed-off work checker raised: its findings go to the manager as a wake the user asked for,
+    /// in place of a bare "OK" the manager could not place. `None` when this process has no such wake.
+    fn has_checker_wake(&self) -> bool {
+        false
+    }
+    fn wake_for_checker(&self, _card: &Value, _actor: &Actor) -> Option<BoxFut<Forwarded>> {
+        None
+    }
+}
+
+/// What the chats said to an answer sent to one of their requests.
+pub trait Chats: Send + Sync {
+    /// `None` when chats are not available in this process; otherwise the outcome (`answered`, or anything else when
+    /// nothing waits on that request any more).
+    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String>;
+}
+
+fn is_object_str(v: &Value, key: &str) -> bool {
+    v[key].as_str().is_some_and(|s| !s.is_empty())
+}
+
+fn where_(channel: &str) -> &'static str {
+    match channel {
+        "telegram" => "on Telegram",
+        "chat" => "in the manager chat",
+        _ => "in PPM",
+    }
+}
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"];
+
+fn zoned(ms: i64, zone: Option<&str>) -> jiff::Zoned {
+    let tz = zone.and_then(|z| jiff::tz::TimeZone::get(z).ok()).unwrap_or_else(jiff::tz::TimeZone::system);
+    jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_zoned(tz)
+}
+
+/// "14:02" today, "9 Nov 14:02" another day, in the user's zone.
+pub fn card_time_text(ms: i64, now: i64, zone: Option<&str>) -> String {
+    let (at, today) = (zoned(ms, zone), zoned(now, zone));
+    let time = format!("{:02}:{:02}", at.hour(), at.minute());
+    if at.date() == today.date() {
+        time
+    } else {
+        format!("{} {} {time}", at.day(), MONTHS[(at.month() - 1) as usize])
+    }
+}
+
+fn withdrawal(card: &Value) -> Option<&Value> {
+    (card["status"] == "dismissed").then(|| &card["answer"]["withdrawn"]).filter(|w| w.is_object())
+}
+
+/// "Already answered on Telegram at 22:41": what a second answer is told.
+pub fn already_answered_text(card: &Value, now: i64, zone: Option<&str>) -> String {
+    if let Some(w) = withdrawal(card) {
+        if w["supersededBy"].is_object() {
+            return format!("This card was replaced by \"{}\"; answer that one.", w["supersededBy"]["title"].as_str().unwrap_or(""));
+        }
+        return format!("This card was withdrawn at {}: {}", card_time_text(card["answer"]["at"].as_i64().unwrap_or(0), now, zone), w["reason"].as_str().unwrap_or(""));
+    }
+    let answer = &card["answer"];
+    if answer.is_null() {
+        return "This card is no longer waiting.".into();
+    }
+    format!("Already answered {} at {}.", where_(answer["channel"].as_str().unwrap_or("")), card_time_text(answer["at"].as_i64().unwrap_or(0), now, zone))
+}
+
+/// The question a reply to a stale card asks before anything is sent.
+pub fn stale_question(card: &Value, now: i64, zone: Option<&str>) -> String {
+    if let Some(w) = withdrawal(card) {
+        let at = card_time_text(card["answer"]["at"].as_i64().unwrap_or(0), now, zone);
+        return if w["supersededBy"].is_object() {
+            format!("This card was replaced by \"{}\" at {at} — send to its manager anyway?", w["supersededBy"]["title"].as_str().unwrap_or(""))
+        } else {
+            format!("The manager withdrew this card at {at} ({}) — send anyway?", w["reason"].as_str().unwrap_or(""))
+        };
+    }
+    if card["status"] != "open" {
+        let at = card["answer"]["at"].as_i64().or_else(|| card["updatedAt"].as_i64()).unwrap_or(0);
+        return format!("This card was {} at {} — send anyway?", if card["status"] == "answered" { "answered" } else { "closed" }, card_time_text(at, now, zone));
+    }
+    format!("This card is from {} — send anyway?", card_time_text(card["createdAt"].as_i64().unwrap_or(0), now, zone))
+}
+
+/// Whether a reply to this card goes to a manager chat rather than to the Assistant.
+pub fn replies_to_manager(card: &Value) -> bool {
+    card["kind"].as_str().is_some_and(|k| MANAGER_REPLY_CARD_KINDS.contains(&k)) && is_object_str(card, "sessionId")
+}
+
+/// The Telegram chat or the PPM card the manager's answer to a reply goes back to; an OK gets none.
+pub fn followup_origin(actor: &Actor) -> Option<Value> {
+    if actor.channel == "ppm" {
+        return Some(json!({"channel":"ppm"}));
+    }
+    let chat = actor.telegram_chat_id.as_ref()?;
+    let mut origin = json!({"channel":"telegram","chatId":chat});
+    if let Some(reply_to) = actor.telegram_reply_to {
+        origin["replyTo"] = json!(reply_to);
+    }
+    if let Some(message) = actor.telegram_message_id {
+        origin["messageId"] = json!(message);
+    }
+    Some(origin)
+}
+
+/// A card answered (or closed) before this answer: it is told who answered, and nothing is sent.
+fn already_answered(card: Value, now: i64, zone: Option<&str>) -> Fail {
+    Fail { status: 409, error: "already_answered".into(), question: Some(already_answered_text(&card, now, zone)), card: Some(card) }
+}
+
+// ── The answer a chat's approval or question card takes ──────────────────────────────────────────────────────────────
+
+/// A card action that changed the card: the card now, and whether nothing waited on its request any more (`stale`).
+pub struct Changed {
+    pub card: Value,
+    pub stale: bool,
+}
+
+fn answer_in_ppm_error(why: &str) -> &'static str {
+    match why {
+        "db_execute" | "vault" => "Answer this in the chat in PPM: it needs a password typed there.",
+        "design" => "Answer this in the design in PPM: a Design chat is answered where its canvas is.",
+        _ => "Sign in from the chat in PPM.",
+    }
+}
+
+fn answer_list(v: &Value) -> Vec<String> {
+    let list: Vec<&Value> = match v {
+        Value::Array(a) => a.iter().collect(),
+        Value::Null => vec![],
+        other => vec![other],
+    };
+    list.into_iter().filter_map(|a| a.as_str()).filter(|a| !a.trim_matches(js_space).is_empty()).map(str::to_owned).collect()
+}
+
+/// Why `raw` is not a valid answer to `questions`, or `None` when it is (every question answered, with `require_all`).
+pub fn answers_by_id_error(questions: &[Value], raw: &Value, require_all: bool) -> Option<String> {
+    let Some(map) = raw.as_object() else { return Some("Answers must be an object of question id → list of answers.".into()) };
+    let ids = || questions.iter().map(|q| q["id"].as_str().unwrap_or("")).collect::<Vec<_>>().join(", ");
+    for (id, value) in map {
+        let Some(q) = questions.iter().find(|q| q["id"] == *id) else {
+            return Some(format!("\"{id}\" is not a question on this card (ids: {}).", if questions.is_empty() { "none".to_owned() } else { ids() }));
+        };
+        let list = value.as_array().filter(|a| a.iter().all(|x| x.as_str().is_some_and(|s| !s.trim_matches(js_space).is_empty())));
+        let Some(list) = list else { return Some(format!("The answer to \"{id}\" must be a list of non-empty strings.")) };
+        if q["multiSelect"] != true && list.len() > 1 {
+            return Some(format!("\"{id}\" takes one answer, not {}.", list.len()));
+        }
+        if q["allowsFreeText"] != true {
+            let labels: Vec<&str> = q["options"].as_array().map_or(vec![], |o| o.iter().map(|x| x["label"].as_str().unwrap_or("")).collect());
+            if let Some(bad) = list.iter().filter_map(|a| a.as_str()).find(|a| !labels.contains(a)) {
+                return Some(format!("\"{bad}\" is not an option of \"{id}\" (options: {}).", labels.join(", ")));
+            }
+        }
+    }
+    if require_all {
+        let missing: Vec<&str> = questions.iter().filter(|q| answer_list(&raw[q["id"].as_str().unwrap_or("")]).is_empty()).map(|q| q["id"].as_str().unwrap_or("")).collect();
+        if !missing.is_empty() {
+            return Some(format!("Every question needs an answer; missing: {}.", missing.join(", ")));
+        }
+    }
+    None
+}
+
+async fn open_card<C: Cards>(cards: &C, id: &str) -> Result<Value, Fail> {
+    let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
+    if card["status"] != "open" {
+        return Err(Fail { status: 409, error: "already_answered".into(), card: Some(card), question: None });
+    }
+    Ok(card)
+}
+
+/// Answers an approval or question card by answering the request in the chat it mirrors.
+pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, cards: &C, env: &E, chats: &H) -> Result<Changed, Fail> {
+    let card = open_card(cards, id).await?;
+    let kind = card["kind"].as_str().unwrap_or("");
+    if !ANSWERABLE_CARD_KINDS.contains(&kind) {
+        return Err(fail(400, "This card is not answered here"));
+    }
+    let empty = Value::Null;
+    let b = if body.is_object() { body } else { &empty };
+    let decision = b.get("decision");
+    if decision.is_some_and(|d| d != "allow" && d != "deny") {
+        return Err(fail(400, "decision must be allow or deny"));
+    }
+    let payload = &card["payload"];
+    let (Some(request_id), Some(session_id)) = (payload["requestId"].as_str().filter(|r| !r.is_empty()), card["sessionId"].as_str().filter(|s| !s.is_empty())) else {
+        return Err(fail(400, "This card mirrors no request"));
+    };
+    // A password typed into PPM is the only answer: never Allow, and never a Deny from here either.
+    if let Some(why) = payload["answerInPpm"].as_str() {
+        return Err(fail(400, answer_in_ppm_error(why)));
+    }
+    // Not in front of its chat yet: the chat's provider has not even been asked for it.
+    if payload["queued"] == true {
+        return Err(fail(409, "This request waits behind another card of the chat: answer that one first."));
+    }
+    let answer = if kind == "approval" {
+        let Some(decision) = decision.and_then(Value::as_str) else { return Err(fail(400, "decision is required")) };
+        // The same bar as Telegram: Allow only where the whole request is on the card.
+        if decision == "allow" && payload["deciding"]["complete"] != true {
+            return Err(fail(400, format!("This request is not shown in full here; open the {} to answer it.", if payload["chat"].is_object() { "chat" } else { "manager chat" })));
+        }
+        // "Allow, and approve this kind next time": only on a card that offers it, and only with Allow.
+        let remember = b["remember"] == true && decision == "allow" && !payload["remember"].is_null();
+        let mut answer = json!({"approved": decision == "allow"});
+        if remember {
+            answer["remember"] = json!(true);
+        }
+        answer
+    } else if decision.is_some_and(|d| d == "deny") {
+        json!({"approved": false})
+    } else {
+        let questions = payload["questions"].as_array().cloned().unwrap_or_default();
+        if let Some(invalid) = answers_by_id_error(&questions, &b["answersById"], true) {
+            return Err(fail(400, invalid));
+        }
+        json!({"approved": true, "answersById": b["answersById"]})
+    };
+    let Some(outcome) = chats.answer_approval(session_id, request_id, &answer, "assistant_card") else {
+        return Err(fail(503, "Chats are not available in this PPM process"));
+    };
+    let at = env.now();
+    let conflict = |moved: Transition| Fail { status: 409, error: "already_answered".into(), card: moved.card, question: None };
+    if outcome == "answered" {
+        let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":"ppm","at":at,"approved":answer["approved"]}))).await;
+        return match moved {
+            Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
+            moved => Err(conflict(moved)),
+        };
+    }
+    // Nothing waits on that request any more: the card says so, and nothing ran.
+    let moved = cards.transition(id, "resolved", Some(json!({"by":"ppm","channel":"ppm","at":at,"note":"No longer waiting"}))).await;
+    match moved {
+        Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: true }),
+        moved => Err(conflict(moved)),
+    }
+}
+
+/// Kinds the user may dismiss.
+const DISMISSABLE_CARD_KINDS: [&str; 5] = ["needs_decision", "urgent", "done", "failed", "budget"];
+
+/// The user dismissing a report or a decision they will not answer.
+pub async fn dismiss_card<C: Cards, E: Env>(id: &str, cards: &C, env: &E) -> Result<Changed, Fail> {
+    let card = open_card(cards, id).await?;
+    if !DISMISSABLE_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) {
+        return Err(fail(400, "This card cannot be dismissed"));
+    }
+    match cards.transition(id, "dismissed", Some(json!({"by":"user","channel":"ppm","at":env.now()}))).await {
+        Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
+        moved => Err(Fail { status: 409, error: "already_answered".into(), card: moved.card, question: None }),
+    }
+}
+
+/// Brings back a card its author withdrew: the user's Restore, from PPM. A card the user dismissed themselves, or one that
+/// waits already, is refused.
+pub async fn restore_card<C: Cards>(id: &str, cards: &C) -> Result<Changed, Fail> {
+    let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
+    if card["status"] != "dismissed" || !card["answer"]["withdrawn"].is_object() {
+        return Err(Fail { status: 409, error: "This card was not withdrawn".into(), card: Some(card), question: None });
+    }
+    match cards.restore(id).await {
+        Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
+        moved => Err(Fail { status: 409, error: "This card changed meanwhile".into(), card: moved.card, question: None }),
+    }
+}
+
+// ── OK, a choice, a reply ───────────────────────────────────────────────────────────────────────────────────────────
+
+/// A card answered by a press or a reply: the card now, where the words went, and the project when it was a manager.
+pub struct Sent {
+    pub card: Value,
+    pub to: &'static str,
+    pub project_name: Option<String>,
+}
+
+fn sha256_ok(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The checks a pressed answer (OK or a choice) shares: a card that takes one, open, shown whole.
+fn press_refusal(card: &Value, now: i64, zone: Option<&str>, what: &str) -> Result<(), Fail> {
+    if !OK_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) {
+        return Err(fail(400, format!("This card does not take {what}")));
+    }
+    if card["status"] != "open" {
+        return Err(already_answered(card.clone(), now, zone));
+    }
+    if !card_ok_offered(card) {
+        return Err(fail(400, "This card is not shown in full here; open the manager chat to decide."));
+    }
+    Ok(())
+}
+
+/// How the words went in, on the card this caller answered. Words that started or joined a turn reached the model; words
+/// queued behind the running turn live only in that chat's queue until the next turn opens with them, so the card stays
+/// `pending` until the reconciler sees that turn start, or opens the card again if it never does.
+async fn record_delivery<C: Cards, E: Env>(cards: &C, env: &E, id: &str, forwarded: &Forwarded) {
+    let Forwarded::Manager { session_id, delivered, client_message_id, .. } = forwarded else {
+        cards.amend_answer(id, json!({"delivery":"delivered"})).await;
+        return;
+    };
+    match client_message_id {
+        Some(client) if delivered.as_deref() == Some("queued") && !env.turn_started(client) => {
+            cards.amend_answer(id, json!({"delivery":"pending","clientMessageId":client,"deliveredTo":session_id})).await;
+        }
+        _ => {
+            cards.amend_answer(id, json!({"delivery":"delivered","deliveredTo":session_id})).await;
+        }
+    }
+}
+
+fn sent_of(card: Value, forwarded: Forwarded) -> Sent {
+    match forwarded {
+        Forwarded::Manager { project_name, .. } => Sent { card, to: "manager", project_name: Some(project_name) },
+        _ => Sent { card, to: "assistant", project_name: None },
+    }
+}
+
+enum Via {
+    Forward,
+    Checker,
+}
+
+/// Marks the card answered, then forwards the pressed answer. Compare-and-set: of two surfaces pressing at once only the
+/// first forwards. A forward that fails opens the card again with a note: every copy lost its buttons when the card was
+/// answered, and the note is what sends the card out again with fresh ones and says why in PPM.
+async fn answer_by_press<C: Cards, E: Env, F: Forward>(
+    card: &Value, answer: Value, text: &str, how: How, via: Via, cards: &C, env: &E, forward: &F,
+) -> Result<Sent, Fail> {
+    if !replies_to_manager(card) {
+        return Err(fail(400, "This card has no manager chat"));
+    }
+    let id = card["id"].as_str().unwrap_or("");
+    let mut stored = Map::new();
+    stored.insert("by".into(), json!("user"));
+    stored.insert("channel".into(), json!(how.actor.channel));
+    stored.insert("at".into(), json!(env.now()));
+    stored.extend(answer.as_object().cloned().unwrap_or_default());
+    stored.insert("delivery".into(), json!("pending"));
+    let moved = cards.transition(id, "answered", Some(Value::Object(stored))).await;
+    let answered = match moved {
+        Transition { ok: true, card: Some(answered) } => answered,
+        other => return Err(already_answered(other.card.unwrap_or_else(|| card.clone()), env.now(), env.zone().as_deref())),
+    };
+    let wake = match via {
+        Via::Checker => forward.wake_for_checker(card, &how.actor),
+        Via::Forward => None,
+    };
+    let forwarded = match wake {
+        Some(wake) => wake.await,
+        None => forward.forward(card, text, how).await,
+    };
+    if let Forwarded::Failed(error) = &forwarded {
+        cards.reopen(id, Some(PRESS_NOT_SENT_NOTE)).await;
+        let current = cards.get(id).await;
+        return Err(Fail { status: 502, error: format!("Not sent: {error}"), card: current, question: None });
+    }
+    record_delivery(cards, env, id, &forwarded).await;
+    Ok(sent_of(answered, forwarded))
+}
+
+/// The words forwarded for a choice: what the user said by pressing its button.
+pub fn choice_text(label: &str) -> String {
+    format!("I choose: {label}")
+}
+
+/// The user's OK on a needs-decision card.
+pub async fn ok_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor: Actor, cards: &C, env: &E, forward: &F) -> Result<Sent, Fail> {
+    let zone = env.zone();
+    let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
+    press_refusal(&card, env.now(), zone.as_deref(), "an OK")?;
+    if card["payload"]["options"].as_array().is_some_and(|o| !o.is_empty()) {
+        return Err(fail(400, "This card asks you to pick one of its choices, not for an OK."));
+    }
+    let draft = &card["payload"]["draft"];
+    let has_draft = draft.is_object();
+    let sent = body.get("draftSha256").filter(|v| !v.is_null());
+    let matches = if has_draft { sent.is_some_and(|s| *s == draft["sha256"]) } else { sent.is_none() };
+    if !matches {
+        return Err(fail(409, "The draft is not the one this OK was given for; look at the card again."));
+    }
+    if has_draft && !sha256_ok(draft["sha256"].as_str().unwrap_or("")) {
+        return Err(fail(400, "This card's draft has no valid hash"));
+    }
+    let how = How {
+        actor: actor.clone(),
+        ok: true,
+        draft_sha256: has_draft.then(|| draft["sha256"].as_str().unwrap_or("").to_owned()),
+        draft_to: has_draft.then(|| draft["to"].as_str().unwrap_or("").to_owned()),
+        ..How::default()
+    };
+    let note = format!("OK given {}", actor.where_());
+    // The checker's card asks "tell the manager about this now?": the OK sends the findings it shows.
+    let checker = !has_draft && card["kind"] == "needs_decision" && card["payload"]["detected"] == true && card["payload"]["tasks"].as_array().is_some_and(|t| !t.is_empty());
+    let via = if checker && forward.has_checker_wake() { Via::Checker } else { Via::Forward };
+    answer_by_press(&card, json!({"ok":true,"note":note}), "OK", how, via, cards, env, forward).await
+}
+
+/// The user pressed one of the card's choices. `optionId` names it; the label forwarded is the stored card's, never one
+/// the caller sent, so a press can only pick what the card offered.
+pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor: Actor, cards: &C, env: &E, forward: &F) -> Result<Sent, Fail> {
+    let zone = env.zone();
+    let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
+    press_refusal(&card, env.now(), zone.as_deref(), "a choice")?;
+    let options = card["payload"]["options"].as_array().cloned().unwrap_or_default();
+    if options.is_empty() {
+        return Err(fail(400, "This card offers no choices."));
+    }
+    let Some(option_id) = body["optionId"].as_str() else { return Err(fail(400, "optionId is required")) };
+    let Some(option) = options.iter().find(|o| o["id"] == option_id) else { return Err(fail(400, "That is not one of this card's choices.")) };
+    let label = option["label"].as_str().unwrap_or("").to_owned();
+    let how = How { actor: actor.clone(), choice: Some((option_id.to_owned(), label.clone())), ..How::default() };
+    let answer = json!({"choice":{"id":option_id,"label":label},"note":format!("Chose \"{label}\" {}", actor.where_())});
+    answer_by_press(&card, answer, &choice_text(&label), how, Via::Forward, cards, env, forward).await
+}
+
+/// A reply's `voice`: `Ok(None)` when there is none, `Err` when it is not acceptable. The Telegram bridge downloaded the
+/// voice message and stored its audio itself; PPM's own screen needs the receipt `POST /chat/upload` hands out for that
+/// very recording, which this server does not mint yet, so a recording from PPM is never accepted.
+fn spoken_words(raw: Option<&Value>, actor: &Actor) -> Result<Option<Value>, ()> {
+    let Some(raw) = raw else { return Ok(None) };
+    let (Some(path), Some(duration)) = (raw["path"].as_str(), raw["durationSec"].as_f64()) else { return Err(()) };
+    if !raw.is_object() || !is_stored_voice_path(path) || !duration.is_finite() || duration < 0.0 {
+        return Err(());
+    }
+    if actor.channel == "telegram" {
+        return Ok(Some(json!({"path":path,"durationSec":raw["durationSec"]})));
+    }
+    let _ = VOICE_MAX_SECONDS + VOICE_DURATION_SLACK_SEC;
+    Err(())
+}
+
+/// A stored voice message: a file under an `uploads` folder with a recording's extension, never a hidden file.
+pub fn is_stored_voice_path(path: &str) -> bool {
+    let Some(name) = path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty() && path.len() > n.len()) else { return false };
+    let before = &path[..path.len() - name.len()];
+    // `/uploads/` with a separator before it as well: a bare `uploads/x.webm` is not one.
+    let in_uploads = before.strip_suffix(['/', '\\']).and_then(|d| d.strip_suffix("uploads")).is_some_and(|d| d.ends_with(['/', '\\']));
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some(parts) => parts,
+        None => return false,
+    };
+    in_uploads
+        && !name.starts_with('.')
+        && !stem.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && ["webm", "ogg", "oga", "opus", "m4a", "mp4", "wav", "mp3"].contains(&ext.to_ascii_lowercase().as_str())
+}
+
+/// The user's reply to a card: words, images, or both (`{ text, images?, force?, confirmAge? }`). Images are checked
+/// whole here, before the card is touched; they are written to disk only by the forward, right before the words leave.
+///
+/// Without either flag, a card that no longer waits or is older than a day is asked about first. `force` ("Send anyway")
+/// sends regardless. `confirmAge` (an answer given with the card's age in view) skips only the age question: a card
+/// answered or closed meanwhile, or answered by someone else in the same moment, is `already_answered`.
+pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor: Actor, cards: &C, env: &E, forward: &F) -> Result<Sent, Fail> {
+    let empty = Value::Null;
+    let b = if body.is_object() { body } else { &empty };
+    let Some(text) = b["text"].as_str() else { return Err(fail(400, "text is required")) };
+    if units(text) > CARD_REPLY_MAX_CHARS {
+        return Err(fail(400, format!("A reply may be at most {CARD_REPLY_MAX_CHARS} characters")));
+    }
+    if b.get("force").is_some_and(|v| !v.is_boolean()) {
+        return Err(fail(400, "force must be true or false"));
+    }
+    if b.get("confirmAge").is_some_and(|v| !v.is_boolean()) {
+        return Err(fail(400, "confirmAge must be true or false"));
+    }
+    // Spoken words need their proof: a body from PPM's REST route may not simply claim them.
+    let voice = match spoken_words(b.get("voice"), &actor) {
+        Ok(voice) => voice,
+        Err(()) => {
+            return Err(fail(400, if actor.channel == "ppm" { "This recording could not be verified. Record it again." } else { "voice is not accepted here" }));
+        }
+    };
+    let blank = text.trim_matches(js_space).is_empty();
+    if voice.is_some() && blank {
+        return Err(fail(400, "text is required"));
+    }
+    let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
+    // Decoding the images is the costly check, so it comes after the cheap ones.
+    let images = validate_reply_images(&b["images"]).map_err(|e| fail(400, e))?;
+    if blank && images.is_empty() {
+        return Err(fail(400, "text is required"));
+    }
+    if actor.channel == "ppm" && !replies_to_manager(&card) {
+        return Err(fail(400, "This card has no manager chat: write to the Assistant instead."));
+    }
+    let (now, zone) = (env.now(), env.zone());
+    // `force` sends whatever the card's state ("Send anyway"). `confirmAge` only says the user saw how old the card is:
+    // it answers an open card, and never one answered or closed meanwhile.
+    let force = b["force"] == true;
+    let confirm_age = !force && b["confirmAge"] == true;
+    if confirm_age && card["status"] != "open" {
+        return Err(already_answered(card, now, zone.as_deref()));
+    }
+    let stale = card["status"] != "open" || now - card["createdAt"].as_i64().unwrap_or(0) > STALE_REPLY_MS;
+    let confirm = |card: Value| Fail { status: 409, error: "confirm".into(), question: Some(stale_question(&card, now, zone.as_deref())), card: Some(card) };
+    if stale && !force && !confirm_age {
+        return Err(confirm(card));
+    }
+    // An open card is answered by the reply; one closed already is left as it was.
+    let mut answered = false;
+    if card["status"] == "open" {
+        let note = format!("You replied {}", actor.where_());
+        let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":actor.channel,"at":now,"note":note,"delivery":"pending"}))).await;
+        if moved.ok {
+            answered = true;
+        } else if confirm_age {
+            return Err(already_answered(moved.card.unwrap_or(card), now, zone.as_deref()));
+        } else if !force {
+            return Err(confirm(moved.card.unwrap_or(card)));
+        }
+    }
+    let supersede = answered && matches!(card["kind"].as_str(), Some("approval" | "question"));
+    let how = How { follow_up: followup_origin(&actor), actor, supersede, images, voice, ..How::default() };
+    let forwarded = forward.forward(&card, text, how).await;
+    if let Forwarded::Failed(error) = &forwarded {
+        if answered {
+            cards.reopen(id, None).await;
+        }
+        return Err(fail(502, format!("Not sent: {error}")));
+    }
+    if answered {
+        record_delivery(cards, env, id, &forwarded).await;
+    }
+    let current = cards.get(id).await.unwrap_or(card);
+    Ok(sent_of(current, forwarded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::card_store::{amend_answer, cas, memory_db, read, reopen, restore};
+    use rusqlite::{params, Connection};
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc, Mutex,
+    };
+
+    /// The cards on an in-memory database, the clock the scenario moves, and the fakes the TS runner uses.
+    #[derive(Clone)]
+    struct Rig {
+        db: Arc<Mutex<Connection>>,
+        now: Arc<AtomicI64>,
+        zone: Option<String>,
+        chats: Arc<Mutex<ChatsState>>,
+        forwards: Arc<Mutex<ForwardState>>,
+    }
+
+    struct ChatsState {
+        available: bool,
+        outcomes: VecDeque<String>,
+        calls: Vec<Value>,
+    }
+
+    #[derive(Default)]
+    struct ForwardState {
+        results: VecDeque<Value>,
+        checker: bool,
+        started: Vec<String>,
+        calls: Vec<Value>,
+        labels: BTreeMap<String, String>,
+    }
+
+    impl Cards for Rig {
+        fn get(&self, id: &str) -> BoxFut<Option<Value>> {
+            let (db, id) = (self.db.clone(), id.to_owned());
+            Box::pin(async move { read(&db.lock().unwrap(), &id).unwrap() })
+        }
+        fn transition(&self, id: &str, to: &'static str, answer: Option<Value>) -> BoxFut<Transition> {
+            let (db, id, now) = (self.db.clone(), id.to_owned(), self.now.load(Ordering::SeqCst));
+            Box::pin(async move {
+                let moved = cas(&mut db.lock().unwrap(), &id, "open", to, answer.as_ref(), now).unwrap();
+                Transition { ok: moved.ok, card: moved.card }
+            })
+        }
+        fn reopen(&self, id: &str, note: Option<&str>) -> BoxFut<bool> {
+            let (db, id, note, now) = (self.db.clone(), id.to_owned(), note.map(str::to_owned), self.now.load(Ordering::SeqCst));
+            Box::pin(async move { reopen(&mut db.lock().unwrap(), &id, note.as_deref(), now).unwrap().ok })
+        }
+        fn amend_answer(&self, id: &str, patch: Value) -> BoxFut<bool> {
+            let (db, id, now) = (self.db.clone(), id.to_owned(), self.now.load(Ordering::SeqCst));
+            Box::pin(async move { amend_answer(&db.lock().unwrap(), &id, &patch, now).unwrap() })
+        }
+        fn restore(&self, id: &str) -> BoxFut<Transition> {
+            let (db, id, now) = (self.db.clone(), id.to_owned(), self.now.load(Ordering::SeqCst));
+            Box::pin(async move {
+                let moved = restore(&mut db.lock().unwrap(), &id, now).unwrap();
+                Transition { ok: moved.ok, card: moved.card }
+            })
+        }
+    }
+
+    impl Env for Rig {
+        fn now(&self) -> i64 {
+            self.now.load(Ordering::SeqCst)
+        }
+        fn zone(&self) -> Option<String> {
+            self.zone.clone()
+        }
+        fn turn_started(&self, id: &str) -> bool {
+            self.forwards.lock().unwrap().started.iter().any(|s| s == id)
+        }
+    }
+
+    impl Chats for Rig {
+        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String> {
+            let mut chats = self.chats.lock().unwrap();
+            if !chats.available {
+                return None;
+            }
+            chats.calls.push(json!({"chat":"answerApproval","sessionId":session_id,"requestId":request_id,"answer":answer,"by":by}));
+            Some(chats.outcomes.pop_front().unwrap_or_else(|| "answered".into()))
+        }
+    }
+
+    fn actor_json(a: &Actor) -> Value {
+        let mut v = json!({"channel": a.channel});
+        let fields = [("deviceId", a.device_id.as_ref().map(|s| json!(s))), ("fetchSite", a.fetch_site.as_ref().map(|s| json!(s))),
+            ("telegramChatId", a.telegram_chat_id.as_ref().map(|s| json!(s))), ("telegramReplyTo", a.telegram_reply_to.map(|n| json!(n))),
+            ("telegramMessageId", a.telegram_message_id.map(|n| json!(n)))];
+        for (key, value) in fields {
+            if let Some(value) = value {
+                v[key] = value;
+            }
+        }
+        v
+    }
+
+    fn forwarded_of(result: &Value) -> Forwarded {
+        if result["ok"] != true {
+            return Forwarded::Failed(result["error"].as_str().unwrap_or("").into());
+        }
+        if result["to"] == "assistant" {
+            return Forwarded::Assistant;
+        }
+        Forwarded::Manager {
+            project_name: result["projectName"].as_str().unwrap_or("").into(),
+            session_id: result["sessionId"].as_str().unwrap_or("").into(),
+            delivered: result["delivered"].as_str().map(str::to_owned),
+            client_message_id: result["clientMessageId"].as_str().map(str::to_owned),
+        }
+    }
+
+    impl Forward for Rig {
+        fn forward(&self, card: &Value, text: &str, how: How) -> BoxFut<Forwarded> {
+            let mut state = self.forwards.lock().unwrap();
+            let label = state.labels.get(card["id"].as_str().unwrap_or("")).cloned();
+            let images: Vec<Value> = how.images.iter().map(|i| json!({"mediaType":i.media_type,"bytes":i.bytes.len()})).collect();
+            state.calls.push(json!({"forward":label,"text":text,"how":{
+                "actor":actor_json(&how.actor),"ok":how.ok,"choice":how.choice.as_ref().map(|(id,label)| json!({"id":id,"label":label})),
+                "draftSha256":how.draft_sha256,"draftTo":how.draft_to,"supersede":how.supersede,"followUp":how.follow_up,
+                "images":images,"voice":how.voice}}));
+            let result = state.results.pop_front().unwrap_or_else(|| {
+                if replies_to_manager(card) {
+                    json!({"ok":true,"to":"manager","projectName":"ppm","sessionId":"mgr-1","delivered":"inserted","clientMessageId":"card-fixed"})
+                } else {
+                    json!({"ok":true,"to":"assistant"})
+                }
+            });
+            Box::pin(async move { forwarded_of(&result) })
+        }
+        fn has_checker_wake(&self) -> bool {
+            self.forwards.lock().unwrap().checker
+        }
+        fn wake_for_checker(&self, card: &Value, actor: &Actor) -> Option<BoxFut<Forwarded>> {
+            let mut state = self.forwards.lock().unwrap();
+            if !state.checker {
+                return None;
+            }
+            let label = state.labels.get(card["id"].as_str().unwrap_or("")).cloned();
+            state.calls.push(json!({"wake":label,"actor":actor_json(actor)}));
+            let result = state.results.pop_front().unwrap_or_else(|| {
+                json!({"ok":true,"to":"manager","projectName":card["projectName"].as_str().unwrap_or(""),"sessionId":"mgr-1","delivered":"started","clientMessageId":"card-wake"})
+            });
+            Some(Box::pin(async move { forwarded_of(&result) }))
+        }
+    }
+
+    fn resolve(v: Value) -> Value {
+        match v {
+            Value::Object(o) if o.get("$repeat").is_some_and(Value::is_array) => {
+                let r = o["$repeat"].as_array().unwrap();
+                Value::String(r[0].as_str().unwrap().repeat(r[1].as_u64().unwrap() as usize))
+            }
+            Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, resolve(v))).collect()),
+            Value::Array(a) => Value::Array(a.into_iter().map(resolve).collect()),
+            other => other,
+        }
+    }
+
+    fn actor_of(v: &Value) -> Actor {
+        if v.is_null() {
+            return Actor::ppm();
+        }
+        Actor {
+            channel: v["channel"].as_str().unwrap_or("ppm").into(),
+            device_id: v["deviceId"].as_str().map(str::to_owned),
+            fetch_site: v["fetchSite"].as_str().map(str::to_owned),
+            telegram_chat_id: v["telegramChatId"].as_str().map(str::to_owned),
+            telegram_reply_to: v["telegramReplyTo"].as_i64(),
+            telegram_message_id: v["telegramMessageId"].as_i64(),
+        }
+    }
+
+    fn fail_json(f: Fail) -> Value {
+        let mut v = json!({"ok":false,"status":f.status,"error":f.error});
+        if let Some(card) = f.card {
+            v["card"] = card;
+        }
+        if let Some(question) = f.question {
+            v["question"] = json!(question);
+        }
+        v
+    }
+
+    fn changed_json(r: Result<Changed, Fail>) -> Value {
+        match r {
+            Ok(c) => {
+                let mut v = json!({"ok":true,"card":c.card});
+                if c.stale {
+                    v["stale"] = json!(true);
+                }
+                v
+            }
+            Err(f) => fail_json(f),
+        }
+    }
+
+    fn sent_json(r: Result<Sent, Fail>) -> Value {
+        match r {
+            Ok(s) => {
+                let mut v = json!({"ok":true,"card":s.card,"to":s.to});
+                if let Some(project) = s.project_name {
+                    v["projectName"] = json!(project);
+                }
+                v
+            }
+            Err(f) => fail_json(f),
+        }
+    }
+
+    /// Every card id in the output goes by its label, so the run does not depend on the ids the store made up.
+    fn named(value: Value, labels: &BTreeMap<String, String>) -> Value {
+        let mut text = value.to_string();
+        for (id, label) in labels {
+            text = text.replace(id, &format!("<{label}>"));
+        }
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn replay(scenario: &str) -> Value {
+        let scenario = resolve(serde_json::from_str(scenario).unwrap());
+        let db = memory_db();
+        db.execute_batch("INSERT INTO projects(name,path) VALUES('ppm','/work/ppm'),('other','/work/other');").unwrap();
+        let rig = Rig {
+            db: Arc::new(Mutex::new(db)),
+            now: Arc::new(AtomicI64::new(scenario["start"].as_i64().unwrap())),
+            zone: scenario["zone"].as_str().map(str::to_owned),
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: vec![] })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let mut ids: BTreeMap<String, String> = BTreeMap::new();
+        let mut labels: BTreeMap<String, String> = BTreeMap::new();
+        let mut last: BTreeMap<String, Value> = BTreeMap::new();
+        let mut out = Vec::new();
+        for (n, step) in scenario["steps"].as_array().unwrap().iter().enumerate() {
+            let op = step["op"].as_str().unwrap();
+            let id = ids.get(step["card"].as_str().unwrap_or("")).cloned().unwrap_or_else(|| "00000000-0000-0000-0000-000000000000".into());
+            let body = &step["body"];
+            let actor = actor_of(&step["actor"]);
+            let mut result = Value::Null;
+            match op {
+                "card" => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let project = step["projectName"].as_str();
+                    let mut payload = step["payload"].clone();
+                    if payload.is_null() {
+                        payload = json!({});
+                    }
+                    if let Some(project) = project {
+                        payload["projectName"] = json!(project);
+                    }
+                    let now = rig.now.load(Ordering::SeqCst);
+                    rig.db.lock().unwrap().execute(
+                        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at) VALUES(?,?,?,?,?,?,?, 'open','none',?,?)",
+                        params![id, step["kind"].as_str().unwrap(), project.map(|p| format!("/work/{p}")), step["session"].as_str(), step["title"].as_str().unwrap(),
+                            step["body"].as_str().unwrap_or(""), payload.to_string(), now, now],
+                    ).unwrap();
+                    let label = step["label"].as_str().unwrap().to_owned();
+                    ids.insert(label.clone(), id.clone());
+                    labels.insert(id.clone(), label.clone());
+                    rig.forwards.lock().unwrap().labels.insert(id, label);
+                }
+                "time" => rig.now.store(step["at"].as_i64().unwrap(), Ordering::SeqCst),
+                "advance" => {
+                    rig.now.fetch_add(step["ms"].as_i64().unwrap(), Ordering::SeqCst);
+                }
+                "chats" => {
+                    let mut chats = rig.chats.lock().unwrap();
+                    chats.available = step["available"].as_bool().unwrap_or(true);
+                    chats.outcomes = step["outcomes"].as_array().map(|o| o.iter().map(|x| x.as_str().unwrap().to_owned()).collect()).unwrap_or_default();
+                }
+                "forward" => {
+                    let mut f = rig.forwards.lock().unwrap();
+                    f.results = step["results"].as_array().cloned().unwrap_or_default().into();
+                    f.checker = step["checker"] == true;
+                }
+                "started" => rig.forwards.lock().unwrap().started = step["ids"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap().to_owned()).collect()).unwrap_or_default(),
+                "transition" => {
+                    let to: &'static str = match step["to"].as_str().unwrap() {
+                        "dismissed" => "dismissed",
+                        "answered" => "answered",
+                        "resolved" => "resolved",
+                        other => panic!("{other}"),
+                    };
+                    result = json!(rig.transition(&id, to, Some(step["answer"].clone()).filter(|a| !a.is_null())).await.ok);
+                }
+                "reopen" => result = json!(rig.reopen(&id, step["note"].as_str()).await),
+                "amend" => result = json!(rig.amend_answer(&id, step["patch"].clone()).await),
+                "answer" => result = changed_json(answer_card(&id, body, &rig, &rig, &rig).await),
+                "dismiss" => result = changed_json(dismiss_card(&id, &rig, &rig).await),
+                "restore" => result = changed_json(restore_card(&id, &rig).await),
+                "ok" => result = sent_json(ok_card(&id, body, actor, &rig, &rig, &rig).await),
+                "choose" => result = sent_json(choose_card_option(&id, body, actor, &rig, &rig, &rig).await),
+                "reply" => result = sent_json(reply_to_card(&id, body, actor, &rig, &rig, &rig).await),
+                other => panic!("unknown op {other}"),
+            }
+            let mut calls = std::mem::take(&mut rig.chats.lock().unwrap().calls);
+            calls.append(&mut std::mem::take(&mut rig.forwards.lock().unwrap().calls));
+            let mut changed = serde_json::Map::new();
+            for (label, id) in &ids {
+                let now = read(&rig.db.lock().unwrap(), id).unwrap().map_or(Value::Null, |c| named(c, &labels));
+                if last.get(label) != Some(&now) {
+                    changed.insert(label.clone(), now.clone());
+                }
+                last.insert(label.clone(), now);
+            }
+            out.push(json!({"step":n,"op":op,"result":if result.is_null(){Value::Null}else{named(result,&labels)},"calls":calls,"changed":changed}));
+        }
+        Value::Array(out)
+    }
+
+    /// Compares one step at a time so a failure names the step and what differs.
+    fn same(got: &Value, want: &Value, name: &str) {
+        let (got, want) = (got.as_array().unwrap(), want.as_array().unwrap());
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g, w, "{name} step {} ({})", w["step"], w["op"]);
+        }
+        assert_eq!(got.len(), want.len(), "{name} step count");
+    }
+
+    macro_rules! scenario {
+        ($test:ident, $file:literal) => {
+            #[tokio::test]
+            async fn $test() {
+                let got = replay(include_str!(concat!("../../../tests/contracts/card-actions-traces/", $file, ".json"))).await;
+                let want: Value = serde_json::from_str(include_str!(concat!("../../../tests/contracts/card-actions-traces/", $file, ".golden.json"))).unwrap();
+                same(&got, &want, $file);
+            }
+        };
+    }
+    scenario!(card_actions_trace_answer, "answer-cards");
+    scenario!(card_actions_trace_press, "press-cards");
+    scenario!(card_actions_trace_reply, "reply-cards");
+    scenario!(card_actions_trace_dismiss_restore, "dismiss-restore");
+
+    #[test]
+    fn a_stored_voice_path_is_a_recording_in_an_uploads_folder() {
+        assert!(is_stored_voice_path("/home/me/.ppm/uploads/voice-1.webm"));
+        assert!(is_stored_voice_path("C:\\Users\\me\\uploads\\v.MP3"));
+        for bad in ["uploads/voice.webm", "/tmp/voice.webm", "/a/uploads/.hidden.webm", "/a/uploads/x.txt", "/a/uploads/a b.webm", "/a/uploads/"] {
+            assert!(!is_stored_voice_path(bad), "{bad}");
+        }
+    }
+}

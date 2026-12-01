@@ -1,0 +1,1602 @@
+[
+ {
+  "step": 0,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k1": {
+    "id": "<k1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Ship it?",
+    "body": "Ready.",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 1,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k2": {
+    "id": "<k2>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Send the update",
+    "body": "",
+    "payload": {
+     "draft": {
+      "to": "client@example.com",
+      "text": "Hello",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 2,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k3": {
+    "id": "<k3>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Which way?",
+    "body": "",
+    "payload": {
+     "options": [
+      {
+       "id": "a",
+       "label": "Ship now",
+       "description": "Deploy today."
+      },
+      {
+       "id": "b",
+       "label": "Wait"
+      }
+     ]
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 3,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k4": {
+    "id": "<k4>",
+    "kind": "urgent",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": null,
+    "title": "No manager",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Marked urgent by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 4,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k5": {
+    "id": "<k5>",
+    "kind": "done",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Finished",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000
+   }
+  }
+ },
+ {
+  "step": 5,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k6": {
+    "id": "<k6>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Use key sk-ant-api03-abcdefghijklmnopqrstuvwx?",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000
+   }
+  }
+ },
+ {
+  "step": 6,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k7": {
+    "id": "<k7>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Bad hash",
+    "body": "",
+    "payload": {
+     "draft": {
+      "to": "a",
+      "text": "x",
+      "sha256": "ABC"
+     }
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 7,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k8": {
+    "id": "<k8>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Checker",
+    "body": "",
+    "payload": {
+     "detected": true,
+     "tasks": [
+      {
+       "taskId": "t1",
+       "sessionId": "s1",
+       "ref": "ppm/1"
+      }
+     ]
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 8,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k9": {
+    "id": "<k9>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Queued behind",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 9,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 404,
+   "error": "No such card"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 10,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card does not take an OK"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 11,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card is not shown in full here; open the manager chat to decide."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 12,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card has no manager chat"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 13,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card asks you to pick one of its choices, not for an OK."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 14,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "The draft is not the one this OK was given for; look at the card again."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 15,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "The draft is not the one this OK was given for; look at the card again."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 16,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card's draft has no valid hash"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 17,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "The draft is not the one this OK was given for; look at the card again."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 18,
+  "op": "ok",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<k1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Ship it?",
+    "body": "Ready.",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "pending"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   },
+   "to": "manager",
+   "projectName": "ppm"
+  },
+  "calls": [
+   {
+    "forward": "k1",
+    "text": "OK",
+    "how": {
+     "actor": {
+      "channel": "ppm"
+     },
+     "ok": true,
+     "choice": null,
+     "draftSha256": null,
+     "draftTo": null,
+     "supersede": false,
+     "followUp": null,
+     "images": [],
+     "voice": null
+    }
+   }
+  ],
+  "changed": {
+   "k1": {
+    "id": "<k1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Ship it?",
+    "body": "Ready.",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 19,
+  "op": "advance",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 20,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<k1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Ship it?",
+    "body": "Ready.",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   },
+   "question": "Already answered in PPM at 17:00."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 21,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<k1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Ship it?",
+    "body": "Ready.",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   },
+   "question": "Already answered in PPM at 17:00."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 22,
+  "op": "advance",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 23,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<k1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Ship it?",
+    "body": "Ready.",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   },
+   "question": "Already answered in PPM at 1 Dec 17:00."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 24,
+  "op": "forward",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 25,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 502,
+   "error": "Not sent: The manager chat this card came from cannot be found any more.",
+   "card": {
+    "id": "<k2>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Send the update",
+    "body": "",
+    "payload": {
+     "draft": {
+      "to": "client@example.com",
+      "text": "Hello",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "status": "open",
+    "answer": {
+     "by": "ppm",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "note": "Your answer was not sent to the manager chat. Press it again, or reply."
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  },
+  "calls": [
+   {
+    "forward": "k2",
+    "text": "OK",
+    "how": {
+     "actor": {
+      "channel": "ppm"
+     },
+     "ok": true,
+     "choice": null,
+     "draftSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "draftTo": "client@example.com",
+     "supersede": false,
+     "followUp": null,
+     "images": [],
+     "voice": null
+    }
+   }
+  ],
+  "changed": {
+   "k2": {
+    "id": "<k2>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Send the update",
+    "body": "",
+    "payload": {
+     "draft": {
+      "to": "client@example.com",
+      "text": "Hello",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "status": "open",
+    "answer": {
+     "by": "ppm",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "note": "Your answer was not sent to the manager chat. Press it again, or reply."
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 26,
+  "op": "forward",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 27,
+  "op": "ok",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<k2>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Send the update",
+    "body": "",
+    "payload": {
+     "draft": {
+      "to": "client@example.com",
+      "text": "Hello",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "telegram",
+     "at": 1796292120000,
+     "ok": true,
+     "note": "OK given on Telegram",
+     "delivery": "pending"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   },
+   "to": "manager",
+   "projectName": "ppm"
+  },
+  "calls": [
+   {
+    "forward": "k2",
+    "text": "OK",
+    "how": {
+     "actor": {
+      "channel": "telegram",
+      "telegramChatId": "42",
+      "telegramReplyTo": 9
+     },
+     "ok": true,
+     "choice": null,
+     "draftSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "draftTo": "client@example.com",
+     "supersede": false,
+     "followUp": null,
+     "images": [],
+     "voice": null
+    }
+   }
+  ],
+  "changed": {
+   "k2": {
+    "id": "<k2>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Send the update",
+    "body": "",
+    "payload": {
+     "draft": {
+      "to": "client@example.com",
+      "text": "Hello",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "telegram",
+     "at": 1796292120000,
+     "ok": true,
+     "note": "OK given on Telegram",
+     "delivery": "pending",
+     "clientMessageId": "card-q1",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 28,
+  "op": "choose",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "optionId is required"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 29,
+  "op": "choose",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "That is not one of this card's choices."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 30,
+  "op": "choose",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<k1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Ship it?",
+    "body": "Ready.",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   },
+   "question": "Already answered in PPM at 1 Dec 17:00."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 31,
+  "op": "choose",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card does not take a choice"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 32,
+  "op": "started",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 33,
+  "op": "forward",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 34,
+  "op": "choose",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<k3>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Which way?",
+    "body": "",
+    "payload": {
+     "options": [
+      {
+       "id": "a",
+       "label": "Ship now",
+       "description": "Deploy today."
+      },
+      {
+       "id": "b",
+       "label": "Wait"
+      }
+     ]
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "telegram",
+     "at": 1796292120000,
+     "choice": {
+      "id": "b",
+      "label": "Wait"
+     },
+     "note": "Chose \"Wait\" on Telegram",
+     "delivery": "pending"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   },
+   "to": "manager",
+   "projectName": "ppm"
+  },
+  "calls": [
+   {
+    "forward": "k3",
+    "text": "I choose: Wait",
+    "how": {
+     "actor": {
+      "channel": "telegram",
+      "telegramChatId": "7"
+     },
+     "ok": false,
+     "choice": {
+      "id": "b",
+      "label": "Wait"
+     },
+     "draftSha256": null,
+     "draftTo": null,
+     "supersede": false,
+     "followUp": null,
+     "images": [],
+     "voice": null
+    }
+   }
+  ],
+  "changed": {
+   "k3": {
+    "id": "<k3>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Which way?",
+    "body": "",
+    "payload": {
+     "options": [
+      {
+       "id": "a",
+       "label": "Ship now",
+       "description": "Deploy today."
+      },
+      {
+       "id": "b",
+       "label": "Wait"
+      }
+     ]
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "telegram",
+     "at": 1796292120000,
+     "choice": {
+      "id": "b",
+      "label": "Wait"
+     },
+     "note": "Chose \"Wait\" on Telegram",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 35,
+  "op": "choose",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<k3>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Which way?",
+    "body": "",
+    "payload": {
+     "options": [
+      {
+       "id": "a",
+       "label": "Ship now",
+       "description": "Deploy today."
+      },
+      {
+       "id": "b",
+       "label": "Wait"
+      }
+     ]
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "telegram",
+     "at": 1796292120000,
+     "choice": {
+      "id": "b",
+      "label": "Wait"
+     },
+     "note": "Chose \"Wait\" on Telegram",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   },
+   "question": "Already answered on Telegram at 17:02."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 36,
+  "op": "ok",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<k8>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Checker",
+    "body": "",
+    "payload": {
+     "detected": true,
+     "tasks": [
+      {
+       "taskId": "t1",
+       "sessionId": "s1",
+       "ref": "ppm/1"
+      }
+     ]
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "pending"
+    },
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   },
+   "to": "manager",
+   "projectName": "ppm"
+  },
+  "calls": [
+   {
+    "forward": "k8",
+    "text": "OK",
+    "how": {
+     "actor": {
+      "channel": "ppm"
+     },
+     "ok": true,
+     "choice": null,
+     "draftSha256": null,
+     "draftTo": null,
+     "supersede": false,
+     "followUp": null,
+     "images": [],
+     "voice": null
+    }
+   }
+  ],
+  "changed": {
+   "k8": {
+    "id": "<k8>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Checker",
+    "body": "",
+    "payload": {
+     "detected": true,
+     "tasks": [
+      {
+       "taskId": "t1",
+       "sessionId": "s1",
+       "ref": "ppm/1"
+      }
+     ]
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 37,
+  "op": "forward",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 38,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k10": {
+    "id": "<k10>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Checker two",
+    "body": "",
+    "payload": {
+     "detected": true,
+     "tasks": [
+      {
+       "taskId": "t2",
+       "sessionId": "s2",
+       "ref": "ppm/2"
+      }
+     ]
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796292120000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 39,
+  "op": "ok",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<k10>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Checker two",
+    "body": "",
+    "payload": {
+     "detected": true,
+     "tasks": [
+      {
+       "taskId": "t2",
+       "sessionId": "s2",
+       "ref": "ppm/2"
+      }
+     ]
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "pending"
+    },
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796292120000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   },
+   "to": "manager",
+   "projectName": "ppm"
+  },
+  "calls": [
+   {
+    "wake": "k10",
+    "actor": {
+     "channel": "ppm"
+    }
+   }
+  ],
+  "changed": {
+   "k10": {
+    "id": "<k10>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Checker two",
+    "body": "",
+    "payload": {
+     "detected": true,
+     "tasks": [
+      {
+       "taskId": "t2",
+       "sessionId": "s2",
+       "ref": "ppm/2"
+      }
+     ]
+    },
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796292120000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 40,
+  "op": "forward",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 41,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 502,
+   "error": "Not sent: the manager chat is busy",
+   "card": {
+    "id": "<k9>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Queued behind",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": {
+     "by": "ppm",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "note": "Your answer was not sent to the manager chat. Press it again, or reply."
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  },
+  "calls": [
+   {
+    "forward": "k9",
+    "text": "OK",
+    "how": {
+     "actor": {
+      "channel": "ppm"
+     },
+     "ok": true,
+     "choice": null,
+     "draftSha256": null,
+     "draftTo": null,
+     "supersede": false,
+     "followUp": null,
+     "images": [],
+     "voice": null
+    }
+   }
+  ],
+  "changed": {
+   "k9": {
+    "id": "<k9>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Queued behind",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": {
+     "by": "ppm",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "note": "Your answer was not sent to the manager chat. Press it again, or reply."
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 42,
+  "op": "ok",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<k9>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Queued behind",
+    "body": "",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "pending"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   },
+   "to": "manager",
+   "projectName": "ppm"
+  },
+  "calls": [
+   {
+    "forward": "k9",
+    "text": "OK",
+    "how": {
+     "actor": {
+      "channel": "ppm"
+     },
+     "ok": true,
+     "choice": null,
+     "draftSha256": null,
+     "draftTo": null,
+     "supersede": false,
+     "followUp": null,
+     "images": [],
+     "voice": null
+    }
+   }
+  ],
+  "changed": {
+   "k9": {
+    "id": "<k9>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Queued behind",
+    "body": "",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796292120000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796292120000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 43,
+  "op": "time",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 44,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "k11": {
+    "id": "<k11>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "September",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1820397600000,
+    "updatedAt": 1820397600000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 45,
+  "op": "advance",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 46,
+  "op": "forward",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 47,
+  "op": "ok",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<k11>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "September",
+    "body": "",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1820401200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "pending"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1820397600000,
+    "updatedAt": 1820401200000,
+    "okOffered": true
+   },
+   "to": "manager",
+   "projectName": "ppm"
+  },
+  "calls": [
+   {
+    "forward": "k11",
+    "text": "OK",
+    "how": {
+     "actor": {
+      "channel": "ppm"
+     },
+     "ok": true,
+     "choice": null,
+     "draftSha256": null,
+     "draftTo": null,
+     "supersede": false,
+     "followUp": null,
+     "images": [],
+     "voice": null
+    }
+   }
+  ],
+  "changed": {
+   "k11": {
+    "id": "<k11>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "September",
+    "body": "",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1820401200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1820397600000,
+    "updatedAt": 1820401200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 48,
+  "op": "advance",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 49,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<k11>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "September",
+    "body": "",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1820401200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1820397600000,
+    "updatedAt": 1820401200000,
+    "okOffered": true
+   },
+   "question": "Already answered in PPM at 18:00."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 50,
+  "op": "advance",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 51,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<k11>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "September",
+    "body": "",
+    "payload": {},
+    "status": "answered",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1820401200000,
+     "ok": true,
+     "note": "OK given in PPM",
+     "delivery": "delivered",
+     "deliveredTo": "mgr-1"
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1820397600000,
+    "updatedAt": 1820401200000,
+    "okOffered": true
+   },
+   "question": "Already answered in PPM at 8 Sept 18:00."
+  },
+  "calls": [],
+  "changed": {}
+ }
+]
+

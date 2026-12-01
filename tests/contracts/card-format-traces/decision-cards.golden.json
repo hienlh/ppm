@@ -1,0 +1,758 @@
+{
+ "cards": [
+  {
+   "i": 0,
+   "name": "bare decision",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Ship it?</b>\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "OK",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Ship it?</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 1,
+   "name": "markdown body",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Merge the branch</b>\n<b>Ready</b> to go:\n\n• tests pass\n• <code>bun test</code> is green\n• see the PR (https://example.com/pr/1)\n\n<pre>a | b\n--|--\n1 | 2</pre>\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "OK",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Merge the branch</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 2,
+   "name": "draft short",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Send the update</b>\nDraft below.\n<b>To:</b> client@example.com\n<pre>Hello,\nthe release is out.</pre>\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "OK, send",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Send the update</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 3,
+   "name": "draft too long",
+   "okOffered": false,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Send the report</b>\n<b>To:</b> a@b.c\n<pre>word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word\n…</pre>\n⚠️ Too long to review here — open it in PPM to decide.\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": []
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Send the report</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 4,
+   "name": "draft just fits the review limit",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b>\n<b>T</b>\n<b>To:</b> a\n<pre>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</pre>\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "OK, send",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b>\n<b>T</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 5,
+   "name": "three choices",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Which way?</b>\nPick one.\n\n<b>1. Ship now</b>: Deploy today.\n<b>2. Wait</b>: Ship Monday.\n<b>3. Drop it</b>\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "1. Ship now",
+      "op": "choose",
+      "optionId": "a"
+     },
+     {
+      "text": "2. Wait",
+      "op": "choose",
+      "optionId": "b"
+     },
+     {
+      "text": "3. Drop it",
+      "op": "choose",
+      "optionId": "c"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Which way?</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 6,
+   "name": "choices with long descriptions",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Which way?</b>\nContext line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line.\n\n<b>1. One</b>: alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha a…\n<b>2. Two</b>: beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta…\n<b>3. Three</b>: gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma g…\n<i>Some descriptions are cut to fit Telegram; the whole text is on the card in PPM.</i>\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "1. One",
+      "op": "choose",
+      "optionId": "a"
+     },
+     {
+      "text": "2. Two",
+      "op": "choose",
+      "optionId": "b"
+     },
+     {
+      "text": "3. Three",
+      "op": "choose",
+      "optionId": "c"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Which way?</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 7,
+   "name": "choices that cannot fit whole",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Which way?</b>\nContext line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line. Context line.\n\n<b>1. One</b>: alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha a…\n<b>2. Two</b>: beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta beta…\n<b>3. Three</b>: gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma g…\n<b>4. Four</b>: delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta delta d…\n<b>5. Five</b>: epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon…\n<b>6. Six</b>: zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta…\n<i>Some descriptions are cut to fit Telegram; the whole text is on the card in PPM.</i>\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "1. One",
+      "op": "choose",
+      "optionId": "a"
+     },
+     {
+      "text": "2. Two",
+      "op": "choose",
+      "optionId": "b"
+     },
+     {
+      "text": "3. Three",
+      "op": "choose",
+      "optionId": "c"
+     },
+     {
+      "text": "4. Four",
+      "op": "choose",
+      "optionId": "d"
+     },
+     {
+      "text": "5. Five",
+      "op": "choose",
+      "optionId": "e"
+     },
+     {
+      "text": "6. Six",
+      "op": "choose",
+      "optionId": "f"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Which way?</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 8,
+   "name": "secret in the title",
+   "okOffered": false,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Use key [REDACTED]?</b>\n<i>Reply to this message to answer in your own words.</i>\n<i>🔒 1 secret-looking value hidden.</i>",
+    "buttons": []
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Use key [REDACTED]?</b>\n<i>🔒 1 secret-looking value hidden.</i>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 9,
+   "name": "secret in the body",
+   "okOffered": false,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Deploy</b>\ntoken = [REDACTED] and password: [REDACTED]\n<i>Reply to this message to answer in your own words.</i>\n<i>🔒 2 secret-looking values hidden.</i>",
+    "buttons": []
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Deploy</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 10,
+   "name": "secret in the draft",
+   "okOffered": false,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Send</b>\n<b>To:</b> a\n<pre>Authorization: [REDACTED]</pre>\n⚠️ Too long to review here — open it in PPM to decide.\n<i>Reply to this message to answer in your own words.</i>\n<i>🔒 1 secret-looking value hidden.</i>",
+    "buttons": []
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Send</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 11,
+   "name": "secret in a choice description",
+   "okOffered": false,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Pick</b>\n\n<b>1. Yes</b>: uses [REDACTED]\n<b>2. No</b>\n⚠️ Too long to choose from with a button, or a part was hidden — reply with your choice in your own words.\n<i>Reply to this message to answer in your own words.</i>\n<i>🔒 1 secret-looking value hidden.</i>",
+    "buttons": []
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Pick</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 12,
+   "name": "secret in a choice label",
+   "okOffered": false,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Pick</b>\n\n<b>1. api_key=[REDACTED]</b>\n<b>2. No</b>\n⚠️ Too long to choose from with a button, or a part was hidden — reply with your choice in your own words.\n<i>Reply to this message to answer in your own words.</i>\n<i>🔒 1 secret-looking value hidden.</i>",
+    "buttons": []
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Pick</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 13,
+   "name": "hidden characters in the title and body",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Drop⟨U+202E⟩ table</b>\nzero⟨U+200B⟩width and a tab\tand\nline\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "OK",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Drop⟨U+202E⟩ table</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 14,
+   "name": "tunnel link stays",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Open</b>\nsee https://quiet-river-1234.trycloudflare.com/x\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "OK",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Open</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 15,
+   "name": "urgent capped",
+   "okOffered": true,
+   "full": {
+    "html": "⚠️ <b>Urgent</b> · ppm\n<i>Marked urgent by the ppm manager AI</i>\n<b>Server down</b>\nDisk is full.\n<i>Held for the morning: this manager already raised its urgent reports tonight.</i>\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "OK",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "⚠️ <b>Urgent</b> · ppm\n<i>Marked urgent by the ppm manager AI</i>\n<b>Server down</b>\n<i>Held for the morning: this manager already raised its urgent reports tonight.</i>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 16,
+   "name": "done with pictures and files",
+   "okOffered": false,
+   "full": {
+    "html": "✅ <b>Done</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Finished</b>\nAll <b>done</b>.\n<i>🖼 1 picture above, numbered as listed.</i>\n<i>3 files follow this card.</i>\n📎 clip.mp4 · 57.2 MB <i>(over Telegram's 50 MB limit: a compressed copy follows if PPM can make one; the original is in PPM)</i>\n📎 notes.pdf · 1.3 MB\n📎 big.zip · 85.8 MB <i>(over Telegram's 50 MB limit: open it in PPM)</i>",
+    "buttons": []
+   },
+   "title": {
+    "html": "✅ <b>Done</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Finished</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 17,
+   "name": "files with a link base",
+   "okOffered": false,
+   "full": {
+    "html": "❌ <b>Failed</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Broke</b>\n<i>1 file: tap a name to watch the original in PPM. Copies follow this card.</i>\n📎 <a href=\"https://ppm.example.com/card-file/dddddddddddddddddddddddddddddddd\">log &amp; more.txt</a> · 793 KB",
+    "buttons": []
+   },
+   "title": {
+    "html": "❌ <b>Failed</b> · ppm\n<i>Written by the ppm manager AI</i>\n<b>Broke</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 18,
+   "name": "reopened with a note",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Again</b>\n<i>Reply to this message to answer in your own words.</i>\n⚠️ <i>Your answer was not sent to the manager chat. Press it again, or reply.</i>",
+    "buttons": [
+     {
+      "text": "OK",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · ppm\n<b>Again</b>\n⚠️ <i>Your answer was not sent to the manager chat. Press it again, or reply.</i>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 19,
+   "name": "emoji and unicode",
+   "okOffered": true,
+   "full": {
+    "html": "🔔 <b>Needs your decision</b> · Dự án 🚀\n<b>🔥 Ship it? now</b>\nXin chào — đã xong ✅\n<i>Reply to this message to answer in your own words.</i>",
+    "buttons": [
+     {
+      "text": "OK",
+      "op": "ok"
+     }
+    ]
+   },
+   "title": {
+    "html": "🔔 <b>Needs your decision</b> · Dự án 🚀\n<b>🔥 Ship it? now</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 20,
+   "name": "approval frame",
+   "okOffered": false,
+   "full": {
+    "html": "🔐 <b>Needs your approval</b> · ppm\n<b>Run a command</b>",
+    "buttons": []
+   },
+   "title": {
+    "html": "🔐 <b>Needs your approval</b> · ppm\n<b>Run a command</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 21,
+   "name": "question frame",
+   "okOffered": false,
+   "full": {
+    "html": "❓ <b>Needs your answer</b>\n<b>Which database?</b>",
+    "buttons": []
+   },
+   "title": {
+    "html": "❓ <b>Needs your answer</b>\n<b>Which database?</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 22,
+   "name": "budget",
+   "okOffered": false,
+   "full": {
+    "html": "⏸ <b>Assistant paused messaging</b>\n<b>Paused</b>\nToo many messages.",
+    "buttons": []
+   },
+   "title": {
+    "html": "⏸ <b>Assistant paused messaging</b>\n<b>Paused</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 23,
+   "name": "rules note with additions",
+   "okOffered": false,
+   "full": {
+    "html": "📝 <b>Rules updated</b> · ppm\n<b>Rules updated</b>\n<blockquote>Always run tests\nNo force push</blockquote>",
+    "buttons": []
+   },
+   "title": {
+    "html": "📝 <b>Rules updated</b> · ppm\n<b>Rules updated</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 24,
+   "name": "rules note with removals",
+   "okOffered": false,
+   "full": {
+    "html": "📝 <b>Rules updated</b> · ppm\n<b>Rules updated</b>\n<pre>- A\n+ B</pre>",
+    "buttons": []
+   },
+   "title": {
+    "html": "📝 <b>Rules updated</b> · ppm\n<b>Rules updated</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 25,
+   "name": "team change",
+   "okOffered": false,
+   "full": {
+    "html": "👥 <b>Team changed</b> · ppm\n<b>Agent created</b>\nRole: dev\nModel: a → b",
+    "buttons": []
+   },
+   "title": {
+    "html": "👥 <b>Team changed</b> · ppm\n<b>Agent created</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 26,
+   "name": "rules change whole",
+   "okOffered": false,
+   "full": {
+    "html": "📝 <b>Rules change waiting</b> · ppm\n<b>Rules change</b>\n<pre>+ Run tests\n- Skip tests</pre>",
+    "buttons": [
+     {
+      "text": "Approve change",
+      "op": "approve"
+     },
+     {
+      "text": "Revert",
+      "op": "revert"
+     }
+    ]
+   },
+   "title": {
+    "html": "📝 <b>Rules change waiting</b> · ppm\n<b>Rules change</b>",
+    "buttons": [
+     {
+      "text": "Revert",
+      "op": "revert"
+     }
+    ]
+   }
+  },
+  {
+   "i": 27,
+   "name": "rules change incomplete with link",
+   "okOffered": false,
+   "full": {
+    "html": "📝 <b>Rules change waiting</b> · ppm\n<b>Rules change</b>\n<pre>+ Run tests</pre>\n⚠️ Not the whole change, or too long to review here — open it in PPM to see it whole and approve it.\n<a href=\"https://ppm.example.com/rules-change/11111111-2222-3333-4444-555555555555\">Open the whole change in PPM</a>",
+    "buttons": [
+     {
+      "text": "Revert",
+      "op": "revert"
+     }
+    ]
+   },
+   "title": {
+    "html": "📝 <b>Rules change waiting</b> · ppm\n<b>Rules change</b>",
+    "buttons": [
+     {
+      "text": "Revert",
+      "op": "revert"
+     }
+    ]
+   }
+  },
+  {
+   "i": 28,
+   "name": "rules change with a secret",
+   "okOffered": false,
+   "full": {
+    "html": "📝 <b>Rules change waiting</b> · ppm\n<b>Rules change</b>\n<pre>+ token=[REDACTED]</pre>\n<i>🔒 1 secret-looking value hidden.</i>",
+    "buttons": [
+     {
+      "text": "Revert",
+      "op": "revert"
+     }
+    ]
+   },
+   "title": {
+    "html": "📝 <b>Rules change waiting</b> · ppm\n<b>Rules change</b>",
+    "buttons": [
+     {
+      "text": "Revert",
+      "op": "revert"
+     }
+    ]
+   }
+  },
+  {
+   "i": 29,
+   "name": "digest",
+   "okOffered": false,
+   "full": {
+    "html": "☕ <b>Morning digest</b>\n<i>Put together by PPM; each item was written by that project's manager AI</i>\n<b>Morning digest</b>\n\n<b>💤 Back from snooze today</b>\n• <code>ppm/12</code> Fix the thing\n\n<b>ppm</b>\n1. First &lt;item&gt;\n2. Second &amp; third\n<i>⏳ 4 tasks waiting, 1 on you:</i>\n✋ <code>ppm/3</code> Review PR — <b>Waiting on you</b> · Due today\n• <code>ppm/4</code> Deploy — Waiting on Viet\n<i>…and 2 more in PPM.</i>\n\n<b>secret</b>\n<i>2 items; the details stay in PPM for this project.</i>\n<i>⏳ 1 task waiting; the details stay in PPM.</i>\n\n<b>busy</b>\n<i>No answer yet (busy)</i>\n\n<b>quiet</b>\n<i>Nothing new</i>\n\n<b>🎙 Voice learned 1 word this week</b>\nHono (hô nô)\n<i>They are already in use. Undo any of them in PPM → Settings → Voice.</i>\n\n<b>📓 Suggestions in yesterday's journal</b>\n• <b>ppm</b> · 2 suggestions · Try a smaller batch\n<i>Open the Journal in PPM to read them.</i>",
+    "buttons": []
+   },
+   "title": {
+    "html": "☕ <b>Morning digest</b>\n<i>Put together by PPM; each item was written by that project's manager AI</i>\n<b>Morning digest</b>",
+    "buttons": []
+   }
+  },
+  {
+   "i": 30,
+   "name": "old digest items",
+   "okOffered": false,
+   "full": {
+    "html": "☕ <b>Morning digest</b>\n<b>Digest</b>\n• one\n• two &lt;b&gt;",
+    "buttons": []
+   },
+   "title": {
+    "html": "☕ <b>Morning digest</b>\n<b>Digest</b>",
+    "buttons": []
+   }
+  }
+ ],
+ "texts": [
+  {
+   "text": "plain words",
+   "redacted": {
+    "text": "plain words",
+    "hidden": 0
+   },
+   "revealed": "plain words"
+  },
+  {
+   "text": "key sk-ant-api03-abcdefghijklmnopqrstuvwx here",
+   "redacted": {
+    "text": "key [REDACTED] here",
+    "hidden": 1
+   },
+   "revealed": "key sk-ant-api03-abcdefghijklmnopqrstuvwx here"
+  },
+  {
+   "text": "bot 123456789:AAFabcdefghijklmnopqrstuvwxyz0123456 end",
+   "redacted": {
+    "text": "bot 123456789:[REDACTED] end",
+    "hidden": 1
+   },
+   "revealed": "bot 123456789:AAFabcdefghijklmnopqrstuvwxyz0123456 end"
+  },
+  {
+   "text": "postgres://me:hunter2@db/x",
+   "redacted": {
+    "text": "postgres://me:[REDACTED]@db/x",
+    "hidden": 1
+   },
+   "revealed": "postgres://me:hunter2@db/x"
+  },
+  {
+   "text": "Authorization: Bearer abc.def.ghi",
+   "redacted": {
+    "text": "Authorization: [REDACTED]",
+    "hidden": 1
+   },
+   "revealed": "Authorization: Bearer abc.def.ghi"
+  },
+  {
+   "text": "open https://x/y?token=s3cret&b=1",
+   "redacted": {
+    "text": "open https://x/y?token=[REDACTED]&b=1",
+    "hidden": 1
+   },
+   "revealed": "open https://x/y?token=s3cret&b=1"
+  },
+  {
+   "text": "api_key = abc123 and secret: xyz",
+   "redacted": {
+    "text": "api_key = [REDACTED] and secret: [REDACTED]",
+    "hidden": 2
+   },
+   "revealed": "api_key = abc123 and secret: xyz"
+  },
+  {
+   "text": "AKIAABCDEFGHIJKLMNOP and AKIAZZZZZZZZZZZZZZZZ",
+   "redacted": {
+    "text": "[REDACTED] and [REDACTED]",
+    "hidden": 2
+   },
+   "revealed": "AKIAABCDEFGHIJKLMNOP and AKIAZZZZZZZZZZZZZZZZ"
+  },
+  {
+   "text": "Pwd=abc;Server=x",
+   "redacted": {
+    "text": "Pwd=[REDACTED];Server=x",
+    "hidden": 1
+   },
+   "revealed": "Pwd=abc;Server=x"
+  },
+  {
+   "text": "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc123\ndef456==\n-----END RSA PRIVATE KEY-----\nafter",
+   "redacted": {
+    "text": "-----BEGIN RSA PRIVATE KEY-----[REDACTED]\nafter",
+    "hidden": 1
+   },
+   "revealed": "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc123\ndef456==\n-----END RSA PRIVATE KEY-----\nafter"
+  },
+  {
+   "text": "https://quiet-river-1234.trycloudflare.com/open?token=abc",
+   "redacted": {
+    "text": "https://quiet-river-1234.trycloudflare.com/open?token=[REDACTED]",
+    "hidden": 1
+   },
+   "revealed": "https://quiet-river-1234.trycloudflare.com/open?token=abc"
+  },
+  {
+   "text": "already [REDACTED] stays and token=[REDACTED]",
+   "redacted": {
+    "text": "already [REDACTED] stays and token=[REDACTED]",
+    "hidden": 0
+   },
+   "revealed": "already [REDACTED] stays and token=[REDACTED]"
+  },
+  {
+   "text": "a\u0001b\u0002c\u0003d",
+   "redacted": {
+    "text": "abcd",
+    "hidden": 0
+   },
+   "revealed": "a⟨U+0001⟩b⟨U+0002⟩c⟨U+0003⟩d"
+  },
+  {
+   "text": "zero​width ‮ rtl   sep ﻿ bom\ttab\nnl ­ soft ️ vs",
+   "redacted": {
+    "text": "zero​width ‮ rtl   sep ﻿ bom\ttab\nnl ­ soft ️ vs",
+    "hidden": 0
+   },
+   "revealed": "zero⟨U+200B⟩width ⟨U+202E⟩ rtl ⟨U+2028⟩ sep ⟨U+FEFF⟩ bom\ttab\nnl ⟨U+00AD⟩ soft ⟨U+FE0F⟩ vs"
+  },
+  {
+   "text": "Cookie: a=1; b=2",
+   "redacted": {
+    "text": "Cookie: [REDACTED]",
+    "hidden": 1
+   },
+   "revealed": "Cookie: a=1; b=2"
+  },
+  {
+   "text": "eyJhbGciOiJI.eyJzdWIiOiIx.sig",
+   "redacted": {
+    "text": "[REDACTED]",
+    "hidden": 1
+   },
+   "revealed": "eyJhbGciOiJI.eyJzdWIiOiIx.sig"
+  }
+ ],
+ "sizes": [
+  {
+   "bytes": 0,
+   "text": "0 B"
+  },
+  {
+   "bytes": 1,
+   "text": "1 B"
+  },
+  {
+   "bytes": 90,
+   "text": "90 B"
+  },
+  {
+   "bytes": 1023,
+   "text": "1023 B"
+  },
+  {
+   "bytes": 1024,
+   "text": "1 KB"
+  },
+  {
+   "bytes": 1536,
+   "text": "2 KB"
+  },
+  {
+   "bytes": 812000,
+   "text": "793 KB"
+  },
+  {
+   "bytes": 1048575,
+   "text": "1024 KB"
+  },
+  {
+   "bytes": 1048576,
+   "text": "1.0 MB"
+  },
+  {
+   "bytes": 1310720,
+   "text": "1.3 MB"
+  },
+  {
+   "bytes": 28728000,
+   "text": "27.4 MB"
+  },
+  {
+   "bytes": 52428800,
+   "text": "50.0 MB"
+  },
+  {
+   "bytes": 1073741823,
+   "text": "1024.0 MB"
+  },
+  {
+   "bytes": 1073741824,
+   "text": "1.00 GB"
+  },
+  {
+   "bytes": 1610612736,
+   "text": "1.50 GB"
+  },
+  {
+   "bytes": 5368709120,
+   "text": "5.00 GB"
+  }
+ ],
+ "ends": [
+  "<i>OK given in PPM</i>",
+  "<i>Answered.</i>",
+  "<i>Dismissed.</i>",
+  "<i>No longer waiting.</i>",
+  "<i>Withdrawn by the manager: Obsolete &lt;now&gt;</i>",
+  "<i>Withdrawn by the Assistant: Done</i>",
+  "↪️ <i>Replaced by: Newer &amp; better</i>",
+  "<i>No longer waiting.</i>",
+  "<i>No longer waiting.</i>",
+  "<i>No longer waiting</i>"
+ ]
+}
+

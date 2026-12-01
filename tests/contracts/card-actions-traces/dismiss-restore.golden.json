@@ -1,0 +1,731 @@
+[
+ {
+  "step": 0,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "n1": {
+    "id": "<n1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Decide",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 1,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "n2": {
+    "id": "<n2>",
+    "kind": "done",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Done",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000
+   }
+  }
+ },
+ {
+  "step": 2,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "n3": {
+    "id": "<n3>",
+    "kind": "approval",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Approve",
+    "body": "",
+    "payload": {
+     "requestId": "r"
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000
+   }
+  }
+ },
+ {
+  "step": 3,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "n4": {
+    "id": "<n4>",
+    "kind": "digest",
+    "projectName": null,
+    "projectKey": null,
+    "sessionId": null,
+    "title": "Digest",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Put together by PPM; each item was written by that project's manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000
+   }
+  }
+ },
+ {
+  "step": 4,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "n5": {
+    "id": "<n5>",
+    "kind": "budget",
+    "projectName": null,
+    "projectKey": null,
+    "sessionId": null,
+    "title": "Budget",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000
+   }
+  }
+ },
+ {
+  "step": 5,
+  "op": "card",
+  "result": null,
+  "calls": [],
+  "changed": {
+   "n6": {
+    "id": "<n6>",
+    "kind": "failed",
+    "projectName": "other",
+    "projectKey": "/work/other",
+    "sessionId": null,
+    "title": "Failed",
+    "body": "",
+    "payload": {},
+    "status": "open",
+    "answer": null,
+    "provenance": "Written by the other manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000
+   }
+  }
+ },
+ {
+  "step": 6,
+  "op": "dismiss",
+  "result": {
+   "ok": false,
+   "status": 404,
+   "error": "No such card"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 7,
+  "op": "dismiss",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card cannot be dismissed"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 8,
+  "op": "dismiss",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card cannot be dismissed"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 9,
+  "op": "advance",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 10,
+  "op": "dismiss",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<n1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Decide",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000,
+    "okOffered": true
+   }
+  },
+  "calls": [],
+  "changed": {
+   "n1": {
+    "id": "<n1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Decide",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000,
+    "okOffered": true
+   }
+  }
+ },
+ {
+  "step": 11,
+  "op": "dismiss",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<n1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Decide",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000,
+    "okOffered": true
+   }
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 12,
+  "op": "dismiss",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<n2>",
+    "kind": "done",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Done",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000
+   }
+  },
+  "calls": [],
+  "changed": {
+   "n2": {
+    "id": "<n2>",
+    "kind": "done",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Done",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000
+   }
+  }
+ },
+ {
+  "step": 13,
+  "op": "dismiss",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<n5>",
+    "kind": "budget",
+    "projectName": null,
+    "projectKey": null,
+    "sessionId": null,
+    "title": "Budget",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000
+   }
+  },
+  "calls": [],
+  "changed": {
+   "n5": {
+    "id": "<n5>",
+    "kind": "budget",
+    "projectName": null,
+    "projectKey": null,
+    "sessionId": null,
+    "title": "Budget",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000
+   }
+  }
+ },
+ {
+  "step": 14,
+  "op": "dismiss",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<n6>",
+    "kind": "failed",
+    "projectName": "other",
+    "projectKey": "/work/other",
+    "sessionId": null,
+    "title": "Failed",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the other manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000
+   }
+  },
+  "calls": [],
+  "changed": {
+   "n6": {
+    "id": "<n6>",
+    "kind": "failed",
+    "projectName": "other",
+    "projectKey": "/work/other",
+    "sessionId": null,
+    "title": "Failed",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the other manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000
+   }
+  }
+ },
+ {
+  "step": 15,
+  "op": "restore",
+  "result": {
+   "ok": false,
+   "status": 404,
+   "error": "No such card"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 16,
+  "op": "restore",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "This card was not withdrawn",
+   "card": {
+    "id": "<n3>",
+    "kind": "approval",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Approve",
+    "body": "",
+    "payload": {
+     "requestId": "r"
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119200000
+   }
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 17,
+  "op": "restore",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "This card was not withdrawn",
+   "card": {
+    "id": "<n1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Decide",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000,
+    "okOffered": true
+   }
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 18,
+  "op": "transition",
+  "result": true,
+  "calls": [],
+  "changed": {
+   "n3": {
+    "id": "<n3>",
+    "kind": "approval",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Approve",
+    "body": "",
+    "payload": {
+     "requestId": "r"
+    },
+    "status": "dismissed",
+    "answer": {
+     "by": "manager",
+     "channel": "chat",
+     "at": 1796119201000,
+     "withdrawn": {
+      "sessionId": "mgr-1",
+      "reason": "Obsolete"
+     }
+    },
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000
+   }
+  }
+ },
+ {
+  "step": 19,
+  "op": "advance",
+  "result": null,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 20,
+  "op": "restore",
+  "result": {
+   "ok": true,
+   "card": {
+    "id": "<n3>",
+    "kind": "approval",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Approve",
+    "body": "",
+    "payload": {
+     "requestId": "r"
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119202000
+   }
+  },
+  "calls": [],
+  "changed": {
+   "n3": {
+    "id": "<n3>",
+    "kind": "approval",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Approve",
+    "body": "",
+    "payload": {
+     "requestId": "r"
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119202000
+   }
+  }
+ },
+ {
+  "step": 21,
+  "op": "restore",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "This card was not withdrawn",
+   "card": {
+    "id": "<n3>",
+    "kind": "approval",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Approve",
+    "body": "",
+    "payload": {
+     "requestId": "r"
+    },
+    "status": "open",
+    "answer": null,
+    "provenance": null,
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119202000
+   }
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 22,
+  "op": "dismiss",
+  "result": {
+   "ok": false,
+   "status": 400,
+   "error": "This card cannot be dismissed"
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 23,
+  "op": "reopen",
+  "result": false,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 24,
+  "op": "amend",
+  "result": false,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 25,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<n1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Decide",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000,
+    "okOffered": true
+   },
+   "question": "Already answered in PPM at 10:00."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 26,
+  "op": "reopen",
+  "result": false,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 27,
+  "op": "ok",
+  "result": {
+   "ok": false,
+   "status": 409,
+   "error": "already_answered",
+   "card": {
+    "id": "<n1>",
+    "kind": "needs_decision",
+    "projectName": "ppm",
+    "projectKey": "/work/ppm",
+    "sessionId": "mgr-1",
+    "title": "Decide",
+    "body": "",
+    "payload": {},
+    "status": "dismissed",
+    "answer": {
+     "by": "user",
+     "channel": "ppm",
+     "at": 1796119201000
+    },
+    "provenance": "Written by the ppm manager AI",
+    "outbound": "pending",
+    "createdAt": 1796119200000,
+    "updatedAt": 1796119201000,
+    "okOffered": true
+   },
+   "question": "Already answered in PPM at 10:00."
+  },
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 28,
+  "op": "amend",
+  "result": false,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 29,
+  "op": "reopen",
+  "result": false,
+  "calls": [],
+  "changed": {}
+ },
+ {
+  "step": 30,
+  "op": "reopen",
+  "result": false,
+  "calls": [],
+  "changed": {}
+ }
+]
+
