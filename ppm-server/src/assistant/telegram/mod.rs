@@ -11,12 +11,14 @@ pub mod client;
 pub mod commands;
 pub mod connect;
 pub mod inbound;
+pub mod markdown;
 pub mod poller;
 pub mod ports;
 pub mod redact;
 pub mod send_queue;
 pub mod settings;
 pub mod state;
+pub mod turn_renderer;
 
 use crate::{
     api::{self, Failure, Reply},

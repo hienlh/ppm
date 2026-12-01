@@ -499,6 +499,7 @@ pub mod tests {
         pub sessions: Mutex<Vec<SessionRow>>,
         pub quiet: Mutex<bool>,
         pub debounce: Mutex<u64>,
+        pub chats: Mutex<Vec<String>>,
     }
     impl Backend for FakeBackend {
         fn connect(&self, _token: &str, message: &Value) -> BoxFut<bool> {
@@ -523,6 +524,9 @@ pub mod tests {
         }
         fn reachable_chat_ids(&self) -> Vec<String> {
             vec![]
+        }
+        fn chats_for(&self, _: &str) -> Vec<String> {
+            self.chats.lock().unwrap().clone()
         }
         fn bound(&self, _: &str) -> Option<Bound> {
             self.bound.lock().unwrap().clone()

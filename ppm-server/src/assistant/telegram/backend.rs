@@ -25,6 +25,8 @@ pub trait Backend: Send + Sync {
     fn check_access(&self, chat: &Value, from: &Value) -> Result<(), access::Refusal>;
     fn can_send(&self, chat_id: &str) -> bool;
     fn reachable_chat_ids(&self) -> Vec<String>;
+    /// The connected chats bound to this session now.
+    fn chats_for(&self, session_id: &str) -> Vec<String>;
     fn bound(&self, chat_id: &str) -> Option<Bound>;
     /// The chat's session; for a chat with none, the main Assistant session, else a new one.
     fn ensure_bound(&self, chat_id: &str) -> BoxFut<Result<Bound, String>>;
@@ -104,6 +106,9 @@ impl Backend for ServerBackend {
     }
     fn reachable_chat_ids(&self) -> Vec<String> {
         self.with(vec![], |db| Ok(access::reachable_chats(db)?.into_iter().map(|c| c.chat_id).collect()))
+    }
+    fn chats_for(&self, session_id: &str) -> Vec<String> {
+        self.with(vec![], |db| Ok(binding::chats_bound_to(db, session_id)?.into_iter().filter(|c| access::can_send_to(db, c).unwrap_or(false)).collect()))
     }
     fn bound(&self, chat_id: &str) -> Option<Bound> {
         self.with(None, |db| Ok(binding::bound_session(db, chat_id)?.map(|b| Bound { session_id: b.session_id, provider_id: b.provider_id })))

@@ -217,6 +217,10 @@ impl Client {
         }
     }
 
+    pub async fn delete_message(&self, chat_id: &str, message_id: i64) -> Reply {
+        self.call("deleteMessage", json!({"chat_id":chat_id,"message_id":message_id}), self.options.request_timeout_s).await
+    }
+
     pub async fn answer_callback_query(&self, id: &str, text: Option<&str>) -> Reply {
         let mut body = json!({"callback_query_id":id});
         if let Some(t) = text {
@@ -295,6 +299,10 @@ pub mod fake {
     }
     pub fn client(fake: &Arc<Fake>) -> Client {
         Client::new("1:x", fake.clone(), Options { scale: |_| Duration::ZERO, ..Default::default() })
+    }
+    /// A client whose edits are not spaced, for code that edits one message in quick succession.
+    pub fn unthrottled(fake: &Arc<Fake>) -> Client {
+        Client::new("1:x", fake.clone(), Options { scale: |_| Duration::ZERO, edit_interval: Duration::ZERO, ..Default::default() })
     }
     pub fn limited(retry_after: u64) -> Result<Value, Failure> {
         Ok(json!({"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":retry_after}}))
