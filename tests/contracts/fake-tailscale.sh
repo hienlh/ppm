@@ -9,6 +9,9 @@ shift || true
 
 case "$cmd" in
   status)
+    if [ -f "$state_dir/status-delay" ]; then
+      sleep 0.15
+    fi
     if [ -f "$state_dir/status-fail" ]; then
       echo "failed to connect to local tailscaled" >&2
       exit 1
@@ -59,6 +62,14 @@ case "$cmd" in
         fi
         printf '{"AuthURL":"https://login.tailscale.com/a/retried-ok"}\n'
         printf '{"BackendState":"Running"}\n'
+        exit 0
+        ;;
+      invalid-utf8)
+        printf '\377\n{"AuthURL":"https://login.tailscale.com/a/after-0xff"}\n'
+        trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM INT
+        sleep 300 &
+        sp=$!
+        wait "$sp" || true
         exit 0
         ;;
       interactive)

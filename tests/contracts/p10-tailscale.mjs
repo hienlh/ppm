@@ -122,6 +122,59 @@ try {
   await compare("second login while waiting returns same snapshot", "/api/tailscale/login", "POST", undefined, { expectStatus: 200 });
   await compare("cancel interactive login", "/api/tailscale/login/cancel", "POST", undefined, { expectStatus: 200 });
 
+  // 5b. Invalid UTF-8 byte (0xff) before valid AuthURL JSON while CLI stays alive
+  setBoth("status.json", { BackendState: "NeedsLogin" });
+  setBoth("up-mode", "invalid-utf8");
+  await compare("start login with leading 0xff byte", "/api/tailscale/login", "POST", undefined, { expectStatus: 200 });
+  let afterFfOk = false;
+  for (let i = 0; i < 40; i++) {
+    const [st, sr] = [await call("ts", "/api/tailscale/state"), await call("rs", "/api/tailscale/state")];
+    if (st.body?.data?.login?.state === "waiting" && sr.body?.data?.login?.state === "waiting"
+      && st.body.data.login.url === "https://login.tailscale.com/a/after-0xff"
+      && sr.body.data.login.url === "https://login.tailscale.com/a/after-0xff") {
+      afterFfOk = true;
+      break;
+    }
+    await Bun.sleep(50);
+  }
+  check("login after leading 0xff reaches waiting with AuthURL on both", afterFfOk);
+  await compare("cancel invalid-utf8 login", "/api/tailscale/login/cancel", "POST", undefined, { expectStatus: 200 });
+
+  // 5c. Concurrent POST /api/tailscale/login calls must atomically deduplicate to ONE fake CLI invocation
+  setBoth("status.json", { BackendState: "NeedsLogin" });
+  setBoth("status-delay", "1");
+  setBoth("up-mode", "interactive");
+  setBoth("up-calls.log", null);
+  const [cTs1, cTs2, cRs1, cRs2] = await Promise.all([
+    call("ts", "/api/tailscale/login", "POST"),
+    call("ts", "/api/tailscale/login", "POST"),
+    call("rs", "/api/tailscale/login", "POST"),
+    call("rs", "/api/tailscale/login", "POST"),
+  ]);
+  let concWaiting = false;
+  for (let i = 0; i < 40; i++) {
+    const [st, sr] = [await call("ts", "/api/tailscale/state"), await call("rs", "/api/tailscale/state")];
+    if (st.body?.data?.login?.state === "waiting" && sr.body?.data?.login?.state === "waiting") {
+      concWaiting = true;
+      break;
+    }
+    await Bun.sleep(50);
+  }
+  await Bun.sleep(150);
+  const countLines = (side) => {
+    const p = join(TS_STATES[side], "up-calls.log");
+    return existsSync(p) ? readFileSync(p, "utf8").trim().split("\n").filter(Boolean).length : 0;
+  };
+  const [tsCalls, rsCalls] = [countLines("ts"), countLines("rs")];
+  check("concurrent start_login spawns exactly one tailscale up on both servers",
+    concWaiting
+    && cTs1.status === 200 && cTs2.status === 200
+    && cRs1.status === 200 && cRs2.status === 200
+    && tsCalls === 1 && rsCalls === 1,
+    { concWaiting, tsCalls, rsCalls });
+  setBoth("status-delay", null);
+  await compare("cancel concurrent login", "/api/tailscale/login/cancel", "POST", undefined, { expectStatus: 200 });
+
   // 6. Revert refusal retry once -> succeeds
   setBoth("up-mode", "revert-once");
   await compare("start login with revert refusal retry", "/api/tailscale/login", "POST", undefined, { expectStatus: 200 });

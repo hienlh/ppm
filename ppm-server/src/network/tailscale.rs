@@ -951,6 +951,37 @@ fn login_failure(stderr: &str) -> (&'static str, String) {
     ("error", msg)
 }
 
+/// Streaming UTF-8 decoder matching JS `TextDecoder({ stream: true })`:
+/// permanently invalid bytes (`error_len() == Some(n)`) are replaced with U+FFFD and skipped;
+/// incomplete trailing multi-byte sequences (`error_len() == None`) stay buffered for the next chunk.
+pub fn decode_utf8_stream(raw_acc: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    while !raw_acc.is_empty() {
+        match std::str::from_utf8(raw_acc) {
+            Ok(s) => {
+                out.push_str(s);
+                raw_acc.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&raw_acc[..valid]).unwrap_or(""));
+                    raw_acc.drain(..valid);
+                }
+                match e.error_len() {
+                    Some(len) => {
+                        out.push('\u{FFFD}');
+                        raw_acc.drain(..len);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    out
+}
+
 fn spawn_interactive(
     ts: TailscaleState,
     events: tokio::sync::broadcast::Sender<String>,
@@ -1012,21 +1043,7 @@ fn spawn_interactive(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         raw_acc.extend_from_slice(&buf[..n]);
-                        let text = match std::str::from_utf8(&raw_acc) {
-                            Ok(s) => {
-                                let owned = s.to_owned();
-                                raw_acc.clear();
-                                owned
-                            }
-                            Err(e) => {
-                                let valid = e.valid_up_to();
-                                let owned = std::str::from_utf8(&raw_acc[..valid])
-                                    .unwrap_or("")
-                                    .to_owned();
-                                raw_acc.drain(..valid);
-                                owned
-                            }
-                        };
+                        let text = decode_utf8_stream(&mut raw_acc);
                         pending.push_str(&text);
                         let (objs, rest) = take_json_objects(&pending);
                         pending = rest;
@@ -1112,25 +1129,26 @@ fn spawn_interactive(
 
 async fn start_login(s: &Server) -> TailscaleLoginSnapshot {
     let ts = s.network.tailscale.clone();
-    {
-        let g = ts.login.lock().unwrap();
+    // Atomic check-and-claim in one critical section so concurrent starts never double-claim.
+    let bin_opt = tailscale_binary();
+    let (my_gen, bin) = {
+        let mut g = ts.login.lock().unwrap();
         if g.snapshot.state == "starting" || g.snapshot.state == "waiting" {
             return g.snapshot.clone();
         }
-    }
-    let Some(bin_path) = tailscale_binary() else {
-        ts.finish_gen(
-            &s.events,
-            None,
-            "error",
-            Some("Tailscale is not installed on this machine."),
-        );
-        return ts.snapshot();
-    };
-    let bin = bin_path.to_string_lossy().into_owned();
-
-    let my_gen = {
-        let mut g = ts.login.lock().unwrap();
+        let Some(bin_path) = bin_opt else {
+            g.gen_id = g.gen_id.wrapping_add(1);
+            g.pid = None;
+            g.snapshot = TailscaleLoginSnapshot {
+                state: "error".to_owned(),
+                url: None,
+                message: Some("Tailscale is not installed on this machine.".to_owned()),
+            };
+            let snap = g.snapshot.clone();
+            drop(g);
+            announce_login(&s.events, &snap);
+            return snap;
+        };
         g.gen_id = g.gen_id.wrapping_add(1);
         g.pid = None;
         g.snapshot = TailscaleLoginSnapshot {
@@ -1142,7 +1160,7 @@ async fn start_login(s: &Server) -> TailscaleLoginSnapshot {
         let gen_id = g.gen_id;
         drop(g);
         announce_login(&s.events, &snap);
-        gen_id
+        (gen_id, bin_path.to_string_lossy().into_owned())
     };
 
     let status_argv = vec![bin.clone(), "status".into(), "--json".into()];
@@ -1342,6 +1360,29 @@ mod tests {
         assert_eq!(objs[0]["AuthURL"], json!("https://a/{b}"));
         assert_eq!(objs[1]["BackendState"], json!("Running"));
         assert_eq!(rest, "{\"partial\":");
+    }
+
+    #[test]
+    fn decodes_streaming_utf8_with_invalid_bytes_and_split_multibyte() {
+        // Permanently invalid 0xff before valid JSON must not stall decoding
+        let mut buf = vec![0xff, b'\n'];
+        buf.extend_from_slice(br#"{"AuthURL":"https://login.tailscale.com/a/ok"}"#);
+        let s = decode_utf8_stream(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(s, "\u{FFFD}\n{\"AuthURL\":\"https://login.tailscale.com/a/ok\"}");
+        let (objs, rest) = take_json_objects(&s);
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0]["AuthURL"], json!("https://login.tailscale.com/a/ok"));
+        assert!(rest.is_empty());
+
+        // Split 3-byte UTF-8 character ('€' = E2 82 AC) across two chunks
+        let mut split = vec![b'a', 0xE2, 0x82];
+        assert_eq!(decode_utf8_stream(&mut split), "a");
+        assert_eq!(split, vec![0xE2, 0x82]);
+        split.push(0xAC);
+        split.push(b'b');
+        assert_eq!(decode_utf8_stream(&mut split), "€b");
+        assert!(split.is_empty());
     }
 
     #[test]
