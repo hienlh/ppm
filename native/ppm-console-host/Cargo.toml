@@ -23,6 +23,13 @@ jpeg-encoder = "0.7"
 tungstenite = "0.30"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }
+# The sealed channel and passkey checks, verified by hand without attestation.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+hkdf = "0.12"
+hmac = "0.12"
+aes-gcm = "0.10"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

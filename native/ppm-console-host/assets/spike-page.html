@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Console Host Spike</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f6f4; --fg: #1d1d1b; --muted: #6b6b66; --line: #d6d6d0; --accent: #2f5fd0; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #171716; --fg: #ecece8; --muted: #9a9a94; --line: #34342f; --accent: #7d9cf0; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  header, .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 16px; }
+  header { border-bottom: 1px solid var(--line); }
+  #status { color: var(--muted); }
+  #surface { font-weight: 600; }
+  button, input { font: inherit; height: 28px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  input { min-width: 0; flex: 1; }
+  #stage { padding: 0 16px 16px; }
+  canvas { display: block; max-width: 100%; height: auto; outline: 1px solid var(--line); touch-action: none; background: #000; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Console Host Spike</strong>
+  <span id="surface">not connected</span>
+  <span id="status"></span>
+</header>
+<div class="bar" id="signin">
+  <input id="code" type="password" autocomplete="off" placeholder="Access code from install.ps1" aria-label="Access code">
+  <button class="primary" id="connect">Connect</button>
+</div>
+<div class="bar hidden" id="controls">
+  <button id="sas">Ctrl+Alt+Del</button>
+  <button id="release">Release keys</button>
+  <button id="gdi">GDI</button>
+  <button id="dxgi">DXGI</button>
+  <input id="text" autocomplete="off" placeholder="Type text, then Send" aria-label="Text to type">
+  <button id="sendText">Send</button>
+  <button data-key="Enter">Enter</button>
+  <button data-key="Backspace">⌫</button>
+  <button data-key="Tab">Tab</button>
+  <button data-key="Escape">Esc</button>
+</div>
+<div id="stage"><canvas id="screen" width="1024" height="768" tabindex="0" aria-label="Remote screen"></canvas></div>
+<script src="/spike.js"></script>
+</body>
+</html>

@@ -14,14 +14,21 @@
 pub mod auth;
 pub mod config;
 pub mod expiry;
+pub mod handshake;
 pub mod http;
 pub mod limits;
+pub mod media_header;
 pub mod lifecycle;
 pub mod peer;
 pub mod protocol;
+pub mod relay_framing;
+pub mod sealed_frame;
+pub mod service_messages;
 pub mod surface;
 pub mod tailscale_api;
+pub mod viewer_messages;
 pub mod vk_map;
+pub mod webauthn_verify;
 pub mod wire;
 
 #[cfg(windows)]

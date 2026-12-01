@@ -1,0 +1,14 @@
+{
+  "about": "One WebSocket message = one pipe record: u32 big-endian length, then the frame. Empty and over-4-MiB records are refused.",
+  "maxRecord": 4194304,
+  "records": [
+    {
+      "frame": "017b2274223a2268656c6c6f222c2276223a312c2270617468223a2272656c6179222c22636c69656e74457068223a224141227d",
+      "record": "00000034017b2274223a2268656c6c6f222c2276223a312c2270617468223a2272656c6179222c22636c69656e74457068223a224141227d"
+    },
+    {
+      "frame": "10",
+      "record": "0000000110"
+    }
+  ]
+}
