@@ -1,0 +1,83 @@
+{
+  "blocks": [
+    "Card sent.", "Đã gửi card.", "card has been created!", "I've sent the new card", "Done", "done.", "xong rồi ạ", "Xong",
+    "thẻ mới đã được gửi rồi ạ", "Let me check the logs", "Không ạ, đắt lắm.", "Được anh.", "It costs 40 dollars", "Is it ok?",
+    "Có phải không？", "one\ntwo", "A reasonably long line that has no digits and no question mark in it at all",
+    "", "   ", "Sent it to the team", "Done, but also something else"
+  ],
+  "cuts": [
+    {"text": "  short  ", "max": 100},
+    {"text": "  short  ", "max": 100, "overflow": true},
+    {"text": {"$repeat": ["abcdefghij", 30]}, "max": 100},
+    {"text": {"$repeat": ["abcdefghij", 30]}, "max": 100, "overflow": true},
+    {"text": "abc 😀 def", "max": 5},
+    {"text": "abc 😀 def", "max": 4},
+    {"text": "trailing   spaces      here and more", "max": 16},
+    {"text": "", "max": 5}
+  ],
+  "answers": [
+    {"name": "nothing", "blocks": [""]},
+    {"name": "plain two blocks, no card", "blocks": ["Không ạ, đắt lắm.", "Done."], "sawTool": true},
+    {"name": "card opened: confirmations drop", "blocks": ["Here is the real answer, and it is long enough to count as real text 12.", "Card sent."], "sawTool": true, "openedCard": true},
+    {"name": "card opened: only short lines keep the last", "blocks": ["Let me check", "Được anh.", "Card sent."], "sawTool": true, "openedCard": true},
+    {"name": "card opened: only confirmations", "blocks": ["Card sent.", "Done"], "sawTool": true, "openedCard": true},
+    {"name": "opened card but no tool seen", "blocks": ["Card sent.", "x"], "sawTool": false, "openedCard": true},
+    {"name": "fits: earlier blocks kept", "blocks": ["First part of the answer.", "Second part of the answer."]},
+    {"name": "last alone over the cap", "blocks": [{"$repeat": ["word ", 400]}]},
+    {"name": "earlier whole block goes", "blocks": [{"$repeat": ["a", 1000]}, {"$repeat": ["b", 1000]}]},
+    {"name": "earlier block cut to fit", "blocks": [{"$repeat": ["a", 800]}, {"$repeat": ["b", 1000]}]},
+    {"name": "cut would leave under the minimum", "blocks": [{"$repeat": ["a", 400]}, {"$repeat": ["b", 1480]}]},
+    {"name": "two earlier, shifted", "blocks": [{"$repeat": ["a", 700]}, {"$repeat": ["b", 700]}, {"$repeat": ["c", 900]}]},
+    {"name": "overflow flag carried", "blocks": ["Short answer."], "overflow": true},
+    {"name": "surrogate at the cut", "blocks": [{"$repeat": ["x", 780]}, {"$repeat": ["😀", 400]}]}
+  ],
+  "urls": [
+    "https://ppm.example.com/chat?x=1",
+    "https://example.com",
+    "http://ppm.example.com",
+    "https://localhost:8080/",
+    "https://foo.localhost/",
+    "https://printer.local/",
+    "https://192.168.1.5/",
+    "https://10.0.0.1/",
+    "https://172.20.1.1/",
+    "https://172.32.1.1/",
+    "https://8.8.8.8/",
+    "https://singlelabel/",
+    "https://user:pw@example.com/",
+    "https://[::1]/",
+    "https://EXAMPLE.com/a b",
+    "not a url",
+    ""
+  ],
+  "formats": [
+    {"name": "full answer with link", "input": {"text": "**Yes**, go ahead. It costs <$5> & is safe.", "detail": "full", "projectName": "My <Proj>", "url": "https://ppm.example.com/chat?a=1&b=2"}},
+    {"name": "full, no link", "input": {"text": "Plain answer.", "detail": "full"}},
+    {"name": "full, local link goes into the text", "input": {"text": "Plain answer.", "detail": "full", "url": "http://localhost:8080/x?a=1&b=2", "projectName": "P"}},
+    {"name": "title only", "input": {"text": "secret details", "detail": "title", "projectName": "P", "url": "https://ppm.example.com/x"}},
+    {"name": "title only with a note and label", "input": {"text": "x", "detail": "title", "labelHtml": "<b>Label</b>", "titleOnlyNote": "Kept in PPM <here>."}},
+    {"name": "stopped", "input": {"text": "partial", "detail": "full", "stopped": true, "projectName": "P", "url": "https://ppm.example.com/x"}},
+    {"name": "stopped, no link or project", "input": {"text": "", "detail": "title", "stopped": true}},
+    {"name": "secret hidden", "input": {"text": "token ghp_abcdefghijklmnopqrstuvwxyz0123456789 and more", "detail": "full"}},
+    {"name": "two secrets", "input": {"text": "a ghp_abcdefghijklmnopqrstuvwxyz0123456789 b sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", "detail": "full"}},
+    {"name": "hidden characters shown", "input": {"text": "a‮b​c", "detail": "full"}},
+    {"name": "long answer cut", "input": {"text": {"$repeat": ["Sentence number one. ", 150]}, "detail": "full", "projectName": "P"}},
+    {"name": "overflow said", "input": {"text": "Short.", "detail": "full", "overflow": true}},
+    {"name": "project name with spaces", "input": {"text": "Hi", "detail": "full", "projectName": "  a   b \n c  "}}
+  ],
+  "pointers": [
+    {"projectName": "P", "newCards": [{"title": "Approve <deploy>"}], "url": "https://ppm.example.com/x"},
+    {"projectName": null, "newCards": [{"title": "One"}, {"title": "Two"}, {"title": "Three"}], "url": null},
+    {"projectName": "P Q", "newCards": [{"title": "One"}, {"title": "Two"}, {"title": "Three"}, {"title": "Four"}, {"title": "Five"}], "url": "http://192.168.1.2/x"},
+    {"projectName": "P", "newCards": [{"title": "Key ghp_abcdefghijklmnopqrstuvwxyz0123456789  and\n newline"}], "url": null}
+  ],
+  "answerCards": [
+    {"id": "a"},
+    {"id": "a", "kind": "done"},
+    {"id": "a", "kind": "needs_decision", "payload": {}},
+    {"id": "a", "kind": "failed", "payload": {"detected": true}},
+    {"id": "a", "kind": "approval"},
+    {"id": "a", "kind": "rules_change"},
+    {"id": "a", "kind": "digest", "payload": {"detected": false}}
+  ]
+}

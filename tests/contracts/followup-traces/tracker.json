@@ -1,0 +1,359 @@
+{
+  "trackers": [
+    {
+      "name": "a named turn answers its reply; the text between tool calls is gathered",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "telegram", "chatId": "42", "replyTo": 7, "messageId": 9}, "sessionId": "S", "reply": "  go ahead  "}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": "Looking. "}]},
+        {"stream": ["S", {"type": "tool_use"}]},
+        {"stream": ["S", {"type": "text", "content": "Yes, go ahead; it costs 5 dollars."}]},
+        {"stream": ["S", {"type": "text", "content": "ignored", "parentToolUseId": "sub"}]},
+        {"stream": ["Other", {"type": "text", "content": "another chat"}]},
+        {"answering": "S"},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"size": true}
+      ]
+    },
+    {
+      "name": "no turn_started: the first end after the send is judged after the grace, when idle and the turn is the same",
+      "steps": [
+        {"turn": ["S", "t1"]},
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "text", "content": "Done and dusted, 100%."}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"advance": 2999},
+        {"advance": 1}
+      ]
+    },
+    {
+      "name": "judged turn is not the latest: nothing is sent (no onUnanswered)",
+      "steps": [
+        {"turn": ["S", "t1"]},
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "text", "content": "Answer."}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"turn": ["S", "t2"]},
+        {"advance": 3000},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": "The named turn."}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "judged turn is not the latest: onUnanswered gives the reply up",
+      "onUnanswered": true,
+      "steps": [
+        {"turn": ["S", "t1"]},
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "telegram", "chatId": "5"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "text", "content": "Answer."}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"idle": ["S", false]},
+        {"advance": 3000},
+        {"size": true}
+      ]
+    },
+    {
+      "name": "the chat is busy at the grace: unanswered; a stop of the reply is dropped",
+      "onUnanswered": true,
+      "steps": [
+        {"turn": ["S", "t1"]},
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"idle": ["S", false]},
+        {"advance": 3000}
+      ]
+    },
+    {
+      "name": "queued behind a turn: that turn's end is not its own; the turn that names it is",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "queued"},
+        {"stream": ["S", {"type": "text", "content": "Someone else's turn."}]},
+        {"answering": "S"},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"size": true},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"answering": "S"},
+        {"stream": ["S", {"type": "text", "content": "My answer."}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "pushed into a running turn: the answer is what follows the words",
+      "steps": [
+        {"turn": ["S", "t1"]},
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"stream": ["S", {"type": "text", "content": "Before the words went in. "}]},
+        {"attach": "card-1", "delivered": "inserted"},
+        {"answering": "S"},
+        {"stream": ["S", {"type": "text", "content": "After the words."}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"advance": 3000}
+      ]
+    },
+    {
+      "name": "pushed into a running turn, but the turn that ended is not the one it joined",
+      "onUnanswered": true,
+      "steps": [
+        {"turn": ["S", "t1"]},
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "inserted"},
+        {"turn": ["S", "t2"]},
+        {"stream": ["S", {"type": "text", "content": "x"}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"advance": 3000}
+      ]
+    },
+    {
+      "name": "the turn ended before the send returned",
+      "steps": [
+        {"turn": ["S", "t1"]},
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"stream": ["S", {"type": "text", "content": "Quick answer."}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"attach": "card-1", "delivered": "started"},
+        {"advance": 3000}
+      ]
+    },
+    {
+      "name": "ended before the send returned, then it turned out queued",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"stream": ["S", {"type": "text", "content": "Other turn."}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"attach": "card-1", "delivered": "queued"},
+        {"advance": 10000},
+        {"size": true}
+      ]
+    },
+    {
+      "name": "no delivered value counts as started",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1"},
+        {"stream": ["S", {"type": "text", "content": "Hi."}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"advance": 3000}
+      ]
+    },
+    {
+      "name": "a stopped turn: delivered stopped, nothing else",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "telegram", "chatId": "5"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": "Partial"}]},
+        {"ended": ["S", {"outcome": "stopped"}]}
+      ]
+    },
+    {
+      "name": "a failed turn carries its error",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"ended": ["S", {"outcome": "failed", "error": "Max turns"}]}
+      ]
+    },
+    {
+      "name": "a turn still running at a builtin's end is not an end",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": "Part one."}]},
+        {"ended": ["S", {"outcome": "done", "turnStillRunning": true}]},
+        {"size": true},
+        {"stream": ["S", {"type": "text", "content": " Part two."}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "a card the manager made while answering is the answer; its confirmation is dropped",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "telegram", "chatId": "5", "messageId": 11}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"card": {"id": "n0", "title": "Not yet running", "sessionId": "Elsewhere", "kind": "needs_decision"}},
+        {"stream": ["S", {"type": "tool_use"}]},
+        {"card": {"id": "n1", "title": "Decide: deploy?", "sessionId": "S", "kind": "needs_decision"}},
+        {"card": {"id": "n2", "title": "A mirrored approval", "sessionId": "S", "kind": "approval"}},
+        {"card": {"id": "n3", "title": "Detected failure", "sessionId": "S", "kind": "failed", "payload": {"detected": true}}},
+        {"stream": ["S", {"type": "text", "content": "Card sent."}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "a card made with no text at all still answers",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"card": {"id": "n1", "title": "Decide", "sessionId": "S", "kind": "done"}},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "a card made by a turn queued behind is not counted",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "queued"},
+        {"card": {"id": "n1", "title": "A schedule's card", "sessionId": "S", "kind": "done"}},
+        {"answering": "S"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": "Plain answer."}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "a turn that wrote nothing delivers nothing, unless asked to",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"size": true}
+      ]
+    },
+    {
+      "name": "deliverEmpty hands over an empty turn too",
+      "deliverEmpty": true,
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "two replies in one chat each gather their own copy",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": "First half. "}]},
+        {"expect": {"cardId": "c2", "clientMessageId": "card-2", "origin": {"channel": "telegram", "chatId": "9"}, "sessionId": "S"}},
+        {"attach": "card-2", "delivered": "inserted"},
+        {"answering": "S"},
+        {"stream": ["S", {"type": "text", "content": "Second half."}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"size": true}
+      ]
+    },
+    {
+      "name": "abandon forgets a reply; a later end sends nothing",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"abandon": "card-1"},
+        {"size": true},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "a rename moves the reply's chat",
+      "canonical": {"old-id": "mid-id"},
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "old-id"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["old-id", {"type": "text", "content": "never seen: the chat is watched as mid-id"}]},
+        {"migrated": ["mid-id", "new-id"]},
+        {"stream": ["old-id", {"type": "text", "content": "never seen either"}]},
+        {"stream": ["new-id", {"type": "text", "content": "Answer under the new id."}]},
+        {"turn": ["new-id", "t1"]},
+        {"ended": ["new-id", {"outcome": "done"}]},
+        {"advance": 3000},
+        {"migrated": ["unrelated", "x"]}
+      ]
+    },
+    {
+      "name": "an event for a chat nobody is following is ignored; a card for an unknown chat too",
+      "steps": [
+        {"stream": ["S", {"type": "text", "content": "nobody"}]},
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"stream": ["Z", {"type": "turn_started", "clientMessageId": "card-9"}]},
+        {"stream": ["Z", {"type": "text", "content": 5}]},
+        {"stream": ["S", null]},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": 5}]},
+        {"card": {"id": "n1", "title": "t", "sessionId": null}},
+        {"answering": null},
+        {"ended": ["Z", {"outcome": "done"}]},
+        {"size": true}
+      ]
+    },
+    {
+      "name": "a reply whose turn never came ages out at the next expect",
+      "maxAgeMs": 60000,
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"at": 1050000},
+        {"expect": {"cardId": "c2", "clientMessageId": "card-2", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"size": true},
+        {"at": 1110001},
+        {"expect": {"cardId": "c3", "clientMessageId": "card-3", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"size": true}
+      ]
+    },
+    {
+      "name": "at most 200 replies are followed",
+      "steps": [
+        {"flood": {"n": 203, "session": "S"}},
+        {"size": true},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "f0"}]},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "f3"}]},
+        {"stream": ["S", {"type": "text", "content": "x"}]},
+        {"ended": ["S", {"outcome": "done"}]},
+        {"advance": 3000},
+        {"size": true}
+      ]
+    },
+    {
+      "name": "clear forgets everything",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"clear": true},
+        {"size": true},
+        {"stream": ["S", {"type": "text", "content": "x"}]}
+      ]
+    },
+    {
+      "name": "the buffer is bounded; the oldest blocks go first and the answer is flagged as cut",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": {"$repeat": ["a", 5000]}}]},
+        {"stream": ["S", {"type": "tool_use"}]},
+        {"stream": ["S", {"type": "text", "content": {"$repeat": ["b", 2000]}}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "one block over the buffer is cut where it stands",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S"}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": {"$repeat": ["c", 7000]}}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    },
+    {
+      "name": "a reply kept at most 8000 characters",
+      "steps": [
+        {"expect": {"cardId": "c1", "clientMessageId": "card-1", "origin": {"channel": "ppm"}, "sessionId": "S", "reply": {"$repeat": ["r", 9000]}}},
+        {"attach": "card-1", "delivered": "started"},
+        {"stream": ["S", {"type": "turn_started", "clientMessageId": "card-1"}]},
+        {"stream": ["S", {"type": "text", "content": "ok then"}]},
+        {"ended": ["S", {"outcome": "done"}]}
+      ]
+    }
+  ]
+}

@@ -17,6 +17,7 @@ pub mod client;
 pub mod commands;
 pub mod connect;
 pub mod deciding_input;
+pub mod followup_format;
 pub mod inbound;
 pub mod markdown;
 pub mod mirror;
