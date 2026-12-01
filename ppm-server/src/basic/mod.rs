@@ -23,6 +23,7 @@ pub mod settings_ai;
 pub mod settings_config;
 pub mod settings_mcp;
 pub mod settings_store;
+pub mod system_info;
 pub mod system_procs;
 pub mod tags;
 pub mod turns;
@@ -46,6 +47,7 @@ pub fn routes() -> axum::Router<crate::Server> {
         .merge(settings_ai::routes())
         .merge(settings_mcp::routes())
         .merge(settings_config::routes())
+        .merge(system_info::routes())
         .merge(system_procs::routes())
         .merge(turns::routes())
 }

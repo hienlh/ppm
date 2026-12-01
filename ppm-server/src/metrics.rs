@@ -55,7 +55,7 @@ async fn close(State(s): State<Server>, Path(sid): Path<String>) -> Reply {
         json!({"stopped":s.leases.lock().unwrap().remove(&sid).is_some()}),
     ))
 }
-fn cpus() -> io::Result<Vec<(u64, u64)>> {
+pub(crate) fn cpus() -> io::Result<Vec<(u64, u64)>> {
     Ok(fs::read_to_string("/proc/stat")?
         .lines()
         .take_while(|l| l.starts_with("cpu"))
@@ -73,7 +73,7 @@ fn cpus() -> io::Result<Vec<(u64, u64)>> {
         })
         .collect())
 }
-fn sample(previous: &[(u64, u64)], model: &str) -> io::Result<(Value, Vec<(u64, u64)>)> {
+pub(crate) fn sample(previous: &[(u64, u64)], model: &str) -> io::Result<(Value, Vec<(u64, u64)>)> {
     let now = cpus()?;
     let busy: Vec<f64> = now
         .iter()

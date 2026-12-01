@@ -104,6 +104,11 @@ fi
       chmod +x /scratch/bin/go
       export PATH=/scratch/bin:$PATH
     fi
+    if [ "$PPM_CONTRACT" = basic-system-info ]; then
+      mkdir -p /scratch/bin
+      for tool in systemctl journalctl findmnt xdg-user-dir; do cp /contracts/fake-host-tools.sh "/scratch/bin/$tool"; chmod +x "/scratch/bin/$tool"; done
+      export PATH=/scratch/bin:$PATH
+    fi
     bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
     if [ "$PPM_CONTRACT" = p7-http ]; then cd /app; fi

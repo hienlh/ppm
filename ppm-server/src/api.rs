@@ -63,7 +63,7 @@ pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Respo
     let path=req.uri().path();
     let query=axum::extract::Query::<std::collections::HashMap<String,String>>::try_from_uri(req.uri()).ok();
     let get=req.method()==axum::http::Method::GET;
-    let media=path.strip_prefix("/api/card-files/").is_some_and(crate::card_files::valid_id) || path=="/api/system/resources/stream" || matches!(path,"/api/fs/raw"|"/api/fs/transcode") || (path.starts_with("/api/project/") && (path.ends_with("/files/raw") || path.ends_with("/files/transcode")));
+    let media=path.strip_prefix("/api/card-files/").is_some_and(crate::card_files::valid_id) || path=="/api/system/resources/stream" || path.starts_with("/api/system/app-icon/") || matches!(path,"/api/fs/raw"|"/api/fs/transcode") || (path.starts_with("/api/project/") && (path.ends_with("/files/raw") || path.ends_with("/files/transcode")));
     let stream_token=get && media && s.token.is(query.as_ref().and_then(|q|q.get("token")).map(String::as_str));
     let ticket_route=path=="/api/fs/raw" || (path.starts_with("/api/project/") && (path.ends_with("/files/raw")||path.ends_with("/files/download/zip")));
     let ticket=get && ticket_route && query.as_ref().and_then(|q|q.get("dl_token")).is_some_and(|v|s.downloads.valid(v));
