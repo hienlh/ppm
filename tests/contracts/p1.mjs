@@ -17,7 +17,7 @@ const clients = listeners.map(([port, home, file, query]) => {
   db.close();
   return async (path,method,body,login) => {
     const r=await fetch('http://127.0.0.1:'+port+path,{method,headers:{'Content-Type':'application/json',...(login?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});
-    return [r.status,await r.json()];
+    return [r.status,r.headers.get("content-type")?.includes("application/json") ? await r.json() : await r.text()];
   };
 });
 const failures=[];
@@ -59,8 +59,9 @@ for(const action of ['skip','skip','answer']){
 await compare('/api/feature-intros');
 await compare('/api/tunnel/named/dismiss','POST',{});
 await compare('/api/tunnel/named/status');
+await compare('/api/org','POST',{});
 if(failures.length)throw Error(failures.length+' P1 contract differences');
-for (const path of ['/api/chat/sessions/running','/api/org','/api/tunnel/named/status']) {
+for (const path of ['/api/chat/sessions/running','/api/logs/issues/summary','/api/tunnel/named/status']) {
   const [status,body]=await clients[1](path,'POST',{},true);
   assert.equal(status,501);
   assert.equal(body.ok,false);
