@@ -13,6 +13,7 @@ use crate::protocol;
 use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
 use crate::sealed_frame::{KIND_AUDIO, KIND_CONTROL, KIND_VIDEO, MAX_SERVICE_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::*;
+use crate::session_minute_stats::MinuteStats;
 use crate::session_policy::{clipboard_decision, privacy_decision, Decision, RELAY_CONFIRMATIONS};
 use crate::surface::SurfaceKind;
 use crate::displays::DisplayInfo;
@@ -162,7 +163,11 @@ struct TurnedOn {
 /// Returns why it ended.
 pub fn run(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> ByeReason {
     let mut turned = TurnedOn::default();
-    let reason = serve(link, &mut g, gate, screen, clock, stopping, log, &mut turned);
+    let mut minute = MinuteStats::new(clock());
+    let reason = serve(link, &mut g, gate, screen, clock, stopping, log, &mut turned, &mut minute);
+    if let Some(line) = minute.last(clock()) {
+        log(&line);
+    }
     // A session another sign-in replaced leaves the screen alone: it is the new session's now, and
     // stopping its pictures, its sound or its privacy mode here would undo what it just turned on.
     if gate.holds(&g) {
@@ -202,7 +207,7 @@ fn apply_quality(screen: &dyn Screen, choice: Choice) -> QualityState {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str), turned: &mut TurnedOn) -> ByeReason {
+fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str), turned: &mut TurnedOn, minute: &mut MinuteStats) -> ByeReason {
     // Every session starts with sound and privacy mode off, whatever a replaced session left on,
     // before anything is sent: a connection that drops before its first message must not leave
     // the machine black and its keyboard blocked with no session at all.
@@ -376,7 +381,12 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 audio_seen = Some(n);
             }
         }
-        if let Some(st) = pacer.stats(now) {            let m = ServiceMsg::Stats { fps: st.fps, kbps: st.kbps, encoder: v.encoder.clone(), width: st.width, height: st.height, queue_ms: st.queue_ms, dropped: st.dropped };
+        if let Some(st) = pacer.stats(now) {
+            minute.second(&st, &v.encoder);
+            if let Some(line) = minute.due(now) {
+                log(&line);
+            }
+            let m = ServiceMsg::Stats { fps: st.fps, kbps: st.kbps, encoder: v.encoder.clone(), width: st.width, height: st.height, queue_ms: st.queue_ms, dropped: st.dropped };
             if !out.msg(&m) {
                 return ByeReason::Closed;
             }
@@ -408,8 +418,14 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         };
         match &msg {
             ViewerMsg::Input { .. } | ViewerMsg::Sas {} => match gate.decide(out.g, &msg, surface, instance, now) {
-                Decision::Drop(Some(reason)) => blocked(&mut out, reason),
-                Decision::Drop(None) => {}
+                Decision::Drop(reason) => {
+                    if matches!(msg, ViewerMsg::Input { .. }) {
+                        minute.input_dropped();
+                    }
+                    if let Some(reason) = reason {
+                        blocked(&mut out, reason);
+                    }
+                }
                 Decision::Pass => {
                     if let ViewerMsg::Input { e } = &msg {
                         let allowed = match e {
@@ -422,9 +438,13 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                                 // A release, on either path, only lets go of what the worker itself pressed and
                                 // never moves the pointer: bound input handles releases before anything else.
                                 let approval = if msg.is_release() { Some(Approval { kind: SurfaceKind::None, instance: 0, confirmed: false }) } else { gate.approval(out.g, surface, instance, now) };
+                                minute.input_sent();
                                 screen.input(ev, approval)
                             }
-                            (false, _) => blocked(&mut out, BlockedReason::RateLimited),
+                            (false, _) => {
+                                minute.input_dropped();
+                                blocked(&mut out, BlockedReason::RateLimited)
+                            }
                             (true, None) => {}
                         }
                     } else if limiter.allow_sas(now) {
