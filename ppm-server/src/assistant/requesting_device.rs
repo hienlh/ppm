@@ -40,7 +40,14 @@ struct Entry {
     clients: Vec<Client>,
     last_sender: Option<u64>,
     last_sender_client_id: Option<String>,
+    /// The tab ids of the sockets that closed lately: the message a socket sent is noted when its turn starts, which can be
+    /// after that socket went (a tab that reconnects right after sending). The pinned build reads the id off the socket
+    /// object itself, so it is never lost; here the id is looked up by socket number.
+    departed: Vec<(u64, Option<String>)>,
 }
+
+/// How many closed sockets' tab ids are remembered per session.
+const DEPARTED_KEPT: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct Devices(Mutex<HashMap<String, Entry>>);
@@ -84,7 +91,13 @@ impl Devices {
             Some(id) => {
                 entry.last_sender = Some(id);
                 // A tab that sends no id (an older bundle) must not inherit the previous sender's.
-                entry.last_sender_client_id = entry.clients.iter().find(|c| c.id == id).and_then(|c| c.client_id.clone());
+                entry.last_sender_client_id = entry
+                    .clients
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.client_id.clone())
+                    .or_else(|| entry.departed.iter().find(|(socket, _)| *socket == id).map(|(_, client_id)| client_id.clone()))
+                    .flatten();
             }
             None => {
                 entry.last_sender = None;
@@ -135,6 +148,12 @@ impl Devices {
 }
 
 fn evict(entry: &mut Entry, socket: u64) {
+    if let Some(gone) = entry.clients.iter().find(|c| c.id == socket) {
+        entry.departed.push((socket, gone.client_id.clone()));
+        if entry.departed.len() > DEPARTED_KEPT {
+            entry.departed.remove(0);
+        }
+    }
     entry.clients.retain(|c| c.id != socket);
     if entry.last_sender == Some(socket) {
         entry.last_sender = None;
@@ -220,6 +239,23 @@ mod tests {
         d.connect("s", client(3, Some("a"), true, &again));
         assert_eq!(d.deliver("s", &REQ(), true), 1);
         assert_eq!((other.got(), again.got()), (0, 1));
+    }
+
+    #[test]
+    fn a_sender_that_closed_before_its_message_was_noted_is_still_its_tab() {
+        let d = Devices::default();
+        let (old, other, again) = (Fake::new(), Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("a"), true, &old));
+        d.connect("s", client(2, Some("b"), true, &other));
+        d.disconnect("s", 1);
+        d.connect("s", client(3, Some("a"), true, &again));
+        // The turn starts after socket 1 went: its tab id is still known.
+        d.note_sender("s", Some(1), false);
+        assert_eq!(d.deliver("s", &REQ(), true), 1);
+        assert_eq!((other.got(), again.got()), (0, 1));
+        // A socket that never existed has no tab: nobody is the device.
+        d.note_sender("s", Some(99), false);
+        assert_eq!(d.deliver("s", &REQ(), true), 0);
     }
 
     #[test]

@@ -24,7 +24,10 @@ fn assistant_tool_allowed(name: &Value) -> bool {
         | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"
         | "mcp__ppm-assistant__project_add" | "mcp__ppm-assistant__project_update" | "mcp__ppm-assistant__project_remove"
         | "mcp__ppm-assistant__schedules_list" | "mcp__ppm-assistant__schedule_get" | "mcp__ppm-assistant__schedule_save"
-        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"))
+        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"
+        // Screen navigation asks nobody; the device answers (`assistant/ui_tools.rs`).
+        | "mcp__ppm-assistant__ui_get_state" | "mcp__ppm-assistant__ui_open_tab" | "mcp__ppm-assistant__ui_focus_tab"
+        | "mcp__ppm-assistant__ui_switch_project" | "mcp__ppm-assistant__ui_move_tab"))
 }
 
 #[derive(Clone, Default)]

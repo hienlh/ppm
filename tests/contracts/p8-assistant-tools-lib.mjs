@@ -44,9 +44,14 @@ export function makeKit(label,port,token,ppmDir,extraNorm=v=>v){
 
   // One turn: the scripted line, every card shown, what the user did with it, every tool result.
   // `onCard(frame)` answers true / false, or "cancel" to stop the turn instead of answering.
-  async function turn(line,onCard=()=>true){
+  // `onFrame(frame, ws)` sees every frame the sending socket gets (the Assistant's screen requests arrive here, to be answered).
+  // `opts`: `clientId` names the sending tab, `viewer: false` makes it a socket that belongs to no screen, `onChat(id)` runs
+  // once the chat exists and before the sending socket opens (to attach another device to it).
+  async function turn(line,onCard=()=>true,onFrame=()=>{},opts={}){
     const id=await chat();
-    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/__assistant__/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token));
+    await opts.onChat?.(id);
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/__assistant__/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token)
+      +(opts.clientId?"&clientId="+opts.clientId:"")+(opts.viewer===false?"&viewer=0":""));
     const out={cards:[],resolved:[],results:[],done:null};
     Object.defineProperty(out,"chat",{value:id,enumerable:false});
     let sent=false,cancelled=false;
@@ -55,6 +60,7 @@ export function makeKit(label,port,token,ppmDir,extraNorm=v=>v){
         const timer=setTimeout(()=>reject(Error("tool turn timed out: "+line)),60000);
         ws.onmessage=async e=>{
           const f=JSON.parse(e.data);
+          await onFrame(f,ws);
           if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content:"ASSISTANT: "+line,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
           if(f.type==="approval_request"){
             out.cards.push({tool:f.tool,input:f.input,summary:f.summary,origin:f.origin});
@@ -81,7 +87,7 @@ export function makeKit(label,port,token,ppmDir,extraNorm=v=>v){
     assert.equal(out.results.length,items.length,name+": every call answers");
     rec(name,{calls:items.map(([label],i)=>[label,out.results[i]]),after:await after()});
   };
-  return {label,port,call,rec,mode,chat,turn,tool,refusals,log,norm};
+  return {label,port,token,call,rec,mode,chat,turn,tool,refusals,log,norm};
 }
 
 // A turn that asked nobody must not have shown, nor resolved, a card.
