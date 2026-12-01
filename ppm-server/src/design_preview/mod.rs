@@ -164,9 +164,44 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
         &format!("{host}/api/design-preview/content/{}/", cap.token),
         cap.print,
     );
-    let rel = asset
-        .strip_prefix(&format!("{}/", cap.slug))
-        .ok_or_else(denied)?;
+    let designs = cap.dir.parent().ok_or_else(denied)?;
+    let (base, rel) = if asset == "tokens.css" {
+        (designs.to_owned(), asset.as_str())
+    } else if let Some(alias) = asset.strip_prefix("systems/") {
+        let (id, tail) = alias.split_once('/').ok_or_else(denied)?;
+        if !slug_ok(id)
+            || tail
+                .split('/')
+                .any(|part| part.is_empty() || part.starts_with('.'))
+        {
+            return Err(denied());
+        }
+        if id == "default" {
+            if tail == "tokens.css" {
+                (designs.to_owned(), tail)
+            } else if let Some(file) = tail.strip_prefix("kit/") {
+                let kit = designs.join("kit");
+                if ["index.html", "design.json"]
+                    .iter()
+                    .any(|name| kit.join(name).symlink_metadata().is_ok())
+                {
+                    return Err(denied());
+                }
+                (kit, file)
+            } else {
+                return Err(denied());
+            }
+        } else {
+            (designs.join("systems").join(id), tail)
+        }
+    } else {
+        (
+            cap.dir.clone(),
+            asset
+                .strip_prefix(&format!("{}/", cap.slug))
+                .ok_or_else(denied)?,
+        )
+    };
     if rel.starts_with('/')
         || rel.contains(['\\', ':', '\0'])
         || !files::preview::allowed(FsPath::new(rel))
@@ -175,10 +210,12 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
     }
     let name = rel.to_owned();
     let (file, ext, slides) = tokio::task::spawn_blocking(move || {
-        let root = Project::open(cap.dir.clone(), &s.home, &cap.slug, s.protected)?.confined();
-        let file = root.file(&name)?;
+        let root =
+            Project::open(cap.dir.clone(), &s.home, &cap.slug, s.protected.clone())?.confined();
+        let asset_root = Project::open(base.clone(), &s.home, &name, s.protected)?.confined();
+        let file = asset_root.file(&name)?;
         let real = std::fs::read_link(descriptor_path(&file)).map_err(|_| denied())?;
-        if !files::preview::allowed(real.strip_prefix(&cap.dir).map_err(|_| denied())?) {
+        if !files::preview::allowed(real.strip_prefix(&base).map_err(|_| denied())?) {
             return Err(denied());
         }
         let slides = cap.print

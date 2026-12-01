@@ -16,6 +16,11 @@ for(const [port,home,file,lookup] of [
   mkdirSync(path+"/designs/sample",{recursive:true});
   writeFileSync(path+"/designs/sample/index.html","<!doctype html><title>Sample</title>");
   writeFileSync(path+"/designs/sample/page.css","body { color: blue }");
+  mkdirSync(path+"/designs/kit",{recursive:true});
+  mkdirSync(path+"/designs/systems/site/kit",{recursive:true});
+  writeFileSync(path+"/designs/tokens.css",":root { --text: navy }");
+  writeFileSync(path+"/designs/kit/app.css","body { color: navy }");
+  writeFileSync(path+"/designs/systems/site/kit/site.css","p { margin: 0 }");
   const post=(url,body)=>fetch(base+url,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
   assert((await post("/api/projects",{name:"studio",path})).ok);
   const mint=await post("/api/design-preview",{projectName:"studio",slug:"sample",purpose:"standalone"});
@@ -45,7 +50,7 @@ for(const [port,home,file,lookup] of [
     return [res.status,headers,headers[0]==="application/json"?await res.json():await res.text()];
   });
 }
-for(const [tail,status] of [["TOKEN/sample/index.html",200],["TOKEN/sample/page.css",200],["TOKEN/other/index.html",403],["expired/sample/index.html?n=abcdefghijklmnop",404],["expired/sample/page.css",404]]){
+for(const [tail,status] of [["TOKEN/sample/index.html",200],["TOKEN/sample/page.css",200],["TOKEN/tokens.css",200],["TOKEN/systems/default/tokens.css",200],["TOKEN/systems/default/kit/app.css",200],["TOKEN/systems/site/kit/site.css",200],["TOKEN/other/index.html",403],["expired/sample/index.html?n=abcdefghijklmnop",404],["expired/sample/page.css",404]]){
   const [ts,rs]=await Promise.all(clients.map(run=>run(tail)));
   assert.equal(ts[0],status);
   assert.deepEqual(rs,ts,tail);
