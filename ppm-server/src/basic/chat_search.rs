@@ -157,17 +157,18 @@ pub(crate) fn open_index(s: &Server) -> rusqlite::Result<Connection> {
 }
 
 fn init_schema(c: &Connection) -> rusqlite::Result<()> {
+    // Every migration is behind the version check, as in the reference: a store a later build migrated is left exactly as it is.
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= SEARCH_INDEX_SCHEMA_VERSION {
+        return Ok(());
+    }
     c.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tool_text, session_id UNINDEXED, project_path UNINDEXED, message_id UNINDEXED, turn_id UNINDEXED, turn_n UNINDEXED, role UNINDEXED, ts UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
          CREATE TABLE IF NOT EXISTS session_meta (session_id TEXT PRIMARY KEY, project_path TEXT NOT NULL, provider_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', jsonl_mtime INTEGER NOT NULL DEFAULT 0, indexed_at INTEGER NOT NULL DEFAULT 0, msg_count INTEGER NOT NULL DEFAULT 0, indexer_version INTEGER NOT NULL DEFAULT 0);
          CREATE INDEX IF NOT EXISTS idx_session_meta_project ON session_meta(project_path);",
     )?;
-    // Stamped once the schema exists, and never over a newer version.
-    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < SEARCH_INDEX_SCHEMA_VERSION {
-        c.execute_batch(&format!("PRAGMA user_version = {SEARCH_INDEX_SCHEMA_VERSION}"))?;
-    }
-    Ok(())
+    // Stamped only once the schema exists.
+    c.execute_batch(&format!("PRAGMA user_version = {SEARCH_INDEX_SCHEMA_VERSION}"))
 }
 
 fn is_stale(c: &Connection, id: &str, mtime: i64) -> bool {
@@ -192,11 +193,24 @@ fn stale_key(info: &SessionInfo) -> i64 {
     info.updated.as_deref().or(Some(info.created.as_str())).and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond()).unwrap_or(0)
 }
 
-/// The turn each message belongs to (`stampClaudeMessages`): by record uuid, else the turn of the message before it, never onto a
-/// real prompt the scan has no uuid for. A chat with no turn index (another provider) is indexed without turn ids.
+/// The turn each message belongs to. Claude (`stampClaudeMessages`): by record uuid, else the turn of the message before it, never
+/// onto a real prompt the scan has no uuid for. Codex (`stampCodexMessages`): by the message's native turn id, none for a synthetic
+/// copy. A chat with no turn index is indexed without turn ids.
 fn stamp_turns(info: &SessionInfo, messages: &[Value]) -> Vec<Option<(String, i64)>> {
     let mut out = vec![None; messages.len()];
-    let (Some(path), "claude") = (&info.path, info.provider) else { return out };
+    let Some(path) = &info.path else { return out };
+    if info.provider == "codex" {
+        let Ok(stamps) = crate::tab_tools::codex_turns::turn_stamps(path) else { return out };
+        for (at, m) in messages.iter().enumerate() {
+            if m["synthetic"] != true {
+                out[at] = m["turnId"].as_str().and_then(|t| stamps.get(t)).cloned();
+            }
+        }
+        return out;
+    }
+    if info.provider != "claude" {
+        return out;
+    }
     let Ok(scanned) = super::turns::scan(path) else { return out };
     let mut last: Option<usize> = None;
     for (at, m) in messages.iter().enumerate() {
@@ -211,12 +225,25 @@ fn stamp_turns(info: &SessionInfo, messages: &[Value]) -> Vec<Option<(String, i6
     out
 }
 
+/// Codex rollouts larger than this are indexed up to this many bytes (the reference reads the whole file).
+const MAX_CODEX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+
+fn codex_messages(path: &std::path::Path) -> Vec<Value> {
+    let Ok(mut file) = std::fs::File::open(path) else { return vec![] };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0).min(MAX_CODEX_INDEX_BYTES);
+    match super::turns::read_lines(&mut file, 0, len) {
+        Ok(lines) => crate::tab_tools::codex_turns::rollout_messages(&lines),
+        Err(_) => vec![],
+    }
+}
+
 fn index_session(s: &Server, c: &Connection, project_path: &str, info: &SessionInfo, mtime: i64) -> rusqlite::Result<()> {
     let messages: Vec<Value> = match &info.path {
         Some(path) if info.provider == "claude" => match crate::chat::history::parse_transcript(s, path, &info.id) {
             Ok(Some((history, _))) => history,
             _ => vec![],
         },
+        Some(path) if info.provider == "codex" => codex_messages(path),
         _ => vec![],
     };
     let stamps = stamp_turns(info, &messages);
@@ -436,7 +463,7 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
         let Some(path) = file.as_ref() else { continue };
         // A name kept beside the conversation (a rename, or the title the first message was sent under), else its opening prompt.
         let stored: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&id], |r| r.get(0)).optional()?;
-        let title = Some(stored.unwrap_or_else(|| first_prompt(path)));
+        let title = Some(stored.unwrap_or_else(|| if codex { crate::tab_tools::codex_turns::rollout_title(path).unwrap_or_else(|| "Codex session".into()) } else { first_prompt(path) }));
         let updated = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
         out.push(SessionInfo { id, provider: if codex { "codex" } else { "claude" }, title, created, updated, path: file });
     }
@@ -584,10 +611,48 @@ mod ai_search_tests {
         let c = index();
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, 3);
-        c.execute_batch("PRAGMA user_version = 4").unwrap();
+    }
+
+    #[test]
+    fn a_store_a_newer_build_migrated_is_left_exactly_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("tt-v4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("search-index-v3.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT); CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, other TEXT); PRAGMA user_version = 4;").unwrap();
+        }
+        let schema = |c: &Connection| -> Vec<(String, String, String)> {
+            let mut st = c.prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_schema ORDER BY name").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let before = schema(&Connection::open(&path).unwrap());
+        let c = Connection::open(&path).unwrap();
         init_schema(&c).unwrap();
+        assert_eq!(schema(&c), before, "no table, index or view is created, altered or dropped");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4, "a newer version is never stamped over");
+        assert_eq!(v, 4, "and the version is not stamped over");
+    }
+
+    #[test]
+    fn a_codex_chat_is_indexed_by_its_content_and_stamped_by_native_turn() {
+        let dir = std::env::temp_dir().join(format!("tt-codex-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        let rec = |kind: &str, payload: Value| json!({"timestamp":"2026-12-01T10:00:00.000Z","type":kind,"payload":payload}).to_string();
+        let lines = [
+            rec("event_msg", json!({"type":"task_started","turn_id":"turn-1"})),
+            rec("event_msg", json!({"type":"user_message","message":"find the narwhal"})),
+            rec("event_msg", json!({"type":"agent_message","message":"the narwhal is here"})),
+            rec("event_msg", json!({"type":"task_complete","turn_id":"turn-1"})),
+        ];
+        std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let info = SessionInfo { id: "cx".into(), provider: "codex", title: None, created: String::new(), updated: None, path: Some(path.clone()) };
+        let messages = codex_messages(&path);
+        assert_eq!(messages.len(), 2);
+        let stamps = stamp_turns(&info, &messages);
+        assert_eq!(stamps, vec![Some(("turn-1".to_string(), 1)), Some(("turn-1".to_string(), 1))]);
     }
 
     #[test]
