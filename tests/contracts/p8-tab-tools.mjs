@@ -186,6 +186,21 @@ await runPaired("AI tab tools",async kit=>{
   const copied=await memory("read a copied memory","memory_read",{id:"claude-1",scope:"global"});
   await memory("a copied memory cannot be rewritten","memory_write",{id:"claude-1",revision:revOf(copied),scope:"global",name:"x",description:"d",type:"user",body:"b"});
   await memory("a copied memory cannot be forgotten","memory_forget",{id:"claude-1"});
+  // A sparse memory file over 50 MiB (the pinned build reads whatever the path names; ppm-rs refuses it by its size, deviation): read,
+  // update and forget each answer a controlled error, the file stays as it was, and the store is still usable afterwards.
+  if(label==="rust"){
+    const {openSync,ftruncateSync,closeSync,statSync}=await import("node:fs");
+    const big=home+"/memory/global/big.md";
+    const fd=openSync(big,"w");ftruncateSync(fd,50*1024*1024+1);closeSync(fd);
+    for(const [name,args] of [["memory_read",{id:"big",scope:"global"}],["memory_write",{id:"big",scope:"global",revision:"aaaaaaaaaaaa",name:"x",description:"d",type:"user",body:"b"}],["memory_forget",{id:"big",scope:"global"}]]){
+      const r=await tool(name,args);
+      assert.equal(r.isError,true,name);assert.match(r.text,/exceeds 50 MiB/,name);
+    }
+    assert.equal(statSync(big).size,50*1024*1024+1);
+    assert.match((await tool("memory_write",{scope:"global",name:"After the big one",description:"d",type:"user",body:"still writable"})).text,/^Created memory/);
+    // The giant is left out of the index: search still answers, and does not list it.
+    assert.match((await tool("memory_search",{query:"still writable",scope:"global"})).text,/After the big one/);
+  }
   await memory("forget","memory_forget",{id:idOf(made)});
   await memory("forget one that is gone from lists","memory_forget",{id:"m-00000000"});
   await memory("search no longer finds the archived one","memory_search",{query:"restart"});

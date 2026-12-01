@@ -215,12 +215,14 @@ fn serialize(r: &Record) -> String {
     format!("{}\n{}", lines.join("\n"), if r.body.is_empty() { String::new() } else { format!("{}\n", r.body) })
 }
 
+/// The memory file's text (`None` when there is no such file), read the way the index reads it (`bounded.rs`).
+fn read_text(path: &Path) -> Result<Option<String>> {
+    let Some((file, meta)) = super::bounded::open_regular(path)? else { return Ok(None) };
+    Ok(Some(super::bounded::read_bounded(file, &meta)?))
+}
+
 fn read_in(dir: &Path, id: &str, scope: &'static str) -> Result<Option<Record>> {
-    match fs::read_to_string(dir.join(format!("{id}.md"))) {
-        Ok(text) => Ok(Some(parse(&text, id, scope))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    Ok(read_text(&dir.join(format!("{id}.md")))?.map(|text| parse(&text, id, scope)))
 }
 
 /// Replaces the file in one step, so a reader never sees half of it.
@@ -401,5 +403,32 @@ mod tests {
         let dir = dir(root.path(), "project", Some("/work/app")).unwrap();
         assert!(dir.join(format!("{}.md", r.id)).exists());
         assert_eq!(fs::read_to_string(dir.join("project.json")).unwrap(), "{\n  \"path\": \"/work/app\"\n}\n");
+    }
+
+    #[test]
+    fn a_memory_that_is_not_a_small_regular_file_is_refused_without_holding_the_store() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, ..) = write_tool(root.path(), &input(None, "Fine", "b"), None).unwrap();
+        let global = root.path().join("global");
+        // A sparse file over the limit: its size alone refuses it, nothing is read, and the file is left as it was.
+        let big = fs::File::create(global.join("big.md")).unwrap();
+        big.set_len(super::super::bounded::LIMIT + 1).unwrap();
+        assert!(matches!(read(root.path(), "big", "global", None), Err(Error::Io(m)) if m.contains("exceeds 50 MiB")));
+        assert!(matches!(write_tool(root.path(), &input(Some("big"), "x", "y"), Some("aaaaaaaaaaaa")), Err(Error::Io(_))));
+        assert!(matches!(archive_tool(root.path(), "big", "global", None), Err(Error::Io(_))));
+        assert_eq!(fs::metadata(global.join("big.md")).unwrap().len(), super::super::bounded::LIMIT + 1);
+        // A link and a folder are no memory either; the link's target is not touched.
+        fs::write(root.path().join("outside.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(root.path().join("outside.txt"), global.join("link.md")).unwrap();
+        fs::create_dir(global.join("dir.md")).unwrap();
+        assert!(matches!(read(root.path(), "link", "global", None), Err(Error::Io(_))));
+        assert!(matches!(archive_tool(root.path(), "link", "global", None), Err(Error::Io(_))));
+        assert!(matches!(read(root.path(), "dir", "global", None), Ok(None)));
+        assert!(matches!(archive_tool(root.path(), "dir", "global", None), Err(Error::NotFound(_))));
+        assert_eq!(fs::read_to_string(root.path().join("outside.txt")).unwrap(), "secret");
+        // The store-wide lock was never kept: an ordinary memory still reads, updates and archives.
+        let (b, ..) = write_tool(root.path(), &input(Some(&a.id), "Fine", "new"), Some(&a.revision)).unwrap();
+        assert_eq!(b.body, "new");
+        assert!(archive_tool(root.path(), &a.id, "global", None).unwrap().archived);
     }
 }
