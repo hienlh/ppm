@@ -1,0 +1,9 @@
+{
+ "steps": [
+  {"op": "cfg", "result": {"text": "Deploy the Hono app.", "transcribeMs": 4100, "cleanupMs": 2600, "fixes": [{"from": "BPM", "to": "PPM"}]}},
+  {"op": "voice"},
+  {"op": "press", "label": "Cancel"},
+  {"op": "cfg", "review": false, "result": {"text": "Deploy the Hono app.", "transcribeMs": 4125, "cleanupMs": 250, "fixes": [{"from": "BPM", "to": "PPM"}], "learned": [{"word": "PPM", "from": "BPM", "at": "2026-12-01T00:00:00.000Z", "source": "cleanup", "hits": 3}]}},
+  {"op": "voice", "duration": 65}
+ ]
+}

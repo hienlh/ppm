@@ -1,0 +1,10 @@
+{
+ "steps": [
+  {"op": "audio", "duration": 20, "mime": "audio/mpeg", "fileName": "memo.mp3"},
+  {"op": "press", "label": "Send"},
+  {"op": "audio", "duration": 5, "mime": "audio/x-flac", "fileName": "take.flac"},
+  {"op": "voice", "forwarded": true},
+  {"op": "voice", "duration": 150},
+  {"op": "voice", "old": true}
+ ]
+}

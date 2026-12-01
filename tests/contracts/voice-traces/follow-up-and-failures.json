@@ -1,0 +1,18 @@
+{
+ "steps": [
+  {"op": "cfg", "review": false},
+  {"op": "photo", "caption": "the error"},
+  {"op": "voice"},
+  {"op": "cfg", "failure": {"code": "whisper_missing", "message": "Whisper is not installed."}},
+  {"op": "voice"},
+  {"op": "cfg", "failure": {"code": "ffmpeg_missing", "message": "ffmpeg is not on PATH <1>."}},
+  {"op": "voice"},
+  {"op": "cfg", "failure": {"message": "boom"}},
+  {"op": "voice"},
+  {"op": "cfg", "failure": null, "hold": true, "result": {"text": "   "}},
+  {"op": "voice"},
+  {"op": "text", "text": "still here"},
+  {"op": "wait", "ms": 600},
+  {"op": "open"}
+ ]
+}

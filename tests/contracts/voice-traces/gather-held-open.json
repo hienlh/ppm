@@ -1,0 +1,15 @@
+{
+ "steps": [
+  {"op": "cfg", "review": false, "hold": true},
+  {"op": "voice", "duration": 3},
+  {"op": "photo", "caption": "this screen"},
+  {"op": "text", "text": "and this text"},
+  {"op": "wait", "ms": 600},
+  {"op": "open"},
+  {"op": "cfg", "review": true, "hold": true},
+  {"op": "voice", "duration": 8},
+  {"op": "photo"},
+  {"op": "open"},
+  {"op": "press", "label": "Cancel"}
+ ]
+}

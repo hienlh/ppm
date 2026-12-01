@@ -1,0 +1,119 @@
+[
+ {
+  "step": 0,
+  "op": "cfg",
+  "messages": {},
+  "other": [],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 1,
+  "op": "voice",
+  "messages": {
+   "m1": [
+    {
+     "m": "send",
+     "text": "🔇 Voice messages are turned off in PPM, so this one was not read and nothing was sent.\n<i>Turn them on here, or in PPM → Settings → Voice.</i>",
+     "buttons": [
+      [
+       "Turn on voice messages"
+      ]
+     ]
+    }
+   ]
+  },
+  "other": [],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 2,
+  "op": "press",
+  "messages": {},
+  "other": [
+   {
+    "m": "toast",
+    "text": "Voice messages are on. Send the voice message again."
+   },
+   {
+    "m": "unbutton",
+    "n": 1
+   }
+  ],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 3,
+  "op": "voice",
+  "messages": {
+   "m2": [
+    {
+     "m": "send",
+     "text": "🎙 Voice message — transcribing…"
+    },
+    {
+     "m": "edit",
+     "text": "🎙 <b>Transcript · cleaned</b>\n<blockquote>Deploy the Hono app.</blockquote>\n<i>Whisper 0.0 s · Haiku 0.0 s</i>\n<i>Reply to this message with the corrected text to replace it.</i>",
+     "buttons": [
+      [
+       "Send",
+       "Cancel"
+      ]
+     ]
+    }
+   ]
+  },
+  "other": [
+   {
+    "m": "getFile"
+   }
+  ],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 4,
+  "op": "press",
+  "messages": {
+   "m2": [
+    {
+     "m": "edit",
+     "text": "<b>Cancelled</b> — nothing was sent."
+    }
+   ]
+  },
+  "other": [
+   {
+    "m": "toast",
+    "text": "Cancelled."
+   }
+  ],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 5,
+  "op": "cfg",
+  "messages": {},
+  "other": [],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 6,
+  "op": "voice",
+  "messages": {
+   "m3": [
+    {
+     "m": "send",
+     "text": "🔇 Voice messages are turned off in PPM, so this one was not read and nothing was sent.\n<i>Install Whisper and turn them on in PPM → Settings → Voice.</i>"
+    }
+   ]
+  },
+  "other": [],
+  "received": [],
+  "learned": 0
+ }
+]

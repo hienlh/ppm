@@ -650,8 +650,14 @@ mod tests {
         }
         fn photo(&mut self, caption: Option<&str>) -> Value {
             let id = self.next + 1;
-            self.r.fake.add_file(&format!("p{id}"), &format!("photos/file_{id}.jpg"), &[0xff, 0xd8, 0xff, 0xd9]);
-            let mut extra = json!({"photo":[{"file_id":format!("p{id}"),"width":1280,"height":720,"file_size":4}]});
+            // Telegram sends every size it made, smallest first; the last is the original.
+            let bytes = [0xff, 0xd8, 0xff, 0xd9];
+            self.r.fake.add_file(&format!("p{id}t"), &format!("photos/file_{id}_thumb.jpg"), &bytes);
+            self.r.fake.add_file(&format!("p{id}f"), &format!("photos/file_{id}_full.jpg"), &bytes);
+            let mut extra = json!({"photo":[
+                {"file_id":format!("p{id}t"),"width":90,"height":90,"file_size":4},
+                {"file_id":format!("p{id}f"),"width":1280,"height":720,"file_size":4}
+            ]});
             if let Some(c) = caption {
                 extra["caption"] = json!(c);
             }
@@ -1072,14 +1078,18 @@ mod tests {
         assert_eq!((images.len(), images[0].media_type.as_str(), images[0].data.as_str()), (1, "image/jpeg", "/9j/2Q=="));
         // A photo Telegram will not hand over: the user is told, and a caption still goes.
         let mut gone = t.photo(Some("and this"));
-        gone["message"]["photo"][0]["file_id"] = json!("nope");
+        for size in gone["message"]["photo"].as_array_mut().unwrap() {
+            size["file_id"] = json!("nope");
+        }
         t.r.inbound.dispatch(gone);
         t.r.settle().await;
         assert_eq!(t.r.fake.texts(), ["⚠️ Telegram did not hand over the photo."]);
         assert_eq!(t.sent_texts()[1], "and this");
         // A photo with nothing else and no way to fetch it: only the reason, never the generic line.
         let mut bare = t.photo(None);
-        bare["message"]["photo"][0]["file_id"] = json!("nope");
+        for size in bare["message"]["photo"].as_array_mut().unwrap() {
+            size["file_id"] = json!("nope");
+        }
         t.r.inbound.dispatch(bare);
         t.r.settle().await;
         assert_eq!(t.r.fake.texts().len(), 2);
@@ -1129,4 +1139,211 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(t.v.dir.path()).unwrap().collect();
         assert!(left.is_empty(), "the unsent audio is deleted");
     }
+
+    // ── The scenarios in tests/contracts/voice-traces, recorded from the pinned TypeScript bridge ──────────────────────────
+    //
+    // The TS side runs its real bridge (fake Bot API, stub provider, a stand-in for Whisper + Haiku) and records what the bot said
+    // to the phone and what reached the Assistant; this replays the same steps through the Rust inbound router and must record the
+    // same. Per step the messages are kept in order per message and everything else as a sorted list (see voice-trace.ts).
+
+    fn clean(text: &str, uploads: &str) -> String {
+        let text = text.replace(uploads, "<uploads>");
+        let text = regex::Regex::new(r"/[0-9a-f]{8}-telegram-").unwrap().replace_all(&text, "/<id>-telegram-").into_owned();
+        let text = regex::Regex::new(r"photo sent at \d\d:\d\d").unwrap().replace_all(&text, "photo sent at <time>").into_owned();
+        regex::Regex::new(r"^Sent at \d\d:\d\d ").unwrap().replace(&text, "Sent at <time> ").into_owned()
+    }
+
+    fn button_labels(markup: &Value) -> Value {
+        Value::Array(markup["inline_keyboard"].as_array().map(|rows| rows.iter().map(|r| Value::Array(r.as_array().unwrap().iter().map(|b| b["text"].clone()).collect())).collect()).unwrap_or_default())
+    }
+
+    /// The newest message that shows buttons now: its id and its keyboard.
+    fn with_buttons(fake: &super::super::client::fake::Fake) -> Option<(i64, Value)> {
+        let mut shown: std::collections::BTreeMap<i64, Value> = Default::default();
+        let mut sends = 0;
+        for (method, body) in fake.calls.lock().unwrap().iter() {
+            match method.as_str() {
+                "sendMessage" => {
+                    sends += 1;
+                    if !body["reply_markup"].is_null() {
+                        shown.insert(100 + sends, body["reply_markup"].clone());
+                    }
+                }
+                "editMessageText" => {
+                    let id = body["message_id"].as_i64().unwrap();
+                    if body["reply_markup"].is_null() { shown.remove(&id); } else { shown.insert(id, body["reply_markup"].clone()); }
+                }
+                "editMessageReplyMarkup" => {
+                    shown.remove(&body["message_id"].as_i64().unwrap());
+                }
+                _ => {}
+            }
+        }
+        shown.into_iter().next_back()
+    }
+
+    async fn replay(scenario: &str) -> Value {
+        use base64::Engine;
+        let scenario: Value = serde_json::from_str(scenario).unwrap();
+        let mut t = v();
+        let uploads = t.v.dir.path().to_str().unwrap().to_owned();
+        let (mut seen, mut sends, mut kept, mut seen_received) = (0usize, 0i64, 0usize, 0usize);
+        let mut label: std::collections::HashMap<i64, usize> = Default::default();
+        let mut out = Vec::new();
+        for (n, step) in scenario["steps"].as_array().unwrap().iter().enumerate() {
+            let op = step["op"].as_str().unwrap();
+            match op {
+                "cfg" => {
+                    if let Some(b) = step["enabled"].as_bool() { *t.v.enabled.lock().unwrap() = b; }
+                    if let Some(b) = step["review"].as_bool() { *t.v.review.lock().unwrap() = b; }
+                    if let Some(b) = step["whisperReady"].as_bool() { *t.v.ready.lock().unwrap() = b; }
+                    if step["result"].is_object() {
+                        let r = &step["result"];
+                        let text = r["text"].as_str().unwrap();
+                        let fixes = r["fixes"].as_array().map(|a| a.iter().map(|f| Fix { from: f["from"].as_str().unwrap().into(), to: f["to"].as_str().unwrap().into() }).collect()).unwrap_or_default();
+                        let learned = r["learned"].as_array().map(|a| a.iter().map(|l| Learned { word: l["word"].as_str().unwrap().into(), from: l["from"].as_str().unwrap().into() }).collect()).unwrap_or_default();
+                        *t.v.result.lock().unwrap() = ProcessResult {
+                            raw: text.to_lowercase(),
+                            text: text.into(),
+                            cleaned: r["cleaned"].as_bool().unwrap_or(true),
+                            cleanup_error: r["cleanupError"].as_str().map(str::to_owned),
+                            cleanup_skipped: r["cleanupSkipped"].as_bool().unwrap_or(false),
+                            transcribe_ms: r["transcribeMs"].as_u64().unwrap_or(5),
+                            cleanup_ms: r["cleanupMs"].as_u64().unwrap_or(5),
+                            fixes,
+                            learned,
+                        };
+                    }
+                    if step.get("failure").is_some() {
+                        let f = &step["failure"];
+                        *t.v.failure.lock().unwrap() = f.is_object().then(|| VoiceError { code: f["code"].as_str().map(str::to_owned), message: f["message"].as_str().unwrap().into() });
+                    }
+                    if step["hold"].as_bool() == Some(true) {
+                        t.v.hold();
+                    }
+                }
+                "open" => {
+                    if let Some(g) = t.v.gate.lock().unwrap().take() {
+                        g.notify_one();
+                    }
+                }
+                "voice" | "audio" => {
+                    let duration = step["duration"].as_i64().unwrap_or(3);
+                    let mut u = if op == "voice" { t.voice(duration) } else { t.audio(duration, step["mime"].as_str().unwrap(), step["fileName"].as_str().unwrap()) };
+                    if step["forwarded"].as_bool() == Some(true) {
+                        u["message"]["forward_origin"] = json!({"type":"user","sender_user":{"first_name":"Ann"}});
+                    }
+                    if step["old"].as_bool() == Some(true) {
+                        u["message"]["date"] = json!(t.r.now.load(Ordering::Relaxed) / 1000 - 3600);
+                    }
+                    t.r.inbound.dispatch(u);
+                }
+                "photo" => {
+                    for _ in 0..step["count"].as_i64().unwrap_or(1) {
+                        let mut u = t.photo(step["caption"].as_str());
+                        if step["forwarded"].as_bool() == Some(true) {
+                            u["message"]["forward_origin"] = json!({"type":"user","sender_user":{"first_name":"Ann"}});
+                        }
+                        if step["old"].as_bool() == Some(true) {
+                            u["message"]["date"] = json!(t.r.now.load(Ordering::Relaxed) / 1000 - 3600);
+                        }
+                        t.r.inbound.dispatch(u);
+                    }
+                }
+                "text" => {
+                    let text = step["text"].as_str().unwrap();
+                    let mut u = t.text(&text.repeat(step["repeat"].as_u64().unwrap_or(1) as usize));
+                    if step["replyToButtons"].as_bool() == Some(true) {
+                        let (id, _) = with_buttons(&t.r.fake).expect("a message with buttons");
+                        u["message"]["reply_to_message"] = json!({"message_id":id,"chat":{"id":5,"type":"private"}});
+                    }
+                    if step["old"].as_bool() == Some(true) {
+                        u["message"]["date"] = json!(t.r.now.load(Ordering::Relaxed) / 1000 - 3600);
+                    }
+                    t.r.inbound.dispatch(u);
+                }
+                "press" => {
+                    let (id, markup) = with_buttons(&t.r.fake).expect("a message with buttons");
+                    let code = markup["inline_keyboard"].as_array().unwrap().iter().flat_map(|r| r.as_array().unwrap()).find(|b| b["text"] == step["label"]).expect("the button")["callback_data"].clone();
+                    let uid = t.id();
+                    t.r.inbound.dispatch(json!({"update_id":uid,"callback_query":{"id":"q","data":code,"from":{"id":5},"message":{"message_id":id,"chat":{"id":5,"type":"private"}}}}));
+                }
+                "wait" => tokio::time::sleep(Duration::from_millis(60)).await,
+                other => panic!("unknown op {other}"),
+            }
+            // Quiet: nothing new said, sent, read or learned for a while.
+            let activity = |t: &V| (t.r.fake.calls.lock().unwrap().len(), t.sent_texts().len(), t.v.processed.lock().unwrap().len(), t.v.learned.lock().unwrap().len());
+            let (mut last, mut stable) = (activity(&t), 0);
+            while stable < 12 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let now = activity(&t);
+                if now == last { stable += 1 } else { last = now; stable = 0 }
+            }
+            let mut messages: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
+            let mut other: Vec<Value> = Vec::new();
+            let calls: Vec<(String, Value)> = t.r.fake.calls.lock().unwrap().clone();
+            for (method, body) in &calls[seen..] {
+                let markup = |b: &Value| if b["reply_markup"].is_null() { json!({}) } else { json!({"buttons": button_labels(&b["reply_markup"])}) };
+                let mut entry = |kind: &str, b: &Value| {
+                    let mut e = json!({"m":kind,"text":clean(b["text"].as_str().unwrap_or(""), &uploads)});
+                    e.as_object_mut().unwrap().extend(markup(b).as_object().unwrap().clone());
+                    e
+                };
+                match method.as_str() {
+                    "sendMessage" => {
+                        sends += 1;
+                        kept += 1;
+                        label.insert(100 + sends, kept);
+                        messages.entry(format!("m{kept}")).or_default().push(entry("send", body));
+                    }
+                    "editMessageText" => {
+                        let n = label[&body["message_id"].as_i64().unwrap()];
+                        messages.entry(format!("m{n}")).or_default().push(entry("edit", body));
+                    }
+                    "answerCallbackQuery" => other.push(json!({"m":"toast","text":body["text"].clone()})),
+                    "editMessageReplyMarkup" => other.push(json!({"m":"unbutton","n":label[&body["message_id"].as_i64().unwrap()]})),
+                    "getFile" => other.push(json!({"m":"getFile"})),
+                    _ => {}
+                }
+            }
+            seen = calls.len();
+            other.sort_by_key(|v| v.to_string());
+            let sent = t.r.control.sent.lock().unwrap().clone();
+            let all_images = t.r.control.images.lock().unwrap().clone();
+            let received: Vec<Value> = (seen_received..sent.len())
+                .map(|i| {
+                    let images: Vec<Value> = all_images[i]
+                        .iter()
+                        .map(|im| json!({"mediaType":im.media_type,"bytes":base64::engine::general_purpose::STANDARD.decode(&im.data).unwrap().len()}))
+                        .collect();
+                    json!({"text":clean(&sent[i].1, &uploads),"images":images})
+                })
+                .collect();
+            seen_received = sent.len();
+            out.push(json!({"step":n,"op":op,"messages":messages,"other":other,"received":received,"learned":t.v.learned.lock().unwrap().len()}));
+        }
+        t.r.inbound.stop();
+        Value::Array(out)
+    }
+
+    macro_rules! scenario {
+        ($name:ident, $file:literal) => {
+            #[tokio::test]
+            async fn $name() {
+                let _g = PORTS_LOCK.lock().await;
+                let got = replay(include_str!(concat!("../../../../tests/contracts/voice-traces/", $file, ".json"))).await;
+                let want: Value = serde_json::from_str(include_str!(concat!("../../../../tests/contracts/voice-traces/", $file, ".golden.json"))).unwrap();
+                assert_eq!(got, want, "{}", $file);
+            }
+        };
+    }
+    scenario!(trace_review_send, "review-send");
+    scenario!(trace_voice_off, "voice-off");
+    scenario!(trace_audio_and_refusals, "audio-and-refusals");
+    scenario!(trace_fixes_timing_learned, "fixes-timing-learned");
+    scenario!(trace_review_off_plain_and_raw, "review-off-plain-and-raw");
+    scenario!(trace_gather_held_open, "gather-held-open");
+    scenario!(trace_follow_up_and_failures, "follow-up-and-failures");
+    scenario!(trace_photos, "photos");
+    scenario!(trace_replace_limits, "replace-limits");
 }
