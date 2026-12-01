@@ -127,6 +127,31 @@ for(const [port,home,file,sql] of [
     assert.ok(blocked);
     assert.deepEqual(await run("1"),[409,{ok:false,error:blocked}]);
     console.log("PASS spec chat handoff rejects unknown and blocked tasks",port);
+    const [chatStatus,chat]=await post("project/demo/chat/sessions",{providerId:"claude",title:"Spec driver"});
+    assert.equal(chatStatus,201);
+    const driver=chat.data.id;
+    assert.equal((await post("project/demo/specs/fixture-2/session",{sessionId:driver}))[0],200);
+    const approved=JSON.parse(readFileSync(saved));
+    for(const phase of ["requirements","design","tasks"]){
+        const doc=readFileSync(project+"/specs/fixture-2/"+phase+".md","utf8");
+        approved.approvals[phase]={hash:new Bun.CryptoHasher("sha256").update(doc).digest("hex"),at:new Date().toISOString()};
+    }
+    writeFileSync(saved,JSON.stringify(approved));
+    const ready=(await get("fixture-2"))[1].data;
+    assert.equal(ready.tasks[0].next,"start");
+    assert.deepEqual(await run("1"),[200,{ok:true,data:{message:"Task 1 was handed to the spec's chat.",spec:ready}}]);
+    const wanted="Run task 1: "+ready.tasks[0].title+".";
+    const historyUrl="http://127.0.0.1:"+port+"/api/project/demo/chat/sessions/"+driver+"/messages?providerId=claude";
+    let messages=[];
+    for(let attempt=0;attempt<150;attempt++){
+        const res=await fetch(historyUrl,{headers:{Authorization:"Bearer "+token}});
+        messages=(await res.json()).data?.messages??[];
+        if(messages.some(m=>m.role==="assistant" && m.content==="Reply to: "+wanted)) break;
+        await Bun.sleep(100);
+    }
+    assert.deepEqual(messages.filter(m=>m.role==="user").map(m=>m.content),[wanted]);
+    assert.ok(messages.some(m=>m.role==="assistant" && m.content==="Reply to: "+wanted));
+    console.log("PASS spec handoff delivered the exact task to the bound chat",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){

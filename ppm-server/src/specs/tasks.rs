@@ -34,7 +34,7 @@ pub(super) async fn run(
     );
     let accepted =
         crate::chat::socket::send_project_turn(s, name, session.to_owned(), message).await;
-    if !matches!(accepted, Ok(true)) {
+    if accepted.is_err() {
         return Err(Failure(
             StatusCode::CONFLICT,
             "The spec's chat could not take the task.".into(),
