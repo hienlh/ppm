@@ -5,11 +5,13 @@
 //!   that was only meant to scroll must not click on the sign-in screen.
 //! - **Letting go always passes.** Key-up, button-up and release-all go through even with control
 //!   off, so turning control off mid-drag never leaves a button held on the console.
-//! - **Both doors reach the same surfaces, the relay one fingerprint at a time.** The relay through
-//!   PPM clicks and types wherever the direct port does, sign-in, lock, UAC and elevated windows
-//!   included, but on those surfaces only within a short window opened by a fresh passkey
-//!   confirmation bound to that surface. Whoever can change PPM can serve a fake relay viewer; with
-//!   this it still cannot act there silently or after the owner has gone.
+//! - **The relay acts with the signed-in user's rights only.** The relay through PPM sees every
+//!   surface but clicks and types only where the user it runs as already could: the normal desktop,
+//!   never sign-in, lock, UAC, the secure desktop or an elevated window (`blocked{needs-direct}`).
+//!   Whoever can change PPM runs as that user already, so a relay passkey they enroll gains them
+//!   nothing. Acting on those surfaces is the direct path's job (security design D18.4). The
+//!   per-action passkey confirmation that used to open them to the relay is kept, switched off by
+//!   [`RELAY_CONFIRMATIONS`], should that decision be revisited.
 //! - **Pinned to who opened it.** A session belongs to one passkey, one path and, on the direct
 //!   path, one Tailscale device; a resume from anywhere else is refused. It lasts at most eight
 //!   hours and can be resumed for 60 seconds after the connection drops.
@@ -26,6 +28,9 @@ pub const MAX_SESSION_MS: u64 = 8 * 60 * 60 * 1000;
 pub const RESUME_WINDOW_MS: u64 = 60 * 1000;
 /// How long one confirmation lets the relay act on the surface it was given for.
 pub const CONFIRM_WINDOW_MS: u64 = 10 * 1000;
+/// Whether a passkey confirmation can open sensitive surfaces to the relay. Off: the relay stays
+/// at the signed-in user's rights (security design D18.4).
+pub const RELAY_CONFIRMATIONS: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -90,7 +95,7 @@ impl SessionPolicy {
     /// the admin process the last refused click aimed at (`refused_target`), if there was one.
     pub fn confirm_target(&self, surface: SurfaceKind, instance: u64, refused_target: u64) -> Option<(SurfaceKind, u64)> {
         match surface {
-            _ if self.path != Path::Relay => None,
+            _ if self.path != Path::Relay || !RELAY_CONFIRMATIONS => None,
             s if s.is_sensitive() => Some((s, instance)),
             SurfaceKind::None if refused_target != 0 => Some((SurfaceKind::Elevated, refused_target)),
             _ => None,
@@ -122,6 +127,12 @@ impl SessionPolicy {
 
     /// Whether this viewer message may act now, on `surface`.
     pub fn decide(&self, msg: &ViewerMsg, surface: SurfaceKind, instance: u64, now_ms: u64) -> Decision {
+        self.decide_with(msg, surface, instance, now_ms, RELAY_CONFIRMATIONS)
+    }
+
+    /// [`Self::decide`] with the confirmation switch given, so the kept confirmation rules stay
+    /// tested while the switch is off.
+    fn decide_with(&self, msg: &ViewerMsg, surface: SurfaceKind, instance: u64, now_ms: u64, confirmations: bool) -> Decision {
         let is_input = matches!(msg, ViewerMsg::Input { .. });
         let is_sas = matches!(msg, ViewerMsg::Sas {});
         if !is_input && !is_sas {
@@ -135,6 +146,9 @@ impl SessionPolicy {
         }
         if !self.control {
             return Decision::Drop(Some(BlockedReason::ViewOnly));
+        }
+        if self.needs_confirm(surface) && !confirmations {
+            return Decision::Drop(Some(BlockedReason::NeedsDirect));
         }
         if self.needs_confirm(surface) && self.covering(surface, instance, now_ms).is_none() {
             return Decision::Drop(Some(BlockedReason::NeedsConfirm));
@@ -250,19 +264,42 @@ mod tests {
         assert_eq!(s.decide(&msg(PRESSES[1]), SurfaceKind::Unknown, 0, 0), Decision::Drop(None), "an application's own desktop is never touched");
     }
 
+    /// The relay acts with the signed-in user's rights: sensitive surfaces are the direct path's,
+    /// whatever confirmation was granted, while the switch is off.
     #[test]
-    fn the_relay_needs_a_confirmation_on_every_sensitive_surface_and_only_there() {
+    fn the_relay_never_acts_on_a_sensitive_surface() {
+        assert!(!RELAY_CONFIRMATIONS, "the owner's decision (security design D18.4): the relay stays at user rights");
+        let mut relay = SessionPolicy::open(Path::Relay, "cred", None, 0);
+        relay.control = true;
+        relay.grant_confirm(SurfaceKind::Uac, 0, u64::MAX);
+        for surface in [SurfaceKind::Login, SurfaceKind::Lock, SurfaceKind::Uac, SurfaceKind::Secure, SurfaceKind::Elevated] {
+            for m in PRESSES {
+                assert_eq!(relay.decide(&msg(m), surface, 0, 0), Decision::Drop(Some(BlockedReason::NeedsDirect)), "{surface:?} {m}");
+            }
+            for m in RELEASES {
+                assert_eq!(relay.decide(&msg(m), surface, 0, 0), Decision::Pass, "letting go always passes");
+            }
+        }
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::None, 0, 0), Decision::Pass, "the normal desktop is the user's");
+        assert_eq!(relay.confirm_target(SurfaceKind::Uac, 0, 0), None, "nothing to confirm");
+        let mut direct = SessionPolicy::open(Path::Direct, "cred", Some("nPHONE"), 0);
+        direct.control = true;
+        assert_eq!(direct.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 0), Decision::Pass, "the direct path reaches UAC");
+    }
+
+    #[test]
+    fn with_confirmations_on_the_relay_needs_one_on_every_sensitive_surface_and_only_there() {
         let mut relay = SessionPolicy::open(Path::Relay, "cred", None, 0);
         relay.control = true;
         for surface in [SurfaceKind::Login, SurfaceKind::Lock, SurfaceKind::Uac, SurfaceKind::Secure, SurfaceKind::Elevated] {
             for m in PRESSES {
-                assert_eq!(relay.decide(&msg(m), surface, 0, 0), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "{surface:?} {m}");
+                assert_eq!(relay.decide_with(&msg(m), surface, 0, 0, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "{surface:?} {m}");
             }
             for m in RELEASES {
-                assert_eq!(relay.decide(&msg(m), surface, 0, 0), Decision::Pass, "letting go never waits for a fingerprint");
+                assert_eq!(relay.decide_with(&msg(m), surface, 0, 0, true), Decision::Pass, "letting go never waits for a fingerprint");
             }
         }
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::None, 0, 0), Decision::Pass, "the normal desktop needs none");
+        assert_eq!(relay.decide_with(&msg(PRESSES[1]), SurfaceKind::None, 0, 0, true), Decision::Pass, "the normal desktop needs none");
         let mut direct = SessionPolicy::open(Path::Direct, "cred", Some("nPHONE"), 0);
         direct.control = true;
         assert_eq!(direct.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 0), Decision::Pass, "the direct port is unchanged");
@@ -273,15 +310,15 @@ mod tests {
         let mut relay = SessionPolicy::open(Path::Relay, "cred", None, 0);
         relay.control = true;
         relay.grant_confirm(SurfaceKind::Uac, 0, 1_000 + CONFIRM_WINDOW_MS);
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 1_000), Decision::Pass);
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 9, 1_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "another UAC prompt");
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Lock, 0, 1_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "not for another surface");
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 1_000 + CONFIRM_WINDOW_MS), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "window over");
+        assert_eq!(relay.decide_with(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 1_000, true), Decision::Pass);
+        assert_eq!(relay.decide_with(&msg(PRESSES[1]), SurfaceKind::Uac, 9, 1_000, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "another UAC prompt");
+        assert_eq!(relay.decide_with(&msg(PRESSES[1]), SurfaceKind::Lock, 0, 1_000, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "not for another surface");
+        assert_eq!(relay.decide_with(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 1_000 + CONFIRM_WINDOW_MS, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "window over");
         relay.grant_confirm(SurfaceKind::Lock, 5, 50_000);
         relay.note_surface(SurfaceKind::None, 0);
         relay.note_surface(SurfaceKind::Lock, 5);
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Lock, 5, 2_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "leaving the surface ends it");
-        assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 5, 2_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)));
+        assert_eq!(relay.decide_with(&msg(PRESSES[1]), SurfaceKind::Lock, 5, 2_000, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "leaving the surface ends it");
+        assert_eq!(relay.decide_with(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 5, 2_000, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)));
         relay.grant_confirm(SurfaceKind::Elevated, 77, 60_000);
         assert_eq!(relay.approval(SurfaceKind::None, 0, 3_000), Some(Approval { kind: SurfaceKind::Elevated, instance: 77, confirmed: true }));
         relay.resumed();

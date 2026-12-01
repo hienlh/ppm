@@ -142,13 +142,18 @@ An administrator clears a lockout with `ppm-console-host.exe reopen <direct|rela
 and answers `blocked{reason:"view-only"}` until the viewer sends `control{enabled:true}`. Releases
 (key-up, button-up, `release-all`) always pass, so nothing stays held down.
 
-**Both paths reach the same surfaces; the relay confirms each sensitive action.** The relay clicks and
-types on sign-in, lock, UAC and elevated windows and sends `sas`, like the direct path, but only inside a
-confirmation window (section 3.1). `capped` is always `false`; `needs-direct` stays in the protocol unused.
+**The relay acts with the signed-in user's rights.** Both paths see every surface. On the relay, input
+and `sas` on a **sensitive** surface (`login`, `lock`, `uac`, `secure`, `elevated`) are dropped with
+`blocked{reason:"needs-direct", surface}`; on the normal desktop, a relay click or key that lands on an
+admin window is refused where it is injected and reported as `blocked{reason:"needs-direct",
+surface:"elevated"}`. Releases always pass. `confirm-begin` on the relay is answered
+`blocked{reason:"needs-direct"}` and `caps.confirm` is `false`. Acting on sensitive surfaces is the direct
+path's job: Tailscale, or the service's own address (D19). `capped` is always `false`.
 
-### 3.1 Confirming an action on the relay
+### 3.1 Confirming an action on the relay (not offered)
 
-On the relay (`caps.confirm: true`), input and `sas` on a **sensitive** surface (`login`, `lock`, `uac`,
+Kept in the protocol and in the service, switched off (`caps.confirm: false`): no current service sends
+`confirm-challenge`. When a service offers it (`caps.confirm: true`), input and `sas` on a **sensitive** surface (`login`, `lock`, `uac`,
 `secure`, `elevated`) are dropped with `blocked{reason:"needs-confirm", surface}` unless a confirmation for
 that surface is open. Releases always pass. The direct path never asks.
 
@@ -203,7 +208,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `expiresAt` = Unix ms of the 8-hour cap |
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
-| `blocked{reason, surface}` | `reason` ∈ needs-confirm, view-only, rate-limited, not-desktop, unsupported (needs-direct is reserved, unused) |
+| `blocked{reason, surface}` | `reason` ∈ needs-direct (relay on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
 | `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}` | State actually in force |
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |

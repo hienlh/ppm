@@ -187,31 +187,24 @@ fn the_dev_binary_serves_both_doors() {
     let input = dev.wait("input");
     assert_eq!((input["kind"].as_str(), input["surface"].as_str()), (Some("button"), Some("desktop")));
 
-    // Relay: enroll on http://localhost, then a click on UAC needs a fingerprint first.
+    // Relay: enroll on http://localhost. It acts with the signed-in user's rights: a click on UAC
+    // is refused as the direct path's job, a click on the desktop goes through (guarded).
     let file = std::fs::OpenOptions::new().read(true).write(true).open(&pipe).expect("open the dev relay pipe");
     let mut relay = PipeClient(file);
     let mut rv = Viewer::new(Path::Relay, 2);
-    let mut rauth = Authenticator::new(2);
+    let rauth = Authenticator::new(2);
     let ppm_origin = "http://localhost:8099";
     let rsession = enroll(&mut relay, &mut rv, &rauth, ready["relayCode"].as_str().unwrap(), "localhost", ppm_origin);
-    assert_eq!(rsession["caps"]["confirm"], true);
+    assert_eq!(rsession["caps"]["confirm"], false);
     assert_eq!(next(&mut direct, &mut v, "bye")["reason"], "replaced", "one session at a time");
     dev.command("surface uac");
     relay.send(&rv.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut relay, &mut rv, "control");
     relay.send(&rv.seal(&json!({"t":"input","e":{"k":"pointer","x":0.5,"y":0.5,"button":"left","down":true}}))).unwrap();
-    assert_eq!(next(&mut relay, &mut rv, "blocked")["reason"], "needs-confirm");
-    relay.send(&rv.seal(&json!({"t":"confirm-begin"}))).unwrap();
-    let c = next(&mut relay, &mut rv, "confirm-challenge");
-    assert_eq!(c["surface"], "uac");
-    let sid: [u8; 16] = unb64(rsession["sessionId"].as_str().unwrap()).try_into().unwrap();
-    let nonce: [u8; 32] = unb64(c["nonce"].as_str().unwrap()).try_into().unwrap();
-    let n = c["n"].as_u64().unwrap() as u32;
-    let mut a = rauth.assert_challenge(&confirm_challenge(&rv.th(), &sid, 3, n, &nonce), "localhost", ppm_origin);
-    a["t"] = json!("confirm");
-    a["n"] = json!(n);
-    relay.send(&rv.seal(&a)).unwrap();
-    next(&mut relay, &mut rv, "confirmed");
+    let b = next(&mut relay, &mut rv, "blocked");
+    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-direct"), Some("uac")));
+    dev.command("surface desktop");
+    std::thread::sleep(Duration::from_millis(300));
     relay.send(&rv.seal(&json!({"t":"input","e":{"k":"pointer","x":0.5,"y":0.5,"button":"left","down":true}}))).unwrap();
     // The replaced direct session let go of everything when it ended; skip that release.
     let input = loop {
@@ -220,5 +213,5 @@ fn the_dev_binary_serves_both_doors() {
             break e;
         }
     };
-    assert_eq!((input["kind"].as_str(), input["surface"].as_str()), (Some("button"), Some("uac")));
+    assert_eq!((input["kind"].as_str(), input["surface"].as_str(), input["guarded"].as_bool()), (Some("button"), Some("desktop"), Some(true)));
 }

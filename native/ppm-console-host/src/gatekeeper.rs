@@ -10,7 +10,7 @@ use crate::handshake_checks::{b64, unb64, ResumeTicket};
 use crate::handshake_server::{Handshake, Opened, Outcome, ServiceIdentity, Stores, NONCE_LIFETIME_MS};
 use crate::input_approval::Approval;
 use crate::service_messages::BlockedReason;
-use crate::session_policy::CONFIRM_WINDOW_MS;
+use crate::session_policy::{CONFIRM_WINDOW_MS, RELAY_CONFIRMATIONS};
 use crate::webauthn_verify::verify_assertion;
 use crate::path_lockout::{Gate, Lockouts};
 use crate::sealed_frame::{plain_frame, Opener, Sealer, MAX_PRE_AUTH_FRAME, MAX_VIEWER_FRAME};
@@ -342,6 +342,9 @@ impl Gatekeeper {
         self.random(&mut nonce);
         let mut st = self.lock();
         let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or(BlockedReason::Unsupported)?;
+        if c.policy.path == Path::Relay && !RELAY_CONFIRMATIONS {
+            return Err(BlockedReason::NeedsDirect);
+        }
         let (target, target_instance) = c.policy.confirm_target(surface, instance, refused_target).ok_or(BlockedReason::Unsupported)?;
         c.next_confirm += 1;
         c.pending_confirm = Some(PendingConfirm { n: c.next_confirm, nonce, surface: target, instance: target_instance, at_ms: now_ms });

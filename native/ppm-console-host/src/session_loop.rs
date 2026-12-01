@@ -13,7 +13,7 @@ use crate::protocol;
 use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
 use crate::sealed_frame::{KIND_CONTROL, KIND_VIDEO, MAX_VIEWER_FRAME};
 use crate::service_messages::*;
-use crate::session_policy::Decision;
+use crate::session_policy::{Decision, RELAY_CONFIRMATIONS};
 use crate::surface::SurfaceKind;
 use crate::video_feed::Pending;
 use crate::video_pacer::VideoPacer;
@@ -140,7 +140,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: 0,
-        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct, confirm: path == Path::Relay },
+        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
         quality,
         expires_at: gate.expires_at_ms(g),
         core_version: gate.core_version(),
@@ -176,12 +176,14 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         if v.refused != seen_refused {
             seen_refused = v.refused;
             refused_click = (v.refused_target != 0).then(|| (v.refused_target, v.refused_image.clone(), now));
-            // Input aimed at an admin window from the relay: it needs a confirmation of its own. Told
-            // once per BLOCKED_EVERY_MS, like every other blocked reason.
-            let repeat = last_blocked.is_some_and(|(r, k, t)| r == BlockedReason::NeedsConfirm && k == SurfaceKind::Elevated && now.saturating_sub(t) < BLOCKED_EVERY_MS);
+            // Input aimed at an admin window from the relay: the direct path's job (or, were
+            // confirmations on, one of its own). Told once per BLOCKED_EVERY_MS, like every other
+            // blocked reason.
+            let reason = if RELAY_CONFIRMATIONS { BlockedReason::NeedsConfirm } else { BlockedReason::NeedsDirect };
+            let repeat = last_blocked.is_some_and(|(r, k, t)| r == reason && k == SurfaceKind::Elevated && now.saturating_sub(t) < BLOCKED_EVERY_MS);
             if !repeat {
-                last_blocked = Some((BlockedReason::NeedsConfirm, SurfaceKind::Elevated, now));
-                out.msg(&ServiceMsg::Blocked { reason: BlockedReason::NeedsConfirm, surface: SurfaceKind::Elevated.to_wire() });
+                last_blocked = Some((reason, SurfaceKind::Elevated, now));
+                out.msg(&ServiceMsg::Blocked { reason, surface: SurfaceKind::Elevated.to_wire() });
             }
         }
         if (v.surface, v.instance) != last_kind {

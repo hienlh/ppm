@@ -187,50 +187,35 @@ fn a_session_is_view_only_until_control_is_turned_on() {
     assert_eq!(w.screen.presses(), 2, "with control on, the press reaches the console");
 }
 
-/// Ask for a confirmation and sign it, as a relay viewer does before acting on a sensitive surface.
-fn confirm(link: &mut MemoryLink, v: &mut Viewer, auth: &mut Authenticator, session: &Value) -> Value {
-    link.send(&v.seal(&json!({"t":"confirm-begin"}))).unwrap();
-    let c = next(link, v, "confirm-challenge");
-    let byte = match c["surface"].as_str().unwrap() { "login" => 1, "lock" => 2, "uac" => 3, "elevated" => 5, "secure" => 6, other => panic!("{other}") };
-    let sid: [u8; 16] = unb64(session["sessionId"].as_str().unwrap()).try_into().unwrap();
-    let nonce: [u8; 32] = unb64(c["nonce"].as_str().unwrap()).try_into().unwrap();
-    let n = c["n"].as_u64().unwrap() as u32;
-    let mut a = auth.assert_challenge(&confirm_challenge(&v.th(), &sid, byte, n, &nonce), RELAY_RP, RELAY_ORIGIN);
-    a["t"] = json!("confirm");
-    a["n"] = json!(n);
-    link.send(&v.seal(&a)).unwrap();
-    next(link, v, "confirmed")
-}
-
+/// The relay acts with the signed-in user's rights (security design D18.4): it sees every surface,
+/// and input or Ctrl+Alt+Del on sign-in, lock, UAC and elevated windows is the direct path's job.
 #[test]
-fn the_relay_clicks_uac_only_within_a_fresh_confirmation() {
+fn the_relay_sees_uac_and_elevated_windows_but_never_acts_on_them() {
     let w = World::new(SurfaceKind::Uac);
-    let mut auth = Authenticator::new(2);
+    let auth = Authenticator::new(2);
     let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 2, &auth);
-    assert_eq!((session["capped"].as_bool(), session["caps"]["confirm"].as_bool()), (Some(false), Some(true)));
+    assert_eq!((session["capped"].as_bool(), session["caps"]["confirm"].as_bool()), (Some(false), Some(false)));
+    let (codec, flags, _, _) = next_video(&mut link, &mut v);
+    assert_eq!((codec, flags & 0x01), (2, 0x01), "the UAC prompt is seen");
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut link, &mut v, "control");
     link.send(&v.seal(&press())).unwrap();
-    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "needs-confirm");
-    assert_eq!(w.screen.presses(), 0);
-    let ok = confirm(&mut link, &mut v, &mut auth, &session);
-    assert_eq!(ok["surface"], "uac");
-    link.send(&v.seal(&press())).unwrap();
-    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
-    next(&mut link, &mut v, "pong");
-    assert_eq!(w.screen.presses(), 1, "inside the window the UAC prompt is clicked");
-    // The console moves on to an elevated window: that needs its own confirmation.
+    let b = next(&mut link, &mut v, "blocked");
+    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-direct"), Some("uac")));
+    // (confirm-begin here would be refused with the same reason on the same surface, which the
+    // session does not repeat within 2 s; the admin-window test below checks it.)
     *w.screen.surface.lock().unwrap() = SurfaceKind::Elevated;
     std::thread::sleep(Duration::from_millis(60));
     link.send(&v.seal(&press())).unwrap();
     let b = next(&mut link, &mut v, "blocked");
-    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-confirm"), Some("elevated")));
-    assert_eq!(confirm(&mut link, &mut v, &mut auth, &session)["surface"], "elevated");
-    link.send(&v.seal(&press())).unwrap();
-    link.send(&v.seal(&json!({"t":"ping","n":2}))).unwrap();
+    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-direct"), Some("elevated")));
+    *w.screen.surface.lock().unwrap() = SurfaceKind::Lock;
+    std::thread::sleep(Duration::from_millis(60));
+    link.send(&v.seal(&json!({"t":"sas"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "needs-direct", "Ctrl+Alt+Del too");
+    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
     next(&mut link, &mut v, "pong");
-    assert_eq!(w.screen.presses(), 2);
-    assert_eq!(*w.screen.guarded.lock().unwrap(), vec![false, false], "inside a confirmation the click is not guarded");
+    assert_eq!(w.screen.presses(), 0, "nothing reached the console");
 }
 
 #[test]
@@ -253,48 +238,36 @@ fn relay_input_on_the_normal_desktop_goes_guarded_and_direct_input_does_not() {
     assert_eq!(*w2.screen.guarded.lock().unwrap(), vec![false]);
 }
 
+/// On the normal desktop, the worker refuses a relay click that lands on an admin window; the
+/// viewer is told it is the direct path's job, and nothing opens it to the relay.
 #[test]
-fn on_the_normal_desktop_the_relay_confirms_elevated_and_then_stops_guarding() {
+fn a_relay_click_refused_on_an_admin_window_is_the_direct_paths_job() {
     let w = World::new(SurfaceKind::None);
-    let mut auth = Authenticator::new(14);
-    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 14, &auth);
+    let (mut link, mut v, _session, _svc) = enroll(&w, Path::Relay, None, 14, &Authenticator::new(14));
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut link, &mut v, "control");
-    // A click on a covered admin window (process 4242) was refused: the viewer confirms, and the
-    // surface it gets is elevated even though the desktop shows.
-    link.send(&v.seal(&json!({"t":"confirm-begin"}))).unwrap();
-    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "unsupported", "nothing was refused yet, nothing to confirm");
     *w.screen.refused_target.lock().unwrap() = 4242;
     *w.screen.refused.lock().unwrap() += 1;
-    assert_eq!(next(&mut link, &mut v, "blocked")["surface"], "elevated", "the refused click is told");
-    let ok = confirm(&mut link, &mut v, &mut auth, &session);
-    assert_eq!(ok["surface"], "elevated");
-    link.send(&v.seal(&press())).unwrap();
-    *w.screen.instance.lock().unwrap() = 4242;
-    *w.screen.surface.lock().unwrap() = SurfaceKind::Elevated;
-    std::thread::sleep(Duration::from_millis(60));
-    link.send(&v.seal(&press())).unwrap();
-    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
-    next(&mut link, &mut v, "pong");
-    assert_eq!(*w.screen.guarded.lock().unwrap(), vec![false, false], "inside the confirmation, on and off the admin window");
+    let b = next(&mut link, &mut v, "blocked");
+    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-direct"), Some("elevated")));
+    link.send(&v.seal(&json!({"t":"confirm-begin"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "needs-direct");
 }
 
+/// A `confirm` the service never asked for (there is nothing to confirm on the relay now) is a
+/// forged or broken viewer: the session ends as a failed sign-in.
 #[test]
-fn a_forged_confirmation_ends_the_relay_session() {
+fn a_confirmation_nobody_asked_for_ends_the_relay_session() {
     let w = World::new(SurfaceKind::Lock);
     let mut auth = Authenticator::new(10);
     let (mut link, mut v, _session, svc) = enroll(&w, Path::Relay, None, 10, &auth);
-    link.send(&v.seal(&json!({"t":"confirm-begin"}))).unwrap();
-    let c = next(&mut link, &mut v, "confirm-challenge");
-    // Signed over the plain auth challenge instead of the confirmation challenge.
     let mut a = auth.assert(&v.th(), RELAY_RP, RELAY_ORIGIN);
     a["t"] = json!("confirm");
-    a["n"] = c["n"].clone();
+    a["n"] = json!(1);
     link.send(&v.seal(&a)).unwrap();
     assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
     assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
 }
-
 #[test]
 fn the_direct_port_needs_no_confirmation() {
     let w = World::new(SurfaceKind::Uac);
