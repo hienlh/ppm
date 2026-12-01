@@ -539,10 +539,11 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let (device_tx,mut device_rx)=mpsc::channel(16);
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
-    let _registration=assistant.then(||{
+    // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
+    let _registration={
         server.devices.connect(&server.chats.assistant_canonical(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
         DeviceRegistration(server.clone(),session.clone(),socket_id)
-    });
+    };
     let mut offered=std::collections::HashSet::<String>::new();
     let mut rx = h.events.subscribe();
     let initial = h.state.lock().unwrap().clone();
@@ -555,10 +556,10 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
     }
     loop {
         tokio::select! {
-            Some(frame)=device_rx.recv(),if assistant=>{
+            Some(frame)=device_rx.recv()=>{
                 if let Ok(value)=serde_json::from_str::<Value>(&frame){
                     if let Some(id)=value["requestId"].as_str(){
-                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id));
+                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id)||device_broker::tab_open_broker().owns(id));
                         offered.insert(id.to_owned());
                     }
                 }
@@ -576,8 +577,18 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_deviceSocket");if assistant && !non_viewer{obj.insert("_deviceSocket".into(),json!(socket_id));}}
-                    if v["type"]=="tab_open_result"{let _=h.tab_results.send(v);continue;}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_deviceSocket");if !non_viewer{obj.insert("_deviceSocket".into(),json!(socket_id));}}
+                    if v["type"]=="tab_open_result"{
+                        // A tab tool's answer settles its call only from the socket the request was offered to.
+                        if !non_viewer{
+                            if let Some(result)=crate::tab_tools::parse_tab_open_result(&v){
+                                if result["requestId"].as_str().is_some_and(|id|offered.remove(id)){
+                                    device_broker::tab_open_broker().settle(&session,&result);
+                                }
+                            }
+                        }
+                        let _=h.tab_results.send(v);continue;
+                    }
                     if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
@@ -677,7 +688,8 @@ impl Turn {
     }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
-        if self.project=="__assistant__"{
+        {
+            // The device that typed the message is where the Assistant's screen tools and any chat's tab tools open things.
             let canonical=self.server.chats.assistant_canonical(&self.id);
             self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
         }
@@ -848,7 +860,7 @@ impl Turn {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on,design,binding,sessions_on)=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on,design,binding,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -863,7 +875,7 @@ impl Turn {
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let sessions_on=crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound);
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on))
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on,crate::tab_tools::any_on(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -931,6 +943,8 @@ impl Turn {
         let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--allowedTools","mcp__ppm-design__design_check","--append-system-prompt",&access.instructions]);}
         if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
+        let tab_access=if tabs_on && !restricted && !design && binding.is_null(){Some(crate::tab_tools::Access::new(&self.server,&self.id)?)}else{None};
+        if let Some(access)=&tab_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
@@ -1525,13 +1539,13 @@ impl Turn {
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut CommandInbox)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,thread,design,extension,sessions_on)=api::db(self.server.clone(),move|db|{
+        let (mode,thread,design,extension,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__'))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::any_enabled(&ai)))
+            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::any_enabled(&ai),crate::tab_tools::any_on(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
@@ -1555,13 +1569,15 @@ impl Turn {
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
+        let tab_access=if tabs_on && !design && !extension && self.project!="__assistant__"{Some(crate::tab_tools::Access::new(&self.server,&self.id)?)}else{None};
+        if let Some(access)=&tab_access{params["config"]["mcp_servers.ppm_tabs"]=access.thread_config();}
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
         let home=account.as_ref().map(|(_,home)|home.clone());
         if let (Some(dir),Some(id))=(&home,&thread){
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
         }
-        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
+        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
@@ -1620,7 +1636,7 @@ impl Turn {
                             let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
                             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
                             rpc.close().await;
-                            rpc=crate::codex::Client::open_scoped(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
+                            rpc=crate::codex::Client::open_scoped(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
                             account=Some((next,dir));
                             pending.clear();steer_calls.clear();
                             params["threadId"]=json!(canonical);

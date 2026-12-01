@@ -28,7 +28,6 @@ pub mod settings_mcp;
 pub mod settings_store;
 pub mod system_info;
 pub mod system_procs;
-pub mod tab_tools;
 pub mod tags;
 pub mod turns;
 pub mod turn_usage;
