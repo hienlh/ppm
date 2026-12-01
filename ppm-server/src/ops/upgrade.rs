@@ -266,6 +266,52 @@ fn remove_path_any(path: &Path) {
     let _ = remove_path_any_checked(path);
 }
 
+fn cleanup_stale_stage_dirs(dir: &Path, keep: Option<&Path>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if keep.is_some_and(|k| k == path) {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".ppm-upgrade-stage-"))
+            {
+                remove_path_any(&path);
+            }
+        }
+    }
+}
+
+/// Create a same-volume backup of `live` at `backup` WITHOUT moving or removing `live`.
+/// Uses a hardlink so the existing executable remains live at `live` until a single atomic
+/// rename-over; falls back to copying bytes + permissions if hardlinks are unsupported.
+fn backup_live_file(live: &Path, backup: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(live) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed to inspect {}: {e}", live.display())),
+    };
+    if !meta.is_file() {
+        return Err(format!(
+            "live target is not a regular file: {}",
+            live.display()
+        ));
+    }
+    if fs::hard_link(live, backup).is_ok() {
+        return Ok(true);
+    }
+    fs::copy(live, backup).map_err(|e| format!("failed to back up {}: {e}", live.display()))?;
+    fs::set_permissions(backup, meta.permissions()).map_err(|e| {
+        format!(
+            "failed to preserve backup permissions for {}: {e}",
+            live.display()
+        )
+    })?;
+    Ok(true)
+}
+
 fn stage_executable(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -393,6 +439,15 @@ where
 
     let staged_web = web_stage_root.join("web");
     copy_dir_staged(&payload_root.join("web"), &staged_web)?;
+    let staged_index = staged_web.join("index.html");
+    let index_meta = fs::symlink_metadata(&staged_index)
+        .map_err(|_| "incomplete extract: web/index.html missing from payload".to_string())?;
+    if !index_meta.is_file() {
+        return Err("payload web/index.html must be a regular file".into());
+    }
+    if index_meta.len() == 0 {
+        return Err("payload web/index.html is empty".into());
+    }
 
     let src_walk = payload_root.join("ppm-walk");
     let staged_walk = bin_stage_dir.join("ppm-walk");
@@ -414,13 +469,11 @@ where
         remove_path_any_checked(&old_walk)?;
     }
     remove_path_any_checked(&old_bin)?;
-    on_step("stage")?;
 
     let mut had_web = false;
     let mut web_moved_in = false;
     let mut had_walk = false;
     let mut walk_moved_in = false;
-    let mut had_bin = false;
     let mut bin_moved_in = false;
 
     let rollback = |had_web: bool,
@@ -429,24 +482,27 @@ where
                     walk_moved_in: bool,
                     had_bin: bool,
                     bin_moved_in: bool| {
-        if bin_moved_in && fs::rename(exec_path, &staged_binary).is_err() {
-            remove_path_any(exec_path);
+        if bin_moved_in {
+            if had_bin && fs::symlink_metadata(&old_bin).is_ok() {
+                // Single atomic rename-over restores original inode with zero absent window.
+                let _ = fs::rename(&old_bin, exec_path);
+            } else {
+                remove_path_any(exec_path);
+            }
+        } else if had_bin {
+            remove_path_any(&old_bin);
         }
-        if had_bin
-            && fs::symlink_metadata(&old_bin).is_ok()
-            && fs::symlink_metadata(exec_path).is_err()
-        {
-            let _ = fs::rename(&old_bin, exec_path);
+
+        if walk_moved_in {
+            if had_walk && fs::symlink_metadata(&old_walk).is_ok() {
+                let _ = fs::rename(&old_walk, &walk_path);
+            } else {
+                remove_path_any(&walk_path);
+            }
+        } else if had_walk {
+            remove_path_any(&old_walk);
         }
-        if walk_moved_in && fs::rename(&walk_path, &staged_walk).is_err() {
-            remove_path_any(&walk_path);
-        }
-        if had_walk
-            && fs::symlink_metadata(&old_walk).is_ok()
-            && fs::symlink_metadata(&walk_path).is_err()
-        {
-            let _ = fs::rename(&old_walk, &walk_path);
-        }
+
         if web_moved_in && fs::rename(web_dir, &staged_web).is_err() {
             remove_path_any(web_dir);
         }
@@ -458,9 +514,51 @@ where
         }
     };
 
+    // Create same-volume hardlink backups of live executables while keeping both at their live
+    // paths; process death before atomic rename-over leaves the existing executable intact.
+    let had_bin = backup_live_file(exec_path, &old_bin)?;
+    if has_new_walk {
+        match backup_live_file(&walk_path, &old_walk) {
+            Ok(existed) => had_walk = existed,
+            Err(e) => {
+                rollback(
+                    had_web,
+                    web_moved_in,
+                    had_walk,
+                    walk_moved_in,
+                    had_bin,
+                    bin_moved_in,
+                );
+                return Err(e);
+            }
+        }
+    }
+
+    if let Err(e) = on_step("stage") {
+        rollback(
+            had_web,
+            web_moved_in,
+            had_walk,
+            walk_moved_in,
+            had_bin,
+            bin_moved_in,
+        );
+        return Err(e);
+    }
+
     // 2. Swap web/, keeping old_web backup until commit.
     if fs::symlink_metadata(web_dir).is_ok() {
-        fs::rename(web_dir, &old_web).map_err(|e| format!("failed to back up web/: {e}"))?;
+        if let Err(e) = fs::rename(web_dir, &old_web) {
+            rollback(
+                had_web,
+                web_moved_in,
+                had_walk,
+                walk_moved_in,
+                had_bin,
+                bin_moved_in,
+            );
+            return Err(format!("failed to back up web/: {e}"));
+        }
         had_web = true;
     }
     if let Err(e) = on_step("web").and_then(|()| {
@@ -478,22 +576,8 @@ where
     }
     web_moved_in = true;
 
-    // 3. Swap optional ppm-walk, keeping old_walk backup until commit (never swallow errors).
+    // 3. Atomically rename-over optional ppm-walk (never swallow errors; old_walk retains original).
     if has_new_walk {
-        if fs::symlink_metadata(&walk_path).is_ok() {
-            if let Err(e) = fs::rename(&walk_path, &old_walk) {
-                rollback(
-                    had_web,
-                    web_moved_in,
-                    had_walk,
-                    walk_moved_in,
-                    had_bin,
-                    bin_moved_in,
-                );
-                return Err(format!("failed to back up ppm-walk: {e}"));
-            }
-            had_walk = true;
-        }
         if let Err(e) = on_step("walk").and_then(|()| {
             fs::rename(&staged_walk, &walk_path)
                 .map_err(|e| format!("failed to replace ppm-walk: {e}"))
@@ -511,21 +595,7 @@ where
         walk_moved_in = true;
     }
 
-    // 4. Swap main binary, keeping old_bin backup until commit.
-    if fs::symlink_metadata(exec_path).is_ok() {
-        if let Err(e) = fs::rename(exec_path, &old_bin) {
-            rollback(
-                had_web,
-                web_moved_in,
-                had_walk,
-                walk_moved_in,
-                had_bin,
-                bin_moved_in,
-            );
-            return Err(format!("failed to back up binary: {e}"));
-        }
-        had_bin = true;
-    }
+    // 4. Atomically rename-over main binary in a single syscall; exec_path stays live throughout.
     if let Err(e) = on_step("binary").and_then(|()| {
         fs::rename(&staged_binary, exec_path)
             .map_err(|e| format!("failed to replace binary: {e}"))
@@ -554,12 +624,16 @@ where
         return Err(e);
     }
 
-    // 5. Commit succeeded: remove retained backups.
+    // 5. Commit succeeded: remove retained backups and any stale stage dirs from prior crashes.
     remove_path_any(&old_bin);
     if has_new_walk {
         remove_path_any(&old_walk);
     }
     remove_path_any(&old_web);
+    cleanup_stale_stage_dirs(bin_dir, Some(&bin_stage_dir));
+    if web_parent != bin_dir {
+        cleanup_stale_stage_dirs(web_parent, Some(&web_stage_root));
+    }
     Ok(())
 }
 
@@ -979,20 +1053,146 @@ mod tests {
     }
 
     #[test]
+    fn swap_preserves_live_executable_across_interruption_at_binary_boundary_and_retries() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let live_bin = dir.path().join("ppm-server");
+        let live_walk = dir.path().join("ppm-walk");
+        let live_web = dir.path().join("web");
+        let old_bin = PathBuf::from(format!("{}{OLD_SUFFIX}", live_bin.display()));
+
+        fs::write(&live_bin, b"#!/bin/sh\necho orig-bin-v1\n").unwrap();
+        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o750)).unwrap();
+        let orig_bin_ino = fs::metadata(&live_bin).unwrap().ino();
+
+        fs::write(&live_walk, b"orig-walk-v1").unwrap();
+        fs::set_permissions(&live_walk, fs::Permissions::from_mode(0o751)).unwrap();
+
+        fs::create_dir_all(&live_web).unwrap();
+        fs::write(live_web.join("index.html"), b"<html>orig-v1</html>").unwrap();
+        fs::set_permissions(
+            live_web.join("index.html"),
+            fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+
+        let payload = dir.path().join("payload");
+        fs::create_dir_all(payload.join("web")).unwrap();
+        fs::write(payload.join("ppm"), b"#!/bin/sh\necho new-bin-v2\n").unwrap();
+        fs::write(payload.join("ppm-walk"), b"new-walk-v2").unwrap();
+        fs::write(payload.join("web/index.html"), b"<html>new-v2</html>").unwrap();
+
+        // 1. Abrupt interruption (simulated process death — rollback never runs) right before
+        //    the single atomic rename-over of the main executable.
+        let crashed_before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = swap_binary_and_web_with(&payload, &live_bin, &live_web, |step| {
+                if step == "binary" {
+                    // Existing executable must remain live at its startup path and share inode with backup hardlink.
+                    assert!(live_bin.exists());
+                    assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho orig-bin-v1\n");
+                    assert_eq!(fs::metadata(&live_bin).unwrap().ino(), orig_bin_ino);
+                    assert_eq!(
+                        fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
+                        0o750
+                    );
+                    assert!(old_bin.exists());
+                    assert_eq!(fs::metadata(&old_bin).unwrap().ino(), orig_bin_ino);
+                    panic!("simulated process death at binary boundary");
+                }
+                Ok(())
+            });
+        }));
+        assert!(crashed_before.is_err());
+
+        // Even with zero in-process rollback, the live executable is intact at the supervisor path.
+        assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho orig-bin-v1\n");
+        assert_eq!(fs::metadata(&live_bin).unwrap().ino(), orig_bin_ino);
+        assert_eq!(
+            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+
+        // A stale leftover stage dir from a hard crash (SIGKILL) is also cleaned on retry.
+        let stale_stage = dir.path().join(".ppm-upgrade-stage-deadbeef");
+        fs::create_dir_all(&stale_stage).unwrap();
+        fs::write(stale_stage.join("leftover"), b"stale").unwrap();
+
+        // Retry after interruption completes cleanly and cleans all backups + stale stage dirs.
+        swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
+        assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v2\n");
+        assert_eq!(
+            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read(&live_walk).unwrap(), b"new-walk-v2");
+        assert_eq!(
+            fs::metadata(&live_walk).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read(live_web.join("index.html")).unwrap(),
+            b"<html>new-v2</html>"
+        );
+        for entry in fs::read_dir(dir.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(OLD_SUFFIX) && !name.starts_with(".ppm-upgrade-stage-"),
+                "unexpected leftover after retry: {name}"
+            );
+        }
+
+        // 2. Abrupt interruption right AFTER atomic rename-over (before backup cleanup): live path
+        //    already holds the complete new executable, never absent.
+        let payload_v3 = dir.path().join("payload-v3");
+        fs::create_dir_all(payload_v3.join("web")).unwrap();
+        fs::write(payload_v3.join("ppm"), b"#!/bin/sh\necho new-bin-v3\n").unwrap();
+        fs::write(payload_v3.join("ppm-walk"), b"new-walk-v3").unwrap();
+        fs::write(payload_v3.join("web/index.html"), b"<html>new-v3</html>").unwrap();
+
+        let v2_ino = fs::metadata(&live_bin).unwrap().ino();
+        let crashed_after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = swap_binary_and_web_with(&payload_v3, &live_bin, &live_web, |step| {
+                if step == "commit" {
+                    assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v3\n");
+                    assert_eq!(
+                        fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
+                        0o755
+                    );
+                    assert_eq!(fs::metadata(&old_bin).unwrap().ino(), v2_ino);
+                    panic!("simulated process death after atomic rename");
+                }
+                Ok(())
+            });
+        }));
+        assert!(crashed_after.is_err());
+        assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v3\n");
+        assert_eq!(
+            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        swap_binary_and_web(&payload_v3, &live_bin, &live_web).unwrap();
+        assert!(!old_bin.exists());
+    }
+
+    #[test]
     fn swap_rejects_invalid_payload_before_touching_live_files() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
         let dir = tempfile::tempdir().unwrap();
         let live_bin = dir.path().join("ppm-server");
         let live_web = dir.path().join("web");
         fs::write(&live_bin, b"orig-bin").unwrap();
         fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o750)).unwrap();
+        let orig_bin_ino = fs::metadata(&live_bin).unwrap().ino();
         fs::create_dir_all(&live_web).unwrap();
         fs::write(live_web.join("index.html"), b"orig-web").unwrap();
+        let orig_web_ino = fs::metadata(&live_web).unwrap().ino();
 
         // 1. ppm-walk is a directory instead of regular file.
         let bad_walk_dir = dir.path().join("p-walk-dir");
         fs::create_dir_all(bad_walk_dir.join("web")).unwrap();
+        fs::write(bad_walk_dir.join("web/index.html"), b"<html>ok</html>").unwrap();
         fs::create_dir_all(bad_walk_dir.join("ppm-walk")).unwrap();
         fs::write(bad_walk_dir.join("ppm"), b"new-bin").unwrap();
         assert!(swap_binary_and_web(&bad_walk_dir, &live_bin, &live_web)
@@ -1002,6 +1202,7 @@ mod tests {
         // 2. ppm-walk is a symlink.
         let bad_walk_link = dir.path().join("p-walk-link");
         fs::create_dir_all(bad_walk_link.join("web")).unwrap();
+        fs::write(bad_walk_link.join("web/index.html"), b"<html>ok</html>").unwrap();
         fs::write(bad_walk_link.join("ppm"), b"new-bin").unwrap();
         symlink(&live_bin, bad_walk_link.join("ppm-walk")).unwrap();
         assert!(swap_binary_and_web(&bad_walk_link, &live_bin, &live_web)
@@ -1011,6 +1212,7 @@ mod tests {
         // 3. web contains a symlink.
         let bad_web_link = dir.path().join("p-web-link");
         fs::create_dir_all(bad_web_link.join("web")).unwrap();
+        fs::write(bad_web_link.join("web/index.html"), b"<html>ok</html>").unwrap();
         fs::write(bad_web_link.join("ppm"), b"new-bin").unwrap();
         symlink(&live_bin, bad_web_link.join("web/leak")).unwrap();
         assert!(swap_binary_and_web(&bad_web_link, &live_bin, &live_web)
@@ -1020,17 +1222,54 @@ mod tests {
         // 4. empty binary.
         let bad_empty = dir.path().join("p-empty-bin");
         fs::create_dir_all(bad_empty.join("web")).unwrap();
+        fs::write(bad_empty.join("web/index.html"), b"<html>ok</html>").unwrap();
         fs::write(bad_empty.join("ppm"), b"").unwrap();
         assert!(swap_binary_and_web(&bad_empty, &live_bin, &live_web)
             .unwrap_err()
             .contains("is empty"));
 
+        // 5. empty web directory (missing web/index.html).
+        let bad_empty_web = dir.path().join("p-empty-web");
+        fs::create_dir_all(bad_empty_web.join("web")).unwrap();
+        fs::write(bad_empty_web.join("ppm"), b"new-bin").unwrap();
+        assert!(swap_binary_and_web(&bad_empty_web, &live_bin, &live_web)
+            .unwrap_err()
+            .contains("web/index.html missing"));
+
+        // 6. web/index.html is a directory instead of a regular file.
+        let bad_index_dir = dir.path().join("p-index-dir");
+        fs::create_dir_all(bad_index_dir.join("web/index.html")).unwrap();
+        fs::write(bad_index_dir.join("ppm"), b"new-bin").unwrap();
+        assert!(swap_binary_and_web(&bad_index_dir, &live_bin, &live_web)
+            .unwrap_err()
+            .contains("web/index.html must be a regular file"));
+
+        // 7. web/index.html is empty (0 bytes).
+        let bad_index_empty = dir.path().join("p-index-empty");
+        fs::create_dir_all(bad_index_empty.join("web")).unwrap();
+        fs::write(bad_index_empty.join("web/index.html"), b"").unwrap();
+        fs::write(bad_index_empty.join("ppm"), b"new-bin").unwrap();
+        assert!(swap_binary_and_web(&bad_index_empty, &live_bin, &live_web)
+            .unwrap_err()
+            .contains("web/index.html is empty"));
+
+        // 8. web/index.html is a symlink.
+        let bad_index_link = dir.path().join("p-index-link");
+        fs::create_dir_all(bad_index_link.join("web")).unwrap();
+        fs::write(bad_index_link.join("ppm"), b"new-bin").unwrap();
+        symlink(&live_bin, bad_index_link.join("web/index.html")).unwrap();
+        assert!(swap_binary_and_web(&bad_index_link, &live_bin, &live_web)
+            .unwrap_err()
+            .contains("must not contain symlinks"));
+
         assert_eq!(fs::read(&live_bin).unwrap(), b"orig-bin");
+        assert_eq!(fs::metadata(&live_bin).unwrap().ino(), orig_bin_ino);
         assert_eq!(
             fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
             0o750
         );
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"orig-web");
+        assert_eq!(fs::metadata(&live_web).unwrap().ino(), orig_web_ino);
     }
 
     #[test]

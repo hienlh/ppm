@@ -112,7 +112,7 @@ check("bad SHA256SUMS returns 500 checksum mismatch and leaves binary untouched"
   badSum);
 
 // 3. Invalid payload (ppm-walk is a directory) refuses during staging before touching live files
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: true, ghPayloadVersion: "0.26.100" });
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: true, ghEmptyWebDir: false, ghPayloadVersion: "0.26.100" });
 const badPayload = await call("rs", "/api/upgrade/apply", "POST", {});
 check("invalid payload ppm-walk dir returns 500 and preserves original files, modes, and no leftovers",
   badPayload.status === 500
@@ -124,8 +124,21 @@ check("invalid payload ppm-walk dir returns 500 and preserves original files, mo
     && !hasLeftovers(),
   badPayload);
 
-// 4. Valid release retry after failed attempt, no supervisorPid -> swaps staged binary + web + ppm-walk, restart=false
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghPayloadVersion: "0.26.100" });
+// 3b. Empty web/ directory (missing web/index.html) refuses during staging before retiring live web tree
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghEmptyWebDir: true, ghPayloadVersion: "0.26.100" });
+const emptyWeb = await call("rs", "/api/upgrade/apply", "POST", {});
+check("empty web dir (missing web/index.html) returns 500 and preserves original web, binary, and modes",
+  emptyWeb.status === 500
+    && typeof emptyWeb.body.error === "string" && emptyWeb.body.error.includes("web/index.html missing")
+    && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
+    && (statSync(stageBin).mode & 0o777) === origBinMode
+    && readFileSync(stageWeb, "utf8") === origWeb
+    && !existsSync(stageWalk)
+    && !hasLeftovers(),
+  emptyWeb);
+
+// 4. Valid release retry after failed attempts, no supervisorPid -> swaps staged binary + web + ppm-walk, restart=false
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghEmptyWebDir: false, ghPayloadVersion: "0.26.100" });
 writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ availableVersion: "0.26.100" }));
 const noSup = await call("rs", "/api/upgrade/apply", "POST", {});
 check("valid binary upgrade without supervisorPid swaps staged files (0755) and returns restart=false",
