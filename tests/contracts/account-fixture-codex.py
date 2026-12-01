@@ -20,6 +20,7 @@ def complete():
     auth.write_text(json.dumps({"fixture":"chatgpt"}))
     send({"method":"account/login/completed","params":{"success":True}})
 server = None
+steer_turn = None
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -48,8 +49,17 @@ for line in sys.stdin:
         turn=str(uuid.uuid4())
         label=json.loads(auth.read_text()).get("fixture","") if auth.is_file() else ""
         label={"fixture-next":"next","fixture-full":"full","fixture-room":"room","fixture-reset":"reset"}.get(label,"unbound")
-        send({"id":request["id"],"result":{"turn":{"id":turn,"status":"inProgress","items":[]}}})
         prompt=json.dumps(params.get("input",[]))
+        # A refusal returned by turn/start itself rather than as an error notification.
+        if "fixture-codex-switch-start" in prompt and label!="next":
+            send({"id":request["id"],"error":{"code":-32000,"message":"You have hit your usage limit. Try again in 3 minutes"}})
+            continue
+        send({"id":request["id"],"result":{"turn":{"id":turn,"status":"inProgress","items":[]}}})
+        # The turn waits for a follow-up steered into it; room then refuses, next answers it.
+        if "fixture-codex-switch-steer" in prompt:
+            send({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress","items":[]}}})
+            steer_turn={"thread":thread,"turn":turn,"label":label}
+            continue
         # Only the "next" account gets through a switch scenario.
         switch=next((kind for kind in ("auth","limit") if "fixture-codex-switch-"+kind in prompt),None)
         if "fixture-codex-auth" in prompt or "fixture-codex-limit" in prompt or (switch and label!="next"):
@@ -59,6 +69,19 @@ for line in sys.stdin:
             send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":error,"items":[]}}})
             continue
         for event,fields in [("turn/started",{"turn":{"id":turn,"status":"inProgress","items":[]}}),("item/agentMessage/delta",{"delta":label,"itemId":"answer","turnId":turn}),("turn/completed",{"turn":{"id":turn,"status":"completed","items":[],"error":None}})]:
+            send({"method":event,"params":{"threadId":thread,**fields}})
+        continue
+    elif method=="turn/steer" and steer_turn:
+        send({"id":request["id"],"result":{"turnId":steer_turn["turn"]}})
+        thread,turn,label=steer_turn["thread"],steer_turn["turn"],steer_turn["label"]
+        steer_turn=None
+        if label!="next":
+            error={"message":"You have hit your usage limit. Try again in 3 minutes"}
+            send({"method":"error","params":{"threadId":thread,"turnId":turn,"willRetry":False,"error":error}})
+            send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":error,"items":[]}}})
+            continue
+        steered="steered" if "steer-followup" in json.dumps(params.get("input",[])) else "unknown"
+        for event,fields in [("item/agentMessage/delta",{"delta":label+"-"+steered,"itemId":"answer","turnId":turn}),("turn/completed",{"turn":{"id":turn,"status":"completed","items":[],"error":None}})]:
             send({"method":event,"params":{"threadId":thread,**fields}})
         continue
     elif method == "account/login/start":
