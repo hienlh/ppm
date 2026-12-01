@@ -87,11 +87,14 @@ fn my_stmt_error(e: &mysql_async::Error) -> StmtError {
 pub(crate) enum Stopper {
     Pg(Canceller, Arc<AtomicBool>),
     My(Cfg, u32, Arc<AtomicBool>),
+    /// A SQLite statement runs on this thread and cannot be interrupted: a Stop lands between two.
+    Sqlite,
 }
 impl Stopper {
     /// Only a statement that is running is stopped: a cancel that arrives between two would land in the next.
     pub(crate) async fn cancel(&self) {
         match self {
+            Stopper::Sqlite => {}
             Stopper::Pg(c, running) => {
                 if running.load(Ordering::SeqCst) {
                     c.cancel().await;
@@ -112,6 +115,7 @@ impl Stopper {
 enum Inner {
     Pg { client: tokio_postgres::Client, notices: Notices, cancel: Canceller, tx: TxState },
     My { conn: mysql_async::Conn, cfg: Cfg, select_limit: u64 },
+    Sqlite { db: rusqlite::Connection, cap: Option<usize> },
 }
 
 pub(crate) struct QuerySession {
@@ -336,8 +340,21 @@ impl QuerySession {
         }
     }
 
+    /// A saved or file SQLite connection: a handle of its own, closed with the run.
+    pub(crate) fn open_sqlite(mut db: rusqlite::Connection, readonly: bool, cap: Option<usize>) -> Result<Self, rusqlite::Error> {
+        if !readonly {
+            db.execute_batch("PRAGMA foreign_keys = ON")?;
+        }
+        db.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| match ctx.action {
+            rusqlite::hooks::AuthAction::Attach { .. } | rusqlite::hooks::AuthAction::Detach { .. } => rusqlite::hooks::Authorization::Deny,
+            _ => rusqlite::hooks::Authorization::Allow,
+        }))?;
+        Ok(Self { inner: Inner::Sqlite { db, cap }, readonly, running: Arc::new(AtomicBool::new(false)), split: LexOptions::default() })
+    }
+
     pub(crate) fn dialect(&self) -> Dialect {
         match self.inner {
+            Inner::Sqlite { .. } => Dialect::Sqlite,
             Inner::Pg { .. } => Dialect::Postgres,
             Inner::My { .. } => Dialect::Mysql,
         }
@@ -347,6 +364,7 @@ impl QuerySession {
         match &self.inner {
             Inner::Pg { cancel, .. } => Stopper::Pg(cancel.clone(), self.running.clone()),
             Inner::My { conn, cfg, .. } => Stopper::My(cfg.clone(), conn.id(), self.running.clone()),
+            Inner::Sqlite { .. } => Stopper::Sqlite,
         }
     }
 
@@ -363,6 +381,7 @@ impl QuerySession {
                 out
             }
             Inner::My { conn, select_limit, .. } => my_statement(conn, select_limit, self.readonly, text, max_rows, self.split).await,
+            Inner::Sqlite { db, cap } => tokio::task::block_in_place(|| super::sqlite_run::run_statement(db, text, max_rows, *cap)),
         };
         self.running.store(false, Ordering::SeqCst);
         out
@@ -372,6 +391,7 @@ impl QuerySession {
         match &mut self.inner {
             Inner::Pg { .. } => Ok(true),
             Inner::My {conn,..} => my_transaction_open(conn).await.map_err(|e|e.to_string()),
+            Inner::Sqlite { db, .. } => Ok(!db.is_autocommit()),
         }
     }
 
@@ -386,6 +406,12 @@ impl QuerySession {
                     return false;
                 }
                 !notices.lock().map(|n| n.iter().any(|x| x.code == "25P01")).unwrap_or(false)
+            }
+            Inner::Sqlite { db, .. } => {
+                if db.is_autocommit() {
+                    return false;
+                }
+                db.execute_batch("ROLLBACK").is_ok()
             }
             Inner::My { conn, .. } => {
                 if !my_transaction_open(conn).await.unwrap_or(false) {
@@ -402,6 +428,7 @@ impl QuerySession {
             Inner::My { conn, .. } => {
                 let _ = conn.disconnect().await;
             }
+            Inner::Sqlite { db, .. } => drop(db),
         }
     }
 }

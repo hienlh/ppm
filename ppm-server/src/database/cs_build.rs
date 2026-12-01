@@ -55,6 +55,8 @@ pub(crate) struct CsTable {
     pub schema: Option<String>,
     pub name: String,
     pub columns: Vec<GridColumn>,
+    /// Names that reach SQLite's rowid; a key may use one in place of a column.
+    pub rowid_aliases: Vec<String>,
 }
 
 fn record(v: Option<&OValue>) -> Option<&OMap> {
@@ -213,7 +215,7 @@ fn hex(bytes: &[u8]) -> String {
 fn ansi_literal(d: Dialect, p: &Param) -> String {
     match p {
         Param::Null => "NULL".into(),
-        Param::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        Param::Bool(b) => if d.sqlite { if *b { "1" } else { "0" } } else if *b { "TRUE" } else { "FALSE" }.into(),
         Param::Bytes(b) => if d.postgres { format!("'\\x{}'", hex(b)) } else { format!("X'{}'", hex(b)) },
         Param::Num(n) => {
             let s = js_number(n);
@@ -257,6 +259,9 @@ fn literal(d: Dialect, p: &Param, kind: Kind) -> String {
         }
         return ansi_literal(d, p);
     }
+    if d.sqlite {
+        return ansi_literal(d, p);
+    }
     match p {
         Param::Str(s) => mysql_string_literal(s),
         Param::Other(v) => mysql_string_literal(&v.stringify()),
@@ -265,7 +270,13 @@ fn literal(d: Dialect, p: &Param, kind: Kind) -> String {
 }
 
 fn null_safe_equals(d: Dialect, left: &str, right: &str) -> String {
-    if d.postgres { format!("{left} IS NOT DISTINCT FROM {right}") } else { format!("{left} <=> {right}") }
+    if d.sqlite {
+        format!("{left} IS {right}")
+    } else if d.postgres {
+        format!("{left} IS NOT DISTINCT FROM {right}")
+    } else {
+        format!("{left} <=> {right}")
+    }
 }
 
 /// The placeholder turned into the column's type where the driver would otherwise send the wrong thing (PostgreSQL only).
@@ -359,10 +370,18 @@ impl<'a> Builder<'a> {
     fn column(&self, name: &str) -> R<&'a GridColumn> {
         self.table.columns.iter().find(|c| c.name == name).map_or_else(|| fail(format!("Table \"{}\" has no column \"{name}\"", self.table.name)), Ok)
     }
+    /// A key column: a column of the table, or (SQLite) one of the names that reach its rowid.
+    fn key_column(&self, name: &str) -> R<std::borrow::Cow<'a, GridColumn>> {
+        if !self.table.columns.iter().any(|c| c.name == name) && self.table.rowid_aliases.iter().any(|a| *a == name.to_lowercase()) {
+            return Ok(std::borrow::Cow::Owned(GridColumn { name: name.to_string(), ty: "INTEGER".into(), kind: Kind::Number }));
+        }
+        self.column(name).map(std::borrow::Cow::Borrowed)
+    }
     fn key_condition(&self, w: &mut Writer, key: &OMap) -> R<Frag> {
         let mut parts = Vec::new();
         for (name, raw) in &key.0 {
-            let col = self.column(name)?;
+            let col = self.key_column(name)?;
+            let col = &*col;
             let c = self.d.quote_ident(&col.name);
             if raw.is_null() {
                 parts.push(Frag { exec: format!("{c} IS NULL"), display: format!("{c} IS NULL") });
@@ -377,7 +396,7 @@ impl<'a> Builder<'a> {
     fn insert(&self, values: &OMap) -> R<Stmt> {
         let mut w = Writer { d: self.d, params: vec![] };
         if values.is_empty() {
-            let sql = if self.d.postgres { format!("INSERT INTO {} DEFAULT VALUES", self.target()) } else { format!("INSERT INTO {} () VALUES ()", self.target()) };
+            let sql = if self.d.postgres || self.d.sqlite { format!("INSERT INTO {} DEFAULT VALUES", self.target()) } else { format!("INSERT INTO {} () VALUES ()", self.target()) };
             return Ok(Stmt { marked: sql.clone(), params: vec![], display: sql, kind: StmtKind::Insert, expect_one: false });
         }
         let cols = values.0.iter().map(|(n, _)| self.column(n)).collect::<R<Vec<_>>>()?;
@@ -692,17 +711,17 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
     fn table() -> CsTable {
-        CsTable { schema: Some("public".into()), name: "books".into(), columns: vec![col("id", "bigint", Kind::Number), col("title", "text", Kind::Text), col("meta", "jsonb", Kind::Json), col("ok", "boolean", Kind::Boolean)] }
+        CsTable { schema: Some("public".into()), name: "books".into(), columns: vec![col("id", "bigint", Kind::Number), col("title", "text", Kind::Text), col("meta", "jsonb", Kind::Json), col("ok", "boolean", Kind::Boolean)], rowid_aliases: vec![] }
     }
 
     #[test]
     fn columns_are_written_in_the_order_the_request_names_them() {
         let cs = parse_changeset(&body(r#"{"table":"books","inserts":[{"title":"x","id":5}],"updates":[{"key":{"id":1},"set":{"title":"b","ok":"true"},"original":{"title":"a"}}]}"#), Some("public")).unwrap();
-        let built = build_changeset(Dialect { postgres: true }, &table(), &cs, &[]).unwrap();
+        let built = build_changeset(Dialect { postgres: true, sqlite: false }, &table(), &cs, &[]).unwrap();
         assert_eq!(built.statements[0].display, "INSERT INTO \"public\".\"books\" (\"title\", \"id\") VALUES ('x', 5)");
-        assert_eq!(built.statements[0].sql(Dialect { postgres: true }), "INSERT INTO \"public\".\"books\" (\"title\", \"id\") VALUES ($1, $2)");
+        assert_eq!(built.statements[0].sql(Dialect { postgres: true, sqlite: false }), "INSERT INTO \"public\".\"books\" (\"title\", \"id\") VALUES ($1, $2)");
         assert_eq!(
-            built.statements[1].sql(Dialect { postgres: true }),
+            built.statements[1].sql(Dialect { postgres: true, sqlite: false }),
             "UPDATE \"public\".\"books\" SET \"title\" = $1, \"ok\" = CAST($2::text AS boolean) WHERE \"id\" = $3 AND \"title\" IS NOT DISTINCT FROM $4"
         );
     }

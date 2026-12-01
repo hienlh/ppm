@@ -2,7 +2,7 @@
 //! — what the pinned `database-grid.ts` and `grid.service.ts` answer, audited the way they audit. The SQL comes from
 //! `grid.rs`; a value reaches the server as a parameter (MySQL: prepared and bound; PostgreSQL: see `pg_rows`).
 use super::{
-    audit::{self, Caller, Entry, Subject},
+    audit::{self, Caller, Entry},
     driver,
     grid::{self, Bind, Built, Dialect, GridColumn, GridRequestError, ValuesRequest, GRID_VALUES_LIMIT},
     introspect_routes::{ready, Ready},
@@ -81,9 +81,18 @@ fn driver_err(e: driver::DriverError) -> DbErr {
 pub(super) enum Conn {
     Pg(tokio_postgres::Client),
     My(mysql_async::Conn),
+    Sqlite(rusqlite::Connection),
+}
+
+fn sqlite_err(e: impl Into<Failure>) -> DbErr {
+    let Failure(_, message) = e.into();
+    DbErr { message, state: String::new(), errno: 0 }
 }
 
 pub(super) async fn open(r: &Ready) -> Result<Conn, DbErr> {
+    if let Some(t) = &r.sqlite {
+        return tokio::task::block_in_place(|| t.open(false)).map(Conn::Sqlite).map_err(sqlite_err);
+    }
     if r.postgres {
         driver::connect_pg_session(&r.cfg, r.readonly).await.map(|(c, _)| Conn::Pg(c)).map_err(driver_err)
     } else {
@@ -206,6 +215,7 @@ pub(super) async fn pg_rows(client: &tokio_postgres::Client, built: &Built) -> R
 
 async fn select(conn: &mut Conn, built: &Built) -> Result<Vec<Vec<Value>>, DbErr> {
     match conn {
+        Conn::Sqlite(db) => tokio::task::block_in_place(|| super::sqlite_run::select_rows(db, &built.sql, &built.params)).map_err(sqlite_err),
         Conn::Pg(c) => pg_rows(c, built).await,
         Conn::My(c) => my_rows(c, &built.sql, &built.params).await,
     }
@@ -214,6 +224,9 @@ async fn select(conn: &mut Conn, built: &Built) -> Result<Vec<Vec<Value>>, DbErr
 pub(super) struct Loaded {
     pub columns: Vec<GridColumn>,
     pub row_key: Vec<String>,
+    /// The rowid alias a SQLite table without a primary key is addressed by.
+    pub rowid: Option<String>,
+    pub rowid_aliases: Vec<String>,
 }
 
 fn int_of(v: &Value) -> Option<i64> {
@@ -227,6 +240,21 @@ fn int_of(v: &Value) -> Option<i64> {
 /// `loadGridTable`: the table's columns in order with their declared types, and its primary key in key order.
 pub(super) async fn load_table(conn: &mut Conn, table: &str, schema: Option<&str>) -> Result<Loaded, Fail> {
     let mut found: Vec<(String, String, Option<i64>)> = Vec::new();
+    if let Conn::Sqlite(db) = conn {
+        let described = tokio::task::block_in_place(|| super::sqlite_catalog::describe_table(db, table)).map_err(sqlite_err)?;
+        return match described {
+            Some(d) if !d.columns.is_empty() => Ok(Loaded {
+                columns: d.columns.into_iter().map(|(name, ty)| GridColumn { kind: grid::classify_sqlite(&ty), name, ty }).collect(),
+                row_key: d.row_key,
+                rowid: d.rowid,
+                rowid_aliases: d.rowid_aliases,
+            }),
+            _ => Err(Fail::NotFound(match schema.filter(|s| !s.is_empty()) {
+                Some(s) => format!("Table \"{s}.{table}\" not found"),
+                None => format!("Table \"{table}\" not found"),
+            })),
+        };
+    }
     match conn {
         Conn::Pg(c) => {
             let sql = format!(
@@ -243,6 +271,7 @@ pub(super) async fn load_table(conn: &mut Conn, table: &str, schema: Option<&str
                 }
             }
         }
+        Conn::Sqlite(_) => {}
         Conn::My(c) => {
             let sql = "SELECT c.COLUMN_NAME AS name, c.COLUMN_TYPE AS col_type, k.ORDINAL_POSITION AS pk FROM information_schema.COLUMNS c \
                        LEFT JOIN information_schema.KEY_COLUMN_USAGE k ON k.TABLE_SCHEMA = c.TABLE_SCHEMA AND k.TABLE_NAME = c.TABLE_NAME AND k.COLUMN_NAME = c.COLUMN_NAME AND k.CONSTRAINT_NAME = 'PRIMARY' \
@@ -272,6 +301,8 @@ pub(super) async fn load_table(conn: &mut Conn, table: &str, schema: Option<&str
             })
             .collect(),
         row_key: key.into_iter().map(|(_, n)| n).collect(),
+        rowid: None,
+        rowid_aliases: Vec::new(),
     })
 }
 
@@ -282,6 +313,8 @@ fn float_of(v: Option<&str>) -> Option<f64> {
 /// The estimate the database keeps of a table's rows; none when it has not got one or the read fails.
 async fn estimate(conn: &mut Conn, table: &str, schema: Option<&str>) -> Option<i64> {
     let value = match conn {
+        // SQLite keeps no row statistics unless ANALYZE ran, and even then only per index.
+        Conn::Sqlite(_) => return None,
         Conn::Pg(c) => {
             let sql = format!(
                 "SELECT c.reltuples::float8 AS estimate FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {}",
@@ -311,6 +344,8 @@ fn count_of(rows: &[Vec<Value>]) -> i64 {
 /// COUNT(*) within `timeout`; none when the database stopped it for taking longer.
 async fn count(conn: &mut Conn, r: &Ready, built: &Built, timeout: Duration) -> Result<Option<i64>, DbErr> {
     match conn {
+        // bun:sqlite cannot interrupt a running statement, so no timeout applies.
+        Conn::Sqlite(db) => Ok(Some(count_of(&tokio::task::block_in_place(|| super::sqlite_run::select_rows(db, &built.sql, &built.params)).map_err(sqlite_err)?))),
         Conn::Pg(c) => {
             c.simple_query("BEGIN").await.map_err(|e| pg_err(&e))?;
             let run = async {
@@ -352,10 +387,12 @@ async fn count(conn: &mut Conn, r: &Ready, built: &Built, timeout: Duration) -> 
 // ---- routes ----------------------------------------------------------------------------------------------------
 
 fn dialect_of(r: &Ready) -> Dialect {
-    Dialect { postgres: r.postgres }
+    Dialect { postgres: r.postgres, sqlite: r.sqlite.is_some() }
 }
 fn sql_dialect(r: &Ready) -> sqlsplit::Dialect {
-    if r.postgres { sqlsplit::Dialect::Postgres } else { sqlsplit::Dialect::Mysql }
+    if r.sqlite.is_some() {
+        sqlsplit::Dialect::Sqlite
+    } else if r.postgres { sqlsplit::Dialect::Postgres } else { sqlsplit::Dialect::Mysql }
 }
 
 fn blocks_raw_sql(r: &Ready, filters: &[grid::Group]) -> bool {
@@ -398,7 +435,7 @@ fn groups_json(groups: &[grid::Group]) -> Value {
 }
 
 fn log(s: &Server, r: &Ready, caller: &Caller, entry: &Entry) -> Option<String> {
-    audit::insert(&s.home, &Subject { id: Some(r.id), name: &r.name, db_type: &r.kind }, caller, entry).err().map(|f| f.1)
+    audit::insert(&s.home, &r.subject(), caller, entry).err().map(|f| f.1)
 }
 
 fn finish(mut response: Response, failed: Option<String>) -> Response {
@@ -423,11 +460,15 @@ fn grid_columns_json(columns: &[GridColumn]) -> Vec<Value> {
 
 /// `POST /connections/:id/grid` — one page, filtered and sorted by the server.
 pub(super) async fn page(State(s): State<Server>, Param(id): Param<String>, Query(q): Query<Params>, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
-    let started = Instant::now();
     let r = match ready(&s, id, &q, true).await {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    page_with(s, r, q, headers, body).await
+}
+
+pub(super) async fn page_with(s: Server, r: Ready, q: Params, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
+    let started = Instant::now();
     let body = match read_body(&body) {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
@@ -440,7 +481,7 @@ pub(super) async fn page(State(s): State<Server>, Param(id): Param<String>, Quer
     let scope = &req.scope;
     let filtered = !scope.filters.is_empty() || !scope.any_column.is_empty();
     let database = q.get("database").map(|d| d.trim()).filter(|d| !d.is_empty());
-    let agent_opened = s.table_opens.take(r.id, database, scope.schema.as_deref(), &scope.table);
+    let agent_opened = r.sqlite.as_ref().is_none_or(|t| t.saved.is_some()) && s.table_opens.take(r.id, database, scope.schema.as_deref(), &scope.table);
     let audited = filtered || agent_opened;
     let mut caller = Caller::of(&headers);
     if agent_opened {
@@ -468,7 +509,7 @@ pub(super) async fn page(State(s): State<Server>, Param(id): Param<String>, Quer
         let out = async {
             let table = load_table(&mut conn, &scope.table, scope.schema.as_deref()).await?;
             // One row past the page answers "is there more?" without a COUNT(*).
-            let built = grid::build_select(d, &table.columns, &req, req.limit + 1)?;
+            let built = grid::build_select(d, &table.columns, &req, req.limit + 1, table.rowid.as_deref())?;
             let mut rows = select(&mut conn, &built).await?;
             Ok::<_, Fail>((table, built, { let more = rows.len() as i64 > req.limit; rows.truncate(req.limit as usize); (rows, more) }))
         }
@@ -480,7 +521,10 @@ pub(super) async fn page(State(s): State<Server>, Param(id): Param<String>, Quer
 
     match result {
         Ok((table, built, (rows, has_more))) => {
-            let columns = grid_columns_json(&table.columns);
+            let mut columns = grid_columns_json(&table.columns);
+            if let Some(rowid) = &table.rowid {
+                columns.push(json!({"name": rowid, "type": "INTEGER"}));
+            }
             if audited {
                 let sql = format!("{}\n{}", built.display_sql, d.limit_offset(&(req.limit + 1).to_string(), &req.offset.to_string()));
                 let sample = json!({"columns": columns, "rows": rows});
@@ -507,6 +551,10 @@ pub(super) async fn count_rows(State(s): State<Server>, Param(id): Param<String>
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    count_rows_with(r, body).await
+}
+
+pub(super) async fn count_rows_with(r: Ready, body: Bytes) -> Result<Response, Failure> {
     let body = match read_body(&body) {
         Ok(b) => b,
         Err(resp) => return Ok(resp),
@@ -543,11 +591,15 @@ pub(super) async fn count_rows(State(s): State<Server>, Param(id): Param<String>
 
 /// `POST /connections/:id/grid/values` — one column's distinct values under the filters, for "Choose value".
 pub(super) async fn values(State(s): State<Server>, Param(id): Param<String>, Query(q): Query<Params>, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
-    let started = Instant::now();
     let r = match ready(&s, id, &q, true).await {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    values_with(s, r, q, headers, body).await
+}
+
+pub(super) async fn values_with(s: Server, r: Ready, q: Params, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
+    let started = Instant::now();
     let body = match read_body(&body) {
         Ok(b) => b,
         Err(resp) => return Ok(resp),

@@ -33,17 +33,17 @@ const MAX_ROWS: usize = 100_000;
 
 static RUNS: Mutex<Option<HashMap<String, Arc<Control>>>> = Mutex::new(None);
 
-fn runs<T>(f: impl FnOnce(&mut HashMap<String, Arc<Control>>) -> T) -> T {
+pub(super) fn runs<T>(f: impl FnOnce(&mut HashMap<String, Arc<Control>>) -> T) -> T {
     let mut guard = RUNS.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(HashMap::new))
 }
 
-fn valid_run_id(id: &str) -> bool {
+pub(super) fn valid_run_id(id: &str) -> bool {
     (1..=100).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// `queryRowLimit`: the rows a run keeps, brought within the limits.
-fn row_limit(asked: Option<&Value>) -> usize {
+pub(super) fn row_limit(asked: Option<&Value>) -> usize {
     match asked.and_then(Value::as_f64) {
         Some(n) if n.is_finite() => (n.floor().max(1.0).min(MAX_ROWS as f64)) as usize,
         _ => DEFAULT_ROWS,
@@ -58,11 +58,11 @@ fn dialect_of(r: &Ready) -> Dialect {
     }
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub(super) fn error(status: StatusCode, message: &str) -> Response {
     refuse(status, message)
 }
 
-fn database_param(q: &Params) -> Option<Value> {
+pub(super) fn database_param(q: &Params) -> Option<Value> {
     q.get("database").filter(|d| !d.is_empty()).map(|d| json!(d))
 }
 
@@ -78,7 +78,7 @@ fn log(home: &std::path::Path, r: &Ready, caller: &Caller, entry: &Entry) -> Opt
     audit::insert(home, &subject, caller, entry).err().map(|f| f.1)
 }
 
-fn operation_of(sql: &str, dialect: Dialect) -> &'static str {
+pub(super) fn operation_of(sql: &str, dialect: Dialect) -> &'static str {
     audit::operation(sqlsplit::js_trim(&sqlsplit::sql_code(sql, dialect, LexOptions::default())))
 }
 

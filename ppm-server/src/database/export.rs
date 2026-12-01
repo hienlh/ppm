@@ -7,19 +7,32 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::Serialize;
 
 // JSON.stringify keeps the driver's property order, including numeric keys first.
-struct Object(Vec<(String, Value)>);
+struct Object(Vec<(String, Cell)>);
+/// A value as JSON.stringify would write it: numbers keep JavaScript's spelling.
+enum Cell {
+    Json(Value),
+    Number(String),
+}
+impl Serialize for Cell {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Cell::Json(v) => v.serialize(s),
+            Cell::Number(n) => serde_json::value::RawValue::from_string(n.clone()).map_err(serde::ser::Error::custom)?.serialize(s),
+        }
+    }
+}
 impl Serialize for Object {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut map = s.serialize_map(Some(self.0.len()))?;
         let mut properties: Vec<_> = self.0.iter().collect();
         properties.sort_by_key(|(key, _)| super::ovalue::property_rank(key));
         for (key, value) in properties {
-            if let Value::Object(bytes) = value {
+            if let Cell::Json(Value::Object(bytes)) = value {
                 let ordered = Object(
                     (0..bytes.len())
                         .map(|i| {
                             let index = i.to_string();
-                            (index.clone(), bytes[&index].clone())
+                            (index.clone(), Cell::Json(bytes[&index].clone()))
                         })
                         .collect(),
                 );
@@ -76,20 +89,28 @@ pub(super) async fn download(t: super::sqlite_target::Target, q: Params) -> Resu
             let mut fields = HashMap::new();
             for (i, name) in names.iter().enumerate() {
                 let (value, text) = match row.get_ref(i)? {
-                    ValueRef::Null => (Value::Null, String::new()),
-                    ValueRef::Integer(n) => (json!(n), n.to_string()),
-                    ValueRef::Real(n) => (json!(n), n.to_string()),
+                    ValueRef::Null => (Cell::Json(Value::Null), String::new()),
+                    // The adapter reads numbers as JavaScript doubles here, so a whole number past 2^53 is rounded.
+                    ValueRef::Integer(n) if n.unsigned_abs() > 9_007_199_254_740_991 => {
+                        let text = super::grid::js_f64(n as f64);
+                        (Cell::Number(text.clone()), text)
+                    }
+                    ValueRef::Integer(n) => (Cell::Json(json!(n)), n.to_string()),
+                    ValueRef::Real(n) => {
+                        let text = super::grid::js_f64(n);
+                        (Cell::Number(text.clone()), text)
+                    }
                     ValueRef::Text(t) => {
                         let t = String::from_utf8_lossy(t);
-                        (json!(t), t.into_owned())
+                        (Cell::Json(json!(t)), t.into_owned())
                     }
                     ValueRef::Blob(b) => (
-                        Value::Object(
+                        Cell::Json(Value::Object(
                             b.iter()
                                 .enumerate()
                                 .map(|(i, v)| (i.to_string(), json!(v)))
                                 .collect(),
-                        ),
+                        )),
                         b.iter().map(u8::to_string).collect::<Vec<_>>().join(","),
                     ),
                 };

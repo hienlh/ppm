@@ -70,6 +70,11 @@ impl Target {
     /// Opens the file. A read-only connection (or `read_only`) opens it read-only, so SQLite itself refuses writes; a
     /// writable one never creates a missing file, runs in WAL and enforces foreign keys, as the pinned service does.
     pub(super) fn open(&self, read_only: bool) -> Result<Connection, Failure> {
+        self.open_as(read_only, true)
+    }
+
+    /// `honour_flag` false opens a read-only saved connection writable: "Run with write access (once)".
+    pub(super) fn open_as(&self, read_only: bool, honour_flag: bool) -> Result<Connection, Failure> {
         let held;
         let file: &File = match &self.held {
             Some(f) => f,
@@ -78,7 +83,7 @@ impl Target {
                 &held
             }
         };
-        let read_only = read_only || self.readonly;
+        let read_only = read_only || (honour_flag && self.readonly);
         let flags = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE };
         let db = Connection::open_with_flags(descriptor_path(file), flags)?;
         if !read_only && self.saved.is_some() {

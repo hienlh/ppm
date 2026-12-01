@@ -183,11 +183,11 @@ pub(super) trait Out: Send {
     fn finish(&mut self) -> Vec<u8>;
 }
 
-pub(super) fn writer(format: Format, postgres: bool, table: &str, columns: Vec<ExCol>) -> Box<dyn Out> {
+pub(super) fn writer(format: Format, d: super::grid::Dialect, table: &str, columns: Vec<ExCol>) -> Box<dyn Out> {
     if format == Format::Xlsx {
         return Box::new(Xlsx::new(table, columns));
     }
-    Box::new(Text::new(format, postgres, table, columns))
+    Box::new(Text::new(format, d, table, columns))
 }
 
 // ---------------------------------------------------------------------------------------------- JavaScript's text rules
@@ -393,11 +393,15 @@ fn ansi_literal(v: &XV, bools: (&str, &str), bytes: &dyn Fn(&str) -> String) -> 
     }
 }
 
-fn sql_literal(v: &XV, kind: Kind, postgres: bool) -> String {
+fn sql_literal(v: &XV, kind: Kind, d: super::grid::Dialect) -> String {
+    let postgres = d.postgres;
     if let XV::Text(s) = v {
         if kind == Kind::Number && number_text().is_match(s) {
             return s.clone();
         }
+    }
+    if d.sqlite {
+        return ansi_literal(v, ("1", "0"), &|hex| format!("X'{hex}'"));
     }
     if postgres {
         if let (true, XV::Arr(items)) = (kind != Kind::Json, v) {
@@ -412,8 +416,8 @@ fn sql_literal(v: &XV, kind: Kind, postgres: bool) -> String {
     }
 }
 
-fn quote_ident(name: &str, postgres: bool) -> String {
-    if postgres { format!("\"{}\"", name.replace('"', "\"\"")) } else { format!("`{}`", name.replace('`', "``")) }
+fn quote_ident(name: &str, d: super::grid::Dialect) -> String {
+    if d.postgres || d.sqlite { format!("\"{}\"", name.replace('"', "\"\"")) } else { format!("`{}`", name.replace('`', "``")) }
 }
 
 // ---------------------------------------------------------------------------------------------- the text formats
@@ -436,7 +440,7 @@ enum Kinds {
 struct Text {
     kind: Kinds,
     columns: Vec<ExCol>,
-    postgres: bool,
+    d: super::grid::Dialect,
     table: String,
     keys: Vec<String>,
     names: Vec<String>,
@@ -444,7 +448,7 @@ struct Text {
 }
 
 impl Text {
-    fn new(format: Format, postgres: bool, table: &str, columns: Vec<ExCol>) -> Text {
+    fn new(format: Format, d: super::grid::Dialect, table: &str, columns: Vec<ExCol>) -> Text {
         let kind = match format {
             Format::Csv => Kinds::Csv(CsvOptions { delimiter: ",", record: "\n", booleans: ("true", "false"), excel: false }),
             Format::CsvSemicolon => Kinds::Csv(CsvOptions { delimiter: ";", record: "\n", booleans: ("true", "false"), excel: false }),
@@ -458,7 +462,7 @@ impl Text {
         };
         let keys = columns.iter().map(|c| quote_json(&c.name)).collect();
         let names = xml_element_names(&columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
-        Text { kind, columns, postgres, table: table.into(), keys, names, rows: 0 }
+        Text { kind, columns, d, table: table.into(), keys, names, rows: 0 }
     }
 
     fn encode(&self, text: &str) -> Vec<u8> {
@@ -492,10 +496,10 @@ impl Text {
             Kinds::Sql => {
                 let head = format!(
                     "INSERT INTO {} ({}) VALUES (",
-                    quote_ident(&self.table, self.postgres),
-                    self.columns.iter().map(|c| quote_ident(&c.name, self.postgres)).collect::<Vec<_>>().join(", ")
+                    quote_ident(&self.table, self.d),
+                    self.columns.iter().map(|c| quote_ident(&c.name, self.d)).collect::<Vec<_>>().join(", ")
                 );
-                let literals: Vec<String> = (0..self.columns.len()).map(|i| sql_literal(values.get(i).unwrap_or(&XV::Null), self.columns[i].kind, self.postgres)).collect();
+                let literals: Vec<String> = (0..self.columns.len()).map(|i| sql_literal(values.get(i).unwrap_or(&XV::Null), self.columns[i].kind, self.d)).collect();
                 format!("{head}{});\n", literals.join(", "))
             }
             Kinds::Xml => {
@@ -897,7 +901,7 @@ mod tests {
     }
 
     fn run(format: Format, rows: Vec<Vec<XV>>) -> String {
-        let mut w = writer(format, true, "books", cols());
+        let mut w = writer(format, crate::database::grid::Dialect { postgres: true, sqlite: false }, "books", cols());
         let mut bytes = w.start();
         bytes.extend(w.batch(&rows));
         bytes.extend(w.finish());
@@ -927,7 +931,7 @@ mod tests {
 
     #[test]
     fn a_workbook_is_a_zip_with_its_sheet() {
-        let mut w = writer(Format::Xlsx, true, "books", cols());
+        let mut w = writer(Format::Xlsx, crate::database::grid::Dialect { postgres: true, sqlite: false }, "books", cols());
         let mut bytes = w.start();
         bytes.extend(w.batch(&[vec![XV::Text("1".into()), XV::Text("a".into())]]));
         bytes.extend(w.finish());

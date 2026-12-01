@@ -35,9 +35,11 @@ mod sqlite_target;
 mod sqlite_routes;
 mod audit;
 pub(crate) mod audit_retention;
-mod changeset;
 mod export;
 mod query;
+mod sqlite_run;
+mod sqlite_catalog;
+mod sqlite_script;
 use crate::{
     api::{self, bad, Failure, Reply},
     Server,
@@ -72,28 +74,28 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/login", axum::routing::post(server_routes::login))
         .route("/api/db/connections/{id}/disconnect", axum::routing::post(server_routes::disconnect))
         .route("/api/db/connections/{id}/tables", get(sqlite_routes::tables))
-        .route("/api/db/connections/{id}/databases", get(introspect_routes::databases))
-        .route("/api/db/connections/{id}/objects", get(introspect_routes::objects))
-        .route("/api/db/connections/{id}/columns", get(introspect_routes::columns))
-        .route("/api/db/connections/{id}/structure", get(introspect_routes::structure))
-        .route("/api/db/connections/{id}/object-sql", get(introspect_routes::object_sql))
+        .route("/api/db/connections/{id}/databases", get(sqlite_routes::databases))
+        .route("/api/db/connections/{id}/objects", get(sqlite_routes::objects))
+        .route("/api/db/connections/{id}/columns", get(sqlite_routes::columns))
+        .route("/api/db/connections/{id}/structure", get(sqlite_routes::structure))
+        .route("/api/db/connections/{id}/object-sql", get(sqlite_routes::object_sql))
         .route("/api/db/connections/{id}/schema", get(sqlite_routes::schema))
         .route("/api/db/connections/{id}/data", get(sqlite_routes::data))
         .route("/api/db/connections/{id}/query", axum::routing::post(sqlite_routes::query))
-        .route("/api/db/connections/{id}/query/script", axum::routing::post(query_routes::script))
-        .route("/api/db/connections/{id}/query/cancel", axum::routing::post(query_routes::cancel))
-        .route("/api/db/connections/{id}/grid", axum::routing::post(grid_routes::page))
-        .route("/api/db/connections/{id}/grid/count", axum::routing::post(grid_routes::count_rows))
-        .route("/api/db/connections/{id}/grid/values", axum::routing::post(grid_routes::values))
-        .route("/api/db/connections/{id}/grid/export", axum::routing::post(export_routes::export))
-        .route("/api/db/connections/{id}/grid/cell", axum::routing::post(export_routes::cell))
+        .route("/api/db/connections/{id}/query/script", axum::routing::post(sqlite_routes::script))
+        .route("/api/db/connections/{id}/query/cancel", axum::routing::post(sqlite_routes::cancel))
+        .route("/api/db/connections/{id}/grid", axum::routing::post(sqlite_routes::grid_page))
+        .route("/api/db/connections/{id}/grid/count", axum::routing::post(sqlite_routes::grid_count_rows))
+        .route("/api/db/connections/{id}/grid/values", axum::routing::post(sqlite_routes::grid_values))
+        .route("/api/db/connections/{id}/grid/export", axum::routing::post(sqlite_routes::grid_export))
+        .route("/api/db/connections/{id}/grid/cell", axum::routing::post(sqlite_routes::grid_cell))
         .route("/api/db/connections/{id}/export", get(sqlite_routes::export))
         .route("/api/db/grid-export/{ticket}", axum::routing::any(export_routes::download))
         .route("/api/db/connections/{id}/changeset/preview", axum::routing::post(sqlite_routes::changeset_preview))
         .route("/api/db/connections/{id}/changeset/apply", axum::routing::post(sqlite_routes::changeset_apply))
-        .route("/api/db/connections/{id}/cell", axum::routing::put(changeset_routes::cell))
-        .route("/api/db/connections/{id}/row", axum::routing::post(changeset_routes::insert_row).delete(changeset_routes::delete_row))
-        .route("/api/db/connections/{id}/rows/delete", axum::routing::post(changeset_routes::delete_rows))
+        .route("/api/db/connections/{id}/cell", axum::routing::put(sqlite_routes::cell))
+        .route("/api/db/connections/{id}/row", axum::routing::post(sqlite_routes::insert_row).delete(sqlite_routes::delete_row))
+        .route("/api/db/connections/{id}/rows/delete", axum::routing::post(sqlite_routes::delete_rows))
         .route("/api/db/test", axum::routing::post(servers::test_unsaved))
         .route("/api/db/search", get(server_routes::search))
         .route("/api/db/drivers", get(servers::drivers))

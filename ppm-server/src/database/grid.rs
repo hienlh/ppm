@@ -548,6 +548,34 @@ pub(crate) fn classify_postgres(ty: &str) -> Kind {
     }
 }
 
+/// `classifySqliteType`: SQLite itself only has affinities, but the declared name says more about what a column holds.
+pub(crate) fn classify_sqlite(ty: &str) -> Kind {
+    let t = ty.to_uppercase();
+    if t.contains("BOOL") {
+        Kind::Boolean
+    } else if t == "DATE" {
+        Kind::Date
+    } else if t.contains("DATETIME") || t.contains("TIMESTAMP") {
+        Kind::Datetime
+    } else if t == "TIME" {
+        Kind::Time
+    } else if t.contains("JSON") {
+        Kind::Json
+    } else if t.contains("INT") {
+        Kind::Number
+    } else if t.contains("CHAR") || t.contains("CLOB") || t.contains("TEXT") {
+        Kind::Text
+    } else if t.is_empty() {
+        Kind::Other
+    } else if t.contains("BLOB") {
+        Kind::Binary
+    } else if ["REAL", "FLOA", "DOUB", "NUM", "DEC"].iter().any(|k| t.contains(k)) {
+        Kind::Number
+    } else {
+        Kind::Other
+    }
+}
+
 pub(crate) fn classify_mysql(ty: &str) -> Kind {
     let t = super::sqlsplit::js_trim(&ty.to_lowercase()).to_string();
     static BOOL: OnceLock<Regex> = OnceLock::new();
@@ -595,6 +623,8 @@ pub(crate) struct GridColumn {
 #[derive(Clone, Copy)]
 pub(crate) struct Dialect {
     pub postgres: bool,
+    /// SQLite: double-quoted names, no schema, `LIKE` for case-insensitive, booleans as 1 and 0.
+    pub sqlite: bool,
 }
 
 fn escape_like(text: &str) -> String {
@@ -619,14 +649,16 @@ fn like_pattern(text: &str, shape: &str) -> String {
 
 impl Dialect {
     pub(crate) fn quote_ident(&self, name: &str) -> String {
-        if self.postgres {
+        if self.postgres || self.sqlite {
             format!("\"{}\"", name.replace('"', "\"\""))
         } else {
             format!("`{}`", name.replace('`', "``"))
         }
     }
     pub(crate) fn qualify(&self, table: &str, schema: Option<&str>) -> String {
-        if self.postgres {
+        if self.sqlite {
+            self.quote_ident(table)
+        } else if self.postgres {
             format!("{}.{}", self.quote_ident(schema.filter(|s| !s.is_empty()).unwrap_or("public")), self.quote_ident(table))
         } else {
             match schema.filter(|s| !s.is_empty()) {
@@ -636,7 +668,10 @@ impl Dialect {
         }
     }
     fn as_text(&self, col_sql: &str, col: &GridColumn) -> String {
-        if self.postgres {
+        if self.sqlite {
+            // SQLite converts any value to text for LIKE and TRIM on its own.
+            col_sql.to_string()
+        } else if self.postgres {
             if col.kind == Kind::Text { col_sql.to_string() } else { format!("CAST({col_sql} AS TEXT)") }
         } else if col.kind == Kind::Text {
             col_sql.to_string()
@@ -645,17 +680,25 @@ impl Dialect {
         }
     }
     fn like_insensitive(&self, col_sql: &str, pattern: &str, col: &GridColumn) -> String {
-        if self.postgres {
+        if self.sqlite {
+            // LIKE ignores case for ASCII letters only, as the pinned bun:sqlite does without ICU.
+            format!("{col_sql} LIKE {pattern} ESCAPE '\\'")
+        } else if self.postgres {
             format!("{} ILIKE {pattern} ESCAPE E'\\\\'", self.as_text(col_sql, col))
         } else {
             format!("{} LIKE {pattern} ESCAPE CHAR(92)", self.as_text(col_sql, col))
         }
     }
     fn is_true(&self, c: &str) -> String {
-        if self.postgres { format!("{c} = TRUE") } else { format!("{c} <> 0") }
+        if self.sqlite { format!("{c} = 1") } else if self.postgres { format!("{c} = TRUE") } else { format!("{c} <> 0") }
     }
     fn is_false(&self, c: &str) -> String {
-        if self.postgres { format!("{c} = FALSE") } else { format!("{c} = 0") }
+        if self.sqlite { format!("{c} = 0") } else if self.postgres { format!("{c} = FALSE") } else { format!("{c} = 0") }
+    }
+    /// The left side of a date range: SQLite keeps dates as text in several shapes, so it puts them in one sortable form
+    /// (strftime, not datetime(), which drops the milliseconds).
+    fn date_operand(&self, c: &str) -> String {
+        if self.sqlite { format!("strftime('%Y-%m-%d %H:%M:%f', {c})") } else { c.to_string() }
     }
     fn date_bound(&self, wall: &str, offset: Option<&str>, col: &GridColumn) -> String {
         if self.postgres && col.kind == Kind::Datetimetz {
@@ -672,7 +715,7 @@ impl Dialect {
     pub(crate) fn literal(&self, v: &Value) -> String {
         match v {
             Value::Null => "NULL".into(),
-            Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Value::Bool(b) => if self.sqlite { if *b { "1" } else { "0" } } else if *b { "TRUE" } else { "FALSE" }.into(),
             Value::Number(n) => {
                 let s = js_number(n);
                 match n.as_f64() {
@@ -681,7 +724,7 @@ impl Dialect {
                 }
             }
             Value::String(s) => {
-                if self.postgres {
+                if self.postgres || self.sqlite {
                     format!("'{}'", s.replace('\'', "''"))
                 } else {
                     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
@@ -751,12 +794,13 @@ fn render_condition(d: Dialect, col: &GridColumn, cond: &Cond, bind: &mut dyn Bi
             if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(" OR ")) }
         }
         Op::DateRange => {
+            let operand = d.date_operand(&c);
             let mut parts = Vec::new();
             if let Some(from) = &cond.from {
-                parts.push(format!("{c} >= {}", bind.bind(&Value::String(d.date_bound(from, cond.offset.as_deref(), col)))));
+                parts.push(format!("{operand} >= {}", bind.bind(&Value::String(d.date_bound(from, cond.offset.as_deref(), col)))));
             }
             if let Some(to) = &cond.to {
-                parts.push(format!("{c} < {}", bind.bind(&Value::String(d.date_bound(to, cond.offset.as_deref(), col)))));
+                parts.push(format!("{operand} < {}", bind.bind(&Value::String(d.date_bound(to, cond.offset.as_deref(), col)))));
             }
             if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(" AND ")) }
         }
@@ -822,11 +866,12 @@ pub(crate) struct Built {
 }
 
 /// The page SELECT. `fetch_limit` is one more than the page, to learn whether another exists.
-pub(crate) fn build_select(d: Dialect, columns: &[GridColumn], req: &PageRequest, fetch_limit: i64) -> R<Built> {
+pub(crate) fn build_select(d: Dialect, columns: &[GridColumn], req: &PageRequest, fetch_limit: i64, rowid: Option<&str>) -> R<Built> {
     if columns.is_empty() {
         return fail(format!("Table \"{}\" has no columns", req.scope.table));
     }
-    let select = format!("SELECT {}", columns.iter().map(|c| d.quote_ident(&c.name)).collect::<Vec<_>>().join(", "));
+    // A SQLite table without a primary key is addressed by its rowid, selected last: filters and sort cannot name it.
+    let select = format!("SELECT {}", columns.iter().map(|c| c.name.as_str()).chain(rowid).map(|n| d.quote_ident(n)).collect::<Vec<_>>().join(", "));
     let from = format!("FROM {}", d.qualify(&req.scope.table, req.scope.schema.as_deref()));
     let order = render_order_by(d, columns, &req.sort)?;
     let (cols, scope, offset) = (columns.to_vec(), req.scope.clone(), req.offset);
@@ -927,11 +972,11 @@ mod tests {
         let body = json!({"table": "books", "limit": 2, "offset": 2, "sort": [{"column": "id", "dir": "desc"}],
             "filters": [{"column": "title", "anyOf": [[{"op": "contains", "value": "a_b"}], [{"op": "isNull"}]]}]});
         let req = parse_page(&body, Some("public"), false).unwrap();
-        let built = build_select(Dialect { postgres: true }, &cols(), &req, 3).unwrap();
+        let built = build_select(Dialect { postgres: true, sqlite: false }, &cols(), &req, 3, None).unwrap();
         assert_eq!(built.sql, "SELECT \"id\", \"title\", \"published\"\nFROM \"public\".\"books\"\nWHERE (\"title\" ILIKE $1 ESCAPE E'\\\\' OR \"title\" IS NULL)\nORDER BY \"id\" DESC\nLIMIT $2 OFFSET $3");
         assert_eq!(built.params, vec![json!("%a\\_b%"), json!(3), json!(2)]);
         assert!(built.display_sql.contains("ILIKE '%a\\_b%'"));
-        let my = build_select(Dialect { postgres: false }, &cols(), &req, 3).unwrap();
+        let my = build_select(Dialect { postgres: false, sqlite: false }, &cols(), &req, 3, None).unwrap();
         assert!(my.sql.contains("`title` LIKE ? ESCAPE CHAR(92)") && my.sql.ends_with("LIMIT ? OFFSET ?"));
     }
 

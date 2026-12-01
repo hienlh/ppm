@@ -140,7 +140,7 @@ pub(crate) async fn execute(o: Options, control: Arc<Control>, mut session: Quer
 }
 
 async fn run_one(o: &Options, control: &Arc<Control>, session: &mut QuerySession, statement: &Statement, index: usize) -> (Value, bool, bool, Option<(Vec<Col>, Vec<Vec<Value>>)>, u64) {
-    let prefix = if o.explain { "EXPLAIN " } else { "" };
+    let prefix = if !o.explain { "" } else if o.dialect == Dialect::Sqlite { "EXPLAIN QUERY PLAN " } else { "EXPLAIN " };
     let mut base = json!({"index": index, "startLine": statement.start_line, "endLine": statement.end_line, "sql": statement.sql});
     let started = Instant::now();
     let timed_out = Arc::new(AtomicBool::new(false));

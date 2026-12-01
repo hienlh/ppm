@@ -69,7 +69,7 @@ type Batch = Vec<Vec<XV>>;
 /// What an audit entry needs, read when the export began: it is written long after its request was answered.
 struct AuditCtx {
     home: PathBuf,
-    id: i64,
+    id: Option<i64>,
     name: String,
     kind: String,
     caller: Caller,
@@ -144,7 +144,7 @@ impl ExportJob {
             duration: a.started.elapsed().as_millis(),
             result: Some(&sample),
         };
-        let _ = audit::insert(&a.home, &Subject { id: Some(a.id), name: &a.name, db_type: &a.kind }, &a.caller, &entry);
+        let _ = audit::insert(&a.home, &Subject { id: a.id, name: &a.name, db_type: &a.kind }, &a.caller, &entry);
     }
 }
 
@@ -329,6 +329,23 @@ impl Sender {
             }
         }
     }
+    fn send_blocking(&mut self, batch: Batch) -> bool {
+        let sent = self.tx.blocking_send(Ok(batch)).is_ok();
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(Ok(()));
+        }
+        sent
+    }
+    fn fail_blocking(&mut self, e: DbErr) {
+        match self.ready.take() {
+            Some(ready) => {
+                let _ = ready.send(Err(e));
+            }
+            None => {
+                let _ = self.tx.blocking_send(Err(e.message));
+            }
+        }
+    }
     /// The read ended without a failure; a request still waiting hears it works.
     fn done(&mut self) {
         if let Some(ready) = self.ready.take() {
@@ -400,18 +417,55 @@ async fn run_my(cfg: &config::Cfg, readonly: bool, built: &grid::Built, out: &mu
     result
 }
 
+/// SQLite's read: a read-only handle of its own, closed with the rows, batches by the same limits as the others.
+fn run_sqlite(t: &super::sqlite_target::Target, built: &grid::Built, out: &mut Sender) -> Result<(), DbErr> {
+    let db = t.open(true).map_err(|f| DbErr { message: f.1, state: String::new(), errno: 0 })?;
+    let err = |e: rusqlite::Error| DbErr { message: Failure::from(e).1, state: String::new(), errno: 0 };
+    let mut stmt = db.prepare(&built.sql).map_err(err)?;
+    let count = stmt.column_count();
+    let bound: Vec<rusqlite::types::Value> = built.params.iter().map(super::sqlite_run::bind).collect();
+    let mut cursor = stmt.query(rusqlite::params_from_iter(bound)).map_err(err)?;
+    let mut batch: Batch = Vec::new();
+    let mut bytes = 0usize;
+    while let Some(row) = cursor.next().map_err(err)? {
+        let values: Vec<XV> = (0..count).map(|i| row.get_ref(i).map(super::sqlite_run::export_value)).collect::<Result<_, _>>().map_err(err)?;
+        bytes += values.iter().map(XV::weight).sum::<usize>();
+        batch.push(values);
+        if batch.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
+            if !out.send_blocking(std::mem::take(&mut batch)) {
+                return Ok(());
+            }
+            bytes = 0;
+        }
+    }
+    if !batch.is_empty() {
+        out.send_blocking(batch);
+    }
+    Ok(())
+}
+
 async fn start_reading(r: &Ready, built: grid::Built) -> Result<Reading, DbErr> {
     let (tx, rx) = mpsc::channel(2);
     let (ready_tx, ready_rx) = oneshot::channel();
     let (cfg, readonly, postgres) = (r.cfg.clone(), r.readonly, r.postgres);
-    let task = tokio::spawn(async move {
+    let task = if let Some(t) = r.sqlite.clone() {
+        tokio::task::spawn_blocking(move || {
+            let mut out = Sender { tx, ready: Some(ready_tx) };
+            match run_sqlite(&t, &built, &mut out) {
+                Ok(()) => out.done(),
+                Err(e) => out.fail_blocking(e),
+            }
+        })
+    } else {
+        tokio::spawn(async move {
         let mut out = Sender { tx, ready: Some(ready_tx) };
         let finished = if postgres { run_pg(&cfg, readonly, &built, &mut out).await } else { run_my(&cfg, readonly, &built, &mut out).await };
         match finished {
             Ok(()) => out.done(),
             Err(e) => out.fail(e).await,
         }
-    });
+        })
+    };
     match ready_rx.await {
         Ok(Ok(())) => Ok(Reading { rx, task: task.abort_handle() }),
         Ok(Err(e)) => Err(e),
@@ -422,7 +476,7 @@ async fn start_reading(r: &Ready, built: grid::Built) -> Result<Reading, DbErr> 
 // ---------------------------------------------------------------------------------------------- POST /grid/export
 
 fn dialect_of(r: &Ready) -> Dialect {
-    Dialect { postgres: r.postgres }
+    Dialect { postgres: r.postgres, sqlite: r.sqlite.is_some() }
 }
 
 fn default_schema(r: &Ready) -> Option<&'static str> {
@@ -430,7 +484,9 @@ fn default_schema(r: &Ready) -> Option<&'static str> {
 }
 
 fn sql_dialect(r: &Ready) -> sqlsplit::Dialect {
-    if r.postgres { sqlsplit::Dialect::Postgres } else { sqlsplit::Dialect::Mysql }
+    if r.sqlite.is_some() {
+        sqlsplit::Dialect::Sqlite
+    } else if r.postgres { sqlsplit::Dialect::Postgres } else { sqlsplit::Dialect::Mysql }
 }
 
 fn blocks_raw_sql(r: &Ready, filters: &[grid::Group]) -> bool {
@@ -438,7 +494,7 @@ fn blocks_raw_sql(r: &Ready, filters: &[grid::Group]) -> bool {
 }
 
 fn log(s: &Server, r: &Ready, caller: &Caller, entry: &Entry) -> Option<String> {
-    audit::insert(&s.home, &Subject { id: Some(r.id), name: &r.name, db_type: &r.kind }, caller, entry).err().map(|f| f.1)
+    audit::insert(&s.home, &r.subject(), caller, entry).err().map(|f| f.1)
 }
 
 fn finish(mut response: Response, failed: Option<String>) -> Response {
@@ -454,11 +510,15 @@ fn groups_json(groups: &[grid::Group]) -> Value {
 
 /// `POST /connections/:id/grid/export` — every row the grid's filters leave, in its sort, as one file behind a ticket.
 pub(super) async fn export(State(s): State<Server>, Param(id): Param<String>, Query(q): Query<Params>, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
-    let started = Instant::now();
     let r = match ready(&s, id, &q, true).await {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    export_with(s, r, q, headers, body).await
+}
+
+pub(super) async fn export_with(s: Server, r: Ready, q: Params, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
+    let started = Instant::now();
     let body: Value = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(_) => return Ok(refuse(StatusCode::BAD_REQUEST, "Request body must be JSON")),
@@ -533,8 +593,8 @@ pub(super) async fn export(State(s): State<Server>, Param(id): Param<String>, Qu
         rx: reading.rx,
         task: reading.task,
         _slot: slot,
-        audit: AuditCtx { home: s.home.to_path_buf(), id: r.id, name: r.name.clone(), kind: r.kind.clone(), caller: caller.clone(), params: params.clone(), sql: display, started },
-        out: writer(format, r.postgres, &scope.table, columns),
+        audit: AuditCtx { home: s.home.to_path_buf(), id: r.subject().id, name: r.subject().name.to_owned(), kind: r.kind.clone(), caller: caller.clone(), params: params.clone(), sql: display, started },
+        out: writer(format, d, &scope.table, columns),
         columns: chosen.iter().map(|c| c.name.clone()).collect(),
         rows: 0,
         head: Vec::new(),
@@ -595,6 +655,10 @@ pub(super) async fn cell(State(s): State<Server>, Param(id): Param<String>, Quer
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    cell_with(r, body).await
+}
+
+pub(super) async fn cell_with(r: Ready, body: Bytes) -> Result<Response, Failure> {
     let body: OValue = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(_) => return Ok(refuse(StatusCode::BAD_REQUEST, "Request body must be JSON")),
@@ -610,11 +674,13 @@ pub(super) async fn cell(State(s): State<Server>, Param(id): Param<String>, Quer
         let mut conn = open(&r).await?;
         let out = async {
             let loaded = load_table(&mut conn, &req.table, req.schema.as_deref()).await?;
-            let table = CsTable { schema: req.schema.clone(), name: req.table.clone(), columns: loaded.columns };
+            let table = CsTable { schema: req.schema.clone(), name: req.table.clone(), columns: loaded.columns, rowid_aliases: loaded.rowid_aliases };
             let statement = cs_build::select_cell(dialect_of(&r), &table, &req.column, &req.key).map_err(|e| Fail::Request(e.0))?;
             match &mut conn {
                 Conn::Pg(client) => client.batch_execute("BEGIN READ ONLY").await.map_err(|e| pg_err(&e))?,
                 Conn::My(client) => client.query_drop("START TRANSACTION READ ONLY").await.map_err(|e| my_err(&e))?,
+                // A statement that only reads leaves no transaction behind.
+                Conn::Sqlite(_) => {}
             }
             // This connection is dedicated to one download. Closing it ends the read transaction.
             Ok::<_, Fail>(read_rows(&mut conn, &statement).await?)
@@ -793,6 +859,7 @@ async fn driver_session(r: &Ready) -> Result<Session, String> {
     match open(r).await {
         Ok(Conn::Pg(c)) => Ok(Session::Pg(c)),
         Ok(Conn::My(c)) => Ok(Session::My(c)),
+        Ok(Conn::Sqlite(_)) => Err("A SQLite file is exported through its own route".into()),
         Err(e) => Err(e.message),
     }
 }

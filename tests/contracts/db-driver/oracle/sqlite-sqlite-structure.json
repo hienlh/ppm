@@ -1,0 +1,3088 @@
+{
+  "engine": "sqlite",
+  "suite": "sqlite-structure",
+  "image": "none",
+  "steps": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "sqlite",
+          "name": "Catalog",
+          "connectionConfig": {
+            "path": "%FILE%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Catalog",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<data>/library.sqlite",
+            "single_database": true,
+            "type": "sqlite",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "sqlite",
+          "name": "Catalog read only",
+          "connectionConfig": {
+            "path": "%FILE%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Catalog read only",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<data>/library.sqlite",
+            "single_database": true,
+            "type": "sqlite",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "create strict table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "CREATE TABLE strict_t (id INTEGER PRIMARY KEY AUTOINCREMENT, n INT NOT NULL, label TEXT COLLATE NOCASE DEFAULT 'x') STRICT"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "create without rowid",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "CREATE TABLE wr (a TEXT, b INTEGER, PRIMARY KEY (a, b)) WITHOUT ROWID"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "create generated",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "CREATE TABLE gen (a INTEGER, b INTEGER, c INTEGER GENERATED ALWAYS AS (a + b) VIRTUAL, d AS (a * 2) STORED, CONSTRAINT positive CHECK (a > 0), CHECK (b >= 0))"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "create shadowed rowid",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "CREATE TABLE shadow (rowid TEXT, v INTEGER)"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "create indexes",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "CREATE UNIQUE INDEX gen_ab ON gen (a, b DESC); CREATE INDEX gen_expr ON gen (lower(a), b) WHERE a > 1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "create a child with an implicit parent key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "CREATE TABLE child (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors, book_id INTEGER, FOREIGN KEY (book_id) REFERENCES Books(id) ON DELETE SET NULL ON UPDATE CASCADE)"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "create a trigger",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "CREATE TRIGGER child_ins AFTER INSERT ON child BEGIN SELECT 1; END"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "create a view of a view",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "CREATE VIEW titles_only AS SELECT title FROM book_titles"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "databases",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/databases"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "databases of a file",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/databases?path=%FILE%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "objects",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/objects"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "objects": [
+              {
+                "kind": "table",
+                "name": "authors",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "book_tags",
+                "schema": null
+              },
+              {
+                "kind": "view",
+                "name": "book_titles",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "books",
+                "schema": null
+              },
+              {
+                "kind": "trigger",
+                "name": "books_touch",
+                "schema": null,
+                "table": "books"
+              },
+              {
+                "kind": "table",
+                "name": "child",
+                "schema": null
+              },
+              {
+                "kind": "trigger",
+                "name": "child_ins",
+                "schema": null,
+                "table": "child"
+              },
+              {
+                "kind": "table",
+                "name": "gen",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "no_key",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "numbers",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "shadow",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "strict_t",
+                "schema": null
+              },
+              {
+                "kind": "view",
+                "name": "titles_only",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "wr",
+                "schema": null
+              }
+            ],
+            "schemas": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "objects of a file",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/objects?path=%FILE%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "objects": [
+              {
+                "kind": "table",
+                "name": "authors",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "book_tags",
+                "schema": null
+              },
+              {
+                "kind": "view",
+                "name": "book_titles",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "books",
+                "schema": null
+              },
+              {
+                "kind": "trigger",
+                "name": "books_touch",
+                "schema": null,
+                "table": "books"
+              },
+              {
+                "kind": "table",
+                "name": "child",
+                "schema": null
+              },
+              {
+                "kind": "trigger",
+                "name": "child_ins",
+                "schema": null,
+                "table": "child"
+              },
+              {
+                "kind": "table",
+                "name": "gen",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "no_key",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "numbers",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "shadow",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "strict_t",
+                "schema": null
+              },
+              {
+                "kind": "view",
+                "name": "titles_only",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "wr",
+                "schema": null
+              }
+            ],
+            "schemas": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "objects on a read only connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{ro}/objects"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "objects": [
+              {
+                "kind": "table",
+                "name": "authors",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "book_tags",
+                "schema": null
+              },
+              {
+                "kind": "view",
+                "name": "book_titles",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "books",
+                "schema": null
+              },
+              {
+                "kind": "trigger",
+                "name": "books_touch",
+                "schema": null,
+                "table": "books"
+              },
+              {
+                "kind": "table",
+                "name": "child",
+                "schema": null
+              },
+              {
+                "kind": "trigger",
+                "name": "child_ins",
+                "schema": null,
+                "table": "child"
+              },
+              {
+                "kind": "table",
+                "name": "gen",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "no_key",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "numbers",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "shadow",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "strict_t",
+                "schema": null
+              },
+              {
+                "kind": "view",
+                "name": "titles_only",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "wr",
+                "schema": null
+              }
+            ],
+            "schemas": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "columns",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/columns"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "id",
+              "schema": null,
+              "table": "authors",
+              "type": "INTEGER"
+            },
+            {
+              "name": "name",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "born",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "meta",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "mood",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "book_id",
+              "schema": null,
+              "table": "book_tags",
+              "type": "INTEGER"
+            },
+            {
+              "name": "tag",
+              "schema": null,
+              "table": "book_tags",
+              "type": "TEXT"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "book_titles",
+              "type": "INTEGER"
+            },
+            {
+              "name": "title",
+              "schema": null,
+              "table": "book_titles",
+              "type": "TEXT"
+            },
+            {
+              "name": "author",
+              "schema": null,
+              "table": "book_titles",
+              "type": "TEXT"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "author_id",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "title",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "price",
+              "schema": null,
+              "table": "books",
+              "type": "NUMERIC"
+            },
+            {
+              "name": "published",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "in_print",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "cover",
+              "schema": null,
+              "table": "books",
+              "type": "BLOB"
+            },
+            {
+              "name": "uid",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "big",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "rating",
+              "schema": null,
+              "table": "books",
+              "type": "REAL"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "child",
+              "type": "INTEGER"
+            },
+            {
+              "name": "author_id",
+              "schema": null,
+              "table": "child",
+              "type": "INTEGER"
+            },
+            {
+              "name": "book_id",
+              "schema": null,
+              "table": "child",
+              "type": "INTEGER"
+            },
+            {
+              "name": "a",
+              "schema": null,
+              "table": "gen",
+              "type": "INTEGER"
+            },
+            {
+              "name": "b",
+              "schema": null,
+              "table": "gen",
+              "type": "INTEGER"
+            },
+            {
+              "name": "c",
+              "schema": null,
+              "table": "gen",
+              "type": "INTEGER"
+            },
+            {
+              "name": "d",
+              "schema": null,
+              "table": "gen",
+              "type": ""
+            },
+            {
+              "name": "a",
+              "schema": null,
+              "table": "no_key",
+              "type": "INTEGER"
+            },
+            {
+              "name": "b",
+              "schema": null,
+              "table": "no_key",
+              "type": "TEXT"
+            },
+            {
+              "name": "n",
+              "schema": null,
+              "table": "numbers",
+              "type": "INTEGER"
+            },
+            {
+              "name": "label",
+              "schema": null,
+              "table": "numbers",
+              "type": "TEXT"
+            },
+            {
+              "name": "rowid",
+              "schema": null,
+              "table": "shadow",
+              "type": "TEXT"
+            },
+            {
+              "name": "v",
+              "schema": null,
+              "table": "shadow",
+              "type": "INTEGER"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "strict_t",
+              "type": "INTEGER"
+            },
+            {
+              "name": "n",
+              "schema": null,
+              "table": "strict_t",
+              "type": "INT"
+            },
+            {
+              "name": "label",
+              "schema": null,
+              "table": "strict_t",
+              "type": "TEXT"
+            },
+            {
+              "name": "title",
+              "schema": null,
+              "table": "titles_only",
+              "type": "TEXT"
+            },
+            {
+              "name": "a",
+              "schema": null,
+              "table": "wr",
+              "type": "TEXT"
+            },
+            {
+              "name": "b",
+              "schema": null,
+              "table": "wr",
+              "type": "INTEGER"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "columns of a file",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/columns?path=%FILE%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "id",
+              "schema": null,
+              "table": "authors",
+              "type": "INTEGER"
+            },
+            {
+              "name": "name",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "born",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "meta",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "mood",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "book_id",
+              "schema": null,
+              "table": "book_tags",
+              "type": "INTEGER"
+            },
+            {
+              "name": "tag",
+              "schema": null,
+              "table": "book_tags",
+              "type": "TEXT"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "book_titles",
+              "type": "INTEGER"
+            },
+            {
+              "name": "title",
+              "schema": null,
+              "table": "book_titles",
+              "type": "TEXT"
+            },
+            {
+              "name": "author",
+              "schema": null,
+              "table": "book_titles",
+              "type": "TEXT"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "author_id",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "title",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "price",
+              "schema": null,
+              "table": "books",
+              "type": "NUMERIC"
+            },
+            {
+              "name": "published",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "in_print",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "cover",
+              "schema": null,
+              "table": "books",
+              "type": "BLOB"
+            },
+            {
+              "name": "uid",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "big",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "rating",
+              "schema": null,
+              "table": "books",
+              "type": "REAL"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "child",
+              "type": "INTEGER"
+            },
+            {
+              "name": "author_id",
+              "schema": null,
+              "table": "child",
+              "type": "INTEGER"
+            },
+            {
+              "name": "book_id",
+              "schema": null,
+              "table": "child",
+              "type": "INTEGER"
+            },
+            {
+              "name": "a",
+              "schema": null,
+              "table": "gen",
+              "type": "INTEGER"
+            },
+            {
+              "name": "b",
+              "schema": null,
+              "table": "gen",
+              "type": "INTEGER"
+            },
+            {
+              "name": "c",
+              "schema": null,
+              "table": "gen",
+              "type": "INTEGER"
+            },
+            {
+              "name": "d",
+              "schema": null,
+              "table": "gen",
+              "type": ""
+            },
+            {
+              "name": "a",
+              "schema": null,
+              "table": "no_key",
+              "type": "INTEGER"
+            },
+            {
+              "name": "b",
+              "schema": null,
+              "table": "no_key",
+              "type": "TEXT"
+            },
+            {
+              "name": "n",
+              "schema": null,
+              "table": "numbers",
+              "type": "INTEGER"
+            },
+            {
+              "name": "label",
+              "schema": null,
+              "table": "numbers",
+              "type": "TEXT"
+            },
+            {
+              "name": "rowid",
+              "schema": null,
+              "table": "shadow",
+              "type": "TEXT"
+            },
+            {
+              "name": "v",
+              "schema": null,
+              "table": "shadow",
+              "type": "INTEGER"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "strict_t",
+              "type": "INTEGER"
+            },
+            {
+              "name": "n",
+              "schema": null,
+              "table": "strict_t",
+              "type": "INT"
+            },
+            {
+              "name": "label",
+              "schema": null,
+              "table": "strict_t",
+              "type": "TEXT"
+            },
+            {
+              "name": "title",
+              "schema": null,
+              "table": "titles_only",
+              "type": "TEXT"
+            },
+            {
+              "name": "a",
+              "schema": null,
+              "table": "wr",
+              "type": "TEXT"
+            },
+            {
+              "name": "b",
+              "schema": null,
+              "table": "wr",
+              "type": "INTEGER"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure authors",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=authors"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [
+              {
+                "column": "mood",
+                "expression": "mood IN ('sad','ok','happy')",
+                "name": null
+              }
+            ],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "id",
+                "nullable": false,
+                "sqliteAutoincrement": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "name",
+                "nullable": false,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "born",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "meta",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "mood",
+                "nullable": true,
+                "type": "TEXT"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  "name"
+                ],
+                "keys": [
+                  {
+                    "column": "name",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "sqlite_autoindex_authors_1",
+                "primary": false,
+                "unique": true,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "authors",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": null
+            },
+            "references": [
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": null,
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "authors",
+                "schema": null,
+                "table": "books"
+              },
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": null,
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "authors",
+                "schema": null,
+                "table": "child"
+              }
+            ],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [
+              {
+                "columns": [
+                  "name"
+                ],
+                "name": null
+              }
+            ],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure books",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [
+              {
+                "column": "price",
+                "expression": "price IS NULL OR price >= 0",
+                "name": null
+              }
+            ],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "id",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "author_id",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "title",
+                "nullable": false,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "price",
+                "nullable": true,
+                "type": "NUMERIC"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "published",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "1",
+                "generated": false,
+                "name": "in_print",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "cover",
+                "nullable": true,
+                "type": "BLOB"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "uid",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "big",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "rating",
+                "nullable": true,
+                "type": "REAL"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": null,
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "authors",
+                "schema": null,
+                "table": "books"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  "title"
+                ],
+                "keys": [
+                  {
+                    "column": "title",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "books_title_idx",
+                "primary": false,
+                "unique": false,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "books",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": null
+            },
+            "references": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "CASCADE",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "book_tags"
+              },
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "SET NULL",
+                "onUpdate": "CASCADE",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "child"
+              }
+            ],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure book_tags",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=book_tags"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "book_id",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "tag",
+                "nullable": false,
+                "type": "TEXT"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "CASCADE",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "book_tags"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  "book_id",
+                  "tag"
+                ],
+                "keys": [
+                  {
+                    "column": "book_id",
+                    "descending": false,
+                    "expression": null
+                  },
+                  {
+                    "column": "tag",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "sqlite_autoindex_book_tags_1",
+                "primary": true,
+                "unique": true,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "book_tags",
+            "primaryKey": {
+              "columns": [
+                "book_id",
+                "tag"
+              ],
+              "name": null
+            },
+            "references": [],
+            "rowKey": [
+              "book_id",
+              "tag"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure numbers",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=numbers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "n",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "label",
+                "nullable": true,
+                "type": "TEXT"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "table",
+            "name": "numbers",
+            "primaryKey": {
+              "columns": [
+                "n"
+              ],
+              "name": null
+            },
+            "references": [],
+            "rowKey": [
+              "n"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure no_key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=no_key"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "a",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "b",
+                "nullable": true,
+                "type": "TEXT"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "table",
+            "name": "no_key",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [
+              "rowid"
+            ],
+            "rowKeyIsRowid": true,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure book_titles",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=book_titles"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "id",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "title",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "author",
+                "nullable": true,
+                "type": "TEXT"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "view",
+            "name": "book_titles",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure strict_t",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=strict_t"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "id",
+                "nullable": false,
+                "sqliteAutoincrement": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "n",
+                "nullable": false,
+                "type": "INT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": "NOCASE",
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "'x'",
+                "generated": false,
+                "name": "label",
+                "nullable": true,
+                "type": "TEXT"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "table",
+            "name": "strict_t",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": null
+            },
+            "references": [],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": true,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure wr",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=wr"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "a",
+                "nullable": false,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "b",
+                "nullable": false,
+                "type": "INTEGER"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  "a",
+                  "b"
+                ],
+                "keys": [
+                  {
+                    "column": "a",
+                    "descending": false,
+                    "expression": null
+                  },
+                  {
+                    "column": "b",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "sqlite_autoindex_wr_1",
+                "primary": true,
+                "unique": true,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "wr",
+            "primaryKey": {
+              "columns": [
+                "a",
+                "b"
+              ],
+              "name": null
+            },
+            "references": [],
+            "rowKey": [
+              "a",
+              "b"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure gen",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=gen"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [
+              {
+                "expression": "a > 0",
+                "name": "positive"
+              },
+              {
+                "expression": "b >= 0",
+                "name": null
+              }
+            ],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "a",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "b",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": "a + b",
+                "computedStored": false,
+                "defaultValue": null,
+                "generated": true,
+                "name": "c",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": "a * 2",
+                "computedStored": true,
+                "defaultValue": null,
+                "generated": true,
+                "name": "d",
+                "nullable": true,
+                "type": ""
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  "lower(a)",
+                  "b"
+                ],
+                "keys": [
+                  {
+                    "column": null,
+                    "descending": false,
+                    "expression": "lower(a)"
+                  },
+                  {
+                    "column": "b",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "gen_expr",
+                "primary": false,
+                "unique": false,
+                "where": "a > 1"
+              },
+              {
+                "columns": [
+                  "a",
+                  "b"
+                ],
+                "keys": [
+                  {
+                    "column": "a",
+                    "descending": false,
+                    "expression": null
+                  },
+                  {
+                    "column": "b",
+                    "descending": true,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "gen_ab",
+                "primary": false,
+                "unique": true,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "gen",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [
+              "rowid"
+            ],
+            "rowKeyIsRowid": true,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure shadow",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=shadow"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "rowid",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "v",
+                "nullable": true,
+                "type": "INTEGER"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "table",
+            "name": "shadow",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [
+              "_rowid_"
+            ],
+            "rowKeyIsRowid": true,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure child",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=child"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "id",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "author_id",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "book_id",
+                "nullable": true,
+                "type": "INTEGER"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "SET NULL",
+                "onUpdate": "CASCADE",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "child"
+              },
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": null,
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "authors",
+                "schema": null,
+                "table": "child"
+              }
+            ],
+            "indexes": [],
+            "kind": "table",
+            "name": "child",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": null
+            },
+            "references": [],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure titles_only",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=titles_only"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "title",
+                "nullable": true,
+                "type": "TEXT"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "view",
+            "name": "titles_only",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure BOOKS",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=BOOKS"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [
+              {
+                "column": "price",
+                "expression": "price IS NULL OR price >= 0",
+                "name": null
+              }
+            ],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "id",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "author_id",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "title",
+                "nullable": false,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "price",
+                "nullable": true,
+                "type": "NUMERIC"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "published",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "1",
+                "generated": false,
+                "name": "in_print",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "cover",
+                "nullable": true,
+                "type": "BLOB"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "uid",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "big",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "rating",
+                "nullable": true,
+                "type": "REAL"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": null,
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "authors",
+                "schema": null,
+                "table": "books"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  "title"
+                ],
+                "keys": [
+                  {
+                    "column": "title",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "books_title_idx",
+                "primary": false,
+                "unique": false,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "books",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": null
+            },
+            "references": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "CASCADE",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "book_tags"
+              },
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "SET NULL",
+                "onUpdate": "CASCADE",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "child"
+              }
+            ],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure of a file",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/structure?path=%FILE%&table=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [
+              {
+                "column": "price",
+                "expression": "price IS NULL OR price >= 0",
+                "name": null
+              }
+            ],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "id",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "author_id",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "title",
+                "nullable": false,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "price",
+                "nullable": true,
+                "type": "NUMERIC"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "published",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "1",
+                "generated": false,
+                "name": "in_print",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "cover",
+                "nullable": true,
+                "type": "BLOB"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "uid",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "big",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "rating",
+                "nullable": true,
+                "type": "REAL"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": null,
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "authors",
+                "schema": null,
+                "table": "books"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  "title"
+                ],
+                "keys": [
+                  {
+                    "column": "title",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "books_title_idx",
+                "primary": false,
+                "unique": false,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "books",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": null
+            },
+            "references": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "CASCADE",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "book_tags"
+              },
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "SET NULL",
+                "onUpdate": "CASCADE",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "child"
+              }
+            ],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure without a table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table query param required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "structure of a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=nope"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"nope\" not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "structure of a missing table with a schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=nope&schema=main"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"main.nope\" not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "structure of a sqlite internal table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=sqlite_sequence"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "name",
+                "nullable": true,
+                "type": ""
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "seq",
+                "nullable": true,
+                "type": ""
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "table",
+            "name": "sqlite_sequence",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [
+              "rowid"
+            ],
+            "rowKeyIsRowid": true,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql table books",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=table&name=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE books (\n  id INTEGER PRIMARY KEY,\n  author_id INTEGER REFERENCES authors(id),\n  title TEXT NOT NULL,\n  price NUMERIC CHECK (price IS NULL OR price >= 0),\n  published TEXT,\n  in_print INTEGER NOT NULL DEFAULT 1,\n  cover BLOB,\n  uid TEXT,\n  big INTEGER,\n  rating REAL\n);\nCREATE INDEX books_title_idx ON books (title);",
+            "insert": "INSERT INTO \"books\" (\"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\")\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "kind": "table",
+            "select": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"books\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql table gen",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=table&name=gen"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE gen (a INTEGER, b INTEGER, c INTEGER GENERATED ALWAYS AS (a + b) VIRTUAL, d AS (a * 2) STORED, CONSTRAINT positive CHECK (a > 0), CHECK (b >= 0));\nCREATE UNIQUE INDEX gen_ab ON gen (a, b DESC);\nCREATE INDEX gen_expr ON gen (lower(a), b) WHERE a > 1;",
+            "insert": "INSERT INTO \"gen\" (\"a\", \"b\")\nVALUES (?, ?);",
+            "kind": "table",
+            "select": "SELECT \"a\", \"b\", \"c\", \"d\"\nFROM \"gen\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql view book_titles",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=view&name=book_titles"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE VIEW book_titles AS SELECT b.id, b.title, a.name AS author FROM books b LEFT JOIN authors a ON a.id = b.author_id;",
+            "kind": "view",
+            "select": "SELECT \"id\", \"title\", \"author\"\nFROM \"book_titles\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql table book_titles",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=table&name=book_titles"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE VIEW book_titles AS SELECT b.id, b.title, a.name AS author FROM books b LEFT JOIN authors a ON a.id = b.author_id;",
+            "kind": "view",
+            "select": "SELECT \"id\", \"title\", \"author\"\nFROM \"book_titles\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql view books",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=view&name=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE books (\n  id INTEGER PRIMARY KEY,\n  author_id INTEGER REFERENCES authors(id),\n  title TEXT NOT NULL,\n  price NUMERIC CHECK (price IS NULL OR price >= 0),\n  published TEXT,\n  in_print INTEGER NOT NULL DEFAULT 1,\n  cover BLOB,\n  uid TEXT,\n  big INTEGER,\n  rating REAL\n);\nCREATE INDEX books_title_idx ON books (title);",
+            "insert": "INSERT INTO \"books\" (\"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\")\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "kind": "table",
+            "select": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"books\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql matview books",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=matview&name=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE books (\n  id INTEGER PRIMARY KEY,\n  author_id INTEGER REFERENCES authors(id),\n  title TEXT NOT NULL,\n  price NUMERIC CHECK (price IS NULL OR price >= 0),\n  published TEXT,\n  in_print INTEGER NOT NULL DEFAULT 1,\n  cover BLOB,\n  uid TEXT,\n  big INTEGER,\n  rating REAL\n);\nCREATE INDEX books_title_idx ON books (title);",
+            "insert": "INSERT INTO \"books\" (\"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\")\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "kind": "table",
+            "select": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"books\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql trigger books_touch",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=trigger&name=books_touch"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TRIGGER books_touch BEFORE UPDATE ON books FOR EACH ROW BEGIN SELECT 1; END;",
+            "kind": "trigger"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql trigger child_ins",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=trigger&name=child_ins"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TRIGGER child_ins AFTER INSERT ON child BEGIN SELECT 1; END;",
+            "kind": "trigger"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql table no_key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=table&name=no_key"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE no_key (a INTEGER, b TEXT);",
+            "insert": "INSERT INTO \"no_key\" (\"a\", \"b\")\nVALUES (?, ?);",
+            "kind": "table",
+            "select": "SELECT \"a\", \"b\"\nFROM \"no_key\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql table strict_t",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=table&name=strict_t"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE strict_t (id INTEGER PRIMARY KEY AUTOINCREMENT, n INT NOT NULL, label TEXT COLLATE NOCASE DEFAULT 'x') STRICT;",
+            "insert": "INSERT INTO \"strict_t\" (\"n\", \"label\")\nVALUES (?, ?);",
+            "kind": "table",
+            "select": "SELECT \"id\", \"n\", \"label\"\nFROM \"strict_t\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql of a file",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/object-sql?path=%FILE%&kind=table&name=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE books (\n  id INTEGER PRIMARY KEY,\n  author_id INTEGER REFERENCES authors(id),\n  title TEXT NOT NULL,\n  price NUMERIC CHECK (price IS NULL OR price >= 0),\n  published TEXT,\n  in_print INTEGER NOT NULL DEFAULT 1,\n  cover BLOB,\n  uid TEXT,\n  big INTEGER,\n  rating REAL\n);\nCREATE INDEX books_title_idx ON books (title);",
+            "insert": "INSERT INTO \"books\" (\"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\")\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "kind": "table",
+            "select": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"books\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql of a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=table&name=nope"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "nope not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql of a missing table with a schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=table&name=nope&schema=main"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "main.nope not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql of a function",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=function&name=f"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "f not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql without a kind",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?name=books"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "kind and name query params required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql with an unknown kind",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=thing&name=books"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "kind and name query params required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql without a name",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/object-sql?kind=table"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "kind and name query params required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "catalog on an unknown connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/99999/objects"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    }
+  ]
+}

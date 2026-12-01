@@ -27,6 +27,26 @@ pub(super) struct Ready {
     pub id: i64,
     pub name: String,
     pub kind: String,
+    /// A SQLite file or saved SQLite connection, already resolved: the routes then read it directly, not through `cfg`.
+    pub sqlite: Option<std::sync::Arc<super::sqlite_target::Target>>,
+}
+
+impl Ready {
+    pub(super) fn of_sqlite(t: super::sqlite_target::Target) -> Self {
+        let (id, name) = match &t.saved {
+            Some((id, name)) => (*id, name.clone()),
+            None => (0, t.subject().name.to_owned()),
+        };
+        Self { cfg: Cfg(Vec::new()), readonly: t.readonly, postgres: false, id, name, kind: "sqlite".into(), sqlite: Some(std::sync::Arc::new(t)) }
+    }
+
+    /// Who the audit log names: a saved connection by id, a database file by its path.
+    pub(super) fn subject(&self) -> audit::Subject<'_> {
+        match &self.sqlite {
+            Some(t) => t.subject(),
+            None => audit::Subject { id: Some(self.id), name: &self.name, db_type: &self.kind },
+        }
+    }
 }
 
 fn failure(message: impl Into<String>) -> Response {
@@ -48,7 +68,7 @@ pub(super) async fn ready(s: &Server, id: String, q: &Params, with_database: boo
             cfg = config::with_database(&cfg, &d).map_err(|m| refuse(StatusCode::BAD_REQUEST, &m))?;
         }
     }
-    Ok(Ready { postgres: o.row.kind == "postgres", readonly: o.row.readonly != 0, cfg, id: o.row.id, name: o.row.name.clone(), kind: o.row.kind.clone() })
+    Ok(Ready { postgres: o.row.kind == "postgres", readonly: o.row.readonly != 0, cfg, id: o.row.id, name: o.row.name.clone(), kind: o.row.kind.clone(), sqlite: None })
 }
 
 /// Opens the session and runs `body` under the structure timeout; a failure is the 500 the pinned routes answer.

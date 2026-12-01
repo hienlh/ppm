@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use std::time::Instant;
 
-fn cell(value: ValueRef<'_>) -> Value {
+pub(super) fn cell(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(n) if n.unsigned_abs() > 9_007_199_254_740_991 => json!(n.to_string()),
@@ -76,13 +76,13 @@ pub(super) async fn execute(
         let cap = t.row_cap().unwrap_or(usize::MAX);
         let journal_mode = sql.trim_start().to_ascii_lowercase().starts_with("pragma journal_mode");
         let run = || -> Result<Value, Failure> {
-            let mut stmt = db.prepare(&sql)?;
+            let (mut stmt, more) = super::sqlite_run::prepare_first(db, &sql)?;
             let mut columns: Vec<_> = stmt.columns().map(|col| json!({"name":col.name(),"type":col.decl_type().unwrap_or("")})).collect();
             let mut rows = Vec::new();
             let select = !columns.is_empty();
             let mut truncated = false;
             let changed = if select {
-                let mut cursor = stmt.query([])?;
+                let mut cursor = stmt.raw_query();
                 while let Some(row) = cursor.next()? {
                     if rows.len() == cap {
                         truncated = true;
@@ -107,7 +107,15 @@ pub(super) async fn execute(
                 }
                 0
             } else {
-                stmt.execute([])?
+                let before = db.total_changes();
+                if more {
+                    // A first statement that returns no rows: `run` executes every statement in the text.
+                    drop(stmt);
+                    db.execute_batch(&sql)?;
+                } else {
+                    stmt.raw_execute()?;
+                }
+                (db.total_changes() - before) as usize
             };
             let mut data = json!({"columns":columns,"rows":rows,"rowsAffected":changed,"changeType":if select {"select"} else {"modify"},"executionTimeMs":started.elapsed().as_millis()});
             if truncated {

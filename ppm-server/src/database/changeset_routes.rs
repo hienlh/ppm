@@ -2,7 +2,7 @@
 //! one-change endpoints (`PUT /cell`, `DELETE /row`, `POST /rows/delete`, `POST /row`), which run as changesets. What the pinned
 //! `database-changeset.ts`, `changeset.service.ts` and the two adapters' `applyChangeset` answer, audited as they audit.
 use super::{
-    audit::{self, Caller, Entry, Subject},
+    audit::{self, Caller, Entry},
     catalog_my, catalog_pg,
     cs_build::{self, Built, CsTable, Fk, Param, Stmt, StmtKind, ValidChangeset},
     grid::{Dialect, GridColumn, Kind},
@@ -29,7 +29,7 @@ const READ_ONLY_SQL_TRANSACTION: &str = "25006";
 const ISOLATION_LEVELS: [&str; 4] = ["READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"];
 
 fn dialect_of(r: &Ready) -> Dialect {
-    Dialect { postgres: r.postgres }
+    Dialect { postgres: r.postgres, sqlite: r.sqlite.is_some() }
 }
 fn default_schema(r: &Ready) -> Option<&'static str> {
     r.postgres.then_some("public")
@@ -118,7 +118,7 @@ async fn pg_apply(client: &tokio_postgres::Client, statements: &[Stmt], level: O
     }
     let mut counts = Vec::new();
     for (i, s) in statements.iter().enumerate() {
-        let sql = s.sql(Dialect { postgres: true });
+        let sql = s.sql(Dialect { postgres: true, sqlite: false });
         let run = async {
             let prepared = client.prepare(&sql).await?;
             let types: Vec<Type> = prepared.params().to_vec();
@@ -151,8 +151,57 @@ async fn pg_apply(client: &tokio_postgres::Client, statements: &[Stmt], level: O
     Applied::Counts(counts)
 }
 
+/// A parameter as bun:sqlite binds it.
+fn sqlite_param(p: &Param) -> rusqlite::types::Value {
+    use rusqlite::types::Value as V;
+    match p {
+        Param::Null => V::Null,
+        Param::Bool(b) => V::Integer(*b as i64),
+        Param::Num(n) => super::sqlite_run::bind(&Value::Number(n.clone())),
+        Param::Str(s) => V::Text(s.clone()),
+        Param::Bytes(b) => V::Blob(b.clone()),
+        Param::Other(v) => V::Text(v.stringify()),
+    }
+}
+
+/// `applyChangeset` of the pinned `sqlite.service.ts`: one transaction, in order; a change count is what the statement and the
+/// foreign keys it set off changed, which is how bun:sqlite counts.
+fn sqlite_apply(db: &rusqlite::Connection, statements: &[Stmt]) -> Applied {
+    let message = |e: rusqlite::Error| DbErr { message: Failure::from(e).1, state: String::new(), errno: 0 };
+    if let Err(e) = db.execute_batch("BEGIN") {
+        return Applied::Other(message(e));
+    }
+    let mut counts = Vec::new();
+    for (i, s) in statements.iter().enumerate() {
+        let bound: Vec<rusqlite::types::Value> = s.params.iter().map(sqlite_param).collect();
+        let before = db.total_changes();
+        let run = db.prepare(&s.sql(Dialect { postgres: false, sqlite: true })).and_then(|mut stmt| stmt.execute(rusqlite::params_from_iter(bound)));
+        match run {
+            Err(e) => {
+                let _ = db.execute_batch("ROLLBACK");
+                return Applied::Statement(StatementError { index: Some(i), db: Some(message(e)), affected: None });
+            }
+            Ok(_) => {
+                let n = db.total_changes() - before;
+                if s.expect_one && n != 1 {
+                    let _ = db.execute_batch("ROLLBACK");
+                    return Applied::Statement(StatementError { index: Some(i), db: None, affected: Some(n) });
+                }
+                counts.push(n);
+            }
+        }
+    }
+    if let Err(e) = db.execute_batch("COMMIT") {
+        if !db.is_autocommit() {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        return Applied::Statement(StatementError { index: None, db: Some(message(e)), affected: None });
+    }
+    Applied::Counts(counts)
+}
+
 async fn my_run(conn: &mut mysql_async::Conn, s: &Stmt) -> Result<u64, mysql_async::Error> {
-    let stmt = conn.prep(s.sql(Dialect { postgres: false })).await?;
+    let stmt = conn.prep(s.sql(Dialect { postgres: false, sqlite: false })).await?;
     let params = if s.params.is_empty() { MyParams::Empty } else { MyParams::Positional(s.params.iter().enumerate().map(|(i, p)| my_value_of(p, stmt.params().get(i))).collect()) };
     let out = async {
         let result = conn.exec_iter(stmt.clone(), params).await?;
@@ -169,8 +218,23 @@ async fn my_run(conn: &mut mysql_async::Conn, s: &Stmt) -> Result<u64, mysql_asy
 pub(super) async fn read_rows(conn: &mut Conn, s: &Stmt) -> Result<Vec<Vec<super::export_text::XV>>, DbErr> {
     use super::export_text::{my_x, pg_x, XV};
     match conn {
+        Conn::Sqlite(db) => {
+            let bound: Vec<rusqlite::types::Value> = s.params.iter().map(sqlite_param).collect();
+            let sql = s.sql(Dialect { postgres: false, sqlite: true });
+            tokio::task::block_in_place(|| -> rusqlite::Result<Vec<Vec<XV>>> {
+                let mut stmt = db.prepare(&sql)?;
+                let count = stmt.column_count();
+                let mut cursor = stmt.query(rusqlite::params_from_iter(bound))?;
+                let mut out = Vec::new();
+                while let Some(row) = cursor.next()? {
+                    out.push((0..count).map(|i| row.get_ref(i).map(super::sqlite_run::export_value)).collect::<rusqlite::Result<Vec<_>>>()?);
+                }
+                Ok(out)
+            })
+            .map_err(|e| DbErr { message: Failure::from(e).1, state: String::new(), errno: 0 })
+        }
         Conn::Pg(c) => {
-            let prepared = c.prepare(&s.sql(Dialect { postgres: true })).await.map_err(|e| pg_err(&e))?;
+            let prepared = c.prepare(&s.sql(Dialect { postgres: true, sqlite: false })).await.map_err(|e| pg_err(&e))?;
             let types: Vec<Type> = prepared.params().to_vec();
             let columns: Vec<Type> = prepared.columns().iter().map(|c| c.type_().clone()).collect();
             let literal = s.render(|n| pg_literal_for(types.get(n - 1).map_or(25, Type::oid), &s.params[n - 1]));
@@ -183,7 +247,7 @@ pub(super) async fn read_rows(conn: &mut Conn, s: &Stmt) -> Result<Vec<Vec<super
             Ok(out)
         }
         Conn::My(c) => {
-            let stmt = c.prep(s.sql(Dialect { postgres: false })).await.map_err(|e| my_err(&e))?;
+            let stmt = c.prep(s.sql(Dialect { postgres: false, sqlite: false })).await.map_err(|e| my_err(&e))?;
             let params = if s.params.is_empty() { MyParams::Empty } else { MyParams::Positional(s.params.iter().enumerate().map(|(i, p)| my_value_of(p, stmt.params().get(i))).collect()) };
             let out = async {
                 let mut result = c.exec_iter(stmt.clone(), params).await?;
@@ -252,6 +316,7 @@ impl Prep {
 
 async fn foreign_keys(conn: &mut Conn) -> Result<Vec<Fk>, String> {
     let list = match conn {
+        Conn::Sqlite(db) => tokio::task::block_in_place(|| super::sqlite_catalog::list_foreign_keys(db)).map_err(|e| Failure::from(e).1)?,
         Conn::Pg(c) => {
             let version = catalog_pg::version(c).await.map_err(|e| pg_err(&e).message)?;
             catalog_pg::list_foreign_keys(c, version).await.map_err(|e| pg_err(&e).message)?
@@ -268,7 +333,7 @@ async fn prepare(conn: &mut Conn, d: Dialect, cs: &ValidChangeset) -> Result<(Cs
         Fail::Request(m) => Prep::Request(m),
         Fail::Db(e) => Prep::Db(e.message),
     })?;
-    let table = CsTable { schema: cs.schema.clone(), name: cs.table.clone(), columns: loaded.columns };
+    let table = CsTable { schema: cs.schema.clone(), name: cs.table.clone(), columns: loaded.columns, rowid_aliases: loaded.rowid_aliases };
     let fks = if cs.deletes.is_empty() { vec![] } else { foreign_keys(conn).await.map_err(Prep::Db)? };
     let built = cs_build::build_changeset(d, &table, cs, &fks).map_err(|e| Prep::Request(e.0))?;
     Ok((table, built))
@@ -303,7 +368,7 @@ async fn attempted_script(r: &Ready, cs: &ValidChangeset) -> String {
     for k in &cs.deletes {
         add(k);
     }
-    let table = CsTable { schema: cs.schema.clone(), name: cs.table.clone(), columns: names.into_iter().map(|name| GridColumn { name, ty: String::new(), kind: Kind::Other }).collect() };
+    let table = CsTable { schema: cs.schema.clone(), name: cs.table.clone(), columns: names.into_iter().map(|name| GridColumn { name, ty: String::new(), kind: Kind::Other }).collect(), rowid_aliases: Vec::new() };
     let without_cascade = ValidChangeset { cascade: vec![], ..cs.clone() };
     match cs_build::build_changeset(d, &table, &without_cascade, &[]) {
         Ok(b) => cs_build::script(&b.statements),
@@ -314,7 +379,7 @@ async fn attempted_script(r: &Ready, cs: &ValidChangeset) -> String {
 // ---- audit and answers -----------------------------------------------------------------------------------------
 
 fn log(s: &Server, r: &Ready, caller: &Caller, entry: &Entry) -> Option<String> {
-    audit::insert(&s.home, &Subject { id: Some(r.id), name: &r.name, db_type: &r.kind }, caller, entry).err().map(|f| f.1)
+    audit::insert(&s.home, &r.subject(), caller, entry).err().map(|f| f.1)
 }
 
 fn finish(mut response: Response, failed: Option<String>) -> Response {
@@ -380,6 +445,7 @@ async fn apply_and_audit(s: &Server, r: &Ready, caller: &Caller, built: &Built, 
         let level = isolation(r)?;
         let mut conn = open(r).await?;
         let out = match &mut conn {
+            Conn::Sqlite(db) => tokio::task::block_in_place(|| sqlite_apply(db, statements)),
             Conn::Pg(c) => pg_apply(c, statements, level.as_deref()).await,
             Conn::My(c) => my_apply(c, statements, level.as_deref()).await,
         };
@@ -461,6 +527,10 @@ pub(super) async fn preview(State(s): State<Server>, Param_(id): Param_<String>,
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    preview_with(r, body).await
+}
+
+pub(super) async fn preview_with(r: Ready, body: Bytes) -> Result<Response, Failure> {
     let cs = match read_changeset(&r, &body) {
         Ok(cs) => cs,
         Err(resp) => return Ok(resp),
@@ -483,11 +553,15 @@ pub(super) async fn preview(State(s): State<Server>, Param_(id): Param_<String>,
 
 /// `POST /connections/:id/changeset/apply` — every statement in one transaction, or none.
 pub(super) async fn apply(State(s): State<Server>, Param_(id): Param_<String>, Query(q): Query<Params>, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
-    let started = Instant::now();
     let r = match ready(&s, id, &q, true).await {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    apply_with(s, r, q, headers, body).await
+}
+
+pub(super) async fn apply_with(s: Server, r: Ready, q: Params, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
+    let started = Instant::now();
     let cs = match read_changeset(&r, &body) {
         Ok(cs) => cs,
         Err(resp) => return Ok(resp),
@@ -636,11 +710,15 @@ async fn legacy_write(s: &Server, r: &Ready, q: &Params, headers: &HeaderMap, bo
 
 /// `PUT /connections/:id/cell` — body: `{ table, schema?, pkColumn, pkValue | key, column, value }`; 409 when no row has that key.
 pub(super) async fn cell(State(s): State<Server>, Param_(id): Param_<String>, Query(q): Query<Params>, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
-    let started = Instant::now();
     let r = match ready(&s, id, &q, true).await {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    cell_with(s, r, q, headers, body).await
+}
+
+pub(super) async fn cell_with(s: Server, r: Ready, q: Params, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
+    let started = Instant::now();
     let b = lenient(&body);
     let key = legacy_key(&b);
     let column = b.get("column").filter(|c| truthy(Some(c))).map(OValue::js_text);
@@ -668,11 +746,15 @@ pub(super) async fn cell(State(s): State<Server>, Param_(id): Param_<String>, Qu
 
 /// `DELETE /connections/:id/row` — body: `{ table, schema?, pkColumn, pkValue | key }`.
 pub(super) async fn delete_row(State(s): State<Server>, Param_(id): Param_<String>, Query(q): Query<Params>, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
-    let started = Instant::now();
     let r = match ready(&s, id, &q, true).await {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    delete_row_with(s, r, q, headers, body).await
+}
+
+pub(super) async fn delete_row_with(s: Server, r: Ready, q: Params, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
+    let started = Instant::now();
     let b = lenient(&body);
     let wanted = truthy(b.get("key")) || !matches!(b.get("pkValue"), None | Some(OValue::Null));
     let key = if wanted { legacy_key(&b) } else { None };
@@ -686,11 +768,15 @@ pub(super) async fn delete_row(State(s): State<Server>, Param_(id): Param_<Strin
 
 /// `POST /connections/:id/rows/delete` — all rows or none; body: `{ table, schema?, pkColumn, pkValues[] | keys[] }`.
 pub(super) async fn delete_rows(State(s): State<Server>, Param_(id): Param_<String>, Query(q): Query<Params>, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
-    let started = Instant::now();
     let r = match ready(&s, id, &q, true).await {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    delete_rows_with(s, r, q, headers, body).await
+}
+
+pub(super) async fn delete_rows_with(s: Server, r: Ready, q: Params, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
+    let started = Instant::now();
     let b = lenient(&body);
     let keys: Vec<OValue> = match (b.get("keys"), b.get("pkValues"), b.get("pkColumn")) {
         (Some(OValue::Array(k)), _, _) => k.clone(),
@@ -721,11 +807,15 @@ pub(super) async fn delete_rows(State(s): State<Server>, Param_(id): Param_<Stri
 
 /// `POST /connections/:id/row` — insert a new row; body: `{ table, schema?, values }`.
 pub(super) async fn insert_row(State(s): State<Server>, Param_(id): Param_<String>, Query(q): Query<Params>, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
-    let started = Instant::now();
     let r = match ready(&s, id, &q, true).await {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
+    insert_row_with(s, r, q, headers, body).await
+}
+
+pub(super) async fn insert_row_with(s: Server, r: Ready, q: Params, headers: HeaderMap, body: Bytes) -> Result<Response, Failure> {
+    let started = Instant::now();
     let b = lenient(&body);
     let values = match b.get("values") {
         Some(OValue::Object(m)) => m.clone(),
