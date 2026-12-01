@@ -775,4 +775,41 @@ mod tests {
         }
         assert_eq!(drained, host::MAX_QUEUED_FRAMES);
     }
+
+    #[test]
+    fn dropped_jpeg_does_not_charge_in_flight_and_keeps_chrome_ack_accounting() {
+        let mut pacer = host::PacerState::default();
+        pacer.note_chrome_frame(true, 10);
+        assert_eq!(pacer.in_flight, 1);
+        assert_eq!(pacer.chrome_unacked, 1);
+        // Dropped frame (stalled viewer queue full): in_flight unchanged, chrome_unacked still advances.
+        pacer.note_chrome_frame(false, 11);
+        assert_eq!(pacer.in_flight, 1);
+        assert_eq!(pacer.chrome_unacked, 2);
+    }
+
+    #[test]
+    fn link_monitor_and_scale_choice_match_ts_thresholds() {
+        let mut link = host::LinkMonitor::default();
+        // Fast link: never limited -> None -> scale 1.0
+        link.on_viewer_ack(1000);
+        link.on_viewer_ack(1050);
+        link.on_viewer_ack(1100);
+        assert_eq!(link.link_fps(1100), None);
+        assert_eq!(host::choose_scale(true, link.link_fps(1100), 30.0), 1.0);
+
+        // Slow limited link (~4 fps): 4 / 0.57 = 7.0 < 12 -> scale 0.5 while moving, 1.0 when still
+        link.reset();
+        link.on_viewer_limited(1000);
+        link.on_viewer_ack(1000);
+        link.on_viewer_ack(1250);
+        link.on_viewer_ack(1500);
+        let fps = link.link_fps(1500).unwrap();
+        assert!((fps - 4.0).abs() < 0.01);
+        assert_eq!(host::choose_scale(true, Some(fps), 30.0), 0.5);
+        assert_eq!(host::choose_scale(false, Some(fps), 30.0), 1.0);
+
+        // Medium limited link (~8 fps): 8 / 0.57 = 14.0 >= 12 -> scale 0.75
+        assert_eq!(host::choose_scale(true, Some(8.0), 30.0), 0.75);
+    }
 }
