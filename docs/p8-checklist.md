@@ -14,6 +14,7 @@
     - [ ] Assistant open_tab DB table → next grid load audits it once (TS takeAssistantTableOpen); pair the full path after the p9 merge
   - [ ] Manager assignment, replacement, modes, delegation, task and spec approvals. Verify the rules guard on disk, rule proposals, diffs, approval, revert and recovery. Candidate checks are paired at `add1356`.
   - [ ] Cards and `report_to_assistant`. Cover source attribution, file attachments, list and paging, answering, forwarding, dismissal, restore, withdrawals, concurrent answers and global events. Waiting counts are paired at `5f81f05`.
+  - The `b00dcd4` integration passed 148 Rust tests, including five wake traces from pinned TypeScript. The paired Telegram routes, settings and bridge fixtures passed 30, 66 and 31 steps respectively. Production wake/watch registration and scanning interrupted sessions remain open.
   - [ ] Wake queue, busy-session delivery, coalescing, quiet hours, clock changes and recovery. Check which events can start unattended turns.
   - [ ] Daily digest scheduling, manager opt-in, late or missing responses and restart during collection. Exercise a fixture clock and verify the final card.
   - [ ] Persistent watches. Verify triggering, cancellation, id migration, restart and delivery to the originating Assistant.

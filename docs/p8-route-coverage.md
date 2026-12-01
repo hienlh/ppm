@@ -1,8 +1,8 @@
 # P8 route coverage
 
-**Gate open.** Of 193 HTTP method and route pairs, 34 returned 501. Three mounted methods returned 405: PUT on `/api/assistant/settings`, PUT on `/api/settings/clawbot` and POST on `/api/tasks/notify-manager`. The group socket upgraded successfully. GET on `/api/settings/clawbot` returned 404 through the generic settings handler; the bridge settings contract remains open.
+**Gate open.** The sweep at `b00dcd4` found 25 responses with status 501 across 193 HTTP method and route pairs. PUT on `/api/assistant/settings` and POST on `/api/tasks/notify-manager` returned 405. The group WebSocket upgraded successfully.
 
-The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `12d67bd3843f8806375192b32d5324d6494168f0f03bbe9917e1ccc8601cd6ea`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
+The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `4c827c4d1fc646c97c56670ba5f7e2a3e9a27132b620d9e1b56483828c399f5f`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
 Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-coverage`. It exits nonzero on a 501, unexpected method rejection or HTML fallback, or a failed WebSocket upgrade.
 
@@ -50,9 +50,9 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/assistant/settings` | PUT | 405 | p8-route-coverage |
 | `/api/assistant/settings-changes` | GET | 501 | p8-route-coverage |
 | `/api/assistant/settings-changes/:id/undo` | POST | 501 | p8-route-coverage |
-| `/api/assistant/telegram` | GET | 501 | p8-route-coverage |
-| `/api/assistant/telegram/bind` | POST | 501 | p8-route-coverage |
-| `/api/assistant/telegram/legacy-memories` | GET | 501 | p8-route-coverage |
+| `/api/assistant/telegram` | GET | 200 | p8-route-coverage |
+| `/api/assistant/telegram/bind` | POST | 400 | p8-route-coverage |
+| `/api/assistant/telegram/legacy-memories` | GET | 200 | p8-route-coverage |
 | `/api/assistant/waiting` | GET | 200 | p8-route-coverage |
 | `/api/card-files/:id` | GET | 404 | p8-route-coverage |
 | `/api/card-files/:id/info` | GET | 404 | p8-route-coverage |
@@ -159,14 +159,14 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/sessions-mcp` | PATCH | 401 | p8-route-coverage |
 | `/api/sessions-mcp` | POST | 401 | p8-route-coverage |
 | `/api/sessions-mcp` | PUT | 401 | p8-route-coverage |
-| `/api/settings/clawbot` | GET | 404 | p8-route-coverage |
-| `/api/settings/clawbot` | PUT | 405 | p8-route-coverage |
-| `/api/settings/clawbot/paired` | GET | 501 | p8-route-coverage |
-| `/api/settings/clawbot/paired/:chatId` | DELETE | 501 | p8-route-coverage |
-| `/api/settings/clawbot/telegram` | GET | 501 | p8-route-coverage |
-| `/api/settings/clawbot/telegram` | PUT | 501 | p8-route-coverage |
-| `/api/settings/clawbot/telegram/connect` | DELETE | 501 | p8-route-coverage |
-| `/api/settings/clawbot/telegram/connect` | POST | 501 | p8-route-coverage |
+| `/api/settings/clawbot` | GET | 200 | p8-route-coverage |
+| `/api/settings/clawbot` | PUT | 200 | p8-route-coverage |
+| `/api/settings/clawbot/paired` | GET | 200 | p8-route-coverage |
+| `/api/settings/clawbot/paired/:chatId` | DELETE | 200 | p8-route-coverage |
+| `/api/settings/clawbot/telegram` | GET | 200 | p8-route-coverage |
+| `/api/settings/clawbot/telegram` | PUT | 200 | p8-route-coverage |
+| `/api/settings/clawbot/telegram/connect` | DELETE | 200 | p8-route-coverage |
+| `/api/settings/clawbot/telegram/connect` | POST | 400 | p8-route-coverage |
 | `/api/settings/telegram` | GET | 200 | p8-route-coverage |
 | `/api/settings/telegram` | PUT | 200 | p8-route-coverage |
 | `/api/settings/telegram/test` | POST | 400 | p8-route-coverage |
