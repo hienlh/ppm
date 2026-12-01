@@ -189,14 +189,22 @@ pub(super) async fn disconnect(State(s): State<Server>, Param(id): Param<String>
         // A file has no pool to close and no login to forget.
         return Ok((StatusCode::OK, Json(json!({"ok":true,"data":{"disconnected":true}}))).into_response());
     }
-    api::db(s, move |db| {
+    let (response, tunnel) = api::db(s.clone(), move |db| {
         servers::schema(db)?;
         Ok(match found(db, &id)? {
-            Err(r) => r,
-            Ok(row) => servers::disconnect(&row, &body),
+            Err(r) => (r, None),
+            Ok(row) => {
+                let tunnel = servers::key(&s).ok().and_then(|k| servers::open(&k, &row).ok()).and_then(|c| super::ssh_tunnel::Settings::of(&c));
+                (servers::disconnect(&row, &body), tunnel)
+            }
         })
     })
-    .await
+    .await?;
+    // The tunnel is down before the answer, so Disconnect means what it says.
+    if let Some(settings) = tunnel {
+        super::ssh_tunnel::close_settings(&settings).await;
+    }
+    Ok(response)
 }
 
 pub(super) async fn tables(State(s): State<Server>, Param(id): Param<String>, Query(q): Query<Params>) -> Result<Response, Failure> {

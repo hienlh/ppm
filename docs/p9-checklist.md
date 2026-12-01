@@ -12,7 +12,7 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [ ] All mounted P9 routes pass the paired inventory in `docs/p9-route-coverage.md`
 - [ ] Saved SQLite connections: route discovery, query, edit, grid and downloads by saved connection ID
 - [ ] External database drivers (PostgreSQL, MySQL)
-- [ ] SSH tunnel driver: install, password and key authentication, PostgreSQL and MySQL connections, failure and disconnect cleanup against a disposable sshd
+- [x] SSH tunnel driver: 424 before install, install, password, key file (ed25519, RSA, passphrase), agent and bastion logins, host-key trust and change refusal, failures, teardown on disconnect, delete and driver removal, `GET /api/db/ssh/agent`; PostgreSQL and MySQL against a disposable sshd (`tests/contracts/run-p9-db-ssh.sh`: 68 steps per engine, paired with the TypeScript oracle, 0 differences)
 - [x] Canvas preview and refresh
 - [x] Canvas token hard-cap rotation tested
 - [x] Print preview (page and slide HTML, CSP, refresh refusal)

@@ -1,6 +1,7 @@
 //! Connections to a saved PostgreSQL / MySQL server and what the connection form's Test shows of them.
 use super::{
     config::{Cfg, J},
+    ssh_tunnel,
     tls::{self, Files, Verify},
     url::{self, Engine, Parse, Parts},
 };
@@ -174,6 +175,13 @@ pub(crate) struct Target {
     pub parts: Parts,
     pub engine: Engine,
     pub files: Files,
+    /// The SSH tunnel the connection goes through, when its tab turns one on.
+    pub ssh: Option<ssh_tunnel::Settings>,
+}
+
+/// A tunnel failure in the pinned server's words: its hint goes first in Details, and it has no code line.
+pub(crate) fn ssh_error(e: ssh_tunnel::SshError) -> DriverError {
+    DriverError { message: e.message, code_line: None, hint: e.hint, sqlstate: None }
 }
 impl Target {
     pub(crate) fn of(cfg: &Cfg) -> Result<Self, DriverError> {
@@ -195,7 +203,11 @@ impl Target {
             }
             _ => Files::default(),
         };
-        Ok(Self { parts, engine, files })
+        Ok(Self { parts, engine, files, ssh: ssh_tunnel::Settings::of(cfg) })
+    }
+    /// The database's address as the SSH server sees it: the URL's own host and port.
+    pub(crate) fn ssh_target(&self) -> ssh_tunnel::Target {
+        ssh_tunnel::Target { host: if self.parts.host.is_empty() { "localhost".into() } else { self.parts.host.clone() }, port: self.parts.port.unwrap_or(self.engine.default_port()) }
     }
     pub(crate) fn address(&self) -> String {
         if !self.parts.socket.is_empty() {
@@ -253,13 +265,29 @@ pub(crate) type Notices = std::sync::Arc<std::sync::Mutex<Vec<Notice>>>;
 pub(crate) enum Canceller {
     Plain(tokio_postgres::CancelToken),
     Tls(tokio_postgres::CancelToken, tokio_postgres_rustls::MakeRustlsConnect),
+    /// Through the SSH tunnel: the cancel request is one more channel to the same database address.
+    Ssh(tokio_postgres::CancelToken, Option<tokio_postgres_rustls::MakeRustlsConnect>, ssh_tunnel::Settings, ssh_tunnel::Target),
 }
 impl Canceller {
     pub(crate) async fn cancel(&self) {
-        let _ = match self {
-            Canceller::Plain(t) => t.cancel_query(tokio_postgres::NoTls).await,
-            Canceller::Tls(t, c) => t.cancel_query(c.clone()).await,
-        };
+        match self {
+            Canceller::Plain(t) => {
+                let _ = t.cancel_query(tokio_postgres::NoTls).await;
+            }
+            Canceller::Tls(t, c) => {
+                let _ = t.cancel_query(c.clone()).await;
+            }
+            Canceller::Ssh(t, tls, settings, target) => {
+                let Ok(stream) = ssh_tunnel::open(settings, target).await else { return };
+                let _ = match tls {
+                    Some(c) => match tokio_postgres::tls::MakeTlsConnect::<ssh_tunnel::TunnelStream>::make_tls_connect(&mut c.clone(), &target.host) {
+                        Ok(connect) => t.cancel_query_raw(stream, connect).await,
+                        Err(_) => return,
+                    },
+                    None => t.cancel_query_raw(stream, tokio_postgres::tls::NoTls).await,
+                };
+            }
+        }
     }
 }
 
@@ -348,7 +376,38 @@ async fn connect_pg(t: &Target, address: &str, readonly: bool) -> Result<(tokio_
         None => None,
     };
     let notices: Notices = Default::default();
+    let tunnel = t.ssh.clone().map(|s| (s, t.ssh_target()));
+    let timed_out = || DriverError { message: format!("connect ETIMEDOUT {address}"), code_line: Some("Code: ETIMEDOUT".into()), hint: None, sqlstate: None };
     let extras = match mode {
+        None if tunnel.is_some() => {
+            let (settings, target) = tunnel.expect("checked");
+            c.ssl_mode(SslMode::Disable);
+            let stream = ssh_tunnel::open(&settings, &target).await.map_err(ssh_error)?;
+            let (client, conn) = tokio::time::timeout(CONNECT_TIMEOUT, c.connect_raw(stream, tokio_postgres::NoTls))
+                .await
+                .map_err(|_| timed_out())?
+                .map_err(|e| add_hint(pg_error(&e, address)))?;
+            drive(conn, notices.clone());
+            let cancel = Canceller::Ssh(client.cancel_token(), None, settings, target);
+            (client, PgExtras { notices, cancel })
+        }
+        Some((required, verify)) if tunnel.is_some() => {
+            let (settings, target) = tunnel.expect("checked");
+            c.ssl_mode(if required { SslMode::Require } else { SslMode::Prefer });
+            let config = tls::client_config(verify, &t.files).map_err(|m| tls_config_error(&t.engine, m))?;
+            let connector = tokio_postgres_rustls::MakeRustlsConnect::new(config);
+            let stream = ssh_tunnel::open(&settings, &target).await.map_err(ssh_error)?;
+            // The certificate is checked against the database's own host, never the SSH server's.
+            let name = tokio_postgres::tls::MakeTlsConnect::<ssh_tunnel::TunnelStream>::make_tls_connect(&mut connector.clone(), &target.host)
+                .map_err(|e| DriverError::plain(e.to_string()))?;
+            let (client, conn) = tokio::time::timeout(CONNECT_TIMEOUT, c.connect_raw(stream, name))
+                .await
+                .map_err(|_| timed_out())?
+                .map_err(|e| add_hint(pg_error(&e, address)))?;
+            drive(conn, notices.clone());
+            let cancel = Canceller::Ssh(client.cancel_token(), Some(connector), settings, target);
+            (client, PgExtras { notices, cancel })
+        }
         None => {
             c.ssl_mode(SslMode::Disable);
             let (client, conn) = c.connect(tokio_postgres::NoTls).await.map_err(|e| add_hint(pg_error(&e, address)))?;
@@ -381,7 +440,13 @@ pub(crate) async fn connect_my_session(cfg: &Cfg, readonly: bool) -> Result<mysq
 async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_async::Conn, DriverError> {
     let p = &t.parts;
     let mut b = mysql_async::OptsBuilder::default();
-    if p.socket.is_empty() {
+    if let Some(ssh) = &t.ssh {
+        // mysql_async cannot be handed a stream: it dials a unix socket in a private directory that takes this one
+        // connection into the tunnel. The host stays the database's own, which is the name a certificate is checked against.
+        let target = t.ssh_target();
+        let socket = ssh_tunnel::socket_bridge(ssh, &target).await.map_err(ssh_error)?;
+        b = b.ip_or_hostname(target.host).tcp_port(target.port).socket(Some(socket.to_string_lossy().into_owned()));
+    } else if p.socket.is_empty() {
         b = b.ip_or_hostname(if p.host.is_empty() { "localhost".to_string() } else { p.host.clone() }).tcp_port(p.port.unwrap_or(3306));
     } else {
         b = b.socket(Some(p.socket.clone()));

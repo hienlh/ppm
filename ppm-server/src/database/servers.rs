@@ -4,7 +4,7 @@
 use super::{
     config::{self, Cfg, ConfigError, J},
     driver::{self, DriverError},
-    ppm_password, saved, secret_box,
+    ppm_password, saved, secret_box, ssh_tunnel,
     url::{self, Engine, Parse},
     *,
 };
@@ -240,8 +240,11 @@ pub(super) fn update(s: &Server, db: &mut Connection, saved: Row, body: &Value) 
         };
         let (cfg, gone) = config::drop_carried_secrets(&before, normalized, input);
         cleared = gone;
-        // A held login belongs to the config it was typed for.
+        // A held login belongs to the config it was typed for, and a tunnel to the settings it was opened with.
         forget_login(saved.id);
+        if let Some(old) = ssh_tunnel::Settings::of(&before) {
+            ssh_tunnel::close_settings_later(old);
+        }
         sealed = Some(seal(&key, &cfg)?);
     }
     let mut sets: Vec<&str> = vec![];
@@ -291,6 +294,9 @@ pub(super) fn update(s: &Server, db: &mut Connection, saved: Row, body: &Value) 
 pub(super) fn remove(s: &Server, db: &mut Connection, saved: Row) -> Result<Response, Failure> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     forget_login(saved.id);
+    if let Some(old) = key(s).ok().and_then(|k| open(&k, &saved).ok()).and_then(|c| ssh_tunnel::Settings::of(&c)) {
+        ssh_tunnel::close_settings_later(old);
+    }
     tx.execute("DELETE FROM saved_server_tables WHERE connection_id=?", [saved.id])?;
     tx.execute("DELETE FROM saved_servers WHERE id=?", [saved.id])?;
     tx.commit()?;
@@ -443,6 +449,11 @@ pub(super) fn import_rows(s: &Server, db: &mut Connection, body: &Value) -> Resu
 fn driver_removed(db: &Connection, id: &str) -> bool {
     db.query_row("SELECT removed FROM saved_driver_state WHERE id=?", [id], |r| r.get::<_, i64>(0)).optional().ok().flatten().unwrap_or(0) == 1
 }
+/// Whether the SSH tunnel driver has been installed (Settings → Database Drivers, or `ppm db driver install ssh`). Unlike the MySQL
+/// driver it starts out missing, as in the pinned server: the row exists only after an install.
+fn ssh_installed(db: &Connection) -> bool {
+    db.query_row("SELECT removed FROM saved_driver_state WHERE id='ssh'", [], |r| r.get::<_, i64>(0)).optional().ok().flatten() == Some(0)
+}
 fn driver_status(db: &Connection, id: &str) -> Value {
     if id == "mysql" {
         let installed = !driver_removed(db, "mysql");
@@ -450,8 +461,10 @@ fn driver_status(db: &Connection, id: &str) -> Value {
             "homepage":"https://github.com/blackbeam/mysql_async","state":if installed {"installed"} else {"missing"},
             "installed":if installed {json!({"version":"0.37.1","installedAt":"built in","bytes":0,"sha256":"","builtIn":true})} else {Value::Null},"installing":false,"removing":false})
     } else {
-        json!({"id":"ssh","displayName":"SSH tunnel","engines":[],"usedFor":"connections through an SSH tunnel","package":"ssh2","version":"1.17.0","license":"MIT",
-            "homepage":"https://github.com/mscdex/ssh2","state":"missing","installed":Value::Null,"installing":false,"removing":false})
+        let installed = ssh_installed(db);
+        json!({"id":"ssh","displayName":"SSH tunnel","engines":[],"usedFor":"connections through an SSH tunnel","package":"russh","version":"0.65.4","license":"Apache-2.0",
+            "homepage":"https://github.com/Eugeny/russh","state":if installed {"installed"} else {"missing"},
+            "installed":if installed {json!({"version":"0.65.4","installedAt":"built in","bytes":0,"sha256":"","builtIn":true})} else {Value::Null},"installing":false,"removing":false})
     }
 }
 pub(super) async fn drivers(State(s): State<Server>) -> Reply {
@@ -468,6 +481,10 @@ pub(super) async fn uninstall_driver(State(s): State<Server>, Param(id): Param<S
             return Ok(refuse(StatusCode::NOT_FOUND, &format!("Unknown database driver: {id}")));
         }
         db.execute("INSERT INTO saved_driver_state(id,removed) VALUES(?1,1) ON CONFLICT(id) DO UPDATE SET removed=1", [&id])?;
+        if id == "ssh" {
+            // Removing the driver ends every tunnel it carries.
+            ssh_tunnel::close_all_later();
+        }
         Ok(out(StatusCode::OK, json!({"ok":true,"data":driver_status(db, &id)})))
     })
     .await
@@ -480,7 +497,10 @@ pub(super) async fn install_driver(State(s): State<Server>, Param(id): Param<Str
                 db.execute("INSERT INTO saved_driver_state(id,removed) VALUES('mysql',0) ON CONFLICT(id) DO UPDATE SET removed=0", [])?;
                 Ok(out(StatusCode::OK, json!({"ok":true,"data":driver_status(db, "mysql")})))
             }
-            "ssh" => Ok(refuse(StatusCode::NOT_IMPLEMENTED, "Feature unavailable in this build")),
+            "ssh" => {
+                db.execute("INSERT INTO saved_driver_state(id,removed) VALUES('ssh',0) ON CONFLICT(id) DO UPDATE SET removed=0", [])?;
+                Ok(out(StatusCode::OK, json!({"ok":true,"data":driver_status(db, "ssh")})))
+            }
             _ => Ok(refuse(StatusCode::NOT_FOUND, &format!("Unknown database driver: {id}"))),
         }
     })
@@ -499,7 +519,13 @@ fn driver_missing(db: &Connection, kind: &str, cfg: Option<&Cfg>) -> Option<Resp
         return Some(body("mysql", "MySQL / MariaDB"));
     }
     let ssh = cfg.and_then(|c| c.get("ssh")).is_some_and(|s| matches!(s, J::Obj(o) if o.iter().any(|(k, v)| k == "enabled" && *v == J::Bool(true))));
-    ssh.then(|| body("ssh", "SSH tunnel"))
+    (ssh && !ssh_installed(db)).then(|| body("ssh", "SSH tunnel"))
+}
+
+/// GET /api/db/ssh/agent: whether the PPM host has an SSH agent the agent method can use, and the login an empty one uses.
+pub(super) async fn ssh_agent() -> Reply {
+    let socket = ssh_tunnel::find_agent();
+    Ok(api::ok(json!({"found":socket.is_some(),"socket":socket.map(|p| p.to_string_lossy().into_owned()),"user":ssh_tunnel::local_user()})))
 }
 
 // ---- login, test, tables -----------------------------------------------------------------------------------------
@@ -604,6 +630,7 @@ fn failure_details(cfg: &Cfg, e: &DriverError) -> String {
             }
         }
     }
+    lines.extend(ssh_tunnel::detail_lines(cfg));
     lines.push(format!("Checked from the PPM host ({}).", hostname()));
     lines.join("\n")
 }
@@ -612,7 +639,11 @@ fn failure_details(cfg: &Cfg, e: &DriverError) -> String {
 pub(super) async fn run_test(cfg: &Cfg) -> Value {
     let started = Instant::now();
     let elapsed = || started.elapsed().as_millis() as u64;
-    let probe = tokio::time::timeout(std::time::Duration::from_secs(20), driver::probe(cfg)).await;
+    // A test's tunnel is its own: it is closed again whatever happens, and never ends one a saved connection is using.
+    let scope = uuid::Uuid::new_v4().to_string();
+    let probe = ssh_tunnel::with_scope(scope.clone(), tokio::time::timeout(std::time::Duration::from_secs(20), driver::probe(cfg))).await;
+    let hops = ssh_tunnel::hops_in_scope(&scope);
+    ssh_tunnel::close_scope(&scope).await;
     match probe {
         Ok(Ok(p)) => {
             let target = match cfg.text("connectionString").map(url::parse) {
@@ -620,6 +651,9 @@ pub(super) async fn run_test(cfg: &Cfg) -> Value {
                 _ => String::new(),
             };
             let mut v = json!({"ok":true,"version":p.version,"databases":p.databases,"target":target,"elapsedMs":elapsed()});
+            if let Some(hops) = hops {
+                v["ssh"] = json!(hops.iter().map(|h| json!({"host":h.host,"fingerprint":h.fingerprint,"firstSeen":h.first_seen})).collect::<Vec<_>>());
+            }
             if let Some(tls) = p.tls {
                 v["tls"] = json!(tls);
             }

@@ -1,0 +1,7 @@
+{
+  "engine": "postgres",
+  "suite": "ssh-driver",
+  "image": "postgres:17-alpine",
+  "steps": 60,
+  "pending": []
+}

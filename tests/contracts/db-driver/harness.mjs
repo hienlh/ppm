@@ -17,6 +17,8 @@ assert(["postgres", "mysql", "sqlite"].includes(engine), "engine must be postgre
 assert(["oracle", "paired", "check"].includes(mode), "mode must be oracle, paired or check");
 const sqlite = engine === "sqlite"; // a file on each side: no container, no relay
 const db = sqlite ? { port: 0, password: "unused-sqlite-password", image: "none" } : JSON.parse(readFileSync("/scratch/db.json", "utf8")); // { port, password, image }
+// The SSH suites' scratch sshd credentials (run-p9-db-ssh.sh); absent for every other suite.
+const ssh = existsSync("/scratch/ssh.json") ? JSON.parse(readFileSync("/scratch/ssh.json", "utf8")) : null; // { user, nofwdUser, password, passphrase, relayTs, relayRs }
 const outDir = "/scratch/out";
 mkdirSync(outDir, { recursive: true });
 
@@ -26,6 +28,11 @@ const sides = [
   { name: "rs", port: process.env.PPM_RS_PORT, home: process.env.PPM_RS_HOME, file: "ppm-rs.db", database: "ppm_rs", data: "/scratch/data-rs",
     lookup: "SELECT token FROM auth" },
 ];
+if (ssh) {
+  // Each server reaches the sshd through a relay of its own, so the sshd's open connections can be told apart per server.
+  sides[0].sshPort = ssh.relayTs; sides[0].sshCount = "/scratch/ssh-ts.count";
+  sides[1].sshPort = ssh.relayRs; sides[1].sshCount = "/scratch/ssh-rs.count";
+}
 for (const side of sides) {
   assert(side.home.startsWith("/scratch/"));
   const store = new Database(`${side.home}/${side.file}`, { readonly: true });
@@ -110,6 +117,14 @@ const VOLATILE = new Set([
   "ticket", "sort_order", "last_used_at", "lastUsedAt", "elapsedMs",
 ]);
 function normText(text) {
+  if (ssh) {
+    text = text
+      .replaceAll(ssh.password, "<ssh-pw>")
+      .replaceAll(ssh.passphrase, "<passphrase>")
+      .replace(new RegExp(`127\\.0\\.0\\.1:(${ssh.relayTs}|${ssh.relayRs})`, "g"), "<ssh-host>")
+      // A fresh sshd makes a fresh host key every run.
+      .replace(/SHA256:[A-Za-z0-9+/]{43}/g, "<fingerprint>");
+  }
   return text
     .replaceAll(db.password, "<pw>")
     .replace(/ppm_(ts|rs)/g, "<db>")
@@ -137,7 +152,13 @@ function normalize(value) {
 /** Replace the side-specific tokens a suite writes in a request: %URL%, %URLNOPW%, %DB%, %PW%, %TOKEN% and {alias} ids. */
 function bind(side, value) {
   if (typeof value === "string") {
+    // The relay port is a number wherever a request means one.
+    if (value === "%SSHPORT%") return side.sshPort;
     return value
+      .replaceAll("%SSHPORT%", String(side.sshPort))
+      .replaceAll("%SSHUSER%", ssh?.user ?? "")
+      .replaceAll("%SSHPW%", ssh?.password ?? "")
+      .replaceAll("%PASSPHRASE%", ssh?.passphrase ?? "")
       .replaceAll("%URLSERVER%", urlFor(side).replace(new RegExp("/" + side.database + "$"), ""))
       .replaceAll("%URLNOUSER%", urlFor(side, { credentials: false }))
       .replaceAll("%URLNOPW%", urlFor(side, { password: false }))
@@ -234,7 +255,7 @@ function record(label, request, ts, rs) {
 }
 
 const ctx = {
-  engine, mode, sides, user, record, fileOf,
+  engine, mode, sides, user, record, fileOf, ssh,
   urlFor,
   /** One request on both servers. `expect` is the status the TS oracle must answer; anything else fails the suite. */
   async step(label, method, path, body, { expect, rs = true, binary = false, timeoutMs } = {}) {
@@ -280,6 +301,8 @@ const ctx = {
       for (const row of list.body?.data ?? []) await http(side, "DELETE", `/api/db/connections/${row.id}`);
     }
   },
+  /** One request on one side only (`ts` or `rs`), not recorded: for an action the other side takes another way. */
+  http: (sideName, method, path, body, options) => http(sides.find((side) => side.name === sideName), method, path, body, options),
   steps,
 };
 

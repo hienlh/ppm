@@ -12,6 +12,7 @@ mod url;
 mod config;
 mod filter_pattern;
 mod tls;
+mod ssh_tunnel;
 mod driver;
 mod rows;
 mod catalog_pg;
@@ -101,6 +102,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/rows/delete", axum::routing::post(sqlite_routes::delete_rows))
         .route("/api/db/test", axum::routing::post(servers::test_unsaved))
         .route("/api/db/search", get(server_routes::search))
+        .route("/api/db/ssh/agent", get(servers::ssh_agent))
         .route("/api/db/drivers", get(servers::drivers))
         .route("/api/db/drivers/{id}", axum::routing::delete(servers::uninstall_driver))
         .route("/api/db/drivers/{id}/install", axum::routing::post(servers::install_driver))

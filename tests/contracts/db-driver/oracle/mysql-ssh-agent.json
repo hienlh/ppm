@@ -1,0 +1,283 @@
+{
+  "engine": "mysql",
+  "suite": "ssh-agent",
+  "image": "mysql:8.4",
+  "steps": [
+    {
+      "label": "agent lookup",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/ssh/agent"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "found": true,
+            "socket": "/scratch/ssh/agent.sock",
+            "user": "thawngho"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "install the ssh driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/drivers/ssh/install"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "displayName": "SSH tunnel",
+            "engines": [],
+            "homepage": "https://github.com/mscdex/ssh2",
+            "id": "ssh",
+            "installed": {
+              "bytes": 663593,
+              "sha256": "a65516d034a4a7ccfd8db860a4a24388afaa27990ff502c2eb2734ed7b7a3a35",
+              "version": "1.17.0"
+            },
+            "installing": false,
+            "license": "MIT",
+            "package": "ssh2",
+            "removing": false,
+            "state": "installed",
+            "usedFor": "connections through an SSH tunnel",
+            "version": "1.17.0"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "agent login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "mysql://root:%PW%@localhost:3306/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "agent"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": true,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:3306",
+            "tls": null,
+            "version": "MySQL 8.4.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "agent login for a login the agent's key is not for",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "mysql://root:%PW%@localhost:3306/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "nofwd",
+              "auth": "agent"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Check the login and the credentials on the SSH Tunnel tab.\nServer: localhost:3306 (MySQL), as the SSH server sees it\nUser: root\nSSL: not set in the URL\nSSH: nofwd@<ssh-host> with SSH agent\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server <ssh-host> refused nofwd's login with the keys in the SSH agent.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "agent login again: host key known",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "mysql://root:%PW%@localhost:3306/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "agent"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:3306",
+            "tls": null,
+            "version": "MySQL 8.4.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect agent",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Agent",
+          "connectionConfig": {
+            "connectionString": "mysql://root:%PW%@localhost:3306/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "agent"
+            }
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Agent",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "localhost:3306",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "tables through the agent tunnel",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{agent}/tables"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "authors",
+              "rowCount": 3,
+              "schema": "<db>"
+            },
+            {
+              "name": "book_tags",
+              "rowCount": 3,
+              "schema": "<db>"
+            },
+            {
+              "name": "books",
+              "rowCount": 4,
+              "schema": "<db>"
+            },
+            {
+              "name": "no_key",
+              "rowCount": 3,
+              "schema": "<db>"
+            },
+            {
+              "name": "numbers",
+              "rowCount": 1500,
+              "schema": "<db>"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "disconnect",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{agent}/disconnect",
+        "body": {}
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "disconnected": true
+          },
+          "ok": true
+        }
+      }
+    }
+  ]
+}
