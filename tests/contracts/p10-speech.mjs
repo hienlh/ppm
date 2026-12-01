@@ -694,4 +694,56 @@ check(
   { ts: dlTs, rs: dlRs },
 );
 
+// 9. Uninstall filesystem failure propagates 409, retains prior install status, releases busy flag, and retry succeeds
+const whisperRoots = ["ts", "rs"].map((side) => join(HOMES[side], "whisper"));
+try {
+  for (const root of whisperRoots) {
+    for (const sub of [join(root, "bin"), join(root, "models"), root]) {
+      if (existsSync(sub)) chmodSync(sub, 0o555);
+    }
+  }
+  const [failTs, failRs] = await Promise.all([
+    call("ts", "/api/speech/uninstall", "POST", {}),
+    call("rs", "/api/speech/uninstall", "POST", {}),
+  ]);
+  check(
+    "POST /api/speech/uninstall propagates removal failure as 409 on both TS and Rust",
+    failTs.status === 409 && failRs.status === 409
+      && failTs.body?.ok === false && failRs.body?.ok === false
+      && typeof failTs.body?.error === "string" && failTs.body.error.length > 0
+      && typeof failRs.body?.error === "string" && failRs.body.error.length > 0,
+    { ts: failTs, rs: failRs },
+  );
+  await compare(
+    "GET /api/speech/status retains prior install status after failed uninstall TS==Rust",
+    "/api/speech/status",
+    "GET",
+    undefined,
+    { expectStatus: 200, normalize: normStatus },
+  );
+  check(
+    "whisper files remain intact on both servers after failed uninstall",
+    whisperRoots.every((root) => existsSync(join(root, "models", "ggml-base-q5_1.bin"))),
+    { ts: existsSync(join(whisperRoots[0], "models", "ggml-base-q5_1.bin")), rs: existsSync(join(whisperRoots[1], "models", "ggml-base-q5_1.bin")) },
+  );
+} finally {
+  for (const root of whisperRoots) {
+    for (const sub of [root, join(root, "bin"), join(root, "models")]) {
+      if (existsSync(sub)) chmodSync(sub, 0o755);
+    }
+  }
+}
+await compare(
+  "POST /api/speech/uninstall succeeds on retry after permissions restored TS==Rust",
+  "/api/speech/uninstall",
+  "POST",
+  {},
+  { expectStatus: 200, normalize: normStatus },
+);
+check(
+  "whisper directory removed on both servers after retry uninstall",
+  !existsSync(join(HOMES.ts, "whisper")) && !existsSync(join(HOMES.rs, "whisper")),
+  { ts: existsSync(join(HOMES.ts, "whisper")), rs: existsSync(join(HOMES.rs, "whisper")) },
+);
+
 finish("p10-speech");

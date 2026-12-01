@@ -180,8 +180,10 @@ pub fn uninstall_whisper(state: &SpeechState, home: &Path) -> Result<(), String>
     };
 
     let dir = whisper_dir(home);
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Failed to remove {}: {e}", dir.display()));
+        }
     }
 
     {
@@ -871,6 +873,74 @@ mod tests {
 
         // Uninstall succeeds once install is done and resets install status
         uninstall_whisper(&state, home).expect("uninstall after completion");
+        assert!(get_whisper_status(&state, home)["install"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uninstall_propagates_fs_failure_keeps_status_and_retries_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let bin_dir = whisper_bin_dir(home);
+        let model_dir = whisper_model_dir(home);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        let cli = bin_dir.join("whisper-cli");
+        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let base_model = model_by_id(DEFAULT_MODEL_ID).unwrap();
+        std::fs::File::create(model_dir.join(base_model.file))
+            .unwrap()
+            .set_len(base_model.bytes)
+            .unwrap();
+        std::fs::File::create(vad_model_path(home))
+            .unwrap()
+            .set_len(VAD_BYTES)
+            .unwrap();
+
+        let state = SpeechState::default();
+        start_whisper_install(&state, home, Some(DEFAULT_MODEL_ID), Some("cpu")).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = get_whisper_status(&state, home);
+            if st["install"]["done"] == true {
+                assert!(st["install"]["error"].is_null(), "install error: {st}");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "install did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Create a non-writable subdir inside whisper/ so remove_dir_all fails with EACCES.
+        let locked_dir = whisper_dir(home).join("locked");
+        let locked_file = locked_dir.join("pinned.txt");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        std::fs::write(&locked_file, "keep").unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let restore = RestorePerm(locked_dir.clone());
+
+        let err = uninstall_whisper(&state, home).expect_err("uninstall must fail on EACCES");
+        assert!(err.contains("Failed to remove"), "unexpected err: {err}");
+        assert!(!is_busy(&state), "busy flag must be released on failure");
+        let st_after_fail = get_whisper_status(&state, home);
+        assert_eq!(st_after_fail["install"]["done"], true, "prior install status must be retained");
+        assert!(st_after_fail["install"]["error"].is_null());
+        assert!(locked_file.exists(), "locked file should remain");
+
+        // Restoring permissions lets the retry succeed and clear install status.
+        drop(restore);
+        uninstall_whisper(&state, home).expect("retry uninstall must succeed");
+        assert!(!whisper_dir(home).exists(), "whisper dir should be removed");
         assert!(get_whisper_status(&state, home)["install"].is_null());
     }
 }
