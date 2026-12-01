@@ -33,3 +33,19 @@ CREATE TABLE IF NOT EXISTS assistant_main(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     session_id TEXT NOT NULL REFERENCES assistant_sessions(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS manager_approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_key TEXT NOT NULL,
+    manager_session_id TEXT NOT NULL,
+    spec_slug TEXT NOT NULL,
+    action TEXT NOT NULL,
+    phase TEXT,
+    task_id TEXT,
+    detail TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    undone_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS manager_approvals_project ON manager_approvals(project_key, at DESC);

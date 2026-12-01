@@ -228,7 +228,12 @@ for(const [port,home,file,sql] of [
             const managerState=JSON.parse(readFileSync(stateFile,"utf8"));
             managerState.approvals.requirements.by={kind:"manager",sessionId:"fixture-manager"};
             writeFileSync(stateFile,JSON.stringify(managerState));
+            const historyDb=new Database(home+"/"+file);
+            const addRecord=historyDb.query("INSERT INTO manager_approvals(project_key,manager_session_id,spec_slug,action,phase,reason,at) VALUES(?,?,?,'approve','requirements','fixture',?)");
+            for(const at of [1,2])addRecord.run(project,"fixture-manager",testSlug,at);
             const [undoStatus, undone]=await undo();
+            assert.deepEqual(historyDb.query("SELECT undone_at IS NOT NULL AS undone FROM manager_approvals WHERE spec_slug=? ORDER BY at").all(testSlug),[{undone:0},{undone:1}]);
+            historyDb.close();
             assert.equal(undoStatus,200,JSON.stringify(undone));
             assert.equal(undone.data.spec.phases.requirements.submitted,true);
             assert.equal((await approve())[0],200);

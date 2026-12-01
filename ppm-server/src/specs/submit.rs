@@ -155,9 +155,22 @@ pub(super) async fn undo_manager(
         state["updatedAt"] = json!(format!("{:.3}",jiff::Timestamp::now()));
         let saved = state.clone();
         let spec = handle.block_on(read::view(input))?;
+        let recorded = tx.execute(
+            "UPDATE manager_approvals SET undone_at=?4 WHERE id=(SELECT id FROM manager_approvals
+             WHERE project_key=?1 AND spec_slug=?2 AND phase=?3 AND action='approve' AND undone_at IS NULL
+             ORDER BY at DESC,id DESC LIMIT 1)",
+            rusqlite::params![path, slug, phase, jiff::Timestamp::now().as_millisecond()],
+        )? != 0;
         tasks::persist(&s,&path,&slug,&saved)?;
         tx.commit()?;
         let _ = s.events.send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+        if recorded {
+            let _ = s.events.send(json!({"type":"assistant:manager_spec_actions_changed","projectName":name}).to_string());
+            if let (Some(id), Some(file)) = (spec["sessionId"].as_str(), spec["phases"][&phase]["file"].as_str()) {
+                let text = format!("The user took back the manager's approval of {file}: it waits for the user's review again. Stop work that depends on it and wait.");
+                tokio::spawn(crate::chat::socket::send_project_turn(s, name, id.to_owned(), text));
+            }
+        }
         Ok(api::ok(json!({"message":format!("{phase} is waiting for your approval again."),"spec":spec})))
     }).await
 }
