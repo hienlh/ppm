@@ -375,7 +375,7 @@ pub(crate) async fn record_claude_problem(s: Server, id: String, failure: retry:
             let _ = retry::park(s, id, until).await;
         }
         retry::Failure::Transient | retry::Failure::Overloaded => {
-            let _ = retry::rate_limited(s, id, 0).await;
+            let _ = retry::rate_limited(s, id).await;
         }
     }
 }
