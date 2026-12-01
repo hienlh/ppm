@@ -54,6 +54,16 @@ impl Chats {
         self.0.lock().unwrap().get(&format!("__assistant__/{id}"))
             .and_then(|h|h.preview.lock().unwrap().canonical.clone()).unwrap_or_else(||id.to_owned())
     }
+    /// The id a chat goes by now, whatever project it is in: a provider renames a new chat during its first turn (a Codex thread id, an
+    /// Antigravity session id), after a tool's token was issued under the old one.
+    pub(crate) fn canonical_of(&self,id:&str)->String{
+        for handle in self.0.lock().unwrap().values(){
+            let preview=handle.preview.lock().unwrap();
+            if handle.state.lock().unwrap()["sessionId"]==id {return preview.canonical.clone().unwrap_or_else(||id.to_owned());}
+            if preview.canonical.as_deref()==Some(id){return id.to_owned();}
+        }
+        id.to_owned()
+    }
     pub(crate) fn session_live(&self,id:&str)->Option<crate::assistant::telegram::ports::Live>{
         let handles=self.0.lock().unwrap();
         for handle in handles.values(){
@@ -531,7 +541,7 @@ impl crate::assistant::requesting_device::Socket for DeviceSocket{
 }
 struct DeviceRegistration(Server,String,u64);
 impl Drop for DeviceRegistration{
-    fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.assistant_canonical(&self.1),self.2);}
+    fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
 async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
@@ -541,7 +551,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
     // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
     let _registration={
-        server.devices.connect(&server.chats.assistant_canonical(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
+        server.devices.connect(&server.chats.canonical_of(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
         DeviceRegistration(server.clone(),session.clone(),socket_id)
     };
     let mut offered=std::collections::HashSet::<String>::new();
@@ -690,7 +700,7 @@ impl Turn {
         use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
         {
             // The device that typed the message is where the Assistant's screen tools and any chat's tab tools open things.
-            let canonical=self.server.chats.assistant_canonical(&self.id);
+            let canonical=self.server.chats.canonical_of(&self.id);
             self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
         }
         if let Some(ports)=ports::get(){
@@ -1569,7 +1579,7 @@ impl Turn {
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
-        let tab_access=if tabs_on && !design && !extension && self.project!="__assistant__"{Some(crate::tab_tools::Access::new(&self.server,&self.id)?)}else{None};
+        let tab_access=if tabs_on && !design && !extension && self.project!="__assistant__"{Some(crate::tab_tools::Access::remote(&self.server,&self.id))}else{None};
         if let Some(access)=&tab_access{params["config"]["mcp_servers.ppm_tabs"]=access.thread_config();}
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
         let home=account.as_ref().map(|(_,home)|home.clone());
@@ -1585,7 +1595,7 @@ impl Turn {
         self.preview.lock().unwrap().model=msg["model"].as_str().or(response["model"].as_str()).map(str::to_owned);
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
-        if self.project=="__assistant__" && self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
+        if self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
@@ -1963,7 +1973,15 @@ impl Turn {
             } else {
                 None
             };
+            let tab_access = if ppm_tools && crate::tab_tools::any_on(&ai) {
+                Some(crate::tab_tools::Access::remote(&self.server, &self.id))
+            } else {
+                None
+            };
             let mut mcp_list: Vec<Value> = Vec::new();
+            if let Some(ref tab_acc) = tab_access {
+                mcp_list.push(tab_acc.acp_descriptor());
+            }
             if let Some(ref db_acc) = db_access {
                 mcp_list.push(db_acc.acp_descriptor());
             }
@@ -2160,6 +2178,10 @@ impl Turn {
                     if let Some(ref da) = db_access {
                         da.rekey_session(&acp_session_id);
                     }
+                    if let Some(ref ta) = tab_access {
+                        ta.rekey_session(&acp_session_id, &self.id);
+                    }
+                    self.server.devices.rekey(&self.id, &acp_session_id);
                     self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
                     self.emit(json!({
                         "type": "session_migrated",
@@ -2175,6 +2197,10 @@ impl Turn {
                     if let Some(ref da) = db_access {
                         da.rekey_session(&acp_session_id);
                     }
+                    if let Some(ref ta) = tab_access {
+                        ta.rekey_session(&acp_session_id, &self.id);
+                    }
+                    self.server.devices.rekey(&self.id, &acp_session_id);
                 }
                 self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
             }
@@ -2204,6 +2230,7 @@ impl Turn {
                 task_watch: None,
                 _spec_access: spec_access,
                 _db_access: db_access,
+                _tab_access: tab_access,
             });
         }
 

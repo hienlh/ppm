@@ -34,6 +34,12 @@ const MAX_TOKENS: usize = 256;
 const MAX_TOKEN_CHARS: usize = 200;
 /// The providers' own timeout for a call; it exceeds the longest wait of any tool here.
 const TOOLS_TIMEOUT_MS: u64 = 60_000;
+/// `TAB_TOOLS` of the pinned `ppm-tools.ts`, in its order: what a Codex thread is told it may use from this server.
+const TAB_TOOLS: [&str; 17] = [
+    "open_file", "open_preview", "open_url", "open_branch_review", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns",
+    "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section",
+    "work_stats",
+];
 pub(crate) const CODEX_TOKEN_ENV: &str = "PPM_TAB_TOOLS_MCP_TOKEN";
 
 fn digest(token: &str) -> [u8; 32] {
@@ -55,13 +61,27 @@ pub(crate) struct Tokens(Arc<Mutex<Store>>);
 
 impl Tokens {
     /// The session's token, minted on first use and the same one thereafter.
+    #[cfg(test)]
     pub(crate) fn mint(&self, session: &str) -> String {
+        self.mint_with(session, false)
+    }
+
+    /// The session's token, minted on first use, and held in the same critical section: a process is about to carry it, so a
+    /// concurrent mint at capacity cannot evict it between the mint and the hold. The caller releases it with `hold(.., false)`.
+    pub(crate) fn mint_held(&self, session: &str) -> String {
+        self.mint_with(session, true)
+    }
+
+    fn mint_with(&self, session: &str, held: bool) -> String {
         let mut store = self.0.lock().unwrap();
         if let Some(at) = store.order.iter().position(|(s, _)| s == session) {
             // Re-inserted so the order stays least-recently-used first.
             let entry = store.order.remove(at);
             let token = entry.1.clone();
             store.order.push(entry);
+            if held {
+                *store.held.entry(token.clone()).or_default() += 1;
+            }
             return token;
         }
         // Least recently used first, skipping tokens a running process still carries. When every one is held the store grows
@@ -81,7 +101,28 @@ impl Tokens {
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         store.by_digest.insert(digest(&token), session.to_owned());
         store.order.push((session.to_owned(), token.clone()));
+        if held {
+            *store.held.entry(token.clone()).or_default() += 1;
+        }
         token
+    }
+
+    /// The session was renamed by its provider (an Antigravity ACP id, a Codex thread): its tokens follow it. A token a running
+    /// process carries keeps working, now for the new name.
+    pub(crate) fn rekey(&self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        let mut guard = self.0.lock().unwrap();
+        let store = &mut *guard;
+        for (session, token) in store.order.iter_mut() {
+            if session == old {
+                *session = new.to_owned();
+                if let Some(bound) = store.by_digest.get_mut(&digest(token)) {
+                    *bound = new.to_owned();
+                }
+            }
+        }
     }
 
     /// The session a presented token grants, or `None`.
@@ -92,13 +133,18 @@ impl Tokens {
         self.0.lock().unwrap().by_digest.get(&digest(token)).cloned()
     }
 
-    /// The session's token stops working (the session was deleted).
+    /// Every token of the session stops working (the session was deleted).
     pub(crate) fn revoke(&self, session: &str) {
-        let mut store = self.0.lock().unwrap();
-        if let Some(at) = store.order.iter().position(|(s, _)| s == session) {
-            let (_, token) = store.order.remove(at);
-            store.by_digest.remove(&digest(&token));
-        }
+        let mut guard = self.0.lock().unwrap();
+        let store = &mut *guard;
+        store.order.retain(|(s, token)| {
+            let mine = s == session;
+            if mine {
+                store.by_digest.remove(&digest(token));
+                store.held.remove(token);
+            }
+            !mine
+        });
     }
 
     fn hold(&self, token: &str, held: bool) {
@@ -125,31 +171,47 @@ pub(crate) struct Access {
     tokens: Tokens,
     token: String,
     url: String,
-    file: tempfile::NamedTempFile,
+    /// The `--mcp-config` file a Claude process reads; Codex and Antigravity are handed the server another way.
+    file: Option<tempfile::NamedTempFile>,
 }
 
 impl Access {
-    pub(crate) fn new(s: &Server, session: &str) -> io::Result<Self> {
+    /// The token is minted and held in one step and released by `Drop`, so a failure while the config is written gives it back.
+    fn open(s: &Server, session: &str) -> Self {
         let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
-        let url = format!("http://127.0.0.1:{port}/api/tab-tools-mcp");
-        let token = s.tab_tokens.mint(session);
+        Self { tokens: s.tab_tokens.clone(), token: s.tab_tokens.mint_held(session), url: format!("http://127.0.0.1:{port}/api/tab-tools-mcp"), file: None }
+    }
+    /// For a Claude process: its `--mcp-config` file.
+    pub(crate) fn new(s: &Server, session: &str) -> io::Result<Self> {
+        let mut access = Self::open(s, session);
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         serde_json::to_writer(
             &mut file,
-            &json!({"mcpServers":{"ppm-tabs":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")},"timeout":TOOLS_TIMEOUT_MS}}}),
+            &json!({"mcpServers":{"ppm-tabs":{"type":"http","url":access.url,"headers":{"Authorization":format!("Bearer {}", access.token)},"timeout":TOOLS_TIMEOUT_MS}}}),
         )?;
-        s.tab_tokens.hold(&token, true);
-        Ok(Self { tokens: s.tab_tokens.clone(), token, url, file })
+        access.file = Some(file);
+        Ok(access)
+    }
+    /// For a Codex thread or an Antigravity ACP session: no file, the server is described on the wire.
+    pub(crate) fn remote(s: &Server, session: &str) -> Self {
+        Self::open(s, session)
     }
     pub(crate) fn path(&self) -> &str {
-        self.file.path().to_str().unwrap()
+        self.file.as_ref().expect("a config file was written").path().to_str().unwrap()
     }
     pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
         cmd.env(CODEX_TOKEN_ENV, &self.token);
     }
     pub(crate) fn thread_config(&self) -> Value {
-        let names: Vec<Value> = definitions().iter().map(|d| d["name"].clone()).collect();
-        json!({"url":self.url,"bearer_token_env_var":CODEX_TOKEN_ENV,"enabled_tools":names,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":TOOLS_TIMEOUT_MS / 1000})
+        json!({"url":self.url,"bearer_token_env_var":CODEX_TOKEN_ENV,"enabled_tools":TAB_TOOLS,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":TOOLS_TIMEOUT_MS / 1000})
+    }
+    /// `session/new` and `session/load`'s entry for the server (`agyMcpServers`).
+    pub(crate) fn acp_descriptor(&self) -> Value {
+        json!({"type":"http","name":"ppm-tabs","url":self.url,"headers":[{"name":"Authorization","value":format!("Bearer {}", self.token)}]})
+    }
+    /// The chat was renamed by its provider: the token follows it, so a call after the rename still names the chat.
+    pub(crate) fn rekey_session(&self, new_session: &str, old_session: &str) {
+        self.tokens.rekey(old_session, new_session);
     }
 }
 impl Drop for Access {
@@ -162,11 +224,16 @@ fn definitions() -> Vec<Value> {
     serde_json::from_str(include_str!("tools.json")).unwrap()
 }
 
-/// `ppmToolOn`: a switch the user set wins; `open_file` and `open_preview` otherwise follow the single switch that came before
-/// the per-tool ones (`ai.tab_tools`, off unless set); every other tool of this server is on.
-fn tool_on(ai: &Value, name: &str) -> bool {
+/// `ppmToolOn` (`src/shared/ppm-tools.ts`): a switch the user set wins; a tool of a feature the tour introduces is off until the user
+/// decides and then follows the feature's other switches; `open_file` and `open_preview` otherwise follow the single switch that
+/// came before the per-tool ones (`ai.tab_tools`, off unless set); every other tool of this server is on.
+pub(crate) fn tool_on(ai: &Value, name: &str) -> bool {
     if let Some(set) = ai["ppm_tools"][name].as_bool() {
         return set;
+    }
+    let intros: Vec<Value> = serde_json::from_str(include_str!("../bootstrap/intros.json")).unwrap();
+    if intros.iter().filter_map(|i| i["tools"].as_array()).any(|tools| tools.iter().any(|t| t == name)) {
+        return crate::collab::enabled(ai, name);
     }
     if matches!(name, "open_file" | "open_preview") {
         return ai["tab_tools"] == true;
@@ -330,6 +397,82 @@ mod tests {
         assert!(tool_on(&json!({"tab_tools": true}), "open_preview"));
         assert!(!tool_on(&json!({"tab_tools": true, "ppm_tools": {"open_preview": false}}), "open_preview"));
         assert!(tool_on(&json!({"ppm_tools": {"open_file": true}}), "open_file"));
+        assert!(tool_on(&json!({}), "open_url"));
+    }
+
+    #[test]
+    fn a_token_minted_held_survives_concurrent_eviction_at_capacity() {
+        // Every thread mints a held token for its own session while the store is full of unheld ones: none may lose its token between
+        // the mint and the process carrying it.
+        let t = Tokens::default();
+        for n in 0..MAX_TOKENS {
+            t.mint(&format!("old{n}"));
+        }
+        let handles: Vec<_> = (0..64)
+            .map(|n| {
+                let t = t.clone();
+                std::thread::spawn(move || {
+                    let session = format!("new{n}");
+                    let token = t.mint_held(&session);
+                    for k in 0..50 {
+                        t.mint(&format!("churn{n}-{k}"));
+                    }
+                    assert_eq!(t.resolve(&token).as_deref(), Some(session.as_str()), "a held token was evicted");
+                    token
+                })
+            })
+            .collect();
+        let tokens: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for token in &tokens {
+            assert!(t.resolve(token).is_some());
+        }
+        // Released, they are evictable again and the store comes back down to its bound.
+        for token in &tokens {
+            t.hold(token, false);
+        }
+        t.mint("one-more");
+        assert!(t.len() <= MAX_TOKENS + tokens.len());
+    }
+
+    #[test]
+    fn a_released_token_is_evictable_and_an_unreleased_one_is_not() {
+        let t = Tokens::default();
+        let held = t.mint_held("held");
+        for n in 0..MAX_TOKENS {
+            t.mint(&format!("s{n}"));
+        }
+        assert_eq!(t.resolve(&held).as_deref(), Some("held"));
+        t.hold(&held, false);
+        for n in 0..MAX_TOKENS {
+            t.mint(&format!("t{n}"));
+        }
+        assert_eq!(t.resolve(&held), None);
+    }
+
+    #[test]
+    fn a_renamed_session_keeps_its_token_and_a_deleted_one_loses_every_token() {
+        let t = Tokens::default();
+        let token = t.mint_held("ppm-id");
+        t.rekey("ppm-id", "agy-id");
+        assert_eq!(t.resolve(&token).as_deref(), Some("agy-id"));
+        assert_eq!(t.mint("agy-id"), token, "the renamed session's token is the one it already has");
+        t.rekey("nobody", "x");
+        // A token for the old name minted later (a reconnect before the rename was seen) goes with the session too.
+        let second = t.mint("ppm-id");
+        t.rekey("ppm-id", "agy-id");
+        t.revoke("agy-id");
+        assert_eq!((t.resolve(&token), t.resolve(&second)), (None, None));
+        assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn a_tool_of_an_introduced_feature_is_off_until_the_user_decides() {
+        for tool in ["memory_search", "memory_write", "search_sessions"] {
+            assert!(!tool_on(&json!({}), tool), "{tool}");
+            assert!(tool_on(&json!({"ppm_tools": {tool: true}}), tool));
+            assert!(!tool_on(&json!({"ppm_tools": {tool: false}}), tool));
+        }
+        assert!(tool_on(&json!({"ppm_tools": {"memory_write": true}}), "memory_read"), "a sibling follows the feature once it is decided");
         assert!(tool_on(&json!({}), "open_url"));
     }
 }

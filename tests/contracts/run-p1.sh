@@ -71,11 +71,11 @@ if [ "$suite" = p5-recovery ] || [ "$suite" = p8-spec-mcp ]; then
     sdk="$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
     set -- --ro-bind "$sdk" /tools/real-claude --ro-bind "$tracked" /tools/claude --ro-bind "$tracked" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 fi
-if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] || [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ]; then
+if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] || [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ] || [ "$suite" = p8-tab-tools ]; then
     mkdir -p "$scratch/bin" "$scratch/codex" "$scratch/project"
     ln -s /tools/codex "$scratch/bin/codex"
     codex_binary=$(readlink -f "$(command -v codex)")
-    if [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
+    if [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ] || [ "$suite" = p8-tab-tools ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
     set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
 fi
 if [ "$suite" = p1-ui-new ] || [ "$suite" = p7-extensions ]; then

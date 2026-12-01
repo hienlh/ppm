@@ -86,5 +86,60 @@ await runPaired("AI tab tools",async kit=>{
   // A deleted chat's calls stop: nothing of the endpoint answers for it, and the other chats are unaffected.
   assert.equal((await call("DELETE","/api/project/app/chat/sessions/"+second))[0],200);
   await run("after another chat was deleted",chat,[["open_file",{path:"src/a.txt"}]]);
+
+  // Codex: the server is registered on the thread's own config with a bearer token in the child's environment, the tools are used
+  // (the device answers over the sending socket) while the new chat is renamed to its thread id, and the token goes with the chat.
+  const codexTurn=async(chatId,content,answer)=>{
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/app/chat/"+chatId+"?providerId=codex&token="+encodeURIComponent(token));
+    const out={asked:[],text:"",migrated:null};
+    let sent=false;
+    try{
+      await new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(Error("codex tab tools turn timed out")),60000);
+        ws.onmessage=e=>{
+          const f=JSON.parse(e.data);
+          if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
+          if(f.type==="session_migrated")out.migrated=f.newSessionId;
+          if(f.type==="tab_open"){
+            const {type,requestId,...request}=f;
+            out.asked.push(request);
+            ws.send(JSON.stringify({type:"tab_open_result",requestId,...answer(request)}));
+          }
+          if(f.type==="text")out.text+=f.content;
+          if(f.type==="approval_request"){clearTimeout(timer);reject(Error("a card was shown: "+f.tool));}
+          if(f.type==="done"){clearTimeout(timer);resolve();}
+        };
+      });
+    }finally{ws.close();}
+    return out;
+  };
+  const mcp=(tok,body,headers={})=>fetch("http://127.0.0.1:"+port+"/api/tab-tools-mcp",{method:"POST",headers:{"Content-Type":"application/json",...(tok?{Authorization:"Bearer "+tok}:{}),...headers},body:JSON.stringify(body)}).then(async r=>[r.status,await r.text()]);
+  const codexChat=(await call("POST","/api/project/app/chat/sessions",{providerId:"codex",title:"Codex tabs"}))[1].data.id;
+  const first=await codexTurn(codexChat,"tab tools fixture",()=>({opened:true}));
+  assert.ok(first.migrated,"a new Codex chat is renamed to its thread during the first turn");
+  // Only the tools ppm-rs serves so far are compared (the rest land with their own slices and this list widens with them).
+  const SERVED=["open_file","open_preview"];
+  const only=r=>({...r,listed:r.listed.filter(n=>SERVED.includes(n))});
+  const reported=only(JSON.parse(first.text));
+  rec("codex: registration, listing and calls across the rename",{reported,asked:first.asked,renamed:first.migrated!==codexChat});
+  assert.equal(reported.calls.length,3,first.text);
+  // The second turn runs on the renamed chat: a fresh child, the same chat, the same project.
+  const {readFileSync}=await import("node:fs");
+  const secret1=readFileSync("/scratch/tab-token-"+port,"utf8");
+  const again=await codexTurn(first.migrated,"tab tools fixture",()=>({opened:true}));
+  rec("codex: second turn after the rename",{reported:only(JSON.parse(again.text)),asked:again.asked});
+  // The chat's token works until the chat goes; then it, and the one a second turn was given, are refused.
+  const secret=readFileSync("/scratch/tab-token-"+port,"utf8");
+  const list={jsonrpc:"2.0",id:1,method:"tools/list"};
+  const live=await mcp(secret,list);
+  rec("codex: the token before the chat is deleted",{status:live[0],tools:JSON.parse(live[1]).result.tools.map(t=>t.name).filter(n=>SERVED.includes(n))});
+  rec("codex: a browser origin, no token, a wrong token",[await mcp(secret,list,{Origin:"http://example.test"}),await mcp("",list),await mcp(secret+"x",list)]);
+  assert.equal((await call("DELETE","/api/project/app/chat/sessions/"+first.migrated))[0],200);
+  // The pinned build revokes the token under the id the chat was deleted by (the thread id), but Codex minted it under the id the
+  // chat started with, so it keeps answering. ppm-rs revokes it (docs/deviations.md, "a Codex chat's tab-tools token"): the step
+  // records only that one token served both turns, and the rust side asserts the refusal itself.
+  const after=[(await mcp(secret,list))[0],(await mcp(secret1,list))[0]];
+  if(label==="rust")assert.deepEqual(after,[401,401]);
+  rec("codex: the token after the chat is deleted",{same:secret===secret1});
   return kit.log;
 });

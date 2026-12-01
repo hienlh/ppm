@@ -360,7 +360,7 @@ async fn run() -> storage::Result<()> {
     let chats=root.chats.clone();
     assistant::device_broker::tab_open_broker().set_delivery(
         Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,false))),
-        Some(std::sync::Arc::new(move |id|chats.assistant_canonical(id))),
+        Some(std::sync::Arc::new(move |id|chats.canonical_of(id))),
     );
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
