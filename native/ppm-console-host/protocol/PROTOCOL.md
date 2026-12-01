@@ -1,0 +1,219 @@
+# PPM Console Host protocol, version 1
+
+The viewer (browser) and the service (`ppm-console-host`, SYSTEM) speak this protocol over two paths:
+
+- **direct:** `wss://<machine>.<tailnet>.ts.net:8444/ws`, over Tailscale, page served by the service;
+- **relay:** `wss://<ppm>/ws/console-host-relay` → PPM server → named pipe
+  `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-relay` → service. PPM copies bytes and reads nothing.
+
+Both pipes live under `ProtectedPrefix\Administrators`: only an administrator or SYSTEM can create a name
+there, so a normal user's process cannot claim the name before the service starts and pose as it.
+
+Both paths run the same handshake and the same sealed stream. This file is normative. The Rust crate
+(`src/handshake.rs`, `sealed_frame.rs`, `media_header.rs`, `relay_framing.rs`, `viewer_messages.rs`,
+`service_messages.rs`, `webauthn_verify.rs`) implements it, and `vectors/*.json` pins every byte. Types for
+TypeScript: `console-host-protocol.ts` (types only).
+
+Encodings used everywhere:
+- binary fields inside JSON: **base64url without padding**;
+- public keys: 65-byte uncompressed P-256 points (`0x04 || x || y`), i.e. WebCrypto `exportKey("raw")`;
+- integers in binary headers: **big-endian**;
+- JSON tags: `t` for messages, `k` for input events, values in kebab-case; field names in camelCase.
+
+## 1. Frames
+
+Every WebSocket message is **binary**. Its first byte is the kind.
+
+| Kind | Name | Layout | Who |
+|---|---|---|---|
+| `0x01` | plain | `0x01 \|\| UTF-8 JSON`, JSON ≤ 4096 bytes | `hello`, `challenge`, a `bye` before keys exist |
+| `0x10` | control | sealed, plaintext = UTF-8 JSON | both |
+| `0x11` | video | sealed, plaintext = 24-byte header + picture | service → viewer |
+| `0x12` | audio | sealed, plaintext = 16-byte header + Opus packet | service → viewer |
+
+**Sealed frame:** `kind (1) || counter (u64 BE, 8) || AES-256-GCM(plaintext) || tag (16)`.
+- One key per direction (section 3). Nonce (12 bytes) = `00 00 00 00 || counter (u64 BE)`. AAD = the kind byte.
+- Each direction's counter starts at **0** and goes up by **exactly 1** per frame. A repeated, skipped or
+  lower counter, a tag that fails, or an unknown kind: close the connection. No error frame is sent.
+- Size limits: anything the service sends ≤ 4 MiB; what it accepts from the viewer ≤ 16 KiB before the
+  session, then ≤ 1 MiB + 4 KiB (a `clipboard`); every other viewer message ≤ 64 KiB once decrypted.
+
+**Relay pipe records:** one WebSocket message = one record, `u32 BE length || frame`. Length 0 or over
+4 MiB is refused. PPM must not parse, log or alter frames (`vectors/relay.json`).
+
+## 2. Handshake
+
+```
+viewer                                                 service
+  plain   hello{v:1, path, clientEph}            ──►
+          ◄──  plain   challenge{v, serviceEph, serviceStatic, staticSig, nonce, rpId, origin, active, coreVersion}
+  [both derive th, keys; everything below is sealed control]
+  auth{credId, authenticatorData, clientDataJSON, signature}         ──►   ◄── session{…}
+  or enroll-begin{codeProof, rpId?, origin?} ──► ◄── enroll-options{serviceProof, …}
+     enroll-finish{credId, authenticatorData, clientDataJSON, alg, publicKey, name?} ──► ◄── enrolled{credId}, session{…}
+  or resume{ticketId, proof}                                         ──►   ◄── session{…}
+```
+
+1. **`hello`** must be the first frame, within 5 s of connecting. `path` is `"direct"` on `:8444` and
+   `"relay"` through PPM; the service refuses a `path` that does not match the door it arrived at.
+   `v ≠ 1` → `bye{reason:"version"}`.
+2. **`challenge`**: `nonce` is 32 random bytes, single use, valid 60 s. `serviceStatic` is the service's
+   long-term P-256 key (made at install, admin-only file). Direct: `rpId` = MagicDNS name, `origin` =
+   `https://<rpId>:8444`. Relay: both `null`; each relay passkey keeps the origin it was enrolled on.
+   `active: true` means a session is open; a successful `auth` replaces it (`bye{reason:"replaced"}` to the old one).
+3. **Transcript hash**, fixed-length fields only:
+   `th = SHA-256("ppm-console-host/1 transcript" || 0x00 || pathByte || clientEph || serviceEph || serviceStatic || nonce)`,
+   `pathByte` = `0x01` direct, `0x02` relay.
+4. **Static signature**: ECDSA P-256/SHA-256 over `"ppm-console-host/1 static-sig" || 0x00 || th`, sent as the
+   64-byte `r || s` (WebCrypto `verify({name:"ECDSA", hash:"SHA-256"}, …)`). The viewer **must** compare
+   `serviceStatic` with the key it pinned at enrollment for this machine and path, and verify `staticSig`,
+   before calling WebAuthn. A mismatch is an attack or a reinstall: stop, ask to enroll again.
+5. **Session keys**: `shared = ECDH(clientEph, serviceEph)` (32-byte x coordinate, WebCrypto `deriveBits(…, 256)`),
+   then HKDF-SHA-256 with `salt = th`: `info = "ppm-console-host/1 c2s"` → viewer→service key,
+   `info = "ppm-console-host/1 s2c"` → service→viewer key, 32 bytes each.
+6. **WebAuthn challenges**: `auth = SHA-256("ppm-console-host/1 auth" || 0x00 || th)`,
+   `enroll = SHA-256("ppm-console-host/1 enroll" || 0x00 || th)`. The viewer computes them; they are never sent.
+
+All labels are ASCII. `vectors/handshake.json` has both paths with fixed private keys.
+
+### 2.1 `auth`
+
+`navigator.credentials.get({publicKey:{challenge: auth, rpId, userVerification:"required"}})`, then send the
+four fields of the assertion. The service checks, in this order (`vectors/passkeys.json`):
+- the credential exists and was enrolled for **this path** (a direct passkey never opens the relay, nor the reverse);
+- `clientDataJSON.type == "webauthn.get"`, `challenge` matches, `origin` equals the enrolled origin
+  (`crossOrigin` is allowed: the direct viewer runs in a frame inside PPM);
+- `authenticatorData`: rpIdHash = SHA-256(enrolled rpId), flags UP **and** UV;
+- signature counter goes up when either side is non-zero (otherwise refused);
+- signature over `authenticatorData || SHA-256(clientDataJSON)`: ES256 (DER, either `s` form) or EdDSA.
+
+### 2.2 Enrollment
+
+A one-time code, 12 characters of Crockford base32 (`0-9 A-Z` without `I L O U`), shown `XXXX-XXXX-XXXX`,
+valid 10 minutes. The viewer normalizes what was typed: upper-case, drop `-` and spaces, `O`→`0`,
+`I`/`L`→`1`; anything else is invalid (`vectors/codes.json`). Codes come from the installer, the admin
+command `enroll-code`, or a **direct** session (`enroll-code-request`, gives a relay code). PPM never issues one.
+
+- `codeKey = HKDF-SHA-256(ikm = normalized code (ASCII), salt = th, info = "ppm-console-host/1 enroll-code")`, 32 bytes;
+- `codeProof = HMAC-SHA-256(codeKey, "ppm-console-host/1 enroll-client" || 0x00 || th)`;
+- `serviceProof = HMAC-SHA-256(codeKey, "ppm-console-host/1 enroll-service" || 0x00 || th)`.
+
+`enroll-begin{codeProof, rpId?, origin?}`: on the relay the viewer states its own `rpId` and `origin` (the
+stable HTTPS name PPM is reached at; `trycloudflare.com` and plain HTTP are refused). On direct they are
+omitted or must equal the service's. The service tries each live code for this path in constant time.
+The viewer pins `serviceStatic` **only after** `serviceProof` checks out.
+
+`enroll-options` carries what `credentials.create` needs: `rpId`, `rpName`, `userId`, `userName`,
+`userDisplayName`, `algs` (`[-7, -8]`), `timeoutMs`. Use `challenge = enroll`, `residentKey:"required"`,
+`userVerification:"required"`, `attestation:"none"`.
+
+`enroll-finish`: `credId`, `authenticatorData` (`response.getAuthenticatorData()`), `clientDataJSON`, `alg`
+(`getPublicKeyAlgorithm()`), `publicKey` (SPKI, `getPublicKey()`), optional `name` (≤ 64 chars). The service
+checks type `webauthn.create`, challenge, origin, rpIdHash, UP+UV+AT, and that `credId` is the one inside
+`authenticatorData`. It then sends `enrolled` and opens the session: no second fingerprint scan.
+
+### 2.3 Resume
+
+Inside a session the service sends `resume-ticket{ticketId, secret, expiresInMs}`. If the connection drops,
+the viewer has 60 s to reconnect: `hello`, `challenge`, then `resume{ticketId, proof}` with
+`proof = HMAC-SHA-256(secret, "ppm-console-host/1 resume" || 0x00 || th)`. A ticket works once, on the same
+path, and a fresh ticket follows. After 60 s, scan again.
+
+### 2.4 Failures and limits before the session
+
+Any failure → `bye{reason:"auth-failed"}` (sealed if keys exist) and close; the reason is in the service's
+log, never on the wire. Failures are counted **per path**: after 5, the path is closed 15 minutes, doubling
+each time; 20 in a day turns that path off until an admin turns it back on. The other path is not affected.
+Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more → plain `bye{reason:"busy"}`.
+
+## 3. Session
+
+`session` arrives first. **`control` starts `false` (view only)**: the service drops every input and `sas`
+and answers `blocked{reason:"view-only"}` until the viewer sends `control{enabled:true}`. Releases
+(key-up, button-up, `release-all`) always pass, so nothing stays held down.
+
+**Relay limit (`capped: true`)**, applied by the service, not by PPM: input only goes through when the
+input desktop is `Default`, the foreground window **and** the window under the pointer run at Medium
+integrity or below, and neither is LockApp. Otherwise the input is dropped and the service sends
+`blocked{reason:"needs-direct", surface}`. No `sas`, no typing on sign-in, lock, UAC or elevated windows.
+Viewing every surface still works.
+
+### Viewer → service (sealed control)
+
+| Message | Meaning / limits |
+|---|---|
+| `input{e}` | `e.k`: `pointer{x,y,button?,down?}` (x, y fractions 0..1 of the shown display; `button` ∈ left/right/middle, with `down`), `wheel{dy,dx?}` (\|v\| ≤ 12000), `key{code,down}` (`KeyboardEvent.code`, ASCII alnum ≤ 32), `text{text}` (1-256 chars, no control chars except `\n` `\t`), `release-all`. ≤ 120 events/s |
+| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, never on the relay |
+| `control{enabled}` | Turn input on or off |
+| `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
+| `display{id}` | Choose a display by `displays[].id` |
+| `audio{on}` | Speaker loopback on/off (off by default) |
+| `clipboard{text}` | Paste into the host, ≤ 1 MB, normal desktop only |
+| `clipboard-pull` | Ask for the host clipboard (answered by `clipboard{text}`) |
+| `privacy{on}` | Black screen at the machine |
+| `ack{seq}` | Last video `seq` drawn; drives congestion control |
+| `keyframe` | Ask for a keyframe (decoder reset) |
+| `ping{n}` | Answered by `pong{n}` |
+| `enroll-code-request` | Direct sessions only: get a relay enrollment code |
+
+### Service → viewer (sealed control)
+
+| Message | Meaning |
+|---|---|
+| `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `expiresAt` = Unix ms of the 8-hour cap |
+| `displays{displays, display}` | The display list changed |
+| `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
+| `blocked{reason, surface}` | `reason` ∈ needs-direct, view-only, rate-limited, not-desktop, unsupported |
+| `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}` | State actually in force |
+| `clipboard{text}` | Answer to `clipboard-pull` |
+| `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
+| `resume-ticket{ticketId, secret, expiresInMs}` | Section 2.3 |
+| `enroll-code{code, path, expiresAt}` | Answer to `enroll-code-request` |
+| `pong{n}` | |
+| `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user |
+
+`vectors/messages.json` lists accepted and refused viewer messages and the exact JSON of every service message.
+
+### Video (`0x11`) and audio (`0x12`)
+
+Video header, 24 bytes: `codec u8` (1 = JPEG, 2 = H.264) · `flags u8` (bit 0 key, bit 1 reset: desktop
+or display changed, reset the decoder) · `display u16` (index into `displays`) · `seq u32` · `tsUs u64`
+(service monotonic µs) · `width u16` · `height u16` · `reserved u32 = 0`. H.264 payload is **one complete
+Annex-B access unit** (all slices of the picture); a key frame carries SPS/PPS. Configure WebCodecs with
+`optimizeForLatency`.
+
+Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reserved u16 = 0` · `seq u32` ·
+`tsUs u64`, then one Opus packet (20 ms), no container. Decode with WebCodecs `AudioDecoder`.
+
+## 4. Relay path specifics
+
+- The service always keeps one pipe instance waiting, up to 4 in total. A client finding every instance
+  busy would otherwise wait 30 s inside `WaitNamedPipe`; PPM sets its own 3 s connect timeout.
+- When every handshake slot is taken the service answers a plain `bye{reason:"busy"}` and closes, so the
+  client never hangs. A viewer arriving while a session is open is **not** refused: it sees `active: true`
+  in `challenge` and replaces the session if it authenticates.
+- The service accepts a pipe client only when the user of the process at the other end
+  (`GetNamedPipeClientProcessId` → token) is the user signed in at the console; otherwise
+  `bye{reason:"wrong-user"}`.
+- Relay off in the service's config → `bye{reason:"relay-disabled"}` right after `hello`.
+
+## 5. Control pipe (PPM ↔ service, not the viewer)
+
+`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-control`. One JSON object per line each way, one request per connection.
+Any signed-in user may connect; only these five commands exist.
+
+| Request | Response |
+|---|---|
+| `{"cmd":"hello"}` | `{"ok":true,"coreVersion","uiVersion","protocolVersion":1,"minProtocol":1,"relay":bool}` |
+| `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"lockout":{"direct","relay"}}` (no secrets) |
+| `{"cmd":"off"}` | `{"ok":true}`, then the service stops |
+| `{"cmd":"stage-ui", …}` / `{"cmd":"stage-core", …}` | Signed package; format fixed when that part is built |
+
+Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; `stage-*` will be added
+without changing them.
+
+## 6. Changing this protocol
+
+Change `PROTOCOL.md`, the Rust code and `console-host-protocol.ts` together, regenerate the vectors with
+`PPM_WRITE_VECTORS=1 cargo test --test protocol_vectors`, review the diff, and bump `v` for anything an
+older viewer or service would misread.

@@ -1,0 +1,37 @@
+{
+  "about": "Enrollment code proofs and resume proofs, bound to the relay transcript of handshake.json.",
+  "clientProof": "BAHHB7fowOIeb7NkbYV0mVl_icaQsPX51IIL0zup2Oo",
+  "code": "7K3M9QXR2ABP",
+  "codeKey": "2d8e5a96377897858a3be57fcf702a5012103fb2ea0cdd14b289ca1fa1b85cd5",
+  "display": "7K3M-9QXR-2ABP",
+  "normalize": [
+    {
+      "normalized": "7K3M9QXR2ABP",
+      "typed": "7k3m-9qxr-2abp"
+    },
+    {
+      "normalized": "7K3M9QXR2ABP",
+      "typed": " 7K3M 9QXR 2ABP "
+    },
+    {
+      "normalized": "7K3M9QXR2AB0",
+      "typed": "7K3M-9QXR-2ABO"
+    },
+    {
+      "normalized": null,
+      "typed": "7K3M-9QXR-2AB"
+    },
+    {
+      "normalized": null,
+      "typed": "7K3M-9QXR-2ABU"
+    },
+    {
+      "normalized": null,
+      "typed": "7K3M-9QXR-2ABİ"
+    }
+  ],
+  "resumeProof": "1SJauVZPzqyYVlez_TFtwzV8XA_rznmfcufdzXypZTY",
+  "resumeSecret": "g7by-n15PGCCowPdq7embieLyXiquH2lJhd0wc_dQwc",
+  "serviceProof": "mxFY9IKxRFeEnObzk7zbJTr-hDn8q6Cgrj6tESIZ8Pg",
+  "transcriptHash": "1e5acca67edb276507b9e06b3c44d7c6944bc091937cb4435b63f783616409be"
+}
