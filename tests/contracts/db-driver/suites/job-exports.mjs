@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { unzip } from "./exports.mjs";
 
 export default async function(ctx) {
   await ctx.connect("catalog",{readonly:true});
@@ -33,6 +34,33 @@ export default async function(ctx) {
     }));
     ctx.record((query?"query":"table")+" export job and download "+format+(options?" custom":""),body,...results);
   }
+  const workbook = {format:"xlsx",options:{xlsxSingleFile:true},source:{type:"database",tables:[
+    {name:"authors",target:"Authors",columns:[{src:"name",dst:"writer"}]},
+    {name:"authors",target:"Authors",columns:[{src:"id",dst:"identifier"}]},
+  ]}};
+  const sheets = await Promise.all(ctx.sides.map(async side => {
+    const http = (method,path,body) => ctx.http(side.name,method,path,body);
+    const created = await http("POST","/api/db/connections/{catalog}/impexp/export",workbook);
+    assert.equal(created.status,200,JSON.stringify(created));
+    const route = "/api/db/impexp/jobs/"+created.body.data.jobId;
+    let data;
+    for(let i=0;i<200;i++){
+      data=(await http("GET",route)).body.data;
+      if(data.state!=="running")break;
+      await Bun.sleep(25);
+    }
+    assert.equal(data.state,"done",JSON.stringify(data));
+    const ticket=await http("POST",route+"/download",{name:"data.xlsx"});
+    const response=await fetch("http://127.0.0.1:"+side.port+"/api/db/grid-export/"+ticket.ticket);
+    assert.equal(response.status,200);
+    const bytes=await response.arrayBuffer();
+    assert.equal(data.files[0].size,bytes.byteLength);
+    const entries=unzip(bytes).files;
+    assert.match(entries["xl/worksheets/sheet1.xml"].text,/writer/);
+    assert.match(entries["xl/worksheets/sheet2.xml"].text,/identifier/);
+    return {entries,items:data.items,messages:data.messages.map(m=>m.text),files:data.files.map(f=>f.name)};
+  }));
+  ctx.record("two tables in one workbook with colliding sheet names",workbook,...sheets);
   for(const [sql,expect] of [["SELECT 1; SELECT 2",400],["DELETE FROM authors",403]]){
     await ctx.step("refuse "+sql,"POST","/api/db/connections/{catalog}/impexp/export",{format:"json",source:{type:"query",sql,target:"query.json"}},{expect});
   }

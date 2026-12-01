@@ -6,7 +6,7 @@ use crate::{
     api::{self, Failure},
     database::{
         audit, export_routes,
-        export_text::{job_writer, ExCol, Format,WriterOptions},
+        export_text::{job_writer, ExCol, Format, Out, WriterOptions, Xlsx},
         grid::{self, Dialect},
         grid_routes,
         introspect_routes::{self, Ready},
@@ -80,16 +80,8 @@ pub(crate) async fn start(
         .filter(|v| matches!(*v, "csv" | "json" | "jsonl" | "sql" | "xlsx" | "xml"))
         .and_then(Format::parse)
         .ok_or_else(|| api::bad("format is not one Export writes"))?;
-    let unsupported = || {
-        Failure(
-            StatusCode::NOT_IMPLEMENTED,
-            "Feature unavailable in this build".into(),
-        )
-    };
     let options=request::export_options(&body).map_err(api::bad)?;
-    if format==Format::Xlsx && options.single_workbook {
-        return Err(unsupported());
-    }
+    let single = format == Format::Xlsx && options.single_workbook;
     let src = &body["source"];
     let is_query = src["type"] == "query";
     if !is_query && src["type"] != "database" {
@@ -125,8 +117,11 @@ pub(crate) async fn start(
             return Err(api::bad(format!("Table {} needs a name", i + 1)));
         }
         let label = if is_query {"The query".into()}else{format!("\"{name}\"")};
-        let file = file_name(&t["target"], &label)?;
-        if !seen.insert(file.to_lowercase()) {
+        let file = if single {
+            let sheet = request::text(t,"target",&format!("{label}: the target")).map_err(api::bad)?.trim();
+            if sheet.is_empty() { name } else { sheet }
+        } else { file_name(&t["target"], &label)? };
+        if !single && !seen.insert(file.to_lowercase()) {
             return Err(api::bad(format!(
                 "Two rows write to \"{file}\": give each its own file name"
             )));
@@ -168,6 +163,9 @@ pub(crate) async fn start(
     job.lock().unwrap().directory = Some(dir);
     let answer = api::ok(json!({"jobId":id}));
     tokio::spawn(async move {
+        let mut workbook = single.then(|| Xlsx::new("", Vec::new()));
+        if single { job.lock().unwrap().message("info", "Writing file data.xlsx"); }
+        let item_count = pairs.len();
         for (i, ((table, file), map)) in pairs.into_iter().zip(mappings).enumerate() {
             let started = Instant::now();
             let mut params = json!({"job":id,"format":format.extension(),"target":file,"table":table,"schema":schema});
@@ -213,10 +211,12 @@ pub(crate) async fn start(
                 schema.clone(),
                 &map,
                 &file,
-                path.join(i.to_string()),
+                path.join(if single { "workbook".into() } else { i.to_string() }),
                 format,
                 &mut sql,
                 &options,
+                workbook.as_mut(),
+                i + 1 == item_count,
             )
             .await;
             let (err, n, stopped) = {
@@ -225,7 +225,7 @@ pub(crate) async fn start(
                 let stopped = *j.stop.borrow();
                 let err = match result {
                     Ok(output) => {
-                        j.files.push(output);
+                        if !single || i + 1 == item_count { j.files.push(output); }
                         j.items[i]["state"] = json!("done");
                         j.items[i]["rowsWritten"] = json!(n);
                         None
@@ -261,6 +261,10 @@ pub(crate) async fn start(
                 },
             );
             if err.is_some() {
+                if single {
+                    let _ = tokio::fs::remove_file(path.join("workbook")).await;
+                    if !stopped { job.lock().unwrap().message("warning", "data.xlsx was not kept: it would miss what failed"); }
+                }
                 s.impexp_jobs
                     .finish(&job, if stopped { "stopped" } else { "error" });
                 return;
@@ -341,6 +345,8 @@ async fn write_table(
     format: Format,
     sql: &mut String,
     options: &WriterOptions,
+    mut workbook: Option<&mut Xlsx>,
+    last: bool,
 ) -> Result<Output, String> {
     let d = Dialect {
         postgres: r.postgres,
@@ -395,7 +401,16 @@ async fn write_table(
             })
             .collect::<Result<Vec<_>, _>>()?
     };
-    let mut encoder = job_writer(
+    let output_columns = picked.iter().map(|(index, name)| ExCol {
+        name: name.clone(), kind: cols[*index].kind,
+    }).collect();
+    let single = workbook.is_some();
+    let mut ordinary;
+    let encoder: &mut dyn Out = if let Some(book) = workbook.as_deref_mut() {
+        book.select_table(file, output_columns);
+        book
+    } else {
+    ordinary = job_writer(
         format,
         d,
         if format == Format::Xlsx {
@@ -405,19 +420,17 @@ async fn write_table(
         } else {
             table
         },
-        picked
-            .iter()
-            .map(|(i, n)| ExCol {
-                name: n.clone(),
-                kind: cols[*i].kind,
-            })
-            .collect(),
+        output_columns,
         options,
     );
+    &mut *ordinary
+    };
+    if !single {
     job.lock()
         .unwrap()
         .message("info", &format!("Writing file {file}"));
-    let mut output = tokio::fs::File::create(&path)
+    }
+    let mut output = tokio::fs::OpenOptions::new().create(true).append(true).open(&path)
         .await
         .map_err(|e| e.to_string())?;
     let mut bytes = encoder.start();
@@ -442,12 +455,13 @@ async fn write_table(
             bytes = encoder.batch(&rows)
         }
     }
-    bytes = encoder.finish();
+    bytes = if single && !last { workbook.unwrap().end_table() } else { encoder.finish() };
     output.write_all(&bytes).await.map_err(|e| e.to_string())?;
     size += bytes.len() as u64;
     output.flush().await.map_err(|e| e.to_string())?;
+    if single { size = output.metadata().await.map_err(|e| e.to_string())?.len(); }
     Ok(Output {
-        name: file.into(),
+        name: if single { "data.xlsx".into() } else { file.into() },
         size,
         path,
         content_type: format.content_type(),

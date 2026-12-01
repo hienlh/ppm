@@ -844,13 +844,14 @@ impl Zip {
     }
 }
 
-struct Xlsx {
+pub(super) struct Xlsx {
     table: String,
     columns: Vec<ExCol>,
     letters: Vec<String>,
     zip: Zip,
     names: Vec<String>,
     taken: HashSet<String>,
+    sheet_index: usize,
     /// Rows of data written on the sheet that is open; `None` while no sheet is.
     on_sheet: Option<usize>,
     next_row: usize,
@@ -858,9 +859,22 @@ struct Xlsx {
 }
 
 impl Xlsx {
-    fn new(table: &str, columns: Vec<ExCol>) -> Xlsx {
+    pub(super) fn new(table: &str, columns: Vec<ExCol>) -> Xlsx {
         let letters = (0..columns.len()).map(column_letters).collect();
-        Xlsx { table: table.into(), columns, letters, zip: Zip::new(), names: Vec::new(), taken: HashSet::new(), on_sheet: None, next_row: 2, pending: String::new() }
+        Xlsx { table: table.into(), columns, letters, zip: Zip::new(), names: Vec::new(), taken: HashSet::new(), sheet_index: 0, on_sheet: None, next_row: 2, pending: String::new() }
+    }
+
+    pub(super) fn select_table(&mut self, name: &str, columns: Vec<ExCol>) {
+        self.table = name.into();
+        self.sheet_index = 0;
+        self.letters = (0..columns.len()).map(column_letters).collect();
+        self.columns = columns;
+    }
+
+    pub(super) fn end_table(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.close_sheet(&mut bytes);
+        bytes
     }
 
     /// The first of `name`, `name_1`, `name_2`… from the `from`-th on that no sheet has yet.
@@ -876,7 +890,8 @@ impl Xlsx {
     }
 
     fn open_sheet(&mut self, out: &mut Vec<u8>) {
-        let name = self.free_name(self.names.len());
+        let name = self.free_name(self.sheet_index);
+        self.sheet_index += 1;
         self.names.push(name);
         out.extend(self.zip.begin(&format!("xl/worksheets/sheet{}.xml", self.names.len())));
         let header: String = (0..self.columns.len()).map(|i| text_cell(&format!("{}1", self.letters[i]), &self.columns[i].name)).collect();

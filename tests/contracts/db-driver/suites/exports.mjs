@@ -4,7 +4,7 @@ import { inflateRawSync } from "node:zlib";
 
 // An .xlsx is a zip, and two deflate implementations (the oracle's Bun and a Rust one) write different bytes for the same
 // content, so the compressed size says nothing: the files inside are compared instead, by name, size, CRC and text.
-function unzip(bytes) {
+export function unzip(bytes) {
   const buffer = Buffer.from(bytes);
   let end = buffer.length - 22;
   while (end >= 0 && buffer.readUInt32LE(end) !== 0x06054b50) end--;
