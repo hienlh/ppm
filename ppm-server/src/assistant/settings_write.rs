@@ -22,12 +22,21 @@ pub(crate) enum Refusal {
 /// A call PPM did not carry out because the approval was not given. Final: the agent must not retry it or reach the same
 /// result another way unless the user asks.
 pub(crate) fn not_approved(action: &str, verdict: &Verdict) -> Refusal {
-    Refusal::NotApproved(json!({
+    not_approved_with(action, verdict, &json!({}))
+}
+
+/// The same, with the call's own input listed between the reason and the note (the schedule and git families do).
+pub(crate) fn not_approved_with(action: &str, verdict: &Verdict, details: &Value) -> Refusal {
+    let mut out = json!({
         "outcome": verdict.outcome(),
         "action": action,
         "reason": verdict.reason(),
-        "note": "Nothing was done, and this is final: do not retry, ask again or reach the same result another way unless the user asks.",
-    }))
+    });
+    for (k, v) in details.as_object().into_iter().flatten() {
+        out[k] = v.clone();
+    }
+    out["note"] = json!("Nothing was done, and this is final: do not retry, ask again or reach the same result another way unless the user asks.");
+    Refusal::NotApproved(out)
 }
 
 /// `settings_set` (`undo` false) or `settings_undo`, for the Assistant session `session`.

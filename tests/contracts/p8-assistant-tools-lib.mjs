@@ -26,6 +26,12 @@ export function makeKit(label,port,token,ppmDir,extraNorm=v=>v){
   const norm=value=>extraNorm(JSON.parse(JSON.stringify(value)
     .replaceAll(ppmDir,"<PPMDIR>")
     .replace(/"(at|undoneAt|createdAt|updatedAt|lastRunAt|nextFireAt|next_fire_at|last_run_at|created_at|updated_at)":\d+/g,'"$1":"T"')
+    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g,"ISO")
+    // A stored wall-clock time (to the second), and one zone under two names: ICU calls Vietnam's zone Asia/Saigon.
+    .replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g,"WALL")
+    .replaceAll("Asia/Saigon","Asia/Ho_Chi_Minh")
+    // The wording of a cron parser's complaint is the parser's own (croner in the reference, the cron crate here).
+    .replace(/(`cron` is not a valid cron expression: )[^"]*/g,"$1<parser message>")
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g,"UUID")));
   const call=async(method,path,body)=>{
     const response=await fetch(base+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(30000)});

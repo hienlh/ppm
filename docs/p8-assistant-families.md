@@ -20,6 +20,16 @@ Batches (each verified before the next): **1 shared infrastructure + project fam
 - **Full mode**: a user-started turn runs them with no card, the eleventh action of a turn asks. The project tools have no extra hard limit (the reference's table has none for them either: a private folder never reaches a card because the folder rules refuse it first).
 - `POST /api/projects` now answers the reference's reserved-name messages (`"__assistant__" is reserved for the PPM Assistant`, `"reorder" is reserved by PPM's project routes; choose another name`), as `PATCH` already did; the paired contract found the difference.
 
+## Schedule family (`assistant/schedule_tools.rs`, `assistant/family.rs`)
+
+`schedules_list`, `schedule_get`, `schedule_save` (create or edit), `schedule_delete`, `schedule_run_now` through a confined caller whose only routes are `/api/schedules…` (`SCHEDULE_ROUTES`). Reads never ask and show every schedule (`project` is null when its folder is no registered project); every write asks, with the reference's card (whole prompt, cron with next three runs and zone, mode, bypass warning, timeout/turn limits, run count on delete), then reads the schedule again and stops with `stale` when anything a person decides moved while the card waited (`unchanged_since`: the scheduler's own `updated_at`/`last_run_at` writes are not an edit). A schedule is changed only when its folder **is** a registered project (equality of real paths, never a folder inside one); chat schedules (`kind: "session"`) are never created, changed or run here (delete is allowed).
+
+- **Unattended turns / hard limits**: every write goes through `Ctx::approve` → the broker (a `watch` turn is refused without a card; Full mode, the cap of 10 per turn and 30 per hour apply). The reference has no extra hard limit for schedule tools.
+- **Deliberate differences from the reference** (each stricter, none looser):
+  - `schedule_propose_script` is not offered (the script-proposal library is not ported), and a script schedule can only be paused or renamed through `schedule_save`; turning it on, moving it, changing its cron or mode, and `schedule_run_now` on it are refused before anyone is asked. The reference shows the stored script on a card only PPM itself may allow (`reviewInPpm`); this build has no such card flag yet, so it would be allowable from Telegram.
+  - A pause always asks. The reference pauses without a card in a turn that has read nothing untrusted (`isCleanTurn`); this build has no untrusted-turn tracking.
+  - The wording of a cron parser's complaint is the parser's (croner there, the `cron` crate here); both refuse before any card.
+
 ## Verifying
 
 ```
@@ -28,7 +38,7 @@ CARGO_TARGET_DIR=<own dir> scripts/locked-cargo.sh build <dir>
 PORT_RUST=8343 PORT_REFERENCE=8345 PPM_RS_BINARY=<dir>/ppm-server tests/contracts/run-on-private-ports.sh p8-assistant-tools-projects
 ```
 
-`p8-assistant-tools-projects` drives the real Claude CLI against the fake Anthropic API only (`ASSISTANT: tool <name> <json>` / `seq [[name,input],…]` in `tests/e2e/fixtures/bash-script-anthropic-api.ts`; shared kit `tests/contracts/p8-assistant-tools-lib.mjs`) and compares 53 steps with the reference: allow, deny, stopped, a project or name that moved while the card waited, 50+ refusals that ask nobody (path confinement, private data, names), Full mode and its per-turn cap. Mutations checked with Edit only: removing the ask from `project_remove`, removing the stale re-read of `project_update` (contract: 6 steps differ), blanking the private-root check, letting `..` through the route caller (unit tests fail).
+`p8-assistant-tools-projects` drives the real Claude CLI against the fake Anthropic API only (`ASSISTANT: tool <name> <json>` / `seq [[name,input],…]` in `tests/e2e/fixtures/bash-script-anthropic-api.ts`; shared kit `tests/contracts/p8-assistant-tools-lib.mjs`) and compares 53 steps with the reference: allow, deny, stopped, a project or name that moved while the card waited, 50+ refusals that ask nobody (path confinement, private data, names), Full mode and its per-turn cap. `p8-assistant-tools-schedules` does the same for the schedule tools (53 steps: create with and without options, deny, stopped, a long prompt shown whole, 30+ refusals that ask nobody, schedules in an unregistered folder or a folder inside a project, edits one field at a time, a schedule edited while the card waited, delete, run now, Full mode and its cap). Its mutations (Edit only): removing the delete approval (the contract stops at once), removing the edit's stale re-read (3 steps differ). The kit normalises wall-clock seconds, ISO times and ICU's `Asia/Saigon` for `Asia/Ho_Chi_Minh`. Mutations checked with Edit only for the project suite: removing the ask from `project_remove`, removing the stale re-read of `project_update` (contract: 6 steps differ), blanking the private-root check, letting `..` through the route caller (unit tests fail).
 
 ## Open dependencies
 

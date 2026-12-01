@@ -28,6 +28,8 @@ pub(crate) mod private_paths;
 pub(crate) mod project_scope;
 pub(crate) mod card_summary;
 pub(crate) mod project_tools;
+pub(crate) mod family;
+pub(crate) mod schedule_tools;
 /// The reserved project the Assistant's own chats live in; never a target of a tool.
 pub(crate) const ASSISTANT_PROJECT: &str = "__assistant__";
 mod cards;

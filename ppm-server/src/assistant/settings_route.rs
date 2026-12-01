@@ -93,6 +93,7 @@ fn app(s: &Server) -> Router {
         .merge(crate::chat::prepare::routes())
         .merge(crate::files::routes())
         .merge(crate::assistant::routes())
+        .merge(crate::schedules::routes())
         // The project list (the rest of that path is the project routes `basic` serves); a family reaches it only by its own rule.
         .route("/api/projects", axum::routing::get(crate::api::list))
         .fallback(unavailable)
