@@ -1,7 +1,6 @@
 import { compare, call, check, finish, HOMES } from "./basic-lib.mjs";
 import { writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import net from "node:net";
 import { brotliCompressSync } from "node:zlib";
 
 const setMode = (mode) => {
@@ -156,13 +155,14 @@ const largeHtmlServer = Bun.listen({
 });
 const largeHtmlPort = largeHtmlServer.port;
 
-// Scratch upstream for (a) truncated Content-Length iframe HTML and (b) long-lived iframe HTML cancel-close check.
+// Scratch upstream for (a) truncated Content-Length iframe HTML, (b) long-lived iframe HTML cancel-close check,
+// and (c) delayed normal + instrumented iframe responses to a raw TCP client that half-closes with shutdown(SHUT_WR).
 let cancelUpstreamClosed = 0;
 const streamEdgeServer = Bun.listen({
   hostname: "127.0.0.1",
   port: 0,
   socket: {
-    open(socket) { socket.data = { handled: false, kind: null }; },
+    open(socket) { socket.data = { handled: false, kind: null, timer: null }; },
     data(socket, chunk) {
       if (socket.data.handled) return;
       const reqText = new TextDecoder().decode(chunk);
@@ -174,15 +174,36 @@ const streamEdgeServer = Bun.listen({
       } else if (reqText.startsWith("GET /hold")) {
         socket.data.kind = "hold";
         socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n1e\r\n<html><head></head><body>open\n\r\n");
+        socket.data.timer = setInterval(() => {
+          try { socket.write("8\r\n<!--.-->\r\n"); } catch {}
+        }, 80);
+      } else if (reqText.startsWith("GET /delayed-text")) {
+        socket.data.timer = setTimeout(() => {
+          try {
+            socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\ndelayed-plain-ok\n");
+            socket.end();
+          } catch {}
+        }, 150);
+      } else if (reqText.startsWith("GET /delayed-html")) {
+        const body = "<html><head><title>D</title></head><body>delay-ok</body></html>";
+        socket.data.timer = setTimeout(() => {
+          try {
+            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+            socket.end();
+          } catch {}
+        }, 150);
       } else {
         socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         socket.end();
       }
     },
     close(socket) {
+      if (socket.data?.timer) { clearInterval(socket.data.timer); clearTimeout(socket.data.timer); }
       if (socket.data?.kind === "hold") cancelUpstreamClosed++;
     },
-    error() {},
+    error(socket) {
+      if (socket.data?.timer) { clearInterval(socket.data.timer); clearTimeout(socket.data.timer); }
+    },
   },
 });
 const streamEdgePort = streamEdgeServer.port;
@@ -452,6 +473,52 @@ try {
     };
     const closedRs = await checkCancelClosesUpstream(rsEdge.originUrl);
     check("rust hop closes long-lived iframe upstream promptly after client cancellation", closedRs);
+
+    // Raw loopback TCP client (Python socket, since Bun's node:net ignores allowHalfOpen on end())
+    // that sends a valid GET, immediately half-closes its write side (shutdown(SHUT_WR)),
+    // and reads until server EOF for both a delayed normal body and a delayed instrumented iframe HTML body.
+    const rawHalfCloseGet = async (hopUrl, path, extraHeaders = "") => {
+      const port = Number(new URL(hopUrl).port);
+      const reqBytes = `GET ${path} HTTP/1.1\r\nHost: ${edgeHost}\r\nConnection: close\r\n${extraHeaders}\r\n`;
+      const py = `
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=4.0)
+s.sendall(sys.argv[2].encode("latin1"))
+s.shutdown(socket.SHUT_WR)
+chunks = []
+while True:
+    d = s.recv(65536)
+    if not d:
+        break
+    chunks.append(d)
+sys.stdout.buffer.write(b"".join(chunks))
+`;
+      const proc = Bun.spawn(["python3", "-c", py, String(port), reqBytes], { stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (code !== 0) throw new Error(`rawHalfCloseGet exit ${code}: ${err}`);
+      return out;
+    };
+
+    const [hcPlainTs, hcPlainRs] = await Promise.all([
+      rawHalfCloseGet(tsEdge.originUrl, "/delayed-text"),
+      rawHalfCloseGet(rsEdge.originUrl, "/delayed-text"),
+    ]);
+    check("half-closed GET receives full delayed normal body on Rust (pinned TS Bun.serve drops on client FIN)",
+      hcPlainRs.includes("200 OK") && hcPlainRs.includes("delayed-plain-ok") && hcPlainTs.length === 0,
+      { ts: hcPlainTs, rs: hcPlainRs });
+
+    const [hcHtmlTs, hcHtmlRs] = await Promise.all([
+      rawHalfCloseGet(tsEdge.originUrl, "/delayed-html", "Accept: text/html\r\nSec-Fetch-Dest: iframe\r\n"),
+      rawHalfCloseGet(rsEdge.originUrl, "/delayed-html", "Accept: text/html\r\nSec-Fetch-Dest: iframe\r\n"),
+    ]);
+    check("half-closed GET receives full delayed instrumented iframe HTML on Rust (pinned TS Bun.serve drops on client FIN)",
+      hcHtmlRs.includes("200 OK") && hcHtmlRs.includes("delay-ok")
+      && hcHtmlRs.includes("/__ppm_preview_navigation__.js") && hcHtmlTs.length === 0,
+      { ts: hcHtmlTs, rs: hcHtmlRs });
 
     await compare("stop stream-edge tunnel", `/api/preview/tunnel/${streamEdgePort}`, "DELETE", undefined, { expectStatus: 200 });
   }

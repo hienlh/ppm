@@ -336,8 +336,6 @@ async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static>(
         Ok(())
     });
 
-    let (mut client_read, mut client_write) = client.split();
-    let mut probe_buf = [0u8; 64];
     let mut client_gone = false;
 
     loop {
@@ -345,7 +343,7 @@ async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static>(
             maybe_chunk = out_rx.recv() => {
                 match maybe_chunk {
                     Some(chunk) => {
-                        if write_http_chunk(&mut client_write, &chunk).await.is_err() {
+                        if write_http_chunk(client, &chunk).await.is_err() {
                             client_gone = true;
                             break;
                         }
@@ -353,8 +351,9 @@ async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static>(
                     None => break,
                 }
             }
-            rd = client_read.read(&mut probe_buf) => {
-                if matches!(rd, Ok(0) | Err(_)) {
+            // Wait for socket error/HUP only (never treat a client half-close SHUT_WR as abandonment).
+            ready = client.ready(tokio::io::Interest::ERROR) => {
+                if matches!(ready, Ok(r) if r.is_error()) || ready.is_err() {
                     client_gone = true;
                     break;
                 }
@@ -407,8 +406,8 @@ async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static>(
         ));
     }
 
-    client_write.write_all(b"0\r\n\r\n").await?;
-    client_write.flush().await
+    client.write_all(b"0\r\n\r\n").await?;
+    client.flush().await
 }
 
 /// Copies a decoded HTTP body (chunked, content-length, or close-delimited) into `writer`.
@@ -1184,8 +1183,8 @@ async fn handle_connection(
         return;
     }
 
-    // Stream non-document responses immediately without buffering until EOF (supports SSE/streaming)
-    // and close upstream promptly if the downstream client disconnects.
+    // Stream non-document responses immediately without buffering until EOF (supports SSE/streaming).
+    // Never treat a client half-close (SHUT_WR) as abandonment; stop promptly if writes fail or socket errors.
     let mut head = format!("HTTP/1.1 {status_code} {status_reason}\r\n");
     for (name, value) in &headers {
         if let Ok(v) = value.to_str() {
@@ -1204,40 +1203,34 @@ async fn handle_connection(
         return;
     }
 
-    let (mut client_read, mut client_write) = client.split();
-    let mut probe_buf = [0u8; 64];
-    let forward_fut = async {
-        if up_chunked {
-            let _ = stream_chunked_response_to_client(&mut up_reader, &mut client_write).await;
-        } else if let Some(len) = up_content_length {
-            let _ = copy_exact_stream(&mut up_reader, &mut client_write, len, true).await;
-        } else {
-            let mut buf = [0u8; 16384];
-            loop {
-                match up_reader.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if client_write.write_all(&buf[..n]).await.is_err()
-                            || client_write.flush().await.is_err()
-                        {
-                            break;
+    if up_chunked {
+        let _ = stream_chunked_response_to_client(&mut up_reader, &mut client).await;
+    } else if let Some(len) = up_content_length {
+        let _ = copy_exact_stream(&mut up_reader, &mut client, len, true).await;
+    } else {
+        let mut buf = [0u8; 16384];
+        loop {
+            tokio::select! {
+                res = up_reader.read(&mut buf) => {
+                    match res {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if client.write_all(&buf[..n]).await.is_err()
+                                || client.flush().await.is_err()
+                            {
+                                break;
+                            }
                         }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
+                }
+                ready = client.ready(tokio::io::Interest::ERROR) => {
+                    if matches!(ready, Ok(r) if r.is_error()) || ready.is_err() {
+                        break;
+                    }
                 }
             }
         }
-    };
-    tokio::select! {
-        _ = forward_fut => {}
-        _ = async {
-            loop {
-                match client_read.read(&mut probe_buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-        } => {}
     }
 }
 
