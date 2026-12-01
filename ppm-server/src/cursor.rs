@@ -342,8 +342,11 @@ pub fn list_disk_sessions() -> Vec<(String, String, String)> {
 }
 
 fn read_bounded_meta_hex(conn: &Connection) -> Option<String> {
-    // Check byte length inside SQLite before materializing the column value.
-    let (rowid, byte_len): (i64, Option<i64>) = conn
+    // Hold one consistent SQLite read snapshot across the size check and payload read, AND
+    // guard the payload SELECT itself with octet_length(value) <= MAX_META_VALUE_BYTES so a
+    // concurrent WAL writer can never slip an oversized value between queries.
+    let tx = conn.unchecked_transaction().ok()?;
+    let (rowid, byte_len): (i64, Option<i64>) = tx
         .query_row("SELECT rowid, octet_length(value) FROM meta LIMIT 1", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
@@ -354,11 +357,16 @@ fn read_bounded_meta_hex(conn: &Connection) -> Option<String> {
     if len < 0 || (len as usize) > MAX_META_VALUE_BYTES {
         return None;
     }
-    let raw: rusqlite::types::Value = conn
-        .query_row("SELECT value FROM meta WHERE rowid = ?1", [rowid], |r| r.get(0))
+    let raw: rusqlite::types::Value = tx
+        .query_row(
+            "SELECT value FROM meta WHERE rowid = ?1 AND octet_length(value) <= ?2",
+            rusqlite::params![rowid, MAX_META_VALUE_BYTES as i64],
+            |r| r.get(0),
+        )
         .optional()
         .ok()
         .flatten()?;
+    drop(tx);
     match raw {
         rusqlite::types::Value::Text(s) if s.len() <= MAX_META_VALUE_BYTES => Some(s),
         rusqlite::types::Value::Blob(b) if b.len() <= MAX_META_VALUE_BYTES => {
@@ -569,7 +577,9 @@ fn load_history_from_db(db_path: &Path) -> Result<Vec<Value>, api::Failure> {
     else {
         return Ok(Vec::new());
     };
-    let Ok(mut fetch_stmt) = conn.prepare("SELECT data FROM blobs WHERE rowid = ?1") else {
+    let Ok(mut fetch_stmt) =
+        conn.prepare("SELECT data FROM blobs WHERE rowid = ?1 AND octet_length(data) <= ?2")
+    else {
         return Ok(Vec::new());
     };
     let Ok(mut rows) = meta_stmt.query([]) else {
@@ -596,8 +606,10 @@ fn load_history_from_db(db_path: &Path) -> Result<Vec<Value>, api::Failure> {
                 "Transcript exceeds 50 MiB".into(),
             ));
         }
-        let Ok(raw) = fetch_stmt.query_row([rowid], |fr| fr.get::<_, rusqlite::types::Value>(0))
-        else {
+        let Ok(raw) = fetch_stmt.query_row(
+            rusqlite::params![rowid, budget as i64],
+            |fr| fr.get::<_, rusqlite::types::Value>(0),
+        ) else {
             continue;
         };
         let bytes = match raw {
@@ -743,6 +755,56 @@ mod tests {
         let zerr = load_history_from_db(&zdb_path)
             .expect_err("60 MiB zeroblob must return 413 via octet_length check");
         assert_eq!(zerr.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Two-connection WAL race repro: a concurrent writer enlarges meta.value from 4 bytes to
+        // 2 MiB; the guarded payload SELECT + read snapshot never materialize the 2 MiB value.
+        let race_db = dir.path().join("meta-race.db");
+        let writer = Connection::open(&race_db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO meta(key, value) VALUES ('0', '7b7d');",
+            )
+            .unwrap();
+        let reader = Connection::open_with_flags(&race_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        {
+            let tx = reader.unchecked_transaction().unwrap();
+            let (rowid, len): (i64, i64) = tx
+                .query_row("SELECT rowid, octet_length(value) FROM meta LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(len, 4);
+            // Concurrent writer commits a 2 MiB update while reader holds its snapshot.
+            let big_meta = "61".repeat(1024 * 1024);
+            writer
+                .execute("UPDATE meta SET value = ?1 WHERE key = '0'", [&big_meta])
+                .unwrap();
+            // Reader inside the same snapshot still sees only the 4-byte value, never 2 MiB.
+            let val: String = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE rowid = ?1 AND octet_length(value) <= ?2",
+                    rusqlite::params![rowid, MAX_META_VALUE_BYTES as i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(val, "7b7d");
+        }
+        // Once the snapshot ends and a new read sees the 2 MiB commit, both read_bounded_meta_hex
+        // and the guarded payload SELECT return None (0 rows) without materializing 2 MiB.
+        assert!(read_bounded_meta_hex(&reader).is_none());
+        let guarded: Option<String> = reader
+            .query_row(
+                "SELECT value FROM meta WHERE rowid = 1 AND octet_length(value) <= ?1",
+                [MAX_META_VALUE_BYTES as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(guarded.is_none());
+        drop(reader);
+        drop(writer);
 
         // Also test a WAL sidecar pushing total size over 50 MiB -> 413 without opening SQLite.
         let mut wal_path = db_path.as_os_str().to_os_string();
