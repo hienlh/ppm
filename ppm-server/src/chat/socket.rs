@@ -163,12 +163,26 @@ struct Preview {
     ended: Option<String>,
     last: Option<String>,
     current: String,
+    final_text: String,
+    final_units: usize,
     space: bool,
     /// Who opened the running turn, as the server saw its first message (`None` between turns).
     origin: Option<crate::assistant::full_mode::TurnOrigin>,
 }
 impl Preview {
+    fn reset_answer(&mut self) {
+        self.final_text.clear();
+        self.final_units = 0;
+    }
     fn append(&mut self,chunk:&str) {
+        for c in chunk.chars() {
+            if self.final_units + c.len_utf16() > 1000 {
+                self.final_units = 1000;
+                break;
+            }
+            self.final_units += c.len_utf16();
+            self.final_text.push(c);
+        }
         for c in chunk.chars() {
             if self.current.len()>=1204 {break}
             if c.is_whitespace() {self.space=!self.current.is_empty();continue}
@@ -182,9 +196,26 @@ impl Preview {
             self.last=Some(bounded_line(&self.current, 300));
         }
         self.current.clear();
+        self.reset_answer();
         self.space=false;
     }
 }
+#[cfg(test)]
+#[test]
+fn lifecycle_final_text_preserves_whitespace_and_only_keeps_the_last_answer() {
+    let mut preview = Preview::default();
+    preview.append("I will check.");
+    preview.reset_answer();
+    preview.append("First line\n");
+    preview.append("  second line");
+    assert_eq!(preview.final_text, "First line\n  second line");
+    preview.finish();
+    assert!(preview.final_text.is_empty());
+    preview.append(&"😀".repeat(501));
+    preview.append("more");
+    assert_eq!(preview.final_text, "😀".repeat(500));
+}
+
 fn bounded_line(value: &str, limit: usize) -> String {
     let mut text = String::new();
     let mut units = 0;
@@ -512,7 +543,7 @@ impl Turn {
                 else if subtype.starts_with("error") || self.last_error.is_some(){Outcome::Failed}else{Outcome::Done};
             let _=ports.lifecycle.send(Lifecycle::TurnEnded{
                 session_id:preview.canonical.clone().unwrap_or_else(||self.id.clone()),outcome,
-                final_text:None,error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
+                final_text:(!preview.final_text.is_empty()).then(||preview.final_text.clone()),error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
                 turn_still_running:!self.queue_paused && !self.queue.is_empty(),
                 origin:preview.origin.map(|o|o.channel().into()),
                 project_name:self.project.clone(),provider_id:if self.codex{"codex"}else{"claude"}.into(),
@@ -594,6 +625,7 @@ impl Turn {
                 return;
             }
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
+            Some("tool_use") if event["parentToolUseId"].is_null() => self.preview.lock().unwrap().reset_answer(),
             Some("done") => {
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default());
                 self.preview.lock().unwrap().finish();
