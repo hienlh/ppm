@@ -261,3 +261,22 @@ pub(crate) fn system_for_design(s: &Server, project: &str, slug: &str) -> Result
 pub(crate) fn app_root(project: &str, system: &Value) -> std::path::PathBuf {
     std::path::Path::new(project).join(system["root"].as_str().unwrap_or("."))
 }
+
+pub(crate) async fn after_turn(s:&Server,project:&str,slug:&str){
+    let state=s.clone();
+    let path=project.to_owned();
+    let design=slug.to_owned();
+    let target=blocking(move||{
+        let dir=crate::design_comments::resolve_design_dir(&state,&path,&design)?;
+        let (manifest,_,_)=store::load(&dir,&design)?;
+        if let Some(id)=manifest::showcase_for(&manifest){return Ok(Some(id));}
+        let id=manifest::system_id(&manifest);
+        let root=store::designs_root(&state,&path,false)?;
+        let app=systems::get(root.as_deref(),&id)?;
+        Ok((app["hasDesignMd"]==true && app["builtFrom"].is_null()).then_some(id))
+    }).await;
+    if let Ok(Some(id))=target{
+        let _guard=s.design_comments.lock(project,&system_writes::lock_name(&id)).await;
+        system_writes::record_built_from(s,project,&id).await;
+    }
+}

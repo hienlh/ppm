@@ -202,7 +202,7 @@ pub(super) fn take(
     root: &Project,
     tree: &Tree,
     reason: &str,
-    restore: Option<&str>,
+    source: Option<&str>,
 ) -> Result<String, Failure> {
     let hash = tree.hash();
     let prev = history(root)?;
@@ -256,8 +256,8 @@ pub(super) fn take(
         .map_err(io)?;
     tree.write(&staging.path().join("files"))?;
     let mut info = json!({"id":id,"createdAt":format!("{stamp:.3}"),"reason":reason,"fileCount":tree.files.len(),"bytes":tree.bytes,"treeHash":hash});
-    if let Some(target) = restore {
-        info["restoreOf"] = json!(target);
+    if let Some(target) = source {
+        info[if reason=="turn" {"sessionId"}else{"restoreOf"}] = json!(target);
     }
     fs::write(
         staging.path().join("meta.json"),
@@ -270,7 +270,7 @@ pub(super) fn take(
     let mut keep = stmt
         .query_map(rusqlite::params![project, slug], |r| r.get::<_, String>(0))?
         .collect::<Result<std::collections::HashSet<_>, _>>()?;
-    if let Some(id) = restore {
+    if let Some(id) = source.filter(|_|reason=="pre-restore") {
         keep.insert(id.to_owned());
     }
     let mut normal = 1;
@@ -289,4 +289,22 @@ pub(super) fn take(
         }
     }
     Ok(id)
+}
+
+pub(crate) async fn after_turn(s:Server, project:String, slug:String, session:String) {
+    let guard=s.design_comments.lock(&project,&slug).await;
+    let state=s.clone();
+    let path=project.clone();
+    let design=slug.clone();
+    let snapshot=crate::api::db(s.clone(),move|db|{
+        crate::design_comments::resolve_design_dir(&state,&path,&design)
+            .map_err(|e|Failure(StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),e.message))?;
+        let root=root(&state,&path,&design)?;
+        super::restore::recover(&root)?;
+        let tree=Tree::read(&root)?;
+        take(db,&path,&design,&root,&tree,"turn",Some(&session))
+    }).await;
+    drop(guard);
+    if let Err(e)=snapshot {eprintln!("Design turn snapshot failed: {}", e.1);}
+    crate::design_crud::after_turn(&s,&project,&slug).await;
 }

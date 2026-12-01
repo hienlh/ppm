@@ -704,6 +704,7 @@ impl Turn {
                             if f["subtype"]=="task_started"{live_tasks.insert(id.to_owned());}
                             else{
                                 live_tasks.remove(id);
+                                if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                                 if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":f["status"]}));}
                                 if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
                             }
@@ -797,6 +798,7 @@ impl Turn {
                             self.emit(json!({"type":"error","message":message}));
                             self.emit(json!({"type":"turn_stop","stop":stop}));
                         }
+                        if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                         self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
@@ -998,6 +1000,7 @@ impl Turn {
                         "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.emit(json!({"type":"error","message":err}));}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
+                            if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             self.emit(done);break;}
                         "error" if p["willRetry"]==true=>self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]})),
                         "" if f.get("error").is_some()=>self.emit(json!({"type":"error","message":f["error"]["message"]})),_=>{}

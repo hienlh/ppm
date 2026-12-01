@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {mkdirSync,writeFileSync,readFileSync} from "node:fs";
+import {execFileSync} from "node:child_process";
 import {Database} from "bun:sqlite";
 
 async function check(port,home,file,lookup){
@@ -15,6 +16,10 @@ async function check(port,home,file,lookup){
   mkdirSync(dir+"/designs/demo",{recursive:true});
   writeFileSync(dir+"/designs/demo/index.html","<h1>Sample</h1>");
   writeFileSync(dir+"/designs/demo/design.json",JSON.stringify({title:"Demo",entry:"index.html"}));
+  writeFileSync(dir+"/designs/DESIGN.md","# Scratch system");
+  const git=(...args)=>execFileSync("git",["-C",dir,...args],{encoding:"utf8"}).trim();
+  git("init","-q");git("add","designs");git("-c","user.name=fixture","-c","user.email=fixture@example.invalid","commit","-qm","initial");
+  const commit=git("rev-parse","HEAD");
   assert((await (await post("projects",{name:"studio",path:dir})).json()).ok);
   const project="project/studio/";
   const result=await (await post(project+"chat/sessions",{providerId:"claude",title:"Canvas check",designSlug:"demo"})).json();
@@ -56,6 +61,21 @@ async function check(port,home,file,lookup){
       const file=/^\[Image: source: (\/scratch\/home\/\.claude\/projects\/[^\]]+\/tool-results\/mcp-ppm-design-blob-[^/]+\.png)\]$/.exec(block.text);
       if(file){block.text="[Image: fixture PNG "+readFileSync(file[1]).toString("base64")+"]";}
     }
+    const history=url+"/api/"+project+"designs/demo/history";
+    const headers={authorization:"Bearer "+token};
+    const until=Date.now()+10000;
+    let snapshots,system;
+    do {
+      snapshots=(await (await fetch(history,{headers})).json()).data;
+      system=(await (await fetch(url+"/api/"+project+"designs/systems/default",{headers})).json()).data;
+      if(snapshots?.some(entry=>entry.reason==="turn") && system?.builtFrom)break;
+      await Bun.sleep(100);
+    }while(Date.now()<until);
+    const turns=snapshots.filter(entry=>entry.reason==="turn");
+    assert.equal(turns.length,1);
+    assert.equal(turns[0].sessionId,id);
+    assert.equal(system.builtFrom.commit,commit);
+    assert.equal(readFileSync(dir+"/designs/demo/.design/history/"+turns[0].id+"/files/index.html","utf8"),"<h1>Sample</h1>");
     return outputs;
   }finally{global.close();socket?.close();}
 }

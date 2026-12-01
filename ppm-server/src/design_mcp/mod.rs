@@ -34,6 +34,7 @@ struct Check {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Checks {
+    turn_snapshots: Arc<Mutex<HashMap<(String,String),uuid::Uuid>>>,
     tokens: Arc<Mutex<HashMap<String, Binding>>>,
     pending: Arc<Mutex<HashMap<String, Check>>>,
 }
@@ -90,6 +91,23 @@ impl Access {
             instructions,
             url,
         })
+    }
+    pub(crate) fn schedule_snapshot(&self,s:&Server,path:&std::path::Path){
+        let Some(binding)=self.checks.tokens.lock().unwrap().get(&self.token).cloned() else{return;};
+        let key=(path.to_string_lossy().into_owned(),binding.slug);
+        let timers=self.checks.turn_snapshots.clone();
+        let generation=uuid::Uuid::new_v4();
+        timers.lock().unwrap().insert(key.clone(),generation);
+        let server=s.clone();
+        tokio::spawn(async move{
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            {
+                let mut pending=timers.lock().unwrap();
+                if pending.get(&key)!=Some(&generation){return;}
+                pending.remove(&key);
+            }
+            crate::design_share::snapshots::after_turn(server,key.0,key.1,binding.session).await;
+        });
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
