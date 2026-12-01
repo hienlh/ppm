@@ -315,12 +315,14 @@ pub(super) enum Provider {
     Claude,
     Codex,
     Antigravity,
+    Cursor,
 }
 impl Provider {
     fn from_param(v: Option<&str>) -> Self {
         match v {
             Some("codex") => Self::Codex,
             Some("antigravity") => Self::Antigravity,
+            Some("cursor") => Self::Cursor,
             _ => Self::Claude,
         }
     }
@@ -329,6 +331,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
         }
     }
 }
@@ -463,16 +466,18 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let valid_id = uuid::Uuid::parse_str(&session).is_ok()
-            || (requested == Provider::Antigravity && crate::antigravity::history::is_safe_session_id(&session));
+            || (requested == Provider::Antigravity && crate::antigravity::history::is_safe_session_id(&session))
+            || (requested == Provider::Cursor && !session.is_empty() && !session.contains('/') && !session.contains('\\') && session != "." && session != "..");
         if !valid_id {
             return Err(api::bad("Invalid session id"));
         }
         let canonical_codex:Option<String>=db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?",[&session],|r|r.get(0)).optional()?;
         let canonical_ag:Option<String>=db.query_row("SELECT id FROM antigravity_sessions WHERE acp_id=?",[&session],|r|r.get(0)).optional()?;
-        let session=canonical_codex.or(canonical_ag).unwrap_or(session);
+        let canonical_cur:Option<String>=db.query_row("SELECT id FROM cursor_sessions WHERE cli_id=?",[&session],|r|r.get(0)).optional()?;
+        let session=canonical_codex.or(canonical_ag).or(canonical_cur).unwrap_or(session);
         let other_provider:Option<String>=db.query_row("SELECT provider FROM other_chat_providers WHERE id=?",[&session],|r|r.get::<_,String>(0)).optional()?;
         if let Some(ref provider) = other_provider {
-            if provider != "antigravity" {
+            if provider != "antigravity" && provider != "cursor" {
                 return Err(api::bad(format!("Chat transport for provider \"{provider}\" is unavailable")));
             }
         }
@@ -487,6 +492,8 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
         let registered_codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let registered_ag=other_provider.as_deref() == Some("antigravity")
             || db.query_row("SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
+        let registered_cur=other_provider.as_deref() == Some("cursor")
+            || db.query_row("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let row:Option<(String,String)>=db.query_row(
             "SELECT coalesce(project,'__assistant__'),title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
@@ -503,6 +510,8 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
             Provider::Codex
         } else if registered_ag {
             Provider::Antigravity
+        } else if registered_cur {
+            Provider::Cursor
         } else if row.is_none() {
             requested
         } else {
@@ -1349,6 +1358,7 @@ async fn run(
             let execute=async{match provider {
                 Provider::Codex => turn.execute_codex(msg,accepted,&mut rx).await,
                 Provider::Antigravity => turn.execute_antigravity(msg,accepted,&mut rx).await,
+                Provider::Cursor => turn.execute_cursor(msg,accepted,&mut rx).await,
                 Provider::Claude => turn.execute(msg,accepted,&mut rx).await,
             }};
             let result=if let Some(owner)=owner{
@@ -2617,6 +2627,321 @@ impl Turn {
         } else {
             live.client.close().await;
         }
+        Ok(())
+    }
+
+    async fn execute_cursor(
+        &mut self,
+        msg: Value,
+        accepted: bool,
+        rx: &mut CommandInbox,
+    ) -> io::Result<()> {
+        use crate::cursor::{
+            build_args, extract_session_id, find_store_db, map_cursor_event, resolve_cursor_exe,
+        };
+        use rusqlite::OptionalExtension;
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        if let Some(explicit) = msg.get("permissionMode").filter(|v| !v.is_null()) {
+            if !matches!(
+                explicit.as_str(),
+                Some("default" | "acceptEdits" | "plan" | "bypassPermissions")
+            ) {
+                self.emit(json!({"type": "error", "message": "Invalid permission mode"}));
+                return Ok(());
+            }
+        }
+
+        let client_id = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
+        if !accepted && !self.accept(&msg).await? {
+            return Ok(());
+        }
+        self.emit(json!({"type": "phase_changed", "phase": "initializing"}));
+
+        let id = self.id.clone();
+        let project = self.project.clone();
+        let (ai, cfg, known_cli_id, design, extension) = api::db(self.server.clone(), move |db| {
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![id, project],
+            )?;
+            let owner: String = db.query_row(
+                "SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if owner != project {
+                return Err(api::Failure(StatusCode::NOT_FOUND, "Session not found".into()));
+            }
+            db.execute(
+                "INSERT OR IGNORE INTO other_chat_providers(id,provider) VALUES(?,'cursor')",
+                [&id],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO cursor_sessions(id) VALUES(?)",
+                [&id],
+            )?;
+            db.execute("DELETE FROM chat_turn_stops WHERE id=?", [&id])?;
+            let ai = super::prepare::config(db)?;
+            let cli_id: Option<String> = db
+                .query_row(
+                    "SELECT cli_id FROM cursor_sessions WHERE id=?",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let design = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let extension = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let cfg = ai["providers"]["cursor"].clone();
+            Ok((ai, cfg, cli_id, design, extension))
+        })
+        .await
+        .map_err(|e| io::Error::other(e.1))?;
+
+        self.state.lock().unwrap()["turnStop"] = Value::Null;
+        self.store_mode(&msg).await?;
+
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_resume = known_cli_id.is_some() || find_store_db(&self.id, Some(&cwd_str)).is_some();
+        let target_id = known_cli_id.unwrap_or_else(|| self.id.clone());
+
+        let stored_perm = self.state.lock().unwrap()["permissionMode"]
+            .as_str()
+            .map(str::to_owned);
+        let perm = msg["permissionMode"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(stored_perm.as_deref())
+            .or(cfg["permission_mode"].as_str())
+            .or(Some("bypassPermissions"));
+        let model = cfg["model"].as_str().filter(|s| !s.is_empty());
+        let content = msg["content"].as_str().unwrap_or("");
+        let args = build_args(
+            is_resume.then_some(target_id.as_str()),
+            content,
+            model,
+            perm,
+            is_resume,
+        );
+
+        let ppm_tools = !design && !extension && self.project != "__assistant__";
+        let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
+        let mut spec_access = if specs_on {
+            Some(crate::specs::mcp::Access::new_scoped(
+                &self.server,
+                &self.project,
+                &self.id,
+                true,
+                false,
+            )?)
+        } else {
+            None
+        };
+
+        let Some(exe) = resolve_cursor_exe() else {
+            let message = "spawn cursor-agent ENOENT".to_owned();
+            self.last_error = Some(message.clone());
+            self.emit(json!({"type": "error", "message": message}));
+            self.claude_done(json!({
+                "type": "done",
+                "sessionId": target_id,
+                "resultSubtype": "error_during_execution",
+            }));
+            return Ok(());
+        };
+
+        let mut cmd = tokio::process::Command::new(&exe);
+        cmd.args(&args)
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env("PPM_AI_CHAT", "1")
+            .env_remove("PPM_SPEC_URL")
+            .env_remove("PPM_SPEC_TOKEN");
+        if let Some(ref sa) = spec_access {
+            sa.configure_cursor_child(&mut cmd);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let message = e.to_string();
+                self.last_error = Some(message.clone());
+                self.emit(json!({"type": "error", "message": message}));
+                self.claude_done(json!({
+                    "type": "done",
+                    "sessionId": target_id,
+                    "resultSubtype": "error_during_execution",
+                }));
+                return Ok(());
+            }
+        };
+
+        if let Some(mut stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("cursor-agent stdout unavailable"))?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
+        self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
+
+        let mut captured_id: Option<String> = is_resume.then(|| target_id.clone());
+        let mut cancelled = false;
+
+        loop {
+            tokio::select! {
+                line_res = lines.next_line() => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            if captured_id.is_none() {
+                                if let Some(extracted) = extract_session_id(&raw) {
+                                    captured_id = Some(extracted.clone());
+                                    let caller_id = self.id.clone();
+                                    let new_id = extracted.clone();
+                                    let _ = api::db(self.server.clone(), move |db| {
+                                        db.execute(
+                                            "INSERT INTO cursor_sessions(id,cli_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET cli_id=excluded.cli_id",
+                                            rusqlite::params![caller_id, new_id],
+                                        )?;
+                                        Ok(())
+                                    })
+                                    .await;
+                                    if extracted != self.id {
+                                        if let Some(ref mut sa) = spec_access {
+                                            sa.rekey_session(&extracted);
+                                        }
+                                        self.preview.lock().unwrap().canonical = Some(extracted.clone());
+                                        self.emit(json!({
+                                            "type": "session_migrated",
+                                            "oldSessionId": self.id,
+                                            "newSessionId": extracted,
+                                        }));
+                                    }
+                                }
+                            }
+                            for ev in map_cursor_event(&raw) {
+                                if ev["type"] == "text" {
+                                    self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
+                                }
+                                self.emit(ev);
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                cmd = rx.recv(false) => {
+                    let Some(v) = cmd else {
+                        cancelled = true;
+                        break;
+                    };
+                    match v["type"].as_str() {
+                        Some("cancel") => {
+                            cancelled = true;
+                            self.queue_paused = !self.queue.is_empty();
+                            self.cancel_origin = Some("user".into());
+                            if let Some(pid) = child.id() {
+                                if let Some(raw) = rustix::process::Pid::from_raw(pid as i32) {
+                                    let _ = rustix::process::kill_process(raw, rustix::process::Signal::TERM);
+                                }
+                            }
+                            let exited = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                child.wait(),
+                            )
+                            .await;
+                            if exited.is_err() {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            }
+                            self.publish_end("stopped");
+                            {
+                                let id_c = self.id.clone();
+                                let _ = api::db(self.server.clone(), move |db| {
+                                    db.execute(
+                                        "INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",
+                                        rusqlite::params![id_c, jiff::Timestamp::now().as_millisecond()],
+                                    )?;
+                                    Ok(())
+                                })
+                                .await;
+                            }
+                            {
+                                let mut state = self.state.lock().unwrap();
+                                state["pendingApproval"] = Value::Null;
+                                *self.cards.lock().unwrap() = Cards::default();
+                            }
+                            self.emit(json!({"type": "phase_changed", "phase": "idle"}));
+                            break;
+                        }
+                        Some("message") => {
+                            if self.accept(&v).await? {
+                                self.enqueue(v);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if cancelled {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(());
+        }
+
+        let status = child.wait().await;
+        let exit_ok = status.as_ref().is_ok_and(|s| s.success());
+        let final_sid = captured_id.unwrap_or(target_id);
+        {
+            let caller_id = self.id.clone();
+            let cli_id = final_sid.clone();
+            let _ = api::db(self.server.clone(), move |db| {
+                db.execute(
+                    "INSERT INTO cursor_sessions(id,cli_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET cli_id=excluded.cli_id",
+                    rusqlite::params![caller_id, cli_id],
+                )?;
+                Ok(())
+            })
+            .await;
+        }
+        self.claude_done(json!({
+            "type": "done",
+            "sessionId": final_sid,
+            "resultSubtype": if exit_ok { "success" } else { "error_during_execution" },
+        }));
         Ok(())
     }
 }

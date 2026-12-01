@@ -148,10 +148,15 @@ async fn read(
         use rusqlite::OptionalExtension;
         let thread:Option<String>=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE s.project=?1 AND (c.id=?2 OR c.thread_id=?2)",rusqlite::params![project,id],|r|r.get(0)).optional()?.flatten();
         let ag_acp:Option<Option<String>>=db.query_row("SELECT a.acp_id FROM antigravity_sessions a JOIN chat_sessions s ON s.id=a.id WHERE s.project=?1 AND (a.id=?2 OR a.acp_id=?2)",rusqlite::params![project,id],|r|r.get(0)).optional()?;
+        let cur_cli:Option<Option<String>>=db.query_row("SELECT c.cli_id FROM cursor_sessions c JOIN chat_sessions s ON s.id=c.id WHERE s.project=?1 AND (c.id=?2 OR c.cli_id=?2)",rusqlite::params![project,id],|r|r.get(0)).optional()?;
         let is_ag=ag_acp.is_some() || q.get("providerId").is_some_and(|v|v=="antigravity");
+        let is_cur=cur_cli.is_some() || q.get("providerId").is_some_and(|v|v=="cursor");
         let all=if is_ag {
             let target = ag_acp.flatten().unwrap_or_else(|| id.clone());
             crate::antigravity::history::load_history(db, &s.home, &target)?
+        } else if is_cur {
+            let target = cur_cli.flatten().unwrap_or_else(|| id.clone());
+            crate::cursor::load_history(&target, Some(&path))?
         } else if thread.is_some() || q.get("providerId").is_some_and(|v|v=="codex"){super::rollout::read(&s,&path,thread.as_deref().unwrap_or(&id))?}else{transcript(&s,&path,&id)?};let total=all.len();
         let index=|name:&str|q.get(name)?.parse::<f64>().ok().filter(|n|n.is_finite()).map(|n|n.max(0.0) as usize);
         let (mut start,mut end)=(0,total);
