@@ -150,8 +150,7 @@ export function startBashScriptApi(): BashScriptApi {
       let calls: ToolCall[] = [];
       messages.forEach((m, i) => {
         const found = m.role === "user"
-          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|VAULTTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
-          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|TABTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
+          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|VAULTTOOL|TABTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
           : [];
         if (found.length) [scriptAt, calls] = [i, found];
       });
