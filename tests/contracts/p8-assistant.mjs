@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 let reference;
@@ -15,7 +15,7 @@ for (const [port,home,file,query] of [
   async function request(method,path,body){
     const res=await fetch("http://127.0.0.1:"+port+"/api/assistant/"+path,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
     const value=await res.json();
-    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt"].includes(k)?"<time>":v))]);
+    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt","approvedAt"].includes(k)&&v!=null?"<time>":v))]);
     return value;
   }
   const settings=(await request("GET","settings")).data;
@@ -158,12 +158,19 @@ for (const [port,home,file,query] of [
   transcript.at(-1)[3].data.managers[0].projectPath="<folder>";
   const managerRoute="managers/managed";
   const rulesDb=new Database(home+"/"+file);
-  rulesDb.query("UPDATE manager_chats SET rules_approved=?,rules_accepted=?,rules_proposed=?,rules_pending_hash='held',rules_approved_at=10 WHERE project_key=?")
-    .run("# Review\nVerify", "# Review\nVerify\nAsk", "# Review\nAsk",folder);
+  const pendingHash="a".repeat(64);
+  rulesDb.query("UPDATE manager_chats SET rules_approved=?,rules_accepted=?,rules_proposed=?,rules_pending_hash=?,rules_approved_at=10 WHERE project_key=?")
+    .run("# Review\nVerify", "# Review\nVerify\nAsk", "# Review\nAsk",pendingHash,folder);
   rulesDb.close();
   const rules=(await request("GET",managerRoute+"/rules")).data.rules;
   assert.deepEqual(rules.addedSinceUnder,["# Review"]);
   assert.deepEqual(rules.proposedDiff,{added:[],removed:["Verify"]});
+  for(const hash of ["bad","b".repeat(64)])
+    assert.equal((await request("POST",managerRoute+"/rules/decision",{action:"approve",hash})).ok,false);
+  assert.equal((await request("POST",managerRoute+"/rules/decision",{action:"approve",hash:pendingHash})).ok,true);
+  const replacement="# Review\nRun the suite";
+  assert.equal((await request("PUT",managerRoute+"/rules",{text:replacement})).ok,true);
+  assert.equal(readFileSync(folder+"/.ppm/manager.md","utf8").trimEnd(),replacement);
   for(const invalid of [null,{approves:true},{digest:1},{telegramDetail:"restricted"}])
     assert.equal((await request("PATCH",managerRoute,invalid)).ok,false);
   for(const valid of [{},{digest:false,telegramDetail:"title"},{approves:false}])

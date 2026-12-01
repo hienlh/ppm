@@ -6,8 +6,21 @@ pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/managers/{project}/check", get(check))
         .route("/api/assistant/managers", get(list))
         .route("/api/assistant/managers/{project}", patch(update).delete(remove))
-        .route("/api/assistant/managers/{project}/rules",get(read_rules))
+        .route("/api/assistant/managers/{project}/rules",get(read_rules).put(save_rules))
+        .route("/api/assistant/managers/{project}/rules/decision",axum::routing::post(decide_rules))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
+}
+async fn save_rules(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply{
+    let v:Value=serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let text=v["text"].as_str().ok_or_else(||api::bad("text is required"))?;
+    if text.len()>16384{return Err(api::bad("Rules must be at most 16 KB"));}
+    crate::org::apply_manager(s,project,v,false).await
+}
+async fn decide_rules(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply{
+    let v:Value=serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    if !matches!(v["action"].as_str(),Some("approve"|"revert")){return Err(api::bad("action must be approve or revert"));}
+    if !v["hash"].as_str().is_some_and(|h| h.len()==64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))){return Err(api::bad("hash is required"));}
+    crate::org::apply_manager(s,project,v,true).await
 }
 async fn read_rules(State(s):State<Server>,Path(project):Path<String>)->Reply{
     api::db(s,move|db|{
@@ -104,7 +117,7 @@ async fn check(
     }).await
 }
 
-fn current_or_retired_project(db: &Connection, project: &str) -> Result<String, Failure> {
+pub(crate) fn current_or_retired_project(db: &Connection, project: &str) -> Result<String, Failure> {
         Ok(match project_path(db,project) {
             Ok(path)=>path,
             Err(Failure(StatusCode::NOT_FOUND,_))=>{

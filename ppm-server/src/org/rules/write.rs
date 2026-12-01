@@ -39,19 +39,31 @@ fn limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Resu
 }
 
 pub(in crate::org) async fn save(State(s): State<Server>, raw: Bytes) -> Reply {
-    apply(s, body(&raw)?, false).await
+    apply(s, body(&raw)?, false,None).await
 }
 pub(in crate::org) async fn decide(State(s): State<Server>, raw: Bytes) -> Reply {
-    apply(s, body(&raw)?, true).await
+    apply(s, body(&raw)?, true,None).await
 }
 
-async fn apply(s: Server, input: Value, decision: bool) -> Reply {
+pub(crate) async fn apply_manager(s:Server, project:String,input:Value,decision:bool)->Reply{
+    apply(s,input,decision,Some(project)).await
+}
+
+async fn apply(s: Server, input: Value, decision: bool, project:Option<String>) -> Reply {
     api::db(s,move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        require(&tx)?;
-        let kind=input["kind"].as_str().unwrap_or("");
-        let id=checked_id(&tx,kind,input["id"].as_str().unwrap_or(""))?;
-        let before=layer::view(&tx,kind,&id)?;
+        let (kind,id,before)=if let Some(name)=&project {
+            let key=crate::assistant::manager_project_key(&tx,name)?;
+            let stored=manager_rules_view(&tx,&key)?;
+            let held=stored["proposed"].as_str().map(|text|json!({"proposed":text,"hash":stored["pendingHash"]}));
+            ("project",key,json!({"accepted":stored["accepted"].as_str().or(stored["approved"].as_str()),"held":held}))
+        }else{
+            require(&tx)?;
+            let kind=input["kind"].as_str().unwrap_or("");
+            let id=checked_id(&tx,kind,input["id"].as_str().unwrap_or(""))?;
+            let before=layer::view(&tx,kind,&id)?;
+            (kind,id,before)
+        };
         let base=before["accepted"].as_str().unwrap_or_default();
         let managed=kind=="project" && tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[&id],|r|r.get::<_,bool>(0))?;
         let (change,text)=if decision{
@@ -68,7 +80,8 @@ async fn apply(s: Server, input: Value, decision: bool) -> Reply {
             }
             (if action=="approve"{"approved"}else{"declined"},text)
         }else{("user_edit",input["text"].as_str().ok_or_else(||api::bad("text is required"))?)};
-        if change!="declined"{limits(&tx,kind,&id,text,base)?;}
+        if managed && change=="approved" && text.len()>16384{return Err(api::bad("That change is larger than 16 KB; shorten it in Settings instead"));}
+        if change!="declined" && (project.is_none() || enabled(&tx)?){limits(&tx,kind,&id,text,base)?;}
         let now=jiff::Timestamp::now().as_millisecond();
         if managed {
             managed_file::update(&id,if change=="declined"{base}else{text},change)?;
@@ -84,8 +97,8 @@ async fn apply(s: Server, input: Value, decision: bool) -> Reply {
         }
         tx.execute("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES(?,?,?,?,'user',?)",params![kind,id,text,change,now])?;
         tx.execute("DELETE FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 AND id NOT IN (SELECT id FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 ORDER BY at DESC,id DESC LIMIT 200)",params![kind,id])?;
-        let result=layer::view(&tx,kind,&id)?;
+        let response=if project.is_some(){json!({"rules":manager_rules_view(&tx,&id)?})}else{json!({"layer":layer::view(&tx,kind,&id)?})};
         tx.commit()?;
-        Ok(api::ok(json!({"layer":result})))
+        Ok(api::ok(response))
     }).await
 }
