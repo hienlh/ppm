@@ -2,6 +2,7 @@
   {
     "route": "/api/project/{name}/chat/sessions/unread",
     "phase": 5,
+    "deferred": true,
     "data": []
   },
   {

@@ -42,14 +42,20 @@ export const record = [];
 const ok = (m) => { console.log("PASS", m); record.push(["PASS", m]); };
 const fail = (m, a, b) => { failures.push(m); record.push(["FAIL", m]); console.log("FAIL", m, "\n  ts:", JSON.stringify(a)?.slice(0, 600), "\n  rs:", JSON.stringify(b)?.slice(0, 600)); };
 
-const viewOf = (normalize, keep) => (r) => normalize({ status: r.status, type: r.type, body: r.body, ...Object.fromEntries(keep.map((k) => [k, r.headers[k]])) });
+/** Text that differs by side only because each server was given its own folder; replaced by @P before comparing. */
+export const masks = { ts: [], rs: [] };
+export const maskPaths = (ts, rs) => { masks.ts.push(ts); masks.rs.push(rs); };
+const viewOf = (normalize, keep, side) => (r) => {
+  let view = { status: r.status, type: r.type, body: r.body, ...Object.fromEntries(keep.map((k) => [k, r.headers[k]])) };
+  if (masks[side].length) { let text = JSON.stringify(view); for (const m of masks[side]) text = text.split(m).join("@P"); view = JSON.parse(text); }
+  return normalize(view);
+};
 
 /** Same request to both; the normalised {status, type, body} (plus chosen headers) must be equal. */
 export async function compare(label, path, method = "GET", body, opts = {}) {
   const { normalize = (x) => x, headers: keep = [], expectStatus, ...rest } = opts;
   const [a, b] = [await call("ts", path, method, body, rest), await call("rs", path, method, body, rest)];
-  const view = viewOf(normalize, keep);
-  const [va, vb] = [view(a), view(b)];
+  const [va, vb] = [viewOf(normalize, keep, "ts")(a), viewOf(normalize, keep, "rs")(b)];
   try {
     assert.deepEqual(vb, va);
     if (expectStatus !== undefined) assert.equal(a.status, expectStatus, "reference status");
@@ -62,9 +68,41 @@ export async function compare(label, path, method = "GET", body, opts = {}) {
 export async function compareSides(label, path, method, bodies, opts = {}) {
   const { normalize = (x) => x, headers: keep = [], ...rest } = opts;
   const [a, b] = [await call("ts", path, method, bodies.ts, rest), await call("rs", path, method, bodies.rs, rest)];
-  const view = viewOf(normalize, keep);
-  try { assert.deepEqual(view(b), view(a)); ok(method + " " + path + " " + label + " -> " + a.status); } catch { fail(method + " " + path + " " + label, view(a), view(b)); }
+  const [va, vb] = [viewOf(normalize, keep, "ts")(a), viewOf(normalize, keep, "rs")(b)];
+  try { assert.deepEqual(vb, va); ok(method + " " + path + " " + label + " -> " + a.status); } catch { fail(method + " " + path + " " + label, va, vb); }
   return [a, b];
+}
+
+/** Per-side ids: `mk(id)` builds the path for each side; ids are masked as ID in what is compared. */
+export async function compareIds(label, ids, mk, method = "GET", body, opts = {}) {
+  const { normalize = (x) => x, headers: keep = [], ...rest } = opts;
+  const mask = (side) => (r) => {
+    let text = JSON.stringify({ status: r.status, type: r.type, body: r.body, ...Object.fromEntries(keep.map((k) => [k, r.headers[k]])) });
+    for (const m of masks[side]) text = text.split(m).join("@P");
+    return normalize(JSON.parse(text.split(ids[side]).join("ID")));
+  };
+  const bodyFor = (side) => (typeof body === "function" ? body(ids[side], side) : body);
+  const [a, b] = [await call("ts", mk(ids.ts), method, bodyFor("ts"), rest), await call("rs", mk(ids.rs), method, bodyFor("rs"), rest)];
+  const [va, vb] = [mask("ts")(a), mask("rs")(b)];
+  try { assert.deepEqual(vb, va); ok(method + " " + mk("ID") + " " + label + " -> " + a.status); } catch { fail(method + " " + mk("ID") + " " + label, va, vb); }
+  return [a, b];
+}
+
+/** One chat turn over the project chat socket; resolves with the frames up to the first `done`. */
+export function turn(side, project, id, text, { onFrame, closeAfter = true, timeout = 30000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const frames = [];
+    const ws = new WebSocket("ws://127.0.0.1:" + PORTS[side] + "/ws/project/" + project + "/chat/" + id + "?providerId=claude&token=" + encodeURIComponent(tokens[side]));
+    const timer = setTimeout(() => { ws.close(); reject(Error("turn timeout " + side + " " + frames.map((f) => f.type).join(","))); }, timeout);
+    ws.onmessage = (e) => {
+      const f = JSON.parse(e.data);
+      frames.push(f);
+      if (f.type === "session_state" && frames.filter((x) => x.type === "session_state").length === 1) ws.send(JSON.stringify({ type: "message", content: text, clientMessageId: crypto.randomUUID() }));
+      onFrame?.(f, ws);
+      if (f.type === "done") { clearTimeout(timer); if (closeAfter) ws.close(); resolve({ frames, ws }); }
+    };
+    ws.onerror = () => { clearTimeout(timer); reject(Error("socket error " + side)); };
+  });
 }
 
 export function check(label, cond, detail) {

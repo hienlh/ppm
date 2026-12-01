@@ -17,7 +17,8 @@ Every row names the suite that exercises the route against the pinned TypeScript
 
 | Batch | Suite (sha256) | Binary (sha256) | Result |
 |---|---|---|---|
-| 1. Projects | `basic-projects.mjs` `01ef2e74ba78...` + `basic-lib.mjs` `3caa3638a7b4...` | `9517789c7890...` (tree `1dd7188bd31e...` + batch edits) | 95 pass, 0 fail |
+| 1. Projects | `basic-projects.mjs` `01ef2e74ba78...` + `basic-lib.mjs` `26100095840d...` | `73ab602f25fa...` (head `eddef696` + batch 2 edits; rerun after batch 2) | 95 pass, 0 fail |
+| 2. Tags and chat metadata | `basic-sessions.mjs` `dff8c874f02c...` + `basic-lib.mjs` `26100095840d...` | `73ab602f25fa...` | 142 pass, 0 fail |
 
 ### Batch 1 pairs
 
@@ -32,3 +33,19 @@ Every row names the suite that exercises the route against the pinned TypeScript
 | GET | `/api/projects/suggest-dirs` | nested repos, skip list, hidden, symlink, depth limit, `q` by name and path, repo root, missing folder, file, five-minute cache, default home |
 
 Also covered: the `projects:changed` push on `/ws/global` after a write; project list now carries `color`.
+
+### Batch 2 pairs
+
+| Method | Route | Fixture cases |
+|---|---|---|
+| POST | `/api/project/:name/tags` | trim, duplicate, missing/blank/non-string name and colour, invalid JSON, unknown project, login |
+| PATCH | `/api/project/:name/tags/default-tag` | set, clear with null, other project's tag, unknown, invalid JSON (500, as the reference) |
+| POST | `/api/project/:name/tags/reset` | restores the four defaults, keeps others |
+| PATCH, DELETE | `/api/project/:name/tags/:id` | edit each field, duplicate name, foreign project (403), unknown (404), delete untags chats and clears the default |
+| PATCH, DELETE, PUT, POST | `/chat/sessions/:id`, `/pin`, `/archive`, `/read`, `/unread`, `/tag`, `/bulk-tag` | accepted bodies, wrong types, invalid JSON, unknown ids and projects |
+| GET | `/chat/sessions/unread`, `/chat/sessions/running` | empty, after marks, a turn in flight on both servers |
+| POST | `/api/chat/sessions/read` | many ids, non-strings, not a list, login |
+| DELETE | `/chat/sessions/:id` | side tables and conversation file removed, `stopRunning=1` on a live turn (409 without it) |
+| DELETE | `/chat/sessions?olderThanDays=N` | bad days, too young, pinned kept, old chat swept (aged by its conversation file) |
+
+Fixture notes: the reference lists chats its first page missed out of a scan cached for 60 s, so the fixture waits a minute before list-after-delete and the sweep; the CLI writes a last line to its file as a turn winds down, so the fixture ages the file three seconds after the turn. Both servers share one Claude config folder, so each gets its own project folder.

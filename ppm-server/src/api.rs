@@ -240,8 +240,12 @@ pub async fn tags(State(s): State<Server>, Path(name): Path<String>) -> Reply {
     db(s,move |c|{
         let path=project_path(c,&name)?;
         let mut query=c.prepare("SELECT id,name,color,position FROM project_tags WHERE project=?1 ORDER BY position,id")?;
-        let tags=query.query_map([name],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"projectPath":path,"name":r.get::<_,String>(1)?,"color":r.get::<_,String>(2)?,"sortOrder":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ok(json!({"tags":tags,"counts":{},"defaultTagId":null})))
+        let tags=query.query_map([&name],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"projectPath":path,"name":crate::basic::tags::value_json(r.get(1)?),"color":crate::basic::tags::value_json(r.get(2)?),"sortOrder":crate::basic::tags::value_json(r.get(3)?)})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut counts=serde_json::Map::new();
+        let mut per=c.prepare("SELECT tag_id,count(*) FROM session_tags WHERE project=?1 GROUP BY tag_id")?;
+        for row in per.query_map([&name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?{let (tag,n)=row?;counts.insert(tag.to_string(),json!(n));}
+        let default:Option<i64>=c.query_row("SELECT default_tag_id FROM projects WHERE name=?1",[&name],|r|r.get(0))?;
+        Ok(ok(json!({"tags":tags,"counts":counts,"defaultTagId":default})))
     }).await
 }
 

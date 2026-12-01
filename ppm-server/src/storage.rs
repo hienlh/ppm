@@ -57,7 +57,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS project_settings(name TEXT PRIMARY KEY REFERENCES projects(name) ON DELETE CASCADE ON UPDATE CASCADE, extra TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS workspace(project TEXT PRIMARY KEY REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE, layout TEXT NOT NULL, updated TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS project_tags(id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE, name TEXT NOT NULL, color TEXT NOT NULL, position INTEGER NOT NULL, UNIQUE(project,name));
+        CREATE TABLE IF NOT EXISTS project_tags(id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE, name TEXT NOT NULL, color TEXT NOT NULL, position INTEGER NOT NULL, UNIQUE(project,name));
         CREATE TABLE IF NOT EXISTS spec_session_bindings(session_id TEXT PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE,slug TEXT NOT NULL,task_id TEXT);
         CREATE TABLE IF NOT EXISTS chat_spawns(child TEXT PRIMARY KEY,parent TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS collab_directions(sender TEXT NOT NULL,target TEXT NOT NULL,asked_at INTEGER,approved_mode TEXT,PRIMARY KEY(sender,target));
@@ -91,6 +91,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
     if !db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='color'")?.exists([])? {
         db.execute_batch("ALTER TABLE projects ADD COLUMN color TEXT;")?;
     }
+    crate::basic::schema::ensure(&db)?;
     db.execute_batch(include_str!("org/schema.sql"))?;
     db.execute_batch(include_str!("assistant/schema.sql"))?;
     if known.is_none() {

@@ -24,6 +24,21 @@ impl Chats {
             handle.preview.lock().unwrap().stream_start.is_some_and(|at| at < assigned_at)
         })
     }
+    /// Chats with a turn in flight, as `{sessionId, phase, projectName}`, in session order.
+    pub(crate) fn running(&self, project:Option<&str>)->Vec<Value>{
+        let map=self.0.lock().unwrap();
+        let mut out=Vec::new();
+        for (key,handle) in map.iter(){
+            let Some((chat_project,id))=key.rsplit_once('/') else{continue};
+            if project.is_some_and(|p|p!=chat_project){continue}
+            let state=handle.state.lock().unwrap();
+            let phase=state["phase"].as_str().unwrap_or("idle");
+            if phase=="idle"{continue}
+            out.push(json!({"sessionId":id,"phase":phase,"projectName":chat_project}));
+        }
+        out.sort_by(|a,b|a["sessionId"].as_str().cmp(&b["sessionId"].as_str()));
+        out
+    }
     pub(crate) fn cancel(&self, project:&str, id:&str)->crate::storage::Result<()> {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         if let Some(handle)=handle {

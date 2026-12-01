@@ -88,8 +88,15 @@ async fn list(
         let path=api::project_path(db,&name)?;
         let limit=q.get("limit").and_then(|v|v.parse::<i64>().ok()).unwrap_or(50).clamp(1,200);
         let offset=q.get("offset").and_then(|v|v.parse::<i64>().ok()).unwrap_or(0).max(0);
-        let mut query=db.prepare("SELECT coalesce(c.thread_id,s.id),title,created FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE project=? AND ?=CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END AND instr(lower(title),lower(?))>0 ORDER BY created DESC,s.rowid DESC LIMIT ? OFFSET ?")?;
-        let mut rows=query.query_map(rusqlite::params![name,q.get("providerId").map(String::as_str).unwrap_or("claude"),q.get("q").map(|v|v.trim()).unwrap_or(""),limit+1,offset],|r|Ok(json!({"id":r.get::<_,String>(0)?,"providerId":q.get("providerId").map(String::as_str).unwrap_or("claude"),"title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?;
+        let mut query=db.prepare("SELECT coalesce(c.thread_id,s.id),title,created,
+            EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id=coalesce(c.thread_id,s.id)),
+            (SELECT json_object('id',t.id,'name',t.name,'color',t.color) FROM session_tags st JOIN project_tags t ON t.id=st.tag_id WHERE st.session_id=coalesce(c.thread_id,s.id)),
+            (SELECT state FROM session_archive a WHERE a.session_id=coalesce(c.thread_id,s.id))
+            FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE project=? AND ?=CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END AND instr(lower(title),lower(?))>0 ORDER BY 4 DESC,created DESC,s.rowid DESC LIMIT ? OFFSET ?")?;
+        let mut rows=query.query_map(rusqlite::params![name,q.get("providerId").map(String::as_str).unwrap_or("claude"),q.get("q").map(|v|v.trim()).unwrap_or(""),limit+1,offset],|r|{
+            let tag=r.get::<_,Option<String>>(4)?.and_then(|t|serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+            Ok(json!({"id":r.get::<_,String>(0)?,"providerId":q.get("providerId").map(String::as_str).unwrap_or("claude"),"title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?,"pinned":r.get::<_,bool>(3)?,"tag":tag,"archive":r.get::<_,Option<String>>(5)?}))
+        })?.collect::<Result<Vec<_>,_>>()?;
         let more=rows.len()>limit as usize; rows.truncate(limit as usize);
         Ok(api::ok(json!({"sessions":rows,"hasMore":more})))
     }).await

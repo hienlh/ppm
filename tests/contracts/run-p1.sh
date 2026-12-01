@@ -12,7 +12,7 @@ for port in 8303 8305; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in basic-projects|p1-p7-route-coverage|p8-route-coverage|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
+case "$suite" in basic-*|p1-p7-route-coverage|p8-route-coverage|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -67,7 +67,7 @@ fi
       trap "kill $codex_fake 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do [ -s /scratch/codex/config.toml ] && break; sleep .05; done
     fi
-    if [ "$PPM_CONTRACT" = p8-assistant ] || [ "$PPM_CONTRACT" = p8-telegram ] || [ "$PPM_CONTRACT" = p8-spec-mcp ] || [ "$PPM_CONTRACT" = p8-specs ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-group ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ]; then
+    if [ "$PPM_CONTRACT" = p8-assistant ] || [ "$PPM_CONTRACT" = p8-telegram ] || [ "$PPM_CONTRACT" = p8-spec-mcp ] || [ "$PPM_CONTRACT" = p8-specs ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-group ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ] || case "$PPM_CONTRACT" in basic-sessions|basic-chat) true;; *) false;; esac; then
       bun /fixtures/start-chat-fixture.ts &
       fake=$!
       trap "kill $fake 2>/dev/null || true" EXIT

@@ -6,9 +6,12 @@ use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
 pub mod projects;
+pub mod schema;
+pub mod sessions;
+pub mod tags;
 
 pub fn routes() -> axum::Router<crate::Server> {
-    axum::Router::new().merge(projects::routes())
+    axum::Router::new().merge(projects::routes()).merge(tags::routes()).merge(sessions::routes())
 }
 
 /// What Hono's `c.req.json()` gives: any body parses, the content type is not looked at, a failure is a 400.
@@ -38,4 +41,41 @@ pub(crate) fn resolve(p: &str) -> PathBuf {
         }
     }
     out
+}
+
+/// The reference's `parseInt(text, 10)`: leading blanks, an optional sign, then digits; anything else is NaN (None).
+pub(crate) fn parse_int_prefix(text: &str) -> Option<i64> {
+    let t = text.trim_start();
+    let (sign, digits) = match t.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    digits[..end].parse::<i64>().ok().map(|n| n * sign)
+}
+
+/// A JSON value as the reference's SQLite driver would bind it; objects and arrays are refused.
+pub(crate) fn sql_value(v: &Value) -> Result<rusqlite::types::Value, Failure> {
+    use rusqlite::types::Value as V;
+    Ok(match v {
+        Value::Null => V::Null,
+        Value::Bool(b) => V::Integer(*b as i64),
+        Value::Number(n) => n.as_i64().map(V::Integer).unwrap_or_else(|| V::Real(n.as_f64().unwrap_or_default())),
+        Value::String(t) => V::Text(t.clone()),
+        _ => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "Binding expected string, TypedArray, boolean, number, bigint or null".into())),
+    })
+}
+
+/// `sessions:list_changed` on `/ws/global`: a project's chat list changed (a rename says which chat).
+pub(crate) fn announce_list(s: &crate::Server, project: &str, renamed: Option<Value>) {
+    let mut event = serde_json::json!({"type":"sessions:list_changed","projectName":project});
+    if let Some(r) = renamed {
+        event["renamed"] = r;
+    }
+    let _ = s.events.send(event.to_string());
+}
+
+/// Where a Claude chat's conversation file would be, or None for an id that cannot name one.
+pub(crate) fn transcript_of(project_path: &str, id: &str) -> Option<PathBuf> {
+    crate::chat::history::transcript_path(project_path, id).ok()
 }

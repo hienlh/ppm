@@ -16,7 +16,7 @@ use std::{
 pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/sessions/{id}/messages", get(read))
 }
-pub(super) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
+pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
     if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}
     let base = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)

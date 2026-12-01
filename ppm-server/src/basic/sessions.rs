@@ -1,0 +1,414 @@
+//! What PPM keeps about a chat beside its conversation: title, pin, archive, tag, unread mark, and deleting it.
+use super::{announce_list, json_body, not_found, sql_value};
+use crate::api::{bad, db, ok, project_path, Failure, Reply};
+use crate::Server;
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{delete, get, patch, post, put},
+    Router,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/project/{name}/chat/sessions", delete(delete_old))
+        .route("/api/project/{name}/chat/sessions/unread", get(unread_list))
+        .route("/api/project/{name}/chat/sessions/running", get(running))
+        .route("/api/project/{name}/chat/sessions/bulk-tag", patch(bulk_tag))
+        .route("/api/project/{name}/chat/sessions/{id}", patch(rename).delete(remove))
+        .route("/api/project/{name}/chat/sessions/{id}/pin", put(pin).delete(unpin))
+        .route("/api/project/{name}/chat/sessions/{id}/archive", put(archive))
+        .route("/api/project/{name}/chat/sessions/{id}/read", post(read))
+        .route("/api/project/{name}/chat/sessions/{id}/unread", post(mark_unread))
+        .route("/api/project/{name}/chat/sessions/{id}/tag", patch(set_tag).delete(clear_tag))
+        .route("/api/chat/sessions/read", post(read_many))
+}
+
+fn broadcast(s: &Server, event: Value) {
+    let _ = s.events.send(event.to_string());
+}
+
+fn server_error(e: Failure) -> Failure {
+    Failure(StatusCode::INTERNAL_SERVER_ERROR, e.1)
+}
+
+fn is_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
+}
+
+/// The row id a session is known by here: its own, or the one whose Codex thread it names.
+fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, String)>> {
+    c.query_row(
+        "SELECT s.id, c.id IS NOT NULL, s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1 LIMIT 1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+}
+
+fn title_of(c: &Connection, id: &str) -> Option<String> {
+    c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+        .or_else(|| c.query_row("SELECT title FROM chat_sessions WHERE id=?1", [id], |r| r.get(0)).optional().ok().flatten())
+}
+
+async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let events = s.clone();
+    let project = name.clone();
+    let (reply, renamed) = db(s, move |c| {
+        let path = project_path(c, &name)?;
+        let body = json_body(&body).map_err(server_error)?;
+        let title = match &body["title"] {
+            Value::String(t) if !t.trim().is_empty() => t.trim().to_owned(),
+            Value::Null | Value::String(_) | Value::Bool(false) => return Err(bad("title is required")),
+            _ => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "title?.trim is not a function".into())),
+        };
+        // The title is kept first; a chat whose conversation is missing then answers with the provider's complaint.
+        c.execute("INSERT INTO session_titles(session_id,title) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", params![id, title])?;
+        let known = row_id(c, &id)?;
+        match &known {
+            Some((row, _, _)) => {
+                c.execute("UPDATE chat_sessions SET title=?1 WHERE id=?2", params![title, row])?;
+            }
+            None if !is_uuid(&id) => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("Invalid sessionId: {id}"))),
+            None => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("Session {id} not found in project directory for {path}"))),
+        }
+        let renamed = json!({"sessionId":id,"title":title});
+        Ok((ok(json!({"id":id,"title":title})), renamed))
+    })
+    .await?;
+    announce_list(&events, &project, Some(renamed));
+    Ok(reply)
+}
+
+async fn pin(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    set_pin(s, name, id, true).await
+}
+async fn unpin(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    set_pin(s, name, id, false).await
+}
+async fn set_pin(s: Server, name: String, id: String, pinned: bool) -> Reply {
+    let events = s.clone();
+    let project = name.clone();
+    let reply = db(s, move |c| {
+        project_path(c, &name)?;
+        if pinned {
+            c.execute("INSERT INTO session_pins(session_id,pinned_at) VALUES(?1,strftime('%Y-%m-%d %H:%M:%S','now')) ON CONFLICT(session_id) DO UPDATE SET pinned_at=excluded.pinned_at", [&id])?;
+        } else {
+            c.execute("DELETE FROM session_pins WHERE session_id=?1", [&id])?;
+        }
+        Ok(ok(json!({"id":id,"pinned":pinned})))
+    })
+    .await?;
+    announce_list(&events, &project, None);
+    Ok(reply)
+}
+
+async fn archive(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    db(s, move |c| {
+        project_path(c, &name)?;
+        let body = json_body(&body).unwrap_or(json!({}));
+        let state = match &body["state"] {
+            Value::String(t) if t == "archived" || t == "kept" => Some(t.clone()),
+            _ if body.get("state").is_some_and(Value::is_null) => None,
+            _ => return Err(bad("state must be \"archived\", \"kept\" or null")),
+        };
+        match &state {
+            None => c.execute("DELETE FROM session_archive WHERE session_id=?1", [&id])?,
+            Some(st) => c.execute(
+                "INSERT INTO session_archive(session_id,state,changed_at) VALUES(?1,?2,strftime('%Y-%m-%d %H:%M:%S','now')) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,changed_at=excluded.changed_at",
+                params![id, st],
+            )?,
+        };
+        Ok(ok(json!({"id":id,"archive":state})))
+    })
+    .await
+}
+
+// ---- unread marks ----
+
+fn clear_unread(c: &Connection, id: &str) -> rusqlite::Result<()> {
+    c.execute("UPDATE session_unread SET count=0,type=NULL WHERE session_id=?1", [id]).map(|_| ())
+}
+
+async fn unread_list(State(s): State<Server>, Path(name): Path<String>) -> Reply {
+    db(s, move |c| {
+        project_path(c, &name)?;
+        let mut st = c.prepare("SELECT session_id,count,type,project,title FROM session_unread WHERE count>0")?;
+        let rows = st
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                Ok((id, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let list: Vec<Value> = rows
+            .into_iter()
+            .map(|(id, count, kind, project, last)| {
+                let title = title_of(c, &id).or(last);
+                json!({"sessionId":id,"unreadCount":count,"unreadType":kind,"projectName":project,"sessionTitle":title})
+            })
+            .collect();
+        Ok(ok(json!(list)))
+    })
+    .await
+}
+
+async fn read(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    let events = s.clone();
+    let reply = db(s, move |c| {
+        project_path(c, &name)?;
+        clear_unread(c, &id)?;
+        Ok((ok(json!({"id":id,"unreadCount":0})), id))
+    })
+    .await?;
+    broadcast(&events, json!({"type":"session:unread_changed","sessionId":reply.1,"unreadCount":0,"unreadType":Value::Null,"projectName":""}));
+    Ok(reply.0)
+}
+
+async fn mark_unread(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let events = s.clone();
+    let (reply, project, title) = db(s, move |c| {
+        project_path(c, &name)?;
+        let body = json_body(&body).unwrap_or(json!({}));
+        let project = body["projectName"].as_str().unwrap_or("").to_owned();
+        let title = title_of(c, &id);
+        c.execute(
+            "INSERT INTO session_unread(session_id,count,type,project,title) VALUES(?1,1,'done',?2,?3)
+             ON CONFLICT(session_id) DO UPDATE SET count=1,type='done',title=coalesce(excluded.title,session_unread.title),project=coalesce(session_unread.project,excluded.project)",
+            params![id, if project.is_empty() { None } else { Some(project.clone()) }, title],
+        )?;
+        Ok((ok(json!({"id":id,"unreadCount":1})), (id, project), title))
+    })
+    .await?;
+    broadcast(&events, json!({"type":"session:unread_changed","sessionId":project.0,"unreadCount":1,"unreadType":"done","projectName":project.1,"sessionTitle":title,"manual":true}));
+    Ok(reply)
+}
+
+async fn read_many(State(s): State<Server>, body: Bytes) -> Reply {
+    let events = s.clone();
+    let ids = db(s, move |c| {
+        let body = json_body(&body).map_err(server_error)?;
+        let ids: Vec<String> = body["sessionIds"]
+            .as_array()
+            .ok_or_else(|| bad("sessionIds must be an array of session ids"))?
+            .iter()
+            .filter_map(|v| v.as_str().filter(|t| !t.is_empty()).map(str::to_owned))
+            .collect();
+        for id in &ids {
+            clear_unread(c, id)?;
+        }
+        Ok(ids)
+    })
+    .await?;
+    for id in &ids {
+        broadcast(&events, json!({"type":"session:unread_changed","sessionId":id,"unreadCount":0,"unreadType":Value::Null,"projectName":""}));
+    }
+    Ok(ok(json!({"cleared":ids.len()})))
+}
+
+// ---- tags ----
+
+fn tag_of_project(c: &Connection, tag: &Value, name: &str) -> Result<bool, Failure> {
+    Ok(super::tags::tag_json(c, tag)?.is_some_and(|(_, owner)| owner == name))
+}
+
+fn put_tag(c: &Connection, id: &str, tag: Option<i64>, project: &str) -> rusqlite::Result<()> {
+    match tag {
+        Some(t) => c.execute("INSERT INTO session_tags(session_id,tag_id,project) VALUES(?1,?2,?3) ON CONFLICT(session_id) DO UPDATE SET tag_id=excluded.tag_id", params![id, t, project]),
+        None => c.execute("DELETE FROM session_tags WHERE session_id=?1", [id]),
+    }
+    .map(|_| ())
+}
+
+async fn set_tag(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let events = s.clone();
+    let project = name.clone();
+    let reply = db(s, move |c| {
+        project_path(c, &name)?;
+        let body = json_body(&body).map_err(server_error)?;
+        let tag = match &body["tagId"] {
+            Value::Number(_) => body["tagId"].clone(),
+            _ => return Err(bad("tagId is required")),
+        };
+        if !tag_of_project(c, &tag, &name)? {
+            return Err(not_found("Tag not found"));
+        }
+        put_tag(c, &id, tag.as_i64(), &name)?;
+        Ok(ok(json!({"id":id,"tagId":tag})))
+    })
+    .await?;
+    announce_list(&events, &project, None);
+    Ok(reply)
+}
+
+async fn clear_tag(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    let events = s.clone();
+    let project = name.clone();
+    let reply = db(s, move |c| {
+        project_path(c, &name)?;
+        put_tag(c, &id, None, &name)?;
+        Ok(ok(json!({"id":id,"tagId":Value::Null})))
+    })
+    .await?;
+    announce_list(&events, &project, None);
+    Ok(reply)
+}
+
+async fn bulk_tag(State(s): State<Server>, Path(name): Path<String>, body: Bytes) -> Reply {
+    let events = s.clone();
+    let project = name.clone();
+    let reply = db(s, move |c| {
+        project_path(c, &name)?;
+        let body = json_body(&body).map_err(server_error)?;
+        let ids = body["sessionIds"].as_array().filter(|a| !a.is_empty()).ok_or_else(|| bad("sessionIds array required"))?;
+        if ids.len() > 100 {
+            return Err(bad("Max 100 sessions per bulk operation"));
+        }
+        let tag = body.get("tagId").cloned().unwrap_or(Value::Null);
+        let clearing = body.get("tagId").is_some_and(Value::is_null);
+        if !clearing && !tag_of_project(c, &tag, &name)? {
+            return Err(not_found("Tag not found"));
+        }
+        let tx = c.unchecked_transaction()?;
+        for id in ids {
+            let id = id.as_str().map(str::to_owned).unwrap_or_else(|| id.to_string());
+            put_tag(&tx, &id, if clearing { None } else { tag.as_i64() }, &name)?;
+        }
+        tx.commit()?;
+        Ok(ok(json!({"updated":ids.len()})))
+    })
+    .await?;
+    announce_list(&events, &project, None);
+    Ok(reply)
+}
+
+// ---- running ----
+
+async fn running(State(s): State<Server>, Path(name): Path<String>) -> Reply {
+    let chats = s.chats.clone();
+    db(s, move |c| {
+        project_path(c, &name)?;
+        Ok(ok(json!(chats.running(Some(&name)))))
+    })
+    .await
+}
+
+// ---- deleting ----
+
+/// Every row PPM keeps about the chat, then its conversation file. The chat's own tables go with it by cascade.
+pub(crate) fn delete_session(c: &Connection, project: &str, path: &str, id: &str) -> Result<(), Failure> {
+    let row = row_id(c, id)?;
+    let rows: Vec<String> = row.iter().map(|(r, _, _)| r.clone()).chain(std::iter::once(id.to_owned())).collect();
+    let transcript = super::transcript_of(path, id);
+    for id in &rows {
+        c.execute("DELETE FROM chat_sessions WHERE id=?1", [id])?;
+        c.execute("DELETE FROM session_pins WHERE session_id=?1", [id])?;
+        c.execute("DELETE FROM session_archive WHERE session_id=?1", [id])?;
+        c.execute("DELETE FROM session_titles WHERE session_id=?1", [id])?;
+        c.execute("DELETE FROM session_tags WHERE session_id=?1", [id])?;
+        c.execute("DELETE FROM session_unread WHERE session_id=?1", [id])?;
+        c.execute("DELETE FROM chat_branches WHERE child=?1 OR parent=?1", [id])?;
+        c.execute("DELETE FROM chat_drafts WHERE project_path=?1 AND session_id=?2", params![path, id])?;
+    }
+    let _ = project;
+    if let Some(file) = transcript {
+        let _ = std::fs::remove_file(file);
+    }
+    Ok(())
+}
+
+async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let events = s.clone();
+    let project = name.clone();
+    let stop = q.get("stopRunning").is_some_and(|v| v == "1");
+    if stop && s.chats.live(&name, &id).is_some_and(|l| l.running) {
+        let _ = s.chats.cancel(&name, &id);
+        let mut idle = false;
+        for _ in 0..100 {
+            if !s.chats.live(&name, &id).is_some_and(|l| l.running) {
+                idle = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !idle {
+            return Err(Failure(StatusCode::CONFLICT, "The turn did not stop, so the chat was not deleted".into()));
+        }
+    }
+    let reply = db(s, move |c| {
+        let path = project_path(c, &name).map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
+        if let Some((_, _, owner)) = row_id(c, &id)? {
+            if owner != name {
+                return Err(not_found("Session not found"));
+            }
+        }
+        let children: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM chat_branches WHERE parent=?1)", [&id], |r| r.get(0))?;
+        if children {
+            return Err(Failure(StatusCode::CONFLICT, "Cannot delete: this session has edited versions branched from it".into()));
+        }
+        if stop {
+            let manager: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1)", [&id], |r| r.get(0)).unwrap_or(false);
+            if manager {
+                return Err(Failure(StatusCode::CONFLICT, "This is the project's manager chat; delete it from PPM's session list, which ends that role".into()));
+            }
+        }
+        delete_session(c, &name, &path, &id)?;
+        Ok(ok(json!({"deleted":id})))
+    })
+    .await?;
+    announce_list(&events, &project, None);
+    Ok(reply)
+}
+
+async fn delete_old(State(s): State<Server>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let events = s.clone();
+    let project = name.clone();
+    let running: Vec<String> = s.chats.running(Some(&name)).into_iter().filter_map(|v| v["sessionId"].as_str().map(str::to_owned)).collect();
+    let reply = db(s, move |c| {
+        let path = project_path(c, &name)?;
+        let provider = q.get("providerId").map(String::as_str).unwrap_or("claude").to_owned();
+        let days = super::parse_int_prefix(q.get("olderThanDays").map(String::as_str).unwrap_or("0")).unwrap_or(0);
+        if days < 1 {
+            return Err(bad("olderThanDays must be >= 1"));
+        }
+        let mut st = c.prepare(
+            "SELECT s.id, coalesce(x.thread_id,s.id), julianday('now') - julianday(s.created) FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id
+             WHERE s.project=?1 AND ?2=CASE WHEN x.id IS NULL THEN 'claude' ELSE 'codex' END
+               AND NOT EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id IN (s.id, x.thread_id))
+               AND NOT EXISTS(SELECT 1 FROM chat_branches b WHERE b.parent=s.id OR b.parent=x.thread_id)
+               AND NOT EXISTS(SELECT 1 FROM manager_chats m WHERE m.session_id IN (s.id, x.thread_id))
+               AND NOT EXISTS(SELECT 1 FROM org_members o WHERE o.session_id IN (s.id, x.thread_id))",
+        )?;
+        let old = st
+            .query_map(params![name, provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            // The reference ages a chat by when its conversation file last changed; a chat with no file yet by its creation.
+            .filter(|(row, shown, since_created)| {
+                let modified = super::transcript_of(&path, shown)
+                    .and_then(|f| std::fs::metadata(f).ok())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|e| e.as_secs_f64() / 86400.0);
+                modified.or(*since_created).is_some_and(|age| age > days as f64) && !running.contains(row) && !running.contains(shown)
+            })
+            .map(|(row, shown, _)| (row, shown))
+            .collect::<Vec<_>>();
+        let mut deleted = 0;
+        for (row, shown) in &old {
+            if delete_session(c, &name, &path, shown).is_ok() && delete_session(c, &name, &path, row).is_ok() {
+                deleted += 1;
+            }
+        }
+        Ok(ok(json!({"deleted":deleted,"total":old.len()})))
+    })
+    .await?;
+    announce_list(&events, &project, None);
+    Ok(reply)
+}
