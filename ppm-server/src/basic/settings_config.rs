@@ -1,0 +1,343 @@
+//! `PUT /api/settings/session-trace` (the trace's two limits) and `PUT /api/settings/config-key` (what `ppm config set` calls).
+//!
+//! The reference keeps one config object; here each top-level key is a row of the `settings` table, read over the defaults
+//! the reference starts with. `config-key` decides who may write a key exactly as `config-write-guard.ts` does.
+use super::{json_body, settings_store as store};
+use crate::api::{bad, db, ok, Failure, Reply};
+use crate::Server;
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::put,
+    Router,
+};
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+
+pub fn routes() -> Router<Server> {
+    Router::new().route("/api/settings/session-trace", put(session_trace)).route("/api/settings/config-key", put(config_key))
+}
+
+/// A JavaScript number as JSON: whole values print without a fraction.
+fn num(f: f64) -> Value {
+    if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 {
+        json!(f as i64)
+    } else {
+        json!(f)
+    }
+}
+
+fn is_integer(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0)
+}
+
+/// A stored object laid over its defaults, field by field.
+fn merged(c: &Connection, key: &str, defaults: Value) -> Result<Value, Failure> {
+    let mut out = defaults;
+    if let (Some(base), Some(Value::Object(stored))) = (out.as_object_mut(), store::get(c, key)?) {
+        for (k, v) in stored {
+            base.insert(k, v);
+        }
+    }
+    Ok(out)
+}
+
+// ---- session trace
+
+async fn session_trace(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Reply {
+    let body = json_body(&body)?;
+    let Some(body) = body.as_object().cloned() else { return Err(bad("Body must be an object")) };
+    let path = s.home.join("session-trace.db");
+    let events = s.clone();
+    let reply = db(s, move |c| {
+        let current = merged(c, "session_trace", json!({"retention_days":30,"max_size_mb":500}))?;
+        // A field left out keeps its value; one sent as null or anything else non-integer is refused.
+        let pick = |name: &str| body.get(name).cloned().unwrap_or_else(|| current[name].clone());
+        let (retention, size) = (pick("retention_days"), pick("max_size_mb"));
+        let retention = is_integer(&retention).filter(|n| *n >= 1.0).ok_or_else(|| bad("retention_days must be a whole number of at least 1"))?;
+        let size = is_integer(&size).filter(|n| *n >= 50.0).ok_or_else(|| bad("max_size_mb must be a whole number of at least 50"))?;
+        store::put(c, "session_trace", &json!({"retention_days": num(retention), "max_size_mb": num(size)}))?;
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Ok(ok(json!({"path": path.to_string_lossy(), "retention_days": num(retention), "max_size_mb": num(size), "sizeBytes": bytes, "oldestTs": null})))
+    })
+    .await?;
+    store::announce(&events, &headers, "session-trace");
+    Ok(reply)
+}
+
+// ---- which keys may be written, and by whom
+
+const SECRET: &[&str] = &[
+    "tunnel.namedTunnelToken", "share_host.token", "auth.token", "telegram.bot_token", "ntfy.token", "fcm", "assistant.mcp_servers",
+    "ai.providers.*.api_key", "ai.memory.embedding.api_key",
+];
+
+const DEDICATED: &[(&str, &str)] = &[
+    ("theme", "`ppm theme set` (or PPM's Settings → Appearance)"),
+    ("ai.providers", "`ppm ai set providers.<id>.<setting>` (or PPM's Settings → AI Provider)"),
+    ("ntfy", "`ppm notify ntfy set` (or PPM's Settings → Notifications); a new server drops the stored token"),
+    ("telegram", "`ppm telegram-bot set --token-prompt` (or PPM's Settings → Notifications → Telegram)"),
+    ("notifications", "`ppm notify set` and `ppm notify delay` (or PPM's Settings → Notifications)"),
+    ("clawbot", "`ppm ppmbot set` (or PPM's Settings → PPM Assistant → Telegram)"),
+    ("projects", "`ppm projects`"),
+    ("remembered_approvals", "PPM's Settings → Approvals"),
+    ("agent_org", "PPM's new-features step (or `PUT /api/org/settings`)"),
+];
+
+const EXPOSURE: &[&str] = &[
+    "auth", "host", "port", "tunnel", "share_host", "cloud_url", "ntfy", "assistant", "android", "ai.providers.*.cli_command",
+    "ai.providers.*.base_url", "ai.providers.*.api_key_env", "ai.providers.*.permission_mode", "ai.ppm_tools", "ai.tab_tools", "web_browser",
+];
+
+/// Plain preferences, with the type each holds when it is not set yet.
+const ALLOWED: &[(&str, &str)] = &[
+    ("log_level", "string"),
+    ("device_name", "string"),
+    ("query_audit.retention_days", "number"),
+    ("query_audit.max_size_mb", "number"),
+    ("session_trace.retention_days", "number"),
+    ("session_trace.max_size_mb", "number"),
+    ("ai.default_provider", "string"),
+    ("ai.new_chat_provider_mode", "string"),
+    ("ai.share_provider_context", "boolean"),
+    ("ai.leftover_processes_idle_minutes", "number"),
+    ("ai.memory_warn_free_gb", "number"),
+    ("ai.memory_block_free_gb", "number"),
+    ("ai.idle_cli_release_minutes", "number"),
+];
+
+/// `key` is `pattern` or a dotted descendant of it; a `*` segment matches any one segment.
+fn has_prefix(key: &str, pattern: &str) -> bool {
+    let (k, p): (Vec<&str>, Vec<&str>) = (key.split('.').collect(), pattern.split('.').collect());
+    k.len() >= p.len() && p.iter().zip(&k).all(|(seg, part)| *seg == "*" || seg == part)
+}
+
+fn refusal(key: &str, ai_chat: bool) -> Option<String> {
+    if SECRET.iter().any(|p| has_prefix(key, p)) {
+        return Some(format!("\"{key}\" is a secret and is never set through `config set`: change it in PPM's Settings."));
+    }
+    if let Some((_, place)) = DEDICATED.iter().find(|(p, _)| has_prefix(key, p)) {
+        return Some(format!("\"{key}\" has its own settings: change it in {place}."));
+    }
+    if EXPOSURE.iter().any(|p| has_prefix(key, p)) {
+        return ai_chat.then(|| format!("\"{key}\" decides who can reach this PPM or what it runs, so it is not changed from an AI chat. Give the user the command to run, or ask them to change it in Settings."));
+    }
+    if ALLOWED.iter().any(|(k, _)| *k == key) {
+        return None;
+    }
+    Some(format!("\"{key}\" cannot be set with `config set`."))
+}
+
+// ---- JavaScript's own conversions
+
+/// `String(value)` for a parsed JSON value.
+fn js_string(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.as_f64().map(|f| num(f)).map(|v| v.to_string()).unwrap_or_default(),
+        Value::String(t) => t.clone(),
+        Value::Array(items) => items.iter().map(|i| if i.is_null() { String::new() } else { js_string(i) }).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+/// `Number(text)` for a string that is not blank: decimal, `0x`/`0o`/`0b`, with an exponent; NaN is None.
+fn js_number(text: &str) -> Option<f64> {
+    let t = super::appearance::js_trim(text);
+    let radix = |digits: &str, base: u32| if digits.is_empty() { None } else { u64::from_str_radix(digits, base).ok().map(|n| n as f64) };
+    match t.get(..2) {
+        Some("0x" | "0X") => return radix(&t[2..], 16),
+        Some("0o" | "0O") => return radix(&t[2..], 8),
+        Some("0b" | "0B") => return radix(&t[2..], 2),
+        _ => (),
+    }
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if !body.starts_with(|c: char| c.is_ascii_digit() || c == '.') || body.contains(|c: char| c == '_' || c.is_alphabetic() && c != 'e' && c != 'E') {
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|f| f.is_finite())
+}
+
+/// What the key holds when nothing was stored, and so what a write is typed by.
+fn defaults_of(top: &str) -> Option<Value> {
+    Some(match top {
+        "device_name" => json!(""),
+        "port" => json!(8080),
+        "host" => json!("0.0.0.0"),
+        "log_level" => json!("info"),
+        "auth" => json!({"enabled": true, "token": ""}),
+        "query_audit" | "session_trace" => json!({"retention_days": 30, "max_size_mb": 500}),
+        "tunnel" => json!({"enabled": true, "mode": "quick"}),
+        "share_host" => json!({"enabled": false, "mode": "quick"}),
+        "web_browser" => json!({"maxTabs": 4, "idleStopMinutes": 10, "autoFps": true, "fpsCap": 12, "jpegQuality": 55, "allowLocalhost": true, "allowLan": true,
+            "allowPublicTunnel": true, "audio": true, "aiControl": true, "browserPath": null}),
+        "assistant" => json!({"default_provider": null, "providers": {}, "instructions": "", "mcp_servers": [], "manager_default_mode": "default", "manager_template": "",
+            "restart_news": true, "auto_readonly_commands": true, "act_on_own": false, "db_write_connections": [], "report_file_dirs": []}),
+        _ => return None,
+    })
+}
+
+/// The top-level value of `top` as the reference's config would hold it: the stored row over the defaults.
+fn current_top(c: &Connection, top: &str) -> Result<Option<Value>, Failure> {
+    if top == "ai" {
+        return Ok(Some(crate::chat::prepare::config(c)?));
+    }
+    let stored = store::get(c, top)?;
+    Ok(match (defaults_of(top), stored) {
+        (Some(Value::Object(mut base)), Some(Value::Object(over))) => {
+            base.extend(over);
+            Some(Value::Object(base))
+        }
+        (Some(_), Some(over)) => Some(over),
+        (Some(base), None) => Some(base),
+        (None, over) => over,
+    })
+}
+
+fn nested<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(v, |cur, part| cur.as_object().and_then(|o| o.get(part)))
+}
+
+/// Why `value` is not acceptable for `key`, or the value to store.
+fn checked(key: &str, value: Value, current: &Value) -> Result<Value, String> {
+    let text = || value.as_str().unwrap_or_default().to_string();
+    let n = value.as_f64().unwrap_or(f64::NAN);
+    match key {
+        "log_level" => {
+            let level = super::appearance::js_trim(&text()).to_lowercase();
+            return if ["debug", "info", "warn", "error", "fatal"].contains(&level.as_str()) {
+                Ok(json!(level))
+            } else {
+                Err(format!("Unknown log level \"{}\". Use one of: debug, info, warn, error, fatal", text()))
+            };
+        }
+        "ai.new_chat_provider_mode" if !matches!(value.as_str(), Some("default" | "follow-focus")) => {
+            return Err("ai.new_chat_provider_mode must be default or follow-focus".into())
+        }
+        "ai.default_provider" => {
+            let providers = nested(current, "ai.providers").and_then(Value::as_object).cloned().unwrap_or_default();
+            if !providers.contains_key(&text()) {
+                return Err(format!("ai.default_provider \"{}\" is not a configured provider ({})", text(), providers.keys().cloned().collect::<Vec<_>>().join(", ")));
+            }
+        }
+        "ai.leftover_processes_idle_minutes" if !(n.fract() == 0.0 && (0.0..=1440.0).contains(&n)) => {
+            return Err("ai.leftover_processes_idle_minutes must be a whole number from 0 to 1440".into())
+        }
+        "ai.memory_warn_free_gb" | "ai.memory_block_free_gb" if !(n.is_finite() && (0.0..=512.0).contains(&n) && (n * 2.0).round() == n * 2.0) => {
+            return Err(format!("{key} must be a number of GB from 0 to 512 (halves allowed), 0 for off"))
+        }
+        "ai.idle_cli_release_minutes" if !(n.fract() == 0.0 && (0.0..=10080.0).contains(&n)) => {
+            return Err("ai.idle_cli_release_minutes must be a whole number from 0 to 10080, 0 for never".into())
+        }
+        _ => (),
+    }
+    if (key.ends_with(".retention_days") || key.ends_with(".max_size_mb") || key == "port") && !(n.fract() == 0.0 && n >= 1.0) {
+        return Err(format!("{key} must be a positive whole number"));
+    }
+    if key == "port" && n > 65535.0 {
+        return Err("port must be at most 65535".into());
+    }
+    Ok(value)
+}
+
+/// The value as the type the key already holds, or the declared one when it is unset.
+fn coerce(existing: Option<&Value>, raw: &Value, declared: Option<&str>) -> Result<Value, String> {
+    let held = match existing {
+        None | Some(Value::Null) => declared,
+        Some(Value::Bool(_)) => Some("boolean"),
+        Some(Value::Number(_)) => Some("number"),
+        Some(Value::String(_)) => Some("string"),
+        Some(_) => Some("object"),
+    };
+    match held {
+        Some("object") => Err("holds a group of settings, not one value; set one of its keys".into()),
+        Some("number") => {
+            let n = match raw {
+                Value::Number(n) => n.as_f64(),
+                Value::String(t) if !super::appearance::js_trim(t).is_empty() => js_number(t),
+                _ => None,
+            };
+            n.map(num).ok_or_else(|| format!("expects a number, got \"{}\"", js_string(raw)))
+        }
+        Some("boolean") => match raw {
+            Value::Bool(b) => Ok(json!(b)),
+            Value::String(t) if t == "true" || t == "1" => Ok(json!(true)),
+            Value::String(t) if t == "false" || t == "0" => Ok(json!(false)),
+            _ => Err(format!("expects true or false, got \"{}\"", js_string(raw))),
+        },
+        Some("string") => Ok(json!(js_string(raw))),
+        _ => Err("is not a setting".into()),
+    }
+}
+
+fn section_of(key: &str) -> Option<&'static str> {
+    match key.split('.').next()? {
+        "ai" => Some("ai"),
+        "query_audit" => Some("query-audit"),
+        "session_trace" => Some("session-trace"),
+        _ => None,
+    }
+}
+
+async fn config_key(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Reply {
+    const EXPECTED: &str = "Expected { key, value }";
+    let parsed: Option<Value> = serde_json::from_slice(&body).ok();
+    let (key, raw) = match parsed.as_ref().and_then(Value::as_object).map(|m| (m.get("key"), m.get("value"))) {
+        Some((Some(Value::String(k)), Some(v))) if !k.is_empty() => (k.clone(), v.clone()),
+        _ => return Err(bad(EXPECTED)),
+    };
+    let ai_chat = headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1");
+    if let Some(why) = refusal(&key, ai_chat) {
+        return Err(Failure(StatusCode::FORBIDDEN, why));
+    }
+    let events = s.clone();
+    let reply_key = key.clone();
+    let (value, note) = db(s, move |c| {
+        let top = key.split('.').next().unwrap_or_default().to_string();
+        let current = current_top(c, &top)?;
+        let whole = current.as_ref().map(|v| json!({ top.clone(): v }));
+        let existing = whole.as_ref().and_then(|w| nested(w, &key));
+        let declared = ALLOWED.iter().find(|(k, _)| *k == key).map(|(_, t)| *t);
+        if existing.is_none() && declared.is_none() {
+            return Err(Failure(StatusCode::NOT_FOUND, format!("Config key \"{key}\" not found")));
+        }
+        let typed = coerce(existing, &raw, declared).map_err(|e| bad(format!("\"{key}\" {e}")))?;
+        let value = checked(&key, typed, whole.as_ref().unwrap_or(&Value::Null)).map_err(bad)?;
+        // Stored beside what was stored before, not beside the defaults: only the key written is added.
+        let mut stored = store::get(c, &top)?.unwrap_or_else(|| json!({}));
+        if key == top {
+            stored = value.clone();
+        } else {
+            let mut cursor = &mut stored;
+            let parts: Vec<&str> = key.split('.').skip(1).collect();
+            for part in &parts[..parts.len() - 1] {
+                if !cursor.get(*part).is_some_and(Value::is_object) {
+                    cursor[*part] = Value::Object(Map::new());
+                }
+                cursor = cursor.get_mut(*part).expect("just made");
+            }
+            if !cursor.is_object() {
+                *cursor = json!({});
+            }
+            cursor[parts[parts.len() - 1]] = value.clone();
+        }
+        store::put(c, &top, &stored)?;
+        Ok(ok(value))
+    })
+    .await
+    .map(|r| {
+        let v = r.0["data"].clone();
+        let note = match reply_key.as_str() {
+            "tunnel.enabled" => Some("takes effect on next start (no-supervisor)"),
+            "port" | "host" => Some("takes effect when PPM restarts"),
+            _ => None,
+        };
+        (v, note)
+    })?;
+    if let Some(section) = section_of(&reply_key) {
+        store::announce(&events, &HeaderMap::new(), section);
+    }
+    Ok(ok(json!({"key": reply_key, "value": value, "note": note})))
+}
