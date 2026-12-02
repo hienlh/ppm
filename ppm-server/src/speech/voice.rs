@@ -902,7 +902,10 @@ fn read_confined_file_head(
 
 fn open_confined_no_symlinks_file(root: &Path, rel: &Path, protected: &Protected) -> Option<File> {
     let confined = confine::ConfinedRoot::open(root)?;
-    open_confined_no_symlinks_file_from_root(&confined, rel, protected)
+    match open_confined_no_symlinks_file_from_root(&confined, rel, protected) {
+        ConfinedFileOpenOutcome::Opened(file) => Some(file),
+        ConfinedFileOpenOutcome::Skip | ConfinedFileOpenOutcome::Error => None,
+    }
 }
 
 fn read_project_voice_docs(
@@ -993,50 +996,87 @@ fn open_claude_transcript(
     open_confined_no_symlinks_file(claude_home, &rel, protected)
 }
 
-fn open_confined_no_symlinks_dir(
+fn open_confined_no_symlinks_dir_checked(
     confined: &Arc<confine::ConfinedRoot>,
     rel: &Path,
-) -> Option<confine::OpenedDir> {
-    let mut dir = confined.open_root_dir()?;
+) -> confine::ConfinedDirOpen {
+    let Some(mut dir) = confined.open_root_dir() else {
+        return confine::ConfinedDirOpen::Error;
+    };
     for comp in rel.components() {
         match comp {
-            Component::Normal(name) => dir = dir.open_child_dir_no_symlinks(name.to_str()?)?,
+            Component::Normal(name) => {
+                let Some(name_str) = name.to_str() else {
+                    return confine::ConfinedDirOpen::Refused;
+                };
+                match dir.open_child_dir_no_symlinks_checked(name_str) {
+                    confine::ConfinedDirOpen::Opened(next) => dir = next,
+                    other => return other,
+                }
+            }
             Component::CurDir => continue,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return confine::ConfinedDirOpen::Refused;
+            }
         }
     }
-    Some(dir)
+    confine::ConfinedDirOpen::Opened(dir)
+}
+
+enum ConfinedFileOpenOutcome {
+    Opened(File),
+    Skip,
+    Error,
 }
 
 fn open_confined_no_symlinks_file_from_root(
     confined: &Arc<confine::ConfinedRoot>,
     rel: &Path,
     protected: &Protected,
-) -> Option<File> {
+) -> ConfinedFileOpenOutcome {
     let mut comps = Vec::new();
     for comp in rel.components() {
         match comp {
-            Component::Normal(name) => comps.push(name.to_str()?),
+            Component::Normal(name) => {
+                let Some(name_str) = name.to_str() else {
+                    return ConfinedFileOpenOutcome::Skip;
+                };
+                comps.push(name_str);
+            }
             Component::CurDir => continue,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return ConfinedFileOpenOutcome::Skip;
+            }
         }
     }
-    let (file_name, parent_dirs) = comps.split_last()?;
-    let mut dir = confined.open_root_dir()?;
+    let Some((file_name, parent_dirs)) = comps.split_last() else {
+        return ConfinedFileOpenOutcome::Skip;
+    };
+    let Some(mut dir) = confined.open_root_dir() else {
+        return ConfinedFileOpenOutcome::Error;
+    };
     for sub in parent_dirs {
-        dir = dir.open_child_dir_no_symlinks(sub)?;
+        match dir.open_child_dir_no_symlinks_checked(sub) {
+            confine::ConfinedDirOpen::Opened(next) => dir = next,
+            confine::ConfinedDirOpen::NotFound | confine::ConfinedDirOpen::Refused => {
+                return ConfinedFileOpenOutcome::Skip;
+            }
+            confine::ConfinedDirOpen::Error => return ConfinedFileOpenOutcome::Error,
+        }
     }
     let opened = match dir.open_child_file_no_symlinks_checked(file_name) {
         confine::ConfinedOpen::Opened(f) => f,
-        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => return None,
+        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => {
+            return ConfinedFileOpenOutcome::Skip;
+        }
     };
-    if !opened.file.metadata().ok()?.is_file() {
-        return None;
+    if !opened.file.metadata().ok().is_some_and(|m| m.is_file()) {
+        return ConfinedFileOpenOutcome::Skip;
     }
     if protected.refuses_file(&opened.file).unwrap_or(true) {
-        return None;
+        return ConfinedFileOpenOutcome::Skip;
     }
-    Some(opened.file)
+    ConfinedFileOpenOutcome::Opened(opened.file)
 }
 
 fn codex_resolved_dir(p: &str) -> PathBuf {
@@ -1189,19 +1229,246 @@ struct CodexDiscoveryStats {
     #[cfg(test)]
     header_bytes_read: u64,
     #[cfg(test)]
+    peak_live_roots: usize,
+    #[cfg(test)]
     exhausted: bool,
 }
 
 impl CodexDiscoveryStats {
     fn exhausted() -> Self {
+        let mut s = Self::default();
+        s.mark_exhausted();
+        s
+    }
+
+    fn set_dirs_visited(&mut self, _n: usize) {
         #[cfg(test)]
         {
-            Self { exhausted: true, ..Self::default() }
+            self.dirs_visited = _n;
         }
-        #[cfg(not(test))]
+    }
+
+    fn set_entries_seen(&mut self, _n: usize) {
+        #[cfg(test)]
         {
-            Self::default()
+            self.entries_seen = _n;
         }
+    }
+
+    fn set_header_probes(&mut self, _n: usize) {
+        #[cfg(test)]
+        {
+            self.header_probes = _n;
+        }
+    }
+
+    fn add_header_bytes(&mut self, _n: u64) {
+        #[cfg(test)]
+        {
+            self.header_bytes_read = self.header_bytes_read.saturating_add(_n);
+        }
+    }
+
+    fn record_live_roots(&mut self, _n: usize) {
+        #[cfg(test)]
+        {
+            self.peak_live_roots = self.peak_live_roots.max(_n);
+        }
+    }
+
+    fn mark_exhausted(&mut self) {
+        #[cfg(test)]
+        {
+            self.exhausted = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodexFallbackRoot {
+    Accounts,
+    Default,
+}
+
+struct LiveRoot<'a> {
+    confined: Arc<confine::ConfinedRoot>,
+    live_count: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> LiveRoot<'a> {
+    fn open(
+        path: &Path,
+        live_count: &'a std::cell::Cell<usize>,
+        stats: &mut CodexDiscoveryStats,
+    ) -> Option<Self> {
+        let confined = confine::ConfinedRoot::open(path)?;
+        let now = live_count.get() + 1;
+        live_count.set(now);
+        stats.record_live_roots(now);
+        Some(Self { confined, live_count })
+    }
+}
+
+impl Drop for LiveRoot<'_> {
+    fn drop(&mut self) {
+        self.live_count.set(self.live_count.get().saturating_sub(1));
+    }
+}
+
+enum WalkSessionsOutcome {
+    Found(File),
+    Continue,
+    Exhausted,
+}
+
+struct CodexWalkState<'a> {
+    session_id: &'a str,
+    named_suffix: &'a str,
+    matches_project: &'a dyn Fn(&str) -> bool,
+    protected: &'a Protected,
+    deadline: Instant,
+    cancel: &'a AtomicBool,
+    bounds: TranscriptBounds,
+    dirs_visited: usize,
+    entries_seen: usize,
+    probes_used: usize,
+    remaining_discovery_bytes: u64,
+    fallback_candidates: Vec<(CodexFallbackRoot, PathBuf)>,
+    stats: CodexDiscoveryStats,
+}
+
+impl<'a> CodexWalkState<'a> {
+    fn should_stop(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+
+    fn walk_sessions_tree(
+        &mut self,
+        confined: &Arc<confine::ConfinedRoot>,
+        rel_base: &Path,
+        disk_root: &Path,
+        fallback_root: CodexFallbackRoot,
+        on_before_open: &mut dyn FnMut(&Path),
+        on_after_verify: &mut dyn FnMut(&Path),
+    ) -> WalkSessionsOutcome {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::new(), 0)];
+        while let Some((rel_dir, depth)) = stack.pop() {
+            if self.should_stop() || self.dirs_visited >= self.bounds.max_discovery_dirs {
+                return WalkSessionsOutcome::Exhausted;
+            }
+            self.dirs_visited += 1;
+            self.stats.set_dirs_visited(self.dirs_visited);
+
+            let confined_rel = if rel_base.as_os_str().is_empty() {
+                rel_dir.clone()
+            } else if rel_dir.as_os_str().is_empty() {
+                rel_base.to_path_buf()
+            } else {
+                rel_base.join(&rel_dir)
+            };
+            let dir = match open_confined_no_symlinks_dir_checked(confined, &confined_rel) {
+                confine::ConfinedDirOpen::Opened(dir) => dir,
+                confine::ConfinedDirOpen::NotFound | confine::ConfinedDirOpen::Refused => continue,
+                confine::ConfinedDirOpen::Error => return WalkSessionsOutcome::Exhausted,
+            };
+
+            let remaining_entries = self.bounds.max_discovery_entries.saturating_sub(self.entries_seen);
+            let deadline = self.deadline;
+            let cancel = self.cancel;
+            let mut entries = match dir.read_entries_bounded(remaining_entries, || {
+                cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
+            }) {
+                confine::DirReadOutcome::Ok(bounded) => {
+                    self.entries_seen = self.entries_seen.saturating_add(bounded.raw_seen);
+                    self.stats.set_entries_seen(self.entries_seen);
+                    bounded.entries
+                }
+                confine::DirReadOutcome::Exhausted { raw_seen }
+                | confine::DirReadOutcome::Error { raw_seen } => {
+                    self.entries_seen = self.entries_seen.saturating_add(raw_seen);
+                    self.stats.set_entries_seen(self.entries_seen);
+                    return WalkSessionsOutcome::Exhausted;
+                }
+            };
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+            // Push subdirectories in ascending order so LIFO stack visits newest YYYY/MM/DD first.
+            if depth < self.bounds.max_discovery_depth {
+                for entry in &entries {
+                    if entry.kind == confine::EntryKind::Dir {
+                        stack.push((rel_dir.join(&entry.name), depth + 1));
+                    }
+                }
+            }
+
+            // Check newest rollout files first; named matches are validated immediately on a held handle.
+            for entry in entries.iter().rev() {
+                if self.should_stop() {
+                    return WalkSessionsOutcome::Exhausted;
+                }
+                if entry.kind != confine::EntryKind::File
+                    || !entry.name.starts_with("rollout-")
+                    || !entry.name.ends_with(".jsonl")
+                {
+                    continue;
+                }
+                let rel_under_root = if confined_rel.as_os_str().is_empty() {
+                    PathBuf::from(&entry.name)
+                } else {
+                    confined_rel.join(&entry.name)
+                };
+                if entry.name.ends_with(self.named_suffix) {
+                    if self.probes_used >= self.bounds.max_header_probes
+                        || self.remaining_discovery_bytes == 0
+                    {
+                        return WalkSessionsOutcome::Exhausted;
+                    }
+                    let disk_path = disk_root.join(&rel_under_root);
+                    on_before_open(&disk_path);
+                    if self.should_stop() {
+                        return WalkSessionsOutcome::Exhausted;
+                    }
+                    let mut file = match dir.open_child_file_no_symlinks_checked(&entry.name) {
+                        confine::ConfinedOpen::Opened(opened) => opened.file,
+                        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => continue,
+                    };
+                    if !file.metadata().ok().is_some_and(|m| m.is_file()) {
+                        continue;
+                    }
+                    if self.protected.refuses_file(&file).unwrap_or(true) {
+                        continue;
+                    }
+                    self.probes_used += 1;
+                    self.stats.set_header_probes(self.probes_used);
+                    let before_rem = self.remaining_discovery_bytes;
+                    let probe = read_codex_session_meta_from_handle(
+                        &mut file,
+                        self.bounds.max_header_bytes,
+                        &mut self.remaining_discovery_bytes,
+                        self.deadline,
+                        self.cancel,
+                    );
+                    self.stats.add_header_bytes(
+                        before_rem.saturating_sub(self.remaining_discovery_bytes),
+                    );
+                    match probe {
+                        HeaderProbe::Found(meta) => {
+                            if meta.id.as_deref() == Some(self.session_id)
+                                && meta.cwd.as_deref().is_some_and(self.matches_project)
+                            {
+                                on_after_verify(&disk_path);
+                                return WalkSessionsOutcome::Found(file);
+                            }
+                        }
+                        HeaderProbe::NoMatch => {}
+                        HeaderProbe::Exhausted => return WalkSessionsOutcome::Exhausted,
+                    }
+                } else {
+                    self.fallback_candidates.push((fallback_root, rel_under_root));
+                }
+            }
+        }
+        WalkSessionsOutcome::Continue
     }
 }
 
@@ -1217,15 +1484,8 @@ fn open_codex_transcript_with_hooks(
     on_before_open: &mut dyn FnMut(&Path),
     on_after_verify: &mut dyn FnMut(&Path),
 ) -> (Option<File>, CodexDiscoveryStats) {
-    let mut stats = CodexDiscoveryStats::default();
-    let mark_exhausted = |_stats: &mut CodexDiscoveryStats| {
-        #[cfg(test)]
-        {
-            _stats.exhausted = true;
-        }
-    };
     if uuid::Uuid::parse_str(session_id).is_err() {
-        return (None, stats);
+        return (None, CodexDiscoveryStats::default());
     }
     if cancel.load(Ordering::Relaxed)
         || Instant::now() >= deadline
@@ -1234,8 +1494,7 @@ fn open_codex_transcript_with_hooks(
         || bounds.max_header_probes == 0
         || bounds.max_discovery_bytes == 0
     {
-        mark_exhausted(&mut stats);
-        return (None, stats);
+        return (None, CodexDiscoveryStats::exhausted());
     }
 
     let canonical_project = confine::ConfinedRoot::open(Path::new(project_path))
@@ -1247,206 +1506,232 @@ fn open_codex_transcript_with_hooks(
                 .is_some_and(|c| codex_same_dir(cwd, c))
     };
 
-    let raw_roots = crate::tab_tools::codex_turns::sessions_roots(home, default_root);
-    let mut roots: Vec<(PathBuf, Arc<confine::ConfinedRoot>)> = Vec::new();
-    for raw in raw_roots {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            mark_exhausted(&mut stats);
-            return (None, stats);
-        }
-        if let Some(confined) = confine::ConfinedRoot::open(&raw) {
-            roots.push((raw, confined));
-        }
-    }
-    if roots.is_empty() {
-        return (None, stats);
-    }
-
     let named_suffix = format!("-{session_id}.jsonl");
-    let mut dirs_visited: usize = 0;
-    let mut entries_seen: usize = 0;
-    let mut probes_used: usize = 0;
-    let mut remaining_discovery_bytes = bounds.max_discovery_bytes;
-    let mut fallback_candidates: Vec<(usize, PathBuf)> = Vec::new();
+    let live_roots = std::cell::Cell::new(0usize);
+    let mut state = CodexWalkState {
+        session_id,
+        named_suffix: &named_suffix,
+        matches_project: &matches_project,
+        protected,
+        deadline,
+        cancel,
+        bounds,
+        dirs_visited: 0,
+        entries_seen: 0,
+        probes_used: 0,
+        remaining_discovery_bytes: bounds.max_discovery_bytes,
+        fallback_candidates: Vec::new(),
+        stats: CodexDiscoveryStats::default(),
+    };
 
-    for (root_idx, (raw_root, confined)) in roots.iter().enumerate() {
-        let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::new(), 0)];
-        while let Some((rel_dir, depth)) = stack.pop() {
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                mark_exhausted(&mut stats);
-                return (None, stats);
+    // Pass 1a: Bounded, confined account enumeration and walk under `home/codex-accounts`
+    // (at most one live ConfinedRoot handle; dropped before checking `default_root`).
+    let accounts_dir_path = home.join("codex-accounts");
+    if state.should_stop() {
+        state.stats.mark_exhausted();
+        return (None, state.stats);
+    }
+    match std::fs::symlink_metadata(&accounts_dir_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            state.stats.mark_exhausted();
+            return (None, state.stats);
+        }
+        Ok(meta) if !meta.is_dir() => {
+            state.stats.mark_exhausted();
+            return (None, state.stats);
+        }
+        Ok(_) => {
+            if state.should_stop() || state.dirs_visited >= state.bounds.max_discovery_dirs {
+                state.stats.mark_exhausted();
+                return (None, state.stats);
             }
-            if dirs_visited >= bounds.max_discovery_dirs {
-                mark_exhausted(&mut stats);
-                return (None, stats);
-            }
-            let Some(dir) = open_confined_no_symlinks_dir(confined, &rel_dir) else {
-                continue;
+            state.dirs_visited += 1;
+            state.stats.set_dirs_visited(state.dirs_visited);
+            let Some(accounts_root) =
+                LiveRoot::open(&accounts_dir_path, &live_roots, &mut state.stats)
+            else {
+                state.stats.mark_exhausted();
+                return (None, state.stats);
             };
-            dirs_visited += 1;
-            #[cfg(test)]
-            {
-                stats.dirs_visited = dirs_visited;
-            }
-            let remaining_entries = bounds.max_discovery_entries.saturating_sub(entries_seen);
-            let Some((mut entries, truncated)) = dir.read_entries_bounded(remaining_entries) else {
-                continue;
+            let Some(accounts_dir) = accounts_root.confined.open_root_dir() else {
+                state.stats.mark_exhausted();
+                return (None, state.stats);
             };
-            entries_seen = entries_seen.saturating_add(entries.len());
-            #[cfg(test)]
-            {
-                stats.entries_seen = entries_seen;
-            }
-            if truncated {
-                mark_exhausted(&mut stats);
-                return (None, stats);
-            }
-            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let remaining_entries =
+                state.bounds.max_discovery_entries.saturating_sub(state.entries_seen);
+            let mut account_names: Vec<String> = match accounts_dir.read_entries_bounded(
+                remaining_entries,
+                || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline,
+            ) {
+                confine::DirReadOutcome::Ok(bounded) => {
+                    state.entries_seen = state.entries_seen.saturating_add(bounded.raw_seen);
+                    state.stats.set_entries_seen(state.entries_seen);
+                    bounded
+                        .entries
+                        .into_iter()
+                        .filter(|e| e.kind == confine::EntryKind::Dir)
+                        .map(|e| e.name)
+                        .collect()
+                }
+                confine::DirReadOutcome::Exhausted { raw_seen }
+                | confine::DirReadOutcome::Error { raw_seen } => {
+                    state.entries_seen = state.entries_seen.saturating_add(raw_seen);
+                    state.stats.set_entries_seen(state.entries_seen);
+                    state.stats.mark_exhausted();
+                    return (None, state.stats);
+                }
+            };
+            drop(accounts_dir);
+            account_names.sort();
 
-            // Push subdirectories in ascending order so LIFO stack visits newest YYYY/MM/DD first.
-            if depth < bounds.max_discovery_depth {
-                for entry in &entries {
-                    if entry.kind == confine::EntryKind::Dir {
-                        stack.push((rel_dir.join(&entry.name), depth + 1));
+            for acct in account_names {
+                let rel_base = PathBuf::from(&acct).join("sessions");
+                match state.walk_sessions_tree(
+                    &accounts_root.confined,
+                    &rel_base,
+                    &accounts_dir_path,
+                    CodexFallbackRoot::Accounts,
+                    on_before_open,
+                    on_after_verify,
+                ) {
+                    WalkSessionsOutcome::Found(file) => return (Some(file), state.stats),
+                    WalkSessionsOutcome::Exhausted => {
+                        state.stats.mark_exhausted();
+                        return (None, state.stats);
                     }
+                    WalkSessionsOutcome::Continue => {}
                 }
             }
+            // `accounts_root` drops here so live root count returns to 0 before `default_root`.
+        }
+    }
 
-            // Check newest rollout files first; named matches are validated immediately on a held handle.
-            for entry in entries.iter().rev() {
-                if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                    mark_exhausted(&mut stats);
-                    return (None, stats);
+    // Pass 1b: Default Codex sessions root (at most one live ConfinedRoot handle).
+    if let Some(ref default_path) = default_root {
+        if state.should_stop() {
+            state.stats.mark_exhausted();
+            return (None, state.stats);
+        }
+        match std::fs::metadata(default_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                state.stats.mark_exhausted();
+                return (None, state.stats);
+            }
+            Ok(meta) if !meta.is_dir() => {}
+            Ok(_) => {
+                if state.dirs_visited >= state.bounds.max_discovery_dirs {
+                    state.stats.mark_exhausted();
+                    return (None, state.stats);
                 }
-                if entry.kind != confine::EntryKind::File
-                    || !entry.name.starts_with("rollout-")
-                    || !entry.name.ends_with(".jsonl")
-                {
-                    continue;
+                let Some(default_live) = LiveRoot::open(default_path, &live_roots, &mut state.stats)
+                else {
+                    state.stats.mark_exhausted();
+                    return (None, state.stats);
+                };
+                match state.walk_sessions_tree(
+                    &default_live.confined,
+                    Path::new(""),
+                    default_path,
+                    CodexFallbackRoot::Default,
+                    on_before_open,
+                    on_after_verify,
+                ) {
+                    WalkSessionsOutcome::Found(file) => return (Some(file), state.stats),
+                    WalkSessionsOutcome::Exhausted => {
+                        state.stats.mark_exhausted();
+                        return (None, state.stats);
+                    }
+                    WalkSessionsOutcome::Continue => {}
                 }
-                let rel_file = rel_dir.join(&entry.name);
-                if entry.name.ends_with(&named_suffix) {
-                    if probes_used >= bounds.max_header_probes || remaining_discovery_bytes == 0 {
-                        mark_exhausted(&mut stats);
-                        return (None, stats);
-                    }
-                    let disk_path = raw_root.join(&rel_file);
-                    on_before_open(&disk_path);
-                    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                        mark_exhausted(&mut stats);
-                        return (None, stats);
-                    }
-                    let mut file = match dir.open_child_file_no_symlinks_checked(&entry.name) {
-                        confine::ConfinedOpen::Opened(opened) => opened.file,
-                        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => continue,
-                    };
-                    if !file.metadata().ok().is_some_and(|m| m.is_file()) {
-                        continue;
-                    }
-                    if protected.refuses_file(&file).unwrap_or(true) {
-                        continue;
-                    }
-                    probes_used += 1;
-                    #[cfg(test)]
-                    {
-                        stats.header_probes = probes_used;
-                    }
-                    let before_rem = remaining_discovery_bytes;
-                    let probe = read_codex_session_meta_from_handle(
-                        &mut file,
-                        bounds.max_header_bytes,
-                        &mut remaining_discovery_bytes,
-                        deadline,
-                        cancel,
-                    );
-                    #[cfg(test)]
-                    {
-                        stats.header_bytes_read = stats
-                            .header_bytes_read
-                            .saturating_add(before_rem.saturating_sub(remaining_discovery_bytes));
-                    }
-                    let _ = before_rem;
-                    match probe {
-                        HeaderProbe::Found(meta) => {
-                            if meta.id.as_deref() == Some(session_id)
-                                && meta.cwd.as_deref().is_some_and(&matches_project)
-                            {
-                                on_after_verify(&disk_path);
-                                return (Some(file), stats);
-                            }
-                        }
-                        HeaderProbe::NoMatch => {}
-                        HeaderProbe::Exhausted => {
-                            mark_exhausted(&mut stats);
-                            return (None, stats);
-                        }
-                    }
-                } else {
-                    fallback_candidates.push((root_idx, rel_file));
-                }
+                // `default_live` drops here before Pass 2.
             }
         }
     }
 
-    // Fallback for misnamed rollouts whose `session_meta.id` matches `session_id`, strictly bounded.
-    for (root_idx, rel_file) in fallback_candidates {
-        if cancel.load(Ordering::Relaxed)
-            || Instant::now() >= deadline
-            || probes_used >= bounds.max_header_probes
-            || remaining_discovery_bytes == 0
+    // Pass 2: Fallback for misnamed rollouts whose `session_meta.id` matches `session_id`,
+    // keeping at most one live ConfinedRoot handle open at a time.
+    let fallback_candidates = std::mem::take(&mut state.fallback_candidates);
+    let mut active_root: Option<(CodexFallbackRoot, LiveRoot<'_>)> = None;
+    for (root_kind, rel_under_root) in fallback_candidates {
+        if state.should_stop()
+            || state.probes_used >= state.bounds.max_header_probes
+            || state.remaining_discovery_bytes == 0
         {
-            mark_exhausted(&mut stats);
-            return (None, stats);
+            state.stats.mark_exhausted();
+            return (None, state.stats);
         }
-        let (raw_root, confined) = &roots[root_idx];
-        let disk_path = raw_root.join(&rel_file);
-        on_before_open(&disk_path);
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            mark_exhausted(&mut stats);
-            return (None, stats);
-        }
-        let Some(mut file) = open_confined_no_symlinks_file_from_root(confined, &rel_file, protected)
-        else {
-            continue;
+        let root_disk: &Path = match root_kind {
+            CodexFallbackRoot::Accounts => &accounts_dir_path,
+            CodexFallbackRoot::Default => match default_root.as_deref() {
+                Some(p) => p,
+                None => continue,
+            },
         };
-        probes_used += 1;
-        #[cfg(test)]
-        {
-            stats.header_probes = probes_used;
+        if active_root.as_ref().map(|(k, _)| *k) != Some(root_kind) {
+            // Drop any previous root handle BEFORE opening the next root.
+            drop(active_root.take());
+            if state.should_stop() {
+                state.stats.mark_exhausted();
+                return (None, state.stats);
+            }
+            let Some(live) = LiveRoot::open(root_disk, &live_roots, &mut state.stats) else {
+                state.stats.mark_exhausted();
+                return (None, state.stats);
+            };
+            active_root = Some((root_kind, live));
         }
-        let before_rem = remaining_discovery_bytes;
+        let disk_path = root_disk.join(&rel_under_root);
+        on_before_open(&disk_path);
+        if state.should_stop() {
+            state.stats.mark_exhausted();
+            return (None, state.stats);
+        }
+        let confined = &active_root.as_ref().unwrap().1.confined;
+        let mut file = match open_confined_no_symlinks_file_from_root(
+            confined,
+            &rel_under_root,
+            state.protected,
+        ) {
+            ConfinedFileOpenOutcome::Opened(file) => file,
+            ConfinedFileOpenOutcome::Skip => continue,
+            ConfinedFileOpenOutcome::Error => {
+                state.stats.mark_exhausted();
+                return (None, state.stats);
+            }
+        };
+        state.probes_used += 1;
+        state.stats.set_header_probes(state.probes_used);
+        let before_rem = state.remaining_discovery_bytes;
         let probe = read_codex_session_meta_from_handle(
             &mut file,
-            bounds.max_header_bytes,
-            &mut remaining_discovery_bytes,
-            deadline,
-            cancel,
+            state.bounds.max_header_bytes,
+            &mut state.remaining_discovery_bytes,
+            state.deadline,
+            state.cancel,
         );
-        #[cfg(test)]
-        {
-            stats.header_bytes_read = stats
-                .header_bytes_read
-                .saturating_add(before_rem.saturating_sub(remaining_discovery_bytes));
-        }
-        let _ = before_rem;
+        state
+            .stats
+            .add_header_bytes(before_rem.saturating_sub(state.remaining_discovery_bytes));
         match probe {
             HeaderProbe::Found(meta) => {
-                if meta.id.as_deref() == Some(session_id)
-                    && meta.cwd.as_deref().is_some_and(&matches_project)
+                if meta.id.as_deref() == Some(state.session_id)
+                    && meta.cwd.as_deref().is_some_and(state.matches_project)
                 {
                     on_after_verify(&disk_path);
-                    return (Some(file), stats);
+                    return (Some(file), state.stats);
                 }
             }
             HeaderProbe::NoMatch => {}
             HeaderProbe::Exhausted => {
-                mark_exhausted(&mut stats);
-                return (None, stats);
+                state.stats.mark_exhausted();
+                return (None, state.stats);
             }
         }
     }
 
-    (None, stats)
+    (None, state.stats)
 }
 
 #[derive(Clone, Copy)]
@@ -4053,5 +4338,466 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(1), "FIFO codex rollout blocked for {:?}", started.elapsed());
         assert!(msgs.is_empty(), "FIFO codex rollout should be omitted");
+    }
+
+    #[test]
+    fn codex_voice_discovery_bounds_account_roots_live_handles_and_skipped_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let target_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // 1. Excess account roots under `codex-accounts/` with a small injected entry budget.
+        let accounts_root = data.join("codex-accounts");
+        for i in 1..=12u32 {
+            let acct = accounts_root.join(format!("acct-{i:02}"));
+            if i <= 5 {
+                // First 5 accounts lack a `sessions` dir; still must be charged against budgets.
+                std::fs::create_dir_all(&acct).unwrap();
+            } else {
+                std::fs::create_dir_all(acct.join("sessions")).unwrap();
+            }
+        }
+        let target_in_acct12 = accounts_root
+            .join("acct-12/sessions/2026/12/01")
+            .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        write_codex_rollout(&target_in_acct12, target_id, &proj.to_string_lossy(), "From acct-12", 0);
+
+        let default_sessions = tmp.path().join("default-sessions");
+        let target_in_default = default_sessions
+            .join("2026/12/01")
+            .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        write_codex_rollout(
+            &target_in_default,
+            target_id,
+            &proj.to_string_lossy(),
+            "From default root",
+            0,
+        );
+
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(default_sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_entries: 5,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty(), "excess account roots should exhaust entry budget: {msgs:?}");
+        assert!(stats.exhausted);
+        assert_eq!(stats.entries_seen, 5);
+        assert_eq!(stats.dirs_visited, 1);
+        assert!(stats.peak_live_roots <= 1, "peak_live_roots={}", stats.peak_live_roots);
+        assert_eq!(stats.header_probes, 0);
+
+        // 2. Excess account roots with a small injected dir budget (even when accounts lack `sessions`).
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(default_sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_dirs: 4,
+                max_discovery_entries: 100,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty(), "excess account roots should exhaust dir budget: {msgs:?}");
+        assert!(stats.exhausted);
+        assert_eq!(stats.dirs_visited, 4);
+        assert!(stats.peak_live_roots <= 1, "peak_live_roots={}", stats.peak_live_roots);
+        assert_eq!(stats.header_probes, 0);
+
+        // 3. Multi-account + default_root two-pass fallback keeps at most one live root handle open.
+        let tmp_multi = tempfile::tempdir().unwrap();
+        let (data_multi, _, prot_multi) = make_protected(tmp_multi.path());
+        let acct_a = data_multi.join("codex-accounts/acct-a/sessions/2026/12/01");
+        let acct_b = data_multi.join("codex-accounts/acct-b/sessions/2026/12/01");
+        write_codex_rollout(
+            &acct_a.join("rollout-2026-12-01T10-00-00-11111111-1111-4111-8111-111111111111.jsonl"),
+            "11111111-1111-4111-8111-111111111111",
+            &proj.to_string_lossy(),
+            "Noise A",
+            0,
+        );
+        write_codex_rollout(
+            &acct_b.join("rollout-2026-12-01T10-00-00-22222222-2222-4222-8222-222222222222.jsonl"),
+            "22222222-2222-4222-8222-222222222222",
+            &proj.to_string_lossy(),
+            "Noise B",
+            0,
+        );
+        let default_multi = tmp_multi.path().join("default-multi");
+        write_codex_rollout(
+            &default_multi
+                .join("2026/12/01")
+                .join("rollout-2026-12-01T10-00-00-33333333-3333-4333-8333-333333333333.jsonl"),
+            target_id,
+            &proj.to_string_lossy(),
+            "Found in default fallback",
+            0,
+        );
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data_multi,
+            None,
+            Some(default_multi.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &prot_multi,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert_eq!(msgs, vec!["User: Found in default fallback"]);
+        assert!(!stats.exhausted);
+        assert_eq!(stats.peak_live_roots, 1);
+
+        // Named match in acct-b also finds context with peak_live_roots == 1.
+        write_codex_rollout(
+            &acct_b.join(format!("rollout-2026-12-01T10-00-01-{target_id}.jsonl")),
+            target_id,
+            &proj.to_string_lossy(),
+            "Found in acct-b",
+            0,
+        );
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data_multi,
+            None,
+            Some(default_multi),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &prot_multi,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert_eq!(msgs, vec!["User: Found in acct-b"]);
+        assert!(!stats.exhausted);
+        assert_eq!(stats.peak_live_roots, 1);
+
+        // 4. Skipped non-dir entries in `codex-accounts/` and non-rollout entries in `sessions/`
+        //    are charged against a small injected budget before filtering.
+        let tmp_skip = tempfile::tempdir().unwrap();
+        let (data_skip, _, prot_skip) = make_protected(tmp_skip.path());
+        let skip_accts = data_skip.join("codex-accounts");
+        std::fs::create_dir_all(&skip_accts).unwrap();
+        for i in 1..=8u32 {
+            std::fs::write(skip_accts.join(format!("not-a-dir-{i:02}.txt")), "noise").unwrap();
+        }
+        write_codex_rollout(
+            &skip_accts
+                .join("acct-z/sessions/2026/12/01")
+                .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
+            target_id,
+            &proj.to_string_lossy(),
+            "Hidden behind skipped files",
+            0,
+        );
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data_skip,
+            None,
+            None,
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &prot_skip,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_entries: 5,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert_eq!(stats.entries_seen, 5);
+        assert_eq!(stats.dirs_visited, 1);
+        assert_eq!(stats.header_probes, 0);
+
+        let skip_sessions = tmp_skip.path().join("skip-sessions");
+        let skip_day = skip_sessions.join("2026/12/01");
+        std::fs::create_dir_all(&skip_day).unwrap();
+        for i in 1..=8u32 {
+            std::fs::write(skip_day.join(format!("noise-{i:02}.tmp")), "skip").unwrap();
+        }
+        write_codex_rollout(
+            &skip_day.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
+            target_id,
+            &proj.to_string_lossy(),
+            "Hidden behind noise files",
+            0,
+        );
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            tmp_skip.path(), // no codex-accounts dir here
+            None,
+            Some(skip_sessions),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &prot_skip,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_entries: 6, // 2026 + 12 + 01 = 3, remaining = 3 in day dir
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert_eq!(stats.entries_seen, 6);
+        assert_eq!(stats.header_probes, 0);
+
+        // 5. Cancellation check runs inside `OpenedDir::read_entries_bounded`.
+        let cancel_dir = tmp_skip.path().join("cancel-enum");
+        std::fs::create_dir_all(&cancel_dir).unwrap();
+        for i in 1..=20u32 {
+            std::fs::write(cancel_dir.join(format!("f-{i:02}.txt")), "x").unwrap();
+        }
+        let confined = confine::ConfinedRoot::open(&cancel_dir).unwrap();
+        let opened = confined.open_root_dir().unwrap();
+        let mut checks = 0usize;
+        let outcome = opened.read_entries_bounded(100, || {
+            checks += 1;
+            checks > 4
+        });
+        match outcome {
+            confine::DirReadOutcome::Exhausted { raw_seen } => {
+                assert!(raw_seen <= 4, "expected early cancel stop, raw_seen={raw_seen}");
+            }
+            other => panic!("expected Exhausted on mid-enumeration cancel, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_voice_discovery_charges_invalid_utf8_and_fails_closed_on_read_errors() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let target_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // 1. Invalid non-UTF-8 entries in a sessions directory are charged BEFORE UTF-8 filtering.
+        let sessions_utf8 = tmp.path().join("utf8-sessions");
+        let day_dir = sessions_utf8.join("2026/12/01");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        for i in 1..=6u8 {
+            let bad_name = [b'b', b'a', b'd', b'-', 0xff, b'-', b'0' + i];
+            std::fs::write(day_dir.join(OsStr::from_bytes(&bad_name)), "invalid").unwrap();
+        }
+        write_codex_rollout(
+            &day_dir.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
+            target_id,
+            &proj.to_string_lossy(),
+            "Past invalid UTF-8 entries",
+            0,
+        );
+
+        let confined_day = confine::ConfinedRoot::open(&day_dir).unwrap();
+        let opened_day = confined_day.open_root_dir().unwrap();
+        match opened_day.read_entries_bounded(4, || false) {
+            confine::DirReadOutcome::Exhausted { raw_seen } => {
+                assert_eq!(raw_seen, 4, "invalid UTF-8 entries must be charged before filtering");
+            }
+            other => panic!("expected Exhausted at raw_seen=4, got {other:?}"),
+        }
+
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_utf8),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_entries: 7, // 2026 + 12 + 01 = 3, remaining = 4 in day_dir
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert_eq!(stats.entries_seen, 7);
+        assert_eq!(stats.header_probes, 0);
+
+        // 2. Invalid non-UTF-8 entries in `codex-accounts/` are charged BEFORE account filtering.
+        let accts_utf8 = data.join("codex-accounts");
+        std::fs::create_dir_all(&accts_utf8).unwrap();
+        for i in 1..=6u8 {
+            let bad_name = [b'a', b'c', b'c', b't', b'-', 0xfe, b'-', b'0' + i];
+            std::fs::write(accts_utf8.join(OsStr::from_bytes(&bad_name)), "invalid").unwrap();
+        }
+        write_codex_rollout(
+            &accts_utf8
+                .join("acct-valid/sessions/2026/12/01")
+                .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
+            target_id,
+            &proj.to_string_lossy(),
+            "Past invalid UTF-8 accounts",
+            0,
+        );
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            None,
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_entries: 4,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert_eq!(stats.entries_seen, 4);
+        assert_eq!(stats.dirs_visited, 1);
+        assert_eq!(stats.header_probes, 0);
+
+        // 3. Escaping symlinks at `codex-accounts/<acct>` and `<acct>/sessions` never leak.
+        let tmp_sym = tempfile::tempdir().unwrap();
+        let (data_sym, _, prot_sym) = make_protected(tmp_sym.path());
+        let outside = tmp_sym.path().join("outside");
+        write_codex_rollout(
+            &outside
+                .join("sessions/2026/12/01")
+                .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
+            target_id,
+            &proj.to_string_lossy(),
+            "LEAKED_ACCOUNT_SYMLINK",
+            0,
+        );
+        let sym_accts = data_sym.join("codex-accounts");
+        std::fs::create_dir_all(sym_accts.join("acct-inner")).unwrap();
+        symlink(&outside, sym_accts.join("acct-link")).unwrap();
+        symlink(outside.join("sessions"), sym_accts.join("acct-inner/sessions")).unwrap();
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data_sym,
+            None,
+            None,
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &prot_sym,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty(), "account symlink leaked: {msgs:?}");
+        assert!(!stats.exhausted);
+
+        // 4. Fail closed on directory read errors (chmod 000; skipped only when running as root).
+        if rustix::process::geteuid().as_raw() != 0 {
+            let tmp_err = tempfile::tempdir().unwrap();
+            let (data_err, _, prot_err) = make_protected(tmp_err.path());
+            let err_accts = data_err.join("codex-accounts");
+            std::fs::create_dir_all(&err_accts).unwrap();
+            let valid_default = tmp_err.path().join("default-valid");
+            write_codex_rollout(
+                &valid_default
+                    .join("2026/12/01")
+                    .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
+                target_id,
+                &proj.to_string_lossy(),
+                "Should fail closed before default",
+                0,
+            );
+            {
+                let _guard = RestorePerm(err_accts.clone());
+                std::fs::set_permissions(&err_accts, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let (msgs, stats) = read_recent_messages_with_hooks(
+                    &data_err,
+                    None,
+                    Some(valid_default.clone()),
+                    &proj.to_string_lossy(),
+                    target_id,
+                    "codex",
+                    &prot_err,
+                    deadline,
+                    &cancel,
+                    TranscriptBounds::default(),
+                    &mut |_| {},
+                    &mut |_| {},
+                );
+                assert!(msgs.is_empty(), "unreadable codex-accounts must fail closed: {msgs:?}");
+                assert!(stats.exhausted);
+            }
+
+            // Unreadable newest subdir inside sessions fails closed rather than silently skipping.
+            let bad_day = valid_default.join("2026/12/02");
+            std::fs::create_dir_all(&bad_day).unwrap();
+            {
+                let _guard = RestorePerm(bad_day.clone());
+                std::fs::set_permissions(&bad_day, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let (msgs, stats) = read_recent_messages_with_hooks(
+                    tmp_err.path(), // no codex-accounts here
+                    None,
+                    Some(valid_default),
+                    &proj.to_string_lossy(),
+                    target_id,
+                    "codex",
+                    &prot_err,
+                    deadline,
+                    &cancel,
+                    TranscriptBounds::default(),
+                    &mut |_| {},
+                    &mut |_| {},
+                );
+                assert!(msgs.is_empty(), "unreadable sessions subdir must fail closed: {msgs:?}");
+                assert!(stats.exhausted);
+            }
+        }
     }
 }

@@ -79,9 +79,23 @@ pub(crate) mod confine {
         Other,
     }
 
+    #[derive(Debug)]
     pub(crate) struct WalkEntry {
         pub(crate) name: String,
         pub(crate) kind: EntryKind,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct BoundedEntries {
+        pub(crate) entries: Vec<WalkEntry>,
+        pub(crate) raw_seen: usize,
+    }
+
+    #[derive(Debug)]
+    pub(crate) enum DirReadOutcome {
+        Ok(BoundedEntries),
+        Exhausted { raw_seen: usize },
+        Error { raw_seen: usize },
     }
 
     pub(crate) struct OpenedFile {
@@ -93,6 +107,13 @@ pub(crate) mod confine {
         Opened(OpenedFile),
         NotFound,
         Refused,
+    }
+
+    pub(crate) enum ConfinedDirOpen {
+        Opened(OpenedDir),
+        NotFound,
+        Refused,
+        Error,
     }
 
     fn is_safe_relative(rel: &Path) -> bool {
@@ -370,28 +391,56 @@ pub(crate) mod confine {
     #[cfg(unix)]
     impl OpenedDir {
         pub(super) fn read_entries(&self) -> Option<Vec<WalkEntry>> {
-            self.read_entries_bounded(usize::MAX).map(|(entries, _)| entries)
+            match self.read_entries_bounded(usize::MAX, || false) {
+                DirReadOutcome::Ok(bounded) => Some(bounded.entries),
+                DirReadOutcome::Exhausted { .. } | DirReadOutcome::Error { .. } => None,
+            }
         }
 
-        pub(crate) fn read_entries_bounded(&self, limit: usize) -> Option<(Vec<WalkEntry>, bool)> {
+        pub(crate) fn read_entries_bounded(
+            &self,
+            limit: usize,
+            mut should_stop: impl FnMut() -> bool,
+        ) -> DirReadOutcome {
             use rustix::fs::{AtFlags, Dir, FileType, RawMode};
-            let mut dir = Dir::read_from(&self.fd).ok()?;
+            if should_stop() {
+                return DirReadOutcome::Exhausted { raw_seen: 0 };
+            }
+            let Ok(mut dir) = Dir::read_from(&self.fd) else {
+                return DirReadOutcome::Error { raw_seen: 0 };
+            };
             let mut out = Vec::new();
-            let mut truncated = false;
+            let mut raw_seen: usize = 0;
             while let Some(res) = dir.read() {
-                let Ok(entry) = res else { continue };
-                let Ok(name) = entry.file_name().to_str() else { continue };
-                if name == "." || name == ".." {
+                if should_stop() {
+                    return DirReadOutcome::Exhausted { raw_seen };
+                }
+                let entry = match res {
+                    Ok(entry) => entry,
+                    Err(_) => return DirReadOutcome::Error { raw_seen },
+                };
+                let raw_name = entry.file_name();
+                if raw_name.to_bytes() == b"." || raw_name.to_bytes() == b".." {
                     continue;
                 }
-                if out.len() >= limit {
-                    truncated = true;
-                    break;
+                if raw_seen >= limit {
+                    return DirReadOutcome::Exhausted { raw_seen };
                 }
+                raw_seen += 1;
+                let Ok(name) = raw_name.to_str() else {
+                    continue;
+                };
                 let mut ft = entry.file_type();
                 if ft == FileType::Unknown {
-                    if let Ok(st) = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-                        ft = FileType::from_raw_mode(st.st_mode as RawMode);
+                    if should_stop() {
+                        return DirReadOutcome::Exhausted { raw_seen };
+                    }
+                    match rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) => {
+                            ft = FileType::from_raw_mode(st.st_mode as RawMode);
+                        }
+                        Err(rustix::io::Errno::NOENT) => continue,
+                        Err(_) => return DirReadOutcome::Error { raw_seen },
                     }
                 }
                 let kind = match ft {
@@ -401,7 +450,10 @@ pub(crate) mod confine {
                 };
                 out.push(WalkEntry { name: name.to_owned(), kind });
             }
-            Some((out, truncated))
+            if should_stop() {
+                return DirReadOutcome::Exhausted { raw_seen };
+            }
+            DirReadOutcome::Ok(BoundedEntries { entries: out, raw_seen })
         }
 
         pub(crate) fn open_child_file_no_symlinks_checked(&self, name: &str) -> ConfinedOpen {
@@ -461,42 +513,77 @@ pub(crate) mod confine {
         }
 
         pub(crate) fn open_child_dir_no_symlinks(&self, name: &str) -> Option<OpenedDir> {
+            match self.open_child_dir_no_symlinks_checked(name) {
+                ConfinedDirOpen::Opened(dir) => Some(dir),
+                ConfinedDirOpen::NotFound | ConfinedDirOpen::Refused | ConfinedDirOpen::Error => {
+                    None
+                }
+            }
+        }
+
+        pub(crate) fn open_child_dir_no_symlinks_checked(&self, name: &str) -> ConfinedDirOpen {
             if !is_single_normal_component(name) {
-                return None;
+                return ConfinedDirOpen::Refused;
             }
             #[cfg(target_os = "linux")]
             {
                 use rustix::fs::{OFlags, ResolveFlags};
-                let fd = open_beneath_raw(
+                let fd = match open_beneath_raw(
                     &self.fd,
                     Path::new(name),
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
                     ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-                )
-                .ok()?;
-                if !fd.metadata().ok()?.is_dir() {
-                    return None;
+                ) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => return ConfinedDirOpen::NotFound,
+                    Err(
+                        rustix::io::Errno::LOOP
+                        | rustix::io::Errno::NOTDIR
+                        | rustix::io::Errno::XDEV,
+                    ) => return ConfinedDirOpen::Refused,
+                    Err(_) => return ConfinedDirOpen::Error,
+                };
+                let Ok(meta) = fd.metadata() else {
+                    return ConfinedDirOpen::Error;
+                };
+                if !meta.is_dir() {
+                    return ConfinedDirOpen::Refused;
                 }
-                let real_path = fd_path_within_linux(&fd, &self.root.canonical)?;
-                Some(OpenedDir { fd, real_path, root: Arc::clone(&self.root) })
+                let Some(real_path) = fd_path_within_linux(&fd, &self.root.canonical) else {
+                    return ConfinedDirOpen::Refused;
+                };
+                ConfinedDirOpen::Opened(OpenedDir { fd, real_path, root: Arc::clone(&self.root) })
             }
             #[cfg(not(target_os = "linux"))]
             {
                 use rustix::fs::{Mode, OFlags};
-                let owned = rustix::fs::openat(
+                let owned = match rustix::fs::openat(
                     &self.fd,
                     name,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
-                )
-                .ok()?;
+                ) {
+                    Ok(owned) => owned,
+                    Err(rustix::io::Errno::NOENT) => return ConfinedDirOpen::NotFound,
+                    Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                        return ConfinedDirOpen::Refused;
+                    }
+                    Err(_) => return ConfinedDirOpen::Error,
+                };
                 let fd = File::from(owned);
-                if !fd.metadata().ok()?.is_dir() {
-                    return None;
+                let Ok(meta) = fd.metadata() else {
+                    return ConfinedDirOpen::Error;
+                };
+                if !meta.is_dir() {
+                    return ConfinedDirOpen::Refused;
                 }
                 let candidate = self.real_path.join(name);
-                let real_path = fd_path_within_non_linux(&fd, &self.root.canonical, &candidate)?;
-                Some(OpenedDir { fd, real_path, root: Arc::clone(&self.root) })
+                let Some(real_path) =
+                    fd_path_within_non_linux(&fd, &self.root.canonical, &candidate)
+                else {
+                    return ConfinedDirOpen::Refused;
+                };
+                ConfinedDirOpen::Opened(OpenedDir { fd, real_path, root: Arc::clone(&self.root) })
             }
         }
 
@@ -688,24 +775,48 @@ pub(crate) mod confine {
     #[cfg(windows)]
     impl OpenedDir {
         pub(super) fn read_entries(&self) -> Option<Vec<WalkEntry>> {
-            self.read_entries_bounded(usize::MAX).map(|(entries, _)| entries)
+            match self.read_entries_bounded(usize::MAX, || false) {
+                DirReadOutcome::Ok(bounded) => Some(bounded.entries),
+                DirReadOutcome::Exhausted { .. } | DirReadOutcome::Error { .. } => None,
+            }
         }
 
-        pub(crate) fn read_entries_bounded(&self, limit: usize) -> Option<(Vec<WalkEntry>, bool)> {
+        pub(crate) fn read_entries_bounded(
+            &self,
+            limit: usize,
+            mut should_stop: impl FnMut() -> bool,
+        ) -> DirReadOutcome {
             use std::os::windows::fs::MetadataExt;
-            let rd = fs::read_dir(&self.real_path).ok()?;
+            if should_stop() {
+                return DirReadOutcome::Exhausted { raw_seen: 0 };
+            }
+            let Ok(rd) = fs::read_dir(&self.real_path) else {
+                return DirReadOutcome::Error { raw_seen: 0 };
+            };
             let mut out = Vec::new();
-            let mut truncated = false;
-            for entry in rd.flatten() {
+            let mut raw_seen: usize = 0;
+            for res in rd {
+                if should_stop() {
+                    return DirReadOutcome::Exhausted { raw_seen };
+                }
+                let entry = match res {
+                    Ok(entry) => entry,
+                    Err(_) => return DirReadOutcome::Error { raw_seen },
+                };
+                if raw_seen >= limit {
+                    return DirReadOutcome::Exhausted { raw_seen };
+                }
+                raw_seen += 1;
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if out.len() >= limit {
-                    truncated = true;
-                    break;
+                if should_stop() {
+                    return DirReadOutcome::Exhausted { raw_seen };
                 }
-                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                    continue;
+                let meta = match fs::symlink_metadata(entry.path()) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return DirReadOutcome::Error { raw_seen },
                 };
                 let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
                     || meta.file_type().is_symlink();
@@ -720,7 +831,10 @@ pub(crate) mod confine {
                 };
                 out.push(WalkEntry { name, kind });
             }
-            Some((out, truncated))
+            if should_stop() {
+                return DirReadOutcome::Exhausted { raw_seen };
+            }
+            DirReadOutcome::Ok(BoundedEntries { entries: out, raw_seen })
         }
 
         pub(crate) fn open_child_file_no_symlinks_checked(&self, name: &str) -> ConfinedOpen {
@@ -750,22 +864,41 @@ pub(crate) mod confine {
         }
 
         pub(crate) fn open_child_dir_no_symlinks(&self, name: &str) -> Option<OpenedDir> {
+            match self.open_child_dir_no_symlinks_checked(name) {
+                ConfinedDirOpen::Opened(dir) => Some(dir),
+                ConfinedDirOpen::NotFound | ConfinedDirOpen::Refused | ConfinedDirOpen::Error => {
+                    None
+                }
+            }
+        }
+
+        pub(crate) fn open_child_dir_no_symlinks_checked(&self, name: &str) -> ConfinedDirOpen {
             use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
             if !is_single_normal_component(name) {
-                return None;
+                return ConfinedDirOpen::Refused;
             }
             let candidate = self.real_path.join(name);
-            let dir = File::options()
+            let dir = match File::options()
                 .read(true)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&candidate)
-                .ok()?;
-            let meta = dir.metadata().ok()?;
+            {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return ConfinedDirOpen::NotFound;
+                }
+                Err(_) => return ConfinedDirOpen::Error,
+            };
+            let Ok(meta) = dir.metadata() else {
+                return ConfinedDirOpen::Error;
+            };
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
-                return None;
+                return ConfinedDirOpen::Refused;
             }
-            let real_path = handle_path_within(&dir, &self.root.canonical)?;
-            Some(OpenedDir { real_path, root: Arc::clone(&self.root) })
+            let Some(real_path) = handle_path_within(&dir, &self.root.canonical) else {
+                return ConfinedDirOpen::Refused;
+            };
+            ConfinedDirOpen::Opened(OpenedDir { real_path, root: Arc::clone(&self.root) })
         }
 
         pub(crate) fn open_index_file(&self, name: &str) -> Option<OpenedFile> {
