@@ -267,12 +267,95 @@ async fn create_manager(
     Ok(text_result(&serde_json::to_string_pretty(&result)?, assign_error.is_some()))
 }
 
+/// Validate `design` and look up its `(slug, title)` in `<target_path>/designs/<slug>`, matching TS `designFor`.
+fn resolve_design(
+    s: &Server,
+    target_project: &str,
+    target_path: &str,
+    provider: &str,
+    raw: Option<&Value>,
+) -> Result<Option<(String, String)>, Failure> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Some(slug) = raw.as_str().filter(|slug| crate::design_preview::slug_ok(slug)) else {
+        return Err(api::bad(
+            "`design` must be a design's slug: the name of its folder under designs/.",
+        ));
+    };
+    if provider != "claude" && provider != "codex" {
+        return Err(api::bad(format!(
+            "{provider} cannot run a Design chat; leave `provider` out or pick another."
+        )));
+    }
+    let missing = || {
+        api::bad(format!(
+            "Project \"{target_project}\" has no design \"{slug}\". Create it first (`ppm design create`), then open its Design chat."
+        ))
+    };
+    let Some(root) = crate::design_crud::store::designs_root(s, target_path, false)
+        .ok()
+        .flatten()
+    else {
+        return Err(missing());
+    };
+    let dir = root.join(slug);
+    let is_dir = crate::design_comments::store::lstat(&dir)
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.is_dir() && !crate::storage::platform_win::is_symlink_or_reparse(&m));
+    if !is_dir {
+        return Err(missing());
+    }
+    let has_file = |name: &str| {
+        crate::design_comments::store::lstat(&dir.join(name))
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.is_file() && !crate::storage::platform_win::is_symlink_or_reparse(&m))
+    };
+    if !has_file(crate::design_crud::manifest::FILE)
+        && !has_file(crate::design_crud::manifest::DEFAULT_ENTRY)
+    {
+        return Err(missing());
+    }
+    let (manifest, _, _) = crate::design_crud::store::load(&dir, slug).map_err(|_| missing())?;
+    Ok(Some((slug.to_owned(), manifest.title)))
+}
+
 pub(super) async fn call(
     s: Server,
     project: String,
     caller: String,
     args: Value,
 ) -> Result<Value, Failure> {
+    call_with_deliver(s, project, caller, args, |s, project, child, delivery, sender, message, perm_mode, model| async move {
+        crate::chat::socket::deliver_collab(
+            s,
+            project,
+            child,
+            &delivery,
+            &sender,
+            message,
+            &perm_mode,
+            model.as_deref(),
+        )
+        .await
+        .map(|_| ())
+    })
+    .await
+}
+
+async fn call_with_deliver<F, Fut>(
+    s: Server,
+    project: String,
+    caller: String,
+    args: Value,
+    deliver: F,
+) -> Result<Value, Failure>
+where
+    F: FnOnce(Server, String, String, String, String, String, String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), Failure>>,
+{
     if args.get("manager").is_some_and(|v| !v.is_boolean()) {
         return Err(api::bad("`manager` must be true or false."));
     }
@@ -299,11 +382,6 @@ pub(super) async fn call(
     if args.get("role").is_some() && args.get("design").is_some() {
         return Err(api::bad("`role` and `design` cannot go together: an agent is an ordinary chat."));
     }
-    if args.get("design").is_some() {
-        return Err(api::bad(
-            "Design session creation is unavailable in this build.",
-        ));
-    }
     if args.get("model").is_some_and(|v| {
         v.as_str()
             .is_none_or(|x| x.trim().is_empty() || x.encode_utf16().count() > 100)
@@ -317,12 +395,14 @@ pub(super) async fn call(
     let child = uuid::Uuid::new_v4().to_string();
     let reserved = child.clone();
     let requested_role = args.get("role").cloned();
-    let (parent,target_project,provider,perm_mode,depth,ask,minutes,role,mut slot)=api::db(s.clone(),move|db|{
+    let requested_design = args.get("design").cloned();
+    let (parent,target_project,provider,perm_mode,depth,ask,minutes,design,role,mut slot)=api::db(s.clone(),move|db|{
         let ai=crate::chat::prepare::config(db)?;
         let parent=super::send::resolve_caller(db,&scope,&caller,&ai)?;
-        let (target_project, _target_path) = resolve_target_project(db, &scope, req_project.as_ref())?;
+        let (target_project, target_path) = resolve_target_project(db, &scope, req_project.as_ref())?;
         let provider=preferred.as_ref().map_or(Some(parent.provider),Value::as_str).unwrap_or("").to_owned();
         if !crate::chat::prepare::available().as_array().unwrap().iter().any(|p|p["id"]==provider){return Err(api::bad("`provider` must be claude, codex or antigravity, and available in this PPM."))}
+        let design = resolve_design(&state, &target_project, &target_path, &provider, requested_design.as_ref())?;
         let role=requested_role.as_ref().map(|v|crate::org::role::Role::parse(db,&target_project,&parent.id,is_assistant,v)).transpose()?;
         let settings=&ai["session_collab"];
         let max=settings["maxDepth"].as_i64().unwrap_or(3);
@@ -349,7 +429,7 @@ pub(super) async fn call(
         if active.len()>=max{return Err(api::bad(format!("{max} AI-created sessions of this project are already running, the most the user allows at once. Wait for one to finish (session_status shows which), or do the work yourself.")))}
         pending.insert(reserved.clone());drop(slots);
         let slot=Reservation{slots:state.spawn_slots.clone(),project:target_project.clone(),id:reserved,handed_off:false};
-        Ok((parent,target_project,provider,perm_mode,depth,ask,settings["waitTimeoutMinutes"].as_u64().unwrap_or(10),role,slot))
+        Ok((parent,target_project,provider,perm_mode,depth,ask,settings["waitTimeoutMinutes"].as_u64().unwrap_or(10),design,role,slot))
     }).await?;
     let inherited = if is_assistant { json!({}) } else { s.chats.collab_status(&project, &parent.original) };
     let model = args["model"].as_str().map(str::trim).or_else(|| {
@@ -360,7 +440,7 @@ pub(super) async fn call(
         }
     });
     let grant = if ask || role.is_some() {
-        let card = if let Some(role) = &role {
+        let mut card = if let Some(role) = &role {
             let asked_by = if is_assistant { "PPM Assistant" } else { &parent.title };
             role.card(&target_project,asked_by,&provider,&perm_mode,task)
         } else if is_assistant {
@@ -368,6 +448,12 @@ pub(super) async fn call(
         } else {
             json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":depth})
         };
+        if let Some((slug, design_title)) = &design {
+            card["design"] = json!({"slug": slug, "title": design_title});
+            if !is_assistant {
+                card["permissionMode"] = json!(perm_mode);
+            }
+        }
         match approvals::ask(&s, &project, &parent.original, card, !is_assistant && role.is_none()).await {
             Ok(a) => !is_assistant && a == "allow_session",
             Err(e) => {
@@ -387,12 +473,16 @@ pub(super) async fn call(
     let mode = perm_mode.clone();
     let codex = provider == "codex";
     let approved_role=role.clone();
+    let design_slug_for_tx = design.as_ref().map(|(slug, _)| slug.clone());
     api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,scope,name])?;
         tx.execute("INSERT INTO session_titles(session_id,title) VALUES(?,?)",params![id,name])?;
         tx.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,?)",params![id,mode])?;
         if codex{tx.execute("INSERT INTO codex_sessions(id) VALUES(?)",[&id])?;}
+        if let Some(slug) = design_slug_for_tx {
+            tx.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?,?)", params![id, slug])?;
+        }
         if !is_assistant {
             if grant{tx.execute("INSERT OR IGNORE INTO collab_create_grants VALUES(?)",[&parent_id])?;}
             super::record_spawn(&tx,&id,&parent_id,&scope)?;
@@ -419,16 +509,16 @@ pub(super) async fn call(
     } else {
         None
     };
-    let message = super::send::envelope(&project, &parent, task);
-    if let Err(e) = crate::chat::socket::deliver_collab(
+    let message = super::send::envelope_for(&project, &parent, task, design.is_some());
+    if let Err(e) = deliver(
         s.clone(),
         target_project.clone(),
         child.clone(),
-        &delivery,
-        &parent.original,
+        delivery.clone(),
+        parent.original.clone(),
         message,
-        &perm_mode,
-        model,
+        perm_mode.clone(),
+        model.map(str::to_owned),
     )
     .await
     {
@@ -436,10 +526,17 @@ pub(super) async fn call(
     }
     slot.handed_off = true;
     let reply = match wait {
-        Some(w) => Some(
-            w.outcome(Duration::from_secs(minutes.saturating_mul(60)))
-                .await,
-        ),
+        Some(w) => {
+            let mut r = w
+                .outcome(Duration::from_secs(minutes.saturating_mul(60)))
+                .await;
+            if design.is_some() && r["replied"] != true && r["reason"] == "turn_ended_without_reply" {
+                if let Some(answer) = s.chats.design_answer_reply(&target_project, &child, &delivery) {
+                    r = answer;
+                }
+            }
+            Some(r)
+        }
         None => None,
     };
     let view = super::status(s.clone(), project.clone(), parent.original.clone(), json!({"session_ids":[child]}),reply.is_some()).await?;
@@ -450,6 +547,9 @@ pub(super) async fn call(
     if is_assistant {
         result["project"] = json!(target_project);
     }
+    if let Some((slug, _)) = &design {
+        result["design"] = json!(slug);
+    }
     if let Some(role)=role {
         result["agent"]=json!({"title":role.title,"icon":role.icon,"department":role.department,"reportsTo":role.reports_to});
     }
@@ -457,4 +557,211 @@ pub(super) async fn call(
         result["reply"] = reply
     }
     Ok(text_result(&serde_json::to_string_pretty(&result)?, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_design_validates_slug_provider_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let server = crate::test_server(&home);
+        let proj_str = proj.to_str().unwrap();
+
+        // None -> Ok(None)
+        assert_eq!(resolve_design(&server, "demo", proj_str, "claude", None).unwrap(), None);
+
+        // Invalid slug -> bad request
+        let bad_slug = resolve_design(&server, "demo", proj_str, "claude", Some(&json!("../escape"))).unwrap_err();
+        assert!(bad_slug.1.contains("design's slug"), "{}", bad_slug.1);
+        let non_str = resolve_design(&server, "demo", proj_str, "claude", Some(&json!(42))).unwrap_err();
+        assert!(non_str.1.contains("design's slug"), "{}", non_str.1);
+
+        // Unsupported provider -> bad request
+        let bad_prov = resolve_design(&server, "demo", proj_str, "antigravity", Some(&json!("landing"))).unwrap_err();
+        assert!(bad_prov.1.contains("cannot run a Design chat"), "{}", bad_prov.1);
+
+        // Missing design -> bad request naming project & slug
+        let missing = resolve_design(&server, "demo", proj_str, "claude", Some(&json!("landing"))).unwrap_err();
+        assert_eq!(
+            missing.1,
+            "Project \"demo\" has no design \"landing\". Create it first (`ppm design create`), then open its Design chat."
+        );
+
+        // Empty design folder without design.json or index.html -> missing
+        let empty_dir = proj.join("designs").join("empty-one");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(resolve_design(&server, "demo", proj_str, "claude", Some(&json!("empty-one"))).is_err());
+
+        // Valid design with design.json -> returns (slug, manifest.title)
+        let landing_dir = proj.join("designs").join("landing");
+        std::fs::create_dir_all(&landing_dir).unwrap();
+        std::fs::write(
+            landing_dir.join("design.json"),
+            r#"{"title":"Landing Hero","kind":"page","entry":"index.html"}"#,
+        )
+        .unwrap();
+        let found = resolve_design(&server, "demo", proj_str, "claude", Some(&json!("landing")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found, ("landing".to_owned(), "Landing Hero".to_owned()));
+
+        // Codex is also allowed for Design chats
+        let found_codex = resolve_design(&server, "demo", proj_str, "codex", Some(&json!("landing")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_codex, ("landing".to_owned(), "Landing Hero".to_owned()));
+
+        // Valid design with index.html only (no design.json) -> falls back to slug/title
+        let html_only = proj.join("designs").join("quick-sketch");
+        std::fs::create_dir_all(&html_only).unwrap();
+        std::fs::write(html_only.join("index.html"), "<h1>Hi</h1>").unwrap();
+        let found2 = resolve_design(&server, "demo", proj_str, "claude", Some(&json!("quick-sketch")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found2.0, "quick-sketch");
+    }
+
+    #[test]
+    fn design_envelope_sets_reply_via_answer_and_header() {
+        let sender = super::super::send::Session {
+            original: "caller-1".into(),
+            id: "caller-1".into(),
+            title: "Main chat".into(),
+            provider: "claude",
+            mode: "acceptEdits".into(),
+            project: "demo".into(),
+            project_path: "/tmp/demo".into(),
+            mode_source: "session",
+            design: false,
+        };
+        let env = super::super::send::envelope_for("demo", &sender, "Draw the login page", true);
+        assert!(env.contains("Answer in your reply to this message; PPM passes that answer back to that session."), "{env}");
+        assert!(env.contains("\"replyVia\":\"answer\""), "{env}");
+        let ordinary = super::super::send::envelope_for("demo", &sender, "Check tests", false);
+        assert!(ordinary.contains("Reply with send_to_session if a reply is needed."), "{ordinary}");
+        assert!(!ordinary.contains("replyVia"), "{ordinary}");
+    }
+
+    #[tokio::test]
+    async fn create_session_design_rejects_bad_combos_and_persists_session_designs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(proj.join("designs").join("hero")).unwrap();
+        std::fs::write(
+            proj.join("designs").join("hero").join("design.json"),
+            r#"{"title":"Hero Page","kind":"page","entry":"index.html"}"#,
+        )
+        .unwrap();
+        std::fs::write(proj.join("designs").join("hero").join("index.html"), "<main>Hero</main>").unwrap();
+
+        let server = crate::test_server(&home);
+        let caller_id = "11111111-1111-4111-8111-111111111111";
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Parent','2026-12-01T00:00:00.000Z')",
+                [caller_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO chat_permission_modes(id,mode) VALUES(?,'acceptEdits')",
+                [caller_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)",
+                [json!({"session_collab": {"askBeforeCreate": false}}).to_string()],
+            )
+            .unwrap();
+        }
+
+        // 1. role + design -> refused
+        let err = call(
+            server.clone(),
+            "demo".into(),
+            caller_id.into(),
+            json!({"title":"Bad","task":"do","design":"hero","role":{"title":"Designer"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.1.contains("`role` and `design` cannot go together"), "{}", err.1);
+
+        // 2. manager + design -> refused
+        let err = call(
+            server.clone(),
+            "__assistant__".into(),
+            caller_id.into(),
+            json!({"manager":true,"design":"hero","project":"demo"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.1.contains("`design` and `manager` cannot go together"), "{}", err.1);
+
+        // 3. missing design -> refused, no session_designs written
+        let err = call(
+            server.clone(),
+            "demo".into(),
+            caller_id.into(),
+            json!({"title":"Sketch","task":"draw","design":"nope"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.1.contains("has no design \"nope\""), "{}", err.1);
+
+        // 4. valid design -> creates chat_sessions + session_designs(id, 'hero'), sends replyVia=answer envelope, returns design slug!
+        let delivered_body = Arc::new(Mutex::new(None::<String>));
+        let capture = delivered_body.clone();
+        let out = call_with_deliver(
+            server.clone(),
+            "demo".into(),
+            caller_id.into(),
+            json!({"title":"Hero sketch","task":"draw a hero section","design":"hero"}),
+            move |_s, _proj, _child, _delivery, _sender, body, _mode, _model| {
+                *capture.lock().unwrap() = Some(body);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["isError"], false, "{out}");
+        let body: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["design"], "hero");
+        let sent_envelope = delivered_body.lock().unwrap().clone().expect("delivered");
+        assert!(sent_envelope.contains("\"replyVia\":\"answer\""), "{sent_envelope}");
+        let child_id = body["sessionId"].as_str().unwrap();
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let slug: String = db
+                .query_row("SELECT design_slug FROM session_designs WHERE session_id=?", [child_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(slug, "hero");
+            let mode: String = db
+                .query_row("SELECT mode FROM chat_permission_modes WHERE id=?", [child_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "acceptEdits");
+        }
+        // Verify open_for_delivery STILL refuses the Design chat (ordinary-only policy preserved).
+        let ordinary_err = crate::chat::socket::open_for_delivery(
+            server.clone(),
+            "demo".into(),
+            child_id.to_owned(),
+        )
+        .await
+        .err()
+        .expect("open_for_delivery must reject design chats");
+        assert_eq!(ordinary_err.1, "No ordinary project chat for this task");
+    }
 }
