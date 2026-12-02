@@ -129,10 +129,13 @@ impl ChatControl for Control {
     fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String> {
         let approved = answer["approved"] == true;
         let canonical = self.0.chats.canonical_of(session_id);
-        if self.0.assistant_approvals.settle(session_id, request_id, approved)
-            || (canonical != session_id && self.0.assistant_approvals.settle(&canonical, request_id, approved))
+        if self.0.assistant_approvals.settle_from_server(session_id, request_id, approved, by)
+            || (canonical != session_id && self.0.assistant_approvals.settle_from_server(&canonical, request_id, approved, by))
         {
             return Some("answered".into());
+        }
+        if self.0.assistant_approvals.has(request_id) {
+            return Some("stale".into());
         }
         self.0.chats.answer_approval(&self.0, session_id, request_id, answer, by)
     }

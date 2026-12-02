@@ -256,10 +256,12 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
         }
-        Some("tools/call") if matches!(p["name"].as_str(),Some("schedules_list"|"schedule_get"|"schedule_save"|"schedule_delete"|"schedule_run_now"))=>{
+        Some("tools/call") if matches!(p["name"].as_str(),Some("schedules_list"|"schedule_get"|"schedule_save"|"schedule_delete"|"schedule_run_now"|"schedule_propose_script"))=>{
             // Reads answer at once; every write is held open until the user answers its card (or Full mode answers it).
-            match super::schedule_tools::call(&s,&caller,p["name"].as_str().unwrap_or_default(),p["arguments"].clone()).await{
-                Ok(value)=>text_result(&bounded_json(value,Some("schedules")),false),
+            let name = p["name"].as_str().unwrap_or_default();
+            let list_key = match name { "schedules_list" => Some("schedules"), "schedule_get" => Some("runs"), _ => None };
+            match super::schedule_tools::call(&s,&caller,name,p["arguments"].clone(),clean_before_call).await{
+                Ok(value)=>text_result(&bounded_json(value,list_key),false),
                 Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
