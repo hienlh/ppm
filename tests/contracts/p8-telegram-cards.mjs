@@ -110,8 +110,17 @@ function tgClient(side) {
       method: "POST",
       body: JSON.stringify({ file_id, file_path, bytes_b64: Buffer.from(bytes).toString("base64") }),
     }).then((r) => r.json());
-  const waitCall = (fromIdx, pred, label, ms = 20_000) =>
-    waitFor(async () => (await outgoing()).slice(fromIdx).find(pred), `${side} tg ${label}`, ms);
+  const waitCall = async (fromIdx, pred, label, ms = 20_000) => {
+    try {
+      return await waitFor(async () => (await outgoing()).slice(fromIdx).find(pred), `${side} tg ${label}`, ms);
+    } catch (e) {
+      const seen = (await outgoing()).slice(fromIdx);
+      const reqTail = (await requests()).slice(-8);
+      const logFile = side === "ts" ? "/scratch/reference.log" : "/scratch/rust.log";
+      const logTail = existsSync(logFile) ? readFileSync(logFile, "utf8").slice(-2500) : "";
+      throw new Error(`${e.message}; calls=${JSON.stringify(seen)}; reqTail=${JSON.stringify(reqTail)}; log=${logTail}`);
+    }
+  };
   return { requests, outgoing, push, press, addFile, waitCall };
 }
 
@@ -341,14 +350,22 @@ async function runSide(side) {
           {
             question: "Pick a release label?",
             header: "Label",
-            options: [{ label: "OptA", description: "First" }],
+            options: [
+              { label: "OptA", description: "First" },
+              { label: "OptB", description: "Second" },
+            ],
             multiSelect: false,
           },
         ],
       },
     })}`,
   );
-  const qReq = await asstWs.waitFrame(fBeforeQ, (f) => f.type === "approval_request" && f.isQuestion, "asst question card");
+  const qReq = await asstWs.waitFrame(
+    fBeforeQ,
+    (f) => f.type === "approval_request" && Array.isArray(f.questions) && f.questions.length > 0,
+    "asst question card",
+  );
+  const fAfterQReq = asstWs.frames.length;
   // Wait for Telegram to receive the question card; compute its message_id from peer's sendMessage sequence.
   await tg.waitCall(
     tgBeforeQ,
@@ -391,8 +408,8 @@ async function runSide(side) {
     (c) => c.method === "sendMessage" && typeof c.body?.text === "string" && c.body.text.includes("Answer sent"),
     "voice answer confirmation",
   );
-  const qResolved = await asstWs.waitFrame(fBeforeQ, (f) => f.type === "approval_resolved" && f.requestId === qReq.requestId, "question resolved by voice");
-  await asstWs.waitFrame(fBeforeQ, (f) => f.type === "done", "asst done after voice answer");
+  const qResolved = await asstWs.waitFrame(fAfterQReq, (f) => f.type === "approval_resolved" && f.requestId === qReq.requestId, "question resolved by voice");
+  await asstWs.waitFrame(fAfterQReq, (f) => f.type === "done", "asst done after voice answer");
   await Bun.sleep(300);
   const asstNtfyCount = ntfy[side].received.slice(ntfyBeforeAsstQ).filter((n) => JSON.stringify(n).includes(asstId)).length;
   asstWs.close();
