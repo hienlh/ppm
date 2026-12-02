@@ -594,15 +594,29 @@ async fn build_host() -> Value {
 /// Cached for 60 s; `?refresh=true` rebuilds, but at most once in 5 s.
 async fn host(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let refresh = q.get("refresh").is_some_and(|v| v == "true");
+    ok(cached_host_info(refresh).await)
+}
+
+async fn cached_host_info(refresh: bool) -> Value {
     let mut cache = host_cache().lock().await;
     if let Some(c) = cache.as_ref() {
         if (!refresh && c.expires > Instant::now()) || (refresh && c.built.elapsed() < Duration::from_secs(5)) {
-            return ok(c.info.clone());
+            return c.info.clone();
         }
     }
     let info = build_host().await;
     *cache = Some(HostCache { info: info.clone(), expires: Instant::now() + Duration::from_secs(60), built: Instant::now() });
-    ok(info)
+    info
+}
+
+/// The host's mounted drives (`name`, `path`, `kind`), sharing the 60 s host-info cache.
+pub(crate) async fn host_drives() -> Vec<Value> {
+    cached_host_info(false)
+        .await
+        .get("drives")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 // ---- an app's icon

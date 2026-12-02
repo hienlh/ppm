@@ -68,6 +68,50 @@ pub fn redact_log_text(text: &str) -> String {
     UUID.replace_all(&out, |c: &Captures| c[1].to_string()).into_owned()
 }
 
+fn escape_js_regex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '.' | '*' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Redacts secrets, home paths, emails, chat UUIDs, AND registered project names (`>= 3` trimmed
+/// UTF-16 chars, longest-first, ASCII word/hyphen boundaries, case-insensitive) — exact match to
+/// TS `redactLogText(text, { home: true, email: true, chats: true, projects })`.
+pub(crate) fn redact_log_text_with_projects(text: &str, projects: &[String]) -> String {
+    let out = redact_log_text(text);
+    let mut escaped: Vec<String> = projects
+        .iter()
+        .filter(|n| n.trim().encode_utf16().count() >= 3)
+        .map(|n| escape_js_regex(n))
+        .collect();
+    if escaped.is_empty() {
+        return out;
+    }
+    escaped.sort_by(|a, b| b.encode_utf16().count().cmp(&a.encode_utf16().count()));
+    let pattern = format!(r"(?<![\w-])(?:{})(?![\w-])", escaped.join("|"));
+    let flags = regress::Flags { icase: true, ..Default::default() };
+    let Ok(re) = regress::Regex::with_flags(&pattern, flags) else {
+        return out;
+    };
+    let mut replaced = String::with_capacity(out.len());
+    let mut last = 0usize;
+    for m in re.find_iter(&out) {
+        replaced.push_str(&out[last..m.start()]);
+        replaced.push_str("<project>");
+        last = m.end();
+    }
+    if last == 0 {
+        return out;
+    }
+    replaced.push_str(&out[last..]);
+    replaced
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +128,14 @@ mod tests {
         assert_eq!(redact_log_text("opened /home/dev/x and C:\\Users\\dev\\y by a@b.co"), "opened ~/x and ~\\y by <email>");
         assert_eq!(redact_log_text("chat 53952680-0b07-4a1c-8d3e-111111111111"), "chat 53952680");
         assert_eq!(redact_log_text("https://ab-cd.trycloudflare.com/x"), "https://<tunnel>.trycloudflare.com/x");
+    }
+
+    #[test]
+    fn project_names_redacted_longest_first_with_word_and_hyphen_boundaries() {
+        let projects = vec!["ab".into(), "app".into(), "my-app".into(), "foo.bar".into()];
+        assert_eq!(
+            redact_log_text_with_projects("opened /home/dev/my-app and app and ab and xapp and my-app-2 and FOO.BAR", &projects),
+            "opened ~/<project> and <project> and ab and xapp and my-app-2 and <project>"
+        );
     }
 }

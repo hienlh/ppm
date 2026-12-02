@@ -89,6 +89,7 @@ fn app(s: &Server) -> Router {
         .merge(crate::chat::prepare::routes())
         .merge(crate::files::routes())
         .merge(crate::assistant::routes())
+        .merge(crate::network::routes())
         .merge(crate::schedules::routes())
         .merge(crate::git::routes())
         .merge(crate::database::audit_retention::routes())

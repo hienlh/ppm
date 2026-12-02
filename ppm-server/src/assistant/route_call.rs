@@ -85,6 +85,22 @@ pub(crate) fn is_project_list_path(path: &str) -> bool {
     seg.len() == 4 || (seg.len() == 5 && seg[4] == "color")
 }
 
+/// The exact tunnel and Tailscale status routes the tunnel family may reach: never named-tunnel
+/// login/setup/disable, never Tailscale enable/disable/login, never frame-ancestors, never
+/// share-host/cloud/preview.
+pub(crate) fn is_tunnel_family_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/tunnels"
+            | "/api/tunnels/transports"
+            | "/api/tunnels/:pid"
+            | "/api/tunnel"
+            | "/api/tunnel/enabled"
+            | "/api/tunnel/named/status"
+            | "/api/tailscale/state"
+    )
+}
+
 /// Why `rule` is not one this caller can enforce exactly as written, or None.
 pub(crate) fn rule_problem(rule: &Rule) -> Option<String> {
     if !METHODS.contains(&rule.method) {
@@ -99,8 +115,11 @@ pub(crate) fn rule_problem(rule: &Rule) -> Option<String> {
     }
     // Stricter than the reference, which only fences the routers it mounts: here the router also holds the file and
     // filesystem routes, so a family may name nothing but its own prefixes.
-    if !["projects", "project", "schedules"].contains(&seg[1]) {
+    if !["projects", "project", "schedules", "tunnels", "tunnel", "tailscale"].contains(&seg[1]) {
         return Some(format!("no tool family reaches /api/{}", seg[1]));
+    }
+    if ["tunnels", "tunnel", "tailscale"].contains(&seg[1]) && !is_tunnel_family_path(rule.path) {
+        return Some("a tunnel route may only reach port-forward and link status/toggle routes".into());
     }
     if seg[1] == "project" && seg.get(2) != Some(&":project") {
         return Some("a project route names its project with :project".into());
@@ -364,6 +383,11 @@ mod tests {
             ("GET", "/api/project/:project/files/read"), ("GET", "/api/project/app/git/status"), ("GET", "/api/project/:project/chat/sessions"), ("GET", "/api/project/:project/chat/sessions/running"),
             ("GET", "/api/project/:project/chat/sessions/:id/messages"), ("GET", "/api/project/:project/git"), ("GET", "/api/fs/:x"), ("GET", "/api/projects/:name/../x"), ("TRACE", "/api/projects"),
             ("GET", "api/projects"),
+            // Tunnel boundary: only the 7 port-forward and link status/toggle routes may be ruled in.
+            ("POST", "/api/tunnels/frame-ancestors"), ("POST", "/api/tunnel/start"), ("POST", "/api/tunnel/stop"),
+            ("POST", "/api/tunnel/named/setup"), ("POST", "/api/tunnel/named/login"), ("POST", "/api/tunnel/named/disable"),
+            ("POST", "/api/tailscale/enable"), ("POST", "/api/tailscale/disable"), ("POST", "/api/tailscale/login"),
+            ("GET", "/api/share-host"), ("GET", "/api/cloud/status"), ("GET", "/api/preview/sessions"),
         ] {
             assert!(rule_problem(&allow(m, p)).is_some(), "{m} {p}");
         }
@@ -372,6 +396,8 @@ mod tests {
         for (m, p) in [
             ("GET", "/api/projects"), ("PATCH", "/api/projects/:name/color"), ("GET", "/api/project/:project/git/status"), ("GET", "/api/project/:project/tags"),
             ("POST", "/api/project/:project/chat/sessions/:id/pin"), ("GET", "/api/project/:project/chat/sessions/:id/file-changes/diff"), ("GET", "/api/schedules"), ("PATCH", "/api/schedules/:id"),
+            ("GET", "/api/tunnels"), ("GET", "/api/tunnels/transports"), ("POST", "/api/tunnels"), ("DELETE", "/api/tunnels/:pid"),
+            ("GET", "/api/tunnel"), ("POST", "/api/tunnel/enabled"), ("GET", "/api/tunnel/named/status"), ("GET", "/api/tailscale/state"),
         ] {
             assert_eq!(rule_problem(&allow(m, p)), None, "{m} {p}");
         }

@@ -29,6 +29,10 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.extend(git);
     let schedules: Vec<Value> = serde_json::from_str(include_str!("schedule-tools.json")).expect("schedule tool definitions");
     tools.extend(schedules);
+    let tunnels: Vec<Value> = serde_json::from_str(include_str!("tunnel-tools.json")).expect("tunnel tool definitions");
+    tools.extend(tunnels);
+    let system: Vec<Value> = serde_json::from_str(include_str!("system-tools.json")).expect("system tool definitions");
+    tools.extend(system);
     let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
     tools.extend(projects);
     let managers: Vec<Value> = serde_json::from_str(include_str!("manager-tools.json")).expect("manager tool definitions");
@@ -156,6 +160,19 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Ok(value) => text_result(&bounded_json(value, None), false),
                 Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
                 Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::tunnel_tools::TOOLS.contains(&n)) => {
+            match super::tunnel_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
+                Ok((value, list_key)) => text_result(&bounded_json(value, list_key), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::system_tools::TOOLS.contains(&n)) => {
+            match super::system_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), &p["arguments"]).await {
+                Ok(text) => text_result(&text, false),
+                Err(error) => text_result(&error, true),
             }
         }
         Some("tools/call") if p["name"].as_str().is_some_and(|n|super::notebook_tools::TOOLS.contains(&n))=>{

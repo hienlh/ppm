@@ -141,7 +141,17 @@ pub struct Server {
     pub(crate) instance_id: String,
     pub(crate) port: u16,
 }
+static PROCESS_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub(crate) fn process_uptime_secs() -> f64 {
+    PROCESS_STARTED
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+}
+
 fn main() -> storage::Result<()> {
+    let _ = PROCESS_STARTED.set(std::time::Instant::now());
     if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
         return memory::status::worker();
     }
