@@ -368,6 +368,10 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
             moved => Err(conflict(moved)),
         };
     }
+    if outcome == "answered_elsewhere" {
+        // The provider took another caller's decision and its card is stored: this answer never ran.
+        return Err(conflict(Transition { ok: false, card: cards.get(id).await }));
+    }
     if outcome == "busy" {
         // Another caller's answer is currently queued or being written to the provider.
         // Never mark the DB card stale/resolved: the in-flight winner may still fail.

@@ -469,10 +469,26 @@ impl ApprovalCards {
 
     /// Answers the chat the card waits on, awaiting provider acknowledgement:
     /// - `Answered`: drops button codes and ends the armed prompt with `answered_why` (`ApprovalResolved` closes the card).
-    /// - `Stale`: drops button codes and closes the card with "No longer waiting.".
+    /// - `Stale` (also `answered_elsewhere`: another answer was taken first): drops button codes and closes the card with
+    ///   "No longer waiting.".
     /// - `Busy`: another caller's answer is already in flight; keeps button codes and the card open.
     /// - `Failed`: keeps button codes and the card open so the user is told delivery failed and can retry.
+    ///
+    /// The whole answer, from marking the card `answering` to clearing it, runs in a task of its own that this only
+    /// awaits: a press or typed answer dropped mid-way (its update handler cancelled) leaves no card busy for good.
     async fn answer(&self, card: &Card, answer: &Value, answered_why: WaitEnded) -> AnswerOutcome {
+        let (this, owned, answer) = (self.clone(), card.clone(), answer.clone());
+        match tokio::spawn(async move { this.answer_owned(&owned, &answer, answered_why).await }).await {
+            Ok(outcome) => outcome,
+            // Only a panic or a runtime shutting down ends that task early: tell the user it did not go through.
+            Err(_) => {
+                card.lock().unwrap().answering = false;
+                AnswerOutcome::Failed
+            }
+        }
+    }
+
+    async fn answer_owned(&self, card: &Card, answer: &Value, answered_why: WaitEnded) -> AnswerOutcome {
         let (chat, request, session, group) = {
             let mut s = card.lock().unwrap();
             if s.done {
@@ -822,6 +838,8 @@ mod tests {
     struct Control {
         answered: Mutex<Vec<(String, String, Value, String)>>,
         result: Mutex<Option<String>>,
+        /// When set, each answer waits for a permit before it returns.
+        gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     }
     impl ChatControl for Control {
         fn send_user_message(&self, _: SendRequest) -> BoxFut<Result<Delivery, String>> {
@@ -836,7 +854,13 @@ mod tests {
         fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> BoxFut<Option<String>> {
             self.answered.lock().unwrap().push((session_id.into(), request_id.into(), answer.clone(), by.into()));
             let out = self.result.lock().unwrap().clone();
-            Box::pin(async move { out })
+            let gate = self.gate.lock().unwrap().clone();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                out
+            })
         }
     }
 
@@ -955,6 +979,36 @@ mod tests {
         assert!(edit["text"].as_str().unwrap().ends_with("\n\n✅ <i>Allowed here.</i>"), "{edit}");
         assert!(edit.get("reply_markup").is_none(), "an edit without a keyboard takes the buttons away");
         assert!(!r.cards.is_showing("5", "r1"));
+    }
+
+    /// Hold 10: a press whose handler is dropped while the chat is still answering does not leave the card busy: the
+    /// answer finishes on its own, and the next press reaches the chat.
+    #[tokio::test]
+    async fn a_press_dropped_mid_answer_leaves_the_card_answerable() {
+        let r = rig();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *r.control.gate.lock().unwrap() = Some(gate.clone());
+        *r.control.result.lock().unwrap() = Some("failed".into());
+        r.cards.shown("5", "s1", &bash("r1", "git status"));
+        r.settle().await;
+        let allow = Rig::code(&r.sent_buttons(0), "Allow");
+        // The press reaches the chat, then its handler goes away while the chat has not answered yet.
+        assert!(tokio::time::timeout(Duration::from_millis(50), r.press(&allow)).await.is_err());
+        assert_eq!(r.answered().len(), 1);
+        assert_eq!(r.press(&allow).await, "Already sending an answer for this request.", "still answering");
+        // The chat answers the dropped press (delivery failed); the card is answerable again, and the retry goes through.
+        *r.control.result.lock().unwrap() = Some("answered".into());
+        gate.add_permits(1000);
+        let mut reply = String::new();
+        for _ in 0..200 {
+            reply = r.press(&allow).await;
+            if reply != "Already sending an answer for this request." {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(reply, "Allowed.");
+        assert_eq!(r.answered().len(), 2);
     }
 
     #[tokio::test]

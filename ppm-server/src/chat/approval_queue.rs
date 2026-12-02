@@ -64,6 +64,8 @@ pub(super) struct Cards {
 struct PersistEntry {
     nudge: Arc<Notify>,
     written: watch::Receiver<bool>,
+    /// The decision the provider took (`socket::decision_key`), so a caller can tell its own from another's.
+    decision: Value,
 }
 
 /// The writer's side of a pending durable write (`Cards::hold_persist`).
@@ -247,16 +249,17 @@ impl Cards {
     /// Records that the provider took a decision for `id` whose card is still to be written, before anything is
     /// written: from here every claim on `id` is busy (no second provider write) and the returned writer is the
     /// only one that writes it.
-    pub(super) fn hold_persist(&mut self, id: &str) -> PersistWriter {
+    pub(super) fn hold_persist(&mut self, id: &str, decision: Value) -> PersistWriter {
         let nudge = Arc::new(Notify::new());
         let (tx, rx) = watch::channel(false);
-        self.persists.insert(id.to_owned(), PersistEntry { nudge: nudge.clone(), written: rx });
+        self.persists.insert(id.to_owned(), PersistEntry { nudge: nudge.clone(), written: rx, decision });
         PersistWriter { nudge, written: tx }
     }
 
-    /// A pending durable write's nudge and its outcome, for a caller that wants it written now; nothing is held.
-    pub(super) fn persist_watch(&self, id: &str) -> Option<(Arc<Notify>, watch::Receiver<bool>)> {
-        self.persists.get(id).map(|e| (e.nudge.clone(), e.written.clone()))
+    /// A pending durable write's nudge, its outcome and the decision it stores, for a caller that wants it written
+    /// now; nothing is held.
+    pub(super) fn persist_watch(&self, id: &str) -> Option<(Arc<Notify>, watch::Receiver<bool>, Value)> {
+        self.persists.get(id).map(|e| (e.nudge.clone(), e.written.clone(), e.decision.clone()))
     }
 
     /// The writer is done with `id`: stored, or given up.

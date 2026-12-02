@@ -710,15 +710,26 @@ impl Chats {
         if handle.is_deleted() {
             return "stale".into();
         }
+        let approved = answer["approved"] == true;
+        let remember = answer["remember"] == true;
+        let person = super::remembered_approvals::is_person_origin(by);
+        let allow_remember = remember && person;
         // The provider already decided this request and only its card's write is left. Its writer owns that write: this
         // call only asks it to try now and watches for the result, holding nothing, so dropping it leaves nothing behind.
-        // The card then shows the provider's decision, whatever this caller asked.
+        // Once stored, the card shows the provider's decision: `answered` only when that is this caller's decision too,
+        // `answered_elsewhere` when another caller's decision went in (the request no longer waits for this one).
         let pending = handle.cards.lock().unwrap().persist_watch(request_id);
-        if let Some((nudge, mut written)) = pending {
+        if let Some((nudge, mut written, taken)) = pending {
             nudge.notify_one();
             let wait = handle.ack_timeout.min(PERSIST_NUDGE_WAIT);
             let stored = matches!(tokio::time::timeout(wait, written.wait_for(|w| *w)).await, Ok(Ok(_)));
-            return if stored { "answered" } else { "busy" }.into();
+            let mine = taken == decision_key(approved, allow_remember, answer.get("answers"), answer.get("answersById"));
+            return match (stored, mine) {
+                (false, _) => "busy",
+                (true, true) => "answered",
+                (true, false) => "answered_elsewhere",
+            }
+            .into();
         }
         let token = {
             let state = handle.state.lock().unwrap();
@@ -728,10 +739,6 @@ impl Chats {
                 ClaimOutcome::Missing => return "stale".into(),
             }
         };
-        let approved = answer["approved"] == true;
-        let remember = answer["remember"] == true;
-        let person = super::remembered_approvals::is_person_origin(by);
-        let allow_remember = remember && person;
         static NEXT_ACK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let ack_id = NEXT_ACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -1166,22 +1173,74 @@ impl RememberAnswer {
     }
 }
 
-/// A decision the provider took, already handed to its writer (`accept_provider_answer`). Settling it only finishes
-/// the live card and acks: dropping it at any point loses nothing durable.
-#[must_use = "settle it, so the live card goes and the caller hears"]
+/// What a decision is, compared between the provider's write and a later caller's (`Cards::persist_watch`): the same
+/// fields a caller's answer and the actor's command carry.
+fn decision_key(approved: bool, remember: bool, answers: Option<&Value>, answers_by_id: Option<&Value>) -> Value {
+    let some = |v: Option<&Value>| v.filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
+    json!({"approved": approved, "remember": remember, "answers": some(answers), "answersById": some(answers_by_id)})
+}
+
+/// The decision an `approval_response` command carries (`answer_provider_card` builds it from the caller's answer).
+fn decision_of_command(cmd: &Value) -> Value {
+    let answers = cmd.get("answers").filter(|v| !v.is_null()).or_else(|| cmd.get("data"));
+    decision_key(cmd["approved"] == true, cmd["_allowRemember"] == true, answers, cmd.get("answersById"))
+}
+
+/// Ends a live card: the queue, the claim, the `approval_resolved` publish and the next card shown. Owned, so the
+/// decision's writer runs it whether or not the actor that took the decision is still there.
+type FinishLiveCard = Box<dyn FnOnce(&str) + Send>;
+
+/// Everything ending a chat's live card needs, owned (`Turn::finish_provider_card` and the decision writer both use it).
+#[derive(Clone)]
+struct LiveCard {
+    server: Server,
+    project: String,
+    chat: String,
+    provider: Provider,
+    state: Arc<Mutex<Value>>,
+    cards: Arc<Mutex<Cards>>,
+    events: broadcast::Sender<Value>,
+    preview: Arc<Mutex<Preview>>,
+}
+
+impl LiveCard {
+    fn finish(&self, id: &str, resolved: Option<ResolvedCard>) {
+        let ticket = self.server.unread_order.reserve();
+        let promoted = {
+            let mut state = self.state.lock().unwrap();
+            self.cards.lock().unwrap().finish(&mut state, &self.events, id, resolved)
+        };
+        if let Some(card) = promoted {
+            let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.chat.clone());
+            crate::notifications::chat_notify::on_approval_shown_with_ticket(
+                self.server.clone(),
+                self.project.clone(),
+                session_id,
+                self.provider.as_str().to_owned(),
+                card,
+                self.state.clone(),
+                ticket,
+            );
+        }
+        self.server.chats.restart_if_idle(&self.server, &self.project, &self.chat);
+    }
+}
+
+/// A decision the provider took, already handed to its writer (`accept_provider_answer`), which owns everything that
+/// follows: the answer remembered, the card stored, the live card ended and the ack. Settling only waits for the live
+/// card to be gone, so the actor moves on in order; dropping it at any point changes nothing.
+#[must_use = "settle it, so the actor moves on only once the live card is gone"]
 struct AcceptedAnswer {
-    id: String,
-    /// The writer's first try is in (stored or refused).
-    first: tokio::sync::oneshot::Receiver<()>,
-    /// The live card is finished; dropped unsent, the writer acks without waiting for it.
-    finished: tokio::sync::oneshot::Sender<()>,
+    /// The writer ended the live card (after its first try at the card write, stored or refused).
+    finished: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// Hands a decision the provider just took to its one writer, with no await: call it as the very next statement after
-/// the provider write succeeds. The write is registered before it is tried (every claim meanwhile is busy, so no
-/// caller can mark the card stale or reach the provider again), and the spawned writer, which nothing a caller or the
-/// actor holds can cancel, remembers the answer (`remember`), stores the mirrored card and acks, in that order, whether
-/// or not anyone settles the returned `AcceptedAnswer`.
+/// the provider write succeeds. The write is registered with its `decision` before it is tried (every claim meanwhile
+/// is busy, so no caller can mark the card stale or reach the provider again), and the spawned writer, which nothing a
+/// caller or the actor holds can cancel, remembers the answer (`remember`), tries the mirrored card, ends the live card
+/// (`finish`, exactly once), and acks once the card is stored, in that order, whether or not anyone settles the
+/// returned `AcceptedAnswer`.
 #[allow(clippy::too_many_arguments)]
 fn accept_provider_answer(
     server: &Server,
@@ -1190,12 +1249,13 @@ fn accept_provider_answer(
     id: &str,
     approved: bool,
     by: Option<String>,
+    decision: Value,
     remember: Option<RememberAnswer>,
     ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+    finish: FinishLiveCard,
 ) -> AcceptedAnswer {
-    let writer = cards.lock().unwrap().hold_persist(id);
-    let (first_tx, first) = tokio::sync::oneshot::channel();
-    let (finished, finished_rx) = tokio::sync::oneshot::channel();
+    let writer = cards.lock().unwrap().hold_persist(id, decision);
+    let (finished_tx, finished) = tokio::sync::oneshot::channel();
     tokio::spawn(write_answered_card(
         server.clone(),
         cards.clone(),
@@ -1206,21 +1266,18 @@ fn accept_provider_answer(
         remember,
         writer,
         ack,
-        first_tx,
-        finished_rx,
+        finish,
+        finished_tx,
     ));
-    AcceptedAnswer { id: id.to_owned(), first, finished }
+    AcceptedAnswer { finished }
 }
 
 impl AcceptedAnswer {
-    /// What follows the handoff (`Turn::finish_handed_off`): once the writer's first try is in, `finish` (the live
-    /// card and its claim go), then the writer is told, and it acks once the card is stored. A write the database
-    /// refuses does not undo the provider's decision: the live card goes as usual. Dropped anywhere, the writer acks
-    /// regardless: the ack is never in the actor's hands.
-    async fn settle(self, finish: impl FnOnce(&str)) {
-        let _ = self.first.await;
-        finish(&self.id);
-        let _ = self.finished.send(());
+    /// What follows the handoff (`Turn::finish_handed_off`): waits for the writer to end the live card, so the actor
+    /// reads its next command only once the card and its claim are gone. Nothing is done here: dropped anywhere, the
+    /// writer still ends the card and acks.
+    async fn settle(self) {
+        let _ = self.finished.await;
     }
 }
 
@@ -1247,17 +1304,10 @@ async fn writer_step(id: &str) {
     let _ = id;
 }
 
-/// A turn's `AcceptedAnswer` with the live card's resolution (`Turn::hand_off_answer`).
-struct HandedOff {
-    accepted: AcceptedAnswer,
-    resolved: ResolvedCard,
-}
-
-/// The one writer of a decision's mirrored card (`accept_provider_answer`): it first remembers the answer, then writes
-/// the card until it is stored or an hour has passed, trying again at once when a caller nudges it. It owns the ack:
-/// sent once the card is stored and the actor has finished the live card (or gone away). `first` hears how the first try went, with the ack
-/// when it stored the card (the actor finishes the live card before acking); if nobody is there to hear it, or the first
-/// try was refused, this acks itself once the card is stored.
+/// The one owner of everything after a provider took a decision (`accept_provider_answer`): it first remembers the
+/// answer, then writes the mirrored card until it is stored or an hour has passed, trying again at once when a caller
+/// nudges it. After the first try, stored or refused, it ends the live card (`finish`) and tells `finished`; it acks
+/// once the card is stored. A refused write does not undo the provider's decision: the live card goes as usual.
 #[allow(clippy::too_many_arguments)]
 async fn write_answered_card(
     server: Server,
@@ -1269,8 +1319,8 @@ async fn write_answered_card(
     remember: Option<RememberAnswer>,
     writer: PersistWriter,
     ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
-    first: tokio::sync::oneshot::Sender<()>,
-    finished: tokio::sync::oneshot::Receiver<()>,
+    finish: FinishLiveCard,
+    finished: tokio::sync::oneshot::Sender<()>,
 ) {
     // Remembered before anything acks, as the reference does before it answers the caller.
     writer_step(&id).await;
@@ -1279,26 +1329,28 @@ async fn write_answered_card(
     }
     let started = std::time::Instant::now();
     let mut wait = std::time::Duration::from_millis(50);
-    let mut first = Some(first);
+    // Ends the live card once, after the first try: no await between the end and the actor hearing of it.
+    let mut live = Some((finish, finished));
+    let mut end_live = |id: &str| {
+        if let Some((finish, finished)) = live.take() {
+            finish(id);
+            let _ = finished.send(());
+        }
+    };
     loop {
         writer_step(&id).await;
         match persist_answered_card(&server, &session_ids, &id, approved, by.as_deref()).await {
             Ok(()) => {
+                // The live card goes before the pending write: a caller in between still sees the write and waits for it.
+                end_live(&id);
                 cards.lock().unwrap().end_persist(&id);
                 let _ = writer.written.send(true);
-                if let Some(tx) = first.take() {
-                    let _ = tx.send(());
-                }
-                // The live card goes before the caller hears; an actor that went away cannot hold this up.
-                let _ = finished.await;
                 let _ = send_ack(ack, ApprovalAck::Answered);
                 return;
             }
             Err(e) => {
                 eprintln!("[approvals] the card write for {id} failed after the provider took the answer: {e}");
-                if let Some(tx) = first.take() {
-                    let _ = tx.send(());
-                }
+                end_live(&id);
             }
         }
         if started.elapsed() > PERSIST_GIVE_UP {
@@ -1403,8 +1455,12 @@ impl CommandInbox {
         loop {
             if self.is_deleted() {
                 // Drain/invalidate every stale command and wake queued before deletion (e.g. an
-                // `approval_response` sitting in a saturated mailbox) so none reaches the provider.
+                // `approval_response` sitting in a saturated mailbox) so none reaches the provider. An idle actor gets
+                // a user message back, only to refuse it as a deleted chat does ("Session was deleted").
                 while let Ok(dropped) = self.commands.try_recv() {
+                    if idle && dropped["type"] == "message" {
+                        return Some(dropped);
+                    }
                     send_ack(take_ack_from(&self.acks, &dropped), ApprovalAck::Failed);
                 }
                 self.fail_all_acks();
@@ -1431,6 +1487,9 @@ impl CommandInbox {
                 command = self.commands.recv() => {
                     let mut command = command?;
                     if self.is_deleted() {
+                        if idle && command["type"] == "message" {
+                            return Some(command);
+                        }
                         send_ack(take_ack_from(&self.acks, &command), ApprovalAck::Failed);
                         continue;
                     }
@@ -2706,32 +2765,38 @@ impl Turn {
         }
         ids
     }
-    fn finish_provider_card(&self,id:&str,resolved:Option<ResolvedCard>){
-        let ticket = self.server.unread_order.reserve();
-        let promoted = {
-            let mut state=self.state.lock().unwrap();
-            self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved)
-        };
-        if let Some(card) = promoted {
-            let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
-            crate::notifications::chat_notify::on_approval_shown_with_ticket(
-                self.server.clone(),
-                self.project.clone(),
-                session_id,
-                self.provider.as_str().to_owned(),
-                card,
-                self.state.clone(),
-                ticket,
-            );
+    /// A user message that reached a chat after it was deleted: nothing starts, and the sender hears why.
+    fn refuse_deleted_message(&self, msg: &Value) {
+        let delivery = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
+        self.server.collab_unread.taken(&delivery);
+        if let Some(owner) = msg["_extension"].as_str() {
+            self.server.headless.release(owner, &self.id);
         }
-        self.server.chats.restart_if_idle(&self.server,&self.project,&self.id);
+        self.emit(json!({"type":"error","message":"Session was deleted"}));
     }
-    /// Call as the very next statement after the provider took the decision, with no await in between: hands the
-    /// decision, the answer to remember and the ack to the writer (`accept_provider_answer`), which nothing the actor
-    /// holds can cancel. The writer remembers the answer, then writes the mirrored DB card; `finish_handed_off` then
-    /// clears the in-memory card and its `Dispatching` claim, then tells the caller. While the write runs every claim
-    /// is busy, and once the live card is gone the DB card is no longer open, so no caller finds the request gone
-    /// while its card still waits.
+    fn live_card(&self) -> LiveCard {
+        LiveCard {
+            server: self.server.clone(),
+            project: self.project.clone(),
+            chat: self.id.clone(),
+            provider: self.provider,
+            state: self.state.clone(),
+            cards: self.cards.clone(),
+            events: self.events.clone(),
+            preview: self.preview.clone(),
+        }
+    }
+    fn finish_provider_card(&self,id:&str,resolved:Option<ResolvedCard>){
+        self.live_card().finish(id, resolved);
+    }
+    /// Call as the very next statement after the provider took the decision (`cmd`, the `approval_response` it came
+    /// from), with no await in between: hands the decision, the answer to remember, the ack and the ending of the live
+    /// card to the writer (`accept_provider_answer`), which nothing the actor holds can cancel. The writer remembers the
+    /// answer, tries the mirrored DB card, ends the live card (queue, claim, `approval_resolved`, the next card shown)
+    /// and acks once the card is stored; `finish_handed_off` only waits for the live card to go. While the write runs
+    /// every claim is busy, and once the live card is gone the DB card is no longer open, so no caller finds the
+    /// request gone while its card still waits.
+    #[allow(clippy::too_many_arguments)]
     fn hand_off_answer(
         &self,
         id: &str,
@@ -2740,14 +2805,15 @@ impl Turn {
         answers: Option<Value>,
         remember: Option<RememberAnswer>,
         ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
-    ) -> HandedOff {
+        cmd: &Value,
+    ) -> AcceptedAnswer {
         let resolved = ResolvedCard::answered(approved, by.clone(), answers);
-        let accepted = accept_provider_answer(&self.server, &self.cards, self.session_ids(), id, approved, by, remember, ack);
-        HandedOff { accepted, resolved }
+        let live = self.live_card();
+        let finish: FinishLiveCard = Box::new(move |id| live.finish(id, Some(resolved)));
+        accept_provider_answer(&self.server, &self.cards, self.session_ids(), id, approved, by, decision_of_command(cmd), remember, ack, finish)
     }
-    async fn finish_handed_off(&self, handed: HandedOff) {
-        let HandedOff { accepted, resolved } = handed;
-        accepted.settle(|id| self.finish_provider_card(id, Some(resolved))).await;
+    async fn finish_handed_off(&self, accepted: AcceptedAnswer) {
+        accepted.settle().await;
     }
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
@@ -2762,10 +2828,11 @@ impl Turn {
         approved: bool,
         by: Option<String>,
         ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+        cmd: &Value,
     ) -> Result<(), Option<tokio::sync::oneshot::Sender<ApprovalAck>>> {
         let Some(at)=self.held_cards.iter().position(|h|h==id) else{return Err(ack)};
         self.held_cards.remove(at);
-        let handed = self.hand_off_answer(id, approved, by, None, None, ack);
+        let handed = self.hand_off_answer(id, approved, by, None, None, ack, cmd);
         self.finish_handed_off(handed).await;
         Ok(())
     }
@@ -3354,7 +3421,7 @@ impl Turn {
                         let by = v["_answerBy"].as_str().map(str::to_owned)
                             .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
                             .or_else(|| is_extension_turn.then(|| "extension".into()));
-                        let ack = match self.answer_held_card(id, v["approved"] == true, by.clone(), ack).await {
+                        let ack = match self.answer_held_card(id, v["approved"] == true, by.clone(), ack, &v).await {
                             Ok(()) => continue,
                             Err(ack) => ack,
                         };
@@ -3423,7 +3490,7 @@ impl Turn {
                                             v["_allowRemember"] == true,
                                             by.as_deref().unwrap_or("extension"),
                                         ));
-                                    let handed = self.hand_off_answer(id, approved, by.clone(), answers, remember, ack);
+                                    let handed = self.hand_off_answer(id, approved, by.clone(), answers, remember, ack, &v);
                                     self.finish_handed_off(handed).await;
                                 }
                                 Err(e) => {
@@ -3958,6 +4025,9 @@ async fn run(
         let mut accepted=queued.is_some();
         let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
         if rx.is_deleted() {
+            if msg["type"] == "message" {
+                turn.refuse_deleted_message(&msg);
+            }
             turn.queue.clear();
             turn.held_cards.clear();
             if let Some(live) = turn.acp.take() {
@@ -3982,7 +4052,7 @@ async fn run(
                 continue;
             };
             let by = msg["_answerBy"].as_str().map(str::to_owned).or_else(|| (msg["_fromUserSocket"] == true).then(|| "ws".into()));
-            if let Err(ack) = turn.answer_held_card(id, msg["approved"] == true, by, ack).await {
+            if let Err(ack) = turn.answer_held_card(id, msg["approved"] == true, by, ack, &msg).await {
                 turn.finish_provider_card(id, Some(ResolvedCard::ended(false, "request_ended", true)));
                 let _ = send_ack(ack, ApprovalAck::Stale);
             }
@@ -4008,12 +4078,7 @@ async fn run(
                 )
                 .await
             else {
-                let delivery = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
-                turn.server.collab_unread.taken(&delivery);
-                if let Some(owner) = msg["_extension"].as_str() {
-                    turn.server.headless.release(owner, &turn.id);
-                }
-                turn.emit(json!({"type":"error","message":"Session was deleted"}));
+                turn.refuse_deleted_message(&msg);
                 break;
             };
             if crate::assistant::full_mode::TurnOrigin::of_message(&msg).is_user() {
@@ -4514,7 +4579,7 @@ impl Turn {
                                                 cmd["_allowRemember"] == true,
                                                 by.as_deref().unwrap_or("extension"),
                                             ));
-                                        let handed = self.hand_off_answer(req_id, approved, by.clone(), None, remember, ack);
+                                        let handed = self.hand_off_answer(req_id, approved, by.clone(), None, remember, ack, &cmd);
                                         self.finish_handed_off(handed).await;
                                     }
                                     Err(e) => {
@@ -5586,7 +5651,7 @@ impl Turn {
                                                 v["_allowRemember"] == true,
                                                 by.as_deref().unwrap_or("extension"),
                                             ));
-                                        let handed = self.hand_off_answer(req_id, approved, by.clone(), None, remember, ack);
+                                        let handed = self.hand_off_answer(req_id, approved, by.clone(), None, remember, ack, &v);
                                         self.finish_handed_off(handed).await;
                                     }
                                     Ok(AcpDispatch::Cancelled) => {
@@ -7959,11 +8024,14 @@ async fn http_card_answer_survives_a_refused_card_write_after_provider_success()
             provider_done.notify_one();
             go.notified().await;
             let resolved = ResolvedCard::answered(approved, by.clone(), None);
-            accept_provider_answer(&srv, &cards_actor, vec![session_id.to_owned()], request_id, approved, by, None, ack).settle(|id| {
+            let cards_f = cards_actor.clone();
+            let finish: FinishLiveCard = Box::new(move |id| {
                 let mut st = state.lock().unwrap();
-                cards_actor.lock().unwrap().finish(&mut st, &chat_events, id, Some(resolved));
-            })
-            .await;
+                cards_f.lock().unwrap().finish(&mut st, &chat_events, id, Some(resolved));
+            });
+            accept_provider_answer(&srv, &cards_actor, vec![session_id.to_owned()], request_id, approved, by, decision_of_command(&cmd), None, ack, finish)
+                .settle()
+                .await;
             live_rpc.close_stdin().await;
             live_child.wait_with_output().await.unwrap()
         });
@@ -8086,11 +8154,13 @@ async fn http_card_answer_survives_a_refused_card_write_after_provider_success()
     }
 }
 
-/// Hold 9: once the provider took a decision, the actor may go away at any await that follows and nothing durable is
-/// lost. The actor's arm is replayed from the provider write on (the same calls, in the same order) and dropped after
-/// 0, 1 or 2 polls, with the decision's writer held before remembering, before its first card write, or before a retry
-/// (the database refusing the first write): every time the answer is remembered, the card is stored with the provider's
-/// decision, the claim and the pending write are gone, and the caller hears `Answered`, never before the rule exists.
+/// Holds 9 and 10: once the provider took a decision, the actor may go away at any await that follows and nothing is
+/// lost or left behind. The actor's arm is replayed from the provider write on (the same calls, in the same order, with
+/// the turn's own `LiveCard` ending the card) and dropped after 0, 1 or 2 polls, with the decision's writer held before
+/// remembering, before its first card write, or before a retry (the database refusing the first write). Every time:
+/// the answer is remembered, the card is stored with the provider's decision, the caller hears `Answered` (never
+/// before the rule exists), the claim and the pending write are gone, the request is `Missing` to any later claim, the
+/// card queued behind it is shown, and `approval_resolved` for it went out exactly once.
 #[cfg(test)]
 #[tokio::test]
 async fn a_decision_the_provider_took_survives_the_actor_dropped_at_every_await() {
@@ -8135,15 +8205,19 @@ async fn a_decision_the_provider_took_survives_the_actor_dropped_at_every_await(
                     }).to_string()],
                 )
                 .unwrap();
-                let chat_events = broadcast::channel(8).0;
+                let chat_events = broadcast::channel(32).0;
+                let mut seen = chat_events.subscribe();
                 let cards: Arc<Mutex<Cards>> = Default::default();
                 let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"waiting_approval","pendingApproval":null})));
                 let input = json!({"command":"printf ok"});
-                cards.lock().unwrap().offer(
-                    &mut state.lock().unwrap(),
-                    &chat_events,
-                    json!({"type":"approval_request","requestId":rid,"tool":"Bash","input":input}),
-                );
+                let next = format!("{rid}-next");
+                for request in [&rid, &next] {
+                    cards.lock().unwrap().offer(
+                        &mut state.lock().unwrap(),
+                        &chat_events,
+                        json!({"type":"approval_request","requestId":request,"tool":"Bash","input":input}),
+                    );
+                }
                 let claimed = cards.lock().unwrap().claim(&state.lock().unwrap(), &rid);
                 let ClaimOutcome::Claimed { token, .. } = claimed else { panic!("{what}: not claimed") };
                 if refused > 0 {
@@ -8158,17 +8232,24 @@ async fn a_decision_the_provider_took_survives_the_actor_dropped_at_every_await(
                 // Answered on the Assistant's card, as `POST /api/assistant/cards/:id/answer` does.
                 let by = "assistant_card";
                 let remember = Some(RememberAnswer::new("Bash", &input, &format!("/tmp/{project}"), &project, true, true, by));
-                let accepted =
-                    accept_provider_answer(&server, &cards, vec![sid.clone()], &rid, true, Some(by.into()), remember, Some(ack_tx));
-                let (cards_f, state_f, events_f) = (cards.clone(), state.clone(), chat_events.clone());
+                let live = LiveCard {
+                    server: server.clone(),
+                    project: project.clone(),
+                    chat: sid.clone(),
+                    provider: Provider::Claude,
+                    state: state.clone(),
+                    cards: cards.clone(),
+                    events: chat_events.clone(),
+                    preview: Default::default(),
+                };
+                let finish: FinishLiveCard = Box::new(move |id| live.finish(id, Some(ResolvedCard::answered(true, Some(by.into()), None))));
+                let cmd = json!({"approved": true, "_allowRemember": true});
+                let accepted = accept_provider_answer(
+                    &server, &cards, vec![sid.clone()], &rid, true, Some(by.into()), decision_of_command(&cmd), remember, Some(ack_tx), finish,
+                );
                 let mut actor = Box::pin(async move {
                     let _dispatch = dispatch;
-                    accepted
-                        .settle(|id| {
-                            let mut st = state_f.lock().unwrap();
-                            cards_f.lock().unwrap().finish(&mut st, &events_f, id, Some(ResolvedCard::answered(true, Some(by.into()), None)));
-                        })
-                        .await;
+                    accepted.settle().await;
                 });
 
                 // Let the writer through `steps` barriers, and wait until it stands at the next one.
@@ -8204,9 +8285,80 @@ async fn a_decision_the_provider_took_survives_the_actor_dropped_at_every_await(
                 assert_eq!((card["status"].clone(), card["answer"]["approved"].clone()), (json!("answered"), json!(true)), "{what}");
                 assert_eq!(rules(&project), 1, "{what}: the answer is remembered");
                 assert_eq!(cards.lock().unwrap().claim_phase(&rid), None, "{what}: the dispatch is released");
+                let st = state.lock().unwrap().clone();
+                assert!(matches!(cards.lock().unwrap().claim(&st, &rid), ClaimOutcome::Missing), "{what}: the request is gone");
+                assert_eq!(st["pendingApproval"]["requestId"], json!(next), "{what}: the queued card is shown");
+                let mut resolved = 0;
+                while let Ok(event) = seen.try_recv() {
+                    if event["type"] == "approval_resolved" && event["requestId"] == json!(rid) {
+                        resolved += 1;
+                    }
+                }
+                assert_eq!(resolved, 1, "{what}: approval_resolved went out once");
             }
         }
     }
+}
+
+/// Hold 10: a caller that finds a decision already taken (its card write pending) hears `answered` only when that
+/// decision is its own: the opposite decision, or a question answered differently, is `answered_elsewhere` once the
+/// card is stored, and `busy` while it is not, so Telegram never says "Denied." over a stored Allow.
+#[cfg(test)]
+#[tokio::test]
+async fn a_retry_hears_answered_only_for_the_decision_the_provider_took() {
+    let (commands, _commands_rx) = mpsc::channel(8);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    let events = broadcast::channel(8).0;
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let state = Arc::new(Mutex::new(json!({"sessionId":"s-h10","phase":"waiting_approval","pendingApproval":null})));
+    for rid in ["req-allow", "req-question"] {
+        cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":rid,"tool":"Bash","input":{"command":"ls"}}));
+    }
+    let chats = Chats::default();
+    let handle = Handle {
+        server: std::sync::Weak::new(),
+        project: "app".into(),
+        project_path: PathBuf::from("/tmp/app"),
+        provider: Provider::Claude,
+        wakes,
+        deleted_signal: tokio::sync::watch::channel(false).0,
+        acks: Default::default(),
+        ack_timeout: std::time::Duration::from_millis(300),
+        cards: cards.clone(),
+        tab_results: broadcast::channel(1).0,
+        preview: Default::default(),
+        commands,
+        events,
+        state,
+        deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        delete_scope: chats.begin_scope(),
+    };
+    // Telegram pressed Allow; the provider took it and its card is being written.
+    let allow = cards.lock().unwrap().hold_persist("req-allow", decision_of_command(&json!({"approved": true})));
+    let picked = json!({"q1": ["Yes"]});
+    let question =
+        cards.lock().unwrap().hold_persist("req-question", decision_of_command(&json!({"approved": true, "answersById": picked})));
+    let ask = |rid: &'static str, answer: Value| {
+        let (chats, handle) = (chats.clone(), handle.clone());
+        tokio::spawn(async move { chats.answer_provider_card(&handle, rid, &answer, "telegram").await })
+    };
+
+    // Not stored within the wait: busy, whichever decision.
+    assert_eq!(ask("req-allow", json!({"approved": false})).await.unwrap(), "busy");
+    assert_eq!(ask("req-allow", json!({"approved": true})).await.unwrap(), "busy");
+    // Stored while the callers wait: the press that matches hears answered, the opposite one does not.
+    let deny = ask("req-allow", json!({"approved": false}));
+    let again = ask("req-allow", json!({"approved": true}));
+    let remembering = ask("req-allow", json!({"approved": true, "remember": true}));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    allow.written.send(true).unwrap();
+    assert_eq!(deny.await.unwrap(), "answered_elsewhere");
+    assert_eq!(again.await.unwrap(), "answered");
+    assert_eq!(remembering.await.unwrap(), "answered_elsewhere", "an Allow that also asked to remember was not what ran");
+    // A question: only the same answers are this caller's.
+    question.written.send(true).unwrap();
+    assert_eq!(ask("req-question", json!({"approved": true, "answersById": {"q1": ["No"]}})).await.unwrap(), "answered_elsewhere");
+    assert_eq!(ask("req-question", json!({"approved": true, "answersById": picked})).await.unwrap(), "answered");
 }
 
 /// Hold 9: between the provider taking a decision and `hand_off_answer` there is no await in any provider arm, so the

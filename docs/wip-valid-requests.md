@@ -103,6 +103,41 @@ Await audit, from each provider write to the hand-off:
 | After the hand-off, in the actor | – | `AcceptedAnswer::settle` → `first.await` | cancel-safe: the writer owns remember, the write and the ack |
 | `collab/approvals.rs` `answer` (session-collab card, not a provider) | `removed.answer.send(…)` (sync) | `record_answer(…).await` in the HTTP handler | spawned, and the reply awaits the task's handle, so a dropped caller no longer loses the rule |
 
+### Hold 10 (`229b3624`): the writer owns the whole settle
+
+- Rule: once the provider takes a decision, one spawned task, `write_answered_card`, owns everything that follows. It remembers the answer, writes the mirrored card, ends the live card and acks. The live card's end is `LiveCard::finish`: it removes the card from the queue, drops the claim, publishes `approval_resolved` and shows and notifies the next card. That end is handed to the writer as an owned closure (`FinishLiveCard`) and runs exactly once, after the first write try, whether the try stored or was refused. The actor's `AcceptedAnswer::settle` only waits for that signal, so it does nothing a drop could skip. `Turn::finish_provider_card` uses the same `LiveCard`.
+- Before this change, `settle` was the only caller of `finish_provider_card`. An actor dropped at `first.await` left the card in `pendingApproval` (or the queue), with nothing published. The `DispatchGuard` then reopened the claim.
+- A decision's pending write carries the decision it stores (`decision_key`: approved, remember, answers, answersById, built from the `approval_response` command). A caller that finds the write pending (`answer_provider_card`'s persist path) answers:
+  - `busy` while the write is not stored;
+  - `answered` once it is stored, if it is the caller's own decision;
+  - `answered_elsewhere` once it is stored, if it is another decision.
+- How callers handle `answered_elsewhere`:
+  - Assistant card: 409 `already_answered` with the stored card;
+  - Telegram: treats it like stale and closes the card with "No longer waiting.", as the reference does for a request no longer waiting;
+  - `chat_answer_approval`: not answered.
+- Telegram's `answer()` runs its whole body, from setting `answering` to clearing it, in a task of its own and only awaits that task's handle. A press or typed answer dropped mid-way no longer leaves the card busy for good.
+- `answer_provider_card` stays in the caller's task. Its claim is held by `ClaimGuard`, which cancels a `Queued` claim on drop and leaves a `Dispatching` one to the actor, so dropping the call leaves nothing behind.
+
+Tests that pin it:
+
+- `a_decision_the_provider_took_survives_the_actor_dropped_at_every_await`: 18 cases. The test now ends the card with the turn's own `LiveCard`, and a second card waits behind the decided one. After every drop, besides the Hold 9 checks:
+  - `claim` reports the request `Missing`;
+  - the queued card is in `pendingApproval`;
+  - `approval_resolved` for the request went out exactly once.
+- `a_retry_hears_answered_only_for_the_decision_the_provider_took` checks:
+  - Allow is stored, a retry with Deny gets `answered_elsewhere`, and the same Allow gets `answered`;
+  - Allow together with remember gets `answered_elsewhere`;
+  - a question answered differently gets `answered_elsewhere`;
+  - before the write is stored, every retry gets `busy`.
+- `a_press_dropped_mid_answer_leaves_the_card_answerable` (Telegram): a press is dropped while the chat is still answering. The card stays busy until that answer returns, and then a new press reaches the chat and is allowed.
+
+Merge with main `ae0b851b` (session deletion):
+- A handle now carries both deletion marks:
+  - main's `deleted` flag and `DeleteScope`, which turn admission and the epoch revocation read;
+  - this branch's `deleted_signal`, which wakes `CommandInbox` and fails queued approval acks.
+- `Handle::mark_deleted` sets both. Main's Assistant delete and this branch's `delete_session` both call it.
+- A user message reaching an idle actor after deletion is handed back by the inbox and refused with main's "Session was deleted" (`Turn::refuse_deleted_message`) instead of being dropped silently. `assistant_delete_invalidates_attached_handle_permanently_past_many_other_deletes` pins that behaviour.
+
 ### The hold as raised
 
 **Reviewer A's exact hold:**
