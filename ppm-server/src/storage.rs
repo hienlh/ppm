@@ -7,6 +7,8 @@ use std::{
 };
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+// Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
+const SCHEMA_VERSION: i64 = 1;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -63,7 +65,8 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
     let db = Connection::open(path)?;
     // Set busy_timeout before any pragma or statement so concurrent openers never fail in 0 ms.
     db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-    if known_match {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if known_match && version >= SCHEMA_VERSION {
         // Initial open already switched the file to WAL, ran schema init, and seeded auth.
         // Keeping subsequent handles to connection-local pragmas avoids taking a write lock on reads.
         db.execute_batch("PRAGMA foreign_keys=ON;")?;
@@ -148,6 +151,9 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
     }
     db.execute_batch(include_str!("group_chat/schema.sql"))?;
     db.execute_batch(include_str!("schedules/schema.sql"))?;
+    if version < SCHEMA_VERSION {
+        db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
+    }
     Ok(db)
 }
 
@@ -275,5 +281,64 @@ mod tests {
 
         drop(anchor);
         assert!(!dir.path().join("ppm-rs.db-wal").exists());
+    }
+
+    #[test]
+    fn open_known_migrates_older_schema_db_before_taking_fast_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ppm-rs.db");
+        // Simulate an older ppm-rs build's database (user_version = 0, missing newer columns/tables).
+        {
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE projects(name TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL, image TEXT, filters TEXT);
+                 CREATE TABLE chat_sessions(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name), title TEXT NOT NULL, created TEXT NOT NULL);
+                 INSERT INTO projects(name, path, sort_order) VALUES('demo', '/tmp/demo', 0);
+                 INSERT INTO chat_sessions(id, project, title, created) VALUES('s1', 'demo', 'Old chat', '2026-01-01');
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        }
+        let meta = fs::metadata(&db_path).unwrap();
+        let db_id = (meta.dev(), meta.ino());
+
+        // Even with a matching (dev, ino), user_version < SCHEMA_VERSION must run full DDL + migrations.
+        let upgraded = open_known(dir.path(), Some(db_id)).expect("upgrade older schema db");
+        let version: i64 = upgraded.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let journal: String = upgraded.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let has_color: bool = upgraded
+            .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='color'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        let project_notnull: bool = upgraded
+            .query_row(
+                "SELECT [notnull] FROM pragma_table_info('chat_sessions') WHERE name='project'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_approves: bool = upgraded
+            .prepare("SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        assert!(has_color);
+        assert!(!project_notnull);
+        assert!(has_approves);
+
+        // Now that user_version >= SCHEMA_VERSION, open_known takes the fast path even while a writer is active.
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO settings(key,value) VALUES('migrated','1');")
+            .unwrap();
+        let fast = open_known(dir.path(), Some(db_id)).expect("fast path after migration");
+        let title: String = fast
+            .query_row("SELECT title FROM chat_sessions WHERE id='s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Old chat");
+        writer.execute_batch("COMMIT;").unwrap();
     }
 }
