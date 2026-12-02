@@ -1342,33 +1342,54 @@ mod tests {
             }
         }
 
+        fn can_bind_loopback(ip: &str) -> bool {
+            TcpListener::bind(SocketAddr::new(ip.parse().unwrap(), 0)).is_ok()
+        }
+
         #[tokio::test]
         async fn fetch_one_hop_binds_validated_ip_on_no_proxy_bypass_and_ignores_decoy() {
             let tmp = tempfile::tempdir().unwrap();
-            let (cert_path, key_path) = generate_self_signed_cert(tmp.path(), "localhost");
+            let has_second_v4_loopback = can_bind_loopback("127.0.0.2");
+            let origin_host = if has_second_v4_loopback {
+                "localhost"
+            } else {
+                // macOS `lo0` only binds 127.0.0.1 by default (no 127.0.0.2 alias). Use an
+                // unresolvable hostname so bypassing `--connect-to` fails DNS rather than hitting
+                // the pinned server accidentally, while still pinning 127.0.0.1 via `--connect-to`.
+                "bypass.example.test"
+            };
+            let (cert_path, key_path) = generate_self_signed_cert(tmp.path(), origin_host);
             let tls_cfg = load_server_config(&cert_path, &key_path);
 
-            // Bind a decoy on 127.0.0.1:<port> (what `localhost` resolves to in /etc/hosts) and
-            // the pinned server on 127.0.0.2:<port>. If curl discards the validated IP on a direct
-            // or NO_PROXY-bypassed request, it will hit the decoy on 127.0.0.1 instead of 127.0.0.2.
-            let decoy = spawn_tls_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&tls_cfg));
-            let port = decoy.addr.port();
-            let pinned = spawn_tls_server(
-                SocketAddr::new("127.0.0.2".parse().unwrap(), port),
-                Arc::clone(&tls_cfg),
-            );
+            let (decoy, pinned, pinned_ip, port) = if has_second_v4_loopback {
+                // Bind a decoy on 127.0.0.1:<port> (what `localhost` resolves to in /etc/hosts) and
+                // the pinned server on 127.0.0.2:<port>. If curl discards the validated IP on a
+                // direct or NO_PROXY-bypassed request, it will hit the decoy on 127.0.0.1.
+                let decoy = spawn_tls_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&tls_cfg));
+                let port = decoy.addr.port();
+                let pinned_ip: IpAddr = "127.0.0.2".parse().unwrap();
+                let pinned =
+                    spawn_tls_server(SocketAddr::new(pinned_ip, port), Arc::clone(&tls_cfg));
+                (Some(decoy), pinned, pinned_ip, port)
+            } else {
+                let pinned_ip: IpAddr = "127.0.0.1".parse().unwrap();
+                let pinned =
+                    spawn_tls_server(SocketAddr::new(pinned_ip, 0), Arc::clone(&tls_cfg));
+                let port = pinned.addr.port();
+                (None, pinned, pinned_ip, port)
+            };
             let proxy = spawn_connect_proxy(None, None);
 
-            let url = Url::parse(&format!("https://localhost:{port}/theme.json")).unwrap();
+            let url = Url::parse(&format!("https://{origin_host}:{port}/theme.json")).unwrap();
             let resolved = ResolvedHost::Domain {
-                host: "localhost".into(),
+                host: origin_host.into(),
                 port,
-                ips: vec!["127.0.0.2".parse().unwrap()],
+                ips: vec![pinned_ip],
             };
             let ca = cert_path.to_str().unwrap();
             let proxy_url = format!("http://{}", proxy.addr);
 
-            // 1. Direct mode (no proxy env): must hit pinned 127.0.0.2, never decoy 127.0.0.1.
+            // 1. Direct mode (no proxy env): must hit pinned IP, never decoy or DNS.
             let direct_env: [(&str, Option<&str>); 7] = [
                 ("CURL_CA_BUNDLE", Some(ca)),
                 ("HTTPS_PROXY", None),
@@ -1392,16 +1413,16 @@ mod tests {
                 HopOutcome::Redirect { .. } => panic!("expected 200 OK"),
             }
 
-            // 2. Proxy bypass (HTTPS_PROXY + ALL_PROXY set, NO_PROXY=localhost): must bypass proxy
-            //    AND still connect strictly to pinned 127.0.0.2 (never re-resolving to 127.0.0.1).
+            // 2. Proxy bypass (HTTPS_PROXY + ALL_PROXY set, NO_PROXY=<origin_host>): must bypass
+            //    proxy AND still connect strictly to pinned_ip (never re-resolving via DNS).
             let bypass_env: [(&str, Option<&str>); 7] = [
                 ("CURL_CA_BUNDLE", Some(ca)),
                 ("HTTPS_PROXY", Some(&proxy_url)),
                 ("https_proxy", Some(&proxy_url)),
                 ("ALL_PROXY", Some(&proxy_url)),
                 ("all_proxy", Some(&proxy_url)),
-                ("NO_PROXY", Some("localhost")),
-                ("no_proxy", Some("localhost")),
+                ("NO_PROXY", Some(origin_host)),
+                ("no_proxy", Some(origin_host)),
             ];
             let res2 = fetch_one_hop_with_env(
                 &url,
@@ -1417,14 +1438,16 @@ mod tests {
                 HopOutcome::Redirect { .. } => panic!("expected 200 OK"),
             }
 
-            assert_eq!(decoy.hits.load(Ordering::SeqCst), 0, "decoy 127.0.0.1 must never be hit");
+            if let Some(ref decoy) = decoy {
+                assert_eq!(decoy.hits.load(Ordering::SeqCst), 0, "decoy 127.0.0.1 must never be hit");
+            }
             assert!(proxy.connects.lock().unwrap().is_empty(), "NO_PROXY must bypass proxy");
             assert_eq!(pinned.hits.load(Ordering::SeqCst), 2);
             let reqs = pinned.requests.lock().unwrap();
             assert_eq!(reqs.len(), 2);
             for r in reqs.iter() {
-                assert_eq!(r.sni.as_deref(), Some("localhost"));
-                assert_eq!(r.host.as_deref(), Some(format!("localhost:{port}").as_str()));
+                assert_eq!(r.sni.as_deref(), Some(origin_host));
+                assert_eq!(r.host.as_deref(), Some(format!("{origin_host}:{port}").as_str()));
             }
             drop(reqs);
 
@@ -1434,7 +1457,7 @@ mod tests {
             let wrong_resolved = ResolvedHost::Domain {
                 host: "wrong.example.test".into(),
                 port,
-                ips: vec!["127.0.0.2".parse().unwrap()],
+                ips: vec![pinned_ip],
             };
             let wrong_env: [(&str, Option<&str>); 7] = [
                 ("CURL_CA_BUNDLE", Some(ca)),
@@ -1546,20 +1569,24 @@ mod tests {
             let (cert_path, key_path) = generate_self_signed_cert(tmp.path(), "dual.example.test");
             let tls_cfg = load_server_config(&cert_path, &key_path);
 
-            // Reserve a port on 127.0.0.3 (guaranteed closed) and serve TLS on 127.0.0.2:<port>.
-            let closed = TcpListener::bind("127.0.0.3:0").unwrap();
+            // Use two distinct loopback IPs: 127.0.0.3 (closed) -> 127.0.0.2 (live) on Linux,
+            // falling back to ::1 (closed) -> 127.0.0.1 (live) where lo0 has no 127.0.0.2/.3 alias (macOS).
+            let (closed_ip, live_ip): (IpAddr, IpAddr) =
+                if can_bind_loopback("127.0.0.3") && can_bind_loopback("127.0.0.2") {
+                    ("127.0.0.3".parse().unwrap(), "127.0.0.2".parse().unwrap())
+                } else {
+                    ("::1".parse().unwrap(), "127.0.0.1".parse().unwrap())
+                };
+            let closed = TcpListener::bind(SocketAddr::new(closed_ip, 0)).unwrap();
             let port = closed.local_addr().unwrap().port();
             drop(closed);
-            let live = spawn_tls_server(
-                SocketAddr::new("127.0.0.2".parse().unwrap(), port),
-                tls_cfg,
-            );
+            let live = spawn_tls_server(SocketAddr::new(live_ip, port), tls_cfg);
 
             let url = Url::parse(&format!("https://dual.example.test:{port}/theme.json")).unwrap();
             let resolved = ResolvedHost::Domain {
                 host: "dual.example.test".into(),
                 port,
-                ips: vec!["127.0.0.3".parse().unwrap(), "127.0.0.2".parse().unwrap()],
+                ips: vec![closed_ip, live_ip],
             };
             let ca = cert_path.to_str().unwrap();
             let env: [(&str, Option<&str>); 7] = [

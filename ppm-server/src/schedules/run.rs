@@ -891,12 +891,13 @@ for line in sys.stdin:
         assert_eq!(err4.as_deref(), Some("quota blown"));
 
         // 5. Timeout -> status="error" with Timed out message and turn/interrupt sent.
+        //    Give child startup enough headroom under parallel load (especially macOS Python cold/warm exec).
         std::fs::remove_file(&rpc_log).unwrap();
-        let (sched5, run5) = run_once("SLEEP", 150);
+        let (sched5, run5) = run_once("SLEEP", 1_500);
         execute_with_clis(&server, &sched5, run5, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
         let (status5, _, _, err5, _, _) = fetch_run(run5);
         assert_eq!(status5, "error");
-        assert!(err5.as_deref().unwrap_or("").contains("Timed out after 150ms (aborted)"), "err={err5:?}");
+        assert!(err5.as_deref().unwrap_or("").contains("Timed out after 1500ms (aborted)"), "err={err5:?}");
         let frames5: Vec<Value> = std::fs::read_to_string(&rpc_log)
             .unwrap()
             .lines()
@@ -935,7 +936,7 @@ for line in sys.stdin:
             .unwrap();
             db.execute(
                 "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
-                 VALUES('Slow Codex','0 9 * * *','codex',?,'HI','bypassPermissions',300,1,'prompt')",
+                 VALUES('Slow Codex','0 9 * * *','codex',?,'HI','bypassPermissions',1500,1,'prompt')",
                 [proj.to_str().unwrap()],
             )
             .unwrap();
@@ -944,34 +945,41 @@ for line in sys.stdin:
 
         let mode_file = dir.path().join("delay-mode.txt");
         let rpc_log = dir.path().join("slow-rpc.jsonl");
-        let fake_codex = dir.path().join("fake-codex-slow.py");
+        let fake_codex = dir.path().join("fake-codex-slow.sh");
+        // Pure POSIX /bin/sh builtins (zero child forks: no Python, cat, sed, or sleep) so the
+        // stub logs `initialize` / `thread/start` immediately even under heavy parallel macOS
+        // load, and exits on stdin EOF without blocking `client.close()`.
         let script = format!(
-            r#"#!/usr/bin/env python3
-import json, sys, time
-log_path = {rpc_log:?}
-mode_path = {mode_file:?}
-mode = open(mode_path, encoding="utf-8").read().strip()
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(msg) + "\n")
-    mid = msg.get("id")
-    method = msg.get("method")
-    if method == "initialize":
-        if mode == "delay_init":
-            time.sleep(1.0)
-        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
-    elif method == "thread/start":
-        if mode == "delay_thread_start":
-            time.sleep(1.0)
-        print(json.dumps({{"id": mid, "result": {{"thread": {{"id": "slow-thr-1"}}}}}}), flush=True)
-    elif method == "turn/start":
-        print(json.dumps({{"id": mid, "result": {{"turn": {{"id": "turn-unexpected"}}}}}}), flush=True)
-        print(json.dumps({{"method": "turn/completed", "params": {{"threadId": "slow-thr-1", "turn": {{"status": "completed"}}}}}}), flush=True)
-"#
+            "#!/bin/sh\n\
+             IFS= read -r mode < {mode_file:?}\n\
+             while IFS= read -r line; do\n\
+               [ -z \"$line\" ] && continue\n\
+               printf '%s\\n' \"$line\" >> {rpc_log:?}\n\
+               mid=${{line#*\\\"id\\\":}}\n\
+               mid=${{mid%%[!0-9]*}}\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   if [ \"$mode\" = delay_init ]; then\n\
+                     while IFS= read -r _; do :; done\n\
+                     exit 0\n\
+                   fi\n\
+                   printf '{{\"id\":%s,\"result\":{{}}}}\\n' \"$mid\"\n\
+                   ;;\n\
+                 *'\"method\":\"thread/start\"'*)\n\
+                   if [ \"$mode\" = delay_thread_start ]; then\n\
+                     while IFS= read -r _; do :; done\n\
+                     exit 0\n\
+                   fi\n\
+                   printf '{{\"id\":%s,\"result\":{{\"thread\":{{\"id\":\"slow-thr-1\"}}}}}}\\n' \"$mid\"\n\
+                   ;;\n\
+                 *'\"method\":\"turn/start\"'*)\n\
+                   printf '{{\"id\":%s,\"result\":{{\"turn\":{{\"id\":\"turn-unexpected\"}}}}}}\\n' \"$mid\"\n\
+                   printf '{{\"method\":\"turn/completed\",\"params\":{{\"threadId\":\"slow-thr-1\",\"turn\":{{\"status\":\"completed\"}}}}}}\\n'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            mode_file = mode_file.to_str().unwrap(),
+            rpc_log = rpc_log.to_str().unwrap(),
         );
         std::fs::write(&fake_codex, script).unwrap();
         let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
@@ -999,15 +1007,15 @@ for line in sys.stdin:
         };
 
         // 1. Delaying `initialize` past timeout_ms aborts with timeout status and zero thread/start or turn/start.
-        std::fs::write(&mode_file, "delay_init").unwrap();
+        std::fs::write(&mode_file, "delay_init\n").unwrap();
         let (sched1, run1) = make_run();
         let t0 = std::time::Instant::now();
         execute_with_clis(&server, &sched1, run1, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
         let elapsed1 = t0.elapsed();
         let (status1, err1) = fetch(run1);
         assert_eq!(status1, "error");
-        assert!(err1.as_deref().unwrap_or("").contains("Timed out after 300ms (aborted)"), "err={err1:?}");
-        assert!(elapsed1 < Duration::from_secs(3), "cleanup must stay bounded: {elapsed1:?}");
+        assert!(err1.as_deref().unwrap_or("").contains("Timed out after 1500ms (aborted)"), "err={err1:?}");
+        assert!(elapsed1 < Duration::from_secs(5), "cleanup must stay bounded: {elapsed1:?}");
         let frames1: Vec<Value> = std::fs::read_to_string(&rpc_log)
             .unwrap_or_default()
             .lines()
@@ -1019,15 +1027,15 @@ for line in sys.stdin:
 
         // 2. Delaying `thread/start` past timeout_ms aborts with timeout status and zero turn/start.
         let _ = std::fs::remove_file(&rpc_log);
-        std::fs::write(&mode_file, "delay_thread_start").unwrap();
+        std::fs::write(&mode_file, "delay_thread_start\n").unwrap();
         let (sched2, run2) = make_run();
         let t1 = std::time::Instant::now();
         execute_with_clis(&server, &sched2, run2, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
         let elapsed2 = t1.elapsed();
         let (status2, err2) = fetch(run2);
         assert_eq!(status2, "error");
-        assert!(err2.as_deref().unwrap_or("").contains("Timed out after 300ms (aborted)"), "err={err2:?}");
-        assert!(elapsed2 < Duration::from_secs(3), "cleanup must stay bounded: {elapsed2:?}");
+        assert!(err2.as_deref().unwrap_or("").contains("Timed out after 1500ms (aborted)"), "err={err2:?}");
+        assert!(elapsed2 < Duration::from_secs(5), "cleanup must stay bounded: {elapsed2:?}");
         let frames2: Vec<Value> = std::fs::read_to_string(&rpc_log)
             .unwrap_or_default()
             .lines()
