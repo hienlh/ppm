@@ -890,8 +890,14 @@ async fn propose_script(ctx: &Ctx<'_>, args: &Value) -> Answer {
             Ok(row) => row,
             Err(e) => return Ok(Err(e)),
         };
-        let mut views = crate::schedules::view::overviews(db, &home, &live, vec![row])?;
-        Ok(Ok(views.remove(0)))
+        // Once committed, a fallible overview read (e.g. `store::last_run`) must never turn a
+        // persisted schedule into "Not created": fall back to the committed row directly so
+        // announce/rearm and the `created: true` answer still match SQLite.
+        let overview = crate::schedules::view::overviews(db, &home, &live, vec![row.clone()])
+            .ok()
+            .and_then(|mut views| views.pop())
+            .unwrap_or(row);
+        Ok(Ok(overview))
     })
     .await;
     let created = match created {
@@ -1150,5 +1156,88 @@ mod tests {
         assert_eq!(card["warning"], proposals::SCRIPT_UNATTENDED_WARNING);
         assert_eq!(card["reviewInPpm"], proposals::SCRIPT_REVIEW_IN_PPM);
         assert!(card["facts"].as_array().unwrap().iter().any(|f| f["label"] == "Input env" && f["value"] == "\"prod\""));
+    }
+
+    #[tokio::test]
+    async fn b_hold_propose_script_succeeds_and_rearms_when_overview_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("alpha");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let proj_path = proj_dir.to_string_lossy().into_owned();
+
+        let s = crate::test_server(dir.path());
+        let sess = "00000000-0000-4000-8000-00000000aa02";
+        api::db(s.clone(), {
+            let proj_path = proj_path.clone();
+            move |db| {
+                db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?1,0)", [&proj_path])?;
+                db.execute(
+                    "INSERT OR REPLACE INTO settings(key,value) VALUES('assistant', '{\"permission_mode\":\"full\"}')",
+                    [],
+                )?;
+                // Break `view::overviews` (`store::last_run` reads `schedule_runs`) AFTER `create_proposed_schedule` commits.
+                db.execute("DROP TABLE schedule_runs", [])?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        s.chats.set_test_origin("__assistant__", sess, Some(super::super::full_mode::TurnOrigin::Ws));
+
+        let mut events_rx = s.events.subscribe();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), s.schedules.notified())
+                .await
+                .is_err(),
+            "no wake permit should be pending before propose_script"
+        );
+
+        let res = call(
+            &s,
+            sess,
+            PROPOSE_SCRIPT,
+            json!({
+                "project": "alpha",
+                "name": "Overview Fail Watch",
+                "cron": "0 */5 * * * *",
+                "script": "export default async function main(ctx) { ctx.log(1); }\n"
+            }),
+            true,
+        )
+        .await;
+
+        let out = match res {
+            Ok(v) => v,
+            Err(Refusal::Text(e)) => panic!("committed schedule must report created=true even when overview fails, got text refusal: {e}"),
+            Err(Refusal::NotApproved(v)) => panic!("unexpected not-approved refusal: {v}"),
+        };
+        assert_eq!(out["created"], true);
+        let created_id = out["schedule"]["id"].as_i64().expect("committed schedule id present");
+        assert_eq!(out["schedule"]["name"], "Overview Fail Watch");
+        assert_eq!(out["schedule"]["kind"], "script");
+        assert_eq!(out["schedule"]["mode"], "tick");
+        assert_eq!(out["schedule"]["project"], "alpha");
+        assert_eq!(out["schedule"]["enabled"], true);
+        assert!(out["schedule"].get("prompt").is_none());
+
+        // Persisted DB state matches the returned outcome: exactly 1 schedule with the same id.
+        let ids: Vec<i64> = api::db(s.clone(), |db| {
+            let mut st = db.prepare("SELECT id FROM schedules ORDER BY id")?;
+            let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+        assert_eq!(ids, vec![created_id], "DB must hold exactly the 1 committed schedule");
+
+        // Both announce and scheduler timer rearm must still fire.
+        let ev = events_rx.try_recv().expect("schedules:changed event must be announced");
+        assert!(ev.contains("schedules:changed"), "unexpected event: {ev}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), s.schedules.notified())
+                .await
+                .is_ok(),
+            "scheduler timer must be re-armed even when overview enrichment fails"
+        );
     }
 }
