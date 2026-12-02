@@ -79,7 +79,7 @@ fn label(v: &Value, max: usize, error: &str) -> Result<String, Failure> {
     }
     Ok(text)
 }
-fn enabled(db: &Connection) -> Result<bool, Failure> {
+pub(crate) fn enabled(db: &Connection) -> Result<bool, Failure> {
     Ok(db.query_row("SELECT coalesce((SELECT json_extract(value,'$.enabled') FROM settings WHERE key='agent_org'),0)",[],|r|r.get(0))?)
 }
 fn require(db: &Connection) -> Result<(), Failure> {
@@ -271,23 +271,38 @@ async fn delete_department(State(s): State<Server>, Path(id): Path<String>) -> R
     })
     .await
 }
-async fn chart(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
-    api::db(s.clone(),move|db|{
-        let on=enabled(db)?;let mut projects=Vec::new();
-        if on{
-            let mut query=db.prepare("SELECT k FROM (SELECT project_key AS k FROM manager_chats UNION SELECT project_key FROM org_members UNION SELECT project_key FROM org_departments WHERE archived_at IS NULL) LEFT JOIN projects p ON p.path=k ORDER BY coalesce(p.sort_order,2147483647),k")?;
-            for path in query.query_map([],|r|r.get::<_,String>(0))?{
-                let key=path?;let name=project_name(db,&key)?;
-                if q.get("project").is_some_and(|v|!v.is_empty() && v!=&name){continue;}
-                let mut ds=db.prepare("SELECT id FROM org_departments WHERE project_key=? AND archived_at IS NULL ORDER BY created_at,id")?;
-                let mut departments=Vec::new();for id in ds.query_map([&key],|r|r.get::<_,String>(0))?{
-                    let mut row=dept(db,&id?)?;let obj=row.as_object_mut().unwrap();obj.remove("projectKey");obj.remove("archivedAt");row["projectName"]=json!(name);departments.push(row);
-                }
-                let (manager,members)=view::people(db,&s,&key,&name)?;
-                let (children,counts)=view::children(db,&s,&name,&manager,&members)?;
-                projects.push(json!({"name":name,"path":key,"departments":departments,"members":members,"manager":manager,"children":children,"childCounts":counts}));
+pub(crate) fn view_in_db(db: &Connection, s: &Server, project_filter: Option<&str>) -> Result<Value, Failure> {
+    let on = enabled(db)?;
+    let mut projects = Vec::new();
+    if on {
+        let mut query = db.prepare("SELECT k FROM (SELECT project_key AS k FROM manager_chats UNION SELECT project_key FROM org_members UNION SELECT project_key FROM org_departments WHERE archived_at IS NULL) LEFT JOIN projects p ON p.path=k ORDER BY coalesce(p.sort_order,2147483647),k")?;
+        for path in query.query_map([], |r| r.get::<_, String>(0))? {
+            let key = path?;
+            let name = project_name(db, &key)?;
+            if project_filter.is_some_and(|v| !v.is_empty() && v != name) {
+                continue;
             }
+            let mut ds = db.prepare("SELECT id FROM org_departments WHERE project_key=? AND archived_at IS NULL ORDER BY created_at,id")?;
+            let mut departments = Vec::new();
+            for id in ds.query_map([&key], |r| r.get::<_, String>(0))? {
+                let mut row = dept(db, &id?)?;
+                let obj = row.as_object_mut().unwrap();
+                obj.remove("projectKey");
+                obj.remove("archivedAt");
+                row["projectName"] = json!(name);
+                departments.push(row);
+            }
+            let (manager, members) = view::people(db, s, &key, &name)?;
+            let (children, counts) = view::children(db, s, &name, &manager, &members)?;
+            projects.push(json!({"name":name,"path":key,"departments":departments,"members":members,"manager":manager,"children":children,"childCounts":counts}));
         }
-        Ok(api::ok(json!({"enabled":on,"assistant":{"sessionId":crate::assistant::sessions::main_id(db)?},"projects":projects})))
-    }).await
+    }
+    Ok(json!({"enabled":on,"assistant":{"sessionId":crate::assistant::sessions::main_id(db)?},"projects":projects}))
+}
+
+async fn chart(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    api::db(s.clone(), move |db| {
+        Ok(api::ok(view_in_db(db, &s, q.get("project").map(String::as_str))?))
+    })
+    .await
 }

@@ -701,6 +701,17 @@ impl TurnProvenance {
         self.provenance(session_id, None).untrusted
     }
 
+    /// Exact port of TS `assistantTurnStartedByUser([id])`: true when the turn was seen and
+    /// opened by the user in PPM or on Telegram (even if it later read outside text).
+    pub(crate) fn turn_started_by_user(&self, session_id: &str) -> bool {
+        let p = self.provenance(session_id, None);
+        let unseen = p
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.split(", ").any(|part| part == "unknown"));
+        !unseen && matches!(p.started_by, StartedBy::UserPpm | StartedBy::UserTelegram)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn is_clean_user_turn(&self, session_id: &str) -> bool {
         let p = self.provenance(session_id, None);

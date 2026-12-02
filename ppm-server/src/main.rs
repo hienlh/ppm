@@ -107,6 +107,9 @@ pub struct Server {
     protected: std::sync::Arc<protected::Protected>,
     discards:std::sync::Arc<tokio::sync::Mutex<()>>,
     db_id: (u64,u64),
+    // Keeps one idle WAL connection open for the server's lifetime (like TS `db.service.ts`),
+    // so short-lived request handles dropping to 0 never trigger `walClose()`'s EXCLUSIVE checkpoint+unlink.
+    _db_anchor: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
     terminals:terminal::Sessions,
     chats:chat::socket::Chats,
     chat_approval_rules:chat::approval_rules::ChatRules,
@@ -182,7 +185,7 @@ async fn run() -> storage::Result<()> {
     let _ = vault::service::sweep_files(&db, &home);
     let _ = proxy::cleanup_old_requests(&db, 30);
     let _ = jira::db::reset_zombie_results(&db);
-    drop(db);
+    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
     let user_home=std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?);
     let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
     let refreshed=protected.clone();
@@ -239,6 +242,7 @@ async fn run() -> storage::Result<()> {
         protected,
         discards:Default::default(),
         db_id:(m.dev(),m.ino()),
+        _db_anchor: db_anchor,
         terminals:Default::default(),
         chats:Default::default(),
         devices:Default::default(),
@@ -510,7 +514,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
     let home = home.as_ref().to_path_buf();
     std::fs::create_dir_all(&home).expect("create test home");
     let db = storage::open(&home).expect("open test db");
-    drop(db);
+    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
     let m = std::fs::metadata(home.join("ppm-rs.db")).expect("stat test db");
     let protected = std::sync::Arc::new(protected::Protected::new(&home, &home).expect("protected"));
     let root = std::sync::Arc::new_cyclic(|weak| Server {
@@ -560,6 +564,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         protected,
         discards: Default::default(),
         db_id: (m.dev(), m.ino()),
+        _db_anchor: db_anchor,
         terminals: Default::default(),
         chats: Default::default(),
         devices: Default::default(),

@@ -277,7 +277,8 @@ for(const [port,home,file,sql] of [
         const f=JSON.parse(e.data);
         bgFrames.push(f);
         if(f.type==="approval_request")bgCards.push(f);
-        if(f.type==="done"){clearTimeout(t);resolve();}
+        // Only the watch turn's end: another wake turn (a manager's late reply) may end on this socket first.
+        if(f.type==="done" && bgFrames.some(x=>x.type==="text" && x.content.startsWith("assistant unattended"))){clearTimeout(t);resolve();}
       };
     });
     await new Promise((resolve,reject)=>{bgWs.onopen=resolve;bgWs.onerror=reject;});

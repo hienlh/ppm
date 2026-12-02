@@ -29,6 +29,39 @@ pub(crate) fn exact_fact(label: &str, value: &str, tone: Option<&str>) -> Value 
     fact_value(label, value, tone)
 }
 
+/// The chat a card acts on: its title (cut like any label) and its whole id (`chatFact`).
+pub(crate) fn chat_fact(title: Option<&str>, session_id: &str) -> Value {
+    let Some(t) = title.filter(|s| !s.is_empty()) else {
+        return exact_fact("Chat", session_id, None);
+    };
+    let units: Vec<u16> = t.encode_utf16().collect();
+    let name = if units.len() > MAX_FACT_CHARS {
+        format!("{}…", String::from_utf16_lossy(&units[..MAX_FACT_CHARS]))
+    } else {
+        t.to_owned()
+    };
+    exact_fact("Chat", &format!("{name} ({session_id})"), None)
+}
+
+pub(crate) fn provider_label(provider_id: &str) -> &'static str {
+    if provider_id == "codex" { "Codex" } else { "Claude" }
+}
+
+pub(crate) fn mode_label(mode: &str) -> &str {
+    match mode {
+        "default" => "Ask before risky tools (default)",
+        "acceptEdits" => "Accept edits — file edits run without asking",
+        "plan" => "Plan — no changes until a plan is approved",
+        "bypassPermissions" => "Bypass permissions — every tool runs without asking",
+        other => other,
+    }
+}
+
+pub(crate) fn unnamed_chat(session_id: &str) -> String {
+    let prefix: String = session_id.chars().take(8).collect();
+    format!("Session {prefix}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,10 @@ pub(crate) mod mcp_tokens;
 pub(crate) mod provenance;
 pub(crate) mod notebook_tools;
 pub(crate) mod watch_tools;
+pub(crate) mod cli_reference;
+pub(crate) mod hub_tools;
+pub(crate) mod org_tools;
+pub(crate) mod manager_tools;
 pub(crate) mod mcp;
 pub(crate) mod approval_broker;
 // The Assistant's screen tools reach the user's device through these; the chat sockets register with `requesting_device`.

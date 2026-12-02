@@ -8,7 +8,7 @@ use std::{io,sync::OnceLock};
 /// Single source of truth for every tool served by `/api/assistant-mcp`, in TS `ASSISTANT_TOOLS` order.
 /// Both `tools/list` and Codex `enabled_tools` derive from this list; Claude auto-allow is decided
 /// solely by `tool_policy::OWN_MCP_TOOLS` (verified against this list in unit tests).
-fn all_tool_definitions(include_settings: bool) -> Vec<Value> {
+fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value> {
     let mut tools = vec![json!({
         "name": "projects_list",
         "title": "List PPM projects",
@@ -19,6 +19,8 @@ fn all_tool_definitions(include_settings: bool) -> Vec<Value> {
     tools.push(serde_json::from_str(include_str!("project-add-tool.json")).expect("project_add definition"));
     let ui: Vec<Value> = serde_json::from_str(include_str!("ui-tools.json")).expect("ui tool definitions");
     tools.extend(ui);
+    let hub: Vec<Value> = serde_json::from_str(include_str!("hub-tools.json")).expect("hub tool definitions");
+    tools.extend(hub);
     let watches: Vec<Value> = serde_json::from_str(include_str!("watch-tools.json")).expect("watch tool definitions");
     tools.extend(watches);
     let notebook: Vec<Value> = serde_json::from_str(include_str!("notebook-tools.json")).expect("notebook tool definitions");
@@ -29,9 +31,15 @@ fn all_tool_definitions(include_settings: bool) -> Vec<Value> {
     tools.extend(schedules);
     let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
     tools.extend(projects);
+    let managers: Vec<Value> = serde_json::from_str(include_str!("manager-tools.json")).expect("manager tool definitions");
+    tools.extend(managers);
     if include_settings {
         let settings: Vec<Value> = serde_json::from_str(include_str!("settings-tools.json")).expect("settings tool definitions");
         tools.extend(settings);
+    }
+    if include_org {
+        let org: Vec<Value> = serde_json::from_str(include_str!("org-tools.json")).expect("org tool definitions");
+        tools.extend(org);
     }
     tools
 }
@@ -39,7 +47,7 @@ fn all_tool_definitions(include_settings: bool) -> Vec<Value> {
 fn enabled_tool_names() -> &'static Vec<String> {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     NAMES.get_or_init(|| {
-        all_tool_definitions(true)
+        all_tool_definitions(true, true)
             .into_iter()
             .filter_map(|t| t["name"].as_str().map(str::to_owned))
             .collect()
@@ -92,8 +100,63 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
         Some("initialize")=>json!({"protocolVersion":match p["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ppm-assistant","version":"1.0.0"}}),
         Some("ping")=>json!({}),
         Some("tools/list")=>{
-            let include_settings = api::db(s, |db| Ok(settings_tools::tools_on(db))).await.unwrap_or(false);
-            json!({"tools": all_tool_definitions(include_settings)})
+            let (include_settings, include_org) = api::db(s, |db| {
+                Ok((settings_tools::tools_on(db), crate::org::enabled(db).unwrap_or(false)))
+            })
+            .await
+            .unwrap_or((false, false));
+            json!({"tools": all_tool_definitions(include_settings, include_org)})
+        }
+        Some("tools/call") if p["name"] == super::hub_tools::ATTENTION => {
+            match super::hub_tools::call_attention(&s, &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"] == super::hub_tools::ANSWER_APPROVAL => {
+            match super::hub_tools::call_answer_approval(&s, &caller, p["arguments"].clone()).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
+        Some("tools/call") if p["name"] == super::hub_tools::CARD_WITHDRAW => {
+            match super::report_tools::call_assistant_withdraw(&s, &caller, &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"] == super::hub_tools::CLI_REFERENCE => {
+            let sid = caller.clone();
+            let provider = api::db(s.clone(), move |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT a.provider FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1",
+                        [&sid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })
+            .await
+            .ok()
+            .flatten();
+            match super::cli_reference::call(&s, &p["arguments"], provider.as_deref()) {
+                Ok(text) => text_result(&text, false),
+                Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"] == super::org_tools::TOOL => {
+            match super::org_tools::call(&s, &p["arguments"]).await {
+                Ok(text) => text_result(&text, false),
+                Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::manager_tools::TOOLS.contains(&n)) => {
+            match super::manager_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
         }
         Some("tools/call") if p["name"].as_str().is_some_and(|n|super::notebook_tools::TOOLS.contains(&n))=>{
             match super::notebook_tools::call(&s,&caller,p["name"].as_str().unwrap_or_default(),&p["arguments"]).await{
@@ -255,7 +318,7 @@ mod tests {
 
     #[test]
     fn every_advertised_assistant_and_sessions_tool_is_in_tool_policy_own_mcp_tools() {
-        for tool in all_tool_definitions(true) {
+        for tool in all_tool_definitions(true, true) {
             let name = tool["name"].as_str().expect("assistant tool name");
             let full = format!("mcp__ppm-assistant__{name}");
             assert!(

@@ -76,6 +76,49 @@ fn project_path(db: &Connection, name: &str) -> Result<String, Failure> {
     .optional()?
     .ok_or_else(|| missing(format!("No project named \"{name}\"")))
 }
+pub(crate) fn check_assign_in_db(
+    db: &Connection,
+    project: &str,
+    project_path: &str,
+    id: &str,
+) -> Result<(), Failure> {
+    let is_asst: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if is_asst {
+        return Err(api::bad("A PPM Assistant session cannot be a manager chat"));
+    }
+    let info: Option<(String, bool, bool)> = db
+        .query_row(
+            "SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match info {
+        Some((owner, _, _)) if owner == "__assistant__" => {
+            Err(api::bad("A PPM Assistant session cannot be a manager chat"))
+        }
+        Some((_, _, true)) => Err(api::bad("A design chat cannot be a manager chat")),
+        Some((_, true, _)) => Err(api::bad("Manager chats run on Claude for now")),
+        Some((owner, _, _)) if owner != project => Err(api::bad(format!(
+            "That chat belongs to another project, not {project}"
+        ))),
+        Some(_) => Ok(()),
+        None => {
+            if super::project_scope::has_claude_transcript(id, project_path) {
+                Ok(())
+            } else {
+                Err(missing(format!("No Claude chat with that id in {project}")))
+            }
+        }
+    }
+}
+
 fn validate_chat(db: &Connection, project: &str, id: &str) -> Result<(), Failure> {
     let info:Option<(String,bool,bool)>=db.query_row("SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     match info {
@@ -150,11 +193,179 @@ pub(crate) fn current_or_retired_project(db: &Connection, project: &str) -> Resu
 async fn assign(State(s): State<Server>, Path(project): Path<String>, raw: Bytes) -> Reply {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let id = valid_id(body["sessionId"].as_str())?.to_owned();
-    set_manager_as(s, project, Some(id), String::new(), "user").await
+    set_manager_as(s, project, Some(id), String::new(), "user", false).await
 }
 
 pub(crate) async fn assign_by_assistant(s: Server, project: String, session_id: String) -> Result<(), Failure> {
-    set_manager_as(s, project, Some(session_id), String::new(), "assistant").await.map(|_| ())
+    set_manager_as(s, project, Some(session_id), String::new(), "assistant", false).await.map(|_| ())
+}
+
+#[derive(Debug)]
+pub(crate) enum AssignExpected {
+    Assigned { replaced: Option<String> },
+    /// Manager row changed before the write transaction ran (`Option<String>` is the current manager id).
+    StaleManager(Option<String>),
+    /// Target project or chat ceased to match the card snapshot before the write transaction ran.
+    StaleTarget(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum UnassignExpected {
+    Unassigned,
+    /// Manager row changed or disappeared before the write transaction ran.
+    Stale,
+}
+
+/// Atomically compares `(expected_project_key, expected_manager)` and assigns `session_id` inside one
+/// `IMMEDIATE` transaction so a concurrent writer cannot be silently overwritten.
+pub(crate) async fn assign_by_assistant_expected(
+    s: Server,
+    project_name: String,
+    expected_project_key: String,
+    session_id: String,
+    expected_manager: Option<String>,
+) -> Result<AssignExpected, Failure> {
+    assign_by_assistant_expected_with_root(s, project_name, expected_project_key, session_id, expected_manager, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn assign_by_assistant_expected_in(
+    s: Server,
+    project_name: String,
+    expected_project_key: String,
+    session_id: String,
+    expected_manager: Option<String>,
+    claude_root: std::path::PathBuf,
+) -> Result<AssignExpected, Failure> {
+    assign_by_assistant_expected_with_root(s, project_name, expected_project_key, session_id, expected_manager, Some(claude_root)).await
+}
+
+async fn assign_by_assistant_expected_with_root(
+    s: Server,
+    project_name: String,
+    expected_project_key: String,
+    session_id: String,
+    expected_manager: Option<String>,
+    claude_root: Option<std::path::PathBuf>,
+) -> Result<AssignExpected, Failure> {
+    let project_for_tx = project_name.clone();
+    let key_for_tx = expected_project_key.clone();
+    let sid_for_tx = session_id.clone();
+    let outcome = api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_key: Option<String> = tx
+            .query_row("SELECT path FROM projects WHERE name=?", [&project_for_tx], |r| r.get(0))
+            .optional()?;
+        if current_key.as_deref() != Some(key_for_tx.as_str()) {
+            return Ok(Err(AssignExpected::StaleTarget(format!(
+                "No registered project is named \"{project_for_tx}\" at the folder the card showed."
+            ))));
+        }
+        let listed = super::project_scope::Listed {
+            name: project_for_tx.clone(),
+            path: key_for_tx.clone(),
+        };
+        if let Err(msg) = super::project_scope::resolve_session_target_in(
+            &tx,
+            &listed,
+            &Value::String(sid_for_tx.clone()),
+            Some(&Value::String("claude".into())),
+            claude_root.as_deref(),
+        ) {
+            return Ok(Err(AssignExpected::StaleTarget(msg)));
+        }
+        if let Err(err) = check_assign_in_db(&tx, &project_for_tx, &key_for_tx, &sid_for_tx) {
+            return Ok(Err(AssignExpected::StaleTarget(err.1)));
+        }
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT session_id FROM manager_chats WHERE project_key=?",
+                [&key_for_tx],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if previous != expected_manager {
+            return Ok(Err(AssignExpected::StaleManager(previous)));
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES(?1,?2,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            params![&sid_for_tx, &project_for_tx],
+        )?;
+        let mut touched = vec![project_for_tx.clone()];
+        let other_projects: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.project_key, coalesce(p.name, '')
+                   FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
+                  WHERE m.session_id=?1 AND m.project_key<>?2",
+            )?;
+            let rows = stmt
+                .query_map(params![&sid_for_tx, &key_for_tx], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (other_key, other_name) in other_projects {
+            retire_row(&tx, &other_key)?;
+            let name = if other_name.is_empty() {
+                other_key.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned()
+            } else {
+                other_name
+            };
+            if !name.is_empty() && !touched.contains(&name) {
+                touched.push(name);
+            }
+        }
+        let now = jiff::Timestamp::now().as_millisecond();
+        tx.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+             VALUES(?1,?1,?2,'claude','assistant',?3) ON CONFLICT(project_key) DO UPDATE SET
+             project_path=excluded.project_path,session_id=excluded.session_id,provider_id=excluded.provider_id,
+             assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at",
+            params![&key_for_tx, &sid_for_tx, now],
+        )?;
+        let restored = tx.execute(
+            "UPDATE manager_chats SET
+             (digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)=
+             (SELECT digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at
+              FROM manager_project_settings WHERE project_key=?1)
+             WHERE project_key=?1 AND EXISTS(SELECT 1 FROM manager_project_settings WHERE project_key=?1)",
+            [&key_for_tx],
+        )?;
+        if restored > 0 {
+            tx.execute("DELETE FROM manager_project_settings WHERE project_key=?", [&key_for_tx])?;
+        } else {
+            tx.execute(
+                "UPDATE manager_chats SET (rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)=
+                 (SELECT approved,accepted,proposed,pending_hash,approved_at FROM org_rules WHERE scope_kind='project' AND scope_id=?1)
+                 WHERE project_key=?1 AND EXISTS(SELECT 1 FROM org_rules WHERE scope_kind='project' AND scope_id=?1)",
+                [&key_for_tx],
+            )?;
+        }
+        if previous.as_deref() != Some(sid_for_tx.as_str()) {
+            crate::tasks::manager_assigned(&tx, &key_for_tx, now)?;
+        }
+        tx.commit()?;
+        Ok(Ok((previous.filter(|old| old != &sid_for_tx), touched)))
+    })
+    .await?;
+
+    match outcome {
+        Err(stale) => Ok(stale),
+        Ok((replaced, touched)) => {
+            crate::org::seed_manager_rules(
+                &s,
+                crate::org::RulesTarget {
+                    project_key: expected_project_key.clone(),
+                    project_path: expected_project_key,
+                    project_name,
+                    session_id,
+                },
+            )
+            .await;
+            announce_managers_for(&s, &touched).await;
+            Ok(AssignExpected::Assigned { replaced })
+        }
+    }
 }
 
 async fn create(State(s): State<Server>, Path(project): Path<String>, raw: Bytes) -> Result<(StatusCode,Json<Value>),Failure> {
@@ -165,16 +376,24 @@ async fn create(State(s): State<Server>, Path(project): Path<String>, raw: Bytes
             .ok_or_else(||api::bad("title must be text of at most 200 characters"))?,
     };
     let title=if title.is_empty(){format!("QL {project}")}else{title.to_owned()};
-    Ok((StatusCode::CREATED,set_manager_as(s,project,None,title,"user").await?))
+    Ok((StatusCode::CREATED,set_manager_as(s,project,None,title,"user",false).await?))
 }
 
-async fn set_manager_as(s: Server, project: String, existing: Option<String>, title: String, assigned_by: &'static str) -> Reply {
+async fn set_manager_as(s: Server, project: String, existing: Option<String>, title: String, assigned_by: &'static str, only_if_none: bool) -> Reply {
     let project_name = project.clone();
     let (key, id, mode, previous, touched) = api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let key = project_path(&tx, &project)?;
         let (id,mode)=if let Some(id)=existing {
-            validate_chat(&tx, &project, &id)?;
+            if assigned_by == "assistant" {
+                check_assign_in_db(&tx, &project, &key, &id)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES(?1,?2,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                    params![&id, &project],
+                )?;
+            } else {
+                validate_chat(&tx, &project, &id)?;
+            }
             (id,None)
         }else{
             let mode:String=tx.query_row("SELECT coalesce((SELECT json_extract(value,'$.manager_default_mode') FROM settings WHERE key='assistant'),'default')",[],|r|r.get(0))?;
@@ -183,6 +402,16 @@ async fn set_manager_as(s: Server, project: String, existing: Option<String>, ti
             tx.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,?)",params![id,mode])?;
             (id,Some(mode))
         };
+        let previous: Option<String> = tx.query_row(
+            "SELECT session_id FROM manager_chats WHERE project_key=?", [&key], |r| r.get(0)
+        ).optional()?;
+        if only_if_none {
+            if let Some(ref prev) = previous {
+                if prev != &id {
+                    return Err(api::bad(format!("{project} already has a manager chat (session {prev})")));
+                }
+            }
+        }
         let mut touched = vec![project.clone()];
         let other_projects: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
@@ -206,9 +435,6 @@ async fn set_manager_as(s: Server, project: String, existing: Option<String>, ti
                 touched.push(name);
             }
         }
-        let previous: Option<String> = tx.query_row(
-            "SELECT session_id FROM manager_chats WHERE project_key=?", [&key], |r| r.get(0)
-        ).optional()?;
         let now = jiff::Timestamp::now().as_millisecond();
         tx.execute("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
             VALUES(?1,?1,?2,'claude',?3,?4) ON CONFLICT(project_key) DO UPDATE SET
@@ -325,18 +551,87 @@ fn announce(s: &Server, project: &str, managers: Vec<Value>) {
     }
 }
 
-async fn remove(State(s): State<Server>, Path(project): Path<String>) -> Reply {
-    api::db(s.clone(),move |db| {
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let key=current_or_retired_project(&tx,&project)?;
+/// Atomically compares `(projects.path for project, expected_project_key, expected_manager)` and
+/// removes the manager row inside one `IMMEDIATE` transaction so a project path move or a newly
+/// assigned manager committed concurrently can never cause a stale delete or settings copy.
+pub(crate) async fn unassign_by_assistant_expected(
+    s: Server,
+    project: String,
+    expected_project_key: String,
+    expected_manager: String,
+) -> Result<UnassignExpected, Failure> {
+    let s_for_tx = s.clone();
+    let project_for_tx = project.clone();
+    let managers_after = api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_key: Option<String> = tx
+            .query_row(
+                "SELECT path FROM projects WHERE name=?",
+                [&project_for_tx],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current_key.as_deref() != Some(expected_project_key.as_str()) {
+            return Ok(None);
+        }
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT session_id FROM manager_chats WHERE project_key=?",
+                [&expected_project_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(expected_manager.as_str()) {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO manager_project_settings(project_key,digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)
+             SELECT project_key,digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at
+               FROM manager_chats WHERE project_key=?1 AND session_id=?2",
+            params![&expected_project_key, &expected_manager],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM manager_chats WHERE project_key=?1 AND session_id=?2",
+            params![&expected_project_key, &expected_manager],
+        )?;
+        if removed == 0 {
+            return Ok(None);
+        }
+        let managers = summaries(&tx, &s_for_tx)?;
+        tx.commit()?;
+        Ok(Some(managers))
+    })
+    .await?;
+
+    match managers_after {
+        Some(managers) => {
+            announce(&s, &project, managers);
+            Ok(UnassignExpected::Unassigned)
+        }
+        None => Ok(UnassignExpected::Stale),
+    }
+}
+
+pub(crate) async fn unassign_by_assistant(s: Server, project: String) -> Result<bool, Failure> {
+    api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = current_or_retired_project(&tx, &project)?;
         tx.execute("INSERT OR REPLACE INTO manager_project_settings(project_key,digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)
             SELECT project_key,digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at FROM manager_chats WHERE project_key=?", [&key])?;
-        let removed=tx.execute("DELETE FROM manager_chats WHERE project_key=?",[key])?>0;
-        let managers=if removed {Some(summaries(&tx,&s)?)}else{None};
+        let removed = tx.execute("DELETE FROM manager_chats WHERE project_key=?", [key])? > 0;
+        let managers = if removed { Some(summaries(&tx, &s)?) } else { None };
         tx.commit()?;
-        if let Some(managers)=managers {announce(&s,&project,managers);}
-        Ok(api::ok(json!({"removed":removed})))
-    }).await
+        if let Some(managers) = managers {
+            announce(&s, &project, managers);
+        }
+        Ok(removed)
+    })
+    .await
+}
+
+async fn remove(State(s): State<Server>, Path(project): Path<String>) -> Reply {
+    let removed = unassign_by_assistant(s, project).await?;
+    Ok(api::ok(json!({"removed": removed})))
 }
 
 async fn update(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply {

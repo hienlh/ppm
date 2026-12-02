@@ -106,6 +106,10 @@ impl Cards {
             || self.ppm.iter().any(|c| c["requestId"] == id)
     }
 
+    pub(super) fn queued_count(&self) -> usize {
+        self.provider.len() + self.ppm.len()
+    }
+
     pub(super) fn find(&self, state: &Value, id: &str) -> Option<Value> {
         if state["pendingApproval"]["requestId"] == id {
             return Some(state["pendingApproval"].clone());

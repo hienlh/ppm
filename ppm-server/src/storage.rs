@@ -3,7 +3,12 @@ use std::{
     env, fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
+
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+// Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
+const SCHEMA_VERSION: i64 = 1;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -37,8 +42,9 @@ pub fn data_home() -> Result<PathBuf> {
 pub fn open(home: &Path) -> Result<Connection> {
     open_known(home,None)
 }
-pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
+pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
     let path = home.join("ppm-rs.db");
+    let mut known_match = false;
     for name in [
         "ppm-rs.db",
         "ppm-rs.db-wal",
@@ -46,12 +52,27 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         "ppm-rs.db-journal",
     ] {
         match fs::symlink_metadata(home.join(name)) {
-            Ok(m) if !m.is_file() || (m.nlink() != 1 && !(name=="ppm-rs.db" && known==Some((m.dev(),m.ino())))) => return Err("unsafe database file".into()),
+            Ok(m) if !m.is_file() || (m.nlink() != 1 && !(name == "ppm-rs.db" && known == Some((m.dev(), m.ino())))) => {
+                return Err("unsafe database file".into());
+            }
+            Ok(m) if name == "ppm-rs.db" && known == Some((m.dev(), m.ino())) => {
+                known_match = true;
+            }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => (),
         }
     }
     let db = Connection::open(path)?;
+    // Set busy_timeout before any pragma or statement so concurrent openers never fail in 0 ms.
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if known_match && version >= SCHEMA_VERSION {
+        // Initial open already switched the file to WAL, ran schema init, and seeded auth.
+        // Keeping subsequent handles to connection-local pragmas avoids taking a write lock on reads.
+        db.execute_batch("PRAGMA foreign_keys=ON;")?;
+        return Ok(db);
+    }
+    db.query_row("PRAGMA journal_mode=WAL;", [], |_| Ok(()))?;
     db.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL, image TEXT, filters TEXT);
         CREATE TABLE IF NOT EXISTS project_settings(name TEXT PRIMARY KEY REFERENCES projects(name) ON DELETE CASCADE ON UPDATE CASCADE, extra TEXT NOT NULL);
@@ -96,8 +117,13 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS journal_pages(project TEXT NOT NULL,day TEXT NOT NULL,body TEXT NOT NULL,revision INTEGER NOT NULL,updated INTEGER NOT NULL,actor TEXT NOT NULL,PRIMARY KEY(project,day));
         CREATE TABLE IF NOT EXISTS journal_history(id INTEGER PRIMARY KEY,project TEXT NOT NULL,day TEXT NOT NULL,previous TEXT NOT NULL,revision INTEGER NOT NULL,at INTEGER NOT NULL,actor TEXT NOT NULL,kind TEXT NOT NULL,undo_of INTEGER,undone_by INTEGER);
         CREATE INDEX IF NOT EXISTS journal_history_page ON journal_history(project,day,id);
-        CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);
-        INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;
+        CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);")?;
+    if !db.prepare("SELECT 1 FROM auth")?.exists([])? {
+        db.execute(
+            "INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth)",
+            [],
+        )?;
+    }
     if !db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='color'")?.exists([])? {
         db.execute_batch("ALTER TABLE projects ADD COLUMN color TEXT;")?;
     }
@@ -119,13 +145,200 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
     db.execute_batch(include_str!("vault/schema.sql"))?;
     db.execute_batch(include_str!("proxy/schema.sql"))?;
     db.execute_batch(include_str!("jira/schema.sql"))?;
-    if known.is_none() {
-        db.execute_batch(include_str!("tasks/schema.sql"))?;
-        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {
-            db.execute("ALTER TABLE manager_chats ADD COLUMN approves INTEGER NOT NULL DEFAULT 0", [])?;
-        }
-        db.execute_batch(include_str!("group_chat/schema.sql"))?;
-        db.execute_batch(include_str!("schedules/schema.sql"))?;
+    db.execute_batch(include_str!("tasks/schema.sql"))?;
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {
+        db.execute("ALTER TABLE manager_chats ADD COLUMN approves INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    db.execute_batch(include_str!("group_chat/schema.sql"))?;
+    db.execute_batch(include_str!("schedules/schema.sql"))?;
+    if version < SCHEMA_VERSION {
+        db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
     }
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn open_sets_busy_timeout_wal_and_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).unwrap();
+        let timeout: i64 = db.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        let journal: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let fk: i64 = db.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout, 5000);
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn open_known_fast_path_reads_concurrently_without_taking_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = open(dir.path()).unwrap();
+        let token: String = init.query_row("SELECT token FROM auth", [], |r| r.get(0)).unwrap();
+        drop(init);
+        let meta = fs::metadata(dir.path().join("ppm-rs.db")).unwrap();
+        let db_id = (meta.dev(), meta.ino());
+
+        // Hold an active WAL write transaction from an external connection (simulating a fixture seed).
+        let writer = Connection::open(dir.path().join("ppm-rs.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO settings(key,value) VALUES('probe','1');").unwrap();
+
+        // Opening an initialized server handle must succeed immediately without colliding on DDL or auth writes.
+        let reader = open_known(dir.path(), Some(db_id)).expect("open_known while external writer active");
+        let timeout: i64 = reader.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        let fk: i64 = reader.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        let seen: String = reader.query_row("SELECT token FROM auth", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout, 5000);
+        assert_eq!(fk, 1);
+        assert_eq!(seen, token);
+
+        writer.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[test]
+    fn open_waits_for_transient_exclusive_lock_via_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ppm-rs.db");
+        // Seed a DELETE-mode database so switching to WAL in `open` requires the exclusive lock;
+        // if `busy_timeout` were missing or set after `journal_mode=WAL`, `open` would fail in 0 ms.
+        {
+            let seed = Connection::open(&db_path).unwrap();
+            seed.execute_batch("CREATE TABLE pre_lock(v TEXT);").unwrap();
+        }
+        let locked = Arc::new(Barrier::new(2));
+        let locked_bg = locked.clone();
+        let handle = std::thread::spawn(move || {
+            let holder = Connection::open(&db_path).unwrap();
+            holder
+                .execute_batch("BEGIN EXCLUSIVE; INSERT INTO pre_lock VALUES('1');")
+                .unwrap();
+            locked_bg.wait();
+            std::thread::sleep(Duration::from_millis(150));
+            holder.execute_batch("COMMIT;").unwrap();
+        });
+
+        locked.wait();
+        let started = std::time::Instant::now();
+        let reopened = open(dir.path()).expect("open should wait on busy_timeout instead of failing immediately");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        let val: String = reopened
+            .query_row("SELECT v FROM pre_lock", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "1");
+        let journal: String = reopened
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn wal_anchor_keeps_wal_alive_across_short_lived_writes_without_blocking_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = open(dir.path()).unwrap();
+        let db_path = dir.path().join("ppm-rs.db");
+        let meta = fs::metadata(&db_path).unwrap();
+        let db_id = (meta.dev(), meta.ino());
+
+        // Short-lived write connections opening and closing must not trigger walClose()
+        // unlink/exclusive lock while the server's idle anchor connection is held.
+        let home_bg = dir.path().to_path_buf();
+        let start = Arc::new(Barrier::new(2));
+        let start_bg = start.clone();
+        let writer = std::thread::spawn(move || {
+            start_bg.wait();
+            for i in 0..50 {
+                let conn = open_known(&home_bg, Some(db_id)).unwrap();
+                conn.execute(
+                    "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    rusqlite::params![format!("k{i}"), "v"],
+                )
+                .unwrap();
+            }
+        });
+
+        start.wait();
+        for _ in 0..50 {
+            // External connection with default busy_timeout = 0 preparing a statement,
+            // matching p8-assistant.mjs's direct bun:sqlite opens.
+            let ext = Connection::open(&db_path).unwrap();
+            ext.prepare("INSERT INTO settings(key,value) VALUES(?,?)")
+                .expect("prepare with busy_timeout=0 must not hit SQLITE_BUSY from walClose()");
+        }
+        writer.join().unwrap();
+
+        assert!(dir.path().join("ppm-rs.db-wal").exists());
+        assert!(dir.path().join("ppm-rs.db-shm").exists());
+        let (busy, log, checkpointed): (i64, i64, i64) = anchor
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(checkpointed, log);
+
+        drop(anchor);
+        assert!(!dir.path().join("ppm-rs.db-wal").exists());
+    }
+
+    #[test]
+    fn open_known_migrates_older_schema_db_before_taking_fast_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ppm-rs.db");
+        // Simulate an older ppm-rs build's database (user_version = 0, missing newer columns/tables).
+        {
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE projects(name TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL, image TEXT, filters TEXT);
+                 CREATE TABLE chat_sessions(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name), title TEXT NOT NULL, created TEXT NOT NULL);
+                 INSERT INTO projects(name, path, sort_order) VALUES('demo', '/tmp/demo', 0);
+                 INSERT INTO chat_sessions(id, project, title, created) VALUES('s1', 'demo', 'Old chat', '2026-01-01');
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        }
+        let meta = fs::metadata(&db_path).unwrap();
+        let db_id = (meta.dev(), meta.ino());
+
+        // Even with a matching (dev, ino), user_version < SCHEMA_VERSION must run full DDL + migrations.
+        let upgraded = open_known(dir.path(), Some(db_id)).expect("upgrade older schema db");
+        let version: i64 = upgraded.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let journal: String = upgraded.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let has_color: bool = upgraded
+            .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='color'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        let project_notnull: bool = upgraded
+            .query_row(
+                "SELECT [notnull] FROM pragma_table_info('chat_sessions') WHERE name='project'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_approves: bool = upgraded
+            .prepare("SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        assert!(has_color);
+        assert!(!project_notnull);
+        assert!(has_approves);
+
+        // Now that user_version >= SCHEMA_VERSION, open_known takes the fast path even while a writer is active.
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO settings(key,value) VALUES('migrated','1');")
+            .unwrap();
+        let fast = open_known(dir.path(), Some(db_id)).expect("fast path after migration");
+        let title: String = fast
+            .query_row("SELECT title FROM chat_sessions WHERE id='s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Old chat");
+        writer.execute_batch("COMMIT;").unwrap();
+    }
 }
