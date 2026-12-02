@@ -1341,13 +1341,16 @@ fn session_ids_of(server: &Server, preview: &Mutex<Preview>, chat: &str) -> Vec<
 /// permission requests a cancel answers `cancelled` (Antigravity). Each runs its write, its flush and its card's end
 /// (`reason`, plus the trace's refusal when there is a `trace`) in one task the actor cannot cancel, owned meanwhile by
 /// a `DeclineGuard`, so a delete leaves the card to the decline (`Cards::close`). A decline whose chat was closed before
-/// it began is not written: the close ended its card (Hold 14). The first failed write stops the rest and comes back.
+/// it began is not written: the close ended its card (Hold 14). A failed write leaves its card as it was; `OnFailure`
+/// says whether the rest are still written (Antigravity's cancel answers every request it can) or the error comes back
+/// at once (Claude's and Codex's supersede).
 async fn decline_owned<T, Fut>(
     declines: Vec<(String, T)>,
     send: impl Fn(T) -> Fut,
     trace: Option<&Arc<Mutex<crate::session_trace::Recorder>>>,
     card: &LiveCard,
     reason: &'static str,
+    on_failure: OnFailure,
 ) -> io::Result<()>
 where
     Fut: std::future::Future<Output = io::Result<()>> + Send + 'static,
@@ -1364,9 +1367,21 @@ where
             }
             card.finish(&id, Some(ResolvedCard::ended(false, reason, true)));
         });
-        declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")))?;
+        let written = declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")));
+        if let (Err(e), OnFailure::Stop) = (written, on_failure) {
+            return Err(e);
+        }
     }
     Ok(())
+}
+
+/// What `decline_owned` does after a failed write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OnFailure {
+    /// Return the error; nothing after it is written.
+    Stop,
+    /// Go on with the next decline (each is answered on its own, best effort).
+    Continue,
 }
 
 /// A forced decline's write (Hold 12): the provider write, `write_all` and `flush`, and once it is flushed `then` (the
@@ -4075,7 +4090,7 @@ impl Turn {
                                     let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}});
                                     (id, frame)
                                 }).collect::<Vec<_>>();
-                                decline_owned(declines, |frame| conn.send_owned(&frame), Some(&self.trace), &self.live_card(), "superseded_by_message").await?;
+                                decline_owned(declines, |frame| conn.send_owned(&frame), Some(&self.trace), &self.live_card(), "superseded_by_message", OnFailure::Stop).await?;
                                 let mut state = self.state.lock().unwrap();
                                 self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
                             }
@@ -5117,7 +5132,7 @@ impl Turn {
                                     let decision = if entry.legacy { "denied" } else { "decline" };
                                     (id, json!({"id":entry.rpc_id,"result":{"decision":decision}}))
                                 }).collect::<Vec<_>>();
-                                decline_owned(declines, |frame| rpc.send_owned(&frame), Some(&self.trace), &self.live_card(), "superseded_by_message").await?;
+                                decline_owned(declines, |frame| rpc.send_owned(&frame), Some(&self.trace), &self.live_card(), "superseded_by_message", OnFailure::Stop).await?;
                                 let mut state = self.state.lock().unwrap();
                                 self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
                             }
@@ -6278,8 +6293,9 @@ impl Turn {
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
                             // FORCED-DECLINE: Antigravity's requests a cancel answers.
-                            // Each request's `cancelled` answer and its card's end are owned like any forced decline; a write
-                            // that fails leaves the rest to the `clear_all` below, as before.
+                            // Each request's `cancelled` answer and its card's end are owned like any forced decline. Every
+                            // request is answered on its own, as before: one failed write does not keep the others from theirs,
+                            // and leaves its own card to the `clear_all` below.
                             let declines = pending_perms.drain().map(|(id, entry)| (id, entry.rpc_id)).collect::<Vec<_>>();
                             let rpc = live.client.rpc.clone();
                             let _ = decline_owned(
@@ -6291,6 +6307,7 @@ impl Turn {
                                 None,
                                 &self.live_card(),
                                 "cancelled",
+                                OnFailure::Continue,
                             )
                             .await;
                             live.client
@@ -9392,6 +9409,11 @@ impl DeclineKind {
         }
     }
 
+    /// Antigravity's cancel answers every request it can; Claude's and Codex's supersede stops at the first failure.
+    fn on_failure(self) -> OnFailure {
+        if self == Self::Antigravity { OnFailure::Continue } else { OnFailure::Stop }
+    }
+
     /// Claude's and Codex's arms record the refusal in the session trace; Antigravity's cancel does not.
     fn trace(self, server: &Server, sid: &str) -> Option<Arc<Mutex<crate::session_trace::Recorder>>> {
         (self != Self::Antigravity).then(|| {
@@ -9456,7 +9478,8 @@ async fn deleting_a_chat_during_a_forced_decline_ends_its_card_once() {
                 let (send, trace) = (kind.sender(input), kind.trace(&server, &sid));
                 // The arm, from the decline on (the other card is the one the arm's clear_all would end).
                 let declines = vec![(rid.clone(), frame)];
-                let mut actor = Box::pin(async move { decline_owned(declines, send, trace.as_ref(), &card, reason).await });
+                let on_failure = kind.on_failure();
+                let mut actor = Box::pin(async move { decline_owned(declines, send, trace.as_ref(), &card, reason, on_failure).await });
                 tokio::select! {
                     r = actor.as_mut() => panic!("{what}: ended with the flush held: {r:?}"),
                     _ = flushing.notified() => {}
@@ -9489,7 +9512,8 @@ async fn deleting_a_chat_during_a_forced_decline_ends_its_card_once() {
                 assert_eq!(log(&rid), vec![expected], "{what}: one terminal reason");
                 assert!(state.lock().unwrap()["pendingApproval"].is_null(), "{what}: nothing is shown in the closed chat");
                 if let Some(r) = result {
-                    assert_eq!(r.is_ok(), flushed, "{what}: {r:?}");
+                    // Antigravity's cancel goes on past a failed answer and reports none.
+                    assert_eq!(r.is_ok(), flushed || kind.on_failure() == OnFailure::Continue, "{what}: {r:?}");
                 }
             }
         }
@@ -9518,6 +9542,15 @@ fn every_forced_decline_is_written_by_decline_owned() {
         for write in [".await", ".send(", ".respond("] {
             assert!(!span.contains(write), "`{write}` between the marker and decline_owned:\n{span}");
         }
+    }
+    // Antigravity's cancel answers every request it can (as before); Claude's and Codex's supersede stop at a failure.
+    for (arm, on_failure) in arms.iter().zip(["OnFailure::Stop", "OnFailure::Stop", "OnFailure::Continue"]) {
+        let at = src.find(&format!("{marker} {arm}")).unwrap();
+        let call = at + src[at..].find("decline_owned(").unwrap();
+        // The call ends at its own `.await` (`?` or `;` after it); a closure inside it may await too.
+        let end = ["\n.await;", ".await;", ".await?"].iter().filter_map(|e| src[call..].find(e)).min().unwrap();
+        let args = &src[call..call + end];
+        assert!(args.contains(on_failure), "{arm} passes {on_failure}:\n{args}");
     }
 }
 
@@ -10775,7 +10808,8 @@ async fn a_decline_whose_chat_was_closed_first_is_never_written() {
         let ((one, reason), (two, _)) = (kind.decline(7), kind.decline(8));
         let (send, trace) = (kind.sender(input), kind.trace(&server, &sid));
         let declines = vec![(first.clone(), one), (second.clone(), two)];
-        let looping = tokio::spawn(async move { decline_owned(declines, send, trace.as_ref(), &card, reason).await });
+        let on_failure = kind.on_failure();
+        let looping = tokio::spawn(async move { decline_owned(declines, send, trace.as_ref(), &card, reason, on_failure).await });
         tokio::time::timeout(std::time::Duration::from_secs(5), flushing.notified()).await.expect("the first decline is flushing");
         {
             let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
@@ -10793,5 +10827,84 @@ async fn a_decline_whose_chat_was_closed_first_is_never_written() {
         assert_eq!(answered, vec![json!(7)], "{what}: only the first decline is written");
         assert_eq!(log(&first), vec![(reason, false)], "{what}: one terminal reason");
         assert_eq!(log(&second), vec![("cancelled", false)], "{what}: one terminal reason");
+    }
+}
+
+/// A provider stdin whose first write is refused and every later one goes through, recording what was delivered.
+#[cfg(test)]
+struct FailsFirstWriter {
+    delivered: Arc<Mutex<Vec<u8>>>,
+    refused: bool,
+}
+
+#[cfg(test)]
+impl tokio::io::AsyncWrite for FailsFirstWriter {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<io::Result<usize>> {
+        if !self.refused {
+            self.refused = true;
+            return std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "write refused")));
+        }
+        self.delivered.lock().unwrap().extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A failed forced decline: Antigravity's cancel still answers the next request (each is answered on its own, as
+/// before), ending that one's card, and leaves the failed one's card for the turn's `clear_all`; Claude's and Codex's
+/// supersede stop at the failure and hand it back, writing nothing more. The first write is refused, the second would go.
+#[cfg(test)]
+#[tokio::test]
+async fn a_failed_forced_decline_stops_claude_and_codex_but_antigravity_answers_the_rest() {
+    use super::approval_queue::RESOLVED_LOG;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let log = |id: &str| RESOLVED_LOG.lock().unwrap().get(id).cloned().unwrap_or_default();
+    for kind in DeclineKind::ALL {
+        let what = format!("{kind:?}");
+        let (sid, first, second) = (format!("sess-fu3-{what}"), format!("req-fu3-{what}-1"), format!("req-fu3-{what}-2"));
+        let events = broadcast::channel(32).0;
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
+        for request in [&first, &second] {
+            cards.lock().unwrap().offer(
+                &mut state.lock().unwrap(),
+                &events,
+                json!({"type":"approval_request","requestId":request,"tool":"Bash","input":{"command":"printf ok"}}),
+            );
+        }
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let input = crate::provider_input::ProviderInput::new(FailsFirstWriter { delivered: delivered.clone(), refused: false });
+        let card = LiveCard {
+            server: server.clone(),
+            project: "proj".into(),
+            chat: sid.clone(),
+            provider: kind.provider(),
+            state: state.clone(),
+            cards: cards.clone(),
+            events: events.clone(),
+            preview: Default::default(),
+        };
+        let ((one, reason), (two, _)) = (kind.decline(7), kind.decline(8));
+        let (send, trace) = (kind.sender(input), kind.trace(&server, &sid));
+        let result = decline_owned(vec![(first.clone(), one), (second.clone(), two)], send, trace.as_ref(), &card, reason, kind.on_failure()).await;
+        let sent = String::from_utf8(delivered.lock().unwrap().clone()).unwrap();
+        let answered: Vec<Value> = sent.lines().map(|l| kind.answered(&serde_json::from_str(l).unwrap())).collect();
+        assert_eq!(log(&first), vec![], "{what}: the card whose decline failed is left as it was");
+        assert!(cards.lock().unwrap().has(&state.lock().unwrap(), &first), "{what}");
+        if kind == DeclineKind::Antigravity {
+            assert!(result.is_ok(), "{what}: {result:?}");
+            assert_eq!(answered, vec![json!(8)], "{what}: the next request is still answered");
+            assert_eq!(log(&second), vec![(reason, false)], "{what}: and its card ended once");
+        } else {
+            assert!(result.is_err(), "{what}: the failure comes back");
+            assert_eq!(answered, Vec::<Value>::new(), "{what}: nothing more is written");
+            assert_eq!(log(&second), vec![], "{what}");
+        }
     }
 }
