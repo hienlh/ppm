@@ -343,15 +343,40 @@ impl WakeQueue {
             NEWS_OPENER
         };
         let provider_id = (d.provider)(&id).or(live.and_then(|l| l.provider_id)).unwrap_or_else(|| "claude".into());
-        let dispatch = {
+        // A turn of this chat may still be keyed by an id the chat had before a rename: `canon` answers the new id as soon
+        // as the chats know it, while the queue moves its keys only when `Migrated` arrives. And this chat may have been
+        // renamed since this pump resolved `id`. So the chat's id now and every key are resolved together, with the state
+        // released, and the reservation is made only if the queue still runs and its keys did not change meanwhile (else
+        // resolved again). A pump that finds its chat renamed starts over under the new id: what it gathered was for the old.
+        let dispatch = loop {
+            let keys: Vec<String> = {
+                let st = self.0.st.lock().unwrap();
+                if !st.running {
+                    return;
+                }
+                st.turns.keys().cloned().collect()
+            };
+            let current = (d.canon)(&id);
+            let ours = keys.iter().any(|k| *k == current || (d.canon)(k) == current);
             let mut st = self.0.st.lock().unwrap();
-            if st.turns.contains_key(&id) {
+            if !st.running {
+                return;
+            }
+            if st.turns.len() != keys.len() || keys.iter().any(|k| !st.turns.contains_key(k)) {
+                continue;
+            }
+            if ours {
+                return;
+            }
+            if current != id {
+                drop(st);
+                self.schedule(&current);
                 return;
             }
             st.next_dispatch += 1;
             let dispatch = st.next_dispatch;
             st.turns.insert(id.clone(), Turn { dispatch, batch: batch.clone(), started_at: now, sent: false, early_end: None });
-            dispatch
+            break dispatch;
         };
         // The renamed id is looked up before the queue's state is taken again: `canon` reads the chats.
         let result = d
@@ -489,6 +514,9 @@ impl WakeQueue {
         }
     }
 
+    /// Moves what the queue keeps under a chat's old id to its new one, over whatever is there, as the TypeScript queue
+    /// does (`onMigrated`): a turn it replaces leaves its news with its sources, which offer it again (the
+    /// `rename-onto-turn` trace). The queue itself never starts a second turn for one chat (`pump`).
     fn move_keys(st: &mut State, old: &str, new: &str) {
         if let Some(t) = st.turns.remove(old) {
             st.turns.insert(new.to_owned(), t);
@@ -584,6 +612,9 @@ pub mod tests {
         pub tx: broadcast::Sender<Lifecycle>,
     }
     pub fn rig_with(log: Arc<MemoryTurnLog>) -> Rig {
+        rig_custom(log, |_| {})
+    }
+    fn rig_custom(log: Arc<MemoryTurnLog>, customize: impl FnOnce(&mut WakeDeps)) -> Rig {
         let control = Arc::new(FakeControl::default());
         let clock = Arc::new(AtomicI64::new(1_000_000));
         let quiet = Arc::new(Mutex::new(false));
@@ -594,6 +625,7 @@ pub mod tests {
         let w = waits.clone();
         deps.interrupt_waits = Arc::new(move |_| { w.fetch_add(1, Ordering::SeqCst); });
         deps.turn_log = log.clone();
+        customize(&mut deps);
         let queue = WakeQueue::new(deps);
         let source = Arc::new(FakeSource::default());
         queue.add_source(source.clone());
@@ -718,12 +750,13 @@ pub mod tests {
         let mut deps = WakeDeps::new(control.clone(), Arc::new(|| 1_000_000));
         let c = calls.clone();
         deps.canon = Arc::new(move |id| {
-            // The second call is `pump`'s own after the send answered "a1": it waits there until the test lets it go.
-            if c.fetch_add(1, Ordering::SeqCst) == 1 {
+            // The third call (after `pump`'s entry and its reservation) is `pump`'s own after the send answered "a1": it
+            // waits there until the test lets it go.
+            if c.fetch_add(1, Ordering::SeqCst) == 2 {
                 reached_tx.lock().unwrap().send(()).unwrap();
                 release_rx.lock().unwrap().recv().unwrap();
             }
-            if id == "a1" && c.load(Ordering::SeqCst) > 1 { "a2".into() } else { id.to_owned() }
+            if id == "a1" && c.load(Ordering::SeqCst) > 2 { "a2".into() } else { id.to_owned() }
         });
         let queue = WakeQueue::new(deps);
         let source = Arc::new(FakeSource::default());
@@ -846,6 +879,105 @@ pub mod tests {
         r.queue.tick();
         assert_eq!(*r.source.failed.lock().unwrap(), 1);
         assert!(!r.queue.reporting("a2"));
+    }
+
+    /// A rig whose `canon` follows `aliases` (an old id to the chat's id now), as the chats answer once they know a rename.
+    fn rig_aliased_with(customize: impl FnOnce(&mut WakeDeps)) -> (Rig, Arc<Mutex<HashMap<String, String>>>) {
+        let aliases: Arc<Mutex<HashMap<String, String>>> = Default::default();
+        let map = aliases.clone();
+        let rig = rig_custom(Arc::new(MemoryTurnLog::default()), move |deps| {
+            deps.canon = Arc::new(move |id: &str| map.lock().unwrap().get(id).cloned().unwrap_or_else(|| id.to_owned()));
+            customize(deps);
+        });
+        (rig, aliases)
+    }
+    fn rig_aliased() -> (Rig, Arc<Mutex<HashMap<String, String>>>) {
+        rig_aliased_with(|_| {})
+    }
+
+    /// The two-alias collision: a chat renamed while its wake turn runs is known by its new id to `canon` (the
+    /// chats) before the queue hears `Migrated`. News for the new id must not start a second turn for the same chat beside
+    /// the one still keyed by the old id; the one turn is moved by `Migrated` and its end delivers the news once.
+    #[tokio::test]
+    async fn a_renamed_chat_gets_no_second_wake_turn_before_its_rename_reaches_the_queue() {
+        let (r, aliases) = rig_aliased();
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        r.queue.pump("a1").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1);
+        // The chats know the rename; the bus has not delivered `Migrated` yet.
+        aliases.lock().unwrap().insert("a1".into(), "a2".into());
+        r.queue.pump("a2").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1, "no second wake turn for the same chat");
+        r.tx.send(Lifecycle::Migrated { old_session_id: "a1".into(), new_session_id: "a2".into() }).unwrap();
+        settle().await;
+        r.tx.send(done("All good.")).unwrap();
+        settle().await;
+        assert_eq!(*r.source.delivered.lock().unwrap(), [("a2".to_owned(), "All good.".to_owned())], "delivered once, under the new id");
+        assert_eq!(*r.source.failed.lock().unwrap(), 0);
+    }
+
+    /// The reverse ordering: a pump that resolved its chat as `a1` is held just before its reservation (in the provider
+    /// lookup, with the queue's state released); the chat is renamed to `a2` and a pump for `a2` starts its turn. The held
+    /// pump then resolves its chat again, finds it is `a2` with a turn outstanding, and sends nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pump_that_began_before_a_rename_sends_nothing_once_the_new_id_has_its_turn() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+        let (r, aliases) = rig_aliased_with(move |deps| {
+            deps.provider = Arc::new(move |id: &str| {
+                if id == "a1" {
+                    if let Some((entered, release)) = held.lock().unwrap().take() {
+                        entered.send(()).unwrap();
+                        release.recv().unwrap();
+                    }
+                }
+                Some("claude".into())
+            });
+        });
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        let queue = r.queue.clone();
+        let old = tokio::spawn(async move { queue.pump("a1").await });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()).await.unwrap();
+        aliases.lock().unwrap().insert("a1".into(), "a2".into());
+        r.queue.pump("a2").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1, "the new id starts its turn");
+        release_tx.send(()).unwrap();
+        old.await.unwrap();
+        settle().await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1, "the pump that began under the old id sends nothing");
+    }
+
+    /// A pump that reads an empty queue and is then held while the queue is stopped (which empties it again, so the key
+    /// set looks unchanged) reserves and sends nothing: the queue's running state is read again at the reservation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pump_held_across_a_stop_sends_nothing() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+        let (r, _aliases) = rig_aliased_with(move |deps| {
+            let (held, calls) = (held.clone(), Arc::new(AtomicUsize::new(0)));
+            let canon = deps.canon.clone();
+            deps.canon = Arc::new(move |id: &str| {
+                // The first call is `pump`'s entry; the second, the reservation's own resolution of the chat, comes just
+                // after the snapshot of keys.
+                if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    if let Some((entered, release)) = held.lock().unwrap().take() {
+                        entered.send(()).unwrap();
+                        release.recv().unwrap();
+                    }
+                }
+                canon(id)
+            });
+        });
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        let queue = r.queue.clone();
+        let pumping = tokio::spawn(async move { queue.pump("a1").await });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()).await.unwrap();
+        r.queue.stop();
+        release_tx.send(()).unwrap();
+        pumping.await.unwrap();
+        assert!(r.control.sent.lock().unwrap().is_empty(), "no wake turn after the queue stopped");
     }
 }
 
@@ -1037,4 +1169,5 @@ mod wake_trace {
     scenario!(cap_matches_ts, "cap");
     scenario!(failure_and_stop_match_ts, "failure-and-stop");
     scenario!(timeout_rename_early_match_ts, "timeout-rename-early");
+    scenario!(rename_onto_turn_matches_ts, "rename-onto-turn");
 }

@@ -39,11 +39,18 @@ fn info(
         }
         None => Value::Null,
     };
-    let phase = s.chats.phase(name, &alias);
-    let state = if phase["running"] == true {
-        "working"
-    } else {
-        "idle"
+    let state = match s.chats.session_live(&id).or_else(|| s.chats.session_live(&alias)) {
+        Some(live) if live.card => "needs",
+        Some(live) if live.running => "working",
+        Some(_) => "idle",
+        None => {
+            let phase = s.chats.phase(name, &alias);
+            if phase["running"] == true {
+                "working"
+            } else {
+                "idle"
+            }
+        }
     };
     Ok(
         json!({"sessionId":id,"providerId":provider,"chatTitle":title,"state":state,"schedules":schedules,"currentTask":current}),

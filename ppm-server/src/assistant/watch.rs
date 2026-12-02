@@ -650,9 +650,8 @@ impl WatchService {
 }
 
 fn new_id() -> String {
-    use std::io::Read;
     let mut b = [0u8; 16];
-    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+    crate::platform::fill_random_bytes(&mut b).expect("no random source");
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
