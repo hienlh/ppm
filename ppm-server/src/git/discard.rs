@@ -6,10 +6,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{OpenOptionsExt, PermissionsExt},
-    },
     path::Path as Dir,
 };
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
@@ -31,21 +27,25 @@ fn target(root: &Dir, name: &str) -> Result<Option<Target>, Failure> {
         return Err(failure(format!("Refusing to touch \"{name}\".")));
     }
     let full = root.join(name);
-    let parent = match fs::File::open(full.parent().ok_or_else(|| failure("Missing parent"))?) {
+    let parent = match crate::platform::open_dir_readonly(
+        full.parent().ok_or_else(|| failure("Missing parent"))?,
+    ) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(failure(e)),
     };
-    let fd = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
-    let real = fs::read_link(&fd).map_err(failure)?;
-    if !real.starts_with(root) || real.starts_with(root.join(".git")) {
+    let real = crate::platform::fd_real_path(&parent).map_err(failure)?;
+    if !crate::platform::path_starts_with_root(&real, root)
+        || crate::platform::path_starts_with_root(&real, &root.join(".git"))
+    {
         return Err(failure(format!("\"{name}\" is outside the repository.")));
     }
+    let dir_path = crate::platform::fd_access_path(&parent).map_err(failure)?;
     let basename = full
         .file_name()
         .ok_or_else(|| failure("Missing filename"))?;
     Ok(Some(Target {
-        path: fd.join(basename),
+        path: dir_path.join(basename),
         _parent: parent,
     }))
 }
@@ -59,7 +59,7 @@ fn snapshot(root: &Dir, name: &str) -> Result<(Value, Option<Vec<u8>>), Failure>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return missing(),
         Err(e) => return Err(failure(e)),
     };
-    if meta.is_symlink() {
+    if crate::platform::is_symlink_or_reparse(&meta) {
         return Ok((
             json!({"kind":"link","target":fs::read_link(slot.path).map_err(failure)?}),
             None,
@@ -68,13 +68,7 @@ fn snapshot(root: &Dir, name: &str) -> Result<(Value, Option<Vec<u8>>), Failure>
     if !meta.is_file() || meta.len() > FILE_LIMIT {
         return Ok((Value::Null, None));
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(
-            rustix::fs::OFlags::NOFOLLOW.bits() as i32 | rustix::fs::OFlags::NONBLOCK.bits() as i32,
-        )
-        .open(slot.path)
-        .map_err(failure)?;
+    let file = crate::platform::open_regular_nofollow(&slot.path).map_err(failure)?;
     let meta = file.metadata().map_err(failure)?;
     if !meta.is_file() {
         return Ok((Value::Null, None));
@@ -87,7 +81,7 @@ fn snapshot(root: &Dir, name: &str) -> Result<(Value, Option<Vec<u8>>), Failure>
         return Ok((Value::Null, None));
     }
     Ok((
-        json!({"kind":"file","mode":meta.permissions().mode()&0o777,"sha":format!("{:x}",Sha256::digest(&bytes))}),
+        json!({"kind":"file","mode":crate::platform::file_mode(&meta),"sha":format!("{:x}",Sha256::digest(&bytes))}),
         Some(bytes),
     ))
 }
@@ -282,13 +276,13 @@ pub(super) async fn undo(
                     let bytes=STANDARD.decode(f["bytes"].as_str().unwrap_or("")).map_err(failure)?;
                     let mut tmp=tempfile::NamedTempFile::new_in(slot.path.parent().unwrap()).map_err(failure)?;
                     tmp.write_all(&bytes).map_err(failure)?;
-                    tmp.as_file().set_permissions(fs::Permissions::from_mode(f["before"]["mode"].as_u64().unwrap() as u32)).map_err(failure)?;
+                    crate::platform::set_file_mode(tmp.as_file(), f["before"]["mode"].as_u64().unwrap() as u32).map_err(failure)?;
                     tmp.persist(&slot.path).map_err(failure)?;
                 }
                 Some("link")=>{
                     let tmp=slot.path.with_file_name(uuid::Uuid::new_v4().to_string());
-                    std::os::unix::fs::symlink(f["before"]["target"].as_str().unwrap(),&tmp).map_err(failure)?;
-                    if let Err(e)=fs::rename(&tmp,&slot.path){let _=fs::remove_file(tmp);return Err(failure(e))}
+                    crate::platform::create_symlink(f["before"]["target"].as_str().unwrap(),&tmp).map_err(failure)?;
+                    if let Err(e)=fs::rename(&tmp,&slot.path){let _=fs::remove_file(&tmp).or_else(|_|fs::remove_dir(&tmp));return Err(failure(e))}
                 }
                 _=>return Err(failure("Invalid discard record"))
             }

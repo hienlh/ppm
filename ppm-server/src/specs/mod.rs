@@ -17,7 +17,6 @@ use axum::{
     Json, Router,
 };
 use rusqlite::OptionalExtension;
-use rustix::fs::{mkdirat, openat, Mode, OFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -92,14 +91,7 @@ fn slug(title: &str) -> String {
     }
 }
 fn directory(parent: &File, name: &str) -> Result<File, Failure> {
-    openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(internal)
+    crate::platform::openat_dir_nofollow(parent, name).map_err(internal)
 }
 fn reserve(parent: &File, base: &str) -> Result<(String, File), Failure> {
     for n in 1..=1000 {
@@ -109,12 +101,12 @@ fn reserve(parent: &File, base: &str) -> Result<(String, File), Failure> {
             format!("-{n}")
         };
         let candidate = format!("{}{}", &base[..base.len().min(63 - suffix.len())], suffix);
-        match mkdirat(parent, candidate.as_str(), Mode::from_raw_mode(0o755)) {
+        match crate::platform::mkdirat_mode(parent, candidate.as_str(), 0o755) {
             Ok(()) => {
                 let dir = directory(parent, &candidate)?;
                 return Ok((candidate, dir));
             }
-            Err(rustix::io::Errno::EXIST) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(internal(e)),
         }
     }
@@ -262,8 +254,9 @@ pub(crate) fn create_in_project(
 ) -> Result<Value, Failure> {
     let project = Project::open(PathBuf::from(&path), &s.home, &name, s.protected.clone())?;
     let project_fd = project.directory(".")?;
-    match mkdirat(&project_fd, "specs", Mode::from_raw_mode(0o755)) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+    match crate::platform::mkdirat_mode(&project_fd, "specs", 0o755) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(internal(e)),
     }
     let parent = directory(&project_fd, "specs").map_err(|_| {
@@ -337,17 +330,10 @@ pub(crate) fn create_in_project(
                 _ => include_str!("tasks.md"),
             };
             let body = template.replace("${title}", &title);
-            let fd = openat(
-                &dir,
-                format!("{file}.md"),
-                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o644),
-            )
-            .map_err(internal)?;
-            reservation.created.push(format!("{file}.md"));
-            File::from(fd)
-                .write_all(body.as_bytes())
+            let mut f = crate::platform::create_new_file_at(&dir, &format!("{file}.md"), 0o644)
                 .map_err(internal)?;
+            reservation.created.push(format!("{file}.md"));
+            f.write_all(body.as_bytes()).map_err(internal)?;
             Some(body)
         } else {
             None
@@ -387,9 +373,9 @@ impl Drop for Reservation<'_> {
             return;
         }
         for file in &self.created {
-            let _ = rustix::fs::unlinkat(self.dir, file.as_str(), rustix::fs::AtFlags::empty());
+            let _ = crate::platform::unlinkat_file(self.dir, file.as_str());
         }
-        let _ = rustix::fs::unlinkat(self.parent, self.slug, rustix::fs::AtFlags::REMOVEDIR);
+        let _ = crate::platform::unlinkat_dir(self.parent, self.slug);
     }
 }
 

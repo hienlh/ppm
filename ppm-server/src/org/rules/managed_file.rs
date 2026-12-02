@@ -2,11 +2,7 @@ use super::*;
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawFd,
-    },
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
 };
 
@@ -37,14 +33,10 @@ fn pin_existing_dir(project: &Path) -> io::Result<Option<fs::File>> {
         }
         Err(e) => return Err(e),
     };
-    if st.file_type().is_symlink() || !st.is_dir() {
+    if crate::platform::is_symlink_or_reparse(&st) || !st.is_dir() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "dir_unsafe"));
     }
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
-        .open(dir)
-        .map(Some)
+    crate::platform::open_dir_nofollow(&dir).map(Some)
 }
 
 fn ensure_pinned_dir(project: &Path) -> io::Result<fs::File> {
@@ -55,24 +47,16 @@ fn ensure_pinned_dir(project: &Path) -> io::Result<fs::File> {
         Err(e) => return Err(e),
     }
     // A pinned directory descriptor keeps both renames inside the checked directory.
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
-        .open(dir)
+    crate::platform::open_dir_nofollow(&dir)
 }
 
 fn ensure_gitignore_in(pinned: &Path) -> io::Result<()> {
     let path = pinned.join(".gitignore");
     let mut contents = String::new();
     match fs::symlink_metadata(&path) {
-        Ok(st) if st.file_type().is_symlink() || !st.is_file() => return Ok(()),
+        Ok(st) if crate::platform::is_symlink_or_reparse(&st) || !st.is_file() => return Ok(()),
         Ok(_) => {
-            let f = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(
-                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-                )
-                .open(&path)?;
+            let f = crate::platform::open_regular_nofollow(&path)?;
             if !f.metadata()?.is_file() {
                 return Ok(());
             }
@@ -105,15 +89,7 @@ pub(super) fn read_rules_file(project: &Path) -> io::Result<FileRead> {
     let dir_fd = match pin_existing_dir(project) {
         Ok(Some(fd)) => fd,
         Ok(None) => return Ok(FileRead::Missing),
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-            return Ok(FileRead::Unsafe {
-                reason: "dir_unsafe",
-                replaceable: false,
-            });
-        }
-        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
-            || e.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error()) =>
-        {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput || crate::platform::is_eloop_or_notdir(&e) => {
             return Ok(FileRead::Unsafe {
                 reason: "dir_unsafe",
                 replaceable: false,
@@ -121,7 +97,7 @@ pub(super) fn read_rules_file(project: &Path) -> io::Result<FileRead> {
         }
         Err(e) => return Err(e),
     };
-    let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+    let pinned = crate::platform::fd_access_path(&dir_fd)?;
     let path = pinned.join("manager.md");
     let st = match fs::symlink_metadata(&path) {
         Ok(st) => st,
@@ -130,7 +106,7 @@ pub(super) fn read_rules_file(project: &Path) -> io::Result<FileRead> {
         }
         Err(e) => return Err(e),
     };
-    if st.file_type().is_symlink() {
+    if crate::platform::is_symlink_or_reparse(&st) {
         return Ok(FileRead::Unsafe {
             reason: "symlink",
             replaceable: true,
@@ -142,22 +118,22 @@ pub(super) fn read_rules_file(project: &Path) -> io::Result<FileRead> {
             replaceable: false,
         });
     }
-    if st.nlink() > 1 {
-        return Ok(FileRead::Unsafe {
-            reason: "hardlink",
-            replaceable: true,
-        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if st.nlink() > 1 {
+            return Ok(FileRead::Unsafe {
+                reason: "hardlink",
+                replaceable: true,
+            });
+        }
     }
     if st.len() > READ_CAP_BYTES as u64 {
         return Ok(FileRead::TooLarge { text: None });
     }
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(&path)
-    {
+    let file = match crate::platform::open_regular_nofollow(&path) {
         Ok(f) => f,
-        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+        Err(e) if crate::platform::is_eloop_or_notdir(&e) => {
             return Ok(FileRead::Unsafe {
                 reason: "symlink",
                 replaceable: true,
@@ -173,7 +149,7 @@ pub(super) fn read_rules_file(project: &Path) -> io::Result<FileRead> {
             replaceable: false,
         });
     }
-    if fmeta.nlink() > 1 {
+    if crate::platform::file_nlink(&file)? > 1 {
         return Ok(FileRead::Unsafe {
             reason: "hardlink",
             replaceable: true,
@@ -193,14 +169,14 @@ pub(super) fn read_rules_file(project: &Path) -> io::Result<FileRead> {
 
 pub(super) fn write_rules_file(project: &Path, text: &str) -> io::Result<()> {
     let fd = ensure_pinned_dir(project)?;
-    let pinned = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+    let pinned = crate::platform::fd_access_path(&fd)?;
     replace(&pinned, "manager.md", text)?;
     ensure_gitignore_in(&pinned)
 }
 
 pub(super) fn ensure_gitignore(project: &Path) -> io::Result<()> {
     let fd = ensure_pinned_dir(project)?;
-    let pinned = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+    let pinned = crate::platform::fd_access_path(&fd)?;
     ensure_gitignore_in(&pinned)
 }
 

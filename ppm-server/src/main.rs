@@ -1,4 +1,5 @@
 mod mcp_http;
+pub(crate) mod platform;
 mod loopback;
 mod network;
 mod group_chat;

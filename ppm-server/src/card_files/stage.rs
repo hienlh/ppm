@@ -12,7 +12,6 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
-    os::unix::{fs::MetadataExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -358,21 +357,18 @@ pub fn store_card_file(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let part = dir.join(format!("{id}.part"));
 
-    let before = fs::symlink_metadata(real_path)
-        .ok()
-        .filter(|m| !m.file_type().is_symlink() && m.is_file())
-        .ok_or_else(|| format!("\"{name}\" changed before it could be copied"))?;
+    let before_id = crate::platform::path_identity_nofollow(real_path)
+        .map_err(|_| format!("\"{name}\" changed before it could be copied"))?;
 
-    let mut src = File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(real_path)
+    let mut src = crate::platform::open_regular_nofollow(real_path)
         .map_err(|_| format!("\"{name}\" changed before it could be copied"))?;
 
     let st = src
         .metadata()
         .map_err(|e| format!("\"{name}\" could not be copied ({e})"))?;
-    if !st.is_file() || (before.ino() != 0 && st.ino() != 0 && before.ino() != st.ino()) {
+    let after_id = crate::platform::file_identity(&src)
+        .map_err(|e| format!("\"{name}\" could not be copied ({e})"))?;
+    if !st.is_file() || (before_id.1 != 0 && after_id.1 != 0 && before_id != after_id) {
         return Err(format!("\"{name}\" changed before it could be copied"));
     }
 
@@ -649,6 +645,7 @@ mod tests {
         fs::write(project.join(".git/config"), "[core]").unwrap();
         fs::write(outside.join("secret.txt"), "nope").unwrap();
         fs::write(ppm_dir.join("notes.txt"), "private").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(outside.join("secret.txt"), project.join("escape-link.txt"))
             .unwrap();
 
@@ -657,6 +654,7 @@ mod tests {
         assert!(check_report_file_path("../outside/secret.txt", &project, &[], &places)
             .unwrap_err()
             .contains("outside this project's folder"));
+        #[cfg(unix)]
         assert!(check_report_file_path("escape-link.txt", &project, &[], &places)
             .unwrap_err()
             .contains("link to a file outside"));

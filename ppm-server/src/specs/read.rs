@@ -3,14 +3,9 @@ use std::{io::Read, process::Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const LIMIT: u64 = 50 * 1024 * 1024;
 fn load_file(dir: &File, name: &str, s: &Server) -> Result<Option<String>, Failure> {
-    let fd = match openat(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-        Mode::empty(),
-    ) {
-        Ok(fd) => File::from(fd),
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
+    let fd = match crate::platform::openat_file_nofollow(dir, name) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(Failure(
                 StatusCode::FORBIDDEN,
@@ -35,15 +30,8 @@ fn load_file(dir: &File, name: &str, s: &Server) -> Result<Option<String>, Failu
     Ok(Some(String::from_utf8_lossy(&text).into_owned()))
 }
 fn folder(parent: &File, name: &str, missing: &str, invalid: &str) -> Result<File, Failure> {
-    openat(
-        parent,
-        name,
-        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|e| {
-        if e == rustix::io::Errno::NOENT {
+    crate::platform::openat_dir_nofollow(parent, name).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
             Failure(StatusCode::NOT_FOUND, missing.to_owned())
         } else {
             Failure(StatusCode::FORBIDDEN, invalid.to_owned())
@@ -140,7 +128,6 @@ pub(super) async fn detail(s: Server, name: String, slug: String) -> Result<Valu
 }
 
 pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
-    use std::os::fd::AsRawFd;
     let rows = api::db(s.clone(), move |db| {
         let path = api::project_path(db, &name)?;
         let project = Project::open(path.clone().into(), &s.home, &name, s.protected.clone())?;
@@ -153,17 +140,11 @@ pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> a
             Err(Failure(StatusCode::NOT_FOUND, _)) => return Ok(Vec::new()),
             other => other?,
         };
-        let mut names = Vec::new();
-        for entry in
-            fs::read_dir(format!("/proc/self/fd/{}", root.as_raw_fd())).map_err(internal)?
-        {
-            let entry = entry.map_err(internal)?;
-            if entry.file_type().map_err(internal)?.is_dir() {
-                if let Some(slug) = entry.file_name().to_str().filter(|slug| valid(slug)) {
-                    names.push(slug.to_owned());
-                }
-            }
-        }
+        let mut names: Vec<String> = crate::platform::read_dir_names_of_dirs(&root)
+            .map_err(internal)?
+            .into_iter()
+            .filter(|slug| valid(slug))
+            .collect();
         names.sort();
         Ok(names
             .iter()

@@ -15,7 +15,6 @@ tempfile = "3"
 base64 = "0.22"
 ignore = "0.4"
 ppm-walk = { path = "../ppm-walk" }
-rustix = { version = "1", features = ["fs", "process"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mime_guess = "2"
 lol_html = "3.0.1"
@@ -53,3 +52,6 @@ russh = { version = "=0.65.4", default-features = false, features = ["ring", "rs
 openssl = "0.10"
 x509-cert = { version = "0.2", default-features = false }
 webpki-roots = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }

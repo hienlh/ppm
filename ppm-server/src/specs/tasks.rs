@@ -295,10 +295,7 @@ pub(super) fn write_tasks(
 ) -> Result<(), Failure> {
     let project = Project::open(path.into(), &s.home, name, s.protected.clone())?;
     let dir = directory(&directory(&project.directory(".")?, "specs")?, slug)?;
-    let root = PathBuf::from(format!(
-        "/proc/self/fd/{}",
-        std::os::fd::AsRawFd::as_raw_fd(&dir)
-    ));
+    let root = crate::platform::fd_access_path(&dir).map_err(internal)?;
     let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(internal)?;
     let meta = fs::symlink_metadata(root.join("tasks.md")).map_err(internal)?;
     temp.as_file()

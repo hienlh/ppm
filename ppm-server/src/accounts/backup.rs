@@ -15,8 +15,7 @@ use openssl::{
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read,Write},
-    os::fd::AsRawFd,
+    io::{Read, Write},
     path::Path,
 };
 
@@ -138,21 +137,19 @@ fn codex_home(home: &Path, id: &str) -> Result<std::path::PathBuf, api::Failure>
     Ok(home.join("codex-accounts").join(id))
 }
 fn account_files(home:&Path,id:&str,create:bool)->Result<fs::File,api::Failure>{
-    use rustix::fs::{mkdirat,openat,Mode,OFlags};
     if !safe_id(id){return Err(api::bad("Invalid account id"))}
-    let mut directory=fs::File::open(home).map_err(|e|api::bad(e.to_string()))?;
+    let mut directory=crate::platform::open_dir_readonly(home).map_err(|e|api::bad(e.to_string()))?;
     for name in ["codex-accounts",id]{
         if create {
-            match mkdirat(&directory,name,Mode::RWXU){Ok(())|Err(rustix::io::Errno::EXIST)=>{},Err(e)=>return Err(api::bad(e.to_string()))}
+            match crate::platform::mkdirat_mode(&directory,name,0o700){Ok(())=>(),Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>(),Err(e)=>return Err(api::bad(e.to_string()))}
         }
-        directory=openat(&directory,name,OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::RDONLY|OFlags::CLOEXEC,Mode::empty()).map(fs::File::from).map_err(|e|api::bad(e.to_string()))?;
+        directory=crate::platform::openat_dir_nofollow(&directory,name).map_err(|e|api::bad(e.to_string()))?;
     }
     Ok(directory)
 }
 fn read_auth(home:&Path,id:&str)->Option<String>{
-    use rustix::fs::{openat,Mode,OFlags};
     let dir=account_files(home,id,false).ok()?;
-    let mut file=fs::File::from(openat(&dir,"auth.json",OFlags::RDONLY|OFlags::CLOEXEC|OFlags::NOFOLLOW|OFlags::NONBLOCK,Mode::empty()).ok()?);
+    let mut file=crate::platform::openat_file_nofollow(&dir,"auth.json").ok()?;
     if !file.metadata().ok()?.is_file(){return None}
     let mut raw=String::new();
     file.read_to_string(&mut raw).ok()?;
@@ -275,7 +272,7 @@ pub(super) async fn import(
                 let dir=codex_home(&home,id)?;
                 let directory=account_files(&home,id,true)?;
                 if let Some(raw)=row["authJson"].as_str().filter(|v|!v.is_empty()){
-                    let held=std::path::PathBuf::from(format!("/proc/self/fd/{}",directory.as_raw_fd()));
+                    let held=crate::platform::fd_access_path(&directory).map_err(|e|api::bad(e.to_string()))?;
                     let mut file=tempfile::NamedTempFile::new_in(&held).map_err(|e|api::bad(e.to_string()))?;
                     file.write_all(raw.as_bytes()).map_err(|e|api::bad(e.to_string()))?;
                     file.persist(held.join("auth.json")).map_err(|e|api::bad(e.to_string()))?;
