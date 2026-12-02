@@ -180,20 +180,24 @@ impl ChatControl for Control {
                 .iter()
                 .map(|i| json!({"data":i.data,"mediaType":i.media_type}))
                 .collect();
-            let queued = chat
-                .submit(json!({
-                    "type": "message",
-                    "clientMessageId": request.client_message_id,
-                    "content": content,
-                    "images": images,
-                    "priority": "next",
-                    "_origin": "session",
-                }))
+            let delivered = chat
+                .submit_user_words(
+                    json!({
+                        "type": "message",
+                        "clientMessageId": request.client_message_id,
+                        "content": content,
+                        "images": images,
+                        "priority": "next",
+                        "_origin": "session",
+                        "_supersedeApproval": request.supersede,
+                    }),
+                    request.supersede,
+                )
                 .map_err(|e| e.to_string())?;
             Ok(Delivered {
                 session_id: request.target_session_id,
                 client_message_id: request.client_message_id,
-                delivered: if queued { "queued" } else { "started" }.into(),
+                delivered: delivered.into(),
             })
         })
     }

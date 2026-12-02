@@ -18,10 +18,10 @@ mod terminal_text;
 mod turn_admission;
 mod turn_grants;
 mod turn_refs;
-mod turn_view;
+pub(crate) mod turn_view;
 mod work_stats;
 pub(crate) use open::parse_tab_open_result;
-pub(crate) use turn_refs::decode_turn_refs;
+pub(crate) use turn_refs::{decode_turn_refs, session_id_ok};
 pub(crate) use turn_admission::{admit as admit_turn_refs, Admitted};
 pub(crate) use turn_grants::{delete as delete_turn_grants, GrantScope};
 #[cfg(test)]

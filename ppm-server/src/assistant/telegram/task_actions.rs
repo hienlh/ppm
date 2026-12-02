@@ -838,6 +838,7 @@ mod tests {
         });
         let inbound = Inbound::new(Deps {
             approvals: approvals.clone(),
+            desk: None,
             tasks: Some(tb),
             client: c,
             token: "1:x".into(),

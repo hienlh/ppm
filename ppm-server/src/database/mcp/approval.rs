@@ -13,6 +13,13 @@ impl Broker {
     pub(crate) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().writes.contains_key(id)
     }
+    pub(crate) fn cancel_session(&self, session: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .writes
+            .retain(|_, (s, _)| s != session);
+    }
 }
 struct Slot<'a> {
     s: &'a Server,

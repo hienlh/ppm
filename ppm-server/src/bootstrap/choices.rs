@@ -200,7 +200,12 @@ async fn change(
         }
         states[&id]=state.clone();save(&tx,"feature_intros",&states)?;tx.commit()?;
         // The answer may have written the Assistant's settings: whoever depends on them hears it, as after a pane save.
-        if let Some((before,after))=&saved{s.assistant_saves.notify(before,after);}
+        if let Some((before,after))=&saved{
+            s.assistant_saves.notify(before,after);
+            if item["setting"]=="telegram_card_desk"{
+                crate::assistant::telegram::bridge::refresh_card_desk(&s);
+            }
+        }
         if before!=state || action=="skip"{let _=s.events.send(json!({"type":"feature-intros:changed","id":id,"change":if action=="seen-in-settings"{"seen"}else{&action},"answer":state["answer"]}).to_string());}
         Ok(api::ok(state))
     }).await

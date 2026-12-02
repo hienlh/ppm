@@ -9,6 +9,8 @@ function peer() {
   const updates: any[] = [];
   const waiters: (() => void)[] = [];
   const scripted: Record<string, { status: number; body: unknown }[]> = {};
+  const filesById: Record<string, { file_path: string; bytes: Uint8Array }> = {};
+  const filesByPath: Record<string, Uint8Array> = {};
   let nextUpdate = 100;
   let nextMessage = 500;
   const server = Bun.serve({
@@ -23,6 +25,13 @@ function peer() {
         scripted[method] = answers;
         return Response.json({ ok: true });
       }
+      if (url.pathname === "/__file" && req.method === "POST") {
+        const { file_id, file_path, bytes_b64 } = await req.json();
+        const bytes = new Uint8Array(Buffer.from(bytes_b64, "base64"));
+        filesById[file_id] = { file_path, bytes };
+        filesByPath[file_path] = bytes;
+        return Response.json({ ok: true });
+      }
       if ((url.pathname === "/__push" || url.pathname === "/__push_callback") && req.method === "POST") {
         const body = await req.json();
         const update = url.pathname === "/__push"
@@ -31,6 +40,12 @@ function peer() {
         updates.push(update);
         for (const wake of waiters.splice(0)) wake();
         return Response.json({ ok: true, update_id: update.update_id });
+      }
+      const fileMatch = /^\/file\/bot([^/]+)\/(.+)$/.exec(url.pathname);
+      if (fileMatch && req.method === "GET") {
+        const bytes = filesByPath[fileMatch[2]!];
+        if (!bytes) return new Response("not found", { status: 404 });
+        return new Response(bytes, { status: 200, headers: { "content-type": "application/octet-stream" } });
       }
       const match = /^\/bot([^/]+)\/(\w+)$/.exec(url.pathname);
       if (!match || req.method !== "POST") return new Response("not found", { status: 404 });
@@ -77,8 +92,13 @@ function peer() {
       const next = scripted[method]?.shift();
       if (next) return Response.json(next.body, { status: next.status });
       if (method === "getMe") return Response.json({ ok: true, result: { id: 1, is_bot: true, first_name: "Fixture", username: "fixture_bot" } });
+      if (method === "getFile") {
+        const f = filesById[body.file_id];
+        if (!f) return Response.json({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }, { status: 400 });
+        return Response.json({ ok: true, result: { file_id: body.file_id, file_path: f.file_path, file_size: f.bytes.byteLength } });
+      }
       if (method === "sendMessage" || method === "sendDocument") return Response.json({ ok: true, result: { message_id: nextMessage++ } });
-      if (["answerCallbackQuery", "editMessageReplyMarkup", "editMessageText", "setMyCommands"].includes(method)) return Response.json({ ok: true, result: true });
+      if (["answerCallbackQuery", "editMessageReplyMarkup", "editMessageText", "setMyCommands", "pinChatMessage", "unpinChatMessage", "deleteMessage"].includes(method)) return Response.json({ ok: true, result: true });
       return Response.json({ ok: false, error_code: 404, description: "Not Found" }, { status: 404 });
     },
   });

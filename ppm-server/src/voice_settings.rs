@@ -893,33 +893,104 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
-pub(crate) fn whisper_words(config: &Value, project: &str, self_learning: bool, auto: &[Ranked], now: i64) -> Vec<String> {
+const WHISPER_MAX_CODES: usize = 10;
+const MAX_CORRECTIONS: usize = 40;
+
+pub(crate) struct ComposedWords {
+    pub(crate) whisper: Vec<String>,
+    pub(crate) cleanup: Vec<String>,
+    pub(crate) corrections: Vec<(String, String)>,
+    pub(crate) known: HashSet<String>,
+}
+
+pub(crate) fn compose_voice_words(
+    config: &Value,
+    project: &str,
+    self_learning: bool,
+    auto: &[Ranked],
+    now: i64,
+) -> ComposedWords {
     let own = project_words(config, project);
     let fresh: Vec<&Value> = list(&own, "learned").iter().filter(|l| !is_faded(l, now)).collect();
     let mut learned: Vec<&Value> = fresh.iter().copied().filter(|l| self_learning || !self_taught(l)).collect();
     learned.sort_by(by_use);
-    let terms: Vec<String> = learned.iter().filter(|l| l["kind"] != "phrase").map(|l| l["word"].as_str().unwrap_or("").to_owned()).collect();
+    let learned_terms: Vec<String> = learned
+        .iter()
+        .filter(|l| l["kind"] != "phrase")
+        .map(|l| l["word"].as_str().unwrap_or("").to_owned())
+        .collect();
+    let learned_all: Vec<String> = learned
+        .iter()
+        .map(|l| l["word"].as_str().unwrap_or("").to_owned())
+        .collect();
     let others: Vec<String> = if self_learning && project == ASSISTANT_PROJECT {
-        let mut all: Vec<&Value> = config["projects"].as_object().into_iter().flatten().filter(|(name, _)| name.as_str() != project).flat_map(|(_, p)| list(p, "learned")).filter(|l| !is_faded(l, now)).collect();
+        let mut all: Vec<&Value> = config["projects"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| name.as_str() != project)
+            .flat_map(|(_, p)| list(p, "learned"))
+            .filter(|l| !is_faded(l, now))
+            .collect();
         all.sort_by(by_use);
-        all.iter().filter(|l| l["kind"] != "phrase").map(|l| l["word"].as_str().unwrap_or("").to_owned()).collect()
+        all.iter()
+            .filter(|l| l["kind"] != "phrase")
+            .map(|l| l["word"].as_str().unwrap_or("").to_owned())
+            .collect()
     } else {
         vec![]
     };
-    let auto: &[Ranked] = if self_learning { auto } else { &[] };
+    let auto_active: &[Ranked] = if self_learning { auto } else { &[] };
     let mut codes = 0;
-    let for_whisper: Vec<String> = auto
+    let for_whisper: Vec<String> = auto_active
         .iter()
         .filter(|t| {
             t.strong
                 && (!is_task_code(&t.term) || {
                     codes += 1;
-                    codes <= 10
+                    codes <= WHISPER_MAX_CODES
                 })
         })
         .map(|t| t.term.clone())
         .collect();
-    dedupe([strings(&own["words"]), terms, strings(&config["words"]), others, for_whisper].concat())
+    let auto_all: Vec<String> = auto_active.iter().map(|t| t.term.clone()).collect();
+    let own_words = strings(&own["words"]);
+    let global_words = strings(&config["words"]);
+
+    let whisper = dedupe([own_words.clone(), learned_terms.clone(), global_words.clone(), others.clone(), for_whisper].concat());
+    let cleanup = dedupe([
+        own_words.clone(),
+        if self_learning { learned_terms } else { learned_all },
+        global_words.clone(),
+        others,
+        auto_all.clone(),
+    ].concat());
+    let corrections = if self_learning {
+        let mut newest = fresh;
+        newest.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+        newest
+            .into_iter()
+            .take(MAX_CORRECTIONS)
+            .filter_map(|l| {
+                let heard = l["from"].as_str()?.to_owned();
+                let meant = l["word"].as_str()?.to_owned();
+                Some((heard, meant))
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let known: HashSet<String> = own_words
+        .iter()
+        .chain(global_words.iter())
+        .chain(auto_all.iter())
+        .map(|w| lower(w))
+        .collect();
+    ComposedWords { whisper, cleanup, corrections, known }
+}
+
+pub(crate) fn whisper_words(config: &Value, project: &str, self_learning: bool, auto: &[Ranked], now: i64) -> Vec<String> {
+    compose_voice_words(config, project, self_learning, auto, now).whisper
 }
 
 fn estimate_tokens(word: &str) -> usize {
