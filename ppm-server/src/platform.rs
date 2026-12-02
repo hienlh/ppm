@@ -1078,8 +1078,9 @@ impl PinnedProcess {
         self.birth
     }
 
-    /// Reads the command line of the pinned process, returning `None` if it exited or changed identity.
-    pub(crate) fn cmdline(&self) -> Option<String> {
+    /// Reads the command-line argument vector of the pinned process, preserving exact argument
+    /// boundaries (including paths containing spaces). Returns `None` if it exited or changed identity.
+    pub(crate) fn cmdline_args(&self) -> Option<Vec<String>> {
         #[cfg(target_os = "linux")]
         {
             if !self.matches_birth_alive() {
@@ -1089,16 +1090,25 @@ impl PinnedProcess {
             if !self.matches_birth_alive() || bytes.is_empty() {
                 return None;
             }
-            Some(
-                bytes
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
+            let trimmed = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+            let args: Vec<String> = trimmed
+                .split(|&b| b == 0)
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            (!args.is_empty()).then_some(args)
         }
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            if !self.matches_birth_alive() {
+                return None;
+            }
+            let args = macos_process_cmdline_args(self.pid)?;
+            if !self.matches_birth_alive() {
+                return None;
+            }
+            Some(args)
+        }
+        #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
         {
             if !self.matches_birth_alive() {
                 return None;
@@ -1111,14 +1121,19 @@ impl PinnedProcess {
                 return None;
             }
             let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            (!s.is_empty()).then_some(s)
+            if s.is_empty() {
+                return None;
+            }
+            Some(s.split_whitespace().map(str::to_owned).collect())
         }
         #[cfg(windows)]
         {
             if !self.is_alive() {
                 return None;
             }
-            windows_process_cmdline_handle(self.handle.0)
+            let raw = windows_process_cmdline_handle(self.handle.0)?;
+            let args = parse_windows_cmdline(&raw);
+            (!args.is_empty()).then_some(args)
         }
     }
 
@@ -1331,6 +1346,147 @@ fn unix_non_linux_process_birth_alive(pid: ProcessId) -> Option<ProcessBirth> {
     let primary = u64::from_le_bytes(digest[0..8].try_into().ok()?);
     let secondary = u64::from_le_bytes(digest[8..16].try_into().ok()?);
     Some(ProcessBirth { primary, secondary })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_cmdline_args(pid: ProcessId) -> Option<Vec<String>> {
+    use std::ffi::c_void;
+
+    const CTL_KERN: i32 = 1;
+    const KERN_PROCARGS2: i32 = 49;
+
+    extern "C" {
+        fn sysctl(
+            name: *const i32,
+            namelen: u32,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let mib = [CTL_KERN, KERN_PROCARGS2, pid.as_i32()];
+    let mut len: usize = 0;
+    if unsafe {
+        sysctl(
+            mib.as_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    } != 0
+        || len < 4
+        || len > 4 * 1024 * 1024
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if unsafe {
+        sysctl(
+            mib.as_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buf.truncate(len);
+    parse_macos_procargs2(&buf)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?);
+    if argc <= 0 || argc > 65_536 {
+        return None;
+    }
+    let mut i = 4usize;
+    while i < buf.len() && buf[i] != 0 {
+        i += 1;
+    }
+    while i < buf.len() && buf[i] == 0 {
+        i += 1;
+    }
+    let mut args = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        if i >= buf.len() {
+            break;
+        }
+        let start = i;
+        while i < buf.len() && buf[i] != 0 {
+            i += 1;
+        }
+        args.push(String::from_utf8_lossy(&buf[start..i]).into_owned());
+        if i < buf.len() {
+            i += 1;
+        }
+    }
+    (!args.is_empty()).then_some(args)
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_cmdline(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut chars = cmd.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch == ' ' || ch == '\t' {
+            chars.next();
+            continue;
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        while let Some(&c) = chars.peek() {
+            if !in_quotes && (c == ' ' || c == '\t') {
+                break;
+            }
+            if c == '\\' {
+                let mut slashes = 0usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    slashes += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    for _ in 0..(slashes / 2) {
+                        arg.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        chars.next();
+                        arg.push('"');
+                    } else {
+                        chars.next();
+                        in_quotes = !in_quotes;
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        arg.push('\\');
+                    }
+                }
+            } else if c == '"' {
+                chars.next();
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    arg.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            } else {
+                chars.next();
+                arg.push(c);
+            }
+        }
+        args.push(arg);
+    }
+    args
 }
 
 /// Creates `path` and any missing parent directories with owner-only privacy (`0700` on Unix;
@@ -2413,7 +2569,7 @@ mod tests {
         let pinned = PinnedProcess::open(me).unwrap();
         assert!(pinned.is_alive());
         assert_eq!(ProcessBirth::decode(&pinned.birth().encode()), Some(pinned.birth()));
-        assert!(pinned.cmdline().is_some_and(|c| !c.is_empty()));
+        assert!(pinned.cmdline_args().is_some_and(|a| !a.is_empty()));
 
         let tmp = tempfile::tempdir().unwrap();
         let priv_dir = tmp.path().join("a/b/private");
@@ -2425,6 +2581,37 @@ mod tests {
         assert_eq!(
             file_identity_from_path(&fpath).unwrap(),
             path_identity_nofollow(&fpath).unwrap()
+        );
+    }
+
+    #[test]
+    fn cmdline_parsers_preserve_spaces_and_argument_boundaries() {
+        let win = parse_windows_cmdline(
+            r#""C:\Program Files\Chrome\chrome.exe" "--user-data-dir=C:\My Home\web-browser\profile" --user-data-dir="C:\Other Dir\profile" --no-first-run"#,
+        );
+        assert_eq!(
+            win,
+            vec![
+                r"C:\Program Files\Chrome\chrome.exe",
+                r"--user-data-dir=C:\My Home\web-browser\profile",
+                r"--user-data-dir=C:\Other Dir\profile",
+                "--no-first-run",
+            ]
+        );
+
+        let mut mac_buf = Vec::new();
+        mac_buf.extend_from_slice(&3i32.to_ne_bytes());
+        mac_buf.extend_from_slice(b"/Applications/Chrome\0\0\0");
+        mac_buf.extend_from_slice(b"/Applications/Chrome\0");
+        mac_buf.extend_from_slice(b"--user-data-dir=/Users/me/My Home/web-browser/profile\0");
+        mac_buf.extend_from_slice(b"--no-first-run\0");
+        assert_eq!(
+            parse_macos_procargs2(&mac_buf),
+            Some(vec![
+                "/Applications/Chrome".into(),
+                "--user-data-dir=/Users/me/My Home/web-browser/profile".into(),
+                "--no-first-run".into(),
+            ])
         );
     }
 
@@ -2475,7 +2662,7 @@ mod tests {
         let mut mismatched = PinnedProcess::open(pid).unwrap();
         mismatched.alter_birth_for_test();
 
-        assert!(mismatched.cmdline().is_none());
+        assert!(mismatched.cmdline_args().is_none());
         assert!(!mismatched.is_alive());
         assert_eq!(mismatched.terminate().unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(mismatched.kill().unwrap_err().kind(), io::ErrorKind::NotFound);
@@ -2524,7 +2711,7 @@ mod tests {
         let _ = child.wait().unwrap();
 
         assert!(!pinned.is_alive());
-        assert!(pinned.cmdline().is_none());
+        assert!(pinned.cmdline_args().is_none());
         assert_eq!(pinned.terminate().unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(pinned.kill().unwrap_err().kind(), io::ErrorKind::NotFound);
     }

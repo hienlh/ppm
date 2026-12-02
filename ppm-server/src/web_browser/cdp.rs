@@ -125,6 +125,40 @@ pub(crate) fn parse_positive_pid(v: &Value) -> Option<crate::platform::ProcessId
     v.as_i64().and_then(crate::platform::ProcessId::from_i64)
 }
 
+fn path_matches_profile(candidate: &str, expected_profile: &Path) -> bool {
+    if candidate.is_empty() || expected_profile.as_os_str().is_empty() {
+        return false;
+    }
+    let cand = Path::new(candidate);
+    if cand == expected_profile {
+        return true;
+    }
+    match (fs::canonicalize(cand), fs::canonicalize(expected_profile)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn cmdline_matches_profile(args: &[String], expected_profile: &Path) -> bool {
+    if expected_profile.as_os_str().is_empty() {
+        return false;
+    }
+    for (i, arg) in args.iter().enumerate() {
+        if let Some(val) = arg.strip_prefix("--user-data-dir=") {
+            if path_matches_profile(val, expected_profile) {
+                return true;
+            }
+        } else if arg == "--user-data-dir" {
+            if let Some(val) = args.get(i + 1) {
+                if path_matches_profile(val, expected_profile) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub async fn kill_orphan_chrome(home: &Path) {
     let path = pid_file(home);
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -134,10 +168,15 @@ pub async fn kill_orphan_chrome(home: &Path) {
         let _ = fs::remove_file(&path);
         return;
     };
-    if let (Some(pid), Some(profile)) = (
+    let expected_profile = profile_dir(home);
+    if let (Some(pid), Some(recorded_profile)) = (
         parse_positive_pid(&record["pid"]),
         record["profileDir"].as_str(),
     ) {
+        if !path_matches_profile(recorded_profile, &expected_profile) {
+            let _ = fs::remove_file(&path);
+            return;
+        }
         let expected_birth = match record.get("birth") {
             Some(v) => match v.as_str().and_then(crate::platform::ProcessBirth::decode) {
                 Some(b) => Some(b),
@@ -149,8 +188,13 @@ pub async fn kill_orphan_chrome(home: &Path) {
             None => None,
         };
         if let Some(proc_handle) = crate::platform::PinnedProcess::open(pid) {
-            terminate_orphan_pinned(&proc_handle, profile, expected_birth, Duration::from_secs(1))
-                .await;
+            terminate_orphan_pinned(
+                &proc_handle,
+                &expected_profile,
+                expected_birth,
+                Duration::from_secs(1),
+            )
+            .await;
         }
     }
     let _ = fs::remove_file(&path);
@@ -158,7 +202,7 @@ pub async fn kill_orphan_chrome(home: &Path) {
 
 async fn terminate_orphan_pinned(
     proc_handle: &crate::platform::PinnedProcess,
-    profile: &str,
+    expected_profile: &Path,
     expected_birth: Option<crate::platform::ProcessBirth>,
     term_wait: Duration,
 ) {
@@ -167,7 +211,10 @@ async fn terminate_orphan_pinned(
             return;
         }
     }
-    if !proc_handle.cmdline().is_some_and(|cmd| cmd.contains(profile)) {
+    if !proc_handle
+        .cmdline_args()
+        .is_some_and(|args| cmdline_matches_profile(&args, expected_profile))
+    {
         return;
     }
     if proc_handle.terminate().is_err() {
@@ -1121,5 +1168,197 @@ mod tests {
             .await;
         assert!(wait_for_exit(&mut exited_rx, Duration::from_secs(5)).await);
         assert!(!pid_file(home).exists());
+    }
+
+    #[test]
+    fn cmdline_matches_profile_rejects_empty_wrong_and_lookalike_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("my ppm home");
+        let profile = profile_dir(&home);
+        let other = tmp.path().join("other home/web-browser/profile");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let p = profile.to_string_lossy();
+
+        // Empty / wrong profileDir validation.
+        assert!(!path_matches_profile("", &profile));
+        assert!(!path_matches_profile(&other.to_string_lossy(), &profile));
+        assert!(!path_matches_profile(&format!("{p}-other"), &profile));
+        assert!(!path_matches_profile(&format!("{p}2"), &profile));
+        assert!(path_matches_profile(&p, &profile));
+
+        // Exact --user-data-dir argument matching (including spaces).
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(cmdline_matches_profile(
+            &args(&["chrome", &format!("--user-data-dir={p}"), "--no-first-run"]),
+            &profile
+        ));
+        assert!(cmdline_matches_profile(
+            &args(&["chrome", "--user-data-dir", &p, "--no-first-run"]),
+            &profile
+        ));
+
+        // Lookalikes, substrings, wrong dirs, and missing flag must all be rejected.
+        assert!(!cmdline_matches_profile(&args(&["chrome", "--user-data-dir="]), &profile));
+        assert!(!cmdline_matches_profile(
+            &args(&["chrome", &format!("--user-data-dir={p}-other")]),
+            &profile
+        ));
+        assert!(!cmdline_matches_profile(
+            &args(&["chrome", &format!("--user-data-dir={p}2")]),
+            &profile
+        ));
+        assert!(!cmdline_matches_profile(
+            &args(&["chrome", &format!("--user-data-dir={p} extra")]),
+            &profile
+        ));
+        assert!(!cmdline_matches_profile(
+            &args(&["chrome", &format!("--user-data-dir={p}/sub")]),
+            &profile
+        ));
+        assert!(!cmdline_matches_profile(
+            &args(&["chrome", &format!("--other=--user-data-dir={p}")]),
+            &profile
+        ));
+        assert!(!cmdline_matches_profile(
+            &args(&["tail", "-f", &format!("{p}/chrome.log")]),
+            &profile
+        ));
+        assert!(!cmdline_matches_profile(
+            &args(&["chrome", "--user-data-dir", &other.to_string_lossy()]),
+            &profile
+        ));
+        assert!(!cmdline_matches_profile(&args(&["chrome", &p]), &profile));
+    }
+
+    #[tokio::test]
+    async fn kill_orphan_chrome_rejects_empty_wrong_and_lookalike_profiles_without_birth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("my ppm home");
+        let profile = profile_dir(&home);
+        let lookalike_profile = home.join("web-browser").join("profile-other");
+        let wrong_profile = tmp.path().join("wrong-home").join("web-browser").join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&lookalike_profile).unwrap();
+        fs::create_dir_all(&wrong_profile).unwrap();
+
+        let marker = tmp.path().join("lookalike-hit.marker");
+        let lookalike_arg = format!("--user-data-dir={}", lookalike_profile.display());
+
+        // Spawn a process using a lookalike prefix (--user-data-dir=.../profile-other).
+        #[cfg(unix)]
+        let mut bystander = Command::new("sh")
+            .args([
+                "-c",
+                r#"trap 'kill $! 2>/dev/null; echo HIT > "$1"; exit 42' TERM; sleep 30 & echo READY; wait"#,
+                "_",
+                marker.to_str().unwrap(),
+                &lookalike_arg,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut bystander = Command::new("cmd")
+            .args([
+                "/C",
+                &format!(r#"echo READY & ping -n 30 127.0.0.1 >NUL & rem "{lookalike_arg}""#),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        wait_ready(bystander.stdout.take().unwrap()).await;
+        let bystander_pid = bystander.id().unwrap();
+
+        // 1. Legacy record without birth and empty profileDir: must NOT signal bystander.
+        fs::write(
+            pid_file(&home),
+            json!({ "pid": bystander_pid, "profileDir": "" }).to_string(),
+        )
+        .unwrap();
+        kill_orphan_chrome(&home).await;
+        assert!(!pid_file(&home).exists());
+
+        // 2. Legacy record without birth and wrong profileDir: must NOT signal bystander.
+        fs::write(
+            pid_file(&home),
+            json!({ "pid": bystander_pid, "profileDir": wrong_profile.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        kill_orphan_chrome(&home).await;
+        assert!(!pid_file(&home).exists());
+
+        // 3. Legacy record without birth and valid profileDir pointing at bystander with lookalike cmdline:
+        //    must NOT signal bystander because --user-data-dir=.../profile-other != .../profile.
+        fs::write(
+            pid_file(&home),
+            json!({ "pid": bystander_pid, "profileDir": profile.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        kill_orphan_chrome(&home).await;
+        assert!(!pid_file(&home).exists());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!marker.exists(), "bystander must not receive any signal");
+        assert!(bystander.try_wait().unwrap().is_none());
+        let _ = bystander.kill().await;
+        let _ = bystander.wait().await;
+
+        // 4. Positive control: legacy record without birth and a process with exact
+        //    --user-data-dir=<profile with spaces> IS terminated cleanly.
+        let orphan_marker = tmp.path().join("space-orphan-hit.marker");
+        let exact_arg = format!("--user-data-dir={}", profile.display());
+        #[cfg(unix)]
+        let mut orphan = Command::new("sh")
+            .args([
+                "-c",
+                r#"trap 'kill $! 2>/dev/null; echo HIT > "$1"; exit 42' TERM; sleep 30 & echo READY; wait"#,
+                "_",
+                orphan_marker.to_str().unwrap(),
+                &exact_arg,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut orphan = Command::new("cmd")
+            .args([
+                "/C",
+                &format!(r#"echo READY & ping -n 30 127.0.0.1 >NUL & rem "{exact_arg}""#),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        wait_ready(orphan.stdout.take().unwrap()).await;
+        fs::write(
+            pid_file(&home),
+            json!({ "pid": orphan.id().unwrap(), "profileDir": profile.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        kill_orphan_chrome(&home).await;
+        assert!(!pid_file(&home).exists());
+        let status = tokio::time::timeout(Duration::from_secs(5), orphan.wait())
+            .await
+            .expect("orphan with spaces in profile path did not exit")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(status.code(), Some(42));
+            assert!(orphan_marker.exists());
+        }
+        #[cfg(windows)]
+        {
+            let _ = status;
+        }
     }
 }
