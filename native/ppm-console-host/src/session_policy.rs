@@ -164,6 +164,10 @@ impl SessionPolicy {
         if self.needs_confirm(surface) && !confirmations {
             return Decision::Drop(Some(BlockedReason::NeedsDirect));
         }
+        // Ctrl+Alt+Del is a full-rights session's on every surface, the desktop included.
+        if is_sas && self.capped && !confirmations {
+            return Decision::Drop(Some(BlockedReason::NeedsDirect));
+        }
         if self.needs_confirm(surface) && self.covering(surface, instance, now_ms).is_none() {
             return Decision::Drop(Some(BlockedReason::NeedsConfirm));
         }
@@ -305,7 +309,8 @@ mod tests {
             assert_eq!(s.decide(&msg(PRESSES[1]), *surface, 0, 0), Decision::Pass, "{surface:?}");
         }
         assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 0, 0), Decision::Pass);
-        assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None, 0, 0), Decision::Drop(None), "Ctrl+Alt+Del only from sign-in or lock");
+        assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None, 0, 0), Decision::Pass, "Ctrl+Alt+Del on the desktop shows the security screen");
+        assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Uac, 0, 0), Decision::Drop(None), "not on UAC");
         assert_eq!(s.decide(&msg(PRESSES[1]), SurfaceKind::Unknown, 0, 0), Decision::Drop(None), "an application's own desktop is never touched");
     }
 
@@ -320,7 +325,7 @@ mod tests {
             assert_eq!(relay.decide(&msg(PRESSES[1]), *surface, 0, 0), Decision::Pass, "{surface:?}");
         }
         assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 0, 0), Decision::Pass, "Ctrl+Alt+Del from the lock screen");
-        assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None, 0, 0), Decision::Drop(None), "Ctrl+Alt+Del only from sign-in or lock");
+        assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None, 0, 0), Decision::Pass, "Ctrl+Alt+Del from the desktop too");
         assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Unknown, 0, 0), Decision::Drop(None), "an application's own desktop is never touched");
         assert_eq!(relay.approval(SurfaceKind::Uac, 0, 0), None, "no approval to check: full rights");
         assert_eq!(relay.confirm_target(SurfaceKind::Uac, 0, 0), None, "nothing to confirm");
@@ -344,6 +349,7 @@ mod tests {
             }
         }
         assert_eq!(tunnel.decide(&msg(PRESSES[1]), SurfaceKind::None, 0, 0), Decision::Pass, "the normal desktop is the user's");
+        assert_eq!(tunnel.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None, 0, 0), Decision::Drop(Some(BlockedReason::NeedsDirect)), "Ctrl+Alt+Del needs full rights, on the desktop too");
         assert_eq!(tunnel.confirm_target(SurfaceKind::Uac, 0, 0), None, "nothing to confirm");
         let mut full = SessionPolicy::open(Path::Tunnel, "cred", None, 0).with_full_rights();
         assert!(!full.capped());

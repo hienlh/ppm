@@ -59,6 +59,8 @@ struct FakeScreen {
     privacy_calls: Mutex<Vec<bool>>,
     streaming_calls: Mutex<Vec<bool>>,
     audio: Mutex<ppm_console_host::audio_feed::AudioFeed>,
+    /// Ctrl+Alt+Del and other one-off actions sent to the console, in order.
+    actions: Mutex<Vec<&'static str>>,
 }
 
 impl Screen for FakeScreen {
@@ -74,6 +76,7 @@ impl Screen for FakeScreen {
         self.inputs.lock().unwrap().push(ev);
     }
     fn sas(&self) -> Result<(), String> {
+        self.actions.lock().unwrap().push("sas");
         Ok(())
     }
     /// Like a real encoder, starting to stream begins with a key frame.
@@ -169,7 +172,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false, tunnel: Some(tunnel_door(false)) };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_calls: Mutex::new(vec![]), privacy_calls: Mutex::new(vec![]), streaming_calls: Mutex::new(vec![]), audio: Mutex::new(Default::default()) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now(), logs: Arc::new(Mutex::new(vec![])) }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_calls: Mutex::new(vec![]), privacy_calls: Mutex::new(vec![]), streaming_calls: Mutex::new(vec![]), audio: Mutex::new(Default::default()), actions: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now(), logs: Arc::new(Mutex::new(vec![])) }
     }
 
     fn now(&self) -> u64 {
@@ -304,6 +307,28 @@ fn a_removed_passkey_loses_its_session_and_never_signs_in_again() {
     let (mut l2, mut v2, svc2) = sign_in(&mut auth, 47);
     assert_eq!(next(&mut l2, &mut v2, "bye")["reason"], "auth-failed", "a removed passkey signs in nowhere");
     assert_eq!(svc2.join().unwrap(), None);
+}
+
+/// Ctrl+Alt+Del from the normal desktop reaches the console, as the real keys would (Windows shows
+/// its security screen); a capped session is told it needs full rights.
+#[test]
+fn ctrl_alt_del_works_from_the_desktop_with_full_rights_only() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, _s, svc) = enroll(&w, Path::Relay, None, 50, &Authenticator::new(50));
+    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut link, &mut v, "control");
+    link.send(&v.seal(&json!({"t":"sas"}))).unwrap();
+    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
+    next(&mut link, &mut v, "pong");
+    assert_eq!(*w.screen.actions.lock().unwrap(), vec!["sas"]);
+    drop(link);
+    svc.join().unwrap();
+    let (mut t, mut tv, _ts, _tsvc) = enroll(&w, Path::Tunnel, None, 51, &Authenticator::new(51));
+    t.send(&tv.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut t, &mut tv, "control");
+    t.send(&tv.seal(&json!({"t":"sas"}))).unwrap();
+    assert_eq!(next(&mut t, &mut tv, "blocked")["reason"], "needs-direct");
+    assert_eq!(w.screen.actions.lock().unwrap().len(), 1, "nothing more reached the console");
 }
 
 /// The session message names the passkey that opened it by the same short id the admin list and

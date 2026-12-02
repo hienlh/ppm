@@ -210,7 +210,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 | Message | Meaning / limits |
 |---|---|
 | `input{e}` | `e.k`: `pointer{x,y,button?,down?}` (x, y fractions 0..1 of the shown display; `button` ∈ left/right/middle, with `down`), `wheel{dy,dx?}` (\|v\| ≤ 12000), `key{code,down}` (`KeyboardEvent.code`, ASCII alnum ≤ 32), `text{text}` (1-256 chars, no control chars except `\n` `\t`), `release-all`. ≤ 120 events/s |
-| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, with full rights only (the direct path, the relay, or the tunnel door when an administrator gave it full rights); a capped session gets `blocked{needs-direct}` |
+| `sas` | Ctrl+Alt+Del, as the real keys: from the sign-in or lock screen, and from the normal desktop (Windows shows its security screen); not on UAC or the secure desktop. Once per 5 s, with full rights only (the direct path, the relay, or the tunnel door when an administrator gave it full rights); a capped session gets `blocked{needs-direct}` |
 | `control{enabled}` | Turn input on or off |
 | `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
 | `display{id}` | Choose a display by `displays[].id` |
