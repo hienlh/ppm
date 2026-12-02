@@ -2,8 +2,8 @@
 //! `GET /api/upgrade` (`?refresh=1`) and `POST /api/upgrade/apply`.
 use crate::{api::ok, notifications::http, Server};
 use axum::{
-    extract::{OriginalUri, Query, State},
-    http::{HeaderMap, Method, StatusCode},
+    extract::{Query, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -40,17 +40,6 @@ static FETCH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static EXEC_PATH: OnceLock<PathBuf> = OnceLock::new();
 static UPGRADE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-async fn unmatched(
-    method: Method,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    if method == Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
-
 pub fn routes() -> Router<Server> {
     if let Ok(exe) = std::env::current_exe() {
         let _ = EXEC_PATH.set(exe);
@@ -58,8 +47,8 @@ pub fn routes() -> Router<Server> {
     let upgrade = Router::new()
         .route("/", get(status))
         .route("/apply", post(apply))
-        .fallback(unmatched)
-        .method_not_allowed_fallback(unmatched);
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/upgrade", upgrade)
 }
 

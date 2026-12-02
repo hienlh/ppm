@@ -55,6 +55,7 @@ mod media_h264;
 mod android;
 mod speech;
 mod remote_desktop;
+mod static_files;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -136,6 +137,7 @@ pub struct Server {
     speech: speech::SpeechState,
     pub(crate) remote_desktop: remote_desktop::RemoteDesktopState,
     home: std::sync::Arc<std::path::PathBuf>,
+    pub(crate) web_dist: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
     pub(crate) minimal_mode: bool,
@@ -280,6 +282,7 @@ async fn run() -> storage::Result<()> {
         speech: Default::default(),
         remote_desktop: Default::default(),
         home: home.into(),
+        web_dist: std::path::PathBuf::from("dist/web").into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
         minimal_mode,
@@ -296,140 +299,7 @@ async fn run() -> storage::Result<()> {
         })
     };
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
-    let protected = Router::new()
-        .merge(network::routes())
-        .merge(bootstrap::routes())
-        .merge(basic::routes())
-        .merge(ops::debug_crash::routes())
-        .merge(ops::upgrade::routes())
-        .merge(web_browser::routes())
-        .merge(android::routes())
-        .merge(remote_desktop::routes())
-        .merge(session_trace::routes())
-        .merge(logs::routes())
-        .merge(database::routes())
-        .merge(design_comments::owner::routes())
-        .merge(design_crud::routes())
-        .merge(design_edit::routes())
-        .route("/api/design-shares/address",get(design_share::address::get))
-        .route("/api/project/{name}/designs/{slug}/history",get(design_share::restore::list))
-        .route("/api/project/{name}/designs/{slug}/history/{id}/restore",axum::routing::post(design_share::restore::apply))
-        .route("/api/design-shots/{name}",get(design_shots::content))
-        .route("/api/project/{name}/designs/{slug}/shares",axum::routing::post(design_share::links::create).get(design_share::links::list))
-        .route("/api/project/{name}/designs/{slug}/shares/{id}",axum::routing::delete(design_share::links::delete).patch(design_share::links::update))
-        .route("/api/project/{name}/designs/{slug}/shares/{id}/changes",get(design_share::links::changes))
-        .route("/api/design-preview",axum::routing::post(design_preview::mint))
-        .merge(journal::routes())
-        .merge(notifications::routes())
-        .merge(schedules::routes())
-        .merge(teams::routes())
-        .merge(tasks::routes())
-        .merge(group_chat::routes())
-        .merge(memory::routes())
-        .merge(lsp::catalog::routes())
-        .merge(lsp::install::routes())
-        .merge(extensions::catalog::routes())
-        .route("/api/extensions/contributions", get(extensions::http_contributions))
-        .merge(accounts::routes())
-        .merge(antigravity::routes())
-        .merge(specs::routes())
-        .merge(org::routes())
-        .merge(assistant::routes())
-        .merge(collab::routes())
-        .merge(ai_resources::routes())
-        .merge(card_files::routes())
-        .merge(chat::prepare::routes())
-        .merge(chat::bookmarks::routes())
-        .merge(chat::sessions::routes())
-        .merge(chat::codex_catalog::routes())
-        .merge(chat::slash::routes())
-        .merge(chat::drafts::routes())
-        .merge(chat::links::routes())
-        .merge(chat::change_count::routes())
-        .merge(chat::history::routes())
-        .merge(chat::usage::routes())
-        .merge(chat::effort::routes())
-        .merge(files::routes())
-        .merge(git::routes())
-        .merge(metrics::routes())
-        .merge(voice_settings::routes())
-        .merge(speech::routes())
-        .merge(vault::routes())
-        .merge(jira::routes())
-        .route("/api/project/{name}/shell/run",axum::routing::post(terminal::run::run))
-        .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
-        .route("/api/projects", get(api::list).post(api::add))
-        .route(
-            "/api/project/{name}/workspace",
-            get(api::workspace).put(api::save_workspace),
-        )
-        .route("/api/project/{name}/tags", get(api::tags))
-        .route("/api/project/{name}/git/repos", get(api::repos))
-        .route("/api/settings/{key}", get(api::setting))
-        .route(
-            "/api/settings/ui-prefs",
-            get(|s: axum::extract::State<Server>| {
-                api::setting(s, axum::extract::Path("ui-prefs".into()))
-            })
-            .put(api::prefs),
-        )
-        .route("/api/project/{name}/designs/{slug}/check/{id}",axum::routing::post(design_mcp::answer))
-        .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            schedules::after_task_write,
-        ))
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            api::protect,
-        ));
-    let app=protected
-        .route("/api/assistant-mcp",axum::routing::any(assistant::mcp::handle))
-        .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
-        .route("/api/design-mcp",axum::routing::any(design_mcp::handle))
-        .route("/api/db-tools-mcp",axum::routing::any(database::mcp::handle))
-        .route("/api/tab-tools-mcp",axum::routing::any(tab_tools::handle))
-        .route("/api/mcp-auth/callback",get(basic::mcp_auth::callback))
-        .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
-        .merge(design_share::routes())
-        .merge(proxy::routes())
-        .route("/api/design-preview/content/{token}/{*asset}",get(design_preview::content))
-        .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
-        .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
-        .route("/api/loopback/callback",axum::routing::post(loopback::callback))
-        .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
-        .merge(ops::cli_hello::routes())
-        .route("/api/info",get(|axum::extract::State(s): axum::extract::State<Server>|async move{
-            let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
-            let device_name = api::db(s.clone(), |c| {
-                Ok(basic::settings_store::get(c, "device_name")?
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .filter(|n| !n.is_empty()))
-            })
-            .await
-            .ok()
-            .flatten();
-            api::ok(json!({"version":"0.26.48","minimal_mode":s.minimal_mode,"device_name":device_name,"tunnel_active":active}))
-        }))
-        .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
-        .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
-        .route("/ws/project/{project}/group/{id}",get(group_chat::socket::upgrade))
-        .route("/ws/project/{project}/chat/{id}",get(chat::socket::upgrade))
-        .route("/ws/project/{name}/lsp",get(lsp::socket::upgrade))
-        .route("/ws/extensions",get(extensions::upgrade))
-        .route("/ws/web-browser",get(web_browser::ws_upgrade))
-        .route("/ws/android",get(android::ws_upgrade))
-        .route("/ws/remote-desktop",get(remote_desktop::ws_upgrade))
-        .route("/ws/global",get(api::socket))
-        .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
-    // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).
-    // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
-    let app=axum::Router::new().fallback_service(app).layer(axum::middleware::from_fn(basic::cors::headers));
-    let app=if minimal_mode {
-        app.layer(axum::middleware::from_fn(minimal_mode_guard))
-    } else {
-        app
-    };
+    let app = build_app(state, instance, minimal_mode);
     let listener = tokio::net::TcpListener::bind(address).await?;
     if let Ok(addr) = listener.local_addr() {
         root.web_browser.register_own_port(addr.port());
@@ -477,12 +347,174 @@ async fn run() -> storage::Result<()> {
     Ok(())
 }
 
-/// The app shell, for a GET no route and no file answers: only a navigation gets it, never a subresource.
-pub(crate) async fn app_shell(uri:axum::http::Uri,headers:axum::http::HeaderMap)->axum::response::Response{
-    if uri.path().starts_with("/assets/") || uri.path().starts_with("/monacoeditorwork/") || headers.get("Sec-Fetch-Dest").and_then(|x|x.to_str().ok()).is_some_and(|v|!matches!(v,"empty"|"document")){
-        return (axum::http::StatusCode::NOT_FOUND,"Not found").into_response();
+/// Method-not-allowed fallback for public `/api/*` routes mounted ahead of `authMiddleware`:
+/// in Hono, an unmatched method falls through to `authMiddleware` (401 when unauthenticated)
+/// and then to the static/404 fallback when authenticated.
+async fn api_unmatched_with_auth(
+    axum::extract::State(s): axum::extract::State<Server>,
+    method: axum::http::Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let authed = s.token.is(
+        headers
+            .get("Authorization")
+            .and_then(|x| x.to_str().ok())
+            .and_then(|x| x.strip_prefix("Bearer ")),
+    );
+    if !authed {
+        return api::Failure(axum::http::StatusCode::UNAUTHORIZED, "Unauthorized".into())
+            .into_response();
     }
-    match tokio::fs::read_to_string("dist/web/index.html").await{Ok(body)=>axum::response::Html(body).into_response(),Err(_)=>axum::http::StatusCode::NOT_FOUND.into_response()}
+    static_files::unmatched_for(&s, &method, &uri, &headers).await
+}
+
+fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
+    let protected = Router::new()
+        .merge(network::routes())
+        .merge(bootstrap::routes())
+        .merge(basic::routes())
+        .merge(ops::debug_crash::routes())
+        .merge(ops::upgrade::routes())
+        .merge(web_browser::routes())
+        .merge(android::routes())
+        .merge(remote_desktop::routes())
+        .merge(session_trace::routes())
+        .merge(logs::routes())
+        .merge(database::routes())
+        .merge(design_comments::owner::routes())
+        .merge(design_crud::routes())
+        .merge(design_edit::routes())
+        .route("/api/design-shares/address", get(design_share::address::get))
+        .route("/api/project/{name}/designs/{slug}/history", get(design_share::restore::list))
+        .route("/api/project/{name}/designs/{slug}/history/{id}/restore", axum::routing::post(design_share::restore::apply))
+        .route("/api/design-shots/{name}", get(design_shots::content))
+        .route("/api/project/{name}/designs/{slug}/shares", axum::routing::post(design_share::links::create).get(design_share::links::list))
+        .route("/api/project/{name}/designs/{slug}/shares/{id}", axum::routing::delete(design_share::links::delete).patch(design_share::links::update))
+        .route("/api/project/{name}/designs/{slug}/shares/{id}/changes", get(design_share::links::changes))
+        .route("/api/design-preview", axum::routing::post(design_preview::mint))
+        .merge(journal::routes())
+        .merge(notifications::routes())
+        .merge(schedules::routes())
+        .merge(teams::routes())
+        .merge(tasks::routes())
+        .merge(group_chat::routes())
+        .merge(memory::routes())
+        .merge(lsp::catalog::routes())
+        .merge(lsp::install::routes())
+        .merge(extensions::catalog::routes())
+        .route("/api/extensions/contributions", get(extensions::http_contributions))
+        .merge(accounts::routes())
+        .merge(antigravity::routes())
+        .merge(specs::routes())
+        .merge(org::routes())
+        .merge(assistant::routes())
+        .merge(collab::routes())
+        .merge(ai_resources::routes())
+        .merge(card_files::routes())
+        .merge(chat::prepare::routes())
+        .merge(chat::bookmarks::routes())
+        .merge(chat::sessions::routes())
+        .merge(chat::codex_catalog::routes())
+        .merge(chat::slash::routes())
+        .merge(chat::drafts::routes())
+        .merge(chat::links::routes())
+        .merge(chat::change_count::routes())
+        .merge(chat::history::routes())
+        .merge(chat::usage::routes())
+        .merge(chat::effort::routes())
+        .merge(files::routes())
+        .merge(git::routes())
+        .merge(metrics::routes())
+        .merge(voice_settings::routes())
+        .merge(speech::routes())
+        .merge(vault::routes())
+        .merge(jira::routes())
+        .route("/api/loopback/callback", axum::routing::post(loopback::callback))
+        .route("/api/project/{name}/shell/run", axum::routing::post(terminal::run::run))
+        .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
+        .route("/api/projects", get(api::list).post(api::add))
+        .route(
+            "/api/project/{name}/workspace",
+            get(api::workspace).put(api::save_workspace),
+        )
+        .route("/api/project/{name}/tags", get(api::tags))
+        .route("/api/project/{name}/git/repos", get(api::repos))
+        .route("/api/settings/{key}", get(api::setting))
+        .route(
+            "/api/settings/ui-prefs",
+            get(|s: axum::extract::State<Server>| {
+                api::setting(s, axum::extract::Path("ui-prefs".into()))
+            })
+            .put(api::prefs),
+        )
+        .route("/api/project/{name}/designs/{slug}/check/{id}", axum::routing::post(design_mcp::answer))
+        .route("/api", axum::routing::any(static_files::unmatched_req))
+        .route("/api/", axum::routing::any(static_files::unmatched_req))
+        .route("/api/{*path}", axum::routing::any(static_files::unmatched_req))
+        .method_not_allowed_fallback(static_files::unmatched_req)
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            schedules::after_task_write,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api::protect,
+        ));
+    let app = protected
+        .route("/api/assistant-mcp", axum::routing::any(assistant::mcp::handle))
+        .route("/api/sessions-mcp", axum::routing::any(specs::mcp::sessions))
+        .route("/api/design-mcp", axum::routing::any(design_mcp::handle))
+        .route("/api/db-tools-mcp", axum::routing::any(database::mcp::handle))
+        .route("/api/tab-tools-mcp", axum::routing::any(tab_tools::handle))
+        .route("/api/mcp-auth/callback", get(basic::mcp_auth::callback).fallback(api_unmatched_with_auth))
+        .route("/api/specs-mcp", axum::routing::any(specs::mcp::handle))
+        .merge(design_share::routes())
+        .merge(proxy::routes())
+        .route("/api/design-preview/content/{token}/{*asset}", get(design_preview::content).fallback(api_unmatched_with_auth))
+        .route("/api/ext-mcp", axum::routing::any(extensions::mcp::handle))
+        .route("/api/html-preview/content/{token}/{*asset}", get(files::preview::content).fallback(api_unmatched_with_auth))
+        .route("/api/health", get(move || async move { api::ok(json!({"status": "running", "instanceId": instance})) }).fallback(static_files::unmatched_req))
+        .merge(ops::cli_hello::routes())
+        .route(
+            "/api/info",
+            get(|axum::extract::State(s): axum::extract::State<Server>| async move {
+                let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
+                let device_name = api::db(s.clone(), |c| {
+                    Ok(basic::settings_store::get(c, "device_name")?
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .filter(|n| !n.is_empty()))
+                })
+                .await
+                .ok()
+                .flatten();
+                api::ok(json!({"version": "0.26.48", "minimal_mode": s.minimal_mode, "device_name": device_name, "tunnel_active": active}))
+            })
+            .fallback(api_unmatched_with_auth),
+        )
+        .route("/ws/health", get(|ws: axum::extract::WebSocketUpgrade| async { ws.on_upgrade(|_| async {}) }))
+        .route("/ws/project/{project}/terminal/{id}", get(terminal::upgrade))
+        .route("/ws/project/{project}/group/{id}", get(group_chat::socket::upgrade))
+        .route("/ws/project/{project}/chat/{id}", get(chat::socket::upgrade))
+        .route("/ws/project/{name}/lsp", get(lsp::socket::upgrade))
+        .route("/ws/extensions", get(extensions::upgrade))
+        .route("/ws/web-browser", get(web_browser::ws_upgrade))
+        .route("/ws/android", get(android::ws_upgrade))
+        .route("/ws/remote-desktop", get(remote_desktop::ws_upgrade))
+        .route("/ws/global", get(api::socket))
+        .fallback(static_files::unmatched_req)
+        .method_not_allowed_fallback(static_files::unmatched_req)
+        .with_state(state);
+    // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).
+    // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
+    let app = axum::Router::new()
+        .fallback_service(app)
+        .layer(axum::middleware::from_fn(basic::cors::headers));
+    if minimal_mode {
+        app.layer(axum::middleware::from_fn(minimal_mode_guard))
+    } else {
+        app
+    }
 }
 
 fn is_minimal_path_disabled(path: &str) -> bool {
@@ -601,6 +633,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         speech: Default::default(),
         remote_desktop: Default::default(),
         home: home.into(),
+        web_dist: std::path::PathBuf::from("dist/web").into(),
         token: api::LiveToken::new("test-token".into()),
         events: tokio::sync::broadcast::channel(128).0,
         minimal_mode: false,
@@ -610,4 +643,292 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
     let server = (*root).clone();
     server.assistant_provenance.install_live(server.clone());
     server
+}
+
+#[cfg(test)]
+mod router_fallback_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, HeaderMap, Method, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    fn fixture_app() -> (tempfile::TempDir, Server, Router) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let dist = dir.path().join("web");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(dist.join("assets")).unwrap();
+        std::fs::create_dir_all(dist.join("design-share-page")).unwrap();
+        std::fs::write(dist.join("index.html"), "<!doctype html><div id=root></div>").unwrap();
+        std::fs::write(dist.join("assets/chunk-abc.js"), "console.log(1);").unwrap();
+        std::fs::write(dist.join("assets/chunk-abc.js.br"), b"BR-CHUNK").unwrap();
+        std::fs::write(dist.join("sw.js"), "self.skipWaiting();").unwrap();
+        std::fs::write(dist.join("design-share-page/index.html"), "GUEST-SHELL").unwrap();
+
+        let mut server = test_server(&home);
+        let demo_path = dir.path().join("demo");
+        std::fs::create_dir_all(&demo_path).unwrap();
+        {
+            let conn = server._db_anchor.lock().unwrap();
+            conn.execute(
+                "INSERT INTO projects(name, path, sort_order) VALUES('demo', ?1, 0)",
+                [demo_path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        server.web_dist = dist.into();
+        let app = build_app(server.clone(), "test-instance".into(), false);
+        (dir, server, app)
+    }
+
+    async fn send(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in extra {
+            req = req.header(*k, *v);
+        }
+        let res = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn unknown_api_and_wrong_methods_match_hono_auth_and_fallbacks() {
+        let (_dir, server, app) = fixture_app();
+        let auth = [("Authorization", "Bearer test-token")];
+
+        // Unknown /api paths: 401 unauth, OPTIONS -> 204 CORS, authed GET/HEAD -> app shell (or 404 for subresource), other -> 404 Not Found.
+        for path in ["/api", "/api/", "/api/no-such-route", "/api/project/demo/no-such-route"] {
+            let (st, hdrs, _) = send(&app, Method::OPTIONS, path, &[]).await;
+            assert_eq!(st, StatusCode::NO_CONTENT, "OPTIONS {path}");
+            assert_eq!(hdrs[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+
+            for m in [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+                let (st, hdrs, _) = send(&app, m.clone(), path, &[]).await;
+                assert_eq!(st, StatusCode::UNAUTHORIZED, "unauth {m} {path}");
+                assert_eq!(hdrs[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+            }
+
+            let (st, hdrs, body) = send(&app, Method::GET, path, &auth).await;
+            assert_eq!(st, StatusCode::OK, "authed GET {path}");
+            assert_eq!(hdrs[header::CONTENT_TYPE], "text/html; charset=UTF-8");
+            assert_eq!(hdrs[header::CACHE_CONTROL], "no-cache");
+            assert!(body.contains("<div id=root>"));
+
+            let (st, hdrs, body) = send(&app, Method::HEAD, path, &auth).await;
+            assert_eq!(st, StatusCode::OK, "authed HEAD {path}");
+            assert_eq!(hdrs[header::CONTENT_TYPE], "text/html; charset=UTF-8");
+            assert!(body.is_empty(), "HEAD body must be empty for {path}");
+
+            let (st, _, body) = send(&app, Method::GET, path, &[auth[0], ("Sec-Fetch-Dest", "script")]).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "authed subresource GET {path}");
+            assert_eq!(body, "Not found");
+
+            for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+                let (st, hdrs, body) = send(&app, m.clone(), path, &auth).await;
+                assert_eq!(st, StatusCode::NOT_FOUND, "authed {m} {path}");
+                assert_eq!(hdrs[header::CONTENT_TYPE], "text/plain; charset=UTF-8");
+                assert_eq!(body, "404 Not Found");
+            }
+        }
+
+        // Wrong method on mounted protected routes (including Router::layer sub-routers): 401 unauth, Hono fallback authed, NEVER 405.
+        for (m, path, authed_status) in [
+            (Method::DELETE, "/api/projects", StatusCode::NOT_FOUND),
+            (Method::GET, "/api/chat/sessions/read", StatusCode::OK),
+            (Method::HEAD, "/api/chat/sessions/read", StatusCode::OK),
+            (Method::GET, "/api/loopback/callback", StatusCode::OK),
+            (Method::DELETE, "/api/schedules", StatusCode::NOT_FOUND),
+            (Method::GET, "/api/speech/test", StatusCode::OK),
+            (Method::GET, "/api/settings/device-name", StatusCode::OK),
+            (Method::GET, "/api/project/demo/designs/systems/y/showcase", StatusCode::OK),
+            (Method::GET, "/api/project/missing-proj/designs/systems/y/showcase", StatusCode::NOT_FOUND),
+            (Method::HEAD, "/api/logs/unknown", StatusCode::OK),
+            (Method::HEAD, "/api/upgrade/unknown", StatusCode::OK),
+            (Method::HEAD, "/api/debug/crash", StatusCode::OK),
+        ] {
+            let (st, hdrs, _) = send(&app, m.clone(), path, &[]).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "unauth {m} {path}");
+            assert!(hdrs.get(header::ALLOW).is_none(), "no spurious Allow on unauth {m} {path}");
+            let (st, hdrs, body) = send(&app, m.clone(), path, &auth).await;
+            assert_eq!(st, authed_status, "authed {m} {path}");
+            assert!(hdrs.get(header::ALLOW).is_none(), "no spurious Allow on authed {m} {path}");
+            if m == Method::HEAD {
+                assert!(body.is_empty(), "HEAD body must be empty for {path}");
+            }
+        }
+
+        // Unregistered project & __assistant__ outside /chat return JSON 404 before static fallback.
+        for path in [
+            "/api/project/missing-proj/no-such-route",
+            "/api/project/__assistant__/no-such-route",
+        ] {
+            let (st, hdrs, body) = send(&app, Method::GET, path, &auth).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "GET {path}");
+            assert_eq!(hdrs[header::CONTENT_TYPE], "application/json");
+            assert!(body.contains("Project not found:"));
+            let (st, _, body) = send(&app, Method::HEAD, path, &auth).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "HEAD {path}");
+            assert!(body.is_empty());
+        }
+        let (st, _, _) = send(&app, Method::GET, "/api/project/__assistant__/chat/no-such-route", &auth).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Public /api/* wrong methods: /api/health is auth-exempt; /api/info & callbacks fall through to auth.
+        let (st, _, body) = send(&app, Method::POST, "/api/health", &[]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(body, "404 Not Found");
+
+        for path in [
+            "/api/info",
+            "/api/mcp-auth/callback",
+            "/api/design-preview/content/tok/a.html",
+            "/api/html-preview/content/tok/a.html",
+        ] {
+            let expected_acao = if path.starts_with("/api/design-preview/content/") { "null" } else { "*" };
+            let (st, hdrs, _) = send(&app, Method::POST, path, &[]).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "unauth POST {path}");
+            assert_eq!(hdrs[header::ACCESS_CONTROL_ALLOW_ORIGIN], expected_acao, "unauth ACAO {path}");
+            let (st, hdrs, body) = send(&app, Method::POST, path, &auth).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "authed POST {path}");
+            assert_eq!(hdrs[header::ACCESS_CONTROL_ALLOW_ORIGIN], expected_acao, "authed ACAO {path}");
+            assert_eq!(body, "404 Not Found");
+        }
+
+        // /api/cli/* keeps Access-Control-Allow-Origin: null on auth failures and fallthroughs.
+        let (st, hdrs, _) = send(&app, Method::POST, "/api/cli/hello", &[]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(hdrs[header::ACCESS_CONTROL_ALLOW_ORIGIN], "null");
+        let (st, hdrs, body) = send(&app, Method::HEAD, "/api/cli/unknown", &auth).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs[header::ACCESS_CONTROL_ALLOW_ORIGIN], "null");
+        assert!(body.is_empty());
+
+        // Intentional 405 on HEAD grid-export and MCP endpoints is preserved; POST grid-export falls through to 404.
+        let (st, hdrs, body) = send(&app, Method::HEAD, "/api/db/grid-export/nope", &auth).await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs[header::ALLOW], "GET");
+        assert!(body.is_empty());
+        let (st, hdrs, body) = send(&app, Method::POST, "/api/db/grid-export/nope", &auth).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert!(hdrs.get(header::ALLOW).is_none());
+        assert_eq!(body, "404 Not Found");
+
+        let tab_token = server.tab_tokens.mint("session-fallback-test");
+        let tab_auth = format!("Bearer {tab_token}");
+        let (st, hdrs, _) = send(
+            &app,
+            Method::PUT,
+            "/api/tab-tools-mcp",
+            &[("Authorization", tab_auth.as_str())],
+        )
+        .await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs[header::ALLOW], "POST, DELETE");
+    }
+
+    #[tokio::test]
+    async fn design_share_and_static_fallbacks_preserve_isolation_and_white_screen_rules() {
+        let (_dir, _server, app) = fixture_app();
+
+        // /s/* stays outside CORS and always returns invalid page (404, INVALID_PAGE_CSP, no ACAO) for unknown paths and wrong methods.
+        for (m, path) in [
+            (Method::GET, "/s"),
+            (Method::HEAD, "/s"),
+            (Method::OPTIONS, "/s"),
+            (Method::GET, "/s/"),
+            (Method::POST, "/s/"),
+            (Method::GET, "/s/unknown"),
+            (Method::HEAD, "/s/unknown"),
+            (Method::OPTIONS, "/s/unknown"),
+            (Method::POST, "/s/unknown"),
+            (Method::GET, "/s/unknown/extra"),
+            (Method::OPTIONS, "/s/unknown/info"),
+            (Method::POST, "/s/unknown/info"),
+            (Method::OPTIONS, "/s/unknown/f/a.js"),
+            (Method::POST, "/s/unknown/f/a.js"),
+            (Method::DELETE, "/s/unknown/comments"),
+            (Method::HEAD, "/s/unknown/comments/123"),
+        ] {
+            let (st, hdrs, body) = send(&app, m.clone(), path, &[]).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{m} {path}");
+            assert!(hdrs.get(header::ALLOW).is_none(), "no spurious Allow on {m} {path}");
+            assert!(hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "no ACAO on {m} {path}");
+            assert!(hdrs.get("content-security-policy").is_some(), "CSP required on {m} {path}");
+            assert_eq!(hdrs["cache-control"], "no-store");
+            assert_eq!(hdrs["referrer-policy"], "no-referrer");
+            assert_eq!(hdrs["x-robots-tag"], "noindex, nofollow");
+            assert_eq!(hdrs["x-content-type-options"], "nosniff");
+            if m == Method::HEAD {
+                assert!(body.is_empty(), "HEAD body must be empty for {path}");
+            } else {
+                assert!(body.contains("<!doctype html>") || body.contains("<html"), "invalid page html on {m} {path}");
+            }
+        }
+
+        // Missing /assets/ and /monacoeditorwork/ never return HTML, even for document navigations.
+        for path in ["/assets/missing-chunk.js", "/assets/", "/monacoeditorwork/editor.worker.js"] {
+            let (st, hdrs, body) = send(&app, Method::GET, path, &[("Sec-Fetch-Dest", "document")]).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "GET {path}");
+            assert_eq!(hdrs[header::CONTENT_TYPE], "text/plain; charset=UTF-8");
+            assert_eq!(body, "Not found");
+
+            let (st, _, body) = send(&app, Method::HEAD, path, &[]).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "HEAD {path}");
+            assert!(body.is_empty());
+
+            let (st, _, _) = send(&app, Method::OPTIONS, path, &[]).await;
+            assert_eq!(st, StatusCode::NO_CONTENT, "OPTIONS {path}");
+
+            let (st, _, body) = send(&app, Method::POST, path, &[]).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "POST {path}");
+            assert_eq!(body, "404 Not Found");
+        }
+
+        // Project route ending in `.js`: HTML shell on document/empty/absent, 404 on subresource, 204 on OPTIONS, 404 Not Found on POST.
+        let js_route = "/project/demo/editor/src/main.js";
+        for dest in [None, Some("document"), Some("empty")] {
+            let extra: Vec<(&str, &str)> = dest.into_iter().map(|d| ("Sec-Fetch-Dest", d)).collect();
+            let (st, hdrs, body) = send(&app, Method::GET, js_route, &extra).await;
+            assert_eq!(st, StatusCode::OK, "GET {js_route} dest={dest:?}");
+            assert_eq!(hdrs[header::CONTENT_TYPE], "text/html; charset=UTF-8");
+            assert!(body.contains("<div id=root>"));
+        }
+        for dest in ["script", "style", "worker", "font", "image", "serviceworker"] {
+            let (st, _, body) = send(&app, Method::GET, js_route, &[("Sec-Fetch-Dest", dest)]).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "GET {js_route} dest={dest}");
+            assert_eq!(body, "Not found");
+        }
+        let (st, _, body) = send(&app, Method::HEAD, js_route, &[("Sec-Fetch-Dest", "document")]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.is_empty());
+        let (st, _, _) = send(&app, Method::OPTIONS, js_route, &[]).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, _, body) = send(&app, Method::POST, js_route, &[]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(body, "404 Not Found");
+
+        // Existing asset + POST must be 404 Not Found (never 405 from ServeDir).
+        let (st, hdrs, body) = send(&app, Method::GET, "/assets/chunk-abc.js", &[("Accept-Encoding", "br")]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs[header::CONTENT_ENCODING], "br");
+        assert_eq!(hdrs[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+        assert_eq!(body, "BR-CHUNK");
+        let (st, _, body) = send(&app, Method::POST, "/assets/chunk-abc.js", &[]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(body, "404 Not Found");
+
+        // Direct access to design-share-page blocked.
+        let (st, _, body) = send(&app, Method::GET, "/design-share-page/index.html", &[]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(body, "Not found");
+    }
 }

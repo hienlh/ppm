@@ -16,9 +16,9 @@ use axum::{
     body::{Body, Bytes},
     extract::{
         ws::{CloseFrame, Message, WebSocketUpgrade},
-        OriginalUri, Path as UrlPath, Query, State,
+        Path as UrlPath, Query, State,
     },
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
@@ -28,17 +28,6 @@ use std::{collections::HashMap, time::Duration};
 use tokio::sync::mpsc;
 
 const WS_AUTH_DEADLINE: Duration = Duration::from_secs(10);
-
-async fn unmatched(
-    method: Method,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    if method == Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
 
 pub fn routes() -> Router<Server> {
     let wb = Router::new()
@@ -52,8 +41,8 @@ pub fn routes() -> Router<Server> {
         .route("/start", post(start_browser))
         .route("/stop", post(stop_browser))
         .route("/clear-data", post(clear_data))
-        .fallback(unmatched)
-        .method_not_allowed_fallback(unmatched);
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/web-browser", wb)
 }
 

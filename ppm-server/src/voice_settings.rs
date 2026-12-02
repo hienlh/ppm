@@ -41,8 +41,8 @@ const PROJECTS: usize = 1_000;
 const MAX_HITS: u64 = 9_999;
 
 pub fn routes() -> Router<Server> {
-    // Any other method is a path the reference's router has no handler for: Hono's plain 404.
-    Router::new().route("/api/speech/voice-settings", get(read).put(write).fallback(|| async { (StatusCode::NOT_FOUND, "404 Not Found") }))
+    // Any other method is a path the reference's router has no handler for: fall through to static/404.
+    Router::new().route("/api/speech/voice-settings", get(read).put(write).fallback(crate::static_files::unmatched_req))
 }
 
 // ---- what JavaScript calls whitespace, length and a date ------------------------------------------------------------

@@ -19,6 +19,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/settings/keybindings", get(keybindings).put(set_keybindings))
         .route("/api/settings/themes", get(themes).post(import))
         .route("/api/settings/themes/{id}", patch(rename).delete(remove))
+        .method_not_allowed_fallback(crate::static_files::unmatched_req)
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
 }
 

@@ -153,9 +153,6 @@ async fn rename_systems(State(s): State<Server>, Path(name): Path<String>, body:
 async fn remove_systems(State(s): State<Server>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     remove(State(s), Path((name, "systems".to_owned())), Query(q)).await
 }
-async fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
 async fn apps(State(s): State<Server>, Path(name): Path<String>) -> Response {
     let p = scope!(s, name);
     let srv = s.clone();
@@ -234,10 +231,10 @@ async fn showcase_app(State(s): State<Server>, Path((name, id)): Path<(String, S
 
 pub fn routes() -> Router<Server> {
     Router::new()
-        .route("/api/project/{name}/designs/systems", get(apps).post(create_app).patch(rename_systems).delete(remove_systems).fallback(not_found))
-        .route("/api/project/{name}/designs/systems/{id}", get(app).patch(update_app).delete(delete_app).fallback(not_found))
-        .route("/api/project/{name}/designs/systems/{id}/stale", get(stale_app).fallback(not_found))
-        .route("/api/project/{name}/designs/systems/{id}/showcase", axum::routing::post(showcase_app).fallback(not_found))
+        .route("/api/project/{name}/designs/systems", get(apps).post(create_app).patch(rename_systems).delete(remove_systems).fallback(crate::static_files::unmatched_req))
+        .route("/api/project/{name}/designs/systems/{id}", get(app).patch(update_app).delete(delete_app).fallback(crate::static_files::unmatched_req))
+        .route("/api/project/{name}/designs/systems/{id}/stale", get(stale_app).fallback(crate::static_files::unmatched_req))
+        .route("/api/project/{name}/designs/systems/{id}/showcase", axum::routing::post(showcase_app).fallback(crate::static_files::unmatched_req))
         .route("/api/project/{name}/designs", get(list).post(create))
         .route("/api/project/{name}/designs/{slug}", get(show).patch(rename).delete(remove))
 }

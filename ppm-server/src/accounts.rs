@@ -145,18 +145,6 @@ fn stored_codex_strategy(db:&rusqlite::Connection)->Result<Value,api::Failure>{
     Ok(settings_store::get(db,"ai")?.and_then(|ai|ai.pointer("/providers/codex/account_strategy").filter(|v|valid_strategy(v)).cloned()).unwrap_or(json!("round-robin")))
 }
 
-async fn unmatched(
-    method: axum::http::Method,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    headers: axum::http::HeaderMap,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    if method == axum::http::Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (axum::http::StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
-
 pub fn routes() -> Router<Server> {
     let claude = Router::new()
         .route("/", get(claude_accounts::list).post(claude_accounts::add))
@@ -182,8 +170,8 @@ pub fn routes() -> Router<Server> {
         .route("/usage", get(claude_usage::all))
         .route("/{id}/usage", get(claude_usage::usage))
         .route("/{id}/usage-history", get(claude_usage::history))
-        .fallback(unmatched)
-        .method_not_allowed_fallback(unmatched);
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
     let codex = Router::new()
         .route("/", get(codex_list))
         .route("/export", post(backup::export))
@@ -213,8 +201,8 @@ pub fn routes() -> Router<Server> {
             post(codex_accounts::callback),
         )
         .route("/{id}/reset-credit", post(codex_accounts::reset))
-        .fallback(unmatched)
-        .method_not_allowed_fallback(unmatched);
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new()
         .nest("/api/accounts", claude)
         .nest("/api/codex-accounts", codex)
