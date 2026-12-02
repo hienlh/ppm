@@ -95,13 +95,14 @@ async function setupBridge(side, tg) {
   assert.equal(asstRes.status, 201, `${side} create assistant session: ${JSON.stringify(asstRes.body)}`);
   const mainId = asstRes.body?.data?.id;
   assert.equal((await call(side, "/api/assistant/telegram/bind", "POST", { sessionId: mainId, chatId: "7" })).status, 200);
+  return mainId;
 }
 
 async function runSide(side) {
   const tg = peerFor(side);
   const port = PORTS[side];
   const dbFile = dbFileOf(side);
-  await setupBridge(side, tg);
+  const mainId = await setupBridge(side, tg);
 
   const projDir = `/scratch/notices-demo-${side}`;
   mkdirSync(projDir, { recursive: true });
@@ -396,14 +397,180 @@ async function runSide(side) {
     readLeaksPurpose: String(readNotice.body?.text ?? "").includes("PRIVATE_PURPOSE"),
   };
 
-  return { scenarioA, scenarioB, scenarioC };
+  // ---- Scenario D: Gathered >10 silent-send cards keep insertion order & cap at 10 ----
+  const gWsD = new WebSocket(`ws://127.0.0.1:${port}/ws/global?token=${encodeURIComponent(TOKENS[side])}`);
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${side} global ws D open timeout`)), 8000);
+    gWsD.onopen = () => {
+      clearTimeout(t);
+      gWsD.send(JSON.stringify({ type: "presence:input" }));
+      resolve();
+    };
+    gWsD.onerror = () => {
+      clearTimeout(t);
+      reject(new Error(`${side} global ws D error`));
+    };
+  });
+  await Bun.sleep(150);
+
+  const orderIds = Array.from({ length: 12 }, (_, i) => {
+    const n = String(i + 1).padStart(2, "0");
+    return `00000000-0000-4000-8000-${side === "ts" ? "0000000008" : "0000000007"}${n}`;
+  });
+  {
+    const nowMs = Date.now();
+    const wdb = new Database(join(HOMES[side], dbFile));
+    wdb.exec("PRAGMA busy_timeout=5000");
+    for (let i = 0; i < orderIds.length; i++) {
+      const n = String(i + 1).padStart(2, "0");
+      wdb
+        .query(
+          "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,answer_json,payload_json,outbound,created_at,updated_at) VALUES(?,?,?,?,?,?,'dismissed','{\"by\":\"ai\",\"channel\":\"ppm\",\"at\":1000,\"withdrawn\":true}',?,'pending',?,?)",
+        )
+        .run(orderIds[i], "needs_decision", projDir, null, `Order card ${n}`, "Waiting decision", JSON.stringify({ projectName: "demo" }), nowMs + i, nowMs + i);
+    }
+    wdb.close();
+  }
+  const tgBeforeOrder = (await tg.outgoing()).length;
+  for (const id of orderIds) {
+    assert.equal((await call(side, `/api/assistant/cards/${id}/restore`, "POST", {})).status, 200);
+  }
+  const gatheredReminder = await tg.waitCall(
+    tgBeforeOrder,
+    (c) => c.method === "sendMessage" && typeof c.body?.text === "string" && c.body.text.includes("Still waiting for you: 12 cards"),
+    "12-card gathered reminder",
+    15000,
+  );
+  for (const id of orderIds) {
+    await call(side, `/api/assistant/cards/${id}/dismiss`, "POST", {});
+  }
+  gWsD.close();
+
+  const scenarioD = {
+    reminderHtml: gatheredReminder.body?.text ?? null,
+    reminderLoud: gatheredReminder.body?.disable_notification !== true,
+  };
+  assert.ok(scenarioD.reminderHtml?.includes("• demo · Order card 01\n• demo · Order card 02"), `${side} bad order: ${scenarioD.reminderHtml}`);
+  assert.ok(scenarioD.reminderHtml?.includes("• demo · Order card 10\n…and 2 more in PPM"), `${side} bad cap: ${scenarioD.reminderHtml}`);
+  assert.ok(!scenarioD.reminderHtml?.includes("Order card 11"), `${side} leaked 11th: ${scenarioD.reminderHtml}`);
+
+  // ---- Scenario E: Turn renderer silent-while-at-PPM (ws silent/loud-on-leave, telegram loud, switch off) ----
+  assert.equal(
+    (
+      await call(side, "/api/settings/clawbot", "PUT", {
+        enabled: true,
+        debounce_ms: 50,
+        quiet_while_in_ppm: true,
+        show_tool_calls: true,
+        card_reminders: false,
+      })
+    ).status,
+    200,
+  );
+  const runWsTurn = async (content) => {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/project/__assistant__/chat/${mainId}?providerId=claude&token=${encodeURIComponent(TOKENS[side])}`,
+    );
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error(`${side} assistant ws turn timeout (${content})`));
+      }, 45000);
+      let started = false;
+      ws.onmessage = (e) => {
+        try {
+          const f = JSON.parse(e.data);
+          if (f.type === "session_state" && !started) {
+            started = true;
+            ws.send(
+              JSON.stringify({
+                type: "message",
+                content,
+                permissionMode: "bypassPermissions",
+                clientMessageId: crypto.randomUUID(),
+              }),
+            );
+          }
+          if (f.type === "approval_request") {
+            ws.send(JSON.stringify({ type: "approval_response", requestId: f.requestId, approved: true }));
+          }
+          if (f.type === "done") {
+            clearTimeout(timer);
+            ws.close();
+            resolve();
+          }
+        } catch (err) {
+          clearTimeout(timer);
+          ws.close();
+          reject(err);
+        }
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error(`${side} assistant ws error`));
+      };
+    });
+  };
+
+  // E1: Fast PPM WS message while quiet_while_in_ppm=true -> mirrored line & answer both silent.
+  const tgBeforeE1 = (await tg.outgoing()).length;
+  await runWsTurn("hello silent ppm");
+  await tg.waitCall(
+    tgBeforeE1,
+    (c) => (c.method === "sendMessage" || c.method === "editMessageText") && typeof c.body?.text === "string" && c.body.text.includes("Scripted session"),
+    "E1 silent ws answer",
+  );
+  await Bun.sleep(250);
+  const e1Sends = (await tg.outgoing()).slice(tgBeforeE1).filter((c) => c.method === "sendMessage");
+  const e1Mirror = e1Sends.find((c) => String(c.body?.text ?? "").includes("hello silent ppm"));
+  const e1AnswerSends = e1Sends.filter((c) => c !== e1Mirror);
+
+  // E2: Telegram-origin message while STILL at PPM -> answer rings loudly (never silenced).
+  const tgBeforeE2 = (await tg.outgoing()).length;
+  await tg.push({
+    chat: { id: 7, type: "private", first_name: "Owner" },
+    from: { id: 7, is_bot: false, first_name: "Owner" },
+    date: Math.floor(Date.now() / 1000),
+    text: "hello from phone",
+  });
+  await tg.waitCall(
+    tgBeforeE2,
+    (c) => (c.method === "sendMessage" || c.method === "editMessageText") && typeof c.body?.text === "string" && c.body.text.includes("Scripted session"),
+    "E2 loud telegram answer",
+  );
+  await Bun.sleep(250);
+  const e2Sends = (await tg.outgoing()).slice(tgBeforeE2).filter((c) => c.method === "sendMessage");
+
+  // E3: Turn quiet_while_in_ppm=false -> PPM WS mirrored line & answer both loud.
+  assert.equal((await call(side, "/api/settings/clawbot", "PUT", { quiet_while_in_ppm: false })).status, 200);
+  const tgBeforeE3 = (await tg.outgoing()).length;
+  await runWsTurn("hello loud ppm");
+  await tg.waitCall(
+    tgBeforeE3,
+    (c) => (c.method === "sendMessage" || c.method === "editMessageText") && typeof c.body?.text === "string" && c.body.text.includes("Scripted session"),
+    "E3 loud ws answer",
+  );
+  await Bun.sleep(250);
+  const e3Sends = (await tg.outgoing()).slice(tgBeforeE3).filter((c) => c.method === "sendMessage");
+  const e3Mirror = e3Sends.find((c) => String(c.body?.text ?? "").includes("hello loud ppm"));
+  const e3AnswerSends = e3Sends.filter((c) => c !== e3Mirror);
+
+  const scenarioE = {
+    e1MirrorSilent: e1Mirror?.body?.disable_notification === true,
+    e1AnswerSendsAllSilent: e1AnswerSends.length > 0 && e1AnswerSends.every((c) => c.body?.disable_notification === true),
+    e2TelegramAnswerAllLoud: e2Sends.length > 0 && e2Sends.every((c) => c.body?.disable_notification !== true),
+    e3QuietOffMirrorLoud: e3Mirror !== undefined && e3Mirror.body?.disable_notification !== true,
+    e3QuietOffAnswerAllLoud: e3AnswerSends.length > 0 && e3AnswerSends.every((c) => c.body?.disable_notification !== true),
+  };
+
+  return { scenarioA, scenarioB, scenarioC, scenarioD, scenarioE };
 }
 
 const ts = await runSide("ts");
 const rust = await runSide("rs");
 
-for (const key of ["scenarioA", "scenarioB", "scenarioC"]) {
+for (const key of ["scenarioA", "scenarioB", "scenarioC", "scenarioD", "scenarioE"]) {
   assert.deepEqual(rust[key], ts[key], `TS != Rust on ${key}\nTS:   ${JSON.stringify(ts[key])}\nRUST: ${JSON.stringify(rust[key])}`);
   console.log(`PASS p8-telegram-notices ${key} TS==Rust`);
 }
-console.log("SUMMARY p8-telegram-notices: 3 pass, 0 fail");
+console.log("SUMMARY p8-telegram-notices: 5 pass, 0 fail");

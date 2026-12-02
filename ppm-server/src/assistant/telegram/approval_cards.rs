@@ -12,9 +12,6 @@
 //! still be waiting, belong to the group the code was made in and to the session the press names; anything else is a stale or
 //! forged button, which drops the group and answers "This card is no longer waiting." The request id and the decision come
 //! from the stored code, never from Telegram.
-//!
-//! Not in this build: the Open in PPM link button, the pinned card desk and the silent-send reminder (each needs a piece the
-//! server owns: the tunnel link, the desk, the presence signal).
 use super::{
     approval_format::*,
     buttons::Codes,

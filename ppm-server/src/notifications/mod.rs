@@ -1,7 +1,7 @@
 //! Notifications: settings, the in-app feed, ntfy, Telegram alerts, Web Push, Firebase push for the Android
 //! app, and the dispatcher that fans an event out to them.
 pub(crate) mod chat_notify;
-mod connect;
+pub(crate) mod connect;
 mod dispatcher;
 pub(crate) mod feed;
 pub(crate) mod format;
