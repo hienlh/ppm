@@ -219,17 +219,28 @@ fn delete(root: &Path, path: &Path, kind: &str) -> Result<(), Failure> {
         parent = crate::platform::openat_dir_nofollow(&parent, part_str)
             .map_err(|_| bad("Cannot delete through a symbolic link or missing directory"))?;
     }
-    let pinned = crate::platform::fd_access_path(&parent)
-        .map_err(io)?
-        .join(relative.file_name().unwrap());
-    let meta = fs::symlink_metadata(&pinned).map_err(|_| bad("Resource not found"))?;
-    if subtree && !pinned.join("SKILL.md").is_file() {
-        return Err(bad("Resource not found"));
-    }
-    if subtree && !crate::platform::is_symlink_or_reparse(&meta) && meta.is_dir() {
-        fs::remove_dir_all(pinned)
+    let entry_name = relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| bad("Resource not found"))?;
+    let kind = crate::platform::entry_kind_at(&parent, entry_name)
+        .map_err(|_| bad("Resource not found"))?;
+    if subtree {
+        if kind != crate::platform::DirEntryKind::Dir {
+            return Err(bad("Resource not found"));
+        }
+        let sub = crate::platform::openat_dir_nofollow(&parent, entry_name)
+            .map_err(|_| bad("Resource not found"))?;
+        let skill = crate::platform::openat_file_nofollow(&sub, "SKILL.md")
+            .map_err(|_| bad("Resource not found"))?;
+        if !skill.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(bad("Resource not found"));
+        }
+        drop(skill);
+        drop(sub);
+        crate::platform::remove_dir_all_at(&parent, entry_name)
     } else {
-        fs::remove_file(pinned)
+        crate::platform::unlinkat_file(&parent, entry_name)
     }
     .map_err(io)
 }

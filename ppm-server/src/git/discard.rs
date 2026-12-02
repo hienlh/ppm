@@ -5,7 +5,7 @@ use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::Path as Dir,
 };
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
@@ -16,10 +16,10 @@ fn conflict(e: impl Into<String>) -> Failure {
     Failure(StatusCode::CONFLICT, e.into())
 }
 
-// Keep the directory open while reading or replacing its final entry.
+// Keep the directory handle open while reading or replacing its final entry.
 struct Target {
-    _parent: fs::File,
-    path: PathBuf,
+    parent: fs::File,
+    name: String,
 }
 fn target(root: &Dir, name: &str) -> Result<Option<Target>, Failure> {
     hunks::check_path(name)?;
@@ -40,13 +40,14 @@ fn target(root: &Dir, name: &str) -> Result<Option<Target>, Failure> {
     {
         return Err(failure(format!("\"{name}\" is outside the repository.")));
     }
-    let dir_path = crate::platform::fd_access_path(&parent).map_err(failure)?;
     let basename = full
         .file_name()
-        .ok_or_else(|| failure("Missing filename"))?;
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| failure("Missing filename"))?
+        .to_owned();
     Ok(Some(Target {
-        path: dir_path.join(basename),
-        _parent: parent,
+        parent,
+        name: basename,
     }))
 }
 fn snapshot(root: &Dir, name: &str) -> Result<(Value, Option<Vec<u8>>), Failure> {
@@ -54,23 +55,27 @@ fn snapshot(root: &Dir, name: &str) -> Result<(Value, Option<Vec<u8>>), Failure>
     let Some(slot) = target(root, name)? else {
         return missing();
     };
-    let meta = match fs::symlink_metadata(&slot.path) {
-        Ok(m) => m,
+    let kind = match crate::platform::entry_kind_at(&slot.parent, &slot.name) {
+        Ok(k) => k,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return missing(),
         Err(e) => return Err(failure(e)),
     };
-    if crate::platform::is_symlink_or_reparse(&meta) {
+    if kind == crate::platform::DirEntryKind::Symlink {
         return Ok((
-            json!({"kind":"link","target":fs::read_link(slot.path).map_err(failure)?}),
+            json!({"kind":"link","target":crate::platform::read_link_at(&slot.parent, &slot.name).map_err(failure)?}),
             None,
         ));
     }
-    if !meta.is_file() || meta.len() > FILE_LIMIT {
+    if kind != crate::platform::DirEntryKind::File {
         return Ok((Value::Null, None));
     }
-    let file = crate::platform::open_regular_nofollow(&slot.path).map_err(failure)?;
+    let file = match crate::platform::openat_file_nofollow(&slot.parent, &slot.name) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return missing(),
+        Err(e) => return Err(failure(e)),
+    };
     let meta = file.metadata().map_err(failure)?;
-    if !meta.is_file() {
+    if !meta.is_file() || meta.len() > FILE_LIMIT {
         return Ok((Value::Null, None));
     }
     let mut bytes = Vec::new();
@@ -271,18 +276,14 @@ pub(super) async fn undo(
         for (file,f) in restore{
             let slot=target(&path,file)?.ok_or_else(||conflict(format!("Parent of {file} is missing.")))?;
             match f["before"]["kind"].as_str(){
-                Some("missing")=>{if let Err(e)=fs::remove_file(&slot.path){if e.kind()!=std::io::ErrorKind::NotFound{return Err(failure(e))}}}
+                Some("missing")=>{if let Err(e)=crate::platform::unlinkat_file(&slot.parent,&slot.name){if e.kind()!=std::io::ErrorKind::NotFound{return Err(failure(e))}}}
                 Some("file")=>{
                     let bytes=STANDARD.decode(f["bytes"].as_str().unwrap_or("")).map_err(failure)?;
-                    let mut tmp=tempfile::NamedTempFile::new_in(slot.path.parent().unwrap()).map_err(failure)?;
-                    tmp.write_all(&bytes).map_err(failure)?;
-                    crate::platform::set_file_mode(tmp.as_file(), f["before"]["mode"].as_u64().unwrap() as u32).map_err(failure)?;
-                    tmp.persist(&slot.path).map_err(failure)?;
+                    let mode=f["before"]["mode"].as_u64().unwrap() as u32;
+                    crate::platform::atomic_replace_file_at(&slot.parent,&slot.name,&bytes,Some(mode),false).map_err(failure)?;
                 }
                 Some("link")=>{
-                    let tmp=slot.path.with_file_name(uuid::Uuid::new_v4().to_string());
-                    crate::platform::create_symlink(f["before"]["target"].as_str().unwrap(),&tmp).map_err(failure)?;
-                    if let Err(e)=fs::rename(&tmp,&slot.path){let _=fs::remove_file(&tmp).or_else(|_|fs::remove_dir(&tmp));return Err(failure(e))}
+                    crate::platform::replace_symlink_at(&slot.parent,&slot.name,f["before"]["target"].as_str().unwrap()).map_err(failure)?;
                 }
                 _=>return Err(failure("Invalid discard record"))
             }

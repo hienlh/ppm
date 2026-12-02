@@ -16,7 +16,7 @@ use scrypt::{scrypt, Params as ScryptParams};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::Path,
 };
 
@@ -259,10 +259,7 @@ pub(super) async fn import(
                 let dir=codex_home(&home,id)?;
                 let directory=account_files(&home,id,true)?;
                 if let Some(raw)=row["authJson"].as_str().filter(|v|!v.is_empty()){
-                    let held=crate::platform::fd_access_path(&directory).map_err(|e|api::bad(e.to_string()))?;
-                    let mut file=tempfile::NamedTempFile::new_in(&held).map_err(|e|api::bad(e.to_string()))?;
-                    file.write_all(raw.as_bytes()).map_err(|e|api::bad(e.to_string()))?;
-                    file.persist(held.join("auth.json")).map_err(|e|api::bad(e.to_string()))?;
+                    crate::platform::atomic_replace_file_at(&directory,"auth.json",raw.as_bytes(),Some(0o600),false).map_err(|e|api::bad(e.to_string()))?;
                 }
                 let a=json!({"id":id,"label":row["label"].as_str().filter(|v|!v.is_empty()).unwrap_or("Imported"),"type":row["type"],"home":dir,"planType":row["planType"],"dailyGuardEnabled":row["dailyGuardEnabled"]!=false,"status":"active","addedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
                 store::save(db,&home,provider,&a,&row["creds"])?;
