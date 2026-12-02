@@ -1038,7 +1038,9 @@ mod tests {
         assert!(!marker.exists(), "changed identity during escalation must not signal replacement");
         assert!(replacement.try_wait().unwrap().is_none());
 
-        // (c) Positive control: matching pid + profile + birth terminates the orphan cleanly.
+        // (c) Positive control: on exact-argv targets matching pid + profile + birth terminates
+        //     the orphan cleanly; on other Unix targets where exact argv is unavailable, orphan
+        //     cleanup fails closed without signaling and we reap the child explicitly.
         fs::write(
             pid_file(home),
             json!({
@@ -1051,18 +1053,29 @@ mod tests {
         .unwrap();
         kill_orphan_chrome(home).await;
         assert!(!pid_file(home).exists());
-        let status = tokio::time::timeout(Duration::from_secs(5), replacement.wait())
-            .await
-            .expect("orphan did not exit")
-            .unwrap();
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            assert_eq!(status.code(), Some(42));
-            assert!(marker.exists(), "matching orphan must receive SIGTERM");
+            let status = tokio::time::timeout(Duration::from_secs(5), replacement.wait())
+                .await
+                .expect("orphan did not exit")
+                .unwrap();
+            #[cfg(unix)]
+            {
+                assert_eq!(status.code(), Some(42));
+                assert!(marker.exists(), "matching orphan must receive SIGTERM");
+            }
+            #[cfg(windows)]
+            {
+                let _ = status;
+            }
         }
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = status;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!marker.exists(), "other Unix without exact argv must not signal orphan");
+            assert!(replacement.try_wait().unwrap().is_none());
+            let _ = replacement.kill().await;
+            let _ = replacement.wait().await;
         }
     }
 
@@ -1322,7 +1335,8 @@ mod tests {
         let _ = bystander.wait().await;
 
         // 4. Positive control: legacy record without birth and a process with exact
-        //    --user-data-dir=<profile with spaces> IS terminated cleanly.
+        //    --user-data-dir=<profile with spaces> is terminated on exact-argv targets;
+        //    on other Unix targets without exact argv it survives and is reaped explicitly.
         #[cfg(unix)]
         let orphan_marker = tmp.path().join("space-orphan-hit.marker");
         let exact_arg = format!("--user-data-dir={}", profile.display());
@@ -1360,18 +1374,29 @@ mod tests {
         .unwrap();
         kill_orphan_chrome(&home).await;
         assert!(!pid_file(&home).exists());
-        let status = tokio::time::timeout(Duration::from_secs(5), orphan.wait())
-            .await
-            .expect("orphan with spaces in profile path did not exit")
-            .unwrap();
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            assert_eq!(status.code(), Some(42));
-            assert!(orphan_marker.exists());
+            let status = tokio::time::timeout(Duration::from_secs(5), orphan.wait())
+                .await
+                .expect("orphan with spaces in profile path did not exit")
+                .unwrap();
+            #[cfg(unix)]
+            {
+                assert_eq!(status.code(), Some(42));
+                assert!(orphan_marker.exists());
+            }
+            #[cfg(windows)]
+            {
+                let _ = status;
+            }
         }
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = status;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!orphan_marker.exists(), "other Unix without exact argv must not signal orphan");
+            assert!(orphan.try_wait().unwrap().is_none());
+            let _ = orphan.kill().await;
+            let _ = orphan.wait().await;
         }
     }
 

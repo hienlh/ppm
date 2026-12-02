@@ -2559,7 +2559,10 @@ mod tests {
         let pinned = PinnedProcess::open(me).unwrap();
         assert!(pinned.is_alive());
         assert_eq!(ProcessBirth::decode(&pinned.birth().encode()), Some(pinned.birth()));
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         assert!(pinned.cmdline_args().is_some_and(|a| !a.is_empty()));
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        assert!(pinned.cmdline_args().is_none());
 
         let tmp = tempfile::tempdir().unwrap();
         let priv_dir = tmp.path().join("a/b/private");
