@@ -1420,6 +1420,7 @@ mod tests {
         assert_no_staging_leftovers(&skills_dir);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn rename_noreplace_moves_absent_target_and_refuses_existing_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -1475,6 +1476,18 @@ mod tests {
         let missing_dst = dir.path().join("never-created");
         assert!(matches!(rename_noreplace(&missing_src, &missing_dst), Err(RenameError::Other(_))));
         assert!(std::fs::symlink_metadata(&missing_dst).is_err());
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[test]
+    fn rename_noreplace_returns_unsupported_on_fallback_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src-fallback");
+        write_file_exclusive(&src.join("SKILL.md"), b"FRESH").unwrap();
+        let dst = dir.path().join("dst-fallback");
+        assert_eq!(rename_noreplace(&src, &dst), Err(RenameError::Unsupported));
+        assert!(src.join("SKILL.md").is_file());
+        assert!(std::fs::symlink_metadata(&dst).is_err());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
