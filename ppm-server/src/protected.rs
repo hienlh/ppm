@@ -174,7 +174,6 @@ impl Protected {
             Ok(win_meta_sig(m).is_some_and(|sig| known.win_meta.contains(&sig)))
         }
     }
-    #[allow(dead_code)]
     pub fn refuses_file(&self, file: &fs::File) -> io::Result<bool> {
         let meta = file.metadata()?;
         let (dev, ino, nlink) = platform_win::file_identity_handle(file)?;

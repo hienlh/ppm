@@ -1087,7 +1087,7 @@ pub(crate) struct ListedRollout {
 static HEADERS: LazyLock<HeaderIndex> = LazyLock::new(HeaderIndex::default);
 
 /// The folders a thread's rollout may be in, in the order they are looked at: each account home's sessions, then the default folder.
-fn sessions_roots(ppm_home: &Path, default_root: Option<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn sessions_roots(ppm_home: &Path, default_root: Option<PathBuf>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = vec![];
     if let Ok(entries) = std::fs::read_dir(ppm_home.join("codex-accounts")) {
         let mut homes: Vec<PathBuf> = entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path().join("sessions")).collect();

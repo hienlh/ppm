@@ -5,16 +5,24 @@ use super::transcribe::transcribe_wav;
 use crate::assistant::telegram::voice_live::{
     looks_like_prompt_echo, wav_duration_sec, Speech, MAX_VOICE_AUDIO_BYTES, VOICE_MAX_SECONDS,
 };
+use crate::chat::shared_context::provider::{claude_project_memory_rel, confine};
+use crate::protected::Protected;
 use crate::{api, notifications, voice_settings, Server};
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use icu_normalizer::ComposingNormalizer;
+use regex::Regex;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const DURATION_SLACK_SEC: f64 = 5.0;
@@ -34,6 +42,12 @@ const HAIKU_MODEL: &str = "claude-haiku-4-5";
 const SESSION_READ_MS: u64 = 3_000;
 const FILE_INDEX_MS: u64 = 1_000;
 const MAX_DOC_BYTES: usize = 512 * 1024;
+const DOC_READ_CHUNK_BYTES: usize = 32 * 1024;
+const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 1024 * 1024;
+const MAX_TRANSCRIPT_RECORD_BYTES: usize = 128 * 1024;
+const MAX_TRANSCRIPT_RECORDS: usize = 4_000;
+const TRANSCRIPT_READ_CHUNK_BYTES: usize = 16 * 1024;
+const MAX_ACCUMULATED_CONTEXT_BYTES: usize = 32 * 1024;
 const CONTEXT_MESSAGES: usize = 8;
 const CONTEXT_MESSAGE_CHARS: usize = 400;
 const CONTEXT_TYPED_CHARS: usize = 2_000;
@@ -832,14 +846,127 @@ pub fn cleanup_prompt(raw: &str, ctx: &VoiceContext) -> String {
     parts.join("\n\n")
 }
 
-fn read_head(path: &Path, max_bytes: usize) -> String {
-    use std::io::Read;
-    let Ok(file) = std::fs::File::open(path) else {
-        return String::new();
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn read_confined_file_head(
+    file: &mut File,
+    protected: &Protected,
+    max_bytes: usize,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if protected.refuses_file(file).unwrap_or(true) {
+        return None;
+    }
+    let cap = max_bytes.min(meta.len().min(max_bytes as u64) as usize);
+    let mut buf = Vec::with_capacity(cap);
+    let mut chunk = [0u8; DOC_READ_CHUNK_BYTES];
+    while buf.len() < max_bytes {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return None;
+        }
+        let want = chunk.len().min(max_bytes - buf.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if chunk[..n].contains(&0) {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn open_confined_no_symlinks_file(root: &Path, rel: &Path, protected: &Protected) -> Option<File> {
+    let confined = confine::ConfinedRoot::open(root)?;
+    let mut dir = confined.open_root_dir()?;
+    let mut comps = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(name) => comps.push(name.to_str()?),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let (file_name, parent_dirs) = comps.split_last()?;
+    for sub in parent_dirs {
+        dir = dir.open_child_dir_no_symlinks(sub)?;
+    }
+    let opened = match dir.open_child_file_no_symlinks_checked(file_name) {
+        confine::ConfinedOpen::Opened(f) => f,
+        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => return None,
     };
-    let mut buf = Vec::new();
-    let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    if !opened.file.metadata().ok()?.is_file() {
+        return None;
+    }
+    if protected.refuses_file(&opened.file).unwrap_or(true) {
+        return None;
+    }
+    Some(opened.file)
+}
+
+fn read_project_voice_docs(
+    project_path: &Path,
+    claude_home: Option<&Path>,
+    protected: &Protected,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> (String, String) {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return (String::new(), String::new());
+    }
+    let Some(project_root) = confine::ConfinedRoot::open(project_path) else {
+        return (String::new(), String::new());
+    };
+    let claude_md = project_root
+        .open_source_file(Path::new("CLAUDE.md"))
+        .and_then(|mut opened| {
+            read_confined_file_head(&mut opened.file, protected, MAX_DOC_BYTES, deadline, cancel)
+        })
+        .unwrap_or_default();
+
+    let canonical_project = ComposingNormalizer::new_nfc()
+        .normalize(&project_root.canonical.to_string_lossy())
+        .into_owned();
+    let memory_md = claude_home
+        .and_then(|home| {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return None;
+            }
+            let claude_root = confine::ConfinedRoot::open(home)?;
+            let mut dir = claude_root.open_root_dir()?;
+            for comp in claude_project_memory_rel(&canonical_project).components() {
+                let Component::Normal(name) = comp else {
+                    return None;
+                };
+                dir = dir.open_child_dir_no_symlinks(name.to_str()?)?;
+            }
+            let mut opened = dir.open_index_file("MEMORY.md")?;
+            read_confined_file_head(&mut opened.file, protected, MAX_DOC_BYTES, deadline, cancel)
+        })
+        .unwrap_or_default();
+
+    (
+        instructions_digest(&claude_md, CONTEXT_INSTRUCTIONS_CHARS),
+        cut_block(&memory_md, CONTEXT_MEMORY_CHARS),
+    )
 }
 
 fn claude_home_dir() -> Option<PathBuf> {
@@ -851,74 +978,753 @@ fn claude_home_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".claude"))
 }
 
+fn claude_project_slug(canonical_project: &str) -> String {
+    canonical_project
+        .encode_utf16()
+        .map(|u| {
+            if u < 128 && (u as u8).is_ascii_alphanumeric() {
+                u as u8 as char
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn open_claude_transcript(
+    project_path: &str,
+    claude_home: &Path,
+    session_id: &str,
+    protected: &Protected,
+) -> Option<File> {
+    let canonical = confine::ConfinedRoot::open(Path::new(project_path))
+        .map(|r| r.canonical.clone())
+        .or_else(|| std::fs::canonicalize(project_path).ok())
+        .unwrap_or_else(|| PathBuf::from(project_path));
+    let canonical_nfc = ComposingNormalizer::new_nfc()
+        .normalize(&canonical.to_string_lossy())
+        .into_owned();
+    let rel = PathBuf::from("projects")
+        .join(claude_project_slug(&canonical_nfc))
+        .join(format!("{session_id}.jsonl"));
+    open_confined_no_symlinks_file(claude_home, &rel, protected)
+}
+
+fn open_codex_transcript(
+    home: &Path,
+    default_root: Option<PathBuf>,
+    project_path: &str,
+    session_id: &str,
+    protected: &Protected,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Option<File> {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return None;
+    }
+    let path = crate::tab_tools::codex_turns::owned_rollout(
+        home,
+        default_root.clone(),
+        project_path,
+        session_id,
+    )?;
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return None;
+    }
+    let roots = crate::tab_tools::codex_turns::sessions_roots(home, default_root);
+    for root in roots {
+        if let Ok(rel) = path.strip_prefix(&root) {
+            return open_confined_no_symlinks_file(&root, rel, protected);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct TranscriptBounds {
+    max_scan_bytes: u64,
+    max_record_bytes: usize,
+    max_records: usize,
+}
+
+impl Default for TranscriptBounds {
+    fn default() -> Self {
+        Self {
+            max_scan_bytes: MAX_TRANSCRIPT_SCAN_BYTES,
+            max_record_bytes: MAX_TRANSCRIPT_RECORD_BYTES,
+            max_records: MAX_TRANSCRIPT_RECORDS,
+        }
+    }
+}
+
+struct TranscriptScan {
+    messages: Vec<String>,
+    #[cfg(test)]
+    bytes_scanned: u64,
+    #[cfg(test)]
+    oversized_skipped: usize,
+    #[cfg(test)]
+    max_line_buf_cap: usize,
+    #[cfg(test)]
+    exhausted: bool,
+}
+
+impl TranscriptScan {
+    fn exhausted(_bytes_scanned: u64, _oversized_skipped: usize, _max_line_buf_cap: usize) -> Self {
+        Self {
+            messages: vec![],
+            #[cfg(test)]
+            bytes_scanned: _bytes_scanned,
+            #[cfg(test)]
+            oversized_skipped: _oversized_skipped,
+            #[cfg(test)]
+            max_line_buf_cap: _max_line_buf_cap,
+            #[cfg(test)]
+            exhausted: true,
+        }
+    }
+}
+
+fn append_bounded(buf: &mut Vec<u8>, src: &[u8], limit: usize) -> bool {
+    let Some(needed) = buf.len().checked_add(src.len()) else {
+        return false;
+    };
+    if needed > limit {
+        return false;
+    }
+    if needed > buf.capacity() {
+        let target = needed.max(buf.capacity().saturating_mul(2)).min(limit);
+        buf.reserve_exact(target - buf.len());
+    }
+    buf.extend_from_slice(src);
+    true
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn strip_teammate_xml(text: &str) -> String {
+    static BLOCK: OnceLock<Regex> = OnceLock::new();
+    static BLANKS: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("<teammate-message") {
+        return text.to_owned();
+    }
+    let block = BLOCK
+        .get_or_init(|| Regex::new(r"(?s)<teammate-message[^>]*>.*?</teammate-message>").expect("regex"));
+    let blanks = BLANKS.get_or_init(|| Regex::new(r"\n{3,}").expect("regex"));
+    let without = block.replace_all(text, "");
+    let squeezed = blanks.replace_all(&without, "\n\n");
+    squeezed.trim().to_owned()
+}
+
+fn is_claude_error_or_noop(role: &str, entry: &Value, message: &Value) -> bool {
+    static BAD: OnceLock<Regex> = OnceLock::new();
+    if entry["isApiErrorMessage"] == true || entry["error"].is_string() {
+        return true;
+    }
+    if message["model"] == "<synthetic>"
+        && message["content"].as_array().is_some_and(|blocks| {
+            let bad = BAD.get_or_init(|| {
+                Regex::new(r"(?i)Failed to authenticate|API Error: 40[13]|hit your limit|rate.?limit")
+                    .expect("regex")
+            });
+            blocks
+                .iter()
+                .any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| bad.is_match(t)))
+        })
+    {
+        return true;
+    }
+    role == "assistant"
+        && message["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks.iter().all(|b| {
+                    b["type"] == "text"
+                        && b["text"].as_str().is_some_and(|t| t.trim() == "No response requested.")
+                })
+        })
+}
+
+fn claude_context_line(line: &[u8]) -> Option<String> {
+    if line.is_empty()
+        || (!contains_bytes(line, b"\"user\"") && !contains_bytes(line, b"\"assistant\""))
+    {
+        return None;
+    }
+    let entry: Value = serde_json::from_slice(line).ok()?;
+    let role = entry["type"].as_str()?;
+    if role != "user" && role != "assistant" {
+        return None;
+    }
+    if !entry["uuid"].as_str().is_some_and(|u| !u.is_empty()) {
+        return None;
+    }
+    if entry["isCompactSummary"] == true
+        || entry["isSidechain"] == true
+        || entry["parent_tool_use_id"].as_str().is_some_and(|p| !p.is_empty())
+    {
+        return None;
+    }
+    let message = &entry["message"];
+    if matches!(message, Value::Null | Value::Bool(false))
+        || message.as_str().is_some_and(str::is_empty)
+        || message.as_f64().is_some_and(|f| f == 0.0 || f.is_nan())
+    {
+        return None;
+    }
+    if is_claude_error_or_noop(role, &entry, message) {
+        return None;
+    }
+    if role == "user" {
+        let mut text = String::new();
+        match &message["content"] {
+            Value::String(s) => text.push_str(s),
+            Value::Array(blocks) => {
+                for block in blocks {
+                    if block["type"] == "tool_result" {
+                        return None;
+                    }
+                    if block["type"] == "text" {
+                        if let Some(t) = block["text"].as_str() {
+                            text.push_str(t);
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if text.contains("<teammate-message") {
+            return None;
+        }
+        let stripped = crate::basic::turns::strip_shared_context(&text);
+        return context_line_of(&json!({ "role": "user", "content": stripped }));
+    }
+    let mut text = String::new();
+    match &message["content"] {
+        Value::String(s) => text.push_str(s),
+        Value::Array(blocks) => {
+            for block in blocks {
+                if block["type"] == "text" {
+                    if let Some(t) = block["text"].as_str() {
+                        text.push_str(&strip_teammate_xml(t));
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    context_line_of(&json!({ "role": "assistant", "content": text }))
+}
+
+fn codex_text_from(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|c| c["text"].as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+fn codex_plain_path(cwd: &Value) -> Option<String> {
+    let cwd = cwd.as_str().filter(|c| !c.is_empty())?;
+    let Some(rest) = cwd.strip_prefix("file://") else {
+        return Some(cwd.to_owned());
+    };
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+        return Some(cwd.to_owned());
+    };
+    let decoded = decoded.into_owned();
+    let drive = decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && decoded.starts_with('/')
+        && decoded.as_bytes().get(2) == Some(&b':');
+    Some(if drive { decoded[1..].to_owned() } else { decoded })
+}
+
+#[derive(Default)]
+struct CodexMiniTracker {
+    turns: VecDeque<String>,
+    current: Option<(String, bool, usize)>,
+}
+
+enum CodexRollback {
+    None,
+    All,
+    Some(HashSet<String>),
+}
+
+impl CodexMiniTracker {
+    const MAX_TRACKED_TURNS: usize = 256;
+
+    fn open(&mut self, raw: String, explicit: bool) {
+        if self.turns.len() >= Self::MAX_TRACKED_TURNS {
+            self.turns.pop_front();
+        }
+        self.turns.push_back(raw.clone());
+        self.current = Some((raw, explicit, 0));
+    }
+
+    fn finish(&mut self) {
+        let Some((raw, explicit, items)) = self.current.take() else {
+            return;
+        };
+        if explicit || items > 0 {
+            return;
+        }
+        if let Some(pos) = self.turns.iter().rposition(|t| *t == raw) {
+            self.turns.remove(pos);
+        }
+    }
+
+    fn task_started(&mut self, raw: &str) {
+        self.finish();
+        self.open(raw.to_owned(), true);
+    }
+
+    fn task_ended(&mut self, raw: Option<&str>) {
+        let raw = raw.filter(|r| !r.is_empty());
+        if self.current.as_ref().is_some_and(|(cur, _, _)| raw.is_none_or(|r| cur == r)) {
+            self.finish();
+        }
+    }
+
+    fn user_message(&mut self, line_no: usize) -> String {
+        if self.current.as_ref().is_some_and(|(_, explicit, _)| !*explicit) {
+            self.finish();
+        }
+        self.item(line_no)
+    }
+
+    fn item(&mut self, line_no: usize) -> String {
+        if self.current.is_none() {
+            self.open(format!("u:L{line_no:07}"), false);
+        }
+        let cur = self.current.as_mut().unwrap();
+        cur.2 += 1;
+        cur.0.clone()
+    }
+
+    fn rollback(&mut self, n: i64) -> CodexRollback {
+        self.finish();
+        if n <= 0 {
+            return CodexRollback::None;
+        }
+        let count = n as usize;
+        if count >= self.turns.len() {
+            self.turns.clear();
+            return CodexRollback::All;
+        }
+        let mut removed = HashSet::with_capacity(count);
+        for _ in 0..count {
+            if let Some(t) = self.turns.pop_back() {
+                removed.insert(t);
+            }
+        }
+        CodexRollback::Some(removed)
+    }
+}
+
+#[derive(Default)]
+struct CodexTailState {
+    tracker: CodexMiniTracker,
+    items: VecDeque<(String, String)>,
+    accumulated_bytes: usize,
+}
+
+impl CodexTailState {
+    const MAX_ITEMS: usize = CONTEXT_MESSAGES * 4;
+
+    fn push_clipped(&mut self, turn: String, line: String) {
+        let entry_bytes = turn.len().saturating_add(line.len());
+        while self.items.len() >= Self::MAX_ITEMS
+            || self.accumulated_bytes.saturating_add(entry_bytes) > MAX_ACCUMULATED_CONTEXT_BYTES
+        {
+            let Some((old_t, old_l)) = self.items.pop_front() else {
+                break;
+            };
+            self.accumulated_bytes = self
+                .accumulated_bytes
+                .saturating_sub(old_t.len().saturating_add(old_l.len()));
+        }
+        if entry_bytes <= MAX_ACCUMULATED_CONTEXT_BYTES {
+            self.accumulated_bytes = self.accumulated_bytes.saturating_add(entry_bytes);
+            self.items.push_back((turn, line));
+        }
+    }
+
+    fn apply_line(&mut self, line: &[u8], line_no: usize) {
+        if !contains_bytes(line, b"\"event_msg\"") {
+            return;
+        }
+        let maybe_relevant = contains_bytes(line, b"user_message")
+            || contains_bytes(line, b"agent_message")
+            || contains_bytes(line, b"UserMessage")
+            || contains_bytes(line, b"AgentMessage")
+            || contains_bytes(line, b"task_started")
+            || contains_bytes(line, b"task_complete")
+            || contains_bytes(line, b"turn_aborted")
+            || contains_bytes(line, b"thread_rolled_back");
+        if !maybe_relevant {
+            return;
+        }
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        if rec["type"] != "event_msg" {
+            return;
+        }
+        let p = &rec["payload"];
+        match p["type"].as_str() {
+            Some("task_started") => {
+                if let Some(id) = p["turn_id"].as_str() {
+                    self.tracker.task_started(id);
+                }
+            }
+            Some("task_complete" | "turn_aborted") => {
+                self.tracker.task_ended(p["turn_id"].as_str());
+            }
+            Some("user_message") => {
+                if let Some(msg) = p["message"].as_str() {
+                    let turn = self.tracker.user_message(line_no);
+                    let stripped = crate::basic::turns::strip_shared_context(msg);
+                    if let Some(line) = context_line_of(&json!({ "role": "user", "content": stripped })) {
+                        self.push_clipped(turn, line);
+                    }
+                }
+            }
+            Some("agent_message") => {
+                if let Some(msg) = p["message"].as_str() {
+                    let turn = self.tracker.item(line_no);
+                    if let Some(line) = context_line_of(&json!({ "role": "assistant", "content": msg })) {
+                        self.push_clipped(turn, line);
+                    }
+                }
+            }
+            Some("item_completed") => {
+                let item = &p["item"];
+                match item["type"].as_str() {
+                    Some("UserMessage") => {
+                        let mut text =
+                            crate::basic::turns::strip_shared_context(&codex_text_from(&item["content"]));
+                        let mut paths: Vec<String> = Vec::new();
+                        for part in item["content"].as_array().into_iter().flatten() {
+                            if !matches!(part["type"].as_str(), Some("local_image" | "localImage")) {
+                                continue;
+                            }
+                            let Some(path) = codex_plain_path(&part["path"]) else {
+                                continue;
+                            };
+                            if !text.contains(&format!(": {path}]"))
+                                && !text.contains(&format!("\n{path}\n"))
+                                && !paths.contains(&path)
+                            {
+                                paths.push(path);
+                            }
+                        }
+                        if !paths.is_empty() {
+                            let marks = paths
+                                .iter()
+                                .map(|p| format!("[Attached image (contents included in this message): {p}]"))
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            text = if text.is_empty() {
+                                marks
+                            } else {
+                                format!("{marks}\n\n{text}")
+                            };
+                        }
+                        if !text.is_empty() {
+                            let turn = self.tracker.user_message(line_no);
+                            if let Some(line) = context_line_of(&json!({ "role": "user", "content": text })) {
+                                self.push_clipped(turn, line);
+                            }
+                        }
+                    }
+                    Some("AgentMessage") => {
+                        let is_async_q = item["id"].is_string()
+                            && item["questions"].as_array().is_some_and(|qs| {
+                                qs.iter().any(|q| {
+                                    q.is_object()
+                                        && q["question"]
+                                            .as_str()
+                                            .or_else(|| q["title"].as_str())
+                                            .is_some_and(|t| !t.trim().is_empty())
+                                })
+                            });
+                        if !is_async_q {
+                            let text = codex_text_from(&item["content"]);
+                            if !text.is_empty() {
+                                let turn = self.tracker.item(line_no);
+                                if let Some(line) =
+                                    context_line_of(&json!({ "role": "assistant", "content": text }))
+                                {
+                                    self.push_clipped(turn, line);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("thread_rolled_back") => {
+                let n = p["num_turns"].as_f64().map(|n| n as i64).unwrap_or(0);
+                match self.tracker.rollback(n) {
+                    CodexRollback::None => {}
+                    CodexRollback::All => {
+                        self.items.clear();
+                        self.accumulated_bytes = 0;
+                    }
+                    CodexRollback::Some(removed) => {
+                        self.items.retain(|(t, _)| !removed.contains(t));
+                        self.accumulated_bytes = self
+                            .items
+                            .iter()
+                            .map(|(t, l)| t.len().saturating_add(l.len()))
+                            .sum();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Vec<String> {
+        let len = self.items.len();
+        let skip = len.saturating_sub(CONTEXT_MESSAGES);
+        self.items.into_iter().skip(skip).map(|(_, l)| l).collect()
+    }
+}
+
+fn read_bounded_transcript_messages(
+    file: &mut File,
+    provider_id: &str,
+    bounds: TranscriptBounds,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> TranscriptScan {
+    if bounds.max_scan_bytes == 0
+        || bounds.max_record_bytes == 0
+        || cancel.load(Ordering::Relaxed)
+        || Instant::now() >= deadline
+    {
+        return TranscriptScan::exhausted(0, 0, 0);
+    }
+    let Ok(meta) = file.metadata() else {
+        return TranscriptScan::exhausted(0, 0, 0);
+    };
+    if !meta.is_file() {
+        return TranscriptScan::exhausted(0, 0, 0);
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return TranscriptScan {
+            messages: vec![],
+            #[cfg(test)]
+            bytes_scanned: 0,
+            #[cfg(test)]
+            oversized_skipped: 0,
+            #[cfg(test)]
+            max_line_buf_cap: 0,
+            #[cfg(test)]
+            exhausted: false,
+        };
+    }
+
+    let mut bytes_scanned: u64 = 0;
+    let mut discarding_line = false;
+    if file_len > bounds.max_scan_bytes {
+        let tail_bytes = bounds.max_scan_bytes.saturating_sub(1);
+        let start_offset = file_len.saturating_sub(tail_bytes);
+        if start_offset > 0 {
+            if file.seek(SeekFrom::Start(start_offset - 1)).is_err() {
+                return TranscriptScan::exhausted(0, 0, 0);
+            }
+            let mut prev = [0u8; 1];
+            match file.read(&mut prev) {
+                Ok(1) => {
+                    bytes_scanned = 1;
+                    discarding_line = prev[0] != b'\n';
+                }
+                _ => return TranscriptScan::exhausted(0, 0, 0),
+            }
+        } else if file.seek(SeekFrom::Start(0)).is_err() {
+            return TranscriptScan::exhausted(0, 0, 0);
+        }
+    } else if file.seek(SeekFrom::Start(0)).is_err() {
+        return TranscriptScan::exhausted(0, 0, 0);
+    }
+
+    let mut chunk = [0u8; TRANSCRIPT_READ_CHUNK_BYTES];
+    let mut line_buf = Vec::<u8>::with_capacity(bounds.max_record_bytes.min(4096));
+    let mut max_line_buf_cap = line_buf.capacity();
+    let mut oversized_current = false;
+    let mut records_seen: usize = 0;
+    let mut oversized_skipped: usize = 0;
+
+    let mut claude_out: VecDeque<String> = VecDeque::with_capacity(CONTEXT_MESSAGES);
+    let mut claude_acc_bytes: usize = 0;
+    let mut codex_state = CodexTailState::default();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return TranscriptScan::exhausted(bytes_scanned, oversized_skipped, max_line_buf_cap);
+        }
+        let remaining_budget = bounds.max_scan_bytes.saturating_sub(bytes_scanned);
+        let want = (chunk.len() as u64).min(remaining_budget.saturating_add(1)) as usize;
+        let n = match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return TranscriptScan::exhausted(bytes_scanned, oversized_skipped, max_line_buf_cap);
+            }
+        };
+        bytes_scanned = bytes_scanned.saturating_add(n as u64);
+        if bytes_scanned > bounds.max_scan_bytes {
+            return TranscriptScan::exhausted(bytes_scanned, oversized_skipped, max_line_buf_cap);
+        }
+
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return TranscriptScan::exhausted(bytes_scanned, oversized_skipped, max_line_buf_cap);
+            }
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let part = &slice[..nl];
+                slice = &slice[nl + 1..];
+
+                if discarding_line {
+                    let was_oversized = oversized_current;
+                    discarding_line = false;
+                    oversized_current = false;
+                    line_buf.clear();
+                    if was_oversized {
+                        oversized_skipped += 1;
+                        records_seen += 1;
+                        if records_seen > bounds.max_records {
+                            return TranscriptScan::exhausted(
+                                bytes_scanned,
+                                oversized_skipped,
+                                max_line_buf_cap,
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                records_seen += 1;
+                if records_seen > bounds.max_records {
+                    return TranscriptScan::exhausted(
+                        bytes_scanned,
+                        oversized_skipped,
+                        max_line_buf_cap,
+                    );
+                }
+
+                if !append_bounded(&mut line_buf, part, bounds.max_record_bytes) {
+                    line_buf.clear();
+                    oversized_skipped += 1;
+                    continue;
+                }
+                max_line_buf_cap = max_line_buf_cap.max(line_buf.capacity());
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+
+                if provider_id == "claude" {
+                    if let Some(line) = claude_context_line(&line_buf) {
+                        while claude_out.len() >= CONTEXT_MESSAGES
+                            || claude_acc_bytes.saturating_add(line.len()) > MAX_ACCUMULATED_CONTEXT_BYTES
+                        {
+                            let Some(old) = claude_out.pop_front() else {
+                                break;
+                            };
+                            claude_acc_bytes = claude_acc_bytes.saturating_sub(old.len());
+                        }
+                        if line.len() <= MAX_ACCUMULATED_CONTEXT_BYTES {
+                            claude_acc_bytes = claude_acc_bytes.saturating_add(line.len());
+                            claude_out.push_back(line);
+                        }
+                    }
+                } else if provider_id == "codex" {
+                    codex_state.apply_line(&line_buf, records_seen - 1);
+                }
+                line_buf.clear();
+            } else {
+                if !discarding_line {
+                    if !append_bounded(&mut line_buf, slice, bounds.max_record_bytes) {
+                        line_buf.clear();
+                        discarding_line = true;
+                        oversized_current = true;
+                    } else {
+                        max_line_buf_cap = max_line_buf_cap.max(line_buf.capacity());
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let messages = if provider_id == "codex" {
+        codex_state.finish()
+    } else {
+        claude_out.into_iter().collect()
+    };
+    TranscriptScan {
+        messages,
+        #[cfg(test)]
+        bytes_scanned,
+        #[cfg(test)]
+        oversized_skipped,
+        #[cfg(test)]
+        max_line_buf_cap,
+        #[cfg(test)]
+        exhausted: false,
+    }
+}
+
 fn read_recent_messages_sync(
     home: &Path,
+    claude_home: Option<&Path>,
+    codex_default_root: Option<PathBuf>,
     project_path: &str,
     session_id: &str,
     provider_id: &str,
+    protected: &Protected,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    bounds: TranscriptBounds,
 ) -> Vec<String> {
-    use crate::basic::turns;
-    use crate::tab_tools::{codex_turns, turn_view::View};
-
-    let (path, view) = if provider_id == "claude" {
-        let Ok(path) = turns::session_file(project_path, session_id) else {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return vec![];
+    }
+    let mut file = if provider_id == "claude" {
+        let Some(ch) = claude_home else {
             return vec![];
         };
-        if !path.is_file() {
-            return vec![];
-        }
-        let Ok(scan) = turns::scan(&path) else {
+        let Some(f) = open_claude_transcript(project_path, ch, session_id, protected) else {
             return vec![];
         };
-        (path, View::from_claude(scan))
+        f
     } else if provider_id == "codex" {
-        let Some(path) = codex_turns::owned_rollout(
+        let Some(f) = open_codex_transcript(
             home,
-            codex_turns::default_sessions_root(),
+            codex_default_root,
             project_path,
             session_id,
+            protected,
+            deadline,
+            cancel,
         ) else {
             return vec![];
         };
-        let Ok(view) = codex_turns::scan(&path) else {
-            return vec![];
-        };
-        (path, view)
+        f
     } else {
         return vec![];
     };
 
-    let total = view.turns.len();
-    let start = total.saturating_sub(6);
-    let mut lines_out = Vec::new();
-    for turn in &view.turns[start..] {
-        let mut raw_lines = Vec::new();
-        for &(from, to) in &turn.ranges {
-            let end = to.unwrap_or(view.indexed_to);
-            if end <= from {
-                continue;
-            }
-            let Ok(mut file) = std::fs::File::open(&path) else {
-                continue;
-            };
-            if let Ok(part) = turns::read_lines(&mut file, from, end) {
-                raw_lines.extend(part);
-            }
-        }
-        let msgs = if provider_id == "codex" {
-            codex_turns::rollout_messages(&raw_lines)
-        } else {
-            turns::parse_turn(&raw_lines, &view.summaries)
-        };
-        for m in msgs {
-            if let Some(line) = context_line_of(&m) {
-                lines_out.push(line);
-            }
-        }
-    }
-    let keep = lines_out.len().saturating_sub(CONTEXT_MESSAGES);
-    lines_out.drain(..keep);
-    lines_out
+    read_bounded_transcript_messages(&mut file, provider_id, bounds, deadline, cancel).messages
 }
 
 async fn session_recent_messages(
@@ -950,12 +1756,33 @@ async fn session_recent_messages(
     let home = (*s.home).clone();
     let proj = project_path.to_owned();
     let provider = prov.to_owned();
+    let protected = Arc::clone(&s.protected);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let cancel_worker = Arc::clone(&cancel);
+    let deadline = Instant::now() + Duration::from_millis(SESSION_READ_MS);
     let work = tokio::task::spawn_blocking(move || {
-        read_recent_messages_sync(&home, &proj, &canonical, &provider)
+        let claude_home = claude_home_dir();
+        let codex_default = crate::tab_tools::codex_turns::default_sessions_root();
+        read_recent_messages_sync(
+            &home,
+            claude_home.as_deref(),
+            codex_default,
+            &proj,
+            &canonical,
+            &provider,
+            &protected,
+            deadline,
+            &cancel_worker,
+            TranscriptBounds::default(),
+        )
     });
     match tokio::time::timeout(Duration::from_millis(SESSION_READ_MS), work).await {
         Ok(Ok(msgs)) => msgs,
-        _ => vec![],
+        _ => {
+            cancel.store(true, Ordering::Relaxed);
+            vec![]
+        }
     }
 }
 
@@ -1003,32 +1830,37 @@ pub async fn gather_voice_context(
     }
 
     let proj_path = project_path.to_owned();
-    let docs_fut = tokio::task::spawn_blocking(move || {
-        let p = Path::new(&proj_path);
-        let canonical = std::fs::canonicalize(p)
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        let claude_md = read_head(&p.join("CLAUDE.md"), MAX_DOC_BYTES);
-        let memory_md = claude_home_dir()
-            .map(|h| {
-                let dir = crate::chat::shared_context::provider::claude_project_memory_dir(&h, &canonical);
-                read_head(&dir.join("MEMORY.md"), MAX_DOC_BYTES)
-            })
-            .unwrap_or_default();
-        (
-            instructions_digest(&claude_md, CONTEXT_INSTRUCTIONS_CHARS),
-            cut_block(&memory_md, CONTEXT_MEMORY_CHARS),
-        )
-    });
+    let protected = Arc::clone(&s.protected);
+    let docs_cancel = Arc::new(AtomicBool::new(false));
+    let _docs_cancel_guard = CancelOnDrop(Arc::clone(&docs_cancel));
+    let docs_cancel_worker = Arc::clone(&docs_cancel);
+    let docs_deadline = Instant::now() + Duration::from_millis(SESSION_READ_MS);
+    let docs_fut = async {
+        let work = tokio::task::spawn_blocking(move || {
+            let claude_home = claude_home_dir();
+            read_project_voice_docs(
+                Path::new(&proj_path),
+                claude_home.as_deref(),
+                &protected,
+                docs_deadline,
+                &docs_cancel_worker,
+            )
+        });
+        match tokio::time::timeout(Duration::from_millis(SESSION_READ_MS), work).await {
+            Ok(Ok(pair)) => pair,
+            _ => {
+                docs_cancel.store(true, Ordering::Relaxed);
+                (String::new(), String::new())
+            }
+        }
+    };
     let names_fut = tokio::time::timeout(
         Duration::from_millis(FILE_INDEX_MS),
         crate::files::index::file_names(s.clone(), project.to_owned(), CONTEXT_FILE_NAMES),
     );
     let msgs_fut = session_recent_messages(s, project_path, session_id, provider_id);
 
-    let (recent_messages, docs_res, names_res) = tokio::join!(msgs_fut, docs_fut, names_fut);
-    let (instructions, memory) = docs_res.unwrap_or_default();
+    let (recent_messages, (instructions, memory), names_res) = tokio::join!(msgs_fut, docs_fut, names_fut);
     let file_names = names_res.unwrap_or_default();
     VoiceContext {
         recent_messages,
@@ -1765,5 +2597,577 @@ mod tests {
         assert!(prompt.contains("The last messages of the chat, oldest first (JSON): [\"User: Check ZephyrGateway\"]"), "{prompt}");
         assert!(prompt.contains("Text the user already typed into this same message (JSON): \"prefix\""), "{prompt}");
         assert!(prompt.contains("Transcript to clean (JSON): \"fix hồ nô\""), "{prompt}");
+    }
+
+    fn make_protected(root: &Path) -> (PathBuf, PathBuf, Protected) {
+        let data = root.join("ppm-data");
+        let home = root.join("user-home");
+        std::fs::create_dir_all(data.join("secrets")).unwrap();
+        std::fs::create_dir_all(home.join(".ppm")).unwrap();
+        std::fs::write(data.join("ppm-rs.db"), b"# SecretHeading\nUses `SecretDbToken`.\n").unwrap();
+        std::fs::write(data.join("secrets/token"), b"# SecretToken\nUses `VaultSecret`.\n").unwrap();
+        let protected = Protected::new(&data, &home).unwrap();
+        (data, home, protected)
+    }
+
+    fn memory_dir_for(claude_home: &Path, proj: &Path) -> PathBuf {
+        let canon = confine::ConfinedRoot::open(proj).unwrap().canonical.clone();
+        let nfc = ComposingNormalizer::new_nfc().normalize(&canon.to_string_lossy()).into_owned();
+        claude_home.join(claude_project_memory_rel(&nfc))
+    }
+
+    #[test]
+    fn voice_docs_reads_valid_docs_and_rejects_protected_and_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        let claude_home = tmp.path().join("claude-home");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&claude_home).unwrap();
+
+        let mem_dir = memory_dir_for(&claude_home, &proj);
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        std::fs::write(proj.join("CLAUDE.md"), "# Stack\nUses `NimbusQueue`.\n").unwrap();
+        std::fs::write(mem_dir.join("MEMORY.md"), "Remember `ZephyrGateway` conventions.\n").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.contains("Headings: Stack"), "{instructions}");
+        assert!(instructions.contains("NimbusQueue"), "{instructions}");
+        assert!(memory.contains("ZephyrGateway"), "{memory}");
+
+        // Hard-linked protected files at CLAUDE.md and MEMORY.md must be rejected and omitted.
+        std::fs::remove_file(proj.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(mem_dir.join("MEMORY.md")).unwrap();
+        std::fs::hard_link(data.join("ppm-rs.db"), proj.join("CLAUDE.md")).unwrap();
+        std::fs::hard_link(data.join("secrets/token"), mem_dir.join("MEMORY.md")).unwrap();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.is_empty(), "protected CLAUDE.md leaked: {instructions}");
+        assert!(memory.is_empty(), "protected MEMORY.md leaked: {memory}");
+
+        // Directory at CLAUDE.md and NUL-containing binary file at MEMORY.md are omitted cleanly.
+        std::fs::remove_file(proj.join("CLAUDE.md")).unwrap();
+        std::fs::create_dir_all(proj.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(mem_dir.join("MEMORY.md")).unwrap();
+        std::fs::write(mem_dir.join("MEMORY.md"), b"ok\0binary-payload").unwrap();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.is_empty(), "dir CLAUDE.md should be empty: {instructions}");
+        assert!(memory.is_empty(), "binary MEMORY.md should be empty: {memory}");
+
+        // Cancelled / expired deadline skips reads cleanly.
+        std::fs::remove_dir_all(proj.join("CLAUDE.md")).unwrap();
+        std::fs::write(proj.join("CLAUDE.md"), "# Valid\nUses `ValidTerm`.\n").unwrap();
+        let cancelled = AtomicBool::new(true);
+        let (i1, m1) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancelled);
+        assert!(i1.is_empty() && m1.is_empty());
+        let expired = Instant::now() - Duration::from_secs(1);
+        let (i2, m2) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, expired, &cancel);
+        assert!(i2.is_empty() && m2.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_docs_blocks_escaping_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, _, protected) = make_protected(tmp.path());
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("private.md"), "# Private\nUses `LeakedPrivateToken`.\n").unwrap();
+
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join("docs")).unwrap();
+        std::fs::write(proj.join("docs/guide.md"), "# InProject\nUses `InRootTerm`.\n").unwrap();
+        let claude_home = tmp.path().join("claude-home");
+        let other_mem = claude_home.join("projects/other-proj/memory");
+        std::fs::create_dir_all(&other_mem).unwrap();
+        std::fs::write(other_mem.join("MEMORY.md"), "OTHER_PROJECT_MEMORY_SECRET\n").unwrap();
+
+        let mem_dir = memory_dir_for(&claude_home, &proj);
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        std::fs::write(mem_dir.join("notes.md"), "IN_MEMORY_NOTE_OK\n").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // In-root symlinks stay confined and readable.
+        symlink("docs/guide.md", proj.join("CLAUDE.md")).unwrap();
+        symlink("notes.md", mem_dir.join("MEMORY.md")).unwrap();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.contains("InRootTerm"), "{instructions}");
+        assert!(memory.contains("IN_MEMORY_NOTE_OK"), "{memory}");
+
+        // Escaping file symlinks (outside root and sideways into another project's memory) are blocked.
+        std::fs::remove_file(proj.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(mem_dir.join("MEMORY.md")).unwrap();
+        symlink(outside.join("private.md"), proj.join("CLAUDE.md")).unwrap();
+        symlink(other_mem.join("MEMORY.md"), mem_dir.join("MEMORY.md")).unwrap();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.is_empty(), "escaping CLAUDE.md leaked: {instructions}");
+        assert!(memory.is_empty(), "sideways MEMORY.md leaked: {memory}");
+
+        // Escaping symlink at MEMORY.md pointing outside claude_home is blocked.
+        std::fs::remove_file(mem_dir.join("MEMORY.md")).unwrap();
+        symlink(outside.join("private.md"), mem_dir.join("MEMORY.md")).unwrap();
+        let (_, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(memory.is_empty(), "outside MEMORY.md leaked: {memory}");
+
+        // Symlinked `memory` directory pointing outside or sideways is blocked.
+        std::fs::remove_dir_all(&mem_dir).unwrap();
+        symlink(&other_mem, &mem_dir).unwrap();
+        let (_, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(memory.is_empty(), "symlinked memory dir leaked: {memory}");
+
+        // FIFOs (special files) at CLAUDE.md and MEMORY.md must be rejected immediately without blocking.
+        std::fs::remove_file(proj.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(&mem_dir).unwrap();
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let claude_fifo = proj.join("CLAUDE.md");
+        let mem_fifo = mem_dir.join("MEMORY.md");
+        for fifo in [&claude_fifo, &mem_fifo] {
+            let st = std::process::Command::new("mkfifo").arg(fifo).status().unwrap();
+            assert!(st.success(), "mkfifo failed for {}", fifo.display());
+        }
+        let started = Instant::now();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FIFO doc read blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(instructions.is_empty(), "FIFO CLAUDE.md should be omitted");
+        assert!(memory.is_empty(), "FIFO MEMORY.md should be omitted");
+    }
+
+    #[test]
+    fn voice_transcript_reads_claude_and_codex_and_bounds_large_turns() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let claude_home = tmp.path().join("claude-home");
+        let canon = confine::ConfinedRoot::open(&proj).unwrap().canonical.clone();
+        let canon_str = ComposingNormalizer::new_nfc().normalize(&canon.to_string_lossy()).into_owned();
+        let claude_proj_dir = claude_home.join("projects").join(claude_project_slug(&canon_str));
+        std::fs::create_dir_all(&claude_proj_dir).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // 1. Valid Claude session: keeps last CONTEXT_MESSAGES, ignores tool_result, subagent, compact summary.
+        let sid = "11111111-1111-4111-8111-111111111111";
+        let claude_file = claude_proj_dir.join(format!("{sid}.jsonl"));
+        {
+            let mut f = File::create(&claude_file).unwrap();
+            for i in 1..=6 {
+                writeln!(
+                    f,
+                    "{}",
+                    json!({
+                        "type": "user",
+                        "uuid": format!("u-{i}"),
+                        "message": { "role": "user", "content": format!("<ppm-shared-context>\nignored\n</ppm-shared-context>\n\nPrompt {i}") }
+                    })
+                )
+                .unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    json!({
+                        "type": "user",
+                        "uuid": format!("tr-{i}"),
+                        "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "tool noise" }] }
+                    })
+                )
+                .unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    json!({
+                        "type": "assistant",
+                        "uuid": format!("sub-{i}"),
+                        "parent_tool_use_id": "agent-1",
+                        "message": { "role": "assistant", "content": [{ "type": "text", "text": "subagent noise" }] }
+                    })
+                )
+                .unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    json!({
+                        "type": "assistant",
+                        "uuid": format!("a-{i}"),
+                        "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("Reply {i}") }] }
+                    })
+                )
+                .unwrap();
+            }
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "user",
+                    "uuid": "cmp-1",
+                    "isCompactSummary": true,
+                    "message": { "role": "user", "content": "Compacted summary" }
+                })
+            )
+            .unwrap();
+        }
+        let msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            None,
+            &proj.to_string_lossy(),
+            sid,
+            "claude",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert_eq!(msgs.len(), CONTEXT_MESSAGES, "{msgs:?}");
+        assert_eq!(msgs.first().map(String::as_str), Some("User: Prompt 3"));
+        assert_eq!(msgs.last().map(String::as_str), Some("Assistant: Reply 6"));
+        assert!(!msgs.iter().any(|m| m.contains("tool noise") || m.contains("subagent noise") || m.contains("Compacted")));
+
+        // 2. Large ordinary Claude tool-output turn (~8 MiB tool_result): bounded scan bytes & line buffer, completes fast.
+        let large_file = tmp.path().join("large-claude-turn.jsonl");
+        let big_payload = "x".repeat(8 * 1024 * 1024);
+        {
+            let mut f = File::create(&large_file).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "user",
+                    "uuid": "u-big",
+                    "message": { "role": "user", "content": "Run full benchmark" }
+                })
+            )
+            .unwrap();
+            write!(
+                f,
+                "{{\"type\":\"user\",\"uuid\":\"tr-big\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{big_payload}\"}}]}}}}\n"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "assistant",
+                    "uuid": "a-big",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Benchmark finished cleanly." }] }
+                })
+            )
+            .unwrap();
+        }
+        let started = Instant::now();
+        let mut lf = File::open(&large_file).unwrap();
+        let scan = read_bounded_transcript_messages(
+            &mut lf,
+            "claude",
+            TranscriptBounds::default(),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "large turn took {:?}", started.elapsed());
+        assert!(!scan.exhausted);
+        assert!(scan.bytes_scanned <= MAX_TRANSCRIPT_SCAN_BYTES, "scanned {} bytes", scan.bytes_scanned);
+        assert!(scan.max_line_buf_cap <= MAX_TRANSCRIPT_RECORD_BYTES, "line cap {}", scan.max_line_buf_cap);
+        assert_eq!(scan.messages, vec!["Assistant: Benchmark finished cleanly."]);
+
+        // 2b. Oversized tool_result (300 KiB > 128 KiB record cap, within 1 MiB scan cap) is skipped without over-allocating.
+        let mid_file = tmp.path().join("mid-claude-turn.jsonl");
+        let med_payload = "y".repeat(300 * 1024);
+        {
+            let mut f = File::create(&mid_file).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "user", "uuid": "u-m", "message": { "role": "user", "content": "Check ZephyrGateway" } })
+            )
+            .unwrap();
+            write!(
+                f,
+                "{{\"type\":\"user\",\"uuid\":\"tr-m\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{med_payload}\"}}]}}}}\n"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "assistant", "uuid": "a-m", "message": { "role": "assistant", "content": [{ "type": "text", "text": "ZephyrGateway looks good." }] } })
+            )
+            .unwrap();
+        }
+        let mut mf = File::open(&mid_file).unwrap();
+        let mid_scan = read_bounded_transcript_messages(
+            &mut mf,
+            "claude",
+            TranscriptBounds::default(),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(!mid_scan.exhausted);
+        assert_eq!(mid_scan.oversized_skipped, 1);
+        assert!(mid_scan.max_line_buf_cap <= MAX_TRANSCRIPT_RECORD_BYTES);
+        assert_eq!(
+            mid_scan.messages,
+            vec!["User: Check ZephyrGateway", "Assistant: ZephyrGateway looks good."]
+        );
+
+        // 2c. Giant tool_result as the trailing record leaves tail window with no usable text -> context skipped cleanly.
+        let tail_only = tmp.path().join("tail-only-giant.jsonl");
+        {
+            let mut f = File::create(&tail_only).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "user", "uuid": "u-t", "message": { "role": "user", "content": "Old prompt" } })
+            )
+            .unwrap();
+            write!(
+                f,
+                "{{\"type\":\"user\",\"uuid\":\"tr-t\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{big_payload}\"}}]}}}}\n"
+            )
+            .unwrap();
+        }
+        let mut tf = File::open(&tail_only).unwrap();
+        let tail_scan = read_bounded_transcript_messages(
+            &mut tf,
+            "claude",
+            TranscriptBounds::default(),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(tail_scan.bytes_scanned <= MAX_TRANSCRIPT_SCAN_BYTES);
+        assert!(tail_scan.max_line_buf_cap <= MAX_TRANSCRIPT_RECORD_BYTES);
+        assert!(tail_scan.messages.is_empty(), "{:?}", tail_scan.messages);
+
+        // 3. Codex rollout: rollback drops rolled-back turn, and 8 MiB tool output completes bounded.
+        let codex_sessions = tmp.path().join("codex-sessions");
+        let thread_id = "22222222-2222-4222-8222-222222222222";
+        let rollout_path = codex_sessions
+            .join("2026/12/01")
+            .join(format!("rollout-2026-12-01T10-00-00-{thread_id}.jsonl"));
+        std::fs::create_dir_all(rollout_path.parent().unwrap()).unwrap();
+        {
+            let mut f = File::create(&rollout_path).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "session_meta", "payload": { "id": thread_id, "cwd": proj.to_string_lossy() } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "task_started", "turn_id": "t1" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "user_message", "message": "Keep NimbusQueue" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "agent_message", "message": "Kept NimbusQueue." } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "task_complete", "turn_id": "t1" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "task_started", "turn_id": "t2" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "user_message", "message": "Rolled back prompt" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "thread_rolled_back", "num_turns": 1 } })
+            )
+            .unwrap();
+        }
+        let codex_msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            Some(codex_sessions.clone()),
+            &proj.to_string_lossy(),
+            thread_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert_eq!(codex_msgs, vec!["User: Keep NimbusQueue", "Assistant: Kept NimbusQueue."]);
+
+        let codex_large = tmp.path().join("large-codex-turn.jsonl");
+        {
+            let mut f = File::create(&codex_large).unwrap();
+            write!(
+                f,
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"{big_payload}\"}}}}\n"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "item_completed", "item": { "type": "AgentMessage", "content": [{ "text": "Codex finished large command." }] } } })
+            )
+            .unwrap();
+        }
+        let mut cf = File::open(&codex_large).unwrap();
+        let codex_scan = read_bounded_transcript_messages(
+            &mut cf,
+            "codex",
+            TranscriptBounds::default(),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(!codex_scan.exhausted);
+        assert!(codex_scan.bytes_scanned <= MAX_TRANSCRIPT_SCAN_BYTES);
+        assert!(codex_scan.max_line_buf_cap <= MAX_TRANSCRIPT_RECORD_BYTES);
+        assert_eq!(codex_scan.messages, vec!["Assistant: Codex finished large command."]);
+
+        // 4. Exhaustion (max_records), pre-expired deadline, cancellation, and protected transcript skip context cleanly.
+        let mut mf2 = File::open(&claude_file).unwrap();
+        let exhausted = read_bounded_transcript_messages(
+            &mut mf2,
+            "claude",
+            TranscriptBounds { max_scan_bytes: MAX_TRANSCRIPT_SCAN_BYTES, max_record_bytes: MAX_TRANSCRIPT_RECORD_BYTES, max_records: 3 },
+            deadline,
+            &cancel,
+        );
+        assert!(exhausted.exhausted && exhausted.messages.is_empty());
+
+        let expired = read_bounded_transcript_messages(
+            &mut mf2,
+            "claude",
+            TranscriptBounds::default(),
+            Instant::now() - Duration::from_secs(1),
+            &cancel,
+        );
+        assert!(expired.exhausted && expired.bytes_scanned == 0 && expired.messages.is_empty());
+
+        let cancelled_flag = AtomicBool::new(true);
+        let cancelled = read_bounded_transcript_messages(
+            &mut mf2,
+            "claude",
+            TranscriptBounds::default(),
+            deadline,
+            &cancelled_flag,
+        );
+        assert!(cancelled.exhausted && cancelled.bytes_scanned == 0 && cancelled.messages.is_empty());
+
+        let prot_sid = "33333333-3333-4333-8333-333333333333";
+        std::fs::hard_link(data.join("ppm-rs.db"), claude_proj_dir.join(format!("{prot_sid}.jsonl"))).unwrap();
+        let prot_msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            None,
+            &proj.to_string_lossy(),
+            prot_sid,
+            "claude",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(prot_msgs.is_empty(), "protected transcript should be rejected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_transcript_rejects_escaping_symlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_jsonl = outside.join("secret.jsonl");
+        std::fs::write(
+            &outside_jsonl,
+            format!(
+                "{}\n",
+                json!({ "type": "user", "uuid": "u1", "message": { "role": "user", "content": "LEAKED_TRANSCRIPT" } })
+            ),
+        )
+        .unwrap();
+
+        let claude_home = tmp.path().join("claude-home");
+        let canon = confine::ConfinedRoot::open(&proj).unwrap().canonical.clone();
+        let canon_str = ComposingNormalizer::new_nfc().normalize(&canon.to_string_lossy()).into_owned();
+        let claude_proj_dir = claude_home.join("projects").join(claude_project_slug(&canon_str));
+        std::fs::create_dir_all(&claude_proj_dir).unwrap();
+
+        let link_sid = "44444444-4444-4444-8444-444444444444";
+        symlink(&outside_jsonl, claude_proj_dir.join(format!("{link_sid}.jsonl"))).unwrap();
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            None,
+            &proj.to_string_lossy(),
+            link_sid,
+            "claude",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "escaping transcript symlink leaked: {msgs:?}");
+
+        let fifo_sid = "55555555-5555-4555-8555-555555555555";
+        let fifo_path = claude_proj_dir.join(format!("{fifo_sid}.jsonl"));
+        let st = std::process::Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(st.success(), "mkfifo failed");
+        let started = Instant::now();
+        let msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            None,
+            &proj.to_string_lossy(),
+            fifo_sid,
+            "claude",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "FIFO transcript blocked for {:?}", started.elapsed());
+        assert!(msgs.is_empty(), "FIFO transcript should be omitted");
     }
 }

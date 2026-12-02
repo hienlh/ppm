@@ -65,7 +65,7 @@ const MEMORY_GLOBAL_SECTION: &str = "[global]";
 ///   (with `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_ATTRIBUTE_REPARSE_POINT` refusal for walked
 ///   entries and SQLite DBs/sidecars), and verifies the opened handle's real path via
 ///   `GetFinalPathNameByHandleW` against the pinned root.
-pub(super) mod confine {
+pub(crate) mod confine {
     use std::{
         fs::{self, File},
         path::{Component, Path, PathBuf},
@@ -84,12 +84,12 @@ pub(super) mod confine {
         pub(super) kind: EntryKind,
     }
 
-    pub(super) struct OpenedFile {
-        pub(super) file: File,
-        pub(super) real_path: PathBuf,
+    pub(crate) struct OpenedFile {
+        pub(crate) file: File,
+        pub(crate) real_path: PathBuf,
     }
 
-    pub(super) enum ConfinedOpen {
+    pub(crate) enum ConfinedOpen {
         Opened(OpenedFile),
         NotFound,
         Refused,
@@ -158,15 +158,15 @@ pub(super) mod confine {
     // ---- Unix implementation (Linux openat2 + /proc/self/fd; macOS openat + F_GETPATH; other Unix openat + canonicalize/dev-ino) ----
 
     #[cfg(unix)]
-    pub(in crate::chat::shared_context) struct ConfinedRoot {
-        pub(super) canonical: PathBuf,
+    pub(crate) struct ConfinedRoot {
+        pub(crate) canonical: PathBuf,
         #[cfg(not(target_os = "linux"))]
         fs_canonical: PathBuf,
         fd: File,
     }
 
     #[cfg(unix)]
-    pub(in crate::chat::shared_context) struct OpenedDir {
+    pub(crate) struct OpenedDir {
         fd: File,
         pub(super) real_path: PathBuf,
         root: Arc<ConfinedRoot>,
@@ -246,7 +246,7 @@ pub(super) mod confine {
 
     #[cfg(unix)]
     impl ConfinedRoot {
-        pub(in crate::chat::shared_context) fn open(raw: &Path) -> Option<Arc<Self>> {
+        pub(crate) fn open(raw: &Path) -> Option<Arc<Self>> {
             use rustix::fs::{Mode, OFlags};
             let fs_canonical = fs::canonicalize(raw).ok()?;
             let owned = rustix::fs::open(
@@ -274,11 +274,11 @@ pub(super) mod confine {
             }))
         }
 
-        pub(in crate::chat::shared_context) fn open_root_dir(self: &Arc<Self>) -> Option<OpenedDir> {
+        pub(crate) fn open_root_dir(self: &Arc<Self>) -> Option<OpenedDir> {
             self.open_source_dir(Path::new("."))
         }
 
-        pub(super) fn open_source_file(&self, rel: &Path) -> Option<OpenedFile> {
+        pub(crate) fn open_source_file(&self, rel: &Path) -> Option<OpenedFile> {
             if !is_safe_relative(rel) {
                 return None;
             }
@@ -401,7 +401,7 @@ pub(super) mod confine {
             Some(out)
         }
 
-        pub(super) fn open_child_file_no_symlinks_checked(&self, name: &str) -> ConfinedOpen {
+        pub(crate) fn open_child_file_no_symlinks_checked(&self, name: &str) -> ConfinedOpen {
             if !is_single_normal_component(name) {
                 return ConfinedOpen::Refused;
             }
@@ -457,7 +457,7 @@ pub(super) mod confine {
             }
         }
 
-        pub(super) fn open_child_dir_no_symlinks(&self, name: &str) -> Option<OpenedDir> {
+        pub(crate) fn open_child_dir_no_symlinks(&self, name: &str) -> Option<OpenedDir> {
             if !is_single_normal_component(name) {
                 return None;
             }
@@ -497,7 +497,7 @@ pub(super) mod confine {
             }
         }
 
-        pub(super) fn open_index_file(&self, name: &str) -> Option<OpenedFile> {
+        pub(crate) fn open_index_file(&self, name: &str) -> Option<OpenedFile> {
             if !is_single_normal_component(name) {
                 return None;
             }
@@ -602,19 +602,19 @@ pub(super) mod confine {
     }
 
     #[cfg(windows)]
-    pub(in crate::chat::shared_context) struct ConfinedRoot {
-        pub(super) canonical: PathBuf,
+    pub(crate) struct ConfinedRoot {
+        pub(crate) canonical: PathBuf,
     }
 
     #[cfg(windows)]
-    pub(in crate::chat::shared_context) struct OpenedDir {
+    pub(crate) struct OpenedDir {
         pub(super) real_path: PathBuf,
         root: Arc<ConfinedRoot>,
     }
 
     #[cfg(windows)]
     impl ConfinedRoot {
-        pub(in crate::chat::shared_context) fn open(raw: &Path) -> Option<Arc<Self>> {
+        pub(crate) fn open(raw: &Path) -> Option<Arc<Self>> {
             use std::os::windows::fs::OpenOptionsExt;
             let canon = fs::canonicalize(raw).ok()?;
             let dir = File::options()
@@ -630,11 +630,11 @@ pub(super) mod confine {
             Some(Arc::new(Self { canonical }))
         }
 
-        pub(in crate::chat::shared_context) fn open_root_dir(self: &Arc<Self>) -> Option<OpenedDir> {
+        pub(crate) fn open_root_dir(self: &Arc<Self>) -> Option<OpenedDir> {
             self.open_source_dir(Path::new("."))
         }
 
-        pub(super) fn open_source_file(&self, rel: &Path) -> Option<OpenedFile> {
+        pub(crate) fn open_source_file(&self, rel: &Path) -> Option<OpenedFile> {
             if !is_safe_relative(rel) {
                 return None;
             }
@@ -711,7 +711,7 @@ pub(super) mod confine {
             Some(out)
         }
 
-        pub(super) fn open_child_file_no_symlinks_checked(&self, name: &str) -> ConfinedOpen {
+        pub(crate) fn open_child_file_no_symlinks_checked(&self, name: &str) -> ConfinedOpen {
             use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
             if !is_single_normal_component(name) {
                 return ConfinedOpen::Refused;
@@ -737,7 +737,7 @@ pub(super) mod confine {
             }
         }
 
-        pub(super) fn open_child_dir_no_symlinks(&self, name: &str) -> Option<OpenedDir> {
+        pub(crate) fn open_child_dir_no_symlinks(&self, name: &str) -> Option<OpenedDir> {
             use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
             if !is_single_normal_component(name) {
                 return None;
@@ -756,7 +756,7 @@ pub(super) mod confine {
             Some(OpenedDir { real_path, root: Arc::clone(&self.root) })
         }
 
-        pub(super) fn open_index_file(&self, name: &str) -> Option<OpenedFile> {
+        pub(crate) fn open_index_file(&self, name: &str) -> Option<OpenedFile> {
             if !is_single_normal_component(name) {
                 return None;
             }
@@ -1170,7 +1170,7 @@ fn resolve_abs(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn claude_project_memory_rel(canonical_project: &str) -> PathBuf {
+pub(crate) fn claude_project_memory_rel(canonical_project: &str) -> PathBuf {
     let mangled: String = canonical_project
         .encode_utf16()
         .map(|u| {
