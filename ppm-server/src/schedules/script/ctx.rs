@@ -181,51 +181,206 @@ fn chat_options(raw: Option<&Value>) -> Result<ChatOptions, String> {
     })
 }
 
-/// `ctx.ai.ask(prompt, opts)`: one question, one answer, no chat session and no tools. A failed
-/// answer is a result with `ok: false`, never a throw: the script decides what then.
-/// Gaps against the reference: `effort` is validated but not passed on, and `costUsd` is 0 (the
-/// shared one-shot reports tokens only).
+/// `ctx.ai.ask(prompt, opts)`: one question, one answer, no chat session and no tools. Matches TS
+/// `ctx-ask.ts`: `mock` schedules get the free mock answer; every other provider (including `codex`)
+/// runs through Claude's one-shot completion. A failed answer is a result with `ok: false`, never a
+/// throw: the script decides what then.
 async fn ask(s: &Server, schedule: &Value, prompt: &str, opts: &AskOptions) -> Value {
-    let provider = schedule["provider_id"].as_str().unwrap_or("claude");
-    if provider != "claude" {
-        return json!({"ok":false,"text":"","error":format!("The {provider} provider is not available")});
+    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    ask_with_cli(s, schedule, prompt, opts, std::path::Path::new(&cli)).await
+}
+
+async fn ask_with_cli(
+    s: &Server,
+    schedule: &Value,
+    prompt: &str,
+    opts: &AskOptions,
+    claude_cli: &std::path::Path,
+) -> Value {
+    if schedule["provider_id"].as_str() == Some("mock") {
+        let snippet = String::from_utf16_lossy(&prompt.encode_utf16().take(80).collect::<Vec<u16>>());
+        let mut out = json!({"ok":true,"text":format!("Mock answer: {snippet}"),"costUsd":0.0});
+        if opts.json_schema.is_some() {
+            out["json"] = json!({});
+        }
+        return out;
     }
-    let _ = &opts.effort;
     let timeout_ms = opts.timeout_ms.unwrap_or(ASK_DEFAULT_TIMEOUT_MS);
     let cwd = s.home.join("one-shot");
     if let Err(e) = std::fs::create_dir_all(&cwd) {
         return json!({"ok":false,"text":"","error":e.to_string()});
     }
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let account = match crate::accounts::claude_one_shot_login(s.clone()).await {
+        Ok(picked) => picked,
+        Err(e) => return json!({"ok":false,"text":"","error":e}),
+    };
+    let login = crate::accounts::CliLogin {
+        token: account.as_ref().map(|(_, token)| token.clone()),
+        ..Default::default()
+    };
     let mut request = json!({
         "model": opts.model.as_deref().unwrap_or("haiku"),
         "system": opts.system.as_deref().unwrap_or(""),
         "prompt": prompt,
         "timeoutMs": timeout_ms,
     });
+    if let Some(effort) = &opts.effort {
+        request["effort"] = json!(effort);
+    }
     if let Some(schema) = &opts.json_schema {
         request["jsonSchema"] = schema.clone();
     }
-    match crate::claude::extension_completion(std::path::Path::new(&cli), &cwd, &crate::accounts::CliLogin::default(), &request).await {
+    match crate::claude::extension_completion(claude_cli, &cwd, &login, &request).await {
         Ok(answer) => {
+            if let Some((account_id, _)) = account {
+                crate::accounts::record_claude_success(s.clone(), account_id).await;
+            }
             let text = answer["text"].as_str().unwrap_or("").to_owned();
+            let cost_usd = answer["costUsd"].as_f64().unwrap_or(0.0);
             // A script that asked for a shape gets that shape or an error, never prose to parse itself.
             if opts.json_schema.is_some() && answer.get("json").is_none() {
-                return json!({"ok":false,"text":text,"error":"Claude did not answer in the requested JSON shape","costUsd":0});
+                return json!({"ok":false,"text":text,"error":"Claude did not answer in the requested JSON shape","costUsd":cost_usd});
             }
-            let mut out = json!({"ok":true,"text":text,"costUsd":0});
+            let mut out = json!({"ok":true,"text":text,"costUsd":cost_usd});
             if let Some(j) = answer.get("json") {
                 out["json"] = j.clone();
             }
             out
         }
         Err(e) => {
-            let timed_out = e.kind() == std::io::ErrorKind::TimedOut || e.to_string().contains("deadline has elapsed");
-            let mut out = json!({"ok":false,"text":"","error":if timed_out { format!("Timed out after {} s", timeout_ms / 1000) } else { e.to_string() }});
+            let timed_out = e.kind() == std::io::ErrorKind::TimedOut
+                || e.to_string().contains("deadline has elapsed");
+            let mut out = json!({"ok":false,"text":"","error":e.to_string()});
             if timed_out {
                 out["timedOut"] = json!(true);
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mock_schedule_answers_without_spawning_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let schedule = json!({"id": 1, "provider_id": "mock"});
+        let long_prompt = "x".repeat(120);
+        let ans = ask_with_cli(
+            &server,
+            &schedule,
+            &long_prompt,
+            &AskOptions::default(),
+            std::path::Path::new("/nonexistent-claude"),
+        )
+        .await;
+        assert_eq!(ans["ok"], true);
+        assert_eq!(ans["text"], format!("Mock answer: {}", "x".repeat(80)));
+        assert_eq!(ans["costUsd"], 0.0);
+        assert!(ans.get("json").is_none());
+
+        let with_schema = ask_with_cli(
+            &server,
+            &schedule,
+            "classify this",
+            &AskOptions {
+                json_schema: Some(json!({"type": "object"})),
+                ..Default::default()
+            },
+            std::path::Path::new("/nonexistent-claude"),
+        )
+        .await;
+        assert_eq!(with_schema["ok"], true);
+        assert_eq!(with_schema["json"], json!({}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_schedule_falls_back_to_claude_passing_effort_and_cost_usd() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let args_log = dir.path().join("claude-args.json");
+        let fake_claude = dir.path().join("fake-claude.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys, time
+with open({args_log:?}, "w", encoding="utf-8") as f:
+    json.dump(sys.argv[1:], f)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "control_request":
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg["request_id"], "response": {{}}}}}}), flush=True)
+    elif t == "user":
+        content = msg["message"]["content"]
+        if content == "SLEEP":
+            time.sleep(5)
+        elif content == "NO_SHAPE":
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "plain prose", "total_cost_usd": 0.0125, "usage": {{"input_tokens": 10, "output_tokens": 5}}}}), flush=True)
+        else:
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "ok answer", "structured_output": {{"kind": "bug"}}, "total_cost_usd": 0.0375, "usage": {{"input_tokens": 20, "output_tokens": 8}}}}), flush=True)
+        break
+"#
+        );
+        std::fs::write(&fake_claude, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_claude).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_claude, perms).unwrap();
+
+        // 1. A Codex schedule routes ctx.ai.ask through Claude with effort, schema, and costUsd.
+        let codex_schedule = json!({"id": 7, "provider_id": "codex"});
+        let opts = AskOptions {
+            model: Some("sonnet".into()),
+            system: Some("be brief".into()),
+            effort: Some("high".into()),
+            json_schema: Some(json!({"type": "object", "properties": {"kind": {"type": "string"}}})),
+            timeout_ms: Some(10_000),
+        };
+        let res = ask_with_cli(&server, &codex_schedule, "triage this", &opts, &fake_claude).await;
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["text"], "ok answer");
+        assert_eq!(res["json"], json!({"kind": "bug"}));
+        assert_eq!(res["costUsd"], 0.0375);
+
+        let argv: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&args_log).unwrap()).unwrap();
+        let flag = |name: &str| {
+            argv.windows(2)
+                .find(|w| w[0] == name)
+                .map(|w| w[1].clone())
+        };
+        assert_eq!(flag("--model").as_deref(), Some("sonnet"));
+        assert_eq!(flag("--effort").as_deref(), Some("high"));
+        assert_eq!(flag("--system-prompt").as_deref(), Some("be brief"));
+        assert!(flag("--json-schema").is_some(), "expected --json-schema in {argv:?}");
+
+        // 2. Missing structured output when jsonSchema was requested -> ok: false with costUsd preserved.
+        let bad_shape = ask_with_cli(&server, &codex_schedule, "NO_SHAPE", &opts, &fake_claude).await;
+        assert_eq!(bad_shape["ok"], false);
+        assert_eq!(bad_shape["text"], "plain prose");
+        assert_eq!(bad_shape["error"], "Claude did not answer in the requested JSON shape");
+        assert_eq!(bad_shape["costUsd"], 0.0125);
+
+        // 3. Timeout marks timedOut: true.
+        let timed = ask_with_cli(
+            &server,
+            &codex_schedule,
+            "SLEEP",
+            &AskOptions {
+                timeout_ms: Some(150),
+                ..Default::default()
+            },
+            &fake_claude,
+        )
+        .await;
+        assert_eq!(timed["ok"], false);
+        assert_eq!(timed["timedOut"], true, "{timed}");
     }
 }

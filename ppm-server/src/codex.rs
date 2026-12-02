@@ -53,8 +53,12 @@ impl Client {
         Self::open_scoped(cwd,None,access,db,design,assistant,tabs).await
     }
     pub(crate) async fn open_scoped(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
-        let mut cmd =
-            Command::new(std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into()));
+        let cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
+        Self::open_with_cli(&cli, cwd, home, access, db, design, assistant, tabs).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_with_cli(cli:&std::ffi::OsStr,cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
+        let mut cmd = Command::new(cli);
         cmd.env_remove(crate::tab_tools::CODEX_TOKEN_ENV);
         if let Some(tabs)=tabs{tabs.configure_child(&mut cmd);}
         cmd.env_remove("PPM_DESIGN_MCP_TOKEN");
@@ -153,9 +157,20 @@ impl Client {
 }
 
 pub(crate) async fn extension_completion(cwd: &Path, input: &Value) -> io::Result<Value> {
+    let cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
+    extension_completion_with_cli(&cli, cwd, None, input).await
+}
+
+pub(crate) async fn extension_completion_with_cli(
+    cli: &std::ffi::OsStr,
+    cwd: &Path,
+    home: Option<&Path>,
+    input: &Value,
+) -> io::Result<Value> {
     let timeout = input["timeoutMs"].as_u64().ok_or_else(||io::Error::other("Missing timeout"))?;
+    let model = input["model"].as_str().map(str::trim).filter(|m| !m.is_empty());
     tokio::time::timeout(std::time::Duration::from_millis(timeout), async {
-        let mut rpc = Client::open(cwd).await?;
+        let mut rpc = Client::open_with_cli(cli, cwd, home, None, None, None, None, None).await?;
         let config = rpc.request("config/read",json!({"cwd":cwd,"includeLayers":false})).await?;
         let config = config["config"].as_object().ok_or_else(||io::Error::other("Codex did not return its configuration"))?;
         let mut overrides = json!({"features.shell_tool":false,"features.multi_agent":false,
@@ -169,10 +184,17 @@ pub(crate) async fn extension_completion(cwd: &Path, input: &Value) -> io::Resul
                 overrides[format!("mcp_servers.{name}.enabled")] = json!(false);
             }
         }
-        let thread = rpc.request("thread/start",json!({"cwd":cwd,"model":input["model"],"sandbox":"read-only",
-            "approvalPolicy":"never","ephemeral":true,"developerInstructions":input["system"],"config":overrides})).await?;
+        let mut thread_params = json!({"cwd":cwd,"sandbox":"read-only",
+            "approvalPolicy":"never","ephemeral":true,"developerInstructions":input["system"],"config":overrides});
+        if let Some(m) = model {
+            thread_params["model"] = json!(m);
+        }
+        let thread = rpc.request("thread/start", thread_params).await?;
         let id = thread["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex started no thread"))?;
-        let mut params = json!({"threadId":id,"model":input["model"],"input":[{"type":"text","text":input["prompt"],"text_elements":[]}]});
+        let mut params = json!({"threadId":id,"input":[{"type":"text","text":input["prompt"],"text_elements":[]}]});
+        if let Some(m) = model {
+            params["model"] = json!(m);
+        }
         if let Some(schema) = input.get("jsonSchema") { params["outputSchema"] = schema.clone(); }
         rpc.request("turn/start",params).await?;
         let mut delta = String::new();
@@ -191,14 +213,22 @@ pub(crate) async fn extension_completion(cwd: &Path, input: &Value) -> io::Resul
                 Some("item/completed") if p["item"]["type"]=="agentMessage" => message=p["item"]["text"].as_str().map(str::to_owned),
                 Some("thread/tokenUsage/updated") => tokens=p["tokenUsage"]["total"].clone(),
                 Some("turn/completed") => {
-                    if p["turn"]["status"]!="completed" {return Err(io::Error::other("Codex turn failed"));}
+                    let status = p["turn"]["status"].as_str().unwrap_or("");
+                    if status != "completed" {
+                        let reason = p["turn"]["error"]["message"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("turn {status}"));
+                        return Err(io::Error::other(format!("Codex did not answer: {reason}")));
+                    }
                     break;
                 }
                 _ => {}
             }
         }
         rpc.close().await;
-        Ok(json!({"text":message.unwrap_or(delta),"provider":"codex","model":input["model"],
+        Ok(json!({"text":message.unwrap_or(delta),"provider":"codex","model":model.unwrap_or(""),
             "inputTokens":tokens["inputTokens"].as_u64().unwrap_or(0),"outputTokens":tokens["outputTokens"].as_u64().unwrap_or(0)}))
-    }).await?
+    }).await.map_err(|_| io::Error::other("Codex took too long to answer"))?
 }

@@ -39,7 +39,7 @@ fn locate(root: &Path, id: &str) -> Option<PathBuf> {
         .map(|e| e.into_path())
 }
 
-pub(super) fn localize(server:&Server, home:&Path, cwd:&Path, id:&str)->std::io::Result<()>{
+pub(crate) fn localize(server:&Server, home:&Path, cwd:&Path, id:&str)->std::io::Result<()>{
     use std::io::{self,Seek};
     let pool=server.home.join("codex-accounts").canonicalize()?;
     let target=home.canonicalize()?;

@@ -409,6 +409,33 @@ pub(crate) async fn claude_one_shot_login(s: Server) -> Result<Option<(String, S
     Ok(Some((id, token)))
 }
 
+/// Resolve the Codex account `CODEX_HOME` for a one-shot call, matching TS `pickOneShotAccount("codex")`:
+/// returns `Ok(None)` when no managed Codex accounts exist (fall back to ambient `~/.codex`), else picks
+/// the lowest-usage active, non-parked account without touching the chat round-robin cursor.
+pub(crate) async fn codex_one_shot_home(s: Server) -> Result<Option<(String, String)>, String> {
+    let managed = api::db(s.clone(), |db| Ok(!store::all(db, "codex")?.is_empty()))
+        .await
+        .map_err(|e| e.1)?;
+    if !managed {
+        return Ok(None);
+    }
+    let picked = codex_accounts::select_one_shot(&s).await.map_err(|e| e.1)?;
+    let Some(id) = picked["id"].as_str().map(str::to_owned) else {
+        return Err("No Codex account can take a request right now".into());
+    };
+    let read_id = id.clone();
+    let home = api::db(s, move |db| {
+        Ok(store::account(db, "codex", &read_id)?
+            .and_then(|a| a["home"].as_str().filter(|v| !v.is_empty()).map(str::to_owned)))
+    })
+    .await
+    .map_err(|e| e.1)?;
+    let Some(home) = home else {
+        return Err("That Codex account no longer exists".into());
+    };
+    Ok(Some((id, home)))
+}
+
 pub(crate) async fn record_claude_success(s: Server, id: String) {
     let _ = api::db(s, move |db| {
         if let Some(mut a) = store::account(db, "claude", &id)? {
