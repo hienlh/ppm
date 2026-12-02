@@ -1637,7 +1637,23 @@ impl Chats {
 
     /// The chat's live state without opening it: a chat nobody has opened runs nothing.
     pub(crate) fn live(&self, project: &str, id: &str) -> Option<LiveChat> {
-        self.0.lock().unwrap().get(&format!("{project}/{id}")).map(live_of)
+        let handles: Vec<Handle> = {
+            let map = self.0.lock().unwrap();
+            if let Some(h) = map.get(&format!("{project}/{id}")) {
+                return Some(live_of(h));
+            }
+            let prefix = format!("{project}/");
+            map.iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .map(|(_, h)| h.clone())
+                .collect()
+        };
+        for h in handles {
+            if h.preview.lock().unwrap().canonical.as_deref() == Some(id) {
+                return Some(live_of(&h));
+            }
+        }
+        None
     }
     /// What an open chat shows now (phase, pending approval), or None for a chat nobody has opened.
     pub(crate) fn state_of(&self, project: &str, id: &str) -> Option<Value> {
@@ -2289,6 +2305,7 @@ impl Turn {
                 self.server.vault.scrubber.rekey(old, new);
                 self.server.vault.redactor.rekey(old, new);
                 self.server.shared_context.move_session(self.provider.as_str(), old, new);
+                self.server.schedules.dispatch().rename(old, new);
             }
         }
         let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());

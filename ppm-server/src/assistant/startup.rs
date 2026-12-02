@@ -859,6 +859,16 @@ pub fn stop() {
     started.watch.stop();
 }
 
+/// Clean shutdown sequence shared by Unix signal handlers and Windows console/shutdown-file handlers:
+/// writes the clean stop row first, stops always-on script schedules (`scheduler-core.ts::stop`),
+/// stops the Telegram bridge, and tears down the Assistant wake services.
+pub(crate) async fn shutdown(s: &Server, trigger: &str) {
+    record_clean_stop(s, trigger);
+    crate::schedules::stop(s).await;
+    super::telegram::bridge::stop().await;
+    stop();
+}
+
 /// SIGTERM and SIGINT end the process the way the reference's shutdown does: the stop is written to the run log first
 /// (`noteServerStop`), so the next start reads as a restart and not a crash. SIGKILL, a power cut and a panic leave no
 /// stop behind, which is exactly how the next start tells them apart.
@@ -871,9 +881,7 @@ fn stop_on_signals(s: Server) {
             return;
         };
         let trigger = tokio::select! { _ = term.recv() => "SIGTERM", _ = int.recv() => "SIGINT" };
-        record_clean_stop(&s, trigger);
-        super::telegram::bridge::stop().await;
-        stop();
+        shutdown(&s, trigger).await;
         std::process::exit(0);
     });
 }
@@ -932,9 +940,7 @@ fn stop_on_signals(s: Server) {
                 }
             }
         };
-        record_clean_stop(&s, trigger);
-        super::telegram::bridge::stop().await;
-        stop();
+        shutdown(&s, trigger).await;
         std::process::exit(0);
     });
 }
@@ -1007,5 +1013,14 @@ mod tests {
         assert!(take_shutdown_file(&marker));
         assert!(!marker.exists());
         assert!(!take_shutdown_file(&marker));
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_always_on_scheduler_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        assert!(!server.schedules.always().is_shut_down());
+        shutdown(&server, "SIGTERM").await;
+        assert!(server.schedules.always().is_shut_down());
     }
 }
