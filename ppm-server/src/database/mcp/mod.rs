@@ -251,7 +251,7 @@ mod server_write;
 mod approval;
 mod run;
 mod sql;
-pub(crate) use approval::{answer, Broker};
+pub(crate) use approval::{answer, Broker, DbAttentionEvent};
 
 async fn call(
     s: Server,
@@ -321,7 +321,7 @@ async fn call(
     }
     if conn["type"] != "sqlite" && !write {
         let hint = hint(ai["ppm_tools"]["db_execute"] != false, ai["ppm_tools"]["open_query"] != false);
-        return server_query::read(&s,&conn,database.as_deref(),sql,limit as usize,hint).await;
+        return server_query::read(&s,&session,&conn,database.as_deref(),sql,limit as usize,hint).await;
     }
     let expected = args["expected_rows"].as_u64();
     let mut audit_params = None;
@@ -360,7 +360,7 @@ async fn call(
         if let Some(d)=&database {params["database"]=json!(d);}
         let server_cfg=if conn["type"]!="sqlite" {
             server_write::validate(&conn,sql)?;
-            Some(server_query::target(&s,&conn,database.as_deref()).await.map_err(|e|bad(format!("Could not open {name}: {}",e.1)))?)
+            Some(server_query::target(&s,Some(&session),&conn,database.as_deref()).await.map_err(|e|bad(format!("Could not open {name}: {}",e.1)))?)
         } else {None};
         if let Some(n) = expected { params["expectedRows"] = json!(n); }
         approval::ask(&s, &project, &session, &conn, sql, reason, expected, &params).await?;

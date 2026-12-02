@@ -1,24 +1,95 @@
 use super::*;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
+
+pub const DB_APPROVAL_WAIT_MS: u64 = 30 * 60_000;
+pub const DB_APPROVAL_REMINDER_BEFORE_MS: u64 = 5 * 60_000;
+pub const DB_LOGIN_NOTICE_WINDOW_MS: i64 = 30 * 60_000;
+
+/// Moments when a chat's database tool waits on the user (`db-attention-events.ts`).
+#[derive(Clone, Debug)]
+pub(crate) enum DbAttentionEvent {
+    ApprovalShown {
+        session_id: String,
+        request_id: String,
+        input: Value,
+        expires_at: i64,
+    },
+    ApprovalReminder {
+        session_id: String,
+        request_id: String,
+        input: Value,
+        expires_at: i64,
+    },
+    LoginNeeded {
+        session_id: String,
+        connection_id: i64,
+        connection_name: String,
+    },
+}
 
 #[derive(Default)]
 struct Pending {
     writes: HashMap<String, (String, oneshot::Sender<bool>)>,
+    login_told: HashMap<String, i64>,
 }
-#[derive(Clone, Default)]
-pub(crate) struct Broker(Arc<Mutex<Pending>>);
+#[derive(Clone)]
+pub(crate) struct Broker {
+    pending: Arc<Mutex<Pending>>,
+    attention: broadcast::Sender<DbAttentionEvent>,
+}
+
+impl Default for Broker {
+    fn default() -> Self {
+        Self {
+            pending: Arc::default(),
+            attention: broadcast::channel(64).0,
+        }
+    }
+}
 
 impl Broker {
     pub(crate) fn has(&self, id: &str) -> bool {
-        self.0.lock().unwrap().writes.contains_key(id)
+        self.pending.lock().unwrap().writes.contains_key(id)
     }
     pub(crate) fn cancel_session(&self, session: &str) {
-        self.0
+        self.pending
             .lock()
             .unwrap()
             .writes
             .retain(|_, (s, _)| s != session);
+    }
+    pub(crate) fn subscribe_attention(&self) -> broadcast::Receiver<DbAttentionEvent> {
+        self.attention.subscribe()
+    }
+    pub(crate) fn emit_attention(&self, event: DbAttentionEvent) {
+        let _ = self.attention.send(event);
+    }
+    /// Deduplicates `login_needed` per connection and session within [`DB_LOGIN_NOTICE_WINDOW_MS`].
+    pub(crate) fn notify_login_needed(
+        &self,
+        session_id: &str,
+        connection_id: i64,
+        connection_name: &str,
+        now_ms: i64,
+    ) -> bool {
+        let key = format!("{connection_id}\0{session_id}");
+        {
+            let mut store = self.pending.lock().unwrap();
+            store
+                .login_told
+                .retain(|_, when| now_ms - *when < DB_LOGIN_NOTICE_WINDOW_MS);
+            if store.login_told.contains_key(&key) {
+                return false;
+            }
+            store.login_told.insert(key, now_ms);
+        }
+        self.emit_attention(DbAttentionEvent::LoginNeeded {
+            session_id: session_id.to_owned(),
+            connection_id,
+            connection_name: connection_name.to_owned(),
+        });
+        true
     }
 }
 struct Slot<'a> {
@@ -27,12 +98,16 @@ struct Slot<'a> {
     session: &'a str,
     id: String,
     approved: bool,
+    reminder: Option<tokio::task::AbortHandle>,
 }
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
+        if let Some(h) = self.reminder.take() {
+            h.abort();
+        }
         self.s
             .db_approvals
-            .0
+            .pending
             .lock()
             .unwrap()
             .writes
@@ -60,7 +135,7 @@ pub(super) async fn ask(
     let id = uuid::Uuid::new_v4().to_string();
     let (send, recv) = oneshot::channel();
     {
-        let mut store = s.db_approvals.0.lock().unwrap();
+        let mut store = s.db_approvals.pending.lock().unwrap();
         if store.writes.values().any(|(key, _)| key == session) {
             return Err(bad("Another change is already waiting for the user's approval in this chat; wait for its answer, then call again."));
         }
@@ -72,6 +147,7 @@ pub(super) async fn ask(
         project,
         session,
         id: id.clone(),
+        reminder: None,
     };
     let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is(Some(""))});
     if let Some(database)=params.get("database") {input["database"]=database.clone();}
@@ -85,7 +161,39 @@ pub(super) async fn ask(
     ) {
         return Err(bad("This chat is not open in PPM's web UI, so the user cannot be asked to approve the change. Nothing ran; give the user the SQL to run themselves."));
     }
-    let message = match tokio::time::timeout(Duration::from_secs(1800), recv).await {
+    let expires_at = crate::notifications::now_ms() + DB_APPROVAL_WAIT_MS as i64;
+    s.db_approvals.emit_attention(DbAttentionEvent::ApprovalShown {
+        session_id: session.to_owned(),
+        request_id: id.clone(),
+        input: input.clone(),
+        expires_at,
+    });
+    if DB_APPROVAL_WAIT_MS > DB_APPROVAL_REMINDER_BEFORE_MS {
+        let s_rem = s.clone();
+        let sess_rem = session.to_owned();
+        let req_rem = id.clone();
+        let inp_rem = input.clone();
+        guard.reminder = Some(
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(
+                    DB_APPROVAL_WAIT_MS - DB_APPROVAL_REMINDER_BEFORE_MS,
+                ))
+                .await;
+                if s_rem.db_approvals.has(&req_rem) {
+                    s_rem
+                        .db_approvals
+                        .emit_attention(DbAttentionEvent::ApprovalReminder {
+                            session_id: s_rem.chats.canonical_of(&sess_rem),
+                            request_id: req_rem,
+                            input: inp_rem,
+                            expires_at,
+                        });
+                }
+            })
+            .abort_handle(),
+        );
+    }
+    let message = match tokio::time::timeout(Duration::from_millis(DB_APPROVAL_WAIT_MS), recv).await {
         Ok(Ok(true)) => {
             guard.approved = true;
             return Ok(());
@@ -117,7 +225,7 @@ pub(crate) async fn answer(
     raw: axum::body::Bytes,
 ) -> Reply {
     let body = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-    let mut store = s.db_approvals.0.lock().unwrap();
+    let mut store = s.db_approvals.pending.lock().unwrap();
     let gone = || {
         Failure(
             StatusCode::NOT_FOUND,
