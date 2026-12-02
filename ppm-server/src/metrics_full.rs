@@ -184,7 +184,7 @@ fn read_table() -> Option<Vec<Raw>> {
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime").and_then(|r| r.trim().parse::<f64>().ok())))
         .map(|s| s * 1000.0)
         .unwrap_or_else(|| now_ms() as f64 - uptime * 1000.0);
-    let uid = rustix::process::getuid().as_raw() as u64;
+    let uid = crate::platform::current_uid().unwrap_or(0) as u64;
     let mut out = Vec::new();
     for name in names {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {

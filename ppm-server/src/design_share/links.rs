@@ -16,9 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::OpenOptions,
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
 };
 
@@ -39,13 +37,10 @@ fn code(s: &Server, id: &str, v: i64) -> Result<String, Failure> {
             }
         }
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)
-        .map_err(|e| bad(e.to_string()))?;
+    let file = crate::platform::open_regular_nofollow(&path).map_err(|e| bad(e.to_string()))?;
     let meta = file.metadata().map_err(|e| bad(e.to_string()))?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() != 32 {
+    let nlink = crate::platform::file_nlink(&file).map_err(|e| bad(e.to_string()))?;
+    if !meta.is_file() || nlink != 1 || meta.len() != 32 {
         return Err(bad("Invalid design share key"));
     }
     let mut key = [0; 32];

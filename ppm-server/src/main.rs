@@ -370,6 +370,7 @@ async fn api_unmatched_with_auth(
 }
 
 fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
+    let guard_state = state.clone();
     let protected = Router::new()
         .merge(network::routes())
         .merge(bootstrap::routes())
@@ -492,7 +493,16 @@ fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
             })
             .fallback(api_unmatched_with_auth),
         )
-        .route("/ws/health", get(|ws: axum::extract::WebSocketUpgrade| async { ws.on_upgrade(|_| async {}) }))
+        .route(
+            "/ws/health",
+            get(|ws: Result<axum::extract::WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>| async {
+                match ws {
+                    Ok(ws) => ws.on_upgrade(health_socket),
+                    // What the reference answers a plain request on a socket path.
+                    Err(_) => (axum::http::StatusCode::BAD_REQUEST, "WebSocket upgrade failed").into_response(),
+                }
+            }),
+        )
         .route("/ws/project/{project}/terminal/{id}", get(terminal::upgrade))
         .route("/ws/project/{project}/group/{id}", get(group_chat::socket::upgrade))
         .route("/ws/project/{project}/chat/{id}", get(chat::socket::upgrade))
@@ -509,12 +519,42 @@ fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
     // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
     let app = axum::Router::new()
         .fallback_service(app)
-        .layer(axum::middleware::from_fn(basic::cors::headers));
+        .layer(axum::middleware::from_fn(basic::cors::headers))
+        // Outside the CORS layer: the reference refuses before any router runs.
+        .layer(axum::middleware::from_fn_with_state(guard_state, ws_guard));
     if minimal_mode {
         app.layer(axum::middleware::from_fn(minimal_mode_guard))
     } else {
         app
     }
+}
+
+/// Every socket but the health probe is authenticated at upgrade time, whatever the path: `/ws/nope`
+/// without the token is a 401 text/plain, not the app shell (the reference checks `/ws/*` before it
+/// looks at which socket was asked for). The browser sends the token as `?token=`; as with
+/// `URLSearchParams.get`, the first one counts. With authentication switched off in the settings every
+/// upgrade is allowed, as in the reference's `isWsUpgradeAuthorized`.
+async fn ws_guard(
+    axum::extract::State(s): axum::extract::State<Server>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    if path.starts_with("/ws/") && path != "/ws/health" {
+        if !api::ws_authorized(&s, req.uri().query()).await {
+            return (axum::http::StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// The probe's socket is answered with a close frame, as the reference does for a socket type it has
+/// no handler for (`ws.close(1008, "unknown socket type")`): a bare drop reads as 1006 to a client.
+async fn health_socket(mut socket: axum::extract::ws::WebSocket) {
+    use axum::extract::ws::{CloseFrame, Message};
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame { code: 1008, reason: "unknown socket type".into() })))
+        .await;
 }
 
 fn is_minimal_path_disabled(path: &str) -> bool {
@@ -930,5 +970,217 @@ mod router_fallback_tests {
         let (st, _, body) = send(&app, Method::GET, "/design-share-page/index.html", &[]).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         assert_eq!(body, "Not found");
+    }
+
+    async fn send_body(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", "Bearer test-token");
+        if let Some(content_type) = content_type {
+            req = req.header(header::CONTENT_TYPE, content_type);
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_delete_with_no_usable_body_answers_as_the_reference_does() {
+        let (_dir, _server, app) = fixture_app();
+        let json = Some("application/json");
+        // /api/fs/delete and /rmdir read the body with `.catch(() => ({}))`: any body that is not
+        // JSON means no path, which is a 400, never the extractor's 415.
+        for route in ["/api/fs/delete", "/api/fs/rmdir"] {
+            for (content_type, body) in [(None, ""), (json, ""), (json, "{nope"), (Some("text/plain"), "path=/x"), (json, "{}"), (json, "[1]")] {
+                let (status, _, text) = send_body(&app, Method::DELETE, route, content_type, body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {content_type:?} {body:?}");
+                assert_eq!(text, r#"{"ok":false,"error":"path is required"}"#, "{route} {content_type:?} {body:?}");
+            }
+        }
+        // The project route has no catch: Bun's own parse error reaches the generic handler, a 500.
+        let route = "/api/project/demo/files/delete";
+        for (content_type, body, status, error) in [
+            (None, "", 500, "JSON Parse error: Unexpected EOF"),
+            (json, "", 500, "JSON Parse error: Unexpected EOF"),
+            (json, "{nope", 500, "JSON Parse error: Expected '}'"),
+            (json, r#"{"path":"#, 500, "JSON Parse error: Unexpected EOF"),
+            (Some("text/plain"), "path=/x", 500, "JSON Parse error: Unexpected identifier \\\"path\\\""),
+            (json, "{}", 400, "Missing required field: path"),
+            (json, r#"{"path":""}"#, 400, "Missing required field: path"),
+        ] {
+            let (got, _, text) = send_body(&app, Method::DELETE, route, content_type, body).await;
+            assert_eq!(got.as_u16(), status, "{content_type:?} {body:?}");
+            assert_eq!(text, format!(r#"{{"ok":false,"error":"{error}"}}"#), "{content_type:?} {body:?}");
+        }
+        // The project is resolved before the body is read, as the reference's middleware does.
+        let (status, _, text) = send_body(&app, Method::DELETE, "/api/project/nope/files/delete", None, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(text, r#"{"ok":false,"error":"Project not found: nope"}"#);
+    }
+
+    #[tokio::test]
+    async fn patch_on_a_static_sibling_of_the_id_route_reaches_the_id_handler() {
+        let (_dir, _server, app) = fixture_app();
+        let json = Some("application/json");
+        let siblings: [(&str, &[&str]); 4] = [
+            ("/api/accounts/", &["active", "settings", "pick", "test-raw-token", "export", "import", "test-export", "usage"]),
+            ("/api/codex-accounts/", &["export", "import", "strategy", "usage", "pick", "api-key", "browser-login", "device-login"]),
+            ("/api/extensions/", &["install", "dev-link", "contributions", "commands/execute"]),
+            ("/api/projects/", &["suggest-dirs", "last-clone-dir"]),
+        ];
+        for (prefix, names) in siblings {
+            for name in names {
+                let uri = format!("{prefix}{name}");
+                let (status, _, text) = send_body(&app, Method::PATCH, &uri, json, "{}").await;
+                // The same answer as an id nobody has: the handler ran, the router did not refuse.
+                let (other, _, other_text) = send_body(&app, Method::PATCH, &format!("{prefix}9371"), json, "{}").await;
+                assert_eq!(status, other, "PATCH {uri}: {text}");
+                assert_ne!(text, "404 Not Found", "PATCH {uri}");
+                assert_eq!(text.replace(name, "9371"), other_text, "PATCH {uri}");
+            }
+        }
+        // The routes that were already PATCH keep their own handler.
+        let (status, _, text) = send_body(&app, Method::PATCH, "/api/projects/reorder", json, "{}").await;
+        assert_ne!((status, text.as_str()), (StatusCode::NOT_FOUND, "404 Not Found"));
+    }
+
+    #[tokio::test]
+    async fn any_ws_path_without_the_token_is_refused_before_routing() {
+        let (_dir, _server, app) = fixture_app();
+        for uri in ["/ws/nope", "/ws/global", "/ws/project/demo/terminal/1", "/ws/nope?token=wrong", "/ws/nope/deeper"] {
+            let (status, headers, text) = send(&app, Method::GET, uri, &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+            assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/plain"), "{uri}");
+            assert_eq!(text, "Unauthorized", "{uri}");
+        }
+        // With the token the path is routed on as before: an unknown one is the app shell.
+        let (status, _, text) = send(&app, Method::GET, "/ws/nope?token=test-token", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("<div id=root>"));
+        // The health probe is the one socket that needs no token.
+        let (status, _, text) = send(&app, Method::GET, "/ws/health", &[]).await;
+        assert_ne!(text, "Unauthorized");
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_first_token_in_the_query_is_the_one_that_counts() {
+        let (_dir, _server, app) = fixture_app();
+        // URLSearchParams.get takes the first value; a map that keeps the last would flip both.
+        let (status, _, text) = send(&app, Method::GET, "/ws/nope?token=test-token&token=wrong", &[]).await;
+        assert_eq!(status, StatusCode::OK, "first token good: {text}");
+        let (status, _, text) = send(&app, Method::GET, "/ws/nope?token=wrong&token=test-token", &[]).await;
+        assert_eq!((status, text.as_str()), (StatusCode::UNAUTHORIZED, "Unauthorized"), "first token bad");
+        let (status, _, _) = send(&app, Method::GET, "/ws/nope?x=1&token=test%2Dtoken", &[]).await;
+        assert_eq!(status, StatusCode::OK, "a percent-encoded token is decoded");
+    }
+
+    #[tokio::test]
+    async fn with_authentication_off_no_socket_path_needs_a_token() {
+        let (_dir, server, app) = fixture_app();
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO settings(key,value) VALUES('auth','{\"enabled\":false}')", [])
+            .unwrap();
+        // An unknown path is routed on (the app shell), a known one reaches its own handler, which
+        // refuses a plain request for want of an upgrade: neither is the guard's 401.
+        let (status, _, text) = send(&app, Method::GET, "/ws/nope", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("<div id=root>"));
+        for uri in ["/ws/global", "/ws/project/demo/terminal/1", "/ws/extensions"] {
+            let (status, _, text) = send(&app, Method::GET, uri, &[]).await;
+            assert_ne!(text, "Unauthorized", "{uri}");
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        // And back on: the same requests are refused again.
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("UPDATE settings SET value='{\"enabled\":true}' WHERE key='auth'", [])
+            .unwrap();
+        let (status, _, _) = send(&app, Method::GET, "/ws/nope", &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A real HTTP/1.1 upgrade over TCP; the status line is what the browser's handshake sees.
+    async fn handshake(addr: std::net::SocketAddr, uri: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {uri} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        tcp.write_all(request.as_bytes()).await.unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !seen.windows(2).any(|w| w == b"\r\n") {
+            let n = tcp.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed before a status line: {uri}");
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&seen).lines().next().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_real_upgrade_is_decided_once_by_the_first_token_or_by_auth_being_off() {
+        let (_dir, server, app) = fixture_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sockets = ["/ws/project/demo/terminal/1", "/ws/project/demo/lsp", "/ws/project/demo/group/1", "/ws/global"];
+        let upgraded = "HTTP/1.1 101 Switching Protocols";
+        let refused = "HTTP/1.1 401 Unauthorized";
+        for path in sockets {
+            for (query, want) in [
+                ("token=test-token", upgraded),
+                // Both orders: the guard and the handler must read the same value.
+                ("token=test-token&token=wrong", upgraded),
+                ("token=wrong&token=test-token", refused),
+                ("token=wrong", refused),
+                ("", refused),
+            ] {
+                assert_eq!(handshake(addr, &format!("{path}?{query}")).await, want, "{path}?{query}");
+            }
+        }
+        // Switched off, no token is needed and a wrong one does not matter, at the handler too.
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO settings(key,value) VALUES('auth','{\"enabled\":false}')", [])
+            .unwrap();
+        for path in sockets {
+            for query in ["", "token=wrong", "token=wrong&token=test-token", "token=test-token&token=wrong"] {
+                assert_eq!(handshake(addr, &format!("{path}?{query}")).await, upgraded, "auth off: {path}?{query}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_project_is_a_404_before_the_body_of_a_delete_is_read() {
+        let (_dir, _server, app) = fixture_app();
+        // Past axum's default body limit (2 MiB): the extractor would answer 413 if it ran first.
+        let big = "x".repeat(3 * 1024 * 1024);
+        let (status, _, text) = send_body(&app, Method::DELETE, "/api/project/nope/files/delete", Some("application/json"), &big).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(text, r#"{"ok":false,"error":"Project not found: nope"}"#);
+        // A project that exists still refuses the oversized body.
+        let (status, _, _) = send_body(&app, Method::DELETE, "/api/project/demo/files/delete", Some("application/json"), &big).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

@@ -15,10 +15,10 @@ use tokio::sync::broadcast;
 pub async fn upgrade(
     State(s): State<Server>,
     Path((_, id)): Path<(String, String)>,
-    Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !s.token.is(q.get("token").map(String::as_str)) {
+    if !api::ws_authorized(&s, raw.as_deref()).await {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     ws.on_upgrade(move |socket| serve(s, id, socket))

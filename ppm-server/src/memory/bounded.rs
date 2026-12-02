@@ -3,7 +3,6 @@
 use std::{
     fs,
     io::{self, ErrorKind, Read},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -13,11 +12,7 @@ pub(super) const TOO_BIG: &str = "Memory file exceeds 50 MiB";
 /// The open file and its metadata, or `None` when there is no such file or it is not a regular one (a folder, a pipe). A symlink is
 /// an error, not followed.
 pub(super) fn open_regular(path: &Path) -> io::Result<Option<(fs::File, fs::Metadata)>> {
-    let file = match fs::File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-    {
+    let file = match crate::platform::open_regular_nofollow(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
