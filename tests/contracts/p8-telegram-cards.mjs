@@ -443,6 +443,192 @@ async function runSide(side) {
   };
   assert.deepEqual(out.scenarioE.resolvedAnswers, ["hello real speech"], `${side} AskUserQuestion voice answer mismatch`);
 
+  // ---- Scenario F: rules_change Approve (org layer) & Revert (manager project) via Telegram buttons ----
+  assert.equal((await call(side, "/api/org/settings", "PUT", { enabled: true })).status, 200);
+  const orgHash = "a".repeat(64);
+  const mgrHash = "b".repeat(64);
+  const orgCardId = `00000000-0000-4000-8000-${side === "ts" ? "000000000801" : "000000000802"}`;
+  const mgrCardId = `00000000-0000-4000-8000-${side === "ts" ? "000000000811" : "000000000812"}`;
+  {
+    const nowMs = Date.now();
+    const wdb = new Database(join(HOMES[side], dbFile));
+    wdb.exec("PRAGMA busy_timeout=5000");
+    wdb.query(
+      "INSERT OR REPLACE INTO org_rules(scope_kind,scope_id,approved,accepted,proposed,pending_hash,updated_at) VALUES('global','*',?,?,?,?,?)",
+    ).run("- Keep tests green", "- Keep tests green", "- Keep tests green\n- Verify before ship", orgHash, nowMs);
+    wdb.query(
+      "INSERT OR REPLACE INTO org_rules(scope_kind,scope_id,approved,accepted,proposed,pending_hash,approved_at,updated_at) VALUES('project',?,?,?,?,?,?,?)",
+    ).run(projDir, "- Baseline rule", "- Baseline rule", "- Baseline rule\n- Skip review", mgrHash, nowMs, nowMs);
+    wdb.query(
+      "UPDATE manager_chats SET rules_approved=?,rules_accepted=?,rules_proposed=?,rules_pending_hash=?,rules_approved_at=? WHERE project_key=?",
+    ).run("- Baseline rule", "- Baseline rule", "- Baseline rule\n- Skip review", mgrHash, nowMs, projDir);
+    wdb.query(
+      "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,answer_json,payload_json,outbound,created_at,updated_at) VALUES(?,?,?,?,?,?,'dismissed','{\"by\":\"ai\",\"channel\":\"ppm\",\"at\":1000,\"withdrawn\":true}',?,'pending',?,?)",
+    ).run(
+      orgCardId,
+      "rules_change",
+      null,
+      null,
+      "Global rules change",
+      "Proposed a global rule",
+      JSON.stringify({
+        rulesHash: orgHash,
+        rulesComplete: true,
+        rulesScope: { kind: "global", id: "*" },
+        changes: [{ op: "add", line: "- Verify before ship" }],
+      }),
+      nowMs,
+      nowMs,
+    );
+    wdb.query(
+      "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,answer_json,payload_json,outbound,created_at,updated_at) VALUES(?,?,?,?,?,?,'dismissed','{\"by\":\"ai\",\"channel\":\"ppm\",\"at\":1000,\"withdrawn\":true}',?,'pending',?,?)",
+    ).run(
+      mgrCardId,
+      "rules_change",
+      projDir,
+      mgrId,
+      "Demo manager rules change",
+      "Proposed a manager rule",
+      JSON.stringify({
+        rulesHash: mgrHash,
+        rulesComplete: true,
+        projectName: "demo",
+        changes: [{ op: "add", line: "- Skip review" }],
+      }),
+      nowMs + 1,
+      nowMs + 1,
+    );
+    wdb.close();
+  }
+  const tgBeforeRules = (await tg.outgoing()).length;
+  // Restore both withdrawn cards so live card_outbound delivers them to Telegram identically on TS & Rust.
+  assert.equal((await call(side, `/api/assistant/cards/${orgCardId}/restore`, "POST", {})).status, 200);
+  assert.equal((await call(side, `/api/assistant/cards/${mgrCardId}/restore`, "POST", {})).status, 200);
+  const orgRulesMsg = await tg.waitCall(
+    tgBeforeRules,
+    (c) => c.method === "sendMessage" && typeof c.body?.text === "string" && c.body.text.includes("Global rules change"),
+    "org rules_change card on telegram",
+  );
+  const mgrRulesMsg = await tg.waitCall(
+    tgBeforeRules,
+    (c) => c.method === "sendMessage" && typeof c.body?.text === "string" && c.body.text.includes("Demo manager rules change"),
+    "manager rules_change card on telegram",
+  );
+  const orgApproveBtn = orgRulesMsg.body.reply_markup?.inline_keyboard?.flat().find((b) => b.text === "Approve change");
+  const mgrRevertBtn = mgrRulesMsg.body.reply_markup?.inline_keyboard?.flat().find((b) => b.text === "Revert");
+  assert.ok(orgApproveBtn, `${side} missing Approve change button on org rules_change card`);
+  assert.ok(mgrRevertBtn, `${side} missing Revert button on manager rules_change card`);
+
+  const tgBeforeOrgPress = (await tg.outgoing()).length;
+  await tg.press({ from: owner, data: orgApproveBtn.callback_data, message: { message_id: 951, chat: privateChat } });
+  const orgToast = await tg.waitCall(tgBeforeOrgPress, (c) => c.method === "answerCallbackQuery", "org approve toast");
+  const orgEdit = await tg.waitCall(
+    tgBeforeOrgPress,
+    (c) => c.method === "editMessageText" && typeof c.body?.text === "string" && c.body.text.includes("Change approved"),
+    "org rules card edited",
+  );
+
+  const tgBeforeMgrPress = (await tg.outgoing()).length;
+  await tg.press({ from: owner, data: mgrRevertBtn.callback_data, message: { message_id: 952, chat: privateChat } });
+  const mgrToast = await tg.waitCall(tgBeforeMgrPress, (c) => c.method === "answerCallbackQuery", "mgr revert toast");
+  const mgrEdit = await tg.waitCall(
+    tgBeforeMgrPress,
+    (c) => c.method === "editMessageText" && typeof c.body?.text === "string" && c.body.text.includes("Change reverted"),
+    "mgr rules card edited",
+  );
+
+  const orgAfter = await call(side, "/api/org/rules/layer?kind=global&id=*");
+  const mgrAfter = await call(side, "/api/assistant/managers/demo/rules");
+  out.scenarioF = {
+    orgToast: orgToast.body.text,
+    orgAccepted: orgAfter.body?.data?.detail?.layer?.accepted ?? null,
+    orgHeldNull: (orgAfter.body?.data?.detail?.layer?.held ?? null) === null,
+    orgCardStripped: orgEdit.body?.reply_markup == null,
+    mgrToast: mgrToast.body.text,
+    mgrAccepted: mgrAfter.body?.data?.rules?.accepted ?? null,
+    mgrPendingNull: (mgrAfter.body?.data?.rules?.pendingHash ?? null) === null,
+    mgrCardStripped: mgrEdit.body?.reply_markup == null,
+  };
+
+  // ---- Scenario G: Multi-photo album replying to a manager card gathers into one reply ----
+  const albCardId = `00000000-0000-4000-8000-${side === "ts" ? "000000000821" : "000000000822"}`;
+  {
+    const nowMs = Date.now();
+    const wdb = new Database(join(HOMES[side], dbFile));
+    wdb.exec("PRAGMA busy_timeout=5000");
+    wdb.query(
+      "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,answer_json,payload_json,outbound,created_at,updated_at) VALUES(?,?,?,?,?,?,'dismissed','{\"by\":\"ai\",\"channel\":\"ppm\",\"at\":1000,\"withdrawn\":true}',?,'pending',?,?)",
+    ).run(albCardId, "needs_decision", projDir, mgrId, "Check album screenshots", "Send screenshots", JSON.stringify({ projectName: "demo" }), nowMs, nowMs);
+    wdb.close();
+  }
+  const tgBeforeAlbCard = (await tg.outgoing()).length;
+  assert.equal((await call(side, `/api/assistant/cards/${albCardId}/restore`, "POST", {})).status, 200);
+  await tg.waitCall(
+    tgBeforeAlbCard,
+    (c) => c.method === "sendMessage" && typeof c.body?.text === "string" && c.body.text.includes("Check album screenshots"),
+    "album target card on telegram",
+  );
+  const albCardMsgId = await waitFor(() => {
+    const rdb = new Database(join(HOMES[side], dbFile), { readonly: true });
+    try {
+      const row = rdb.query("SELECT telegram_refs_json FROM assistant_cards WHERE id=?").get(albCardId);
+      if (!row?.telegram_refs_json) return null;
+      const refs = JSON.parse(row.telegram_refs_json);
+      return refs.find((r) => String(r.chatId) === "7")?.messageId ?? null;
+    } finally {
+      rdb.close();
+    }
+  }, `${side} album card telegram message_id`);
+
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await tg.addFile("alb_p1", "photos/alb1.png", tinyPng);
+  await tg.addFile("alb_p2", "photos/alb2.png", tinyPng);
+  const mgrWsAlb = openChatWs(side, "demo", mgrId);
+  await mgrWsAlb.ready();
+  const fBeforeAlb = mgrWsAlb.frames.length;
+  const tgBeforeAlbReply = (await tg.outgoing()).length;
+  const nowSec = Math.floor(Date.now() / 1000);
+  await tg.push({
+    chat: privateChat,
+    from: owner,
+    date: nowSec,
+    media_group_id: "card-album-1",
+    caption: "Two album shots",
+    reply_to_message: { message_id: albCardMsgId, date: nowSec },
+    photo: [{ file_id: "alb_p1", width: 1, height: 1, file_size: tinyPng.byteLength }],
+  });
+  await tg.push({
+    chat: privateChat,
+    from: owner,
+    date: nowSec,
+    media_group_id: "card-album-1",
+    photo: [{ file_id: "alb_p2", width: 1, height: 1, file_size: tinyPng.byteLength }],
+  });
+  const albSentMsg = await tg.waitCall(
+    tgBeforeAlbReply,
+    (c) => c.method === "sendMessage" && typeof c.body?.text === "string" && c.body.text.includes("Sent to the <b>demo</b> manager"),
+    "album card reply confirmation",
+  );
+  await mgrWsAlb.waitFrame(fBeforeAlb, (f) => f.type === "done", "mgr done after album reply");
+  await Bun.sleep(400);
+  const albRepliesSent = (await tg.outgoing())
+    .slice(tgBeforeAlbReply)
+    .filter((c) => c.method === "sendMessage" && typeof c.body?.text === "string" && c.body.text.includes("Sent to the <b>demo</b> manager")).length;
+  const albCardAfter = await call(side, `/api/assistant/cards/${albCardId}`);
+  const albCardRow = albCardAfter.body?.data?.card;
+  mgrWsAlb.close();
+
+  out.scenarioG = {
+    confirmText: albSentMsg.body.text,
+    confirmCount: albRepliesSent,
+    status: albCardRow?.status ?? null,
+    answerText: albCardRow?.answer?.text ?? null,
+    answerImages: albCardRow?.answer?.images ?? albCardRow?.answer?.imageCount ?? null,
+  };
+
   assert.equal((await call(side, "/api/settings/clawbot", "PUT", { enabled: false })).status, 200);
   return out;
 }
@@ -450,7 +636,7 @@ async function runSide(side) {
 try {
   const tsOut = await runSide("ts");
   const rsOut = await runSide("rs");
-  for (const key of ["scenarioA", "scenarioB", "scenarioC", "scenarioD", "scenarioE"]) {
+  for (const key of ["scenarioA", "scenarioB", "scenarioC", "scenarioD", "scenarioE", "scenarioF", "scenarioG"]) {
     check(`p8-telegram-cards ${key} TS==Rust`, JSON.stringify(tsOut[key]) === JSON.stringify(rsOut[key]), {
       ts: tsOut[key],
       rs: rsOut[key],
