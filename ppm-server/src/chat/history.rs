@@ -214,6 +214,10 @@ mod tests {
             "C--Users-ppm-work-proj"
         );
         assert_eq!(
+            project_slug(Path::new(r"\\?\C:\Đồ án\proj")),
+            "C------n-proj"
+        );
+        assert_eq!(
             project_slug(Path::new(r"\\?\UNC\filesrv\share\proj")),
             "--filesrv-share-proj"
         );

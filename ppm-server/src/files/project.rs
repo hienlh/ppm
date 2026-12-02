@@ -61,12 +61,17 @@ pub(crate) fn strip_windows_verbatim(raw: &str) -> String {
 }
 
 /// True when a single path segment names a Windows reserved DOS device (`CON`, `PRN`, `AUX`,
-/// `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`), case-insensitively, including with any extension
-/// (`CON.txt`), NTFS alternate data stream (`CON:stream`), or trailing dots/spaces (`NUL. `).
+/// `NUL`, `COM1`..=`COM9`, `COM¹`..=`COM³`, `LPT1`..=`LPT9`, `LPT¹`..=`LPT³`),
+/// case-insensitively, including with any extension (`CON.txt`, `COM¹.txt`), spaces before `.`/`:`
+/// (`CON .txt`), NTFS alternate data stream (`CON:stream`), or trailing dots/spaces (`NUL. `).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_windows_reserved_name(component: &str) -> bool {
     let trimmed = component.trim_end_matches([' ', '.']);
-    let stem = trimmed.split(['.', ':']).next().unwrap_or("");
+    let stem = trimmed
+        .split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
     matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
@@ -82,6 +87,9 @@ pub(crate) fn is_windows_reserved_name(component: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -91,6 +99,9 @@ pub(crate) fn is_windows_reserved_name(component: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
 }
 
@@ -2976,9 +2987,16 @@ mod xplat_tests {
             "AUX",
             "COM1",
             "com9",
+            "COM\u{00B9}",
+            "com\u{00B2}",
+            "COM\u{00B3}.txt",
             "LPT1",
             "lpt9",
+            "LPT\u{00B9}",
+            "lpt\u{00B2}.log",
+            "LPT\u{00B3}:ads",
             "CON.txt",
+            "CON .txt",
             "nul.tar.gz",
             "sub/CON.txt",
             r"sub\COM1.log",
@@ -2986,6 +3004,7 @@ mod xplat_tests {
             "NUL. ",
             "AUX..",
             "CON:stream",
+            "NUL :stream",
         ] {
             let err = check_windows_reserved_path(bad_path)
                 .expect_err(&format!("expected 400 for {bad_path}"));

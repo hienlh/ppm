@@ -116,16 +116,10 @@ pub(super) mod confine {
         matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
     }
 
-    /// Strips a Windows extended-length prefix (`\\?\UNC\server\share` -> `\\server\share`,
-    /// `\\?\C:\foo` -> `C:\foo`). No-op on Unix paths.
+    /// Converts recognized Windows extended-length prefixes (`\\?\UNC\...`, `\\?\C:\...`)
+    /// while preserving unrecognized namespaces (`\\?\Volume{GUID}\...`).
     pub(in crate::chat::shared_context) fn strip_windows_verbatim(raw: &str) -> String {
-        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{rest}")
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            rest.to_owned()
-        } else {
-            raw.to_owned()
-        }
+        crate::platform::strip_windows_verbatim(raw)
     }
 
     /// Case-insensitive, component-wise containment check for Windows canonical paths.

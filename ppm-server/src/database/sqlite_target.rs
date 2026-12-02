@@ -185,7 +185,12 @@ fn refusal_with_user_home(
 ) -> Option<String> {
     let full = system::resolve(file.trim()).ok()?;
     let real = real_path(&full);
-    let shown = if real == full { full.display().to_string() } else { format!("{} (really {})", full.display(), real.display()) };
+    let real_display = crate::platform::strip_windows_verbatim_path(&real);
+    let shown = if real_display == full {
+        full.display().to_string()
+    } else {
+        format!("{} (really {})", full.display(), real_display.display())
+    };
     let home_real = real_path(home);
     let backups = user_home.map(|h| h.join(".ppm-rs-backups"));
     let backups_real = backups.as_deref().map(real_path);
@@ -233,12 +238,10 @@ fn refusal_with_user_home(
 /// Where `file` really is: its own real path, or its parent's with the name kept for a file that is not there yet.
 fn real_path(full: &Path) -> PathBuf {
     if let Ok(real) = fs::canonicalize(full) {
-        return crate::platform::strip_windows_verbatim_path(&real);
+        return real;
     }
     match (
-        full.parent()
-            .and_then(|p| fs::canonicalize(p).ok())
-            .map(|p| crate::platform::strip_windows_verbatim_path(&p)),
+        full.parent().and_then(|p| fs::canonicalize(p).ok()),
         full.file_name(),
     ) {
         (Some(parent), Some(name)) => parent.join(name),

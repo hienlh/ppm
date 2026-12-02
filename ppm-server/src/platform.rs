@@ -42,18 +42,29 @@ pub(crate) enum DirEntryKind {
     Other,
 }
 
-/// Strips a Windows extended-length prefix (`\\?\UNC\server\share` -> `\\server\share`,
-/// `\\?\C:\foo` -> `C:\foo`), matching `UNC\` case-insensitively. No-op on Unix paths.
+/// Converts recognized Windows extended-length prefixes to ordinary Win32 paths:
+/// - `\\?\UNC\<server>\<share>...` (ASCII case-insensitive `UNC\`) -> `\\<server>\<share>...`
+/// - `\\?\<drive>:\...` or `\\?\<drive>:/...` (ASCII drive letter) -> `<drive>:\...` or `<drive>:/...`
+///
+/// Unrecognized namespaces (such as `\\?\Volume{GUID}\...`, `\\?\GLOBALROOT\...`, or bare `\\?\C:`)
+/// and Unix paths are preserved unchanged so absolute device/volume paths never become relative paths.
 pub(crate) fn strip_windows_verbatim(raw: &str) -> String {
-    if let Some(after) = raw.strip_prefix(r"\\?\") {
-        if after.len() >= 4 && after[..4].eq_ignore_ascii_case(r"unc\") {
-            format!(r"\\{}", &after[4..])
-        } else {
-            after.to_owned()
-        }
-    } else {
-        raw.to_owned()
+    let Some(after) = raw.strip_prefix(r"\\?\") else {
+        return raw.to_owned();
+    };
+    let bytes = after.as_bytes();
+    if bytes.len() > 4 && bytes[..4].eq_ignore_ascii_case(br"unc\") {
+        // Safe: bytes[..4] are ASCII (`unc\`), so byte index 4 is always a UTF-8 char boundary.
+        return format!(r"\\{}", &after[4..]);
     }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return after.to_owned();
+    }
+    raw.to_owned()
 }
 
 /// Strips a Windows extended-length prefix from a `Path` (e.g. from `std::fs::canonicalize`).
@@ -3717,8 +3728,26 @@ mod tests {
     #[test]
     fn windows_path_prefix_and_component_checks_block_escapes() {
         assert_eq!(strip_windows_verbatim(r"\\?\C:\repo\a.txt"), r"C:\repo\a.txt");
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\"), r"C:\");
+        // Non-ASCII character right at byte offset 3 (where naive `after[..4]` would slice inside `Đ`).
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\Đồ án\file.txt"), r"C:\Đồ án\file.txt");
+        assert_eq!(strip_windows_verbatim(r"\\?\c:\đ"), r"c:\đ");
         assert_eq!(strip_windows_verbatim(r"\\?\UNC\srv\share\a"), r"\\srv\share\a");
+        assert_eq!(strip_windows_verbatim(r"\\?\unc\srv\Đồ án"), r"\\srv\Đồ án");
+        // Unrecognized verbatim namespaces stay intact (absolute), never stripped into relative paths.
+        let vol_root = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\";
+        let vol_repo = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo";
+        assert_eq!(strip_windows_verbatim(vol_root), vol_root);
+        assert_eq!(strip_windows_verbatim(vol_repo), vol_repo);
+        assert_eq!(strip_windows_verbatim(r"\\?\GLOBALROOT\Device\HarddiskVolume1\a"), r"\\?\GLOBALROOT\Device\HarddiskVolume1\a");
+        assert_eq!(strip_windows_verbatim(r"\\?\C:"), r"\\?\C:");
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\"), r"\\?\UNC\");
+        assert_eq!(strip_windows_verbatim("/tmp/proj"), "/tmp/proj");
+
         assert!(windows_path_starts_with(r"\\?\C:\Repo\Sub\a.txt", r"c:\repo"));
+        assert!(windows_path_starts_with(r"\\?\C:\Đồ án\Sub\a.txt", r"C:\Đồ án"));
+        assert!(windows_path_starts_with(vol_repo, vol_root));
+        assert!(!windows_path_starts_with(vol_repo, r"\\srv\share"));
         assert!(!windows_path_starts_with(r"\\?\C:\Repo2\a.txt", r"C:\Repo"));
         assert!(!windows_path_starts_with(r"C:\Repo\..\Other", r"C:\Repo"));
         assert!(!windows_path_starts_with(r"\\?\UNC\srv\share\a", r"C:\srv\share"));

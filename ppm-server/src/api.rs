@@ -484,7 +484,7 @@ pub async fn repos(State(s): State<Server>, Path(name): Path<String>) -> Reply {
     db(s, move |c| {
         let path = project_path(c, &name)?;
         let root = match std::fs::canonicalize(&path) {
-            Ok(root) => crate::platform::strip_windows_verbatim_path(&root),
+            Ok(root) => root,
             Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(ok(json!({"root":path,"rootIsRepo":false,"repos":[]}))),
             Err(e)=>return Err(bad(e.to_string())),
         };

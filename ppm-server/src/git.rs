@@ -114,21 +114,15 @@ async fn repo(s: Server, name: String, params: &Params) -> Result<PathBuf, Failu
         return Ok(root);
     };
     let path = PathBuf::from(path);
-    let root = root
-        .canonicalize()
-        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
-        .unwrap_or(root);
-    let path = path
-        .canonicalize()
-        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
-        .unwrap_or(path);
-    if !path.starts_with(&root) {
+    let root = root.canonicalize().unwrap_or(root);
+    let path = path.canonicalize().unwrap_or(path);
+    if !crate::platform::path_starts_with_root(&path, &root) {
         return Err(bad("repo is outside the project"));
     }
     if !path.join(".git").exists() {
         return Err(bad("repo is not a git repository"));
     }
-    Ok(path)
+    Ok(crate::platform::strip_windows_verbatim_path(&path))
 }
 
 pub(crate) async fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
