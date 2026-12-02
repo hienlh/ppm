@@ -621,6 +621,37 @@ pub(crate) async fn select(s: &Server, rotate_from: Option<&str>) -> Result<Valu
     let a = &candidates[i].0;
     Ok(json!({"id":a["id"],"label":a["label"]}))
 }
+/// One-shot Codex account selection matching TS `pickOneShotAccount("codex")`:
+/// never advances the chat round-robin cursor and never hands back a parked/signed-out account.
+pub(crate) async fn select_one_shot(s: &Server) -> Result<Value, api::Failure> {
+    let accounts = api::db(s.clone(), |db| store::all(db, "codex")).await?;
+    let mut candidates = Vec::new();
+    for a in accounts.into_iter().filter(|a| a["status"] == "active") {
+        let id = a["id"].as_str().unwrap_or("");
+        if s.account_codex.refusal(id).is_some() {
+            continue;
+        }
+        let q = quota(&a).await.unwrap_or_default();
+        candidates.push((
+            a,
+            [q["fiveHour"].as_f64(), q["sevenDay"].as_f64()]
+                .into_iter()
+                .flatten()
+                .reduce(f64::max)
+                .unwrap_or(f64::INFINITY),
+        ));
+    }
+    if candidates.iter().any(|(_, q)| !q.is_finite() || *q < 0.95) {
+        candidates.retain(|(_, q)| !q.is_finite() || *q < 0.95);
+    }
+    let Some((a, _)) = candidates
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return Ok(Value::Null);
+    };
+    Ok(json!({"id":a["id"],"label":a["label"]}))
+}
 pub(super) async fn reset(
     State(s): State<Server>,
     Path(id): Path<String>,

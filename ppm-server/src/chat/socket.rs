@@ -816,6 +816,17 @@ impl Chats {
         json!({"phase":state["phase"],"model":preview.model,"updatedAt":if state["phase"]=="idle"{preview.ended.clone()}else{Some(jiff::Timestamp::now().to_string())},
                "lastAssistantText":preview.last,"waitingFor":if pending.is_null(){None}else if pending["tool"]=="AskUserQuestion"{Some("question")}else{Some("approval")}})
     }
+    /// A Design chat's answer to `client_message_id`, matching TS `designAnswerReply`: returns `None`
+    /// unless the last completed (non-cancelled) turn took that message and wrote non-empty text.
+    pub(crate) fn design_answer_reply(&self, project: &str, id: &str, client_message_id: &str) -> Option<Value> {
+        let handle = self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned()?;
+        let preview = handle.preview.lock().unwrap();
+        let (ids, text, at) = preview.last_full_answer.as_ref()?;
+        if !ids.iter().any(|x| x == client_message_id) || text.trim().is_empty() {
+            return None;
+        }
+        Some(json!({"replied": true, "text": text, "sentAt": at}))
+    }
     pub(crate) fn phase(&self, project:&str, id:&str)->Value{
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         let state=handle.map(|h|h.state.lock().unwrap().clone()).unwrap_or(Value::Null);
@@ -981,6 +992,13 @@ struct Preview {
     current: String,
     final_text: String,
     final_units: usize,
+    /// Client message ids that belonged to the running turn (initial + steered).
+    turn_client_ids: Vec<String>,
+    /// Final-answer text of the running turn, up to 24,000 chars (+1 sentinel) for Design replies.
+    full_answer_buf: String,
+    full_answer_chars: usize,
+    /// Snapshot of the last completed turn's answer `(clientMessageIds, text, sentAt)`.
+    last_full_answer: Option<(Vec<String>, String, String)>,
     space: bool,
     /// Who opened the running turn, as the server saw its first message (`None` between turns).
     origin: Option<crate::assistant::full_mode::TurnOrigin>,
@@ -1149,6 +1167,8 @@ impl Preview {
     fn reset_answer(&mut self) {
         self.final_text.clear();
         self.final_units = 0;
+        self.full_answer_buf.clear();
+        self.full_answer_chars = 0;
     }
     fn append(&mut self,chunk:&str) {
         for c in chunk.chars() {
@@ -1159,6 +1179,16 @@ impl Preview {
             self.final_units += c.len_utf16();
             self.final_text.push(c);
         }
+        const MAX_DESIGN_ANSWER_CHARS: usize = 24_000;
+        for c in chunk.chars() {
+            if self.full_answer_chars > MAX_DESIGN_ANSWER_CHARS {
+                break;
+            }
+            self.full_answer_chars += 1;
+            if self.full_answer_chars <= MAX_DESIGN_ANSWER_CHARS {
+                self.full_answer_buf.push(c);
+            }
+        }
         for c in chunk.chars() {
             if self.current.len()>=1204 {break}
             if c.is_whitespace() {self.space=!self.current.is_empty();continue}
@@ -1166,15 +1196,30 @@ impl Preview {
             self.current.push(c);
         }
     }
-    fn finish(&mut self) {
+    fn finish_with_answer(&mut self, record_answer: bool) {
         self.ended=Some(jiff::Timestamp::now().to_string());
         self.running_since=None;
         if !self.current.is_empty() {
             self.last=Some(bounded_line(&self.current, 300));
         }
+        if record_answer && !self.full_answer_buf.trim().is_empty() && !self.turn_client_ids.is_empty() {
+            let mut raw = std::mem::take(&mut self.full_answer_buf);
+            if self.full_answer_chars > 24_000 {
+                raw.push('…');
+            }
+            let text = neutralize_fences(&raw);
+            let at = self.ended.clone().unwrap_or_else(|| jiff::Timestamp::now().to_string());
+            self.last_full_answer = Some((std::mem::take(&mut self.turn_client_ids), text, at));
+        } else {
+            self.turn_client_ids.clear();
+        }
         self.current.clear();
         self.reset_answer();
         self.space=false;
+    }
+    #[cfg(test)]
+    fn finish(&mut self) {
+        self.finish_with_answer(true);
     }
 }
 #[cfg(test)]
@@ -1193,20 +1238,38 @@ fn lifecycle_final_text_preserves_whitespace_and_only_keeps_the_last_answer() {
     assert_eq!(preview.final_text, "😀".repeat(500));
 }
 
-fn bounded_line(value: &str, limit: usize) -> String {
-    let mut text = String::new();
-    let mut units = 0;
-    for c in value.chars() {
-        if units + c.len_utf16() > limit {
-            while units >= limit {
-                units -= text.pop().unwrap().len_utf16()
-            }
-            text.push('…');
-            break;
-        }
-        text.push(c);
-        units += c.len_utf16();
-    }
+#[cfg(test)]
+#[test]
+fn preview_records_design_full_answer_only_for_completed_non_empty_turns() {
+    let mut preview = Preview::default();
+    preview.turn_client_ids = vec!["msg-1".into()];
+    preview.append("Working...");
+    preview.reset_answer();
+    preview.append("Built hero ```html\n<main/>\n```");
+    preview.finish_with_answer(true);
+    let (ids, text, at) = preview.last_full_answer.as_ref().expect("recorded");
+    assert_eq!(ids, &vec!["msg-1".to_string()]);
+    assert!(!text.contains("```"), "triple backticks must be neutralized: {text}");
+    assert!(!at.is_empty());
+
+    // Cancelled turn does not overwrite last_full_answer with a partial reply.
+    preview.turn_client_ids = vec!["msg-2".into()];
+    preview.append("Partial cancelled text");
+    preview.finish_with_answer(false);
+    let (ids2, _, _) = preview.last_full_answer.as_ref().unwrap();
+    assert_eq!(ids2, &vec!["msg-1".to_string()]);
+
+    // Truncates above 24,000 chars with ellipsis.
+    preview.turn_client_ids = vec!["msg-3".into()];
+    preview.append(&"a".repeat(24_050));
+    preview.finish_with_answer(true);
+    let (ids3, text3, _) = preview.last_full_answer.as_ref().unwrap();
+    assert_eq!(ids3, &vec!["msg-3".to_string()]);
+    assert_eq!(text3.chars().count(), 24_001);
+    assert!(text3.ends_with('…'));
+}
+
+fn neutralize_fences(text: &str) -> String {
     let mut quoted = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1225,6 +1288,23 @@ fn bounded_line(value: &str, limit: usize) -> String {
         }
     }
     quoted
+}
+
+fn bounded_line(value: &str, limit: usize) -> String {
+    let mut text = String::new();
+    let mut units = 0;
+    for c in value.chars() {
+        if units + c.len_utf16() > limit {
+            while units >= limit {
+                units -= text.pop().unwrap().len_utf16()
+            }
+            text.push('…');
+            break;
+        }
+        text.push(c);
+        units += c.len_utf16();
+    }
+    neutralize_fences(&text)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Provider {
@@ -1326,7 +1406,7 @@ async fn open_with_grant_scope(s:Server,project:String,session:String,requested:
     let scope=crate::tab_tools::GrantScope::begin();
     #[cfg(test)]
     let watched=session.clone();
-    let handle=open_session(s,project,session,requested,false).await?;
+    let handle=open_session(s,project,session,requested,OpenPolicy::Any).await?;
     #[cfg(test)]
     {
         let gap=HANDOVER_GAP.lock().unwrap().clone();
@@ -1337,7 +1417,7 @@ async fn open_with_grant_scope(s:Server,project:String,session:String,requested:
 #[cfg(test)]
 static HANDOVER_GAP:std::sync::Mutex<Option<(String,Arc<tokio::sync::Notify>,Arc<tokio::sync::Notify>)>>=std::sync::Mutex::new(None);
 pub(super) async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
-    open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },false).await
+    open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },OpenPolicy::Any).await
 }
 
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
@@ -1714,27 +1794,33 @@ impl Chats {
 pub(crate) fn transcript_exists(path: &str, id: &str) -> bool {
     super::history::transcript_path(path, id).ok().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenPolicy {
+    Any,
+    ExistingProject { allow_design: bool },
+}
+
 /// Opens (or finds) an existing ordinary chat for scheduled delivery.
 pub(crate) async fn open_for_delivery(s: Server, project: String, session: String) -> Result<DeliveryChat, api::Failure> {
-    open_session(s, project, session, Provider::Claude, true).await.map(DeliveryChat)
+    open_session(s, project, session, Provider::Claude, OpenPolicy::ExistingProject { allow_design: false }).await.map(DeliveryChat)
 }
 
 /// Opens (or finds) an existing ordinary chat for server delivery using its declared provider.
 pub(crate) async fn open_for_delivery_provider(s: Server, project: String, session: String, provider_id: &str) -> Result<DeliveryChat, api::Failure> {
-    open_session(s, project, session, Provider::from_param(Some(provider_id)), true).await.map(DeliveryChat)
+    open_session(s, project, session, Provider::from_param(Some(provider_id)), OpenPolicy::ExistingProject { allow_design: false }).await.map(DeliveryChat)
 }
 
 pub(crate) async fn open_assistant(s:Server, session:String, codex:bool)->Result<DeliveryChat,api::Failure>{
-    open_session(s,"__assistant__".into(),session,if codex { Provider::Codex } else { Provider::Claude },false).await.map(DeliveryChat)
+    open_session(s,"__assistant__".into(),session,if codex { Provider::Codex } else { Provider::Claude },OpenPolicy::Any).await.map(DeliveryChat)
 }
 
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
-    let handle=open_session(s,project,session,Provider::Claude,true).await?;
+    let handle=open_session(s,project,session,Provider::Claude,OpenPolicy::ExistingProject { allow_design: false }).await?;
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"priority":"later","_systemTurn":true})).map_err(|e|api::bad(e.to_string()))
 }
 
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
-    let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,true).await?;
+    let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,OpenPolicy::ExistingProject { allow_design: true }).await?;
     s.collab_unread.add(sender,&id,delivery);
     let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"priority":"next","_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()));
     if result.is_err(){s.collab_unread.taken(delivery)} else {
@@ -1743,7 +1829,7 @@ pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&s
     }
     result
 }
-async fn open_session(s:Server,project:String,session:String,requested:Provider,ordinary_existing:bool)->Result<Handle,api::Failure>{
+async fn open_session(s:Server,project:String,session:String,requested:Provider,policy:OpenPolicy)->Result<Handle,api::Failure>{
     let delete_scope = s.chats.begin_scope();
     let raw_session = session.clone();
     let project_name=project.clone();
@@ -1783,8 +1869,12 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
             "SELECT coalesce(project,'__assistant__'),title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
         ).optional()?;
-        if ordinary_existing && (row.is_none() || project=="__assistant__" || db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&session],|r|r.get::<_,bool>(0))?){
-            return Err(api::bad("No ordinary project chat for this task"));
+        if let OpenPolicy::ExistingProject { allow_design } = policy {
+            let blocked_design = !allow_design
+                && db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)", [&session], |r| r.get::<_, bool>(0))?;
+            if row.is_none() || project == "__assistant__" || blocked_design {
+                return Err(api::bad("No ordinary project chat for this task"));
+            }
         }
         if row.as_ref().is_some_and(|(owner,_)|owner!=&project){
             return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));
@@ -2346,7 +2436,8 @@ impl Turn {
                     notify_on_done,
                 );
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
-                self.preview.lock().unwrap().finish();
+                let cancelled = self.cancel_origin.is_some() || event["resultSubtype"] == "interrupted";
+                self.preview.lock().unwrap().finish_with_answer(!cancelled);
                 s["phase"] = json!("idle");
                 if !self.held_cards.iter().any(|id|s["pendingApproval"]["requestId"]==id.as_str()) {
                     self.cards.lock().unwrap().clear_all(&mut s,&self.events,"turn_ended",false);
@@ -3447,15 +3538,16 @@ async fn run(
             }
             turn.cancel_origin=None;
             turn.last_error=None;
+            let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
             {
                 let mut preview=turn.preview.lock().unwrap();
                 preview.origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
                 preview.is_extension=msg["_extension"].is_string();
                 preview.notify_on_done=msg["_notifyOnDone"]==true;
                 preview.next_origin=None;
+                preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
                 preview.reset_answer();
             }
-            let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
             turn.server.collab_unread.taken(&delivery);
             let owner=msg["_extension"].as_str().map(str::to_owned);
             let budget=msg["timeoutMs"].as_u64().unwrap_or(1_800_000);

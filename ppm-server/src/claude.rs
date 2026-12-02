@@ -176,7 +176,13 @@ pub async fn extension_completion(
 ) -> io::Result<Value> {
     one_shot_completion(cli, cwd, login, request)
         .await
-        .map_err(|(msg, _)| io::Error::other(msg))
+        .map_err(|(msg, _)| {
+            if msg == "Claude took too long to answer" {
+                io::Error::new(io::ErrorKind::TimedOut, msg)
+            } else {
+                io::Error::other(msg)
+            }
+        })
 }
 
 pub(crate) async fn one_shot_completion(
@@ -194,10 +200,12 @@ pub(crate) async fn one_shot_completion(
     let prompt = required("prompt")?;
     let system = required("system")?;
     let web = request["webSearch"] == true;
+    let effort = request["effort"].as_str().filter(|e| !e.is_empty());
     let schema = request.get("jsonSchema").map(ToString::to_string);
     let tools = if web { "WebSearch" } else { "" };
     let turns = if web { "12" } else if schema.is_some() { "3" } else { "1" };
     let mut args = vec!["--model",model,"--tools",tools,"--strict-mcp-config","--setting-sources","","--no-session-persistence","--max-turns",turns,"--system-prompt",system];
+    if let Some(effort) = effort { args.extend(["--effort",effort]); }
     if web { args.extend(["--allowedTools","WebSearch"]); }
     if let Some(schema) = &schema { args.extend(["--json-schema",schema]); }
     let deadline = std::time::Duration::from_millis(
@@ -233,8 +241,9 @@ pub(crate) async fn one_shot_completion(
                     let usage = &frame["usage"];
                     let input: u64 = ["input_tokens","cache_creation_input_tokens","cache_read_input_tokens"]
                         .iter().filter_map(|key| usage[*key].as_u64()).sum();
+                    let cost_usd = frame["total_cost_usd"].as_f64().unwrap_or(0.0);
                     let mut result = json!({"text":frame["result"].as_str().unwrap_or(""),"model":model,
-                        "provider":"claude","inputTokens":input,"outputTokens":usage["output_tokens"].as_u64().unwrap_or(0)});
+                        "provider":"claude","inputTokens":input,"outputTokens":usage["output_tokens"].as_u64().unwrap_or(0),"costUsd":cost_usd});
                     if let Some(value) = frame.get("structured_output") { result["json"] = value.clone(); }
                     conn.finish().await.map_err(|e| (e.to_string(), None))?;
                     return Ok(result);
