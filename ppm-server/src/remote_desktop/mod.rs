@@ -933,6 +933,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn write_fake_gst(dir: &std::path::Path, argv_log: &std::path::Path) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-gst-launch.sh");
@@ -1083,6 +1084,7 @@ mod tests {
         assert!((backend::mode_refresh(148_500_000, 2200, 1125, 0) - 60.0).abs() < 0.1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn disposable_backend_exercises_wayland_capture_input_privacy_and_resolution_transitions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1268,6 +1270,7 @@ mod tests {
         assert!(final_evs.contains(&BackendEvent::PortalStop { node_id: 78 }));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn capabilities_reflect_backend_wayland_and_x11_implementations() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1328,6 +1331,7 @@ mod tests {
         assert_eq!(caps_x11["displays"].as_array().unwrap().len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn portal_restore_token_writes_and_replaces_atomically_with_0600() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

@@ -3,6 +3,7 @@
 //! `mediamtx-paths.ts`, `mediamtx-config.ts`, `mediamtx-process.ts`,
 //! `mediamtx-install.service.ts`, `remote-desktop-whep-registry.ts`).
 use super::host::{node_arch, node_platform};
+use crate::storage::platform_win;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
@@ -12,7 +13,6 @@ use std::{
     collections::HashMap,
     fs,
     net::{Ipv4Addr, SocketAddrV4, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -428,8 +428,12 @@ pub async fn start_relay(
         fs::create_dir_all(parent).map_err(|e| format!("failed to create relay run dir: {e}"))?;
     }
     let yaml = build_mediamtx_config(rtsp_port, whep_port, ice_udp_port, &path_name);
-    fs::write(&config_path, yaml).map_err(|e| format!("failed to write relay config: {e}"))?;
-    let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
+    {
+        use std::io::Write;
+        platform_win::open_private_create_new(&config_path)
+            .and_then(|mut f| f.write_all(yaml.as_bytes()))
+            .map_err(|e| format!("failed to write relay config: {e}"))?;
+    }
 
     let mut child = Command::new(&binary)
         .arg(&config_path)
@@ -775,7 +779,7 @@ async fn run_install_mediamtx(
             mediamtx_binary_name()
         ));
     }
-    let _ = fs::set_permissions(&binary, fs::Permissions::from_mode(0o755));
+    let _ = platform_win::set_executable(&binary);
     // Never keep the archive's shipped mediamtx.yml
     let _ = fs::remove_file(bin_dir.join("mediamtx.yml"));
 

@@ -2,13 +2,13 @@
 //! (`account-crypto.ts`: AES-256-GCM, `iv:tag:ciphertext` in hex, the key as 64 hex digits in
 //! `<home>/account.key`), and the masker that hides them in anything a script prints
 //! (`secret-mask.ts`).
+use crate::storage::platform_win;
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{Mutex, OnceLock},
 };
@@ -33,7 +33,7 @@ fn key(home: &Path) -> Result<[u8; 32], String> {
     }
     let mut key = [0u8; 32];
     SystemRandom::new().fill(&mut key).map_err(|_| "no randomness")?;
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;
+    let mut file = platform_win::open_private_create_new(&path).map_err(|e| e.to_string())?;
     file.write_all(hex(&key).as_bytes()).map_err(|e| e.to_string())?;
     Ok(key)
 }

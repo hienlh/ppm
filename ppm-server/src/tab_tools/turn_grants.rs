@@ -253,11 +253,11 @@ fn record_after(db: &Connection, home: &Path, caller: &str, refs: &[TurnRef], sc
 }
 
 fn write_atomically(home: &Path, owner: &str, body: &str) -> std::io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::io::Write;
     std::fs::create_dir_all(dir(home))?;
     let path = file(home, owner);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), jiff::Timestamp::now().as_nanosecond()));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::storage::platform_win::open_private_create_new(&tmp)?;
     let written = f.write_all(body.as_bytes()).and_then(|()| f.flush());
     drop(f);
     match written.and_then(|()| std::fs::rename(&tmp, &path)) {
@@ -472,8 +472,11 @@ mod tests {
         assert!(find(&c, &h, "chat-aaaaaaaa", None, "sess-bbbbbbbb", "turn-0002").is_none(), "another turn of the same session is not granted");
         assert!(find(&c, &h, "chat-aaaaaaaa", None, "sess-cccccccc", "turn-0001").is_none());
         assert!(find(&c, &h, "chat-dddddddd", None, "sess-bbbbbbbb", "turn-0001").is_none(), "another chat holds nothing");
-        let mode = std::fs::metadata(file(&h, "chat-aaaaaaaa")).unwrap().permissions();
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(file(&h, "chat-aaaaaaaa")).unwrap().permissions();
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        }
     }
 
     #[test]
