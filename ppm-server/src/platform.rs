@@ -1,0 +1,1702 @@
+//! Cross-platform OS primitives (filesystem descriptors, no-follow opens, directory-relative ops,
+//! file identity/hardlink counts, and owner-private directory/file creation).
+//!
+//! Platform behavior:
+//! - **Linux**: `/proc/self/fd` descriptor paths, `rustix::fs::{openat, mkdirat, unlinkat, renameat, statat, Dir}`.
+//! - **macOS**: `fcntl(F_GETPATH)` (`rustix::fs::getpath`) for descriptor paths, `rustix::fs::{openat, mkdirat, unlinkat, renameat, statat, Dir}`.
+//! - **Other Unix**: `rustix::fs::{openat, mkdirat, unlinkat, renameat, statat, Dir}` (descriptor path lookup returns `Unsupported`).
+//! - **Windows**: directory-handle-relative `NtCreateFile` (`OBJECT_ATTRIBUTES.RootDirectory`) and
+//!   `NtSetInformationFile` (`FileDispositionInformationEx`/`FileRenameInformationEx` with `RootDirectory`),
+//!   `GetFileInformationByHandleEx(FileFullDirectory[Restart]Info)` for handle-relative enumeration,
+//!   `FILE_OPEN_REPARSE_POINT` + `FILE_ATTRIBUTE_REPARSE_POINT` refusal for no-follow opens,
+//!   `GetFinalPathNameByHandleW` for descriptor paths, `GetFileInformationByHandle` for
+//!   `(volume_serial, file_index)` and `nlink`, and protected owner-only SDDL security descriptors
+//!   passed directly in `OBJECT_ATTRIBUTES.SecurityDescriptor` for private (`0700`/`0600`) creates.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+};
+
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+
+/// Entry kind returned by handle-relative directory inspection/enumeration without following symlinks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirEntryKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+/// Strips a Windows extended-length prefix (`\\?\UNC\server\share` -> `\\server\share`,
+/// `\\?\C:\foo` -> `C:\foo`). No-op on Unix paths.
+pub(crate) fn strip_windows_verbatim(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Case-insensitive, component-wise containment check for Windows paths.
+/// Rejects prefix collisions (`C:\proj` vs `C:\proj2`), `..` segments, and UNC/drive cross-matches.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_path_starts_with(real: &str, root: &str) -> bool {
+    let norm = |s: &str| -> Option<Vec<String>> {
+        let stripped = strip_windows_verbatim(s);
+        let trimmed = stripped.trim_end_matches(['\\', '/']);
+        let parts: Vec<String> = trimmed
+            .split(['\\', '/'])
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        if parts.is_empty() || parts.iter().any(|p| p == "..") {
+            return None;
+        }
+        let is_unc = stripped.starts_with(r"\\");
+        let mut keyed = Vec::with_capacity(parts.len() + 1);
+        keyed.push(if is_unc { r"\\unc".into() } else { "local".into() });
+        keyed.extend(parts);
+        Some(keyed)
+    };
+    let (Some(r), Some(b)) = (norm(real), norm(root)) else {
+        return false;
+    };
+    r.len() >= b.len() && r[..b.len()] == b[..]
+}
+
+/// Checks whether `path` is equal to or strictly beneath `root`.
+pub(crate) fn path_starts_with_root(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_path_starts_with(&path.to_string_lossy(), &root.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
+/// Validates a single plain directory/file entry name (no separators, no `.` or `..`, no NUL).
+pub(crate) fn is_single_normal_component(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Returns the user's home directory (`HOME`, falling back to `USERPROFILE` on Windows).
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })
+        .map(PathBuf::from)
+}
+
+/// Returns true if metadata describes a symlink or (on Windows) any reparse point (junction/mount).
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns true when an I/O error indicates a symlink loop/reparse refusal or non-directory component.
+pub(crate) fn is_eloop_or_notdir(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+            || err.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory
+        )
+    }
+}
+
+/// Resolves the canonical filesystem path of an already-opened file or directory handle.
+pub(crate) fn fd_real_path(file: &File) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let real = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        if real.to_string_lossy().ends_with(" (deleted)") {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "descriptor unlinked"));
+        }
+        Ok(real)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() == 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "descriptor unlinked"));
+        }
+        let cstr = rustix::fs::getpath(file).map_err(io::Error::from)?;
+        Ok(PathBuf::from(OsString::from_vec(cstr.into_bytes())))
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let _ = file;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fd_real_path unsupported on this Unix target",
+        ))
+    }
+    #[cfg(windows)]
+    {
+        windows_final_path_from_handle(file)
+    }
+}
+
+/// Returns a filesystem path suitable for operating on/beneath an already-opened handle:
+/// `/proc/self/fd/{fd}` on Linux (stays pinned to the open descriptor across renames),
+/// `fcntl(F_GETPATH)` on macOS, and `GetFinalPathNameByHandleW` on Windows.
+pub(crate) fn fd_access_path(file: &File) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        Ok(PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fd_real_path(file)
+    }
+}
+
+/// Opens an existing directory handle for read-only inspection or relative operations.
+pub(crate) fn open_dir_readonly(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Ok(File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        if !dir.metadata()?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a directory"));
+        }
+        Ok(dir)
+    }
+}
+
+/// Opens an existing directory without following a symlink or Windows reparse point at the final component.
+pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Ok(File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let dir = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = dir.metadata()?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory is a reparse point",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a directory"));
+        }
+        Ok(dir)
+    }
+}
+
+/// Opens an existing regular file for reading without following symlinks/reparse points and without blocking on FIFOs.
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let f = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = f.metadata()?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file is a reparse point",
+            ));
+        }
+        Ok(f)
+    }
+}
+
+/// Opens a file with non-blocking semantics on Unix (`O_NONBLOCK`) to avoid hanging on FIFOs.
+pub(crate) fn open_nonblock(path: &Path, read: bool, write: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(read).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    opts.open(path)
+}
+
+/// Inspects a direct child entry beneath `parent` without following symlinks/reparse points.
+pub(crate) fn entry_kind_at(parent: &File, name: &str) -> io::Result<DirEntryKind> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid entry name"));
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, RawMode};
+        let st = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)?;
+        Ok(match FileType::from_raw_mode(st.st_mode as RawMode) {
+            FileType::Directory => DirEntryKind::Dir,
+            FileType::RegularFile => DirEntryKind::File,
+            FileType::Symlink => DirEntryKind::Symlink,
+            _ => DirEntryKind::Other,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let f = windows_nt_create_relative(
+            parent,
+            name,
+            NT_FILE_READ_ATTRIBUTES | NT_SYNCHRONIZE,
+            0,
+            NT_FILE_OPEN,
+            NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null_mut(),
+        )?;
+        let attrs = windows_file_info(&f)?.dw_file_attributes;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            Ok(DirEntryKind::Symlink)
+        } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            Ok(DirEntryKind::Dir)
+        } else {
+            Ok(DirEntryKind::File)
+        }
+    }
+}
+
+/// Opens a direct child directory beneath `parent` without following symlinks/reparse points.
+/// Always operates relative to `parent`'s kernel directory handle (never resolves parent path).
+pub(crate) fn openat_dir_nofollow(parent: &File, name: &str) -> io::Result<File> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid directory name"));
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Ok(File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        let dir = windows_nt_create_relative(
+            parent,
+            name,
+            NT_FILE_LIST_DIRECTORY
+                | NT_FILE_TRAVERSE
+                | NT_FILE_READ_ATTRIBUTES
+                | NT_READ_CONTROL
+                | NT_SYNCHRONIZE,
+            FILE_ATTRIBUTE_NORMAL,
+            NT_FILE_OPEN,
+            NT_FILE_DIRECTORY_FILE | NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null_mut(),
+        )?;
+        let attrs = windows_file_info(&dir)?.dw_file_attributes;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory is a reparse point",
+            ));
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a directory"));
+        }
+        Ok(dir)
+    }
+}
+
+/// Opens a direct child regular file beneath `parent` without following symlinks/reparse points.
+/// Always operates relative to `parent`'s kernel directory handle (never resolves parent path).
+pub(crate) fn openat_file_nofollow(parent: &File, name: &str) -> io::Result<File> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"));
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Ok(File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        let file = windows_nt_create_relative(
+            parent,
+            name,
+            NT_FILE_READ_DATA
+                | NT_FILE_READ_ATTRIBUTES
+                | NT_FILE_READ_EA
+                | NT_READ_CONTROL
+                | NT_SYNCHRONIZE,
+            FILE_ATTRIBUTE_NORMAL,
+            NT_FILE_OPEN,
+            NT_FILE_NON_DIRECTORY_FILE
+                | NT_FILE_OPEN_REPARSE_POINT
+                | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null_mut(),
+        )?;
+        let attrs = windows_file_info(&file)?.dw_file_attributes;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file is a reparse point",
+            ));
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(io::Error::new(io::ErrorKind::IsADirectory, "is a directory"));
+        }
+        Ok(file)
+    }
+}
+
+/// Creates a direct child directory beneath `parent` with the given Unix mode (or a protected
+/// owner-only DACL on Windows when group/other bits are 0, e.g. `0o700`).
+/// Always operates relative to `parent`'s kernel directory handle (never resolves parent path).
+pub(crate) fn mkdirat_mode(parent: &File, name: &str, unix_mode: u32) -> io::Result<()> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid directory name"));
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, RawMode};
+        rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(unix_mode as RawMode))
+            .map_err(io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        let sd = if (unix_mode & 0o077) == 0 {
+            Some(windows_private_security_descriptor(true)?)
+        } else {
+            None
+        };
+        let sd_ptr = sd.as_ref().map_or(std::ptr::null_mut(), |g| g.0);
+        let dir = windows_nt_create_relative(
+            parent,
+            name,
+            NT_FILE_LIST_DIRECTORY | NT_FILE_TRAVERSE | NT_SYNCHRONIZE,
+            FILE_ATTRIBUTE_DIRECTORY,
+            NT_FILE_CREATE,
+            NT_FILE_DIRECTORY_FILE | NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            sd_ptr,
+        )?;
+        drop(dir);
+        Ok(())
+    }
+}
+
+/// Atomically creates a new file beneath `parent` (`O_CREAT | O_EXCL`), failing with `AlreadyExists` if present.
+/// Always operates relative to `parent`'s kernel directory handle (never resolves parent path), and sets a
+/// protected owner-only DACL at creation time on Windows when group/other bits are 0 (e.g. `0o600`).
+pub(crate) fn create_new_file_at(parent: &File, name: &str, unix_mode: u32) -> io::Result<File> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"));
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, RawMode};
+        let fd = rustix::fs::openat(
+            parent,
+            name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(unix_mode as RawMode),
+        )
+        .map_err(io::Error::from)?;
+        Ok(File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        let sd = if (unix_mode & 0o077) == 0 {
+            Some(windows_private_security_descriptor(false)?)
+        } else {
+            None
+        };
+        let sd_ptr = sd.as_ref().map_or(std::ptr::null_mut(), |g| g.0);
+        windows_nt_create_relative(
+            parent,
+            name,
+            NT_FILE_WRITE_DATA
+                | NT_FILE_APPEND_DATA
+                | NT_FILE_WRITE_ATTRIBUTES
+                | NT_FILE_WRITE_EA
+                | NT_FILE_READ_ATTRIBUTES
+                | NT_READ_CONTROL
+                | NT_SYNCHRONIZE,
+            FILE_ATTRIBUTE_NORMAL,
+            NT_FILE_CREATE,
+            NT_FILE_NON_DIRECTORY_FILE
+                | NT_FILE_OPEN_REPARSE_POINT
+                | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            sd_ptr,
+        )
+    }
+}
+
+/// Removes a direct child file or symlink/reparse point beneath `parent`.
+/// Always operates relative to `parent`'s kernel directory handle (never resolves parent path).
+pub(crate) fn unlinkat_file(parent: &File, name: &str) -> io::Result<()> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"));
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::empty()).map_err(io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        let entry = windows_nt_create_relative(
+            parent,
+            name,
+            NT_DELETE | NT_FILE_READ_ATTRIBUTES | NT_SYNCHRONIZE,
+            0,
+            NT_FILE_OPEN,
+            NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null_mut(),
+        )?;
+        let attrs = windows_file_info(&entry)?.dw_file_attributes;
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "refusing to unlink directory as file",
+            ));
+        }
+        windows_delete_open_handle(&entry)
+    }
+}
+
+/// Removes an empty direct child directory beneath `parent` (refuses symlinks/reparse points).
+/// Always operates relative to `parent`'s kernel directory handle (never resolves parent path).
+pub(crate) fn unlinkat_dir(parent: &File, name: &str) -> io::Result<()> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid directory name"));
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR).map_err(io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        let entry = windows_nt_create_relative(
+            parent,
+            name,
+            NT_DELETE | NT_FILE_READ_ATTRIBUTES | NT_SYNCHRONIZE,
+            0,
+            NT_FILE_OPEN,
+            NT_FILE_DIRECTORY_FILE | NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null_mut(),
+        )?;
+        let attrs = windows_file_info(&entry)?.dw_file_attributes;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "refusing to remove reparse point as directory",
+            ));
+        }
+        windows_delete_open_handle(&entry)
+    }
+}
+
+/// Lists direct child entries of an opened directory handle with symlink-safe kinds.
+/// Always operates directly on `dir`'s kernel handle (never resolves `dir`'s path).
+pub(crate) fn read_dir_entries_at(dir: &File) -> io::Result<Vec<(String, DirEntryKind)>> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Dir, FileType, RawMode};
+        let mut iter = Dir::read_from(dir).map_err(io::Error::from)?;
+        let mut out = Vec::new();
+        while let Some(res) = iter.read() {
+            let entry = res.map_err(io::Error::from)?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            let mut ft = entry.file_type();
+            if ft == FileType::Unknown {
+                if let Ok(st) = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    ft = FileType::from_raw_mode(st.st_mode as RawMode);
+                }
+            }
+            let kind = match ft {
+                FileType::Directory => DirEntryKind::Dir,
+                FileType::RegularFile => DirEntryKind::File,
+                FileType::Symlink => DirEntryKind::Symlink,
+                _ => DirEntryKind::Other,
+            };
+            out.push((name.to_owned(), kind));
+        }
+        Ok(out)
+    }
+    #[cfg(windows)]
+    {
+        windows_read_dir_entries_handle(dir)
+    }
+}
+
+/// Lists direct child subdirectory names of an opened directory handle, skipping symlinks/reparse points.
+pub(crate) fn read_dir_names_of_dirs(dir: &File) -> io::Result<Vec<String>> {
+    Ok(read_dir_entries_at(dir)?
+        .into_iter()
+        .filter_map(|(name, kind)| (kind == DirEntryKind::Dir).then_some(name))
+        .collect())
+}
+
+/// Atomically writes `bytes` to a sibling temp file inside `parent` and renames it over `name`,
+/// strictly relative to `parent`'s kernel handle on Linux, macOS, and Windows.
+///
+/// - When `preserve_existing_mode` is true, `name` must already exist as a non-symlink file and its
+///   permissions are copied to the replacement file before rename.
+/// - Otherwise `unix_mode` (default `0o644`) is applied (owner-only DACL on Windows when `(m & 0o077) == 0`).
+pub(crate) fn atomic_replace_file_at(
+    parent: &File,
+    name: &str,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+    preserve_existing_mode: bool,
+) -> io::Result<()> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"));
+    }
+    let preserved = if preserve_existing_mode {
+        let existing = openat_file_nofollow(parent, name)?;
+        let meta = existing.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Some(meta.permissions())
+    } else {
+        None
+    };
+    let create_mode = unix_mode.unwrap_or(0o644);
+    let tmp_name = format!(".ppm-tmp-{}", uuid::Uuid::new_v4().simple());
+
+    #[cfg(unix)]
+    {
+        let mut tmp = create_new_file_at(parent, &tmp_name, create_mode)?;
+        let res = (|| -> io::Result<()> {
+            if let Some(perms) = preserved {
+                tmp.set_permissions(perms)?;
+            } else if let Some(mode) = unix_mode {
+                set_file_mode(&tmp, mode)?;
+            }
+            tmp.write_all(bytes)?;
+            drop(tmp);
+            rustix::fs::renameat(parent, &tmp_name, parent, name).map_err(io::Error::from)
+        })();
+        if res.is_err() {
+            let _ = unlinkat_file(parent, &tmp_name);
+        }
+        res
+    }
+    #[cfg(windows)]
+    {
+        let sd = if (create_mode & 0o077) == 0 {
+            Some(windows_private_security_descriptor(false)?)
+        } else {
+            None
+        };
+        let sd_ptr = sd.as_ref().map_or(std::ptr::null_mut(), |g| g.0);
+        let mut tmp = windows_nt_create_relative(
+            parent,
+            &tmp_name,
+            NT_FILE_WRITE_DATA
+                | NT_FILE_APPEND_DATA
+                | NT_FILE_WRITE_ATTRIBUTES
+                | NT_FILE_WRITE_EA
+                | NT_FILE_READ_ATTRIBUTES
+                | NT_DELETE
+                | NT_READ_CONTROL
+                | NT_SYNCHRONIZE,
+            FILE_ATTRIBUTE_NORMAL,
+            NT_FILE_CREATE,
+            NT_FILE_NON_DIRECTORY_FILE
+                | NT_FILE_OPEN_REPARSE_POINT
+                | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            sd_ptr,
+        )?;
+        let res = (|| -> io::Result<()> {
+            tmp.write_all(bytes)?;
+            if let Some(perms) = preserved {
+                tmp.set_permissions(perms)?;
+            } else if let Some(mode) = unix_mode {
+                set_file_mode(&tmp, mode)?;
+            }
+            windows_rename_relative(&tmp, parent, name)
+        })();
+        if res.is_err() {
+            let _ = windows_delete_open_handle(&tmp);
+        }
+        res
+    }
+}
+
+/// Recursively removes a directory beneath `parent` strictly relative to directory handles,
+/// unlinking symlinks/reparse points without ever traversing into them.
+pub(crate) fn remove_dir_all_at(parent: &File, name: &str) -> io::Result<()> {
+    let sub = openat_dir_nofollow(parent, name)?;
+    for (child, kind) in read_dir_entries_at(&sub)? {
+        if kind == DirEntryKind::Dir {
+            remove_dir_all_at(&sub, &child)?;
+        } else {
+            unlinkat_file(&sub, &child)?;
+        }
+    }
+    drop(sub);
+    unlinkat_dir(parent, name)
+}
+
+/// Reads the target of a direct child symlink beneath `parent`.
+pub(crate) fn read_link_at(parent: &File, name: &str) -> io::Result<PathBuf> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid symlink name"));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let cstr = rustix::fs::readlinkat(parent, name, Vec::new()).map_err(io::Error::from)?;
+        Ok(PathBuf::from(OsString::from_vec(cstr.into_bytes())))
+    }
+    #[cfg(windows)]
+    {
+        let dir = fd_access_path(parent)?;
+        fs::read_link(dir.join(name))
+    }
+}
+
+/// Atomically replaces `name` beneath `parent` with a symbolic link pointing to `target`.
+pub(crate) fn replace_symlink_at(parent: &File, name: &str, target: &str) -> io::Result<()> {
+    if !is_single_normal_component(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid symlink name"));
+    }
+    let tmp_name = format!(".ppm-lnk-{}", uuid::Uuid::new_v4().simple());
+    #[cfg(unix)]
+    {
+        rustix::fs::symlinkat(target, parent, &tmp_name).map_err(io::Error::from)?;
+        if let Err(e) = rustix::fs::renameat(parent, &tmp_name, parent, name).map_err(io::Error::from) {
+            let _ = unlinkat_file(parent, &tmp_name);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let dir = fd_access_path(parent)?;
+        let tmp = dir.join(&tmp_name);
+        create_symlink(target, &tmp)?;
+        if let Err(e) = fs::rename(&tmp, dir.join(name)) {
+            let _ = fs::remove_file(&tmp).or_else(|_| fs::remove_dir(&tmp));
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// Returns the hardlink count (`nlink`) of an opened file handle.
+pub(crate) fn file_nlink(file: &File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows_file_info(file)?.n_number_of_links as u64)
+    }
+}
+
+/// Returns a stable `(device_or_volume, inode_or_file_index)` identity pair for an opened file handle.
+pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let info = windows_file_info(file)?;
+        let index = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
+        Ok((info.dw_volume_serial_number as u64, index))
+    }
+}
+
+/// Reads the `(device, inode)` identity of a regular file at `path` without following symlinks/reparse points.
+pub(crate) fn path_identity_nofollow(path: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(path)?;
+        if m.file_type().is_symlink() || !m.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let f = open_regular_nofollow(path)?;
+        if !f.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        file_identity(&f)
+    }
+}
+
+/// Returns Unix-style permission bits (`0o777`) for git discard snapshots.
+pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
+}
+
+/// Applies Unix-style permission bits (`0o777`) to an opened file (on Windows, toggles readonly).
+pub(crate) fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = file.metadata()?.permissions();
+        perms.set_readonly((mode & 0o222) == 0);
+        file.set_permissions(perms)
+    }
+}
+
+/// Creates a symbolic link at `link` pointing to `target` (used on Windows by `replace_symlink_at`).
+#[cfg(windows)]
+pub(crate) fn create_symlink(target: &str, link: &Path) -> io::Result<()> {
+    let resolved = link
+        .parent()
+        .map(|p| p.join(target))
+        .unwrap_or_else(|| PathBuf::from(target));
+    if fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+// ---- Windows Win32 / NT FFI helpers ----
+
+#[cfg(windows)]
+const NT_FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+#[cfg(windows)]
+const NT_FILE_READ_DATA: u32 = 0x0000_0001;
+#[cfg(windows)]
+const NT_FILE_WRITE_DATA: u32 = 0x0000_0002;
+#[cfg(windows)]
+const NT_FILE_APPEND_DATA: u32 = 0x0000_0004;
+#[cfg(windows)]
+const NT_FILE_READ_EA: u32 = 0x0000_0008;
+#[cfg(windows)]
+const NT_FILE_WRITE_EA: u32 = 0x0000_0010;
+#[cfg(windows)]
+const NT_FILE_TRAVERSE: u32 = 0x0000_0020;
+#[cfg(windows)]
+const NT_FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+#[cfg(windows)]
+const NT_FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+#[cfg(windows)]
+const NT_DELETE: u32 = 0x0001_0000;
+#[cfg(windows)]
+const NT_READ_CONTROL: u32 = 0x0002_0000;
+#[cfg(windows)]
+const NT_SYNCHRONIZE: u32 = 0x0010_0000;
+
+#[cfg(windows)]
+const NT_FILE_OPEN: u32 = 1;
+#[cfg(windows)]
+const NT_FILE_CREATE: u32 = 2;
+
+#[cfg(windows)]
+const NT_FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+#[cfg(windows)]
+const NT_FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+#[cfg(windows)]
+const NT_FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+#[cfg(windows)]
+const NT_FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const NT_OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+
+#[cfg(windows)]
+const NT_FILE_RENAME_INFORMATION: u32 = 10;
+#[cfg(windows)]
+const NT_FILE_DISPOSITION_INFORMATION: u32 = 13;
+#[cfg(windows)]
+const NT_FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
+#[cfg(windows)]
+const NT_FILE_RENAME_INFORMATION_EX: u32 = 65;
+
+#[cfg(windows)]
+const NT_FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
+#[cfg(windows)]
+const NT_FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0000_0002;
+#[cfg(windows)]
+const NT_FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+#[cfg(windows)]
+const NT_FILE_RENAME_POSIX_SEMANTICS: u32 = 0x0000_0002;
+
+#[cfg(windows)]
+const NT_STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
+#[cfg(windows)]
+const NT_STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+#[cfg(windows)]
+const NT_STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BAu32 as i32;
+#[cfg(windows)]
+const NT_STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
+
+#[cfg(windows)]
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: *mut std::ffi::c_void,
+    object_name: *mut UnicodeString,
+    attributes: u32,
+    security_descriptor: *mut std::ffi::c_void,
+    security_quality_of_service: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_pointer: usize,
+    information: usize,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileRenameInfo {
+    flags: u32,
+    root_directory: *mut std::ffi::c_void,
+    file_name_length: u32,
+    file_name: [u16; 1],
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileFullDirInfo {
+    next_entry_offset: u32,
+    file_index: u32,
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    allocation_size: i64,
+    file_attributes: u32,
+    file_name_length: u32,
+    ea_size: u32,
+    file_name: [u16; 1],
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    dw_file_attributes: u32,
+    ft_creation_time: [u32; 2],
+    ft_last_access_time: [u32; 2],
+    ft_last_write_time: [u32; 2],
+    dw_volume_serial_number: u32,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    n_number_of_links: u32,
+    n_file_index_high: u32,
+    n_file_index_low: u32,
+}
+
+#[cfg(windows)]
+struct LocalMemGuard(*mut std::ffi::c_void);
+#[cfg(windows)]
+impl Drop for LocalMemGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_ntstatus_to_io_error(status: i32) -> io::Result<()> {
+    if status >= 0 {
+        return Ok(());
+    }
+    if status == NT_STATUS_FILE_IS_A_DIRECTORY {
+        return Err(io::Error::new(io::ErrorKind::IsADirectory, "is a directory"));
+    }
+    const ERROR_MR_MID_NOT_FOUND: u32 = 317;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+    let dos = unsafe { RtlNtStatusToDosError(status) };
+    if dos == 0 || dos == ERROR_MR_MID_NOT_FOUND {
+        Err(io::Error::other(format!("NTSTATUS 0x{:08x}", status as u32)))
+    } else {
+        Err(io::Error::from_raw_os_error(dos as i32))
+    }
+}
+
+#[cfg(windows)]
+fn windows_nt_create_relative(
+    parent: &File,
+    name: &str,
+    desired_access: u32,
+    file_attributes: u32,
+    create_disposition: u32,
+    create_options: u32,
+    security_descriptor: *mut std::ffi::c_void,
+) -> io::Result<File> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    if !is_single_normal_component(name) || name.contains(':') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Windows filename component",
+        ));
+    }
+    let name_w: Vec<u16> = name.encode_utf16().collect();
+    let byte_len = name_w
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "filename too long"))?;
+    if byte_len == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty filename"));
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut *mut c_void,
+            desired_access: u32,
+            object_attributes: *mut ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *mut i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut c_void,
+            ea_length: u32,
+        ) -> i32;
+    }
+
+    let mut uname = UnicodeString {
+        length: byte_len,
+        maximum_length: byte_len,
+        buffer: name_w.as_ptr() as *mut u16,
+    };
+    let mut oa = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.as_raw_handle(),
+        object_name: &mut uname,
+        attributes: NT_OBJ_CASE_INSENSITIVE,
+        security_descriptor,
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            desired_access,
+            &mut oa,
+            &mut iosb,
+            std::ptr::null_mut(),
+            file_attributes,
+            FILE_SHARE_ALL,
+            create_disposition,
+            create_options,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    drop(name_w);
+    windows_ntstatus_to_io_error(status)?;
+    if handle.is_null() || handle == (-1isize as *mut c_void) {
+        return Err(io::Error::other("NtCreateFile returned invalid handle"));
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+#[cfg(windows)]
+fn windows_delete_open_handle(file: &File) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetInformationFile(
+            file_handle: *mut c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let mut flags: u32 = NT_FILE_DISPOSITION_DELETE | NT_FILE_DISPOSITION_POSIX_SEMANTICS;
+    let mut status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut iosb,
+            &mut flags as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+            NT_FILE_DISPOSITION_INFORMATION_EX,
+        )
+    };
+    if matches!(
+        status,
+        NT_STATUS_INVALID_INFO_CLASS | NT_STATUS_NOT_SUPPORTED | NT_STATUS_INVALID_PARAMETER
+    ) {
+        let mut del: u8 = 1;
+        status = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut iosb,
+                &mut del as *mut u8 as *mut c_void,
+                std::mem::size_of::<u8>() as u32,
+                NT_FILE_DISPOSITION_INFORMATION,
+            )
+        };
+    }
+    windows_ntstatus_to_io_error(status)
+}
+
+#[cfg(windows)]
+fn windows_rename_relative(file: &File, parent: &File, target_name: &str) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    if !is_single_normal_component(target_name) || target_name.contains(':') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Windows target name",
+        ));
+    }
+    let name_w: Vec<u16> = target_name.encode_utf16().collect();
+    let name_bytes = name_w
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target name too long"))?;
+    if name_bytes == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty target name"));
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetInformationFile(
+            file_handle: *mut c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
+    let total_bytes = (name_offset + name_bytes as usize).max(std::mem::size_of::<FileRenameInfo>());
+    let total_u32 = u32::try_from(total_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rename info too large"))?;
+    let words = total_bytes.div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    let base = buf.as_mut_ptr() as *mut u8;
+
+    let write_header = |flags: u32, base_ptr: *mut u8| unsafe {
+        let info = base_ptr as *mut FileRenameInfo;
+        std::ptr::addr_of_mut!((*info).flags).write(flags);
+        std::ptr::addr_of_mut!((*info).root_directory).write(parent.as_raw_handle());
+        std::ptr::addr_of_mut!((*info).file_name_length).write(name_bytes);
+        let dst = base_ptr.add(name_offset);
+        std::ptr::copy_nonoverlapping(name_w.as_ptr() as *const u8, dst, name_bytes as usize);
+    };
+
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    write_header(
+        NT_FILE_RENAME_REPLACE_IF_EXISTS | NT_FILE_RENAME_POSIX_SEMANTICS,
+        base,
+    );
+    let mut status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut iosb,
+            base as *mut c_void,
+            total_u32,
+            NT_FILE_RENAME_INFORMATION_EX,
+        )
+    };
+    if matches!(
+        status,
+        NT_STATUS_INVALID_INFO_CLASS | NT_STATUS_NOT_SUPPORTED | NT_STATUS_INVALID_PARAMETER
+    ) {
+        write_header(1, base);
+        status = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut iosb,
+                base as *mut c_void,
+                total_u32,
+                NT_FILE_RENAME_INFORMATION,
+            )
+        };
+    }
+    windows_ntstatus_to_io_error(status)
+}
+
+#[cfg(windows)]
+fn windows_read_dir_entries_handle(dir: &File) -> io::Result<Vec<(String, DirEntryKind)>> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_FULL_DIRECTORY_INFO_CLASS: u32 = 14;
+    const FILE_FULL_DIRECTORY_RESTART_INFO_CLASS: u32 = 15;
+    const ERROR_NO_MORE_FILES: i32 = 18;
+    const ERROR_HANDLE_EOF: i32 = 38;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            hFile: *mut c_void,
+            file_information_class: u32,
+            lp_file_information: *mut c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+    }
+
+    let mut buf = vec![0u64; 2048];
+    let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+    let name_offset = std::mem::offset_of!(FileFullDirInfo, file_name);
+    let mut out = Vec::new();
+    let mut first = true;
+
+    loop {
+        let class = if first {
+            FILE_FULL_DIRECTORY_RESTART_INFO_CLASS
+        } else {
+            FILE_FULL_DIRECTORY_INFO_CLASS
+        };
+        first = false;
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                class,
+                buf.as_mut_ptr() as *mut c_void,
+                buf_bytes as u32,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(ERROR_NO_MORE_FILES) | Some(ERROR_HANDLE_EOF)) {
+                break;
+            }
+            return Err(err);
+        }
+
+        let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf_bytes) };
+        let mut offset = 0usize;
+        loop {
+            if offset + name_offset > raw.len() {
+                break;
+            }
+            let entry = unsafe { &*(raw.as_ptr().add(offset) as *const FileFullDirInfo) };
+            let next_delta = entry.next_entry_offset as usize;
+            let attrs = entry.file_attributes;
+            let name_len = entry.file_name_length as usize;
+            let name_start = offset + name_offset;
+            let name_end = name_start.saturating_add(name_len);
+            if name_end <= raw.len() && name_len % 2 == 0 {
+                let mut units = Vec::with_capacity(name_len / 2);
+                for chunk in raw[name_start..name_end].chunks_exact(2) {
+                    units.push(u16::from_ne_bytes([chunk[0], chunk[1]]));
+                }
+                if let Some(name) = OsString::from_wide(&units).to_str() {
+                    if name != "." && name != ".." {
+                        let kind = if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            DirEntryKind::Symlink
+                        } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                            DirEntryKind::Dir
+                        } else {
+                            DirEntryKind::File
+                        };
+                        out.push((name.to_owned(), kind));
+                    }
+                }
+            }
+            if next_delta == 0 {
+                break;
+            }
+            match offset.checked_add(next_delta) {
+                Some(next) if next < raw.len() => offset = next,
+                _ => break,
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn windows_file_info(file: &File) -> io::Result<ByHandleFileInformation> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            hFile: *mut c_void,
+            lpFileInformation: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut info = ByHandleFileInformation {
+        dw_file_attributes: 0,
+        ft_creation_time: [0; 2],
+        ft_last_access_time: [0; 2],
+        ft_last_write_time: [0; 2],
+        dw_volume_serial_number: 0,
+        n_file_size_high: 0,
+        n_file_size_low: 0,
+        n_number_of_links: 0,
+        n_file_index_high: 0,
+        n_file_index_low: 0,
+    };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+#[cfg(windows)]
+fn windows_final_path_from_handle(file: &File) -> io::Result<PathBuf> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            hFile: *mut c_void,
+            lpszFilePath: *mut u16,
+            cchFilePath: u32,
+            dwFlags: u32,
+        ) -> u32;
+    }
+
+    let handle = file.as_raw_handle();
+    let mut cap =
+        unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+    if cap == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for _ in 0..2 {
+        let mut buf = vec![0u16; cap as usize + 1];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+        };
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (written as usize) < buf.len() {
+            let raw = OsString::from_wide(&buf[..written as usize]);
+            return Ok(PathBuf::from(strip_windows_verbatim(&raw.to_string_lossy())));
+        }
+        cap = written;
+    }
+    Err(io::Error::other("final path changed during query"))
+}
+
+#[cfg(windows)]
+fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuard> {
+    use std::ffi::c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            ProcessHandle: *mut c_void,
+            DesiredAccess: u32,
+            TokenHandle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            TokenHandle: *mut c_void,
+            TokenInformationClass: u32,
+            TokenInformation: *mut c_void,
+            TokenInformationLength: u32,
+            ReturnLength: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(Sid: *mut c_void, StringSid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: *const u16,
+            StringSDRevision: u32,
+            SecurityDescriptor: *mut *mut c_void,
+            SecurityDescriptorSize: *mut u32,
+        ) -> i32;
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let mut token: *mut c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if (needed as usize) < std::mem::size_of::<TokenUser>() {
+        return Err(io::Error::last_os_error());
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    let mut returned: u32 = 0;
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut returned,
+        )
+    } == 0
+        || (returned as usize) < std::mem::size_of::<TokenUser>()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let user_sid = unsafe { (*(buf.as_ptr() as *const TokenUser)).user.sid };
+    if user_sid.is_null() {
+        return Err(io::Error::other("missing process user SID"));
+    }
+
+    let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(user_sid, &mut sid_ptr) } == 0 || sid_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _sid_guard = LocalMemGuard(sid_ptr as *mut c_void);
+    let mut sid_len = 0usize;
+    while unsafe { *sid_ptr.add(sid_len) } != 0 {
+        sid_len += 1;
+        if sid_len > 256 {
+            return Err(io::Error::other("SID string too long"));
+        }
+    }
+    let sid_slice = unsafe { std::slice::from_raw_parts(sid_ptr, sid_len) };
+    let sid_str = String::from_utf16(sid_slice).map_err(|_| io::Error::other("invalid SID UTF-16"))?;
+    if sid_str.is_empty() || !sid_str.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(io::Error::other("unexpected SID format"));
+    }
+
+    let inherit = if for_dir { "OICI" } else { "" };
+    let sddl = format!("D:P(A;{inherit};FA;;;{sid_str})(A;{inherit};FA;;;SY)\0");
+    let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(LocalMemGuard(sd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_path_prefix_and_component_checks_block_escapes() {
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\repo\a.txt"), r"C:\repo\a.txt");
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\srv\share\a"), r"\\srv\share\a");
+        assert!(windows_path_starts_with(r"\\?\C:\Repo\Sub\a.txt", r"c:\repo"));
+        assert!(!windows_path_starts_with(r"\\?\C:\Repo2\a.txt", r"C:\Repo"));
+        assert!(!windows_path_starts_with(r"C:\Repo\..\Other", r"C:\Repo"));
+        assert!(!windows_path_starts_with(r"\\?\UNC\srv\share\a", r"C:\srv\share"));
+
+        assert!(is_single_normal_component("auth.json"));
+        assert!(!is_single_normal_component(""));
+        assert!(!is_single_normal_component("."));
+        assert!(!is_single_normal_component(".."));
+        assert!(!is_single_normal_component("a/b"));
+        assert!(!is_single_normal_component(r"a\b"));
+    }
+
+    #[test]
+    fn dir_handle_operations_work_cross_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = open_dir_readonly(tmp.path()).unwrap();
+        mkdirat_mode(&root, "alpha", 0o700).unwrap();
+        assert_eq!(
+            mkdirat_mode(&root, "alpha", 0o700).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let alpha = openat_dir_nofollow(&root, "alpha").unwrap();
+        let mut f = create_new_file_at(&alpha, "note.txt", 0o600).unwrap();
+        io::Write::write_all(&mut f, b"hello").unwrap();
+        drop(f);
+        assert_eq!(
+            create_new_file_at(&alpha, "note.txt", 0o600).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let opened = openat_file_nofollow(&alpha, "note.txt").unwrap();
+        assert_eq!(file_nlink(&opened).unwrap(), 1);
+        assert_eq!(
+            file_identity(&opened).unwrap(),
+            path_identity_nofollow(&tmp.path().join("alpha/note.txt")).unwrap()
+        );
+        assert_eq!(read_dir_names_of_dirs(&root).unwrap(), vec!["alpha"]);
+        let access = fd_access_path(&alpha).unwrap();
+        assert!(access.join("note.txt").is_file());
+        drop(opened);
+        unlinkat_file(&alpha, "note.txt").unwrap();
+        drop(alpha);
+        unlinkat_dir(&root, "alpha").unwrap();
+        assert!(read_dir_names_of_dirs(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn handle_relative_create_replace_and_rollback_ignore_parent_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orig_specs = tmp.path().join("specs");
+        let moved_specs = tmp.path().join("specs_moved");
+        fs::create_dir(&orig_specs).unwrap();
+
+        let parent = open_dir_readonly(&orig_specs).unwrap();
+        mkdirat_mode(&parent, "demo", 0o755).unwrap();
+        let demo = openat_dir_nofollow(&parent, "demo").unwrap();
+        let mut req = create_new_file_at(&demo, "requirements.md", 0o644).unwrap();
+        req.write_all(b"original-req").unwrap();
+        drop(req);
+
+        // Swap the parent directory path while `parent` and `demo` handles stay open.
+        fs::rename(&orig_specs, &moved_specs).unwrap();
+        fs::create_dir_all(orig_specs.join("demo")).unwrap();
+        fs::write(orig_specs.join("demo/requirements.md"), b"innocent-victim").unwrap();
+        fs::write(orig_specs.join("demo/tasks.md"), b"innocent-tasks").unwrap();
+
+        // Subsequent create + atomic replace through held handles must land in `specs_moved`, never `specs`.
+        let mut design = create_new_file_at(&demo, "design.md", 0o644).unwrap();
+        design.write_all(b"original-design").unwrap();
+        drop(design);
+        assert_eq!(
+            fs::read(moved_specs.join("demo/design.md")).unwrap(),
+            b"original-design"
+        );
+        assert!(!orig_specs.join("demo/design.md").exists());
+
+        atomic_replace_file_at(&demo, "requirements.md", b"updated-req", None, true).unwrap();
+        assert_eq!(
+            fs::read(moved_specs.join("demo/requirements.md")).unwrap(),
+            b"updated-req"
+        );
+        assert_eq!(
+            fs::read(orig_specs.join("demo/requirements.md")).unwrap(),
+            b"innocent-victim"
+        );
+
+        // Rollback via held handles must delete only inside `specs_moved` and leave replaced `specs/demo` intact.
+        unlinkat_file(&demo, "requirements.md").unwrap();
+        unlinkat_file(&demo, "design.md").unwrap();
+        drop(demo);
+        unlinkat_dir(&parent, "demo").unwrap();
+
+        assert!(!moved_specs.join("demo").exists());
+        assert_eq!(
+            fs::read(orig_specs.join("demo/requirements.md")).unwrap(),
+            b"innocent-victim"
+        );
+        assert_eq!(
+            fs::read(orig_specs.join("demo/tasks.md")).unwrap(),
+            b"innocent-tasks"
+        );
+
+        // mkdirat_mode + remove_dir_all_at via held parent handle also stay pinned to `specs_moved`.
+        mkdirat_mode(&parent, "second", 0o700).unwrap();
+        fs::create_dir_all(orig_specs.join("second")).unwrap();
+        fs::write(orig_specs.join("second/keep.txt"), b"keep-me").unwrap();
+        let second = openat_dir_nofollow(&parent, "second").unwrap();
+        let mut inner = create_new_file_at(&second, "secret.json", 0o600).unwrap();
+        inner.write_all(b"{}").unwrap();
+        drop(inner);
+        drop(second);
+        assert!(moved_specs.join("second/secret.json").is_file());
+        remove_dir_all_at(&parent, "second").unwrap();
+        assert!(!moved_specs.join("second").exists());
+        assert_eq!(
+            fs::read(orig_specs.join("second/keep.txt")).unwrap(),
+            b"keep-me"
+        );
+    }
+}

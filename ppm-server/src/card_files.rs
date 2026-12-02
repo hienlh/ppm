@@ -13,7 +13,6 @@ use std::{
     collections::HashMap,
     fs::File,
     io::Read,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::PathBuf,
 };
 
@@ -43,11 +42,7 @@ pub(crate) struct Metadata {
 }
 
 pub(crate) fn regular(path: PathBuf) -> Option<File> {
-    let f = File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-        .ok()?;
+    let f = crate::platform::open_regular_nofollow(&path).ok()?;
     f.metadata().ok()?.is_file().then_some(f)
 }
 
@@ -166,8 +161,11 @@ async fn bytes(
         &name,
         !smooth && (!allowed || q.get("download").is_some_and(|v| v == "1")),
     );
+    let Ok(serve_path) = crate::platform::fd_access_path(&file) else {
+        return missing();
+    };
     let mut service = tower_http::services::ServeFile::new_with_mime(
-        format!("/proc/self/fd/{}", file.as_raw_fd()),
+        serve_path,
         &mime.parse().unwrap(),
     );
     if let Some(range) = req.headers().get("range") {

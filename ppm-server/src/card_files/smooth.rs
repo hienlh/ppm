@@ -3,7 +3,6 @@ use std::{
     collections::HashSet,
     fs::File,
     io::Write,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -53,7 +52,16 @@ pub(super) fn start(dir: PathBuf, id: String, input: File) {
 
 async fn encode(dir: &Path, target: &Path, input: &File) -> Result<(), (&'static str, String)> {
     let fail = |s: &str| ("failed", s.to_owned());
-    let input_path = format!("/proc/{}/fd/{}", std::process::id(), input.as_raw_fd());
+    #[cfg(target_os = "linux")]
+    let input_path = {
+        use std::os::fd::AsRawFd;
+        format!("/proc/{}/fd/{}", std::process::id(), input.as_raw_fd())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let input_path = crate::platform::fd_real_path(input)
+        .map_err(|e| fail(&e.to_string()))?
+        .to_string_lossy()
+        .into_owned();
     let cmd = || {
         let mut c = Command::new("ffmpeg");
         c.kill_on_drop(true).args([

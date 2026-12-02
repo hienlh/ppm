@@ -74,20 +74,13 @@ pub(super) fn apply(
             _ => return Err(internal("Invalid next spec phase")),
         };
         let filename = format!("{next}.md");
-        match openat(
-            &dir,
-            filename.as_str(),
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o644),
-        ) {
-            Ok(fd) => {
+        match crate::platform::create_new_file_at(&dir, filename.as_str(), 0o644) {
+            Ok(mut f) => {
                 let text =
                     template.replace("${title}", state["title"].as_str().unwrap_or_default());
-                File::from(fd)
-                    .write_all(text.as_bytes())
-                    .map_err(internal)?;
+                f.write_all(text.as_bytes()).map_err(internal)?;
             }
-            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(internal(e)),
         }
         input = read::load(s, name, &path, slug)?;
