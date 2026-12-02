@@ -38,6 +38,7 @@ pub(crate) enum DirEntryKind {
     Dir,
     File,
     Symlink,
+    #[allow(dead_code)]
     Other,
 }
 
@@ -910,6 +911,7 @@ impl ProcessId {
         self.0
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn as_i32(self) -> i32 {
         self.0.get()
     }
