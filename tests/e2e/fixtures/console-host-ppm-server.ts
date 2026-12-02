@@ -55,6 +55,12 @@ configService.load();
 configService.set("auth", { ...configService.get("auth"), enabled: true, token });
 configService.set("host", "127.0.0.1");
 configService.set("port", port);
+// PPM's own modules are loaded before the feature intros are answered: answering one starts
+// listeners (the card desk's among them) that import `ws/global`, and under Bun 1.3 a listener
+// reaching it while the server graph is still being evaluated finds it uninitialised.
+const { app } = await import("../../../src/server/index");
+const { globalWebSocket } = await import("../../../src/server/ws/global");
+const { consoleHostRelayUpgradeRefusal, consoleHostRelayWebSocket } = await import("../../../src/server/ws/console-host-relay");
 await (await import("./answer-feature-intros")).answerFeatureIntrosAtStartup();
 
 // ---- The service's page over HTTPS (stand-in only) -----------------------------------------
@@ -155,10 +161,6 @@ async function setMode(next: Mode): Promise<void> {
 }
 
 // ---- PPM ----------------------------------------------------------------------------------
-const { app } = await import("../../../src/server/index");
-const { globalWebSocket } = await import("../../../src/server/ws/global");
-const { consoleHostRelayUpgradeRefusal, consoleHostRelayWebSocket } = await import("../../../src/server/ws/console-host-relay");
-
 type SocketData = { type: "health" | "global" | "console-host-relay"; token?: string | null };
 
 const server = Bun.serve<SocketData>({
