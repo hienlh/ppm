@@ -10219,7 +10219,8 @@ async fn unknown_non_uuid_chat_opens_idle_for_claude_and_codex_while_rejecting_u
     for (provider, sid) in [(Provider::Claude, "9371"), (Provider::Codex, "9372")] {
         let (commands, commands_rx) = mpsc::channel(8);
         let (_wakes, wakes_rx) = mpsc::channel(1);
-        let inbox = CommandInbox { commands: commands_rx, wakes: wakes_rx };
+        let (_deleted_tx, deleted_rx) = tokio::sync::watch::channel(false);
+        let inbox = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, AckMap::default());
         let (events, mut rx) = broadcast::channel(32);
         let state = Arc::new(Mutex::new(idle_session_state(sid, None, None, None)));
         let preview = Arc::default();
@@ -10238,6 +10239,7 @@ async fn unknown_non_uuid_chat_opens_idle_for_claude_and_codex_while_rejecting_u
             state,
             preview,
             cards,
+            AckMap::default(),
             deleted,
             scope,
         ));
@@ -10329,7 +10331,8 @@ async fn antigravity_rejects_invalid_session_id_without_persisting_rows_while_ac
     {
         let (commands, commands_rx) = mpsc::channel(8);
         let (_wakes, wakes_rx) = mpsc::channel(1);
-        let inbox = CommandInbox { commands: commands_rx, wakes: wakes_rx };
+        let (_deleted_tx, deleted_rx) = tokio::sync::watch::channel(false);
+        let inbox = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, AckMap::default());
         let (events, mut rx) = broadcast::channel(32);
         let state = Arc::new(Mutex::new(idle_session_state("9371", None, None, None)));
         let task = tokio::spawn(run(
@@ -10344,6 +10347,7 @@ async fn antigravity_rejects_invalid_session_id_without_persisting_rows_while_ac
             state,
             Arc::default(),
             Arc::default(),
+            AckMap::default(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server.chats.begin_scope(),
         ));
