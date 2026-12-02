@@ -28,8 +28,8 @@
  * the command.
  */
 import { existsSync } from "node:fs";
-import { lstat, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { lstat, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { isCredentialPath } from "../fs-credential-path-guard.ts";
 import { realPathOrSelf } from "../fs-ops/fs-real-path.ts";
@@ -76,7 +76,11 @@ interface Before { sig: string; image?: BaselineSource }
 
 interface RepoSnapshot { top: string; status: RepoStatus; before: Map<string, Before> }
 
-interface Pending { sessionId: string; toolUseId: string; startedAt: number; repos: RepoSnapshot[] }
+/**
+ * `startedAt` is `Date.now()`; `fsStartedAt` is the same moment on the clock files are stamped
+ * with, which on Linux runs a few ms behind it (see {@link filesystemNow}).
+ */
+interface Pending { sessionId: string; toolUseId: string; startedAt: number; fsStartedAt: number; repos: RepoSnapshot[] }
 
 const pending = new Map<string, Pending>();
 /** Repositories each session has worked in, most recent first. */
@@ -275,6 +279,26 @@ async function unchangedSince(path: string, since: number): Promise<boolean> {
   }
 }
 
+/**
+ * "Now" as the filesystem stamps it: the ctime of a file written this moment. Linux stamps inodes
+ * from the kernel's coarse clock, which runs behind the one `Date.now()` reads (measured 1.5-2 ms
+ * in the e2e image), so a file a command moves into place right away has a ctime earlier than a
+ * `Date.now()` taken before the command, and would read as one that was already there. Never
+ * later than `Date.now()`, so it can only make the check more willing to see a change.
+ */
+async function filesystemNow(): Promise<number> {
+  const now = Date.now();
+  const marker = join(tmpdir(), `ppm-clock-${process.pid}-${crypto.randomUUID()}`);
+  try {
+    await writeFile(marker, "");
+    return Math.min(now, (await lstat(marker)).ctimeMs);
+  } catch {
+    return now;
+  } finally {
+    await rm(marker, { force: true }).catch(() => {});
+  }
+}
+
 /** A listed file before the command: its signature, and its bytes while the budget lasts. */
 async function readBefore(path: string, budget: { left: number }): Promise<Before> {
   const sig = await signature(path);
@@ -347,11 +371,12 @@ export async function beginShellCommand(p: { sessionId: string; toolUseId: strin
   const startedAt = Date.now();
   for (const [key, job] of pending) if (startedAt - job.startedAt > PENDING_TTL_MS) pending.delete(key);
   try {
+    const fsStartedAt = await filesystemNow();
     const budget = { left: PREIMAGE_BUDGET_BYTES };
     const tops = candidateRepos(p.sessionId, p.cwd, p.command);
     const repos = (await Promise.all(tops.map((top) => snapshotRepo(top, budget))))
       .filter((r): r is RepoSnapshot => r !== null);
-    if (repos.length > 0) pending.set(pendingKey(p.sessionId, p.toolUseId), { sessionId: p.sessionId, toolUseId: p.toolUseId, startedAt, repos });
+    if (repos.length > 0) pending.set(pendingKey(p.sessionId, p.toolUseId), { sessionId: p.sessionId, toolUseId: p.toolUseId, startedAt, fsStartedAt, repos });
   } catch (e) {
     log.warn(`shell snapshot failed: ${(e as Error).message}`);
   }
@@ -435,7 +460,7 @@ async function settleRepo(job: Pending, repo: RepoSnapshot, room: number): Promi
         const run = await git(repo.top, ["cat-file", "--filters", `--path=${rel}`, blob.oid], { maxBytes: BASELINE_MAX_BYTES });
         if (!run.ok) return;
         source = run.truncated ? "tooLarge" : run.out;
-      } else if (await unchangedSince(resolve(repo.top, rel), job.startedAt)) {
+      } else if (await unchangedSince(resolve(repo.top, rel), job.fsStartedAt)) {
         // Not listed, not in HEAD, and untouched by the command: git ignored it until the command
         // rewrote a `.gitignore` or ran `git add -f`. Kept as created, a Revert would delete it.
         return;
