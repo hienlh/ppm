@@ -90,7 +90,7 @@ fn not_explainable(code: &str) -> bool {
 pub(crate) async fn execute(o: Options, control: Arc<Control>, mut session: QuerySession, emit: impl Fn(Value)) -> Summary {
     let started = Instant::now();
     let mut summary = Summary { status: "ok", error: None, row_count: 0, last: None };
-    let mut fail = |summary: &mut Summary, status: &'static str, message: &str| {
+    let fail = |summary: &mut Summary, status: &'static str, message: &str| {
         if summary.status != "blocked" {
             summary.status = status;
         }

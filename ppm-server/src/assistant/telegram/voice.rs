@@ -1284,7 +1284,7 @@ mod tests {
             let calls: Vec<(String, Value)> = t.r.fake.calls.lock().unwrap().clone();
             for (method, body) in &calls[seen..] {
                 let markup = |b: &Value| if b["reply_markup"].is_null() { json!({}) } else { json!({"buttons": button_labels(&b["reply_markup"])}) };
-                let mut entry = |kind: &str, b: &Value| {
+                let entry = |kind: &str, b: &Value| {
                     let mut e = json!({"m":kind,"text":clean(b["text"].as_str().unwrap_or(""), &uploads)});
                     e.as_object_mut().unwrap().extend(markup(b).as_object().unwrap().clone());
                     e

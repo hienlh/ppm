@@ -227,7 +227,8 @@ pub(crate) async fn get_structure(conn: &mut Conn, info: &Info, schema: Option<&
     let db = text(rel.get("db"));
     let is_view = table_kind(&text(rel.get("kind"))) == "view";
     let expression = if !info.mariadb && at_least(info, 8, 0, 13) { ", EXPRESSION AS expr" } else { "" };
-    let generation = if (if info.mariadb { at_least(info, 10, 2, 0) } else { at_least(info, 5, 7, 6) }) { "GENERATION_EXPRESSION" } else { "NULL" };
+    let has_generation = if info.mariadb { at_least(info, 10, 2, 0) } else { at_least(info, 5, 7, 6) };
+    let generation = if has_generation { "GENERATION_EXPRESSION" } else { "NULL" };
     let args = || vec![p(&db), p(table)];
 
     let columns = my_read(

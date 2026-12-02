@@ -8,5 +8,5 @@ pub(crate) mod reach;
 pub(crate) mod safety;
 pub(crate) mod table;
 
-pub(crate) use reach::{assistant_sql_reach_safety, CatalogReader};
+pub(crate) use reach::CatalogReader;
 pub(crate) use safety::{assistant_sql_safety, Safety};

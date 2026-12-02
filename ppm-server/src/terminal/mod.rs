@@ -17,7 +17,126 @@ use std::{
     time::Duration,
 };
 use tokio::sync::broadcast;
+mod proc_id;
 pub(crate) mod run;
+#[cfg(target_os = "linux")]
+struct ShellHandle(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl ShellHandle {
+    fn open(pid: u32) -> Result<Self, String> {
+        let pid = rustix::process::Pid::from_raw(pid as i32).ok_or("Shell PID unavailable")?;
+        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+            .map(Self)
+            .map_err(|e| e.to_string())
+    }
+    fn mark_reaped(&self) {}
+    async fn expire(&self) {
+        if rustix::process::pidfd_send_signal(&self.0, rustix::process::Signal::HUP).is_ok() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // An interactive shell can ignore HUP. Its pidfd still identifies the same child.
+            let _ = rustix::process::pidfd_send_signal(&self.0, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct ShellHandle {
+    pid: i32,
+    start: Option<proc_id::ProcStart>,
+    reaped: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl ShellHandle {
+    fn open(pid: u32) -> Result<Self, String> {
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or("Shell PID unavailable")?;
+        let start = proc_id::macos::start_time(pid);
+        Ok(Self {
+            pid,
+            start,
+            reaped: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    fn mark_reaped(&self) {
+        self.reaped.store(true, std::sync::atomic::Ordering::Release);
+    }
+    async fn expire(&self) {
+        if self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let Some(start) = self.start else {
+            return;
+        };
+        if proc_id::macos::signal_if_same(self.pid, start, rustix::process::Signal::HUP) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = proc_id::macos::signal_if_same(
+                    self.pid,
+                    start,
+                    rustix::process::Signal::KILL,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+struct ShellHandle {
+    pid: i32,
+    reaped: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+impl ShellHandle {
+    fn open(pid: u32) -> Result<Self, String> {
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or("Shell PID unavailable")?;
+        Ok(Self {
+            pid,
+            reaped: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    fn mark_reaped(&self) {
+        self.reaped.store(true, std::sync::atomic::Ordering::Release);
+    }
+    async fn expire(&self) {
+        if self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let Some(pid) = rustix::process::Pid::from_raw(self.pid) else {
+            return;
+        };
+        if rustix::process::kill_process(pid, rustix::process::Signal::HUP).is_ok() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ShellHandle(proc_id::win::PinnedProcess);
+
+#[cfg(windows)]
+impl ShellHandle {
+    fn open(pid: u32) -> Result<Self, String> {
+        proc_id::win::PinnedProcess::open(pid, false)
+            .map(Self)
+            .map_err(|e| e.to_string())
+    }
+    fn mark_reaped(&self) {}
+    async fn expire(&self) {
+        let _ = self.0.terminate();
+    }
+}
+
 /// Why `Sessions::write` did not type its text.
 #[derive(Debug, PartialEq)]
 pub(crate) enum WriteFailed {
@@ -47,7 +166,7 @@ struct Session {
     created_at: u64,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
-    shell: std::os::fd::OwnedFd,
+    shell: ShellHandle,
     state: Mutex<Output>,
     events: broadcast::Sender<String>,
 }
@@ -84,8 +203,15 @@ fn create(home: &std::path::Path, cwd: PathBuf, ai_mark: bool) -> Result<Arc<Ses
     let pair = portable_pty::native_pty_system()
         .openpty(size(80, 24))
         .map_err(|e| e.to_string())?;
-    let mut cmd = CommandBuilder::new(std::env::var_os("SHELL").unwrap_or("/bin/zsh".into()));
-    cmd.arg("-l");
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = CommandBuilder::new(std::env::var_os("SHELL").unwrap_or("/bin/zsh".into()));
+        cmd.arg("-l");
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd =
+        CommandBuilder::new(std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()));
     cmd.cwd(&cwd);
     cmd.env_remove("PPM_AI_CHAT");
     if ai_mark {
@@ -97,8 +223,8 @@ fn create(home: &std::path::Path, cwd: PathBuf, ai_mark: bool) -> Result<Arc<Ses
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
-    let pid=child.process_id().and_then(|id|rustix::process::Pid::from_raw(id as i32)).ok_or("Shell PID unavailable")?;
-    let shell=rustix::process::pidfd_open(pid,rustix::process::PidfdFlags::empty()).map_err(|e|e.to_string())?;
+    let pid = child.process_id().ok_or("Shell PID unavailable")?;
+    let shell = ShellHandle::open(pid)?;
     drop(pair.slave);
     let session = Arc::new(Session {
         cwd,
@@ -141,6 +267,7 @@ fn create(home: &std::path::Path, cwd: PathBuf, ai_mark: bool) -> Result<Arc<Ses
             output.send(String::from_utf8_lossy(&pending).into_owned());
         }
         let _ = child.wait();
+        output.shell.mark_reaped();
         output.send("\r\n[Process exited]\r\n".into());
         let mut state = output.state.lock().unwrap();
         state.exited = true;
@@ -288,11 +415,7 @@ fn detach(
                 map.remove(&id);
                 session
             };
-            if rustix::process::pidfd_send_signal(&session.shell,rustix::process::Signal::HUP).is_ok() {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                // An interactive shell can ignore HUP. Its pidfd still identifies the same child.
-                let _=rustix::process::pidfd_send_signal(&session.shell,rustix::process::Signal::KILL);
-            }
+            session.shell.expire().await;
         })
         .abort_handle(),
     );
@@ -362,10 +485,7 @@ impl Sessions {
             timer.abort();
         }
         tokio::spawn(async move {
-            if rustix::process::pidfd_send_signal(&session.shell, rustix::process::Signal::HUP).is_ok() {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let _ = rustix::process::pidfd_send_signal(&session.shell, rustix::process::Signal::KILL);
-            }
+            session.shell.expire().await;
         });
     }
 }

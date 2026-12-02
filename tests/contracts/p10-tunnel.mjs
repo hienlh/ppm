@@ -119,8 +119,13 @@ try {
   await compare("login verify valid -> already logged in", "/api/tunnel/named/login", "POST", undefined, { expectStatus: 200 });
 
   // ?relogin=1 moves cert aside and spawns login
+  events.clear();
   await compare("relogin moves cert aside and spawns", "/api/tunnel/named/login?relogin=1", "POST", undefined, { expectStatus: 200 });
   check("relogin renamed cert aside on both", !existsSync(CERTS.ts) && !existsSync(CERTS.rs));
+  // Wait for both sides to capture the login URL before cancelling, matching step 8 so login.url stays deterministic.
+  if (!(await events.seen("tunnel:login_url"))) {
+    throw new Error("timed out waiting for tunnel:login_url after relogin");
+  }
   await compare("cancel relogin", "/api/tunnel/named/login/cancel", "POST", undefined, { expectStatus: 200 });
 
   // Restore valid cert for zone & setup tests

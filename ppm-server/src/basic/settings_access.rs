@@ -122,10 +122,11 @@ fn lock_seconds(a: &Attempts) -> u64 {
 
 /// What the route answers when `typed` is not the password: None to go on, else the status and error.
 fn refusal(typed: &Value, token: &str) -> Option<(StatusCode, String)> {
+    use subtle::ConstantTimeEq;
     let mut a = ATTEMPTS.lock().unwrap();
     let digest = |t: &str| Sha256::digest(t.as_bytes());
     let right = lock_seconds(&a) == 0
-        && typed.as_str().is_some_and(|t| !t.is_empty() && t.len() <= 1000 && ring::constant_time::verify_slices_are_equal(&digest(t), &digest(token)).is_ok());
+        && typed.as_str().is_some_and(|t| !t.is_empty() && t.len() <= 1000 && bool::from(digest(t).as_slice().ct_eq(digest(token).as_slice())));
     if right {
         a.failures = 0;
         return None;
