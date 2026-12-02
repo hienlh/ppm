@@ -63,6 +63,7 @@
         "confirm": false,
         "cursor": true,
         "enrollCode": false,
+        "lock": true,
         "privacy": true,
         "sas": true
       },
@@ -102,6 +103,7 @@
         "confirm": false,
         "cursor": true,
         "enrollCode": false,
+        "lock": true,
         "privacy": true,
         "sas": true
       },
@@ -284,6 +286,10 @@
       "why": "unknown field"
     },
     {
+      "json": "{\"t\":\"lock\",\"extra\":1}",
+      "why": "unknown field"
+    },
+    {
       "json": "{\"t\":\"quality\",\"tier\":\"best\",\"percent\":50}",
       "why": "both tier and percent"
     },
@@ -336,6 +342,7 @@
     "{\"t\":\"input\",\"e\":{\"k\":\"text\",\"text\":\"xin chào\\n\"}}",
     "{\"t\":\"input\",\"e\":{\"k\":\"release-all\"}}",
     "{\"t\":\"sas\"}",
+    "{\"t\":\"lock\"}",
     "{\"t\":\"control\",\"enabled\":true}",
     "{\"t\":\"quality\",\"tier\":\"balanced\"}",
     "{\"t\":\"quality\",\"percent\":150,\"fps\":60}",

@@ -14,7 +14,7 @@ use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
 use crate::sealed_frame::{KIND_AUDIO, KIND_CONTROL, KIND_VIDEO, MAX_SERVICE_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::*;
 use crate::session_minute_stats::MinuteStats;
-use crate::session_policy::{clipboard_decision, privacy_decision, Decision, RELAY_CONFIRMATIONS};
+use crate::session_policy::{clipboard_decision, lock_decision, privacy_decision, Decision, RELAY_CONFIRMATIONS};
 use crate::surface::SurfaceKind;
 use crate::displays::DisplayInfo;
 use crate::video_feed::Pending;
@@ -59,6 +59,12 @@ pub trait Screen {
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>);
     fn sas(&self) -> Result<(), String>;
     fn streaming(&self, on: bool);
+    /// Whether the console can be locked from here (`caps.lock`).
+    fn can_lock_console(&self) -> bool {
+        false
+    }
+    /// Lock the console (its lock screen comes up as for Win+L).
+    fn lock_console(&self) {}
 }
 
 #[derive(Clone)]
@@ -231,7 +237,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: shown(&view) as u16,
-        caps: Caps { codecs: screen.codecs(), audio: screen.has_audio(), clipboard: true, privacy: true, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
+        caps: Caps { codecs: screen.codecs(), audio: screen.has_audio(), clipboard: true, privacy: true, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS, lock: screen.can_lock_console() },
         quality,
         expires_at: gate.expires_at_ms(g),
         core_version: gate.core_version(),
@@ -457,6 +463,15 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                         blocked(&mut out, BlockedReason::RateLimited);
                     }
                 }
+            },
+            // Locking is a full-rights action from the normal desktop; once per 5 s, like Ctrl+Alt+Del.
+            ViewerMsg::Lock {} => match lock_decision(screen.can_lock_console(), gate.control(out.g), out.g.capped, surface) {
+                Ok(()) if limiter.allow_sas(now) => {
+                    screen.lock_console();
+                    log("lock sent to the console");
+                }
+                Ok(()) => blocked(&mut out, BlockedReason::RateLimited),
+                Err(reason) => blocked(&mut out, reason),
             },
             ViewerMsg::Control { enabled } => {
                 gate.set_control(out.g, *enabled);

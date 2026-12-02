@@ -93,6 +93,9 @@ pub struct Caps {
     pub enroll_code: bool,
     /// Actions on sensitive surfaces need a passkey confirmation each (the relay).
     pub confirm: bool,
+    /// `lock` is offered: the service can lock the console. A capped session is answered
+    /// `blocked{needs-direct}` all the same.
+    pub lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

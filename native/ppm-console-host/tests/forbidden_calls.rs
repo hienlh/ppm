@@ -1,7 +1,9 @@
 //! Keeps the 26/11 rules true in the code itself (security design D8): the spike never moves a
 //! session to the console, never turns a display on or off or changes a display mode, never writes
 //! the registry or its own service configuration while running, never starts another program
-//! besides its own worker, and never logs off, locks or shuts down the machine.
+//! besides its own worker, and never logs off or shuts down the machine. It locks the console only
+//! when a viewer asks (`lock`), from one function: the owner's decision of 02/12 (security design
+//! D8), held by `the_lock_exception_is_one_call_in_one_function`.
 //!
 //! The scripts get the same treatment: registry writes only of `SoftwareSASGeneration`, only in the scripts that set or restore it
 //! set or restored, start-mode changes only in the installers and `set-start-mode.ps1`, and service recovery
@@ -60,12 +62,65 @@ fn runtime_code_never_touches_sessions_displays_registry_or_other_programs() {
             if is_launcher && matches!(*word, "std::process::Command" | "Command::new") {
                 continue;
             }
+            // Held to one call in one function by `lock_exception_holds` below, file by file.
+            if *word == "LockWorkStation" {
+                if let Err(e) = lock_exception_holds(file, &fs::read_to_string(file).unwrap()) {
+                    hits.push(e);
+                }
+                continue;
+            }
             if text.contains(&word.to_ascii_lowercase()) {
                 hits.push(format!("{} mentions {word}", file.display()));
             }
         }
     }
     assert!(hits.is_empty(), "forbidden calls:\n{}", hits.join("\n"));
+}
+
+/// `LockWorkStation` stays forbidden everywhere but `src/windows/desktop.rs`, where it is declared
+/// once and called exactly once, inside `pub fn lock_workstation` (the owner allowed the viewer's
+/// Lock button on 02/12; security design D8). The name appears nowhere else, not even in comments.
+fn lock_exception_holds(file: &Path, text: &str) -> Result<(), String> {
+    const NAME: &str = "lockworkstation";
+    let lower = text.to_ascii_lowercase();
+    let mentions = lower.matches(NAME).count();
+    let is_desktop = file.ends_with("src/windows/desktop.rs") || file.ends_with("src\\windows\\desktop.rs");
+    if !is_desktop {
+        return if mentions == 0 { Ok(()) } else { Err(format!("{} mentions LockWorkStation (only desktop.rs may)", file.display())) };
+    }
+    let declared = text.matches("fn LockWorkStation() -> i32;").count();
+    let calls = text.matches("LockWorkStation()").count() - declared;
+    if mentions != 2 || declared != 1 || calls != 1 {
+        return Err(format!("{}: LockWorkStation must be declared once and called once (mentions {mentions}, declared {declared}, called {calls})", file.display()));
+    }
+    // The one call sits inside `lock_workstation`, before the next function starts.
+    let start = text.find("pub fn lock_workstation(").ok_or_else(|| format!("{}: no lock_workstation", file.display()))?;
+    let body = &text[start..];
+    let end = body[1..].find("\nfn ").into_iter().chain(body[1..].find("\npub fn ")).chain(body[1..].find("\n#[")).min().map(|i| i + 1).unwrap_or(body.len());
+    let call_at = text.rfind("LockWorkStation()").unwrap();
+    if call_at < start || call_at >= start + end {
+        return Err(format!("{}: LockWorkStation is called outside lock_workstation", file.display()));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_lock_exception_is_one_call_in_one_function() {
+    let desktop = crate_dir().join("src").join("windows").join("desktop.rs");
+    assert_eq!(lock_exception_holds(&desktop, &fs::read_to_string(&desktop).unwrap()), Ok(()), "the real file");
+    let decl = "extern \"system\" {\n    fn LockWorkStation() -> i32;\n}\n";
+    let good = format!("{decl}pub fn lock_workstation() -> Result<(), String> {{\n    if unsafe {{ LockWorkStation() }} != 0 {{ Ok(()) }} else {{ Err(String::new()) }}\n}}\n");
+    assert_eq!(lock_exception_holds(&desktop, &good), Ok(()));
+    // Called from another function of desktop.rs: refused.
+    let elsewhere = format!("{decl}pub fn lock_workstation() -> Result<(), String> {{\n    Ok(())\n}}\nfn sneaky() {{\n    unsafe {{ LockWorkStation() }};\n}}\n");
+    assert!(lock_exception_holds(&desktop, &elsewhere).is_err(), "a call outside lock_workstation");
+    // Called twice: refused.
+    let twice = good.replace("Err(String::new())", "{ unsafe { LockWorkStation() }; Err(String::new()) }");
+    assert!(lock_exception_holds(&desktop, &twice).is_err(), "a second call");
+    // Any other file, even a comment: refused.
+    let other = crate_dir().join("src").join("windows").join("worker.rs");
+    assert!(lock_exception_holds(&other, "// calls LockWorkStation\n").is_err(), "another file");
+    assert_eq!(lock_exception_holds(&other, "fn nothing() {}\n"), Ok(()));
 }
 
 #[test]
