@@ -1,5 +1,5 @@
 // Paired fixture: a project's chat search, over chats made through the API and given conversations written by hand.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { compare, compareSides, call, check, finish, maskPaths, HOMES, turn } from "/contracts/basic-lib.mjs";
 
 const roots = { ts: "/scratch/basic-search/ts/proj", rs: "/scratch/basic-search/rs/proj" };
@@ -47,8 +47,14 @@ const elsewhere = await make("other", "Other project chat");
 for (const side of ["ts", "rs"]) await turn(side, "proj", plain[side], "alpha bravo charlie unique-word zebra");
 for (const side of ["ts", "rs"]) await turn(side, "other", elsewhere[side], "alpha in another project");
 
+// Stamp distinct modification times in fixture write order so back-to-back writes on fast tmpfs
+// do not tie on mtime and fall through to per-side random UUID order under limit=1.
+const baseSec = Math.floor(Date.now() / 1000) - 600;
 for (const side of ["ts", "rs"]) {
-  const write = (ids, steps) => writeFileSync(file(side, ids[side]), conversation(ids[side], roots[side], steps));
+  let tick = 0;
+  const stamp = (ids) => { const t = baseSec + (++tick) * 10; utimesSync(file(side, ids[side]), t, t); };
+  stamp(plain);
+  const write = (ids, steps) => { writeFileSync(file(side, ids[side]), conversation(ids[side], roots[side], steps)); stamp(ids); };
   write(tooled, [
     user("please search the repository for the needle", { promptId: "11111111-aaaa-4aaa-8aaa-111111111111" }),
     reply("msg_t1", { type: "text", text: "Looking with grep now." }),
