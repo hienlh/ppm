@@ -6,15 +6,14 @@
 //!    see: Full mode applies only to turns the user opened in PPM or on Telegram;
 //!  - a tool's own `always_ask` reason (a setting that changes permissions, an install): the tool decides it from its
 //!    catalog, this module only honours it;
+//!  - the hard-limit table in [`hard_limit`] (`assistant-full-mode.ts:hardLimitReason`): private folders, git push,
+//!    public links, non-Tailscale port forwards, answering another chat's card, database writes outside
+//!    `db_write_connections`, editing a connection listed in `db_write_connections`, and `ext:` extension commands;
 //!  - more than [`PER_TURN`] actions in one turn or [`PER_HOUR`] in a rolling hour: the next one asks, which stops a
 //!    loop running away.
-//!
-//! The reference's table also names git push, public links, port forwards, database writes, private folders and
-//! extension commands; those are the hard limits of tools this build does not have yet, and they join this module
-//! with the tools (`hard_limit` is the one place).
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -149,9 +148,75 @@ pub(crate) enum Verdict {
     Ask(String),
 }
 
-/// Why `always_ask` or a hard limit makes this action ask, or None.
-fn hard_limit(always_ask: Option<&str>) -> Option<String> {
-    always_ask.map(str::to_owned)
+/// What Full mode inspects before auto-approving a card (`FullModeAction` in `assistant-full-mode.ts`).
+pub(crate) struct FullModeAction<'a> {
+    pub tool: &'a str,
+    pub input: &'a Value,
+    /// For a database write: the connection's id, checked against `db_write_connections`.
+    pub connection_id: Option<i64>,
+    /// The action reaches a folder PPM keeps private (`assistant-private-paths.ts`).
+    pub touches_private: bool,
+    /// The tool's own reason for asking even in Full mode (a protected setting, an install, etc.).
+    pub always_ask: Option<&'a str>,
+}
+
+/// Reads the configured `db_write_connections` id set from Assistant settings.
+pub(crate) fn db_write_connections(settings: &Value) -> HashSet<i64> {
+    settings["db_write_connections"]
+        .as_array()
+        .map(|items| items.iter().filter_map(json_i64).collect())
+        .unwrap_or_default()
+}
+
+fn json_i64(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
+            .map(|f| f as i64)
+    })
+}
+
+/// Why `action` asks even in Full mode, or None when it is not one of the hard limits.
+/// Exact port of `hardLimitReason` (`src/services/assistant/assistant-full-mode.ts:79-103`),
+/// strictly additive over tool-local `always_ask` reasons.
+pub(crate) fn hard_limit(action: &FullModeAction<'_>, db_writable: &HashSet<i64>) -> Option<String> {
+    if let Some(reason) = action.always_ask.filter(|r| !r.is_empty()) {
+        return Some(reason.to_owned());
+    }
+    if action.touches_private {
+        return Some("it reaches a folder PPM keeps private, whose contents could leave in an answer or on Telegram".into());
+    }
+    if action.tool == "git_sync" && action.input["action"] == "push" {
+        return Some("a push sends commits off this machine".into());
+    }
+    if action.tool == "public_link_set" && action.input["enabled"] == true {
+        return Some("it puts PPM on a public address".into());
+    }
+    if action.tool == "port_forward_start" && action.input["via"] != "tailscale" {
+        return Some("it gives the port a public address".into());
+    }
+    if action.tool == "chat_answer_approval" {
+        return Some("it answers another chat's card, whose action the user has not seen".into());
+    }
+    if action.tool == "db_query" {
+        return if action.connection_id.is_some_and(|id| db_writable.contains(&id)) {
+            None
+        } else {
+            Some("database writes ask unless the connection is listed as writable in Settings".into())
+        };
+    }
+    // The writable list is kept by id: an edit could point a listed connection at another database
+    // (a SQLite file, a URL with no saved password) and its writes would then go there unasked.
+    if action.tool == "db_connection_save" && json_i64(&action.input["id"]).is_some_and(|id| db_writable.contains(&id)) {
+        return Some("it changes a connection listed as writable without a card".into());
+    }
+    // An extension's command does whatever its extension does, posting included: the same as a
+    // user MCP tool that may send, which asks too.
+    if action.tool == "ui_run_command" && action.input["id"].as_str().is_some_and(|id| id.starts_with("ext:")) {
+        return Some("an extension's command may send or publish".into());
+    }
+    None
 }
 
 #[derive(Default)]
@@ -165,14 +230,22 @@ pub(crate) struct FullMode(Arc<Mutex<State>>);
 impl FullMode {
     /// Whether PPM may answer this card itself. The caller reads the switch and the turn per call, so a switch turned
     /// off takes effect at the next action. A `Run` is counted against the turn and the hour.
-    pub(crate) fn verdict(&self, session: &str, full_mode_on: bool, origin: Option<TurnOrigin>, always_ask: Option<&str>, now_ms: i64) -> Verdict {
+    pub(crate) fn verdict(
+        &self,
+        session: &str,
+        full_mode_on: bool,
+        origin: Option<TurnOrigin>,
+        action: &FullModeAction<'_>,
+        db_writable: &HashSet<i64>,
+        now_ms: i64,
+    ) -> Verdict {
         if !full_mode_on {
             return Verdict::Ask("the Assistant is in Ask mode".into());
         }
         if !origin.is_some_and(TurnOrigin::is_user) {
             return Verdict::Ask("Full mode applies only to turns the user started".into());
         }
-        if let Some(reason) = hard_limit(always_ask) {
+        if let Some(reason) = hard_limit(action, db_writable) {
             return Verdict::Ask(reason);
         }
         let mut state = self.0.lock().unwrap();
@@ -192,6 +265,16 @@ impl FullMode {
     pub(crate) fn turn_ended(&self, session: &str) {
         self.0.lock().unwrap().per_turn.remove(session);
     }
+    /// Codex renamed a new session mid-turn: move its per-turn count so the turn cap cannot reset.
+    pub(crate) fn migrated(&self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        let mut state = self.0.lock().unwrap();
+        if let Some(carried) = state.per_turn.remove(old) {
+            *state.per_turn.entry(new.to_owned()).or_insert(0) += carried;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -199,20 +282,107 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn plain_action<'a>(tool: &'a str, input: &'a Value, always_ask: Option<&'a str>) -> FullModeAction<'a> {
+        FullModeAction { tool, input, connection_id: None, touches_private: false, always_ask }
+    }
+
     fn run(f: &FullMode, session: &str, now: i64) -> Verdict {
-        f.verdict(session, true, Some(TurnOrigin::Ws), None, now)
+        let empty = json!({});
+        let writable = HashSet::new();
+        f.verdict(session, true, Some(TurnOrigin::Ws), &plain_action("project_update", &empty, None), &writable, now)
     }
 
     #[test]
     fn full_mode_answers_only_a_user_turn_with_no_hard_limit() {
         let f = FullMode::default();
-        assert_eq!(f.verdict("s", false, Some(TurnOrigin::Ws), None, 0), Verdict::Ask("the Assistant is in Ask mode".into()));
+        let empty = json!({});
+        let writable = HashSet::new();
+        let plain = plain_action("project_update", &empty, None);
+        assert_eq!(f.verdict("s", false, Some(TurnOrigin::Ws), &plain, &writable, 0), Verdict::Ask("the Assistant is in Ask mode".into()));
         for origin in [None, Some(TurnOrigin::PpmUi), Some(TurnOrigin::Watch), Some(TurnOrigin::Session)] {
-            assert_eq!(f.verdict("s", true, origin, None, 0), Verdict::Ask("Full mode applies only to turns the user started".into()), "{origin:?}");
+            assert_eq!(f.verdict("s", true, origin, &plain, &writable, 0), Verdict::Ask("Full mode applies only to turns the user started".into()), "{origin:?}");
         }
-        assert_eq!(f.verdict("s", true, Some(TurnOrigin::Ws), Some("it changes who can reach PPM"), 0), Verdict::Ask("it changes who can reach PPM".into()));
-        assert_eq!(f.verdict("s", true, Some(TurnOrigin::Telegram), None, 0), Verdict::Run);
-        assert_eq!(f.verdict("s", true, Some(TurnOrigin::Ws), None, 0), Verdict::Run);
+        assert_eq!(
+            f.verdict("s", true, Some(TurnOrigin::Ws), &plain_action("settings_set", &empty, Some("it changes who can reach PPM")), &writable, 0),
+            Verdict::Ask("it changes who can reach PPM".into())
+        );
+        assert_eq!(f.verdict("s", true, Some(TurnOrigin::Telegram), &plain, &writable, 0), Verdict::Run);
+        assert_eq!(f.verdict("s", true, Some(TurnOrigin::Ws), &plain, &writable, 0), Verdict::Run);
+    }
+
+    #[test]
+    fn every_ts_hard_limit_asks_in_full_mode() {
+        let f = FullMode::default();
+        let writable: HashSet<i64> = [7].into_iter().collect();
+        let check = |session: &str, action: FullModeAction<'_>| f.verdict(session, true, Some(TurnOrigin::Ws), &action, &writable, 1_000);
+
+        // 1. alwaysAsk (tool-local protected settings, installs, etc.)
+        let empty = json!({});
+        assert_eq!(
+            check("h1", FullModeAction { tool: "settings_install", input: &empty, connection_id: None, touches_private: false, always_ask: Some("It downloads and runs a program on this machine") }),
+            Verdict::Ask("It downloads and runs a program on this machine".into())
+        );
+        // 2. touchesPrivate
+        assert_eq!(
+            check("h2", FullModeAction { tool: "ui_read_tab", input: &empty, connection_id: None, touches_private: true, always_ask: None }),
+            Verdict::Ask("it reaches a folder PPM keeps private, whose contents could leave in an answer or on Telegram".into())
+        );
+        // 3. git_sync push (asks) vs pull (runs)
+        let push = json!({"action": "push"});
+        let pull = json!({"action": "pull"});
+        assert_eq!(check("h3", plain_action("git_sync", &push, None)), Verdict::Ask("a push sends commits off this machine".into()));
+        assert_eq!(check("h3", plain_action("git_sync", &pull, None)), Verdict::Run);
+        // 4. public_link_set enabled: true (asks) vs false (runs)
+        let pub_on = json!({"enabled": true});
+        let pub_off = json!({"enabled": false});
+        assert_eq!(check("h4", plain_action("public_link_set", &pub_on, None)), Verdict::Ask("it puts PPM on a public address".into()));
+        assert_eq!(check("h4", plain_action("public_link_set", &pub_off, None)), Verdict::Run);
+        // 5. port_forward_start via != "tailscale" (asks) vs tailscale (runs)
+        let fwd_cf = json!({"port": 3000, "via": "cloudflare"});
+        let fwd_ts = json!({"port": 3000, "via": "tailscale"});
+        assert_eq!(check("h5", plain_action("port_forward_start", &fwd_cf, None)), Verdict::Ask("it gives the port a public address".into()));
+        assert_eq!(check("h5", plain_action("port_forward_start", &fwd_ts, None)), Verdict::Run);
+        // 6. chat_answer_approval always asks
+        let ans = json!({"requestId": "req-1", "approved": true});
+        assert_eq!(check("h6", plain_action("chat_answer_approval", &ans, None)), Verdict::Ask("it answers another chat's card, whose action the user has not seen".into()));
+        // 7. db_query asks unless connectionId is in db_write_connections
+        let sql = json!({"connection": "app", "sql": "DELETE FROM t"});
+        assert_eq!(
+            check("h7", FullModeAction { tool: "db_query", input: &sql, connection_id: Some(9), touches_private: false, always_ask: None }),
+            Verdict::Ask("database writes ask unless the connection is listed as writable in Settings".into())
+        );
+        assert_eq!(
+            check("h7", FullModeAction { tool: "db_query", input: &sql, connection_id: None, touches_private: false, always_ask: None }),
+            Verdict::Ask("database writes ask unless the connection is listed as writable in Settings".into())
+        );
+        assert_eq!(
+            check("h7", FullModeAction { tool: "db_query", input: &sql, connection_id: Some(7), touches_private: false, always_ask: None }),
+            Verdict::Run
+        );
+        // 8. db_connection_save editing a listed writable connection asks; editing another or creating runs
+        let edit_listed = json!({"id": 7, "name": "app"});
+        let edit_other = json!({"id": 8, "name": "other"});
+        let create_new = json!({"name": "fresh"});
+        assert_eq!(check("h8", plain_action("db_connection_save", &edit_listed, None)), Verdict::Ask("it changes a connection listed as writable without a card".into()));
+        assert_eq!(check("h8", plain_action("db_connection_save", &edit_other, None)), Verdict::Run);
+        assert_eq!(check("h8", plain_action("db_connection_save", &create_new, None)), Verdict::Run);
+        // 9. ui_run_command ext:* asks; built-in runs
+        let ext_cmd = json!({"id": "ext:slack.post"});
+        let builtin_cmd = json!({"id": "settings.open"});
+        assert_eq!(check("h9", plain_action("ui_run_command", &ext_cmd, None)), Verdict::Ask("an extension's command may send or publish".into()));
+        assert_eq!(check("h9", plain_action("ui_run_command", &builtin_cmd, None)), Verdict::Run);
+    }
+
+    #[test]
+    fn migrated_transfers_per_turn_count() {
+        let f = FullMode::default();
+        for _ in 0..PER_TURN {
+            assert_eq!(run(&f, "old-id", 10), Verdict::Run);
+        }
+        f.migrated("old-id", "new-id");
+        assert!(matches!(run(&f, "new-id", 10), Verdict::Ask(reason) if reason.starts_with("10 actions already ran")));
+        f.turn_ended("new-id");
+        assert_eq!(run(&f, "new-id", 10), Verdict::Run);
     }
 
     #[test]
@@ -241,8 +411,10 @@ mod tests {
     #[test]
     fn a_card_that_asks_is_not_counted() {
         let f = FullMode::default();
+        let empty = json!({});
+        let writable = HashSet::new();
         for _ in 0..50 {
-            f.verdict("s", true, Some(TurnOrigin::Ws), Some("always"), 0);
+            f.verdict("s", true, Some(TurnOrigin::Ws), &plain_action("settings_set", &empty, Some("always")), &writable, 0);
         }
         assert_eq!(run(&f, "s", 0), Verdict::Run);
     }
@@ -301,8 +473,10 @@ mod tests {
         assert_eq!(active, Some(TurnOrigin::Session));
         assert_eq!(next, Some(TurnOrigin::Ws));
         let full = FullMode::default();
+        let empty = json!({});
+        let writable = HashSet::new();
         assert_eq!(
-            full.verdict("s-steer", true, active, None, 1_000),
+            full.verdict("s-steer", true, active, &plain_action("project_update", &empty, None), &writable, 1_000),
             Verdict::Ask("Full mode applies only to turns the user started".into())
         );
         // After the steered turn finishes, the queued Ws message regains ownership of the subsequent turn.

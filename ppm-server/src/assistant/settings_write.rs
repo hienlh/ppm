@@ -53,7 +53,7 @@ pub(crate) async fn call(s: &Server, session: &str, undo: bool, args: Value) -> 
     let route = settings_route::in_process(s.clone());
     if undo {
         let plan = api::db(s.clone(), move |db| Ok(tools::plan_undo(db, &args))).await.map_err(|e| Refusal::Text(e.1))?.map_err(Refusal::Text)?;
-        let ask = Ask { tool: "settings_undo", input: json!({"changeId":plan.change_id,"key":plan.key,"value":plan.value}), summary: plan.summary.clone(), always_ask: plan.always_ask.clone() };
+        let ask = Ask { tool: "settings_undo", input: json!({"changeId":plan.change_id,"key":plan.key,"value":plan.value}), summary: plan.summary.clone(), connection_id: None, touches_private: false, always_ask: plan.always_ask.clone() };
         let verdict = broker::request(s, ASSISTANT, session, ask).await;
         let Verdict::Approved { auto } = verdict else { return Err(not_approved(&format!("undo the change to {}", plan.label), &verdict)) };
         return tools::apply_undo(s, &route, &ctx, &plan, auto).await.map_err(Refusal::Text);
@@ -63,7 +63,7 @@ pub(crate) async fn call(s: &Server, session: &str, undo: bool, args: Value) -> 
         SetPlan::Ready(plan) => plan,
     };
     let changes: Vec<Value> = plan.planned.iter().map(|p| json!({"key":p.key,"value":p.after})).collect();
-    let ask = Ask { tool: "settings_set", input: json!({"changes":changes}), summary: plan.summary.clone(), always_ask: plan.always_ask.clone() };
+    let ask = Ask { tool: "settings_set", input: json!({"changes":changes}), summary: plan.summary.clone(), connection_id: None, touches_private: false, always_ask: plan.always_ask.clone() };
     let verdict = broker::request(s, ASSISTANT, session, ask).await;
     let Verdict::Approved { auto } = verdict else {
         let mut labels = vec![];

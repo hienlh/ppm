@@ -231,7 +231,7 @@ async fn update(ctx: &Ctx<'_>, args: &Value) -> Answer {
         input["color"] = json!(c);
     }
     let summary = update_summary(&project, new_name.as_deref(), new_path.as_deref(), color.as_ref());
-    let verdict = ctx.ask(Ask { tool: UPDATE, input, summary, always_ask: None }).await;
+    let verdict = ctx.ask(Ask { tool: UPDATE, input, summary, connection_id: None, touches_private: false, always_ask: None }).await;
     if !matches!(verdict, Verdict::Approved { .. }) {
         return Err(not_approved(&format!("change project {}", project.name), &verdict));
     }
@@ -298,7 +298,7 @@ async fn remove(ctx: &Ctx<'_>, args: &Value) -> Answer {
     }
     let manager_chat = ctx.manager_session(&project.path).await.is_some();
     let git = Path::new(&project.path).join(".git").exists();
-    let verdict = ctx.ask(Ask { tool: REMOVE, input: json!({"project":project.name}), summary: remove_summary(&project, git, manager_chat), always_ask: None }).await;
+    let verdict = ctx.ask(Ask { tool: REMOVE, input: json!({"project":project.name}), summary: remove_summary(&project, git, manager_chat), connection_id: None, touches_private: false, always_ask: None }).await;
     if !matches!(verdict, Verdict::Approved { .. }) {
         return Err(not_approved(&format!("remove project {}", project.name), &verdict));
     }
@@ -367,7 +367,7 @@ async fn add(ctx: &Ctx<'_>, args: &Value) -> Answer {
         return text(format!("Not added: {problem}"));
     }
     let git = abs.join(".git").exists();
-    let verdict = ctx.ask(Ask { tool: ADD, input: json!({"path":shown,"name":name}), summary: add_summary(&name, &shown, git), always_ask: None }).await;
+    let verdict = ctx.ask(Ask { tool: ADD, input: json!({"path":shown,"name":name}), summary: add_summary(&name, &shown, git), connection_id: None, touches_private: false, always_ask: None }).await;
     let Verdict::Approved { .. } = verdict else {
         return text(format!("Not added: the user's approval was not given — {}", verdict.reason()));
     };

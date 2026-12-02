@@ -12,8 +12,9 @@
 //!  - `Timeout`: only under [`TIMEOUT_ENV`], which tests set so that a card nobody answers can end within the test.
 //!
 //! An answer counts only from the session the card was asked in, and the first answer wins.
-use super::full_mode::{TurnOrigin, Verdict as FullVerdict, UNATTENDED_REFUSAL};
+use super::full_mode::{db_write_connections, FullModeAction, TurnOrigin, Verdict as FullVerdict, UNATTENDED_REFUSAL};
 use crate::{api, chat::socket::Offer, Server};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
@@ -79,6 +80,10 @@ pub(crate) struct Ask {
     pub tool: &'static str,
     pub input: Value,
     pub summary: Value,
+    /// For a database write: the connection's id, which Full mode checks against `db_write_connections`. Never shown.
+    pub connection_id: Option<i64>,
+    /// The action reaches a folder PPM keeps private (`private_paths.rs`). Never shown.
+    pub touches_private: bool,
     /// Why this card is shown even in Full mode.
     pub always_ask: Option<String>,
 }
@@ -177,6 +182,49 @@ impl Drop for Card<'_> {
     }
 }
 
+/// Checks whether Full mode lets `action` run without a card for Assistant session `session`,
+/// and records the `assistant_auto_approved` trace event when it does (`assistant-full-mode-live.ts`).
+pub(crate) async fn try_full_mode(
+    s: &Server,
+    session: &str,
+    origin: Option<TurnOrigin>,
+    action: &FullModeAction<'_>,
+) -> bool {
+    let canon = s.chats.assistant_canonical(session);
+    let sid = session.to_owned();
+    let canon_db = canon.clone();
+    let (full, db_writable, provider) = api::db(s.clone(), move |db| {
+        let settings = super::settings::current(db).unwrap_or(Value::Null);
+        let full = super::save_listeners::full_mode(&settings);
+        let writable = db_write_connections(&settings);
+        let provider: Option<String> = db
+            .query_row(
+                "SELECT a.provider FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id IN (?1,?2) OR c.thread_id IN (?1,?2)",
+                rusqlite::params![sid, canon_db],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok((full, writable, provider))
+    })
+    .await
+    .unwrap_or_default();
+    if s.full_mode.verdict(&canon, full, origin, action, &db_writable, crate::notifications::now_ms()) == FullVerdict::Run {
+        let origin_str = origin.map_or("ws", TurnOrigin::channel);
+        crate::session_trace::record_server_event(
+            s,
+            &canon,
+            None,
+            "server",
+            origin_str,
+            provider.as_deref().or(Some("claude")),
+            "assistant_auto_approved",
+            &json!({"type": "assistant_auto_approved", "tool": action.tool, "input": action.input, "mode": "full"}),
+        );
+        return true;
+    }
+    false
+}
+
 /// Asks the session's user; resolves once they answer or the request ends without an answer. In a turn PPM started on
 /// its own it asks nobody and refuses (checked when the tool asks, so a message the user types into that turn makes it
 /// theirs again); in Full mode a card PPM may answer itself is approved without being shown, after that check.
@@ -185,8 +233,14 @@ pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) 
     if origin == Some(TurnOrigin::Watch) {
         return Verdict::Unavailable(UNATTENDED_REFUSAL.into());
     }
-    let full = api::db(s.clone(), |db| Ok(super::settings::current(db).map(|v| super::save_listeners::full_mode(&v)).unwrap_or(false))).await.unwrap_or(false);
-    if s.full_mode.verdict(session, full, origin, ask.always_ask.as_deref(), crate::notifications::now_ms()) == FullVerdict::Run {
+    let action = FullModeAction {
+        tool: ask.tool,
+        input: &ask.input,
+        connection_id: ask.connection_id,
+        touches_private: ask.touches_private,
+        always_ask: ask.always_ask.as_deref(),
+    };
+    if try_full_mode(s, session, origin, &action).await {
         return Verdict::Approved { auto: true };
     }
     let review_in_ppm = ask.summary["reviewInPpm"].as_str().is_some_and(|r| !r.is_empty());

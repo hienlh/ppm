@@ -3526,6 +3526,7 @@ impl Turn {
                 Some("session_migrated")=>{
                     if let (Some(old),Some(new))=(event["oldSessionId"].as_str(),event["newSessionId"].as_str()){
                         self.server.assistant_provenance.migrated(old,new);
+                        self.server.full_mode.migrated(old,new);
                     }
                 }
                 _=>{}
@@ -4681,6 +4682,9 @@ async fn run(
             turn.server.collab_waits.turn_ended(&turn.id,&delivery);
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
             turn.server.full_mode.turn_ended(&turn.id);
+            if let Some(canonical) = turn.preview.lock().unwrap().canonical.clone() {
+                turn.server.full_mode.turn_ended(&canonical);
+            }
             let failed = result.is_err();
             if failed || turn.cancel_origin.is_some() {
                 let canonical = turn.preview.lock().unwrap().canonical.clone();
@@ -4962,7 +4966,10 @@ impl Turn {
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
         if self.id!=canonical{
             self.server.devices.rekey(&self.id,&canonical);
-            if self.project=="__assistant__"{self.server.assistant_provenance.migrated(&self.id,&canonical);}
+            if self.project=="__assistant__"{
+                self.server.assistant_provenance.migrated(&self.id,&canonical);
+                self.server.full_mode.migrated(&self.id,&canonical);
+            }
         }
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();

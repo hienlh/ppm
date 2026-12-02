@@ -337,7 +337,7 @@ async fn run_assign(s: &Server, caller: &str, args: Value) -> Result<Value, Refu
         s,
         super::ASSISTANT_PROJECT,
         caller,
-        Ask { tool: ASSIGN, input, summary, always_ask: None },
+        Ask { tool: ASSIGN, input, summary, connection_id: None, touches_private: false, always_ask: None },
     )
     .await;
     if !matches!(verdict, Verdict::Approved { .. }) {
@@ -420,6 +420,8 @@ async fn run_unassign(s: &Server, caller: &str, args: Value) -> Result<Value, Re
             tool: UNASSIGN,
             input: json!({"project": project.name}),
             summary,
+            connection_id: None,
+            touches_private: false,
             always_ask: None,
         },
     )
