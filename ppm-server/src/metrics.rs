@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     fs,
-    io::{self, Read},
+    io,
     pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -162,8 +162,7 @@ async fn open(
 ) -> Result<Sse<Events>, Failure> {
     let full = matches!(q.get("processes").map(String::as_str), Some("1" | "true"));
     let mut id = [0; 4];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut id))
+    crate::platform::fill_random_bytes(&mut id)
         .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let sid = format!("{:08x}", u32::from_ne_bytes(id));
     {
