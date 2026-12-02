@@ -193,8 +193,39 @@ struct SessionInfo {
     path: Option<PathBuf>,
 }
 
+fn parse_ts_ms(ts: &str) -> Option<i64> {
+    (!ts.is_empty()).then(|| ts.parse::<jiff::Timestamp>().ok()).flatten().map(|t| t.as_millisecond())
+}
+
 fn stale_key(info: &SessionInfo) -> i64 {
-    info.updated.as_deref().or(Some(info.created.as_str())).and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond()).unwrap_or(0)
+    info.updated.as_deref().and_then(parse_ts_ms).or_else(|| parse_ts_ms(&info.created)).unwrap_or(0)
+}
+
+fn session_ts(info: &SessionInfo) -> &str {
+    info.updated.as_deref().filter(|t| !t.is_empty()).unwrap_or(&info.created)
+}
+
+fn provider_order(provider: &str) -> u8 {
+    match provider {
+        "claude" => 0,
+        "cursor" => 1,
+        "antigravity" => 2,
+        "codex" => 3,
+        _ => 4,
+    }
+}
+
+/// Matches TS `chatService.listSessions(undefined, projectPath)`: providers return raw
+/// `SessionInfo` without `manager` or `pinned`, so `all.sort(compareSessionsByActivity)` orders
+/// purely by activity time descending, with provider registration order across providers and
+/// Claude SDK's descending `sessionId` tie-break (`sdk.mjs:aPe`/`cPe`) on equal timestamps.
+fn sort_sessions_by_activity(sessions: &mut [SessionInfo]) {
+    sessions.sort_by(|a, b| {
+        stale_key(b)
+            .cmp(&stale_key(a))
+            .then_with(|| provider_order(&a.provider).cmp(&provider_order(&b.provider)))
+            .then_with(|| if a.provider == "claude" { b.id.cmp(&a.id) } else { std::cmp::Ordering::Equal })
+    });
 }
 
 /// The turn each message belongs to. Claude (`stampClaudeMessages`): by record uuid, else the turn of the message before it, never
@@ -615,19 +646,11 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
             }
         }
     }
-    // The order the reference indexes in: a manager chat, then a pinned one, then the most recently active first (`compareSessionsByActivity`).
-    let rank = |id: &str| -> u8 {
-        if c.query_row("SELECT 1 FROM manager_chats WHERE session_id=?1", [id], |_| Ok(())).is_ok() {
-            0
-        } else if c.query_row("SELECT 1 FROM session_pins WHERE session_id=?1", [id], |_| Ok(())).is_ok() {
-            1
-        } else {
-            2
-        }
-    };
-    let mut ranked: Vec<(u8, SessionInfo)> = out.into_iter().map(|s| (rank(&s.id), s)).collect();
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(stale_key(&b.1).cmp(&stale_key(&a.1))));
-    Ok(ranked.into_iter().map(|(_, s)| s).collect())
+    // Match TS `chatService.listSessions(undefined, projectPath)`: raw provider sessions carry no
+    // `manager`/`pinned` flags yet, so `all.sort(compareSessionsByActivity)` sorts purely by
+    // activity time descending (and Claude SDK breaks equal-ms ties by `sessionId` descending).
+    sort_sessions_by_activity(&mut out);
+    Ok(out)
 }
 
 fn results_page_limit(raw: Option<&String>) -> i64 {
@@ -763,26 +786,9 @@ pub(crate) async fn search_project_chats(s: &Server, name: &str, raw_query: &str
     let indexing = status(sessions.len() as i64);
     start_backfill(&server, &project, sessions.clone());
 
-    let mut results: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let needle = query.to_lowercase();
-    for info in &sessions {
-        if results.len() as i64 >= limit {
-            break;
-        }
-        if !info.title.clone().unwrap_or_default().to_lowercase().contains(&needle) {
-            continue;
-        }
-        seen.insert(info.id.clone());
-        results.push(json!({
-            "sessionId": info.id, "providerId": info.provider, "title": info.title, "snippet": info.title.clone().unwrap_or_default(), "messageId": "",
-            "matchedIn": "title", "ts": info.updated.clone().unwrap_or_else(|| info.created.clone()), "pinned": pinned.contains(&info.id), "tag": tags.get(&info.id).cloned().unwrap_or(Value::Null),
-        }));
-    }
-    let by_id: HashMap<&str, &SessionInfo> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
     let match_query = fts_query(&query);
-    let hits: Vec<(String, String, String, String)> = match (&index, match_query.is_empty()) {
-        (Some(c), false) => {
+    let hits: Vec<(String, String, String, String)> = match (&index, match_query.is_empty(), limit > 0) {
+        (Some(c), false, true) => {
             let read = || -> rusqlite::Result<Vec<(String, String, String, String)>> {
                 let mut stmt = c.prepare(
                     "SELECT session_id, message_id, ts, snippet(messages_fts, -1, '<mark>', '</mark>', '…', 12) FROM messages_fts WHERE messages_fts MATCH ?1 AND project_path = ?2 ORDER BY bm25(messages_fts) LIMIT ?3",
@@ -794,6 +800,43 @@ pub(crate) async fn search_project_chats(s: &Server, name: &str, raw_query: &str
         }
         _ => vec![],
     };
+    let results = collect_and_rank_search_results(&sessions, hits, &pinned, &tags, &designs, &query, limit);
+    Ok((results, indexing))
+}
+
+fn collect_and_rank_search_results(
+    sessions: &[SessionInfo],
+    hits: Vec<(String, String, String, String)>,
+    pinned: &HashSet<String>,
+    tags: &HashMap<String, Value>,
+    designs: &HashMap<String, String>,
+    query: &str,
+    limit: i64,
+) -> Vec<Value> {
+    let mut results: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let needle = query.to_lowercase();
+    for info in sessions {
+        if results.len() as i64 >= limit {
+            break;
+        }
+        if !info.title.as_deref().unwrap_or("").to_lowercase().contains(&needle) {
+            continue;
+        }
+        seen.insert(info.id.clone());
+        results.push(json!({
+            "sessionId": info.id,
+            "providerId": info.provider,
+            "title": info.title,
+            "snippet": info.title.clone().unwrap_or_default(),
+            "messageId": "",
+            "matchedIn": "title",
+            "ts": session_ts(info),
+            "pinned": pinned.contains(&info.id),
+            "tag": tags.get(&info.id).cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let by_id: HashMap<&str, &SessionInfo> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
     for (session_id, message_id, hit_ts, snippet) in hits {
         if results.len() as i64 >= limit {
             break;
@@ -802,10 +845,21 @@ pub(crate) async fn search_project_chats(s: &Server, name: &str, raw_query: &str
             continue;
         }
         let info = by_id.get(session_id.as_str());
-        let ts = info.map(|i| i.updated.clone().unwrap_or_else(|| i.created.clone())).unwrap_or(hit_ts);
+        let ts = info
+            .map(|i| session_ts(i))
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(hit_ts);
         results.push(json!({
-            "sessionId": session_id, "providerId": info.map(|i| json!(i.provider)).unwrap_or(Value::Null), "title": info.map(|i| json!(i.title)).unwrap_or(Value::Null), "snippet": snippet,
-            "messageId": message_id, "matchedIn": "content", "ts": ts, "pinned": pinned.contains(&session_id), "tag": tags.get(&session_id).cloned().unwrap_or(Value::Null),
+            "sessionId": session_id,
+            "providerId": info.map(|i| json!(i.provider)).unwrap_or(Value::Null),
+            "title": info.map(|i| json!(i.title)).unwrap_or(Value::Null),
+            "snippet": snippet,
+            "messageId": message_id,
+            "matchedIn": "content",
+            "ts": ts,
+            "pinned": pinned.contains(&session_id),
+            "tag": tags.get(&session_id).cloned().unwrap_or(Value::Null),
         }));
     }
     for r in results.iter_mut() {
@@ -813,7 +867,7 @@ pub(crate) async fn search_project_chats(s: &Server, name: &str, raw_query: &str
         r["designSlug"] = slug.map(Value::String).unwrap_or(Value::Null);
     }
     // Pinned first, then title matches above content, then the most recent of each.
-    let when = |v: &Value| v["ts"].as_str().and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
+    let when = |v: &Value| v["ts"].as_str().and_then(parse_ts_ms);
     results.sort_by(|a, b| {
         let (pa, pb) = (a["pinned"] == true, b["pinned"] == true);
         if pa != pb {
@@ -828,7 +882,7 @@ pub(crate) async fn search_project_chats(s: &Server, name: &str, raw_query: &str
             _ => std::cmp::Ordering::Equal,
         }
     });
-    Ok((results, indexing))
+    results
 }
 
 #[cfg(test)]
@@ -1064,5 +1118,116 @@ mod ai_search_tests {
         assert_eq!(stamps[4], None);
         let other = SessionInfo { provider: "codex".into(), ..info };
         assert!(stamp_turns(&other, &messages).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn search_limit_uses_activity_order_before_pin_sort_and_breaks_ties_like_reference() {
+        let mk = |id: &str, provider: &str, title: &str, updated: Option<&str>, created: &str| SessionInfo {
+            id: id.into(),
+            provider: provider.into(),
+            history_id: id.into(),
+            title: Some(title.into()),
+            created: created.into(),
+            updated: updated.map(str::to_owned),
+            path: None,
+        };
+
+        // 1. Pre-limit selection uses raw activity recency (no manager/pinned pre-boost), matching
+        // TS `chatService.listSessions` -> `searchProjectChats`: newer unpinned CHAT5 wins limit=1
+        // over older pinned CHAT4 (even with more occurrences of "zebra"), while limit=2 collects
+        // both and then promotes pinned CHAT4 ahead of CHAT5 in the post-limit sort.
+        let mut sessions = vec![
+            mk("chat0", "claude", "Plain chat", Some("2026-11-01T10:00:10.000Z"), "2026-11-01T10:00:00.000Z"),
+            mk("chat4", "claude", "zebra stripes and zebra crossings, zebra zebra", Some("2026-11-01T10:00:40.000Z"), "2026-11-01T10:00:00.000Z"),
+            mk("chat5", "claude", "a zebra in the tagged chat", Some("2026-11-01T10:00:50.000Z"), "2026-11-01T10:00:00.000Z"),
+        ];
+        sort_sessions_by_activity(&mut sessions);
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["chat5", "chat4", "chat0"]
+        );
+
+        let pinned: HashSet<String> = ["chat4".to_string()].into_iter().collect();
+        let mut tags = HashMap::new();
+        tags.insert("chat5".to_string(), json!({"id": 9, "name": "Important", "color": "#ff0000"}));
+        let designs = HashMap::new();
+        let content_hits = vec![
+            ("chat0".to_string(), "m0".to_string(), "2026-11-01T10:00:10.000Z".to_string(), "…<mark>zebra</mark>".to_string()),
+        ];
+
+        let lim1 = collect_and_rank_search_results(&sessions, content_hits.clone(), &pinned, &tags, &designs, "zebra", 1);
+        assert_eq!(lim1.len(), 1);
+        assert_eq!(lim1[0]["sessionId"], "chat5");
+        assert_eq!(lim1[0]["pinned"], false);
+        assert_eq!(lim1[0]["matchedIn"], "title");
+
+        let lim2 = collect_and_rank_search_results(&sessions, content_hits.clone(), &pinned, &tags, &designs, "zebra", 2);
+        assert_eq!(
+            lim2.iter().map(|r| r["sessionId"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["chat4", "chat5"]
+        );
+
+        let all = collect_and_rank_search_results(&sessions, content_hits, &pinned, &tags, &designs, "zebra", 30);
+        assert_eq!(
+            all.iter().map(|r| (r["sessionId"].as_str().unwrap(), r["matchedIn"].as_str().unwrap())).collect::<Vec<_>>(),
+            vec![("chat4", "title"), ("chat5", "title"), ("chat0", "content")]
+        );
+
+        // 2. Exact timestamp tie: Claude sessions break ties by sessionId descending (`sdk.mjs:aPe`),
+        // cross-provider ties follow TS registry order (claude, cursor, antigravity, codex),
+        // tags never alter sort order, and post-limit equal-ts ties preserve pre-sort order
+        // (sessions order for titles, bm25 order for content).
+        let same_ts = "2026-11-01T12:00:00.000Z";
+        let mut tied = vec![
+            mk("11111111-0000-4000-8000-000000000001", "claude", "zebra low id pinned", Some(same_ts), same_ts),
+            mk("ffffffff-0000-4000-8000-000000000002", "claude", "zebra high id", Some(""), same_ts),
+            mk("cx-1", "codex", "zebra codex", Some(same_ts), same_ts),
+            mk("cur-1", "cursor", "zebra cursor", Some(same_ts), same_ts),
+            mk("ag-1", "antigravity", "zebra agy", Some(same_ts), same_ts),
+            mk("body-a", "claude", "Body A", Some(same_ts), same_ts),
+            mk("body-b", "claude", "Body B", Some(same_ts), same_ts),
+        ];
+        sort_sessions_by_activity(&mut tied);
+        assert_eq!(
+            tied.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "ffffffff-0000-4000-8000-000000000002",
+                "body-b",
+                "body-a",
+                "11111111-0000-4000-8000-000000000001",
+                "cur-1",
+                "ag-1",
+                "cx-1",
+            ]
+        );
+
+        let tie_pinned: HashSet<String> = ["11111111-0000-4000-8000-000000000001".to_string()].into_iter().collect();
+        let mut tie_tags = HashMap::new();
+        tie_tags.insert("cx-1".to_string(), json!({"id": 1, "name": "Tag", "color": "#00ff00"}));
+
+        // Under limit=1 on an exact mtime tie, higher Claude sessionId wins before pin sort.
+        let tie_lim1 = collect_and_rank_search_results(&tied, vec![], &tie_pinned, &tie_tags, &designs, "zebra", 1);
+        assert_eq!(tie_lim1.len(), 1);
+        assert_eq!(tie_lim1[0]["sessionId"], "ffffffff-0000-4000-8000-000000000002");
+
+        // Post-limit with content hits in bm25 order (body-a before body-b) at the same timestamp:
+        // pinned first, then titles in sessions order (tag ignored), then content in bm25 order.
+        let bm25_hits = vec![
+            ("body-a".to_string(), "m1".to_string(), same_ts.to_string(), "<mark>zebra</mark> best".to_string()),
+            ("body-b".to_string(), "m2".to_string(), same_ts.to_string(), "<mark>zebra</mark> second".to_string()),
+        ];
+        let tie_all = collect_and_rank_search_results(&tied, bm25_hits, &tie_pinned, &tie_tags, &designs, "zebra", 30);
+        assert_eq!(
+            tie_all.iter().map(|r| r["sessionId"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec![
+                "11111111-0000-4000-8000-000000000001",
+                "ffffffff-0000-4000-8000-000000000002",
+                "cur-1",
+                "ag-1",
+                "cx-1",
+                "body-a",
+                "body-b",
+            ]
+        );
     }
 }
