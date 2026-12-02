@@ -79,12 +79,6 @@ impl Screen for FakeScreen {
         self.actions.lock().unwrap().push("sas");
         Ok(())
     }
-    fn can_lock_console(&self) -> bool {
-        true
-    }
-    fn lock_console(&self) {
-        self.actions.lock().unwrap().push("lock");
-    }
     /// Like a real encoder, starting to stream begins with a key frame.
     fn streaming(&self, on: bool) {
         self.streaming_calls.lock().unwrap().push(on);
@@ -333,37 +327,6 @@ fn ctrl_alt_del_works_from_the_desktop_with_full_rights_only() {
     t.send(&tv.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut t, &mut tv, "control");
     t.send(&tv.seal(&json!({"t":"sas"}))).unwrap();
-    assert_eq!(next(&mut t, &mut tv, "blocked")["reason"], "needs-direct");
-    assert_eq!(w.screen.actions.lock().unwrap().len(), 1, "nothing more reached the console");
-}
-
-/// `lock` locks the console from the normal desktop on the direct path and the relay, says so in
-/// `caps.lock`, and is refused where it means nothing (already locked) and on a capped session.
-#[test]
-fn lock_locks_the_console_with_full_rights_from_the_desktop() {
-    let w = World::new(SurfaceKind::None);
-    let (mut link, mut v, session, svc) = enroll(&w, Path::Relay, None, 52, &Authenticator::new(52));
-    assert_eq!(session["caps"]["lock"], true);
-    link.send(&v.seal(&json!({"t":"lock"}))).unwrap();
-    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "view-only", "control first");
-    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
-    next(&mut link, &mut v, "control");
-    link.send(&v.seal(&json!({"t":"lock"}))).unwrap();
-    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
-    next(&mut link, &mut v, "pong");
-    assert_eq!(*w.screen.actions.lock().unwrap(), vec!["lock"]);
-    *w.screen.surface.lock().unwrap() = SurfaceKind::Lock;
-    std::thread::sleep(Duration::from_millis(60));
-    link.send(&v.seal(&json!({"t":"lock"}))).unwrap();
-    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "not-desktop", "already locked");
-    drop(link);
-    svc.join().unwrap();
-
-    *w.screen.surface.lock().unwrap() = SurfaceKind::None;
-    let (mut t, mut tv, _ts, _tsvc) = enroll(&w, Path::Tunnel, None, 53, &Authenticator::new(53));
-    t.send(&tv.seal(&json!({"t":"control","enabled":true}))).unwrap();
-    next(&mut t, &mut tv, "control");
-    t.send(&tv.seal(&json!({"t":"lock"}))).unwrap();
     assert_eq!(next(&mut t, &mut tv, "blocked")["reason"], "needs-direct");
     assert_eq!(w.screen.actions.lock().unwrap().len(), 1, "nothing more reached the console");
 }

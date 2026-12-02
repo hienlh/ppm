@@ -5,8 +5,7 @@
 //! thread, so they always act on the desktop the user would see. The attach code is adapted from
 //! the September helper's `worker_bin/desktop_follow.rs`.
 //!
-//! Read-only: windows are enumerated and their processes queried; nothing is switched or changed,
-//! except by `lock_workstation`, which locks the console when a viewer asks (`lock`).
+//! Read-only: windows are enumerated and their processes queried; nothing is switched or changed.
 
 use std::ffi::c_void;
 use windows::core::PWSTR;
@@ -33,17 +32,6 @@ extern "system" {
     fn WindowFromPoint(point: Point) -> isize;
     fn GetAncestor(hWnd: isize, gaFlags: u32) -> isize;
     fn GetCursorPos(point: *mut Point) -> i32;
-    fn LockWorkStation() -> i32;
-}
-
-/// Locks the console, as Win+L does (Windows ignores a simulated Win+L). Called on the worker's
-/// desktop thread, inside the console session, while the normal desktop is the input desktop.
-pub fn lock_workstation() -> Result<(), String> {
-    if unsafe { LockWorkStation() } != 0 {
-        Ok(())
-    } else {
-        Err(format!("LockWorkStation: {}", std::io::Error::last_os_error()))
-    }
 }
 
 #[repr(C)]

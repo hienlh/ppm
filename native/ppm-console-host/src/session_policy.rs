@@ -231,26 +231,6 @@ pub fn clipboard_decision(control: bool, capped: bool, surface: SurfaceKind) -> 
     }
 }
 
-/// Whether a session may lock the console now: a service that can, control on, full rights (a
-/// capped session's user could lock the machine themselves, but the lock screen is a sensitive
-/// surface and the door keeps out of it), from the normal desktop. Already locked or signing in:
-/// nothing to do.
-pub fn lock_decision(can_lock: bool, control: bool, capped: bool, surface: SurfaceKind) -> Result<(), BlockedReason> {
-    if !can_lock {
-        return Err(BlockedReason::Unsupported);
-    }
-    if !control {
-        return Err(BlockedReason::ViewOnly);
-    }
-    if capped {
-        return Err(BlockedReason::NeedsDirect);
-    }
-    match surface {
-        SurfaceKind::None | SurfaceKind::Elevated => Ok(()),
-        _ => Err(BlockedReason::NotDesktop),
-    }
-}
-
 /// Whether a session may turn privacy mode on now (security design D16): it blocks the machine's
 /// own mouse and keyboard, which the signed-in user cannot do, so a capped session never may;
 /// with control on, from the normal desktop. Turning it off is always allowed.
@@ -455,19 +435,6 @@ mod tests {
         assert_eq!(clipboard_decision(true, true, Elevated), Err(BlockedReason::NeedsDirect));
         for s in [Login, Lock, Uac, Secure, Unknown] {
             assert_eq!(clipboard_decision(true, false, s), Err(BlockedReason::NotDesktop), "{s:?}");
-        }
-    }
-
-    #[test]
-    fn locking_needs_a_service_that_can_control_full_rights_and_the_desktop() {
-        use SurfaceKind::*;
-        assert_eq!(lock_decision(false, true, false, None), Err(BlockedReason::Unsupported));
-        assert_eq!(lock_decision(true, false, false, None), Err(BlockedReason::ViewOnly));
-        assert_eq!(lock_decision(true, true, true, None), Err(BlockedReason::NeedsDirect), "a capped session");
-        assert_eq!(lock_decision(true, true, false, None), Ok(()));
-        assert_eq!(lock_decision(true, true, false, Elevated), Ok(()), "an admin window in front");
-        for s in [Login, Lock, Uac, Secure, Unknown] {
-            assert_eq!(lock_decision(true, true, false, s), Err(BlockedReason::NotDesktop), "{s:?}");
         }
     }
 

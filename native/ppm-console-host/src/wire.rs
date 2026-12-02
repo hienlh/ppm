@@ -82,8 +82,6 @@ pub enum WorkerCommand {
     Privacy(bool),
     /// Capture the machine's sound and send it as `KIND_AUDIO` packets, or stop (security design D14).
     Audio(bool),
-    /// Lock the console (the normal desktop only, checked again by the worker).
-    Lock,
 }
 
 impl<'de> Deserialize<'de> for SurfaceKind {
