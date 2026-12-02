@@ -881,6 +881,9 @@ struct Listing {
 struct Meta {
     id: Option<String>,
     cwd: Option<String>,
+    /// One step of another session (a subagent's rollout), which is not a session of its own.
+    child: bool,
+    timestamp: Option<String>,
 }
 
 struct Cached {
@@ -942,7 +945,7 @@ impl HeaderIndex {
         }
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *fresh += 1;
-        let meta = header_of(&file.path).map(|h| Meta { id: h["id"].as_str().map(str::to_owned), cwd: h["cwd"].as_str().map(str::to_owned) });
+        let meta = header_of(&file.path).map(|h| Meta { id: h["id"].as_str().map(str::to_owned), cwd: h["cwd"].as_str().map(str::to_owned), child: h["parent_thread_id"].is_string(), timestamp: h["timestamp"].as_str().map(str::to_owned) });
         inner.headers.insert(file.path.clone(), Cached { size: file.size, modified: file.modified, meta: meta.clone() });
         meta
     }
@@ -994,6 +997,35 @@ impl HeaderIndex {
         None
     }
 
+    /// Every rollout under `roots` that ran in `project_path` and is a session of its own (`listCodexRollouts`), newest first; the first
+    /// folder to hold a thread's id wins. The walk is made now, so a rollout written a moment ago is listed.
+    pub(crate) fn list(&self, roots: &[PathBuf], project_path: &str) -> Vec<ListedRollout> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let began = std::time::Instant::now();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for root in roots {
+            self.refresh(&mut inner, root, began);
+            let files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = inner.listings[root].files.iter().map(|f| (f.path.clone(), f.size, f.modified)).collect();
+            for (path, size, modified) in files {
+                let mut ignored = 0usize;
+                let Some(meta) = self.meta(&mut inner, &FileStat { path: path.clone(), size, modified }, &mut ignored) else { continue };
+                if meta.child || !meta.cwd.as_deref().is_some_and(|cwd| same_dir(cwd, project_path)) {
+                    continue;
+                }
+                let named = path.file_stem().and_then(|n| n.to_str()).and_then(|n| n.get(n.len().saturating_sub(36)..)).filter(|t| uuid::Uuid::parse_str(t).is_ok()).map(str::to_owned);
+                let Some(id) = meta.id.clone().or(named) else { continue };
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let modified_ms = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+                out.push(ListedRollout { id, path, modified_ms, created: meta.timestamp.clone() });
+            }
+        }
+        out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+        out
+    }
+
     pub(crate) fn lookup(&self, roots: &[PathBuf], project_path: &str, thread_id: &str, budget: usize) -> Option<PathBuf> {
         self.lookup_since(std::time::Instant::now(), roots, project_path, thread_id, budget)
     }
@@ -1006,6 +1038,14 @@ impl HeaderIndex {
         self.pass(&mut inner, roots, project_path, thread_id, budget, &mut spent, recent)
             .or_else(|| self.pass(&mut inner, roots, project_path, thread_id, budget, &mut spent, began))
     }
+}
+
+/// A rollout found by its folder's headers: the thread it holds and when it last changed.
+pub(crate) struct ListedRollout {
+    pub id: String,
+    pub path: PathBuf,
+    pub modified_ms: i64,
+    pub created: Option<String>,
 }
 
 static HEADERS: LazyLock<HeaderIndex> = LazyLock::new(HeaderIndex::default);
@@ -1029,6 +1069,11 @@ pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, proj
         return None;
     }
     HEADERS.lookup(&sessions_roots(ppm_home, default_root), project_path, thread_id, MAX_HEADER_PROBES)
+}
+
+/// The project's Codex sessions on disk, in every account's folder and the default one.
+pub(crate) fn project_rollouts(ppm_home: &Path, default_root: Option<PathBuf>, project_path: &str) -> Vec<ListedRollout> {
+    HEADERS.list(&sessions_roots(ppm_home, default_root), project_path)
 }
 
 /// The default sessions folder: `$CODEX_HOME/sessions` or `~/.codex/sessions`, never one inside PPM's own folder.

@@ -403,10 +403,15 @@ await runPaired("AI tab tools",async kit=>{
   const cask=(n,text,at)=>crec({type:"user",uuid:"aaaaaaaa-0000-4000-8000-0000000000"+n,promptId:"pppppppp-0000-4000-8000-0000000000"+n,timestamp:at,message:{role:"user",content:text}});
   const creply=(n,text,at)=>crec({type:"assistant",uuid:"bbbbbbbb-0000-4000-8000-0000000000"+n,timestamp:at,message:{id:"msg_find"+n,role:"assistant",model:"claude-sonnet-5-5",content:[{type:"text",text}]}});
   const claudeFile=id=>H+"/.claude/projects/"+fslug+"/"+id+".jsonl";
+  // Which chat the index reads first is the one changed most recently, so every file gets a modification time of its own, a minute
+  // after the one before it: the order does not depend on how fast the two servers write.
+  let tick=0;
+  const stamp=(...files)=>{const t=Date.parse("2026-12-01T12:00:00.000Z")/1000+(++tick)*60;for(const f of files)utimesSync(f,t,t);};
   const claudeChat=async(label,title,records)=>{
     const id=(await call("POST","/api/project/find/chat/sessions",{providerId:"claude",title}))[1].data.id;
     names.set(id,label);
     writeFileSync(claudeFile(id),records.map(r=>r(id)).join(""));
+    stamp(claudeFile(id));
     return id;
   };
   const cxRollout=(id,body)=>ro("session_meta",{id,cwd:findDir,timestamp:"2026-12-01T09:00:00.000Z"})+body;
@@ -416,6 +421,7 @@ await runPaired("AI tab tools",async kit=>{
     assert.ok(out.migrated,"the Codex chat was renamed to its thread");
     names.set(id,label);names.set(out.migrated,label);
     putRollout(out.migrated,cxRollout(out.migrated,body));
+    stamp(...codexRoots.map(r=>rolloutFile(r,out.migrated)));
     return out.migrated;
   };
   // Reads the chat list's search the way the UI does until nothing is running, so the index holds what is on disk.
@@ -465,7 +471,9 @@ await runPaired("AI tab tools",async kit=>{
   await sessShape("after a search of the chat list has read them",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}],["search_sessions",{query:"zebrafinch"}],["search_sessions",{query:"narwhal"}]]);
   // A conversation that grew is read again; an answer already indexed stays.
   appendFileSync(claudeFile(zebra),cask("04","A gannet joins the zebrafinch","2026-12-01T12:00:00.000Z")(zebra)+creply("04","Gannet noted","2026-12-01T12:00:01.000Z")(zebra));
+  stamp(claudeFile(zebra));
   for(const r of codexRoots)appendFileSync(rolloutFile(r,narwhal),ro("event_msg",{type:"task_started",turn_id:"turn-nnnnnnn3"})+ro("event_msg",{type:"user_message",message:"A gannet follows the narwhal"})+ro("event_msg",{type:"agent_message",message:"Gannet seen"})+ro("event_msg",{type:"task_complete",turn_id:"turn-nnnnnnn3"}));
+  stamp(...codexRoots.map(r=>rolloutFile(r,narwhal)));
   await sessShape("a conversation that grew is not read until the next search",[["search_sessions",{query:"gannet"}]]);
   await settleIndex("gannet");
   await sessShape("after the next search",[["search_sessions",{query:"gannet"}],["search_sessions",{query:"zebrafinch"}],["search_sessions",{query:"narwhal"}]]);
@@ -473,6 +481,18 @@ await runPaired("AI tab tools",async kit=>{
   assert.equal((await call("DELETE","/api/project/find/chat/sessions/"+pelican))[0],200);
   await settleIndex("pelican");
   await sessShape("after a chat was deleted",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}]]);
+
+  // Chats that exist only on disk (no chat row, nothing created through the API): a Claude transcript and a Codex rollout of the project.
+  // The chat list's search lists them from the disk, indexes them, and the tool finds what only their answers say.
+  const lapwing=crypto.randomUUID(),curlew=crypto.randomUUID();
+  names.set(lapwing,"disk-claude");names.set(curlew,"disk-codex");
+  writeFileSync(claudeFile(lapwing),[cask("05","List the waders","2026-12-01T15:00:00.000Z"),creply("05","The lapwing is a wader","2026-12-01T15:00:01.000Z")].map(r=>r(lapwing)).join(""));
+  putRollout(curlew,cxRollout(curlew,ro("event_msg",{type:"task_started",turn_id:"turn-ccccccc1"})+ro("event_msg",{type:"user_message",message:"List the shore birds"})+ro("event_msg",{type:"agent_message",message:"The curlew has a long bill"})+ro("event_msg",{type:"task_complete",turn_id:"turn-ccccccc1"})));
+  stamp(claudeFile(lapwing));stamp(...codexRoots.map(r=>rolloutFile(r,curlew)));
+  await settleIndex("lapwing");
+  await sessShape("a Claude and a Codex chat that exist only on disk",[
+    ["search_sessions",{query:"lapwing"}],["search_sessions",{query:"curlew"}],["search_sessions",{query:"waders"}],["search_sessions",{query:"shore birds"}],["search_sessions",{query:"List the"}],
+  ]);
 
   // ---- Cursor and Antigravity chats found by their content, with no chat row: both providers' sessions are files in the shared HOME, so
   // each side writes its own (an id per side, mapped to one name) and removes them when done. Antigravity is listed per project in both.

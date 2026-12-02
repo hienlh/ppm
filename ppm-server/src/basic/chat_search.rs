@@ -259,6 +259,21 @@ fn index_session(s: &Server, c: &Connection, project_path: &str, info: &SessionI
     write_index(c, project_path, info, mtime, &messages)
 }
 
+/// When a session was indexed, in ms: later than any before it, so that "newest indexed first" is the order they were indexed in even
+/// when two sessions are written within one millisecond.
+fn indexed_at() -> i64 {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = now.max(last + 1);
+        match LAST.compare_exchange(last, next, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
 /// Replaces a session's rows with its messages, each stamped with the turn it belongs to, and records the version that wrote them.
 fn write_index(c: &Connection, project_path: &str, info: &SessionInfo, mtime: i64, messages: &[Value]) -> rusqlite::Result<()> {
     let stamps = stamp_turns(info, messages);
@@ -281,7 +296,7 @@ fn write_index(c: &Connection, project_path: &str, info: &SessionInfo, mtime: i6
         c.execute(
             "INSERT INTO session_meta (session_id, project_path, provider_id, title, jsonl_mtime, indexed_at, msg_count, indexer_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT(session_id) DO UPDATE SET project_path=excluded.project_path, provider_id=excluded.provider_id, title=excluded.title, jsonl_mtime=excluded.jsonl_mtime, indexed_at=excluded.indexed_at, msg_count=excluded.msg_count, indexer_version=excluded.indexer_version",
-            params![info.id, project_path, info.provider, info.title.clone().unwrap_or_default(), mtime, jiff::Timestamp::now().as_millisecond(), count, INDEXER_VERSION],
+            params![info.id, project_path, info.provider, info.title.clone().unwrap_or_default(), mtime, indexed_at(), count, INDEXER_VERSION],
         )?;
         Ok(())
     })();
@@ -472,7 +487,7 @@ fn first_prompt(path: &std::path::Path) -> String {
 fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::Result<Vec<SessionInfo>> {
     let project_path = crate::api::chat_project_path(c, home, name).ok();
     let mut stmt = c.prepare(
-        "SELECT s.id, s.created, c.id IS NOT NULL, ag.id IS NOT NULL, cur.id IS NOT NULL, coalesce(ag.acp_id, cur.cli_id), st.title, s.title, coalesce(o.provider, '')
+        "SELECT s.id, s.created, c.id IS NOT NULL, ag.id IS NOT NULL, cur.id IS NOT NULL, coalesce(ag.acp_id, cur.cli_id), st.title, s.title, coalesce(o.provider, ''), c.thread_id
          FROM chat_sessions s
          LEFT JOIN codex_sessions c ON c.id=s.id
          LEFT JOIN antigravity_sessions ag ON ag.id=s.id
@@ -483,7 +498,7 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
     )?;
     let rows = stmt
         .query_map([name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, Option<String>>(7)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(9)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     // Antigravity's sessions on disk, with what the disk says of each (`listSessionsByDir`), and Cursor's that ran in this folder.
@@ -491,7 +506,7 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
     let cursor_disk: Vec<(String, String, String)> = project_path.as_deref().map(crate::cursor::list_project_disk_sessions).unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for (id, created, codex, agy, cursor, mapped, custom, plain) in rows {
+    for (id, created, codex, agy, cursor, mapped, custom, plain, thread) in rows {
         if agy || cursor {
             // A chat is the provider's own session under the id that provider gave it; one that never ran has no conversation to find.
             let Some(history_id) = mapped else { continue };
@@ -511,6 +526,8 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
         let file = transcript.file.filter(|_| transcript.exists);
         // The reference lists what has a conversation on disk: a chat that never ran is not there to find.
         let Some(path) = file.as_ref() else { continue };
+        seen.insert(id.clone());
+        seen.extend(thread);
         // A name kept beside the conversation (a rename, or the title the first message was sent under), else its opening prompt.
         let stored: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&id], |r| r.get(0)).optional()?;
         let title = Some(stored.unwrap_or_else(|| if codex { crate::tab_tools::codex_turns::rollout_title(path).unwrap_or_else(|| "Codex session".into()) } else { first_prompt(path) }));
@@ -528,7 +545,50 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
             out.push(SessionInfo { history_id: id.clone(), id, provider: "cursor".into(), title: Some(title), created, updated: modified, path: None });
         }
     }
-    Ok(out)
+    // Claude's transcripts and Codex's rollouts of the project that no chat row of ours names (`listSessionsByDir`).
+    let stored_title = |id: &str| c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [id], |r| r.get::<_, String>(0)).optional().ok().flatten();
+    if let Some(dir) = project_path.as_deref().and_then(crate::basic::chat_misc::claude_project_dir) {
+        let mut files: Vec<(String, std::path::PathBuf, i64)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                let id = path.file_name()?.to_str()?.strip_suffix(".jsonl")?.to_owned();
+                uuid::Uuid::parse_str(&id).ok()?;
+                let modified = e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+                Some((id, path, modified))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, path, modified) in files {
+            if seen.insert(id.clone()) {
+                let title = stored_title(&id).unwrap_or_else(|| first_prompt(&path));
+                out.push(SessionInfo { history_id: id.clone(), id, provider: "claude".into(), title: Some(title), created: iso(modified), updated: Some(iso(modified)), path: Some(path) });
+            }
+        }
+    }
+    if let Some(path) = project_path.as_deref() {
+        for r in crate::tab_tools::codex_turns::project_rollouts(home, crate::tab_tools::codex_turns::default_sessions_root(), path) {
+            if seen.insert(r.id.clone()) {
+                let title = stored_title(&r.id).unwrap_or_else(|| crate::tab_tools::codex_turns::rollout_title(&r.path).unwrap_or_else(|| "Codex session".into()));
+                out.push(SessionInfo { history_id: r.id.clone(), id: r.id, provider: "codex".into(), title: Some(title), created: r.created.unwrap_or_else(|| iso(r.modified_ms)), updated: Some(iso(r.modified_ms)), path: Some(r.path) });
+            }
+        }
+    }
+    // The order the reference indexes in: a manager chat, then a pinned one, then the most recently active first (`compareSessionsByActivity`).
+    let rank = |id: &str| -> u8 {
+        if c.query_row("SELECT 1 FROM manager_chats WHERE session_id=?1", [id], |_| Ok(())).is_ok() {
+            0
+        } else if c.query_row("SELECT 1 FROM session_pins WHERE session_id=?1", [id], |_| Ok(())).is_ok() {
+            1
+        } else {
+            2
+        }
+    };
+    let mut ranked: Vec<(u8, SessionInfo)> = out.into_iter().map(|s| (rank(&s.id), s)).collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(stale_key(&b.1).cmp(&stale_key(&a.1))));
+    Ok(ranked.into_iter().map(|(_, s)| s).collect())
 }
 
 fn results_page_limit(raw: Option<&String>) -> i64 {
