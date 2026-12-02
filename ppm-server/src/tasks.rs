@@ -4,10 +4,11 @@ mod detail;
 mod history;
 mod input;
 mod lifecycle;
-mod list;
+pub(crate) mod list;
+pub(crate) mod store;
 pub(crate) mod wake;
 pub(crate) mod wake_budget;
-mod write;
+pub(crate) mod write;
 use crate::{api, Server};
 use axum::{
     extract::{Path, State},

@@ -98,24 +98,34 @@ fn decorate(
     Ok(())
 }
 
+pub(crate) fn one_at(
+    db: &Connection,
+    chats: &crate::chat::socket::Chats,
+    id: &str,
+    today: &str,
+) -> Result<Option<Value>, api::Failure> {
+    Ok(related_at(db, chats, Some(id), None, false, today)?.pop())
+}
+
 pub(super) fn one(
     db: &Connection,
     chats: &crate::chat::socket::Chats,
     id: &str,
 ) -> Result<Option<Value>, api::Failure> {
-    Ok(related(db, chats, Some(id), None, false)?.pop())
+    one_at(db, chats, id, &jiff::Zoned::now().date().to_string())
 }
 
-pub(super) fn related(
+pub(crate) fn related_at(
     db: &Connection,
     chats: &crate::chat::socket::Chats,
     id: Option<&str>,
     parent: Option<&str>,
     deleted: bool,
+    today: &str,
 ) -> Result<Vec<Value>, api::Failure> {
     let mut stmt = db.prepare(include_str!("list.sql"))?;
     let rows=stmt.query_map(named_params!{
-        ":today":jiff::Zoned::now().date().to_string(),":project":"all",":id":id,":deleted":deleted,":parent":parent,":closed":true,
+        ":today":today,":project":"all",":id":id,":deleted":deleted,":parent":parent,":closed":true,
         ":groups":"[]",":types":"[]",":person":"",":tag":"",":session":"",":text":"",":snoozed":true
     },|r|r.get::<_,String>(0))?;
     let mut tasks = Vec::new();
@@ -125,4 +135,14 @@ pub(super) fn related(
         tasks.push(task);
     }
     Ok(tasks)
+}
+
+pub(super) fn related(
+    db: &Connection,
+    chats: &crate::chat::socket::Chats,
+    id: Option<&str>,
+    parent: Option<&str>,
+    deleted: bool,
+) -> Result<Vec<Value>, api::Failure> {
+    related_at(db, chats, id, parent, deleted, &jiff::Zoned::now().date().to_string())
 }

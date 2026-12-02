@@ -23,6 +23,35 @@ pub(super) fn missing(
     })
 }
 
+pub(crate) fn jira_site(db: &Connection, project_name: &str) -> Result<Option<String>, api::Failure> {
+    let pasted = db
+        .query_row(
+            "SELECT json_extract(extra,'$.taskJiraSite') FROM project_settings WHERE name=?",
+            [project_name],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(pasted.and_then(|s| {
+        let uri = s
+            .trim()
+            .split(['?', '#'])
+            .next()?
+            .parse::<axum::http::Uri>()
+            .ok()?;
+        let auth = uri.authority()?;
+        if !matches!(uri.scheme_str(), Some("https" | "http")) || auth.as_str().contains('@') {
+            return None;
+        }
+        Some(format!(
+            "{}://{}{}",
+            uri.scheme_str()?,
+            auth,
+            uri.path().trim_end_matches('/')
+        ))
+    }))
+}
+
 pub(super) async fn read(State(s): State<Server>, Path(id): Path<String>) -> Reply {
     let chats = s.chats.clone();
     api::db(s, move |db| {
@@ -32,32 +61,7 @@ pub(super) async fn read(State(s): State<Server>, Path(id): Path<String>) -> Rep
         };
         let children = list::related(&tx, &chats, None, Some(&id), false)?;
         let states = link_states(&tx, &chats, &task)?;
-        let pasted = tx
-            .query_row(
-                "SELECT json_extract(extra,'$.taskJiraSite') FROM project_settings WHERE name=?",
-                [task["project"].as_str()],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        let site = pasted.and_then(|s| {
-            let uri = s
-                .trim()
-                .split(['?', '#'])
-                .next()?
-                .parse::<axum::http::Uri>()
-                .ok()?;
-            let auth = uri.authority()?;
-            if !matches!(uri.scheme_str(), Some("https" | "http")) || auth.as_str().contains('@') {
-                return None;
-            }
-            Some(format!(
-                "{}://{}{}",
-                uri.scheme_str()?,
-                auth,
-                uri.path().trim_end_matches('/')
-            ))
-        });
+        let site = jira_site(&tx, task["project"].as_str().unwrap_or_default())?;
         Ok((
             StatusCode::OK,
             api::ok(json!({"task":task,"children":children,"linkStates":states,"jiraSite":site})),
@@ -66,7 +70,7 @@ pub(super) async fn read(State(s): State<Server>, Path(id): Path<String>) -> Rep
     .await
 }
 
-fn link_states(
+pub(crate) fn link_states(
     db: &Connection,
     chats: &crate::chat::socket::Chats,
     task: &Value,

@@ -314,7 +314,13 @@ pub(crate) fn advance_news(db: &Connection, key: &str, cursor: (i64, i64)) -> ru
     advance(db, key, cursor)
 }
 
-enum Outcome {
+pub(crate) fn has_pending_history(db: &Connection, key: &str, history_id: i64, now: i64) -> bool {
+    pending_news(db, key, now)
+        .map(|n| n.history.iter().any(|h| h["id"].as_i64() == Some(history_id)))
+        .unwrap_or(false)
+}
+
+pub(crate) enum Outcome {
     Sent(String),
     NoSession,
     Nothing,
@@ -361,7 +367,7 @@ fn prepare(db: &mut Connection, key: &str, by_user: bool, now: i64) -> Result<Re
     Ok(Ok(Ready { manager, project, text, held, cursor: news.cursor }))
 }
 
-async fn wake_manager(s: Server, key: String) -> Result<Outcome, api::Failure> {
+pub(crate) async fn wake_manager(s: Server, key: String) -> Result<Outcome, api::Failure> {
     let Some(_waking) = Waking::begin(&key) else {
         return Ok(Outcome::Error("A wake of this manager is already on its way".into()));
     };
