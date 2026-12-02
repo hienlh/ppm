@@ -758,6 +758,16 @@ mod tests {
         now: Arc<AtomicI64>,
         created: Arc<TelegramTaskCreated>,
         approvals: ApprovalCards,
+        lifecycle: tokio::sync::broadcast::Sender<Lifecycle>,
+    }
+
+    fn seed_ppm_task(server: &Server, project_key: &str, body: &Value, now: i64) -> Value {
+        let mut db = store::open_db(server).unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let (id, _) = crate::tasks::write::create_row_with(&tx, project_key, body, now, &WriteActor::ppm_user()).unwrap();
+        let task = store::showable_task(&tx, &server.chats, &id, "2026-11-16").unwrap();
+        tx.commit().unwrap();
+        task
     }
 
     fn setup_rig() -> Rig {
@@ -781,9 +791,10 @@ mod tests {
             ..Default::default()
         });
         let control = Arc::new(WordsControl::default());
+        let lifecycle = tokio::sync::broadcast::channel::<Lifecycle>(32).0;
         ports::install(Ports {
             control: control.clone(),
-            lifecycle: tokio::sync::broadcast::channel::<Lifecycle>(16).0,
+            lifecycle: lifecycle.clone(),
         });
         let c = Arc::new(client(&fake));
         let can = backend.clone();
@@ -839,7 +850,7 @@ mod tests {
             voice: Arc::new(NoVoice),
             cards: Arc::new(CardReplies::none()),
         });
-        Rig { _dir: dir, server, inbound, fake, control, queue, now, created, approvals }
+        Rig { _dir: dir, server, inbound, fake, control, queue, now, created, approvals, lifecycle }
     }
 
     fn text_update(now_ms: i64, id: i64, text: &str, reply_to: Option<i64>) -> Value {
@@ -885,53 +896,142 @@ mod tests {
 
     #[tokio::test]
     async fn created_task_card_edits_urgency_and_undo_soft_deletes() {
+        use axum::{body::{to_bytes, Body}, http::{Request, StatusCode}, routing::post};
+        use tower::ServiceExt;
+
         let _g = PORTS_LOCK.lock().await;
         let r = setup_rig();
-        let now = r.now.load(Ordering::Relaxed);
-        let actor = WriteActor {
-            kind: "assistant",
-            label: "PPM Assistant",
-            session_id: Some("asst-1"),
-            via: "telegram",
-            unattended: false,
-            reason: None,
+        r.created.attach();
+        tokio::task::yield_now().await;
+
+        let mcp_token = "tok-asst-card-e2e";
+        r.server.sessions_tokens.insert_test(
+            mcp_token,
+            crate::assistant::sessions::PROJECT,
+            "asst-1",
+        );
+        let app = crate::tasks::routes()
+            .route("/api/sessions-mcp", post(crate::specs::mcp::sessions))
+            .with_state(r.server.clone());
+
+        let call_mcp = |app: axum::Router, body: Value| async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/sessions-mcp")
+                .header("authorization", format!("Bearer {mcp_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
         };
-        let (task, hid) = store::create_with_actor(
-            &r.server,
-            "/p/alpha",
-            &json!({"title": "Ship release notes", "urgency": "week", "importance": "should"}),
-            &actor,
-            now,
-            "2026-11-16",
-        )
-        .unwrap();
-        let task_id = task["id"].as_str().unwrap().to_owned();
-        // Unattended or non-assistant events are ignored; assistant + telegram is buffered and flushed on turn end.
-        r.created.on_task_created(store::TaskCreatedEvent {
-            task_id: task_id.clone(),
-            history_id: Some(hid),
-            actor_kind: "assistant".into(),
-            actor_session_id: Some("asst-1".into()),
-            via: "telegram".into(),
-            unattended: true,
+
+        // 1. Ordinary PPM HTTP POST /api/tasks creates a task (user/ppm) and sends NO Telegram card.
+        let http_req = Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"project":"alpha","title":"Ordinary PPM task","urgency":"today"}).to_string()))
+            .unwrap();
+        let http_resp = app.clone().oneshot(http_req).await.unwrap();
+        assert_eq!(http_resp.status(), StatusCode::OK);
+        let _ = r.lifecycle.send(Lifecycle::TurnEnded {
+            session_id: "asst-1".into(),
+            outcome: ports::Outcome::Done,
+            error: None,
+            cancelled_by: None,
+            final_text: None,
+            turn_still_running: false,
+            origin: Some("telegram".into()),
+            stop: None,
         });
-        r.created.flush("asst-1");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        r.queue.when_idle().await;
+        assert!(r.fake.sent("sendMessage").is_empty(), "ordinary PPM create must send no card");
+
+        // 2. Unattended watch turn and browser WS turn via real ppm_task_create send NO Telegram card.
+        for (origin, title) in [
+            (crate::assistant::full_mode::TurnOrigin::Watch, "Unattended watch task"),
+            (crate::assistant::full_mode::TurnOrigin::Ws, "Browser Assistant task"),
+        ] {
+            r.server.chats.set_test_origin(crate::assistant::sessions::PROJECT, "asst-1", Some(origin));
+            let res = call_mcp(
+                app.clone(),
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"ppm_task_create","arguments":{"project":"alpha","title":title}}
+                }),
+            )
+            .await;
+            assert_ne!(res["result"]["isError"], true, "{res}");
+            let _ = r.lifecycle.send(Lifecycle::TurnEnded {
+                session_id: "asst-1".into(),
+                outcome: ports::Outcome::Done,
+                error: None,
+                cancelled_by: None,
+                final_text: None,
+                turn_still_running: false,
+                origin: Some(origin.channel().into()),
+                stop: None,
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            r.queue.when_idle().await;
+            assert!(r.fake.sent("sendMessage").is_empty(), "{title} must send no card");
+        }
+
+        // 3. Qualifying Telegram-origin Assistant turn calling real /api/sessions-mcp ppm_task_create!
+        r.server.chats.set_test_origin(
+            crate::assistant::sessions::PROJECT,
+            "asst-1",
+            Some(crate::assistant::full_mode::TurnOrigin::Telegram),
+        );
+        let res = call_mcp(
+            app.clone(),
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{
+                    "name":"ppm_task_create",
+                    "arguments":{"project":"alpha","title":"Ship release notes","urgency":"week","importance":"should"}
+                }
+            }),
+        )
+        .await;
+        assert_ne!(res["result"]["isError"], true, "{res}");
+        let task_id: String = store::open_db(&r.server)
+            .unwrap()
+            .query_row("SELECT id FROM tasks WHERE title='Ship release notes'", [], |row| row.get(0))
+            .unwrap();
+
+        // Card waits until the Assistant turn ends.
+        tokio::time::sleep(Duration::from_millis(30)).await;
         r.queue.when_idle().await;
         assert!(r.fake.sent("sendMessage").is_empty());
 
-        r.created.on_task_created(store::TaskCreatedEvent {
-            task_id: task_id.clone(),
-            history_id: Some(hid),
-            actor_kind: "assistant".into(),
-            actor_session_id: Some("asst-1".into()),
-            via: "telegram".into(),
-            unattended: false,
+        let _ = r.lifecycle.send(Lifecycle::TurnEnded {
+            session_id: "asst-1".into(),
+            outcome: ports::Outcome::Done,
+            error: None,
+            cancelled_by: None,
+            final_text: None,
+            turn_still_running: false,
+            origin: Some("telegram".into()),
+            stop: None,
         });
-        r.created.flush("asst-1");
+        for _ in 0..40 {
+            if !r.fake.sent("sendMessage").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         r.queue.when_idle().await;
-        let card = r.fake.sent("sendMessage").pop().unwrap();
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent.len(), 1, "expected 1 Created Task Card");
+        let card = sent.into_iter().next().unwrap();
         assert!(card["text"].as_str().unwrap().contains("Created in alpha"));
         assert!(card["text"].as_str().unwrap().contains("Ship release notes"));
+        assert!(card["text"].as_str().unwrap().contains("The alpha manager will see it on its next turn."));
 
         // Press Urgency -> opens choices menu -> press Now -> updates DB.
         let urg_code = btn_code(&card, "Urgency");
@@ -958,6 +1058,7 @@ mod tests {
             .query_row("SELECT deleted_at FROM tasks WHERE id=?", [&task_id], |row| row.get(0))
             .unwrap();
         assert!(deleted_at.is_some());
+        r.created.detach();
     }
 
     #[tokio::test]
@@ -965,15 +1066,12 @@ mod tests {
         let _g = PORTS_LOCK.lock().await;
         let r = setup_rig();
         let now = r.now.load(Ordering::Relaxed);
-        let (task, _) = store::create_with_actor(
+        let task = seed_ppm_task(
             &r.server,
             "/p/alpha",
             &json!({"title": "Check payroll", "urgency": "now", "importance": "must"}),
-            &WriteActor::ppm_user(),
             now,
-            "2026-11-16",
-        )
-        .unwrap();
+        );
         let task_id = task["id"].as_str().unwrap().to_owned();
 
         // 1. Show a question card and arm its "✏️ Other" typed answer wait.
@@ -1037,15 +1135,12 @@ mod tests {
         let _g = PORTS_LOCK.lock().await;
         let r = setup_rig();
         let now = r.now.load(Ordering::Relaxed);
-        let (task, _) = store::create_with_actor(
+        let task = seed_ppm_task(
             &r.server,
             "/p/alpha",
             &json!({"title": "Worker fix", "urgency": "now", "importance": "must", "workingSessionId": "child-1"}),
-            &WriteActor::ppm_user(),
             now,
-            "2026-11-16",
-        )
-        .unwrap();
+        );
         assert_eq!(task["workingSessionId"], "child-1");
 
         r.inbound.dispatch(text_update(now, 10, "/tasks", None));

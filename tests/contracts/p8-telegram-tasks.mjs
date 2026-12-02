@@ -191,6 +191,8 @@ async function scenario(label, port, token, peer, home, file) {
     nextStep: "Hidden gamma step",
   });
   assert.ok(tG1Res.data.task?.id);
+  // Ordinary PPM POST /api/tasks must never send a Created Task Card on Telegram.
+  await quiet(300);
 
   // 3. /tasks deck: ordering, detail levels, secret redaction, snoozed count, paging, position toast, filter.
   await push({ chat: privateChat, from: owner, text: "/tasks" });

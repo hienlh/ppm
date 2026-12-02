@@ -144,25 +144,36 @@ pub fn enabled_projects(db: &Connection) -> Vec<TaskProjectInfo> {
 }
 
 /// The Telegram detail setting for a project (`manager_chats` first, then `manager_project_settings`),
-/// or `None` when the project has no saved setting.
+/// or `None` when the project has no saved setting or when reading fails (callers fail closed to `Detail::Title`).
 pub fn project_telegram_detail(db: &Connection, project_key: &str) -> Option<Detail> {
-    let raw = db
-        .query_row("SELECT telegram_detail FROM manager_chats WHERE project_key=?", [project_key], |r| {
-            r.get::<_, String>(0)
-        })
+    // Only fall back to `manager_project_settings` when `manager_chats` genuinely has no row (`Ok(None)`).
+    // Any primary query or decode error fails closed so an older saved `full` setting is never leaked
+    // (matches TS `manager-chats-db.ts::projectTelegramDetail`).
+    let primary = match db
+        .query_row(
+            "SELECT telegram_detail FROM manager_chats WHERE project_key=?",
+            [project_key],
+            |r| r.get::<_, String>(0),
+        )
         .optional()
-        .ok()
-        .flatten()
-        .or_else(|| {
-            db.query_row(
+    {
+        Ok(row) => row,
+        Err(_) => return None,
+    };
+    let raw = match primary {
+        Some(v) => Some(v),
+        None => match db
+            .query_row(
                 "SELECT telegram_detail FROM manager_project_settings WHERE project_key=?",
                 [project_key],
                 |r| r.get::<_, String>(0),
             )
             .optional()
-            .ok()
-            .flatten()
-        });
+        {
+            Ok(row) => row,
+            Err(_) => return None,
+        },
+    };
     match raw.as_deref() {
         Some("full") => Some(Detail::Full),
         Some("title") => Some(Detail::Title),
@@ -479,39 +490,6 @@ pub fn undo_from_telegram(s: &Server, history_id: i64, now: i64) -> Result<Value
     Ok(task)
 }
 
-/// Creates a task with an explicit actor context and emits `TaskCreatedEvent` (used by tests).
-#[cfg(test)]
-pub fn create_with_actor(
-    s: &Server,
-    project_key: &str,
-    body: &Value,
-    actor: &write::WriteActor<'_>,
-    now: i64,
-    today: &str,
-) -> Result<(Value, i64), String> {
-    let mut db = open_db(s)?;
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-    let (id, history_id) =
-        write::create_row_with(&tx, project_key, body, now, actor).map_err(|e| e.1)?;
-    let task = showable_task(&tx, &s.chats, &id, today)
-        .ok_or_else(|| "Task not found after creation".to_owned())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    let _ = s
-        .events
-        .send(json!({"type":"tasks:changed","project":task["project"],"taskIds":[id]}).to_string());
-    emit_task_created(TaskCreatedEvent {
-        task_id: id,
-        history_id: Some(history_id),
-        actor_kind: actor.kind.to_owned(),
-        actor_session_id: actor.session_id.map(str::to_owned),
-        via: actor.via.to_owned(),
-        unattended: actor.unattended,
-    });
-    Ok((task, history_id))
-}
-
 fn one_line_ref(text: &str, max: usize, fallback: &str) -> String {
     let neutral = crate::schedules::neutralize_ppm_tags(text);
     let mut folded = String::new();
@@ -604,4 +582,65 @@ pub fn resolve_task_ref(
         link,
     };
     validate_task_ref(candidate).ok_or_else(|| "That task cannot be referenced".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_telegram_detail_falls_back_only_when_primary_row_is_genuinely_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        db.execute(
+            "INSERT INTO manager_project_settings(project_key,telegram_detail) VALUES('/p/alpha','full')",
+            [],
+        )
+        .unwrap();
+
+        // Genuinely absent manager_chats row -> reads saved manager_project_settings value.
+        assert_eq!(project_telegram_detail(&db, "/p/alpha"), Some(Detail::Full));
+        assert_eq!(task_detail(&db, "/p/alpha"), Detail::Full);
+
+        // Present manager_chats row wins over older saved full setting.
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at,telegram_detail) VALUES('/p/alpha','/p/alpha','m1','claude','user',1,'title')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(project_telegram_detail(&db, "/p/alpha"), Some(Detail::Title));
+        assert_eq!(task_detail(&db, "/p/alpha"), Detail::Title);
+    }
+
+    #[test]
+    fn project_telegram_detail_fails_closed_on_primary_query_error_with_saved_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        db.execute(
+            "INSERT INTO manager_project_settings(project_key,telegram_detail) VALUES('/p/alpha','full')",
+            [],
+        )
+        .unwrap();
+        // Corrupt / drop the primary table so the manager_chats query errors.
+        db.execute("DROP TABLE manager_chats", []).unwrap();
+
+        assert_eq!(project_telegram_detail(&db, "/p/alpha"), None);
+        assert_eq!(task_detail(&db, "/p/alpha"), Detail::Title);
+    }
+
+    #[test]
+    fn project_telegram_detail_fails_closed_on_primary_decode_error_with_saved_full() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE manager_chats (project_key TEXT PRIMARY KEY, telegram_detail BLOB);
+             CREATE TABLE manager_project_settings (project_key TEXT PRIMARY KEY, telegram_detail TEXT);
+             INSERT INTO manager_project_settings(project_key, telegram_detail) VALUES('/p/alpha', 'full');
+             INSERT INTO manager_chats(project_key, telegram_detail) VALUES('/p/alpha', X'DEADBEEF');",
+        )
+        .unwrap();
+
+        // Decoding BLOB as String returns an InvalidColumnType error -> must fail closed, never fall back to 'full'.
+        assert_eq!(project_telegram_detail(&db, "/p/alpha"), None);
+        assert_eq!(task_detail(&db, "/p/alpha"), Detail::Title);
+    }
 }

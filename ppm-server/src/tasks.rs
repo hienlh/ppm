@@ -5,6 +5,7 @@ mod history;
 mod input;
 mod lifecycle;
 pub(crate) mod list;
+pub(crate) mod mcp_create;
 pub(crate) mod store;
 pub(crate) mod wake;
 pub(crate) mod wake_budget;

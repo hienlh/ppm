@@ -204,11 +204,12 @@ fn pending_news(db: &Connection, key: &str, now: i64) -> rusqlite::Result<News> 
         "SELECT id,task_id,actor_kind,actor_label,via,unattended,kind,changes_json,reason,undo_of FROM task_history WHERE project_key=? AND id>? ORDER BY id",
     )?;
     for row in rows.query_map(params![key, after_id], |r| {
+        let id: i64 = r.get(0)?;
         let changes: String = r.get(7)?;
         Ok((
-            r.get::<_, i64>(0)?,
+            id,
             r.get::<_, String>(2)?,
-            json!({"taskId":r.get::<_,Option<String>>(1)?,"actor":{"label":r.get::<_,String>(3)?},"via":r.get::<_,Option<String>>(4)?,
+            json!({"id":id,"taskId":r.get::<_,Option<String>>(1)?,"actor":{"label":r.get::<_,String>(3)?},"via":r.get::<_,Option<String>>(4)?,
                 "unattended":r.get::<_,i64>(5)?==1,"kind":r.get::<_,String>(6)?,
                 "changes":serde_json::from_str::<Value>(&changes).ok().filter(Value::is_array).unwrap_or_else(|| json!([])),
                 "reason":r.get::<_,Option<String>>(8)?,"undoOf":r.get::<_,Option<i64>>(9)?}),
@@ -477,6 +478,8 @@ mod tests {
         let news = pending_news(&db, "/p", 50).unwrap();
         assert_eq!(news.history.len(), 1);
         assert_eq!(news.cursor, (2, 50));
+        assert!(has_pending_history(&db, "/p", 1, 50));
+        assert!(!has_pending_history(&db, "/p", 2, 50));
         let line = history_line(&db, &news.history[0], "pp").unwrap();
         assert_eq!(line, "- pp/7 \"Fix it\": created by You on Telegram (while the user was away) — because");
         let ready = prepare(&mut db, "/p", true, 60).unwrap().ok().unwrap();
@@ -484,6 +487,7 @@ mod tests {
         advance(&db, "/p", ready.cursor).unwrap();
         advance(&db, "/p", (1, 10)).unwrap();
         assert_eq!(pending_news(&db, "/p", 70).unwrap().history.len(), 0);
+        assert!(!has_pending_history(&db, "/p", 1, 70));
         assert!(matches!(prepare(&mut db, "/p", true, 70).unwrap(), Err(Outcome::Nothing)));
     }
 

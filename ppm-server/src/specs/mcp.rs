@@ -13,6 +13,13 @@ use std::{
 #[derive(Clone, Default)]
 pub(crate) struct Tokens(Arc<Mutex<HashMap<String, (String, String)>>>);
 
+#[cfg(test)]
+impl Tokens {
+    pub(crate) fn insert_test(&self, token: &str, project: &str, session: &str) {
+        self.0.lock().unwrap().insert(token.to_owned(), (project.to_owned(), session.to_owned()));
+    }
+}
+
 pub(crate) fn any_spec_enabled(ai: &Value) -> bool {
     let defs: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
     defs.iter()
@@ -136,7 +143,7 @@ impl Access {
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn sessions_config(&self) -> Value {
-        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session","create_session","report_to_assistant","report_withdraw","vault_list","vault_read","vault_propose"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
+        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session","create_session","report_to_assistant","report_withdraw","vault_list","vault_read","vault_propose","ppm_task_create"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
@@ -186,6 +193,13 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
         method @ ("tools/list" | "tools/call") => {
             let defs: Vec<Value> = serde_json::from_str(if sessions {include_str!("../collab/tools.json")} else {include_str!("mcp-tools.json")}).unwrap();
             let sess_lookup = session.clone();
+            let proj_lookup = project.clone();
+            let is_assistant = project == "__assistant__";
+            let canonical_lookup = if is_assistant {
+                s.chats.assistant_canonical(&session)
+            } else {
+                s.chats.canonical_of(&session)
+            };
             let settings = api::db(s.clone(), move |db| {
                 let raw: Option<String> = db
                     .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
@@ -202,22 +216,33 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 let is_manager: bool =
                     crate::assistant::report_tools::is_reporting_manager(db, &sess_lookup)
                         .unwrap_or(false);
-                Ok((
-                    serde_json::from_str::<Value>(raw.as_deref().unwrap_or("{}"))?,
-                    bound,
-                    is_manager,
-                ))
+                let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+                let task_create_off = if sessions {
+                    crate::tasks::mcp_create::off_reason(
+                        db,
+                        &ai,
+                        &proj_lookup,
+                        &sess_lookup,
+                        &canonical_lookup,
+                        is_assistant,
+                        bound,
+                    )
+                } else {
+                    None
+                };
+                Ok((ai, bound, is_manager, task_create_off))
             })
             .await;
-            let Ok((ai, bound, is_manager)) = settings else {
+            let Ok((ai, bound, is_manager, task_create_off)) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
-            let is_assistant = project == "__assistant__";
             let enabled=|name:&str| if sessions {
                 if name == "report_to_assistant" {
                     is_manager && !is_assistant
                 } else if name == "report_withdraw" {
                     is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
+                } else if name == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
+                    task_create_off.is_none()
                 } else if crate::vault::tools::is_vault_tool(name) {
                     crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
                 } else {
@@ -244,6 +269,13 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 if !enabled(tool) {
                     if sessions && (tool == "report_to_assistant" || (tool == "report_withdraw" && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
+                    } else if sessions && tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
+                        text_result(
+                            task_create_off
+                                .as_deref()
+                                .unwrap_or("ppm_task_create is not available in this chat."),
+                            true,
+                        )
                     } else {
                         text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
                     }
@@ -261,6 +293,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::assistant::report_tools::call_report(s, session, args).await
                         } else if tool == "report_withdraw" {
                             crate::assistant::report_tools::call_withdraw(s, session, args).await
+                        } else if tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
+                            crate::tasks::mcp_create::call(s, project, session, is_manager, args).await
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }

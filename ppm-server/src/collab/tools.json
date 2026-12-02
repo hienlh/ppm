@@ -376,5 +376,59 @@
       "required": ["name", "kind"],
       "additionalProperties": false
     }
+  },
+  {
+    "name": "ppm_task_create",
+    "description": "Create a task in PPM's project task store (the task list the user sees in PPM and on Telegram) — not your own TaskCreate/TaskList to-do list. Recorded in the task's history under your name; the user can undo it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." },
+        "title": { "type": "string", "maxLength": 200, "description": "Short title." },
+        "type": { "type": "string", "description": "task, decision or reply." },
+        "status": { "type": "string", "description": "A status name or id of the project (see ppm_task_project)." },
+        "urgency": { "type": "string", "enum": ["now", "today", "week", "later"], "description": "now, today, week or later. A due date raises it automatically." },
+        "importance": { "type": "string", "enum": ["must", "should", "nice"] },
+        "why": { "type": ["string", "null"], "maxLength": 2000, "description": "Why it matters." },
+        "next_step": { "type": ["string", "null"], "maxLength": 2000, "description": "The very next concrete step." },
+        "notes": { "type": ["string", "null"], "maxLength": 16000, "description": "Longer notes." },
+        "due_date": { "type": ["string", "null"], "description": "YYYY-MM-DD, or null to clear." },
+        "tags": { "type": "array", "items": { "type": "string", "maxLength": 40 }, "maxItems": 20 },
+        "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user, or null." },
+        "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me`, or null." },
+        "parent": { "type": ["string", "null"], "description": "The parent task (`project/123`, `#123` or id), or null." },
+        "working_session": { "type": ["string", "null"], "description": "The chat doing the task: `self` (this chat), a PPM chat id of the same project, or null (the manager does it)." },
+        "fields": { "type": "object", "additionalProperties": { "type": ["string", "number", "null"] }, "description": "Custom field values by key; null removes a key. Keys the project has not declared are kept as they are." },
+        "snoozed_until": { "type": ["string", "null"], "description": "Snooze: hide the task from the daily lists (and from stalled checks of its chat) until this day, YYYY-MM-DD after today; it keeps its status and comes back by itself on that day. null brings it back now. Not for closed tasks." },
+        "snooze_until_change": { "type": "boolean", "description": "Snooze until one of the task's Jira or PR links changes (Jira status, PR state/review/CI); ignored without such a link. May be combined with snoozed_until too, whichever comes first brings it back. false stops it." },
+        "links": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": { "type": "string", "enum": ["jira", "pr", "session", "url"] },
+              "ref": { "type": "string", "maxLength": 2000, "description": "A Jira key, a PR as owner/repo#n or its GitHub URL, a PPM chat id, or a URL." },
+              "label": { "type": ["string", "null"], "maxLength": 120, "description": "Optional label." }
+            },
+            "required": ["kind", "ref"],
+            "additionalProperties": false
+          }
+        },
+        "decision": {
+          "type": "object",
+          "description": "Makes the task a decision the user picks an option of in PPM.",
+          "properties": {
+            "question": { "type": ["string", "null"], "maxLength": 300, "description": "The question." },
+            "options": { "type": "array", "items": { "type": "string", "maxLength": 300 }, "minItems": 2, "maxItems": 8 }
+          },
+          "required": ["options"],
+          "additionalProperties": false
+        },
+        "reason": { "type": "string", "maxLength": 500, "description": "Why you make this change, in a few words. Shown to the user in the task's history." }
+      },
+      "required": ["title"],
+      "additionalProperties": false
+    }
   }
 ]
