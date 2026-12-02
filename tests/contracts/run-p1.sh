@@ -182,8 +182,14 @@ if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] 
     set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
 fi
 if [ "$suite" = p8-tab-tools ]; then
-    # Both servers register Cursor only when `cursor-agent` is on PATH (a stand-in that exits 0), and Antigravity when a brain dir exists.
-    set -- "$@" --ro-bind /usr/bin/true /tools/cursor-agent
+    # Both servers register Cursor only when `cursor-agent` is on PATH (the p10 fixture: it answers a turn and writes the chat's store.db),
+    # and Antigravity when a brain dir exists.
+    install -m 700 "$repo/tests/contracts/fixture-cursor-agent.py" "$scratch/fixture-cursor-agent"
+    set -- "$@" --ro-bind "$scratch/fixture-cursor-agent" /tools/cursor-agent
+    # Both servers run in a zone whose calendar date is not UTC's right now (UTC+14 from 10:00 UTC, else UTC-12), so a day cut made in
+    # UTC instead of local time puts today's work on another day (override with PPM_CONTRACT_TZ).
+    if [ "$(date -u +%-H)" -ge 10 ]; then tz=Pacific/Kiritimati; else tz=Etc/GMT+12; fi
+    set -- "$@" --setenv TZ "${PPM_CONTRACT_TZ:-$tz}"
 fi
 if [ "$suite" = p1-ui-new ] || [ "$suite" = p7-extensions ]; then
     set -- "$@" --ro-bind "${PLAYWRIGHT_DIR:?}" /playwright --ro-bind "${CHROMIUM_DIR:?}" /chrome --setenv PLAYWRIGHT_MODULE /playwright/index.mjs --setenv CHROME /chrome/chrome

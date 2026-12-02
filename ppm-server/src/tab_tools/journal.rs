@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::{LazyLock, Mutex}};
 
-pub(crate) const TOOLS: [&str; 3] = ["journal_append", "journal_read", "journal_write_section"];
+pub(crate) const TOOLS: [&str; 4] = ["journal_append", "journal_read", "journal_write_section", "work_stats"];
 
 /// Lines one chat may add in an hour: a chat looping on the tool fills no page.
 const APPENDS_PER_HOUR: usize = 20;
@@ -177,7 +177,7 @@ pub(super) fn chat_of(db: &Connection, session: &str) -> (Option<String>, Option
         .query_row(
             "SELECT coalesce(o.provider,CASE WHEN c.id IS NOT NULL THEN 'codex' WHEN ag.id IS NOT NULL THEN 'antigravity' WHEN cur.id IS NOT NULL THEN 'cursor' ELSE 'claude' END) \
              FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id LEFT JOIN antigravity_sessions ag ON s.id=ag.id LEFT JOIN cursor_sessions cur ON s.id=cur.id LEFT JOIN other_chat_providers o ON o.id=s.id \
-             WHERE s.id=?1 OR c.thread_id=?1 OR ag.acp_id=?1",
+             WHERE s.id=?1 OR c.thread_id=?1 OR ag.acp_id=?1 OR cur.cli_id=?1",
             [session],
             |r| r.get::<_, String>(0),
         )
@@ -318,6 +318,7 @@ pub(super) async fn call(s: &Server, session: &str, tool: &str, args: &Value) ->
             "journal_read" => read(db, &session, project.as_ref(), &args),
             "journal_append" => project.as_ref().ok_or_else(|| NO_PROJECT.to_owned()).and_then(|p| append(db, &server, &session, p, &args)),
             "journal_write_section" => project.as_ref().ok_or_else(|| NO_PROJECT.to_owned()).and_then(|p| write_section(db, &server, &session, p, &args)),
+            "work_stats" => super::work_stats::answer(&server, db, project.as_ref(), &args).map(|text| text_result(&text, false)),
             other => Ok(text_result(&format!("Unknown tool: {other}"), true)),
         })
     })

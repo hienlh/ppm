@@ -314,6 +314,113 @@ await runPaired("AI tab tools",async kit=>{
   rec("journal: after one chat was deleted",{entry:showJ(after1).text,section:showJ(after2).text,leaks:leaks.slice()});
   assert.deepEqual(leaks,[]);
   assert.ok(JSON.stringify(after1).includes(CANARY),"the deleted chat's value is no longer held");
+  // work_stats: what the trace and the task store say about the project's work. Ids, times and minutes differ between two runs, so the
+  // chats are shown as their facts sorted by title, and the tasks as the reference's own refs and groups.
+  assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{journal_append:true,journal_read:true,journal_write_section:true,vault_read:true,work_stats:true}}))[0],200);
+  const wlist=JSON.parse((await mcp(secret,list))[1]).result.tools.map(t=>t.name).filter(n=>n==="work_stats");
+  rec("work_stats: tool offered",wlist);
+  const sideLabel=label;
+  const stats=async(label,name,args)=>{
+    const r=await tool(name,args);
+    let shown;
+    let j=null;
+    try{j=JSON.parse(r.text);}catch{}
+    if(label==="today, no tasks yet"){
+      // The pinned build never records a Cursor chat's project (its session_metadata.project_path stays null), so its work_stats leaves the chat
+      // out; ppm-rs counts it under the id the CLI gave it (one row: the two turns share the chat's root trace). The chat is therefore not
+      // compared, only checked on each side, outside the parsing below so a wrong id or count fails here.
+      const mine=(j?.chats?.chats??[]).filter(x=>x.title==="WS-Cursor");
+      if(sideLabel==="rust"){assert.equal(mine.length,1,"ppm-rs lists the Cursor chat once");assert.equal(mine[0].sessionId,cursorChat.migrated);assert.equal(mine[0].turns,2);assert.equal(mine[0].provider,"cursor");}
+      else assert.equal(mine.length,0,"the pinned build leaves a Cursor chat out of work_stats");
+    }
+    try{
+      const c=j.chats;
+      shown={...j,chats:c?.chats?{more:c.more,chats:c.chats.filter(x=>x.title.startsWith("WS-")&&x.provider!=="cursor").map(x=>({title:x.title,provider:x.provider,turns:x.turns,stops:x.stops,errors:x.errors,limitHits:x.limitHits,costUsd:x.costUsd,inputTokens:x.inputTokens,outputTokens:x.outputTokens,minutes:x.activeMinutes<=2?"few":x.activeMinutes,idIsUuid:/^[0-9a-f-]{36}$/.test(x.sessionId),within:Date.parse(x.firstAt)<=Date.parse(x.lastAt)})).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))}:c};
+      if(shown.tasks?.reopened)shown.tasks.reopened=shown.tasks.reopened.map(x=>({...x,at:/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(x.at)?"ISO":x.at}));
+      shown=JSON.parse(showJ({text:JSON.stringify(shown)}).text);
+    }catch{shown=showJ(r);}
+    rec("work_stats: "+label,shown);
+    return r;
+  };
+  // Four chats of their own run real turns on each server (nothing is written into the trace by hand): the scripted API answers
+  // "TABTOOL: []" with plain text, and a prompt naming the cancel fixture holds its answer for 8 s, so the user's stop can land on it.
+  // What the trace says of them is read back by work_stats: turns, a stop, the tokens and cost the provider reported.
+  const wsTurn=(chatId,content,opts={})=>new Promise((resolve,reject)=>{
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/app/chat/"+chatId+"?providerId=claude&token="+encodeURIComponent(token));
+    let sent=false,finish=null;
+    const end=()=>{clearTimeout(timer);ws.close();resolve();};
+    const timer=setTimeout(()=>{ws.close();reject(Error("work_stats turn timed out"));},60000);
+    ws.onmessage=e=>{
+      const f=JSON.parse(e.data);
+      if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));
+        if(opts.cancelAfter)setTimeout(()=>ws.send(JSON.stringify({type:"cancel"})),opts.cancelAfter);}
+      if(f.type==="done"&&!finish)finish=setTimeout(end,300);
+      if(f.type==="phase_changed"&&f.phase==="idle"&&opts.cancelAfter&&!finish)finish=setTimeout(end,300);
+    };
+  });
+  const mkChat=async title=>({id:(await call("POST","/api/project/app/chat/sessions",{providerId:"claude",title}))[1].data.id,title});
+  const chatsMade=[await mkChat("WS-A"),await mkChat("WS-B api_key = abcdefgh12345678"),await mkChat("WS-C"),await mkChat("WS-D")];
+  const [wsA,wsB,wsC,wsD]=chatsMade.map(c=>c.id);
+  // A Cursor chat renames itself to the id the CLI gave it during its first turn, so its facts are read under two ids: the chat is one
+  // entry named by the CLI id (a uuid), with both turns.
+  assert.equal((await call("PUT","/api/settings/ai",{providers:{cursor:{type:"cli",cli_command:"cursor-agent",model:"sonnet-4.5",permission_mode:"bypassPermissions"}}}))[0],200);
+  const cursorTurns=async()=>{
+    const created=await call("POST","/api/project/app/chat/sessions",{providerId:"cursor",title:"WS-Cursor"});
+    const first=created[1].data.id;
+    // The pinned build stores the title and then answers 500, because the SDK has no transcript of a Cursor chat to rename; ppm-rs answers 200.
+    // The title is what work_stats reads, so the status is not compared here.
+    const patched=await call("PATCH","/api/project/app/chat/sessions/"+first,{title:"WS-Cursor"});
+    assert.ok(patched[0]===200||patched[0]===500,"title patch: "+patched[0]);
+    return new Promise((resolve,reject)=>{
+      let migrated=null,sent=0,doneCount=0;
+      const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/app/chat/"+first+"?providerId=cursor&token="+encodeURIComponent(token));
+      const timer=setTimeout(()=>{ws.close();reject(Error("cursor turn timed out"));},60000);
+      ws.onmessage=e=>{
+        const f=JSON.parse(e.data);
+        if(f.type==="session_state"&&!sent){sent=1;ws.send(JSON.stringify({type:"message",content:"WS cursor first turn",permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
+        if(f.type==="session_migrated")migrated=f.newSessionId;
+        if(f.type==="done"){
+          doneCount++;
+          if(doneCount===1)setTimeout(()=>{sent=2;ws.send(JSON.stringify({type:"message",content:"WS cursor second turn",permissionMode:"default",clientMessageId:crypto.randomUUID()}));},300);
+          else setTimeout(()=>{clearTimeout(timer);ws.close();resolve({first,migrated});},300);
+        }
+      };
+    });
+  };
+  const cursorChat=await cursorTurns();
+  assert.ok(cursorChat.migrated&&cursorChat.migrated!==cursorChat.first,"the Cursor chat was renamed to its CLI id");
+  const wsStarted=Date.now();
+  await wsTurn(wsA,"TABTOOL: []");await wsTurn(wsA,"TABTOOL: []");
+  await wsTurn(wsA,"wait for extension cancel fixture",{cancelAfter:2500});
+  await wsTurn(wsB,"TABTOOL: []");await wsTurn(wsC,"TABTOOL: []");await wsTurn(wsD,"TABTOOL: []");
+  // A chat is listed by the title it was given: the one a first turn would store is written the way both servers read it.
+  for(const c of chatsMade)assert.equal((await call("PATCH","/api/project/app/chat/sessions/"+c.id,{title:c.title}))[0],200);
+  await new Promise(r=>setTimeout(r,800));   // past the reference's 250 ms trace batching
+  rec("work_stats: the chats ran inside the window",Date.now()-wsStarted<10*60_000);
+  await stats("today, no tasks yet","work_stats",{});
+  assert.ok((await call("PUT","/api/tasks/projects/app/settings",{enabled:true}))[0]<300);
+  const t1=(await call("POST","/api/tasks",{project:"app",title:"Fix the deploy guard",dueDate:"2020-01-01"}));
+  assert.ok(t1[0]<300,"task created: "+JSON.stringify(t1[1]).slice(0,200));
+  const t2=(await call("POST","/api/tasks",{project:"app",title:"api_key = abcdefgh12345678 in a title"}));
+  assert.ok(t2[0]<300);
+  const tid=t1[1].data?.id??t1[1].data?.task?.id;
+  await stats("today with two open tasks","work_stats",{day:"today"});
+  await stats("a quiet day","work_stats",{day:"yesterday",stuck_days:1});
+  const taskRev=x=>x?.data?.task?.revision??x?.data?.revision??x?.task?.revision??x?.revision;
+  if(tid){const closed=await call("POST","/api/tasks/"+tid+"/close",{revision:taskRev(t1[1])});const reopened=await call("POST","/api/tasks/"+tid+"/reopen",{revision:taskRev(closed[1])});rec("work_stats: the close and the reopen",[closed[0],reopened[0]]);
+    const hist=await call("GET","/api/tasks/"+tid+"/history");
+    rec("work_stats: the task's history after the reopen",{status:hist[0],kinds:JSON.stringify(hist[1]).match(/"kind":"[a-z]+"/g)??[]});}
+  await stats("after a close and a reopen","work_stats",{from:daysAgo(2),to:"today",stuck_days:90});
+  await stats("a range of 32 days","work_stats",{from:daysAgo(31),to:"today"});
+  await stats("a range of 31 days","work_stats",{from:daysAgo(30),to:"today"});
+  await stats("a range backwards","work_stats",{from:"today",to:daysAgo(1)});
+  await stats("a day and a range","work_stats",{day:"today",from:"today"});
+  await stats("a day that is not one","work_stats",{day:"2026-02-30"});
+  await stats("stuck_days zero","work_stats",{stuck_days:0});
+  await stats("stuck_days 91","work_stats",{stuck_days:91});
+  await stats("stuck_days fractional","work_stats",{stuck_days:1.5});
+  await stats("stuck_days text","work_stats",{stuck_days:"7"});
+  await stats("stuck_days null","work_stats",{stuck_days:null});
   const page=(await call("GET","/api/journal/day/"+today+"?project=app"))[1];
   rec("journal: the page as the REST route shows it",JSON.parse(showJ({text:JSON.stringify(page)}).text));
   const hist=(await call("GET","/api/journal/day/"+today+"/history?project=app"))[1];
@@ -465,7 +572,7 @@ await runPaired("AI tab tools",async kit=>{
   // Chats created after that search are not there for the tool until a search of the chat list has read them.
   const pelican=await claudeChat("pelican-chat","Pelican notes",[cask("03","The pelican arrives at dawn","2026-12-01T11:00:00.000Z"),creply("03","Pelican noted","2026-12-01T11:00:01.000Z")]);
   const pelicanCx=await codexChatIn("pelican-codex","Codex pelicans",
-    ro("event_msg",{type:"task_started",turn_id:"turn-ppppppp1"})+ro("event_msg",{type:"user_message",message:"Feed the pelican"})+ro("event_msg",{type:"agent_message",message:"The pelican ate"})+ro("event_msg",{type:"task_complete",turn_id:"turn-ppppppp1"}));
+    ro("event_msg",{type:"task_started",turn_id:"turn-ppppppp1"})+ro("event_msg",{type:"user_message",message:"Feed the gulls"})+ro("event_msg",{type:"agent_message",message:"The pelican ate"})+ro("event_msg",{type:"task_complete",turn_id:"turn-ppppppp1"}));
   await sessShape("a chat created since the last search is not indexed yet",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}],["search_sessions",{query:"zebrafinch"}]]);
   await settleIndex("pelican");
   await sessShape("after a search of the chat list has read them",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}],["search_sessions",{query:"zebrafinch"}],["search_sessions",{query:"narwhal"}]]);
@@ -482,6 +589,8 @@ await runPaired("AI tab tools",async kit=>{
   await settleIndex("pelican");
   await sessShape("after a chat was deleted",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}]]);
 
+  // (Two chats whose titles both match a query come back in the order they were indexed, newest first; the reference stamps that with the
+  // millisecond clock, so two indexed in one pass can tie. Every query here therefore matches one title at most.)
   // Chats that exist only on disk (no chat row, nothing created through the API): a Claude transcript and a Codex rollout of the project.
   // The chat list's search lists them from the disk, indexes them, and the tool finds what only their answers say.
   const lapwing=crypto.randomUUID(),curlew=crypto.randomUUID();
@@ -491,7 +600,7 @@ await runPaired("AI tab tools",async kit=>{
   stamp(claudeFile(lapwing));stamp(...codexRoots.map(r=>rolloutFile(r,curlew)));
   await settleIndex("lapwing");
   await sessShape("a Claude and a Codex chat that exist only on disk",[
-    ["search_sessions",{query:"lapwing"}],["search_sessions",{query:"curlew"}],["search_sessions",{query:"waders"}],["search_sessions",{query:"shore birds"}],["search_sessions",{query:"List the"}],
+    ["search_sessions",{query:"lapwing"}],["search_sessions",{query:"curlew"}],["search_sessions",{query:"waders"}],["search_sessions",{query:"shore birds"}],
   ]);
 
   // ---- Cursor and Antigravity chats found by their content, with no chat row: both providers' sessions are files in the shared HOME, so
