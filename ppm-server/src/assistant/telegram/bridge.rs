@@ -80,12 +80,30 @@ struct Running {
     followups: Option<Arc<dyn CardFollowupSink>>,
     /// Where a task chat's answers to Telegram task words go while the bridge runs; absent without a server.
     task_followups: Option<Arc<dyn TaskFollowupSink>>,
+    /// Called on final stop (when not immediately restarting) so open connect links resume polling.
+    release_connect: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-static RUN: LazyLock<Mutex<Option<Running>>> = LazyLock::new(Default::default);
+struct Bridge {
+    /// Serializes every `sync` / `stop` transition (settings read, retiring old readers, starting new ones).
+    lifecycle: tokio::sync::Mutex<()>,
+    run: Mutex<Option<Running>>,
+}
+
+impl Bridge {
+    fn new() -> Self {
+        Self { lifecycle: tokio::sync::Mutex::new(()), run: Mutex::default() }
+    }
+
+    fn running(&self) -> bool {
+        self.run.lock().unwrap().is_some()
+    }
+}
+
+static BRIDGE: LazyLock<Bridge> = LazyLock::new(Bridge::new);
 
 pub fn running() -> bool {
-    RUN.lock().unwrap().is_some()
+    BRIDGE.running()
 }
 
 fn publish_health(running: bool, error: Option<String>) {
@@ -215,8 +233,9 @@ pub struct Parts {
     pub scale: fn(Duration) -> Duration,
 }
 
-fn start_with(parts: Parts, s: Option<&Server>) {
-    let Parts { token, client, backend, store, poll_timeout_s, scale } = parts;
+impl Bridge {
+    fn start_locked(&self, parts: Parts, s: Option<&Server>, release_connect: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let Parts { token, client, backend, store, poll_timeout_s, scale } = parts;
     let can_send = {
         let backend = backend.clone();
         Arc::new(move |chat: &str| backend.can_send(chat))
@@ -380,9 +399,6 @@ fn start_with(parts: Parts, s: Option<&Server>) {
     *poller_slot.lock().unwrap() = Some(poller.clone());
 
     recover_interrupted(&queue, &store);
-    if let Some(s) = s {
-        connect::bridge_reading(s, Some(&token));
-    }
     {
         let (client, backend) = (client.clone(), backend.clone());
         tokio::spawn(async move {
@@ -709,92 +725,158 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         }
         _ => None,
     };
-    *RUN.lock().unwrap() = Some(Running {
-        token,
-        poller,
-        queue,
-        inbound,
-        backend,
-        approvals,
-        desk,
-        reminders,
-        watch_relay,
-        db_notices,
-        state: store,
-        codes,
-        client,
-        loop_handle,
-        mirror,
-        server: s.cloned(),
-        outbound,
-        followups,
-        task_followups,
-    });
+        *self.run.lock().unwrap() = Some(Running {
+            token,
+            poller,
+            queue,
+            inbound,
+            backend,
+            approvals,
+            desk,
+            reminders,
+            watch_relay,
+            db_notices,
+            state: store,
+            codes,
+            client,
+            loop_handle,
+            mirror,
+            server: s.cloned(),
+            outbound,
+            followups,
+            task_followups,
+            release_connect,
+        });
+    }
+
+    async fn stop(&self) {
+        let _guard = self.lifecycle.lock().await;
+        self.stop_locked(true).await;
+    }
+
+    async fn stop_locked(&self, release_connect: bool) {
+        let Some(run) = self.run.lock().unwrap().take() else { return };
+        if let Some((gate, sink)) = &run.outbound {
+            gate.detach(Some(sink));
+        }
+        if let Some((wr, handle)) = &run.watch_relay {
+            handle.abort();
+            wr.stop();
+        }
+        if let Some((dn, handle)) = &run.db_notices {
+            handle.abort();
+            dn.stop();
+        }
+        card_followup::detach_sink(run.followups.as_ref());
+        run.reminders.clear();
+        run.desk.stop();
+        task_words_followup::detach_sink(run.task_followups.as_ref());
+        run.inbound.stop();
+        run.poller.stop();
+        run.queue.stop();
+        if let Some((_, handle)) = &run.mirror {
+            handle.abort();
+        }
+        let _ = run.loop_handle.await;
+        if release_connect {
+            if let Some(release) = &run.release_connect {
+                release();
+            }
+        }
+        publish_health(false, None);
+        let _ = (run.token, run.state, run.codes, run.client);
+        eprintln!("[telegram] Stopped reading Telegram");
+    }
+
+    async fn sync_env(&self, env: &dyn SyncEnv, restart: bool) {
+        let _guard = self.lifecycle.lock().await;
+        let Some((enabled, token)) = env.read_settings().await else { return };
+        let valid = telegram_api::token_valid(&token);
+        let same_token = self.run.lock().unwrap().as_ref().map(|r| r.token == token);
+        match (enabled && valid, same_token) {
+            (true, Some(true)) if !restart => {}
+            (true, _) => {
+                self.stop_locked(false).await;
+                env.claim_connect(Some(token.clone())).await;
+                let parts = env.build_parts(token).await;
+                self.start_locked(parts, env.server(), env.on_release_connect());
+            }
+            (false, Some(_)) => self.stop_locked(true).await,
+            (false, None) => env.release_connect(),
+        }
+    }
 }
 
-pub async fn stop() {
-    let Some(run) = RUN.lock().unwrap().take() else { return };
-    if let Some((gate, sink)) = &run.outbound {
-        gate.detach(Some(sink));
-    }
-    if let Some((wr, handle)) = &run.watch_relay {
-        handle.abort();
-        wr.stop();
-    }
-    if let Some((dn, handle)) = &run.db_notices {
-        handle.abort();
-        dn.stop();
-    }
-    card_followup::detach_sink(run.followups.as_ref());
-    run.reminders.clear();
-    run.desk.stop();
-    task_words_followup::detach_sink(run.task_followups.as_ref());
-    run.inbound.stop();
-    run.poller.stop();
-    run.queue.stop();
-    if let Some((_, handle)) = &run.mirror {
-        handle.abort();
-    }
-    let _ = run.loop_handle.await;
-    if let Some(s) = &run.server {
-        connect::bridge_reading(s, None);
-    }
-    publish_health(false, None);
-    let _ = (run.token, run.state, run.codes, run.client);
-    eprintln!("[telegram] Stopped reading Telegram");
+trait SyncEnv: Send + Sync {
+    fn read_settings(&self) -> super::ports::BoxFut<Option<(bool, String)>>;
+    fn claim_connect(&self, token: Option<String>) -> super::ports::BoxFut<()>;
+    fn release_connect(&self);
+    fn on_release_connect(&self) -> Option<Arc<dyn Fn() + Send + Sync>>;
+    fn build_parts(&self, token: String) -> super::ports::BoxFut<Parts>;
+    fn server(&self) -> Option<&Server>;
 }
 
-/// Start or stop the bridge to match the switch and the bot (`syncAssistantTelegram`). `restart` reads the bot again
-/// with the token it now holds.
-pub async fn sync(s: &Server, restart: bool) {
-    let (enabled, token) = match api::db(s.clone(), |db| Ok((settings::config(db)["enabled"] == true, bots::token(db)))).await {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let valid = telegram_api::token_valid(&token);
-    let same_token = RUN.lock().unwrap().as_ref().map(|r| r.token == token);
-    match (enabled && valid, same_token) {
-        (true, Some(true)) if !restart => {}
-        (true, _) => {
-            stop().await;
+struct LiveSyncEnv(Server);
+
+impl SyncEnv for LiveSyncEnv {
+    fn read_settings(&self) -> super::ports::BoxFut<Option<(bool, String)>> {
+        let s = self.0.clone();
+        Box::pin(async move {
+            api::db(s, |db| Ok((settings::config(db)["enabled"] == true, bots::token(db)))).await.ok()
+        })
+    }
+
+    fn claim_connect(&self, token: Option<String>) -> super::ports::BoxFut<()> {
+        let s = self.0.clone();
+        Box::pin(async move {
+            connect::bridge_reading_wait(&s, token.as_deref()).await;
+        })
+    }
+
+    fn release_connect(&self) {
+        connect::bridge_reading(&self.0, None);
+    }
+
+    fn on_release_connect(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let s = self.0.clone();
+        Some(Arc::new(move || connect::bridge_reading(&s, None)))
+    }
+
+    fn build_parts(&self, token: String) -> super::ports::BoxFut<Parts> {
+        let s = self.0.clone();
+        Box::pin(async move {
             let client = Arc::new(Client::curl_with_scrubber(&token, s.vault.scrubber.clone()));
             let backend: Arc<dyn Backend> = Arc::new(ServerBackend(s.clone(), Some(client.clone())));
             let bot_id = client.bot_id().to_owned();
             let initial = {
                 let b = bot_id.clone();
-                api::db(s.clone(), move |db| Ok(state::read(crate::notifications::read(db, state::ROW).map(|v| v.to_string()).as_deref(), Some(&b))))
-                    .await
-                    .unwrap_or_default()
+                api::db(s.clone(), move |db| {
+                    Ok(state::read(crate::notifications::read(db, state::ROW).map(|v| v.to_string()).as_deref(), Some(&b)))
+                })
+                .await
+                .unwrap_or_default()
             };
-            let store = state::Store::new(initial, saver(s.clone()));
-            start_with(Parts { token, client, backend, store, poll_timeout_s: POLL_TIMEOUT_S, scale: |d| d }, Some(s));
-        }
-        (false, Some(_)) => stop().await,
-        (false, None) => {
-            // Not running, not to be: the connect link may still need to read the bot itself.
-            connect::bridge_reading(s, None);
-        }
+            let store = state::Store::new(initial, saver(s));
+            Parts { token, client, backend, store, poll_timeout_s: POLL_TIMEOUT_S, scale: |d| d }
+        })
     }
+
+    fn server(&self) -> Option<&Server> {
+        Some(&self.0)
+    }
+}
+
+pub async fn stop() {
+    // Run inside a spawned task so an HTTP client disconnecting mid-transition cannot drop `stop_locked` before `loop_handle` exits.
+    let _ = tokio::spawn(async { BRIDGE.stop().await }).await;
+}
+
+/// Start or stop the bridge to match the switch and the bot (`syncAssistantTelegram`). `restart` reads the bot again
+/// with the token it now holds.
+pub async fn sync(s: &Server, restart: bool) {
+    let env = LiveSyncEnv(s.clone());
+    // Spawn so request cancellation cannot abandon an in-flight teardown/handoff mid-lifecycle.
+    let _ = tokio::spawn(async move { BRIDGE.sync_env(&env, restart).await }).await;
 }
 
 /// Writes every state change, in order, through one task (a change is a handful of bytes).
@@ -815,7 +897,7 @@ fn saver(s: Server) -> Arc<dyn Fn(Value) + Send + Sync> {
 
 /// The pinned card desk's switch moved (Settings, or the feature's question): applied now.
 pub fn refresh_card_desk(_s: &Server) {
-    let desk = RUN.lock().unwrap().as_ref().map(|r| r.desk.clone());
+    let desk = BRIDGE.run.lock().unwrap().as_ref().map(|r| r.desk.clone());
     if let Some(desk) = desk {
         tokio::spawn(async move {
             desk.refresh().await;
@@ -830,7 +912,7 @@ pub async fn forget_chat(s: &Server, chat_id: &str) {
     if removed {
         binding::announce(s, chat_id, None, None);
     }
-    let run = RUN.lock().unwrap();
+    let run = BRIDGE.run.lock().unwrap();
     if let Some(r) = run.as_ref() {
         r.queue.forget(chat_id, "chat disconnected");
         r.approvals.forget_chat(chat_id);
@@ -847,7 +929,7 @@ pub async fn forget_chat(s: &Server, chat_id: &str) {
 /// A chat was bound or unbound: the mirror asks which chats a session has again, and held cards catch up.
 pub fn chats_changed() {
     let gate = {
-        let run = RUN.lock().unwrap();
+        let run = BRIDGE.run.lock().unwrap();
         if let Some((m, _)) = run.as_ref().and_then(|r| r.mirror.as_ref()) {
             m.invalidate();
         }
@@ -887,7 +969,7 @@ fn manager_card_reaches_phone(s: &Server, session_id: &str, sink: &dyn Sink, bac
 /// Whether Telegram is already telling the phone about this session (mirror active, sent within
 /// `SUPPRESS_WINDOW_MS`, or a manager chat's approval card reaching the phone directly).
 pub fn suppresses_notification(session_id: &str, kind: &str) -> bool {
-    let run = RUN.lock().unwrap();
+    let run = BRIDGE.run.lock().unwrap();
     let Some(r) = run.as_ref() else {
         return false;
     };
@@ -941,5 +1023,317 @@ mod tests {
             !recently_told(&queue, &backend, "s1", after_send + Duration::from_millis(SUPPRESS_WINDOW_MS + 50)),
             "not suppressed once window elapsed"
         );
+    }
+
+    use crate::assistant::telegram::client::{Failure as ClientFailure, Options as ClientOptions, Transport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    const TEST_BOT: &str = "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    struct PollCounter {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        entered: Notify,
+        /// Wakes any in-flight poll when the test finishes if a leaked reader were ever left behind.
+        shutdown: Notify,
+    }
+
+    impl PollCounter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                entered: Notify::new(),
+                shutdown: Notify::new(),
+            })
+        }
+
+        fn enter(self: &Arc<Self>) -> PollGuard {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut prev = self.peak.load(Ordering::SeqCst);
+            while now > prev {
+                match self.peak.compare_exchange_weak(prev, now, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+            self.entered.notify_waiters();
+            PollGuard(Arc::clone(self))
+        }
+    }
+
+    struct PollGuard(Arc<PollCounter>);
+    impl Drop for PollGuard {
+        fn drop(&mut self) {
+            self.0.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct BlockingPollTransport {
+        counter: Arc<PollCounter>,
+    }
+
+    impl Transport for BlockingPollTransport {
+        fn call(&self, method: &str, _body: Value, _timeout_s: u64) -> super::ports::BoxFut<Result<Value, ClientFailure>> {
+            if method != "getUpdates" {
+                return Box::pin(async { Ok(serde_json::json!({"ok": true, "result": true})) });
+            }
+            let counter = Arc::clone(&self.counter);
+            Box::pin(async move {
+                let _guard = counter.enter();
+                counter.shutdown.notified().await;
+                Ok(serde_json::json!({"ok": true, "result": []}))
+            })
+        }
+    }
+
+    struct TestSyncEnv {
+        settings: Mutex<(bool, String)>,
+        counter: Arc<PollCounter>,
+        /// Optional one-shot gate inside `read_settings` (entered, release) after reading the snapshot.
+        settings_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+        /// Optional one-shot gate inside `build_parts` (entered, release).
+        build_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    }
+
+    impl TestSyncEnv {
+        fn new(enabled: bool, token: &str, counter: Arc<PollCounter>) -> Arc<Self> {
+            Arc::new(Self {
+                settings: Mutex::new((enabled, token.to_owned())),
+                counter,
+                settings_gate: Mutex::new(None),
+                build_gate: Mutex::new(None),
+            })
+        }
+
+        fn set_enabled(&self, enabled: bool) {
+            self.settings.lock().unwrap().0 = enabled;
+        }
+
+        fn arm_settings_gate(&self) -> (Arc<Notify>, Arc<Notify>) {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            *self.settings_gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+            (entered, release)
+        }
+
+        fn arm_build_gate(&self) -> (Arc<Notify>, Arc<Notify>) {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            *self.build_gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+            (entered, release)
+        }
+    }
+
+    impl SyncEnv for TestSyncEnv {
+        fn read_settings(&self) -> super::ports::BoxFut<Option<(bool, String)>> {
+            let cur = self.settings.lock().unwrap().clone();
+            let gate = self.settings_gate.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    entered.notify_waiters();
+                    release.notified().await;
+                }
+                Some(cur)
+            })
+        }
+
+        fn claim_connect(&self, _token: Option<String>) -> super::ports::BoxFut<()> {
+            Box::pin(async {})
+        }
+
+        fn release_connect(&self) {}
+
+        fn on_release_connect(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+            None
+        }
+
+        fn build_parts(&self, token: String) -> super::ports::BoxFut<Parts> {
+            let gate = self.build_gate.lock().unwrap().take();
+            let counter = Arc::clone(&self.counter);
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    entered.notify_waiters();
+                    release.notified().await;
+                }
+                let transport: Arc<dyn Transport> = Arc::new(BlockingPollTransport { counter });
+                let client = Arc::new(Client::new(&token, transport, ClientOptions::default()));
+                let backend: Arc<dyn Backend> = Arc::new(FakeBackend::default());
+                let store = state::Store::new(state::State::default(), Arc::new(|_| {}));
+                Parts { token, client, backend, store, poll_timeout_s: 25, scale: |_| Duration::ZERO }
+            })
+        }
+
+        fn server(&self) -> Option<&Server> {
+            None
+        }
+    }
+
+    async fn wait_poll_active(counter: &PollCounter) {
+        while counter.active.load(Ordering::SeqCst) == 0 {
+            let notified = counter.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if counter.active.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            tokio::time::timeout(Duration::from_secs(3), notified)
+                .await
+                .expect("poller entered getUpdates");
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_restarts_never_exceed_one_active_get_updates_and_leave_no_orphan() {
+        let bridge = Arc::new(Bridge::new());
+        let counter = PollCounter::new();
+        let env = TestSyncEnv::new(true, TEST_BOT, Arc::clone(&counter));
+
+        bridge.sync_env(env.as_ref(), false).await;
+        wait_poll_active(&counter).await;
+        assert_eq!(counter.active.load(Ordering::SeqCst), 1);
+        assert_eq!(counter.peak.load(Ordering::SeqCst), 1);
+
+        let (entered, release) = env.arm_build_gate();
+        let b1 = Arc::clone(&bridge);
+        let e1 = Arc::clone(&env);
+        let t1 = tokio::spawn(async move { b1.sync_env(e1.as_ref(), true).await });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("first restart reached build_parts");
+        assert_eq!(counter.active.load(Ordering::SeqCst), 0, "old poller retired before build");
+
+        let b2 = Arc::clone(&bridge);
+        let e2 = Arc::clone(&env);
+        let t2 = tokio::spawn(async move { b2.sync_env(e2.as_ref(), true).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_waiters();
+        t1.await.unwrap();
+        t2.await.unwrap();
+
+        wait_poll_active(&counter).await;
+        // Let any leaked second poller enter getUpdates before asserting.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counter.peak.load(Ordering::SeqCst), 1, "peak active getUpdates must stay <= 1");
+        assert_eq!(counter.active.load(Ordering::SeqCst), 1, "exactly one active reader after restarts");
+
+        bridge.stop().await;
+        assert!(!bridge.running());
+        assert_eq!(counter.active.load(Ordering::SeqCst), 0, "stop must retire every reader");
+        assert_eq!(counter.peak.load(Ordering::SeqCst), 1);
+        counter.shutdown.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn overlapping_restart_and_disable_leaves_zero_readers() {
+        let bridge = Arc::new(Bridge::new());
+        let counter = PollCounter::new();
+        let env = TestSyncEnv::new(true, TEST_BOT, Arc::clone(&counter));
+
+        bridge.sync_env(env.as_ref(), false).await;
+        wait_poll_active(&counter).await;
+
+        let (entered, release) = env.arm_build_gate();
+        let b1 = Arc::clone(&bridge);
+        let e1 = Arc::clone(&env);
+        let t1 = tokio::spawn(async move { b1.sync_env(e1.as_ref(), true).await });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("restart reached build_parts");
+
+        // Disable arrives while restart is mid-flight.
+        env.set_enabled(false);
+        let b2 = Arc::clone(&bridge);
+        let e2 = Arc::clone(&env);
+        let t2 = tokio::spawn(async move { b2.sync_env(e2.as_ref(), false).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_waiters();
+        t1.await.unwrap();
+        t2.await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(!bridge.running(), "bridge must stay stopped after disable");
+        assert_eq!(counter.active.load(Ordering::SeqCst), 0, "zero active readers after disable");
+        assert_eq!(counter.peak.load(Ordering::SeqCst), 1, "peak active getUpdates must stay <= 1");
+        counter.shutdown.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn overlapping_restart_and_stop_leaves_zero_readers() {
+        let bridge = Arc::new(Bridge::new());
+        let counter = PollCounter::new();
+        let env = TestSyncEnv::new(true, TEST_BOT, Arc::clone(&counter));
+
+        bridge.sync_env(env.as_ref(), false).await;
+        wait_poll_active(&counter).await;
+
+        let (entered, release) = env.arm_build_gate();
+        let b1 = Arc::clone(&bridge);
+        let e1 = Arc::clone(&env);
+        let t1 = tokio::spawn(async move { b1.sync_env(e1.as_ref(), true).await });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("restart reached build_parts");
+
+        let b2 = Arc::clone(&bridge);
+        let t2 = tokio::spawn(async move { b2.stop().await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_waiters();
+        t1.await.unwrap();
+        t2.await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(!bridge.running(), "bridge must stay stopped after stop()");
+        assert_eq!(counter.active.load(Ordering::SeqCst), 0, "zero active readers after stop()");
+        assert_eq!(counter.peak.load(Ordering::SeqCst), 1, "peak active getUpdates must stay <= 1");
+        counter.shutdown.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn overlapping_enable_paused_in_settings_read_and_disable_leaves_zero_readers() {
+        let bridge = Arc::new(Bridge::new());
+        let counter = PollCounter::new();
+        let env = TestSyncEnv::new(true, TEST_BOT, Arc::clone(&counter));
+
+        let (entered, release) = env.arm_settings_gate();
+        let b1 = Arc::clone(&bridge);
+        let e1 = Arc::clone(&env);
+        let t1 = tokio::spawn(async move { b1.sync_env(e1.as_ref(), false).await });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("enable sync entered read_settings");
+
+        // Disable is saved and synced while enable sync still holds its stale true snapshot.
+        env.set_enabled(false);
+        let b2 = Arc::clone(&bridge);
+        let e2 = Arc::clone(&env);
+        let t2 = tokio::spawn(async move { b2.sync_env(e2.as_ref(), false).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_waiters();
+        t1.await.unwrap();
+        t2.await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(!bridge.running(), "bridge must stay stopped after disable");
+        assert_eq!(counter.active.load(Ordering::SeqCst), 0, "zero active readers after disable");
+        assert!(counter.peak.load(Ordering::SeqCst) <= 1, "peak active getUpdates must stay <= 1");
+        counter.shutdown.notify_waiters();
     }
 }
