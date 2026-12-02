@@ -30,7 +30,7 @@ Implemented in `ppm-server/src/chat/approval_queue.rs` and driven by `ppm-server
 | `Queued(token) -> Open` | `Cards::cancel_queued(id, token) -> bool` (via RAII `ClaimGuard::drop`) | **Caller only** (holding matching `token`) | Runs on `commands.send` failure/timeout, `ack_timeout`, or caller future drop/abort. Returns `false` and does nothing if state is already `Dispatching(token)` or another token. |
 | `Queued(token) -> Dispatching(token)` | `Cards::begin_dispatch(id, token) -> bool` | **Actor only** (all 4 `approval_response` handlers: Claude `socket.rs:2510`, Codex `socket.rs:3598`, Antigravity `dispatch_acp_permission_response` `socket.rs:1680`, Idle `run` `socket.rs:3108`) | If `false` (cancelled pre-dispatch / mismatched token / gone), actor performs **0 provider writes** and sends `ApprovalAck::Failed`. |
 | `Dispatching(token) -> Open` | `Cards::release_dispatch(id, token) -> bool` | **Actor only** | Runs when provider write (`conn.send`, `rpc.send`, `AcpRpc::respond`) returns `Err`. Restores `pending`/`pending_perms` entry and sends `ApprovalAck::Failed`, leaving the DB card `open` for retry. |
-| `Dispatching(token) -> Absent` | `Turn::finish_answered_provider_card` -> `Cards::finish` | **Actor only** | Runs after provider write succeeds (`Ok(())`), or via `Cards::finish(..., "request_ended")` + `ApprovalAck::Stale` if the provider map no longer has the request. **(See Hold 6 below for the ordering bug on HTTP success.)** |
+| `Dispatching(token) -> Absent` | `Turn::finish_answered_provider_card` -> `Cards::finish` | **Actor only** | Runs after provider write succeeds (`Ok(())`), or via `Cards::finish(..., "request_ended")` + `ApprovalAck::Stale` if the provider map no longer has the request. Since the Hold 6 fix the actor first records a remembered approval and writes the mirrored DB card's durable answer (`persist_answered_card`), then clears the claim, then acks. |
 | `Open \| Queued(_) \| Dispatching(_) -> Absent` | `Cards::clear_all` | Actor / `Chats::delete_session` | Runs on turn end (`turn_ended`), cancel, or `DELETE /chat/sessions/:id` (with out-of-band `deleted: watch::Sender<bool>` and `acks.drain()` -> `ApprovalAck::Failed`). |
 
 ### Lock-Order Invariant (`socket.rs:132`)
@@ -56,11 +56,19 @@ Always acquire locks outermost-first: `Chats` map -> `Handle.state` -> (`Handle.
 5. **Hold 5 (on `9ec7fcd4`) — In-flight claim mapped to definitive stale & claim released on 10 s ack timeout:**
    - *Issue:* `socket.rs:427-430` returned `"stale"` when another claim was in flight (letting a concurrent HTTP loser close the open DB card as `"No longer waiting"` before the winner's write failed); `socket.rs:467-487` released the claim on ack timeout even though the queued command could still execute late.
    - *Fix (`e3f34aff`, `a8882942`, `cc374665`) — **accepted by A**:* Replaced `HashSet` with 4-state `ClaimPhase::{Queued(token), Dispatching(token)}` and `ClaimOutcome::{Claimed, Busy, Missing}`; HTTP `"busy"` -> `409 approval_in_progress` (DB stays `open`, 0 events) and Telegram `AnswerOutcome::Busy`; RAII `ClaimGuard` cancels only `Queued(token)` on timeout/abort (`begin_dispatch` rejects cancelled tokens with 0 writes) and preserves `Dispatching(token)` with the actor; pinned `claim_state_machine_enforces_ownership_busy_cancel_and_dispatch`, `answer_card_distinguishes_busy_and_failed_from_definitive_stale`, `http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_dispatches`, and `http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open`.
-6. **Hold 6 (on `cc374665`) — OPEN (see Section 3 below).**
+6. **Hold 6 (on `cc374665`) — fixed, awaiting A (see Section 3).**
 
 ---
 
-## 3. Open Issue from Hold 6 (`cc374665`)
+## 3. Hold 6 (`cc374665`)
+
+### Resolution
+- **One owner:** `Turn::finish_answered_provider_card` runs, after the provider took the answer: `persist_answered_card` (an `assistant_card` answer → `answer_open_request_card`, any other → `resolve_open_request_card`), then `finish_provider_card` (card + `Dispatching` claim cleared), then `send_ack(Answered)`. The three actor sites record the remembered approval before calling it, so a 200 never precedes the rule.
+- **Caller side:** `answer_provider_card` returns only the outcome; `answer_approval` no longer records anything; `ClaimGuard` lost `orphan_http` and does nothing once it sees `Answered`.
+- **Normal 200 kept:** `card_actions::answer_card` on `"answered"` still CAS-es `open → answered` (non-actor callers need it); when that fails because the card is already `answered` with this caller's decision, it returns `Ok(Changed)`. A card answered with another decision stays `409 already_answered`.
+- **Tests:** `http_card_answer_durable_success_is_owned_by_the_actor_after_provider_success` (barriers after provider success and after the durable write: (a) second caller → 409 `approval_in_progress`, then 409 `already_answered`, first caller 200; (b) first caller dropped → claim stays with the actor, card answered, retry 409; (b2) dropped right after the ack), `answer_card_reports_the_actor_written_answer_as_its_own_success`, the (a2) actor mirror reordered.
+
+### The hold as raised
 
 **Reviewer A's exact hold:**
 > On a successful HTTP answer, `socket.rs:1927` clears the card/claim before the actor sends `Answered`, while `card_actions.rs:356` writes the DB later. A second HTTP caller in that window can see `Missing`, mark the DB card resolved/stale, and make the successful first caller return 409. Cancellation after `guard.disarm()` but before `cards.transition` likewise leaves DB completion dependent on the HTTP future. Please give durable success a single owner before removing the claim, preserve the normal HTTP success result, and pin a barrier-controlled test after provider success with a second caller and with the first caller dropped.

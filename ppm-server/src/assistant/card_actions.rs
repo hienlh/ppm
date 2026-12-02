@@ -357,6 +357,14 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
         let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":"ppm","at":at,"approved":answer["approved"]}))).await;
         return match moved {
             Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
+            // A live chat's actor writes the answer itself before it releases the request (it owns that durable
+            // success, even if this caller is gone by then); nothing else can answer the card while this caller held the
+            // request, so an answered card here is this answer.
+            Transition { card: Some(card), .. }
+                if card["status"] == "answered" && card["answer"]["approved"] == answer["approved"] =>
+            {
+                Ok(Changed { card, stale: false })
+            }
             moved => Err(conflict(moved)),
         };
     }
@@ -760,7 +768,16 @@ mod tests {
                 None
             } else {
                 chats.calls.push(json!({"chat":"answerApproval","sessionId":session_id,"requestId":request_id,"answer":answer,"by":by}));
-                Some(chats.outcomes.pop_front().unwrap_or_else(|| "answered".into()))
+                let outcome = chats.outcomes.pop_front().unwrap_or_else(|| "answered".into());
+                // `actor-wrote:<approved>`: the chat's actor wrote the card's durable answer before it acked.
+                match outcome.strip_prefix("actor-wrote:") {
+                    Some(approved) => {
+                        let now = self.now.load(Ordering::SeqCst);
+                        super::super::card_store::answer_open_request_card_in_db(&mut self.db.lock().unwrap(), &[session_id], request_id, approved == "true", now).unwrap();
+                        Some("answered".into())
+                    }
+                    None => Some(outcome),
+                }
             };
             Box::pin(async move { result })
         }
@@ -1065,6 +1082,45 @@ mod tests {
         assert!(stale_ok.stale);
         assert_eq!(stale_ok.card["status"], "resolved");
         assert_eq!(stale_ok.card["answer"]["note"], "No longer waiting");
+    }
+
+    /// The chat's actor owns the durable answer of a card it answered the provider for: the HTTP caller then finds the
+    /// card already answered with its own decision, and that is still its normal 200. A card answered otherwise is not.
+    #[tokio::test]
+    async fn answer_card_reports_the_actor_written_answer_as_its_own_success() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: Vec::new() })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let insert = |cid: &str, req: &str| {
+            rig.db.lock().unwrap().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                 VALUES(?1, 'approval', '/p', 's1', 'Run', 'Body', 'open', ?2, 100, 100)",
+                rusqlite::params![cid, json!({"requestId":req,"deciding":{"complete":true}}).to_string()],
+            ).unwrap();
+        };
+        let (same, other) = ("00000000-0000-4000-8000-000000007778", "00000000-0000-4000-8000-000000007779");
+        insert(same, "r-same");
+        insert(other, "r-other");
+
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["actor-wrote:true".into()]);
+        let Ok(ok) = answer_card(same, &json!({"decision":"allow"}), &rig, &rig, &rig).await else {
+            panic!("the actor's answer is this caller's success");
+        };
+        assert!(!ok.stale);
+        assert_eq!(ok.card["status"], "answered");
+        assert_eq!(ok.card["answer"]["approved"], true);
+
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["actor-wrote:false".into()]);
+        let Err(err) = answer_card(other, &json!({"decision":"allow"}), &rig, &rig, &rig).await else {
+            panic!("a card answered with another decision is not this caller's success");
+        };
+        assert_eq!(err.status, 409);
+        assert_eq!(err.error, "already_answered");
+        assert_eq!(err.card.as_ref().unwrap()["answer"]["approved"], false);
     }
     scenario!(card_actions_trace_dismiss_restore, "dismiss-restore");
 

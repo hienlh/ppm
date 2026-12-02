@@ -460,30 +460,18 @@ impl Chats {
         request_id: &str,
         answer: &Value,
         by: &'static str,
-    ) -> (String, Option<(String, PathBuf, String, Value, bool)>) {
+    ) -> String {
         if *handle.deleted.borrow() {
-            return ("stale".into(), None);
+            return "stale".into();
         }
-        let (card, token, session_ids) = {
+        let token = {
             let state = handle.state.lock().unwrap();
-            let (card, token) = match handle.cards.lock().unwrap().claim(&state, request_id) {
-                ClaimOutcome::Claimed { card, token } => (card, token),
-                ClaimOutcome::Busy => return ("busy".into(), None),
-                ClaimOutcome::Missing => return ("stale".into(), None),
-            };
-            // Drop `cards` lock before taking `preview` (lock order: state -> preview or cards, never both).
-            let mut sids = Vec::new();
-            if let Some(sid) = state["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                sids.push(sid.to_owned());
+            match handle.cards.lock().unwrap().claim(&state, request_id) {
+                ClaimOutcome::Claimed { token, .. } => token,
+                ClaimOutcome::Busy => return "busy".into(),
+                ClaimOutcome::Missing => return "stale".into(),
             }
-            if let Some(canon) = handle.preview.lock().unwrap().canonical.clone().filter(|c| !c.is_empty()) {
-                if !sids.contains(&canon) {
-                    sids.push(canon);
-                }
-            }
-            (card, token, sids)
         };
-        let card_tool = card["tool"].as_str().unwrap_or("");
         let approved = answer["approved"] == true;
         let remember = answer["remember"] == true;
         let person = super::remembered_approvals::is_person_origin(by);
@@ -492,13 +480,10 @@ impl Chats {
         let ack_id = NEXT_ACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         handle.acks.lock().unwrap().insert(ack_id, ack_tx);
-        let orphan_http = (by == "assistant_card")
-            .then(|| (handle.server.clone(), session_ids, approved));
         let mut guard = ClaimGuard::new(
             handle.cards.clone(),
             Some((handle.acks.clone(), ack_id)),
             Some(ack_rx),
-            orphan_http,
             request_id.to_owned(),
             token,
         );
@@ -508,7 +493,6 @@ impl Chats {
             "approved": approved,
             "_answerBy": by,
             "_allowRemember": allow_remember,
-            "_rememberRecorded": true,
             "_ackId": ack_id,
             "_claimToken": token,
         });
@@ -529,19 +513,8 @@ impl Chats {
         if !sent {
             // `guard` drop removes `ack_id` and atomically cancels `Queued(token) -> Open`
             // (or preserves `Dispatching(token)` if the actor already began dispatch).
-            return ("failed".into(), None);
+            return "failed".into();
         }
-        let make_record = || {
-            (person && card_tool != "AskUserQuestion" && handle.project != "__assistant__").then(|| {
-                (
-                    handle.project.clone(),
-                    handle.project_path.clone(),
-                    card_tool.to_owned(),
-                    card["input"].clone(),
-                    allow_remember,
-                )
-            })
-        };
         let ack_outcome = match tokio::time::timeout(handle.ack_timeout, guard.ack_rx.as_mut().unwrap()).await {
             Ok(Ok(ack_val)) => Some(ack_val),
             Ok(Err(_)) => None,
@@ -557,23 +530,24 @@ impl Chats {
             }
         };
         match ack_outcome {
+            // The actor already wrote the card's durable answer and recorded a remembered approval before it acked.
             Some(ApprovalAck::Answered) => {
                 guard.disarm();
-                ("answered".into(), make_record())
+                "answered".into()
             }
             Some(ApprovalAck::Stale) => {
                 guard.disarm();
-                ("stale".into(), None)
+                "stale".into()
             }
             Some(ApprovalAck::Failed) => {
                 guard.disarm();
-                ("failed".into(), None)
+                "failed".into()
             }
             None => {
                 // Timeout or dropped sender without ack: `guard` drop removes `ack_id`, closes
                 // `ack_rx`, and atomically cancels ONLY if still `Queued(token)`. If the actor
                 // already moved to `Dispatching(token)`, ownership stays with the actor.
-                ("failed".into(), None)
+                "failed".into()
             }
         }
     }
@@ -640,23 +614,7 @@ impl Chats {
                 .into(),
             );
         }
-        let (outcome, record) = self.answer_provider_card(&handle, request_id, answer, by).await;
-        if outcome == "answered" {
-            if let Some((project, project_path, tool, input, allow_remember)) = record {
-                super::remembered_approvals::record_answer(
-                    server,
-                    &tool,
-                    &input,
-                    &project_path.to_string_lossy(),
-                    &project,
-                    approved,
-                    allow_remember,
-                    by,
-                )
-                .await;
-            }
-        }
-        Some(outcome)
+        Some(self.answer_provider_card(&handle, request_id, answer, by).await)
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
@@ -878,6 +836,16 @@ fn take_ack_from(acks: &AckMap, cmd: &Value) -> Option<tokio::sync::oneshot::Sen
     acks.lock().unwrap().remove(&id)
 }
 
+/// The durable answer of the DB card mirroring a request the provider just took: an Assistant card answered over HTTP
+/// is answered by the user from PPM, any other answer resolves the mirror as answered where it came from.
+async fn persist_answered_card(server: &Server, session_ids: &[String], request_id: &str, approved: bool, by: Option<&str>) {
+    if by == Some("assistant_card") {
+        crate::assistant::card_store::answer_open_request_card(server, session_ids, request_id, approved).await;
+    } else {
+        crate::assistant::card_store::resolve_open_request_card(server, session_ids, request_id, approved, "answered", by).await;
+    }
+}
+
 fn send_ack(ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>, result: ApprovalAck) -> bool {
     match ack {
         Some(tx) => tx.send(result).is_ok(),
@@ -892,7 +860,6 @@ struct ClaimGuard {
     cards: Arc<Mutex<Cards>>,
     acks: Option<(AckMap, u64)>,
     ack_rx: Option<tokio::sync::oneshot::Receiver<ApprovalAck>>,
-    orphan_http: Option<(std::sync::Weak<Server>, Vec<String>, bool)>,
     request_id: String,
     token: u64,
     disarmed: bool,
@@ -903,11 +870,10 @@ impl ClaimGuard {
         cards: Arc<Mutex<Cards>>,
         acks: Option<(AckMap, u64)>,
         ack_rx: Option<tokio::sync::oneshot::Receiver<ApprovalAck>>,
-        orphan_http: Option<(std::sync::Weak<Server>, Vec<String>, bool)>,
         request_id: String,
         token: u64,
     ) -> Self {
-        Self { cards, acks, ack_rx, orphan_http, request_id, token, disarmed: false }
+        Self { cards, acks, ack_rx, request_id, token, disarmed: false }
     }
     fn disarm(&mut self) {
         self.disarmed = true;
@@ -925,19 +891,7 @@ impl Drop for ClaimGuard {
         if let Some(mut rx) = self.ack_rx.take() {
             rx.close();
             if matches!(rx.try_recv(), Ok(ApprovalAck::Answered)) {
-                // Actor delivered `Answered` right as the HTTP caller was dropped/aborted:
-                // persist the DB card transition asynchronously so it does not stay open.
-                if let Some((weak, sids, approved)) = self.orphan_http.take() {
-                    if let Some(server) = weak.upgrade() {
-                        let req = self.request_id.clone();
-                        tokio::spawn(async move {
-                            crate::assistant::card_store::answer_open_request_card(
-                                &server, &sids, &req, approved,
-                            )
-                            .await;
-                        });
-                    }
-                }
+                // The actor answered the provider and already wrote the card's durable answer: nothing is left to undo.
                 return;
             }
         }
@@ -1691,7 +1645,7 @@ async fn dispatch_ws_provider_approval(
     if let Some(obj) = frame.as_object_mut() {
         obj.insert("_claimToken".into(), json!(token));
     }
-    let mut guard = ClaimGuard::new(cards.clone(), None, None, None, id.to_owned(), token);
+    let mut guard = ClaimGuard::new(cards.clone(), None, None, id.to_owned(), token);
     let mut del_rx = deleted.subscribe();
     let sent = tokio::select! {
         biased;
@@ -1937,11 +1891,10 @@ impl Turn {
         }
         self.server.chats.restart_if_idle(&self.server,&self.project,&self.id);
     }
-    /// Persists mirrored DB card resolution ONLY after the provider actually received the decision,
-    /// clears the in-memory card + `Dispatching` claim, and delivers `ApprovalAck::Answered` to any
-    /// waiting caller. If an HTTP `assistant_card` caller already timed out or disconnected while
-    /// this dispatch was in flight, transitions the DB card to `answered` directly so the DB matches
-    /// the executed provider action. Returns `true` iff a waiting caller received the ack.
+    /// After the provider took the decision: writes the mirrored DB card's answer, then clears the in-memory card and its
+    /// `Dispatching` claim, then tells the caller. The actor is the one owner of that durable answer, whatever the caller
+    /// does meanwhile: while the write runs the claim still stands (a second caller is `Busy`), and once the claim is gone
+    /// the card is no longer open, so no caller can find the request gone while its card still waits.
     async fn finish_answered_provider_card(
         &self,
         id: &str,
@@ -1949,49 +1902,10 @@ impl Turn {
         by: Option<String>,
         answers: Option<Value>,
         ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
-    ) -> bool {
-        let is_http_card = by.as_deref() == Some("assistant_card");
-        if !is_http_card {
-            let ids = self.session_ids();
-            crate::assistant::card_store::resolve_open_request_card(
-                &self.server,
-                &ids,
-                id,
-                approved,
-                "answered",
-                by.as_deref(),
-            )
-            .await;
-            self.finish_provider_card(id, Some(ResolvedCard::answered(approved, by, answers)));
-            return send_ack(ack, ApprovalAck::Answered);
-        }
-        let caller_already_gone = ack.as_ref().is_none_or(|tx| tx.is_closed());
-        if caller_already_gone {
-            let ids = self.session_ids();
-            crate::assistant::card_store::answer_open_request_card(
-                &self.server,
-                &ids,
-                id,
-                approved,
-            )
-            .await;
-            self.finish_provider_card(id, Some(ResolvedCard::answered(approved, by, answers)));
-            let _ = send_ack(ack, ApprovalAck::Answered);
-            return false;
-        }
+    ) {
+        persist_answered_card(&self.server, &self.session_ids(), id, approved, by.as_deref()).await;
         self.finish_provider_card(id, Some(ResolvedCard::answered(approved, by, answers)));
-        let delivered = send_ack(ack, ApprovalAck::Answered);
-        if !delivered {
-            let ids = self.session_ids();
-            crate::assistant::card_store::answer_open_request_card(
-                &self.server,
-                &ids,
-                id,
-                approved,
-            )
-            .await;
-        }
-        delivered
+        let _ = send_ack(ack, ApprovalAck::Answered);
     }
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
@@ -2036,7 +1950,7 @@ impl Turn {
                         ClaimOutcome::Busy | ClaimOutcome::Missing => return,
                     }
                 };
-                let mut guard = ClaimGuard::new(handle.cards.clone(), None, None, None, req.to_owned(), token);
+                let mut guard = ClaimGuard::new(handle.cards.clone(), None, None, req.to_owned(), token);
                 let mut del_rx = handle.deleted.subscribe();
                 let sent = tokio::select! {
                     biased;
@@ -2625,9 +2539,7 @@ impl Turn {
                                         }
                                     }
                                     self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
-                                    let ack_delivered = self.finish_answered_provider_card(id, approved, by.clone(), answers, ack).await;
-                                    if (v["_rememberRecorded"] != true || !ack_delivered)
-                                        && v["_recordRemember"] != false
+                                    if v["_recordRemember"] != false
                                         && !restricted
                                         && entry.tool != "AskUserQuestion"
                                     {
@@ -2645,6 +2557,7 @@ impl Turn {
                                         )
                                         .await;
                                     }
+                                    self.finish_answered_provider_card(id, approved, by.clone(), answers, ack).await;
                                 }
                                 Err(e) => {
                                     pending.insert(id.to_owned(), entry);
@@ -3661,9 +3574,7 @@ impl Turn {
                                         let by = cmd["_answerBy"].as_str().map(str::to_owned)
                                             .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
                                             .or_else(|| is_extension_turn.then(|| "extension".into()));
-                                        let ack_delivered = self.finish_answered_provider_card(req_id, approved, by.clone(), None, ack).await;
-                                        if (cmd["_rememberRecorded"] != true || !ack_delivered)
-                                            && cmd["_recordRemember"] != false
+                                        if cmd["_recordRemember"] != false
                                             && !is_assistant
                                         {
                                             let origin = by.as_deref().unwrap_or("extension");
@@ -3680,6 +3591,7 @@ impl Turn {
                                             )
                                             .await;
                                         }
+                                        self.finish_answered_provider_card(req_id, approved, by.clone(), None, ack).await;
                                     }
                                     Err(e) => {
                                         pending.insert(req_id.to_owned(), entry);
@@ -4719,9 +4631,7 @@ impl Turn {
                                         let by = v["_answerBy"].as_str().map(str::to_owned)
                                             .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
                                             .or_else(|| is_extension_turn.then(|| "extension".into()));
-                                        let ack_delivered = self.finish_answered_provider_card(req_id, approved, by.clone(), None, ack).await;
-                                        if (v["_rememberRecorded"] != true || !ack_delivered)
-                                            && v["_recordRemember"] != false
+                                        if v["_recordRemember"] != false
                                             && !is_assistant
                                             && entry.tool != "AskUserQuestion"
                                         {
@@ -4739,6 +4649,7 @@ impl Turn {
                                             )
                                             .await;
                                         }
+                                        self.finish_answered_provider_card(req_id, approved, by.clone(), None, ack).await;
                                     }
                                     Ok(AcpDispatch::Cancelled) => {
                                         let _ = send_ack(ack, ApprovalAck::Failed);
@@ -6325,16 +6236,8 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 .respond(json!(102), crate::antigravity::acp::permission_outcome(&opts_actor, approved))
                 .await
                 .unwrap();
-            // Mirror `Turn::finish_answered_provider_card`: caller timed out so actor persists DB card.
-            let delivered = send_ack(ack, ApprovalAck::Answered);
-            assert!(!delivered, "timed-out caller must have closed ack_rx before late write finished");
-            crate::assistant::card_store::answer_open_request_card(
-                &srv_actor,
-                &["sess-delay-mid".to_owned()],
-                "req-delay-mid",
-                approved,
-            )
-            .await;
+            // Mirror `Turn::finish_answered_provider_card`: durable answer, then the claim, then the (closed) ack.
+            persist_answered_card(&srv_actor, &["sess-delay-mid".to_owned()], "req-delay-mid", approved, Some("assistant_card")).await;
             {
                 let mut st = state_actor.lock().unwrap();
                 cards_actor.lock().unwrap().finish(
@@ -6344,6 +6247,8 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                     Some(ResolvedCard::answered(approved, Some("assistant_card".into()), None)),
                 );
             }
+            let delivered = send_ack(ack, ApprovalAck::Answered);
+            assert!(!delivered, "timed-out caller must have closed ack_rx before late write finished");
             live_rpc.close_stdin().await;
             live_child.wait_with_output().await.unwrap()
         });
@@ -6728,6 +6633,255 @@ async fn http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open()
     }
 }
 
+/// Hold 6: once the provider took an HTTP answer, the chat's actor is the one owner of the card's durable answer. It
+/// writes it before it lets the request go, whether the caller that sent the answer still waits, gave up, or another
+/// caller arrives meanwhile, and the caller that still waits gets its normal 200.
+#[cfg(test)]
+#[tokio::test]
+async fn http_card_answer_durable_success_is_owned_by_the_actor_after_provider_success() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use axum::Router;
+    use super::approval_queue::ClaimPhase;
+    use std::process::Stdio;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let app = crate::assistant::cards::routes().with_state(server.clone());
+
+    let insert_card = |id: &str, session_id: &str, request_id: &str| {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+             VALUES(?1, 'approval', '/proj', ?2, 'Run command', 'Body', 'open', ?3, 100, 100)",
+            rusqlite::params![
+                id,
+                session_id,
+                json!({
+                    "projectName": "proj",
+                    "requestId": request_id,
+                    "deciding": { "kind": "command", "title": "Bash", "facts": [], "text": "printf ok", "complete": true }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+    };
+    let read_card = |id: &str| {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        crate::assistant::card_store::read(&db, id).unwrap().unwrap()
+    };
+    async fn post_answer(router: Router, card_id: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/assistant/cards/{card_id}/answer"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+    let options = vec![
+        json!({"optionId":"allow-once","kind":"allow_once"}),
+        json!({"optionId":"reject-once","kind":"reject_once"}),
+    ];
+    /// One live chat waiting on `request_id`, whose actor answers the provider, then stops at `provider_done` /
+    /// `go_persist`, writes the durable answer, stops at `persisted` / `go_finish`, clears the claim and acks, in the
+    /// order of `Turn::finish_answered_provider_card`. Answers whether the ack reached a caller, and the provider's output.
+    struct Barriers {
+        provider_done: Arc<Notify>,
+        go_persist: Arc<Notify>,
+        persisted: Arc<Notify>,
+        go_finish: Arc<Notify>,
+    }
+    let live_chat = |session_id: &'static str, request_id: &'static str| {
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (wakes, wakes_rx) = mpsc::channel(1);
+        let (deleted, deleted_rx) = tokio::sync::watch::channel(false);
+        let acks: AckMap = Default::default();
+        let chat_events = broadcast::channel(8).0;
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":session_id,"phase":"waiting_approval","pendingApproval":null})));
+        cards.lock().unwrap().offer(
+            &mut state.lock().unwrap(),
+            &chat_events,
+            json!({"type":"approval_request","requestId":request_id,"tool":"Bash","input":{"command":"printf ok"}}),
+        );
+        server.chats.0.lock().unwrap().insert(
+            format!("proj/{session_id}"),
+            Handle {
+                server: server.weak.clone(),
+                project: "proj".into(),
+                project_path: PathBuf::from("/tmp/proj"),
+                provider: Provider::Antigravity,
+                wakes,
+                deleted,
+                acks: acks.clone(),
+                ack_timeout: std::time::Duration::from_secs(10),
+                cards: cards.clone(),
+                tab_results: broadcast::channel(1).0,
+                preview: Default::default(),
+                commands,
+                events: chat_events.clone(),
+                state: state.clone(),
+            },
+        );
+        let barriers = Barriers {
+            provider_done: Arc::new(Notify::new()),
+            go_persist: Arc::new(Notify::new()),
+            persisted: Arc::new(Notify::new()),
+            go_finish: Arc::new(Notify::new()),
+        };
+        let (provider_done, go_persist, persisted, go_finish) = (
+            barriers.provider_done.clone(),
+            barriers.go_persist.clone(),
+            barriers.persisted.clone(),
+            barriers.go_finish.clone(),
+        );
+        let (srv, cards_actor, opts) = (server.clone(), cards.clone(), options.clone());
+        let actor = tokio::spawn(async move {
+            let mut live_child = tokio::process::Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let live_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(live_child.stdin.take(), false);
+            let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, acks.clone());
+            let cmd = rx.recv(false).await.unwrap();
+            let ack = take_ack_from(&acks, &cmd);
+            let approved = cmd["approved"] == true;
+            assert!(cards_actor.lock().unwrap().begin_dispatch(request_id, cmd["_claimToken"].as_u64().unwrap()));
+            live_rpc.respond(json!(7), crate::antigravity::acp::permission_outcome(&opts, approved)).await.unwrap();
+            provider_done.notify_one();
+            go_persist.notified().await;
+            persist_answered_card(&srv, &[session_id.to_owned()], request_id, approved, cmd["_answerBy"].as_str()).await;
+            persisted.notify_one();
+            go_finish.notified().await;
+            {
+                let mut st = state.lock().unwrap();
+                cards_actor.lock().unwrap().finish(
+                    &mut st,
+                    &chat_events,
+                    request_id,
+                    Some(ResolvedCard::answered(approved, cmd["_answerBy"].as_str().map(str::to_owned), None)),
+                );
+            }
+            let delivered = send_ack(ack, ApprovalAck::Answered);
+            live_rpc.close_stdin().await;
+            (delivered, live_child.wait_with_output().await.unwrap())
+        });
+        (cards, barriers, actor)
+    };
+    let one_allow = |output: &std::process::Output| {
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "the provider must take exactly one answer: {stdout}");
+        let written: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(written["result"]["outcome"]["optionId"], "allow-once");
+    };
+
+    // (a) A second caller while the first still waits: before the durable write it is 409 approval_in_progress with
+    //     the card open; between the write and the claim's release it is 409 already_answered with the first answer.
+    //     The first caller then gets its normal 200 with the card answered by its decision.
+    {
+        let cid = "00000000-0000-4000-8000-000000009301";
+        insert_card(cid, "sess-hold6-second", "req-hold6-second");
+        let (cards, b, actor) = live_chat("sess-hold6-second", "req-hold6-second");
+        let app1 = app.clone();
+        let first = tokio::spawn(async move { post_answer(app1, cid, json!({"decision":"allow"})).await });
+        b.provider_done.notified().await;
+
+        let (s2, b2) = post_answer(app.clone(), cid, json!({"decision":"deny"})).await;
+        assert_eq!(s2, StatusCode::CONFLICT, "{b2}");
+        assert_eq!(b2["error"], "approval_in_progress");
+        assert_eq!(read_card(cid)["status"], "open");
+        assert!(matches!(cards.lock().unwrap().claim_phase("req-hold6-second"), Some(ClaimPhase::Dispatching(_))));
+
+        b.go_persist.notify_one();
+        b.persisted.notified().await;
+        let (s3, b3) = post_answer(app.clone(), cid, json!({"decision":"deny"})).await;
+        assert_eq!(s3, StatusCode::CONFLICT, "{b3}");
+        assert_eq!(b3["error"], "already_answered");
+        assert_eq!(b3["data"]["card"]["answer"]["approved"], true);
+        assert!(!first.is_finished(), "the first caller is answered only after the claim is released");
+
+        b.go_finish.notify_one();
+        let (s1, b1) = first.await.unwrap();
+        assert_eq!(s1, StatusCode::OK, "the caller that waited gets its normal success: {b1}");
+        assert_eq!(b1["data"]["card"]["status"], "answered");
+        assert_eq!(b1["data"]["card"]["answer"]["approved"], true);
+        let (delivered, output) = actor.await.unwrap();
+        assert!(delivered, "the waiting caller receives the ack");
+        assert_eq!(cards.lock().unwrap().claim_phase("req-hold6-second"), None);
+        let persisted = read_card(cid);
+        assert_eq!((persisted["status"].clone(), persisted["answer"]["approved"].clone()), (json!("answered"), json!(true)));
+        one_allow(&output);
+    }
+
+    // (b) The first caller is dropped after the provider took its answer: the claim stays with the actor, which still
+    //     writes the durable answer; a retry then finds the card answered and sends the provider nothing.
+    {
+        let cid = "00000000-0000-4000-8000-000000009302";
+        insert_card(cid, "sess-hold6-dropped", "req-hold6-dropped");
+        let (cards, b, actor) = live_chat("sess-hold6-dropped", "req-hold6-dropped");
+        let app1 = app.clone();
+        let first = tokio::spawn(async move { post_answer(app1, cid, json!({"decision":"allow"})).await });
+        b.provider_done.notified().await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(
+            matches!(cards.lock().unwrap().claim_phase("req-hold6-dropped"), Some(ClaimPhase::Dispatching(_))),
+            "a dropped caller must leave the claim with the actor"
+        );
+        assert_eq!(read_card(cid)["status"], "open");
+
+        b.go_persist.notify_one();
+        b.persisted.notified().await;
+        b.go_finish.notify_one();
+        let (delivered, output) = actor.await.unwrap();
+        assert!(!delivered, "nobody is left to ack");
+        assert_eq!(cards.lock().unwrap().claim_phase("req-hold6-dropped"), None);
+        let persisted = read_card(cid);
+        assert_eq!(persisted["status"], "answered", "the actor writes the durable answer without its caller");
+        assert_eq!(persisted["answer"]["approved"], true);
+
+        let (s2, b2) = post_answer(app.clone(), cid, json!({"decision":"deny"})).await;
+        assert_eq!(s2, StatusCode::CONFLICT, "{b2}");
+        assert_eq!(b2["error"], "already_answered");
+        assert_eq!(b2["data"]["card"]["answer"]["approved"], true);
+        one_allow(&output);
+    }
+
+    // (b2) The first caller is dropped right after the actor acked (wherever its HTTP future then stands): the durable
+    //      answer was written before the ack, so the card is answered whether or not the route got to run.
+    {
+        let cid = "00000000-0000-4000-8000-000000009303";
+        insert_card(cid, "sess-hold6-acked", "req-hold6-acked");
+        let (_cards, b, actor) = live_chat("sess-hold6-acked", "req-hold6-acked");
+        let app1 = app.clone();
+        let first = tokio::spawn(async move { post_answer(app1, cid, json!({"decision":"allow"})).await });
+        b.provider_done.notified().await;
+        b.go_persist.notify_one();
+        b.persisted.notified().await;
+        b.go_finish.notify_one();
+        let (_, output) = actor.await.unwrap();
+        first.abort();
+        let _ = first.await;
+        let persisted = read_card(cid);
+        assert_eq!((persisted["status"].clone(), persisted["answer"]["approved"].clone()), (json!("answered"), json!(true)));
+        let (s2, b2) = post_answer(app.clone(), cid, json!({"decision":"deny"})).await;
+        assert_eq!(s2, StatusCode::CONFLICT, "{b2}");
+        assert_eq!(b2["error"], "already_answered");
+        one_allow(&output);
+    }
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids() {
@@ -6774,8 +6928,8 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
 
     // answer_provider_card accepts visible and queued cards, rejects stale and password-gated db_execute,
     // allows remember only for human origins (telegram/assistant_card), and never records for AI ("assistant").
-    assert_eq!(chats.answer_provider_card(&handle, "stale-req", &json!({"approved":true}), "telegram").await.0, "stale");
-    assert_eq!(chats.answer_provider_card(&handle, "req-db", &json!({"approved":true,"remember":true}), "assistant_card").await.0, "stale");
+    assert_eq!(chats.answer_provider_card(&handle, "stale-req", &json!({"approved":true}), "telegram").await, "stale");
+    assert_eq!(chats.answer_provider_card(&handle, "req-db", &json!({"approved":true,"remember":true}), "assistant_card").await, "stale");
 
     let acks_actor = acks.clone();
     let cards_actor = cards.clone();
@@ -6798,17 +6952,12 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
         (received, commands_rx)
     });
 
-    let (outcome_ai, record_ai) = chats.answer_provider_card(&handle, "req-1", &json!({"approved":true,"remember":true}), "assistant").await;
-    assert_eq!(outcome_ai, "answered");
-    assert!(record_ai.is_none(), "AI origin must never record remembered approvals");
+    assert_eq!(chats.answer_provider_card(&handle, "req-1", &json!({"approved":true,"remember":true}), "assistant").await, "answered");
     // Second settlement of an already-claimed card is refused as stale (no double answer/tally).
-    assert_eq!(chats.answer_provider_card(&handle, "req-1", &json!({"approved":true,"remember":true}), "assistant_card").await.0, "stale");
+    assert_eq!(chats.answer_provider_card(&handle, "req-1", &json!({"approved":true,"remember":true}), "assistant_card").await, "stale");
 
-    let (outcome_ac, record_ac) = chats.answer_provider_card(&handle, "req-1b", &json!({"approved":true,"remember":true}), "assistant_card").await;
-    assert_eq!(outcome_ac, "answered");
-    let (proj, path, tool, inp, allow_rem) = record_ac.expect("assistant_card records server-stored request");
-    assert_eq!((proj.as_str(), path, tool.as_str(), inp, allow_rem), ("alpha", PathBuf::from("/tmp/alpha"), "Bash", json!({"command":"git status"}), true));
-    assert_eq!(chats.answer_provider_card(&handle, "req-1b", &json!({"approved":true,"remember":true}), "telegram").await.0, "stale");
+    assert_eq!(chats.answer_provider_card(&handle, "req-1b", &json!({"approved":true,"remember":true}), "assistant_card").await, "answered");
+    assert_eq!(chats.answer_provider_card(&handle, "req-1b", &json!({"approved":true,"remember":true}), "telegram").await, "stale");
 
     // answer_approval also resolves migrated canonical thread ids end-to-end.
     let tmp = tempfile::tempdir().unwrap();
@@ -6821,7 +6970,10 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
     assert_eq!(cmds[0]["_allowRemember"], false);
     assert_eq!(cmds[1]["_answerBy"], "assistant_card");
     assert_eq!(cmds[1]["_allowRemember"], true);
-    assert_eq!(cmds[1]["_rememberRecorded"], true);
+    // The actor records the remembered approval itself once the provider took the answer; the caller never does.
+    for cmd in &cmds {
+        assert!(cmd.get("_rememberRecorded").is_none() && cmd.get("_recordRemember").is_none(), "{cmd}");
+    }
     let cmd = &cmds[2];
     assert_eq!(cmd["type"], "approval_response");
     assert_eq!(cmd["requestId"], "req-2");
