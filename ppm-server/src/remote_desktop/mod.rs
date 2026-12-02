@@ -1272,6 +1272,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "build_capabilities checks compile-time node_platform() == \"linux\""
+    )]
     async fn capabilities_reflect_backend_wayland_and_x11_implementations() {
         let tmp = tempfile::tempdir().unwrap();
         let argv_log = tmp.path().join("gst.log");
