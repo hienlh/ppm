@@ -385,7 +385,7 @@ fi
       for tool in systemctl journalctl findmnt xdg-user-dir; do cp /contracts/fake-host-tools.sh "/scratch/bin/$tool"; chmod +x "/scratch/bin/$tool"; done
       export PATH=/scratch/bin:$PATH
     fi
-    if [ "$PPM_CONTRACT" = p10-tunnels ] || [ "$PPM_CONTRACT" = p10-tailscale ] || [ "$PPM_CONTRACT" = p8-assistant-tools-system-tunnels ]; then
+    if [ "$PPM_CONTRACT" = p10-tunnels ] || [ "$PPM_CONTRACT" = p10-tailscale ] || [ "$PPM_CONTRACT" = p8-tab-tools ] || [ "$PPM_CONTRACT" = p8-assistant-tools-system-tunnels ]; then
       mkdir -p /scratch/bin
       install -m 755 /contracts/fake-tailscale.sh /scratch/bin/tailscale
       export PATH=/scratch/bin:$PATH

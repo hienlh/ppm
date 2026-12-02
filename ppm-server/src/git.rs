@@ -2,6 +2,7 @@ pub(crate) mod message;
 mod blame;
 mod blob;
 mod branch;
+pub(crate) use branch::{branch_diff, reference as checked_ref};
 mod changes;
 mod discard;
 mod draft;

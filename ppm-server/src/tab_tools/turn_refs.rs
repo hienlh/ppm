@@ -38,6 +38,11 @@ pub(crate) struct TurnRef {
     pub session: String,
     pub turn: String,
     pub n: i64,
+    /// The source session's title and the prompt's first line, as the chip shows them.
+    pub title: String,
+    pub prompt: String,
+    /// ISO time with milliseconds, as `new Date(Date.parse(at)).toISOString()` writes it.
+    pub at: String,
 }
 
 fn js_len(s: &str) -> usize {
@@ -53,13 +58,23 @@ fn date_ok(v: &Value) -> bool {
     v.as_str().is_some_and(|s| s.len() <= 64 && s.parse::<jiff::Timestamp>().is_ok())
 }
 
+/// A time as `new Date(Date.parse(s)).toISOString()` writes it: UTC, milliseconds. An RFC 3339 time or a bare date (which `Date.parse` reads as
+/// UTC); the reference's `Date.parse` also takes free-form dates and zone-less times in the server's zone, which are not read here.
+fn iso_ms(s: &str) -> Option<String> {
+    if s.len() > 64 {
+        return None;
+    }
+    let ts = s.parse::<jiff::Timestamp>().ok().or_else(|| s.parse::<jiff::civil::Date>().ok()?.at(0, 0, 0, 0).to_zoned(jiff::tz::TimeZone::UTC).ok().map(|z| z.timestamp()))?;
+    Some(ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+}
+
 fn int_in(v: &Value, min: i64, max: i64) -> Option<i64> {
     let n = v.as_f64().filter(|n| n.is_finite() && n.fract() == 0.0)? as i64;
     (min..=max).contains(&n).then_some(n)
 }
 
-/// One reference, checked (`validateTurnRef`).
-fn validate_ref(v: &Value) -> Option<TurnRef> {
+/// One reference, checked (`validateTurnRef`); `is_project` says whether a project name is one this PPM has.
+fn validate_ref(v: &Value, is_project: Option<&dyn Fn(&str) -> bool>) -> Option<TurnRef> {
     let o = v.as_object()?;
     if o.get("version")? != 1 {
         return None;
@@ -68,25 +83,26 @@ fn validate_ref(v: &Value) -> Option<TurnRef> {
     if project.trim().is_empty() || project.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}') {
         return None;
     }
+    if is_project.is_some_and(|f| !f(project)) {
+        return None;
+    }
     let provider = o.get("providerId")?.as_str().filter(|p| matches!(*p, "claude" | "codex"))?;
     let session = o.get("sessionId")?.as_str().filter(|s| session_id_ok(s))?;
     let turn = o.get("turnId")?.as_str().filter(|t| turn_id_ok(t))?;
     let n = int_in(o.get("n")?, 1, 1_000_000)?;
-    text_within(o.get("title")?, 200)?;
-    text_within(o.get("prompt")?, 300)?;
-    if !date_ok(o.get("at")?) {
-        return None;
-    }
-    Some(TurnRef { project: project.into(), provider: provider.into(), session: session.into(), turn: turn.into(), n })
+    let title = text_within(o.get("title")?, 200)?;
+    let prompt = text_within(o.get("prompt")?, 300)?;
+    let at = iso_ms(o.get("at")?.as_str()?)?;
+    Some(TurnRef { project: project.into(), provider: provider.into(), session: session.into(), turn: turn.into(), n, title: title.into(), prompt: prompt.into(), at })
 }
 
 /// 1 to ten valid references with no turn twice, or `None` when any of them is not (`validateTurnRefs`).
-fn validate_refs(v: &Value) -> Option<Vec<TurnRef>> {
+pub(crate) fn validate_refs(v: &Value, is_project: Option<&dyn Fn(&str) -> bool>) -> Option<Vec<TurnRef>> {
     let items = v.as_array().filter(|a| !a.is_empty() && a.len() <= MAX_TURN_REFS)?;
     let mut seen = HashSet::new();
     let mut out = vec![];
     for item in items {
-        let r = validate_ref(item)?;
+        let r = validate_ref(item, is_project)?;
         if !seen.insert(format!("{}\0{}\0{}", r.provider, r.session, r.turn)) {
             return None;
         }
@@ -119,6 +135,25 @@ fn header_matches(r: &TurnRef, line: &str) -> bool {
         .any(|label| header(r, label) == line)
 }
 
+/// The references as the reference's `validateTurnRef` returns them: the shape the block's display data carries.
+pub(crate) fn to_json(refs: &[TurnRef]) -> Value {
+    Value::Array(
+        refs.iter()
+            .map(|r| serde_json::json!({"version":1,"projectName":r.project,"providerId":r.provider,"sessionId":r.session,"turnId":r.turn,"n":r.n,"title":r.title,"prompt":r.prompt,"at":r.at}))
+            .collect(),
+    )
+}
+
+/// `content` followed by the references' block (`encodeTurnRefs`); `own_project` is the project of the chat the message is for.
+pub(crate) fn encode_turn_refs(content: &str, refs: &[TurnRef], own_project: &str) -> String {
+    if refs.is_empty() {
+        return content.to_owned();
+    }
+    let head = refs.iter().map(|r| header_line(r, own_project)).collect::<Vec<_>>().join("\n");
+    let data = base64::engine::general_purpose::STANDARD.encode(to_json(refs).to_string());
+    format!("{content}{TURN_REFS_START}{head}\n{DISPLAY_PREFIX}{data}{TURN_REFS_END}")
+}
+
 fn from_base64(line: &str) -> Option<String> {
     static BASE64: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/]*={0,2}$").unwrap());
     if line.is_empty() || js_len(line) % 4 != 0 || !BASE64.is_match(line) {
@@ -129,13 +164,13 @@ fn from_base64(line: &str) -> Option<String> {
 
 fn read_current(head: &str, data: &str) -> Option<Vec<TurnRef>> {
     let json = from_base64(data.strip_prefix(DISPLAY_PREFIX)?)?;
-    let refs = validate_refs(&serde_json::from_str(&json).ok()?)?;
+    let refs = validate_refs(&serde_json::from_str(&json).ok()?, None)?;
     let lines: Vec<&str> = head.split('\n').collect();
     (lines.len() == refs.len() && refs.iter().zip(&lines).all(|(r, l)| header_matches(r, l))).then_some(refs)
 }
 
 fn read_legacy(head: &str, data: &str) -> Option<Vec<TurnRef>> {
-    let refs = validate_refs(&serde_json::from_str(data).ok()?)?;
+    let refs = validate_refs(&serde_json::from_str(data).ok()?, None)?;
     let legacy: Vec<String> = refs.iter().map(|r| format!("Turn {} of session {} ({}, project {})", r.n, r.session, r.provider, r.project)).collect();
     (legacy.join("\n") == head).then_some(refs)
 }
@@ -194,7 +229,7 @@ mod tests {
     use serde_json::json;
 
     fn block(refs: &[Value], own: &str) -> String {
-        let valid = validate_refs(&Value::Array(refs.to_vec())).unwrap();
+        let valid = validate_refs(&Value::Array(refs.to_vec()), None).unwrap();
         let head = valid.iter().map(|r| header_line(r, own)).collect::<Vec<_>>().join("\n");
         let data = base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(&Value::Array(refs.to_vec())).unwrap());
         format!("{TURN_REFS_START}{head}\n{DISPLAY_PREFIX}{data}{TURN_REFS_END}")
@@ -214,6 +249,34 @@ mod tests {
         let forged = text.replace("Turn 3 of session", "Turn 4 of session");
         assert_eq!(decode_turn_refs(&forged), (forged.clone(), None));
         assert_eq!(decode_turn_refs("plain").1, None);
+    }
+
+    #[test]
+    fn what_is_encoded_decodes_and_a_time_is_written_as_iso_milliseconds() {
+        let mut item = one();
+        item["at"] = json!("2026-12-01T17:00:00.5+07:00");
+        let exists = |n: &str| n == "demo";
+        let refs = validate_refs(&json!([item]), Some(&exists)).unwrap();
+        assert_eq!(refs[0].at, "2026-12-01T10:00:00.500Z");
+        let text = encode_turn_refs("hi", &refs, "elsewhere");
+        assert!(text.contains("project demo, not this chat's project"));
+        let (body, back) = decode_turn_refs(&text);
+        assert_eq!((body.as_str(), back.as_ref()), ("hi", Some(&refs)));
+        assert_eq!(encode_turn_refs("hi", &[], "x"), "hi");
+        let mut bare = one();
+        bare["at"] = json!("2026-12-01");
+        assert_eq!(validate_refs(&json!([bare]), None).unwrap()[0].at, "2026-12-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn a_reference_is_refused_for_an_unknown_project_a_twin_or_a_bad_time() {
+        let none = |_: &str| false;
+        assert!(validate_refs(&json!([one()]), Some(&none)).is_none());
+        assert!(validate_refs(&json!([one(), one()]), None).is_none(), "the same turn twice");
+        assert!(validate_refs(&json!([]), None).is_none());
+        let mut bad = one();
+        bad["at"] = json!("not a time");
+        assert!(validate_refs(&json!([bad]), None).is_none());
     }
 
     #[test]

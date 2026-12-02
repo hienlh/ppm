@@ -1053,11 +1053,27 @@ pub async fn upgrade(
     let client_id=q.get("clientId").filter(|s|(8..=64).contains(&s.len()) && s.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-')).cloned();
     let non_viewer=q.get("viewer").is_some_and(|s|s=="0");
     let has_query_origin=q.get("origin").is_some_and(|s|!s.is_empty());
-    match open_session(s,project,id,requested,false).await {
-        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server,assistant,client_id,non_viewer,has_query_origin)),
+    match open_with_grant_scope(s,project,id,requested).await {
+        Ok((handle,scope))=>ws.on_upgrade(move |socket| attach(socket, handle, scope, server,assistant,client_id,non_viewer,has_query_origin)),
         Err(error)=>error.into_response(),
     }
 }
+/// What a socket may grant its chat's AI ends with a delete of that chat that came after the socket began, so the scope begins before
+/// the chat is opened: a delete that finishes between `open_session` and `attach` must still revoke this socket (`turn_grants`).
+async fn open_with_grant_scope(s:Server,project:String,session:String,requested:Provider)->Result<(Handle,crate::tab_tools::GrantScope),api::Failure>{
+    let scope=crate::tab_tools::GrantScope::begin();
+    #[cfg(test)]
+    let watched=session.clone();
+    let handle=open_session(s,project,session,requested,false).await?;
+    #[cfg(test)]
+    {
+        let gap=HANDOVER_GAP.lock().unwrap().clone();
+        if let Some((id,reached,release))=gap{if id==watched{reached.notify_one();release.notified().await;}}
+    }
+    Ok((handle,scope))
+}
+#[cfg(test)]
+static HANDOVER_GAP:std::sync::Mutex<Option<(String,Arc<tokio::sync::Notify>,Arc<tokio::sync::Notify>)>>=std::sync::Mutex::new(None);
 pub(super) async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
     open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },false).await
 }
@@ -1244,7 +1260,7 @@ struct DeviceRegistration(Server,String,u64);
 impl Drop for DeviceRegistration{
     fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
-async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
+async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::GrantScope, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -1362,7 +1378,14 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                                 obj.insert("_recordRemember".into(), Value::Bool(human_tab));
                             }
                         }
-                        Some("message")=>{server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);}
+                        Some("message")=>{
+                            // Turn references the person attached: checked, written into the message and granted to this chat's AI (browser frames only).
+                            if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&session,&mut v,&grant_scope).await{
+                                if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
+                                continue;
+                            }
+                            server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);
+                        }
                         _=>{}
                     }
                     if h.commands.send(v).await.is_err(){return}
@@ -5098,4 +5121,37 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
     .await
     .unwrap();
     assert_eq!(tainted_migrated["unverified"], true);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_delete_between_opening_the_chat_and_attaching_revokes_the_new_socket() {
+    use tokio::sync::Notify;
+    // A hang is a failure: the chat that never opens (a bad id) would otherwise leave this waiting for a gap it never reaches.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let sid = "0b6f5f26-6a0c-4a4e-8d0f-5e6f1f3c2a11";
+        {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            db.execute("INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Asst','2026-12-01T00:00:00Z')", [sid]).unwrap();
+        }
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *HANDOVER_GAP.lock().unwrap() = Some((sid.into(), reached.clone(), release.clone()));
+        let mut opening = tokio::spawn(open_with_grant_scope(server.clone(), "__assistant__".into(), sid.into(), Provider::Claude));
+        // The chat is open and the socket not yet attached: the delete finishes here.
+        tokio::select! {
+            _ = reached.notified() => {}
+            early = &mut opening => panic!("the chat did not open before the handover: {:?}", early.unwrap().err().map(|e| e.1)),
+        }
+        crate::tab_tools::delete_turn_grants(&server.home, &[sid.to_owned()]);
+        release.notify_one();
+        let (_handle, scope) = opening.await.unwrap().ok().expect("the chat opens");
+        *HANDOVER_GAP.lock().unwrap() = None;
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        crate::tab_tools::record_sample_turn_grant(&db, &server.home, sid, &scope);
+        assert!(!crate::tab_tools::turn_grant_ledger_exists(&server.home, sid), "a socket opened before the delete wrote the revoked ledger back");
+    })
+    .await
+    .expect("the handover test hung");
 }

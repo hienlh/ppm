@@ -5,7 +5,7 @@
 use super::{
     codex_turns,
     open::project_of,
-    turn_refs,
+    turn_grants, turn_refs,
     turn_view::{bound_ranges, Boundary, View},
 };
 use crate::{
@@ -127,6 +127,11 @@ struct Target {
 /// `session_meta` names that folder. A Codex chat is asked for by the id it was created with or by its thread's.
 async fn resolve_own(s: &Server, caller: &Caller, session_id: &str) -> Result<Target, Refusal> {
     let Some(project) = &caller.project else { return Err(Refusal("session_missing", "This chat has no project".into())) };
+    resolve_in(s, project, session_id, None).await
+}
+
+/// The session in `project`, found as `resolve_own` finds it; `only` names the one provider to look in (a grant pins its provider).
+async fn resolve_in(s: &Server, project: &Listed, session_id: &str, only: Option<&str>) -> Result<Target, Refusal> {
     if !turn_refs::session_id_ok(session_id) {
         return Err(Refusal("invalid", "Invalid session id".into()));
     }
@@ -146,10 +151,15 @@ async fn resolve_own(s: &Server, caller: &Caller, session_id: &str) -> Result<Ta
     })
     .await
     .map_err(|_| missing())?;
-    if let Ok(path) = turns::session_file(&project.path, &canonical) {
-        if path.is_file() {
-            return Ok(Target { provider: "claude", session_id: canonical, aliases, project_name: project.name.clone(), path });
+    if only.is_none_or(|p| p == "claude") {
+        if let Ok(path) = turns::session_file(&project.path, &canonical) {
+            if path.is_file() {
+                return Ok(Target { provider: "claude", session_id: canonical, aliases, project_name: project.name.clone(), path });
+            }
         }
+    }
+    if only.is_some_and(|p| p != "codex") {
+        return Err(missing());
     }
     let (home, project_path, thread) = (s.home.clone(), project.path.clone(), canonical.clone());
     let rollout = tokio::task::spawn_blocking(move || codex_turns::owned_rollout(&home, codex_turns::default_sessions_root(), &project_path, &thread))
@@ -632,6 +642,54 @@ fn turn_ids_arg(args: &Value) -> Result<Option<Vec<String>>, String> {
     Ok(Some(out))
 }
 
+/// A session of another project, readable only through the grants this chat holds (`crossProjectAccess`): exact turn ids, one session and
+/// one project per call, the transcript looked up in the granted project's configured folder.
+async fn cross_project(
+    s: &Server,
+    caller: &Caller,
+    session_id: &str,
+    project: Option<&str>,
+    ranged: bool,
+    turn_ids: &[String],
+) -> Result<Result<(Target, Vec<String>, Vec<(String, &'static str)>), Refusal>, Failure> {
+    let not_permitted = |m: String| Ok(Err(Refusal("not_permitted", m)));
+    if ranged || turn_ids.is_empty() {
+        return not_permitted("In another project only the exact turns the user sent links to can be read: pass their turn_ids, not a range.".into());
+    }
+    let (home, caller_session, asked, named, ids) = (s.home.clone(), caller.session.clone(), session_id.to_owned(), project.map(str::to_owned), turn_ids.to_vec());
+    let (grants, configured) = api::db(s.clone(), move |db| {
+        let grants: Vec<Option<turn_grants::Grant>> = ids.iter().map(|t| turn_grants::find(db, &home, &caller_session, named.as_deref(), &asked, t)).collect();
+        let configured: std::collections::HashMap<String, String> = db
+            .prepare("SELECT name, path FROM projects")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+            .collect();
+        Ok((grants, configured))
+    })
+    .await?;
+    let mut denied = vec![];
+    let mut allowed = vec![];
+    let mut pinned: Option<(String, String)> = None;
+    for (turn, grant) in turn_ids.iter().zip(grants) {
+        // One call reads one session in one project; a grant naming another is not this read's.
+        match grant {
+            Some(g) if pinned.as_ref().is_none_or(|(p, prov)| *p == g.project && *prov == g.provider) => {
+                pinned.get_or_insert((g.project, g.provider));
+                allowed.push(turn.clone());
+            }
+            _ => denied.push((turn.clone(), "not_permitted")),
+        }
+    }
+    let Some((project_name, provider)) = pinned else {
+        return not_permitted("Those turns are in another project and the user has not sent links to them in this chat.".into());
+    };
+    let Some(path) = configured.get(&project_name) else {
+        return not_permitted(format!("Project {project_name} is no longer configured in PPM."));
+    };
+    let listed = Listed { name: project_name, path: path.clone() };
+    Ok(resolve_in(s, &listed, session_id, Some(&provider)).await.map(|t| (t, allowed, denied)))
+}
+
 async fn read(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failure> {
     let session_id = args["session_id"].as_str().unwrap_or("");
     let project = args["project"].as_str().map(js_trim).filter(|p| !p.is_empty()).map(|p| prefix(p, 200));
@@ -657,7 +715,8 @@ async fn read(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failur
         }
         range = Some((from, to));
     }
-    // Access: this chat's own project. Another project's turns need the user's links in the grant ledger, which nothing writes yet.
+    // Access (`resolveTurnAccess`): this chat's own project, any turn. Another project's turns only as the exact ids the user sent links to
+    // from a browser, which the grant ledger holds for this chat.
     if !turn_refs::session_id_ok(session_id) {
         return Ok(text_result("invalid: Invalid session id", true));
     }
@@ -667,16 +726,39 @@ async fn read(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failur
         }
     }
     let own = project.as_deref().is_none_or(|p| p == caller.project_name());
-    let target = if own {
+    let mut denied: Vec<(String, &'static str)> = vec![];
+    let mut allowed = turn_ids.clone();
+    let mut found = None;
+    if own {
         match resolve_own(s, caller, session_id).await {
-            Ok(t) => t,
-            Err(r) => return Ok(failure(r)),
+            Ok(t) => found = Some(t),
+            Err(r) => {
+                // A session of another project the person linked to: the AI need not name the project.
+                let (home, caller_session, asked) = (s.home.clone(), caller.session.clone(), session_id.to_owned());
+                let linked = r.0 == "session_missing"
+                    && project.is_none()
+                    && api::db(s.clone(), move |db| Ok(turn_grants::any_for_session(db, &home, &caller_session, &asked))).await.unwrap_or(false);
+                if !linked {
+                    return Ok(failure(r));
+                }
+            }
         }
-    } else if range.is_some() || turn_ids.as_ref().is_none_or(Vec::is_empty) {
-        return Ok(text_result("not_permitted: In another project only the exact turns the user sent links to can be read: pass their turn_ids, not a range.", true));
-    } else {
-        return Ok(text_result("not_permitted: Those turns are in another project and the user has not sent links to them in this chat.", true));
+    }
+    let target = match found {
+        Some(t) => t,
+        None => {
+            let named = project.as_deref().filter(|_| !own);
+            match cross_project(s, caller, session_id, named, range.is_some(), turn_ids.as_deref().unwrap_or(&[])).await? {
+                Ok((t, ids, no)) => {
+                    allowed = Some(ids);
+                    denied = no;
+                    t
+                }
+                Err(r) => return Ok(failure(r)),
+            }
+        }
     };
+    let turn_ids = allowed;
     let running = running_now(s, &target);
     let selection = match (range, turn_ids) {
         (Some((from, to)), _) => Selection::Range(from, to),
@@ -698,7 +780,7 @@ async fn read(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failur
             &outcome.turns,
         ));
     }
-    for (turn_id, code) in &outcome.errors {
+    for (turn_id, code) in denied.iter().chain(outcome.errors.iter()).map(|(t, c)| (t, *c)) {
         parts.push(format!("Turn {turn_id}: {code} — {}.", error_text(code)));
     }
     Ok(text_result(&parts.join("\n"), outcome.turns.is_empty()))

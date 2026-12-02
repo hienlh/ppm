@@ -10,12 +10,20 @@ pub(crate) mod codex_turns;
 mod journal;
 mod memory;
 mod open;
+mod open_branch_review;
+mod open_url;
 mod session_history;
+mod turn_admission;
+mod turn_grants;
 mod turn_refs;
 mod turn_view;
 mod work_stats;
 pub(crate) use open::parse_tab_open_result;
 pub(crate) use turn_refs::decode_turn_refs;
+pub(crate) use turn_admission::{admit as admit_turn_refs, Admitted};
+pub(crate) use turn_grants::{delete as delete_turn_grants, GrantScope};
+#[cfg(test)]
+pub(crate) use turn_grants::{ledger_exists as turn_grant_ledger_exists, record_sample as record_sample_turn_grant};
 
 use crate::{
     api,
@@ -367,6 +375,12 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     if journal::TOOLS.contains(&tool) {
         return journal::call(s, session, tool, &args).await;
     }
+    if open_url::TOOLS.contains(&tool) {
+        return open_url::call(s, session, &args).await;
+    }
+    if open_branch_review::TOOLS.contains(&tool) {
+        return open_branch_review::call(s, session, &args).await;
+    }
     open::call(s, session, tool, &args).await
 }
 
@@ -374,6 +388,7 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
 pub(crate) fn forget_session(tokens: &Tokens, session: &str) {
     tokens.revoke(session);
     tab_open_broker().forget(session);
+    open_url::forget(session);
 }
 
 #[cfg(test)]
