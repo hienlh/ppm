@@ -180,6 +180,7 @@ fn plural(n: usize) -> String {
 
 pub(super) async fn read(
     s: &Server,
+    session_id: &str,
     conn: &Value,
     database: Option<&str>,
     sql: &str,
@@ -217,7 +218,7 @@ pub(super) async fn read(
         log("blocked", Some(&msg), None, None);
         return Ok(text_result(&msg, true));
     }
-    let cfg = match target(s, conn, database).await {
+    let cfg = match target(s, Some(session_id), conn, database).await {
         Ok(cfg) => cfg,
         Err(e) => {
             log("error", Some(&e.1), None, None);
@@ -280,7 +281,7 @@ pub(crate) fn catalog_reader(s: Server, id: i64, name: String, database: Option<
     std::sync::Arc::new(move |sql: String| {
         let (s, name, database) = (s.clone(), name.clone(), database.clone());
         Box::pin(async move {
-            let cfg = target(&s, &json!({"id": id, "name": name}), database.as_deref()).await.map_err(|e| e.1)?;
+            let cfg = target(&s, None, &json!({"id": id, "name": name}), database.as_deref()).await.map_err(|e| e.1)?;
             super::super::query_session::run_query(&cfg, true, &sql).await.map(|r| r.rows).map_err(|e| e.message)
         })
     })
@@ -288,6 +289,7 @@ pub(crate) fn catalog_reader(s: Server, id: i64, name: String, database: Option<
 
 pub(super) async fn target(
     s: &Server,
+    session_id: Option<&str>,
     conn: &Value,
     database: Option<&str>,
 ) -> Result<config::Cfg, Failure> {
@@ -309,6 +311,15 @@ pub(super) async fn target(
                 .unwrap_or("Connection unavailable")
                 .to_owned();
             if status == 428 {
+                if let Some(sid) = session_id {
+                    let canonical = s.chats.canonical_of(sid);
+                    s.db_approvals.notify_login_needed(
+                        &canonical,
+                        id,
+                        name,
+                        crate::notifications::now_ms(),
+                    );
+                }
                 msg=format!("Connection \"{name}\" asks for its password, and nobody has logged in to it since PPM started. Ask the user to open it in PPM's Database panel and log in, then call again.");
             }
             if status == 424 {

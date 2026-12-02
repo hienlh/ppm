@@ -12,6 +12,7 @@ use super::{
     buttons::Codes,
     card_followups::CARD_FOLLOWUP_LOUD_MS,
     card_format::{card_end_line, card_icon, format_file_size, format_manager_card, CardView, Detail, Op},
+    card_reminders::{CardReminders, ReminderRequest},
     card_replies::{Actions, CardPress},
     cards_desk::{CardsDesk, DeskEntry},
     client::{Client, SendOptions},
@@ -177,6 +178,8 @@ pub struct Relay {
     pub session_provider: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     /// The pinned card desk, where open waiting cards are listed.
     pub desk: Option<Arc<CardsDesk>>,
+    /// One reminder with a sound when a `needs_decision` card sent silently is left unanswered.
+    pub reminders: Option<Arc<CardReminders>>,
     /// Checks whether a card is still open in storage (`stillWaiting` for the card desk).
     pub is_open: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     /// Lists currently open waiting cards for restoring the card desk after restart.
@@ -615,13 +618,15 @@ impl Relay {
         let id_sent = id.clone();
         let msg_slot = card_msg_id.clone();
         let desk_sent = self.desk.clone();
+        let reminders_sent = self.reminders.clone();
         let is_open_sent = self.is_open.clone();
         let scrubber_sent = self.scrubber.clone();
         let card_sent = card.clone();
+        let url_sent = url.clone();
         let html_desk = html.clone();
         let rows_desk = rows.clone();
         let group_desk = group.clone();
-        opts.on_sent = Some(Arc::new(move |message_id, _silent| {
+        opts.on_sent = Some(Arc::new(move |message_id, was_silent| {
             *msg_slot.lock().unwrap() = Some(message_id);
             store.add_ref(&id_sent, &chat_s, message_id);
             if waits_on_user(&card_sent) {
@@ -662,6 +667,33 @@ impl Relay {
                             answers,
                         },
                     );
+                }
+            }
+            // A decision sent silently gets one reminder if it is still open later.
+            if was_silent && card_sent["kind"] == "needs_decision" {
+                if let Some(ref rem) = reminders_sent {
+                    let raw_title = card_sent["title"].as_str().unwrap_or("");
+                    let title = match &scrubber_sent {
+                        Some(sc) if sc.any() => sc.scrub(raw_title, None),
+                        _ => raw_title.to_owned(),
+                    };
+                    let id_rem = id_sent.clone();
+                    let still_waiting: Arc<dyn Fn() -> bool + Send + Sync> = match &is_open_sent {
+                        Some(f) => {
+                            let f = f.clone();
+                            Arc::new(move || f(&id_rem))
+                        }
+                        None => Arc::new(|| true),
+                    };
+                    rem.schedule(ReminderRequest {
+                        chat_id: chat_s.clone(),
+                        message_id,
+                        still_waiting,
+                        label: format!("{} card", card_sent["kind"].as_str().unwrap_or("needs_decision")),
+                        project: card_sent["projectName"].as_str().map(str::to_owned),
+                        title: Some(title),
+                        url: url_sent.clone(),
+                    });
                 }
             }
         }));
@@ -1141,6 +1173,7 @@ mod tests {
             session_title: None,
             session_provider: None,
             desk: None,
+            reminders: None,
             is_open: None,
             open_cards: None,
             scrubber: None,
