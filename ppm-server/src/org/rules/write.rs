@@ -53,6 +53,45 @@ pub(crate) async fn apply_manager(s:Server, project:String,input:Value,decision:
     apply(s,input,decision,Some(project),site(&headers)).await
 }
 
+/// Decides a held org-layer rules change from the user's paired Telegram chat (same-origin trust).
+pub(crate) async fn decide_layer_from_telegram(
+    s: Server,
+    kind: &str,
+    id: &str,
+    action: &str,
+    hash: &str,
+) -> Result<(), String> {
+    apply(
+        s,
+        json!({"kind": kind, "id": id, "action": action, "hash": hash}),
+        true,
+        None,
+        Some("same-origin".into()),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|f| f.1)
+}
+
+/// Decides a held project-manager rules change from the user's paired Telegram chat.
+pub(crate) async fn decide_manager_from_telegram(
+    s: Server,
+    project: &str,
+    action: &str,
+    hash: &str,
+) -> Result<(), String> {
+    apply(
+        s,
+        json!({"action": action, "hash": hash}),
+        true,
+        Some(project.to_owned()),
+        Some("same-origin".into()),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|f| f.1)
+}
+
 fn clean(text:&str,limit:usize)->String{
     guard::clean_card_body(text, limit)
 }

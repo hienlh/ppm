@@ -20,6 +20,26 @@ pub struct Cap {
 }
 pub const DEFAULT_CAP: Cap = Cap { max_bytes: MAX_PHOTO_BYTES, size_text: "5 MB" };
 
+pub struct FetchedPhotos {
+    pub images: Vec<Image>,
+    pub failures: Vec<String>,
+    pub dropped: usize,
+}
+
+/// The photos of one message or album, at most `max` of them, in order: what was fetched, why each
+/// photo that was not failed, and how many were left out over the limit.
+pub async fn fetch_photos(client: &Client, photos: &[Vec<Value>], max: usize, cap: Cap) -> FetchedPhotos {
+    let mut images = Vec::new();
+    let mut failures = Vec::new();
+    for sizes in photos.iter().take(max) {
+        match fetch_photo(client, sizes, cap).await {
+            Ok(img) => images.push(img),
+            Err(reason) => failures.push(reason),
+        }
+    }
+    FetchedPhotos { images, failures, dropped: photos.len().saturating_sub(max) }
+}
+
 fn media_type(ext: &str) -> Option<&'static str> {
     Some(match ext {
         "jpg" | "jpeg" => "image/jpeg",
