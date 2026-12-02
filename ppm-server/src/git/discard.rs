@@ -129,10 +129,7 @@ pub(super) async fn list(
     Path(name): Path<String>,
     Query(q): Query<Params>,
 ) -> Reply {
-    let path = repo(s.clone(), name, &q)
-        .await?
-        .to_string_lossy()
-        .into_owned();
+    let path = repo_key(&repo(s.clone(), name, &q).await?);
     api::db(s, move |db| {
         db.execute(
             "DELETE FROM git_discards WHERE repo=? AND at<?",
@@ -183,7 +180,8 @@ pub(super) async fn discard(
         .await?
         .canonicalize()
         .map_err(failure)?;
-    let display = crate::platform::strip_windows_verbatim_path(&native);
+    let _ = subprocess_cwd(&native)?;
+    let display = repo_display(&native);
     let _lock = s.discards.lock().await;
     let by_hunk = uri.path().ends_with("/discard-hunks");
     let files = if by_hunk {
@@ -212,9 +210,9 @@ pub(super) async fn discard(
         let sum=json!({"id":id,"kind":if by_hunk{"hunks"}else{"files"},"createdAt":now(),"paths":entries.iter().map(|r|&r["path"]).collect::<Vec<_>>()});
         let mut entry=json!({"summary":sum,"files":entries});
         if !skipped.is_empty(){entry["summary"]["skipped"]=json!(skipped)}
-        let patch=if by_hunk{let (bytes,lines)=hunks::discard_patch(&display,files[0],&b).await?;entry["hunks"]=lines;Some(bytes)}else{None};
+        let patch=if by_hunk{let (bytes,lines)=hunks::discard_patch(&native,files[0],&b).await?;entry["hunks"]=lines;Some(bytes)}else{None};
         save(s.clone(),&display,&entry).await?;
-        let outcome=if let Some(bytes)=patch{hunks::apply_bytes(&display,&bytes,false,true).await}else{discard_files(&display,&files).await};
+        let outcome=if let Some(bytes)=patch{hunks::apply_bytes(&native,&bytes,false,true).await}else{discard_files(&native,&files).await};
         let mut changed=false;
         for f in entry["files"].as_array_mut().unwrap(){
             let (after,_)=snapshot(&native,f["path"].as_str().unwrap())?;changed|=after!=f["before"];f["after"]=after;
@@ -241,7 +239,8 @@ pub(super) async fn undo(
         .await?
         .canonicalize()
         .map_err(failure)?;
-    let display = crate::platform::strip_windows_verbatim_path(&native);
+    let _ = subprocess_cwd(&native)?;
+    let display = repo_display(&native);
     let _lock = s.discards.lock().await;
     let id = b["id"]
         .as_str()
@@ -270,7 +269,7 @@ pub(super) async fn undo(
             let file=f["path"].as_str().unwrap();let (current,_)=snapshot(&native,file)?;
             if current==f["before"] && (!entry["summary"]["kind"].eq("hunks")){continue}
             let safe=if let Some(after)=f.get("after"){!current.is_null() && *after==current}else{
-                current["kind"]=="missing" || git(&display,&["--literal-pathspecs","status","--porcelain","--untracked-files=all","--ignored","--",file]).await?.lines().all(|l|l.as_bytes().get(1)==Some(&b' '))
+                current["kind"]=="missing" || git(&native,&["--literal-pathspecs","status","--porcelain","--untracked-files=all","--ignored","--",file]).await?.lines().all(|l|l.as_bytes().get(1)==Some(&b' '))
             };
             if !safe{return Err(conflict(if entry["summary"]["kind"]=="hunks"{format!("{file} was edited after this change was discarded, so it cannot be put back.")}else{format!("{file} changed after it was discarded, so Undo would overwrite that. Nothing was restored.")}))}
             restore.push((file,f));

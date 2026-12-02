@@ -72,8 +72,9 @@ pub(super) async fn change(
                 "Resolve every conflict and stage the result first.".into(),
             ));
         }
+        let cwd = subprocess_cwd(&path)?;
         let output = tokio::process::Command::new("git")
-            .current_dir(&path)
+            .current_dir(&cwd)
             .env("GIT_EDITOR", ":")
             .args([kind, &format!("--{action}")])
             .kill_on_drop(true)
@@ -90,6 +91,6 @@ pub(super) async fn change(
     .await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":repo_display(&path)}).to_string());
     result
 }

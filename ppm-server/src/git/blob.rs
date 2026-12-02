@@ -25,9 +25,10 @@ fn internal(e: std::io::Error) -> Failure {
     Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 async fn read_git(repo: &Directory, args: &[&str]) -> Result<Option<Vec<u8>>, Failure> {
+    let cwd = subprocess_cwd(repo)?;
     let mut child = tokio::process::Command::new("git")
         .args(args)
-        .current_dir(repo)
+        .current_dir(&cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -280,8 +281,9 @@ pub(super) async fn file_diff(
         text = git(&repo, &["diff", "--cached", "--", file]).await?
     }
     if text.trim().is_empty() {
+        let cwd = subprocess_cwd(&repo)?;
         let output = tokio::process::Command::new("git")
-            .current_dir(repo)
+            .current_dir(&cwd)
             .args(["diff", "--no-index", "--", "/dev/null", file])
             .kill_on_drop(true)
             .output()

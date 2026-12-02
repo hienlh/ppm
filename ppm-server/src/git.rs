@@ -122,15 +122,75 @@ async fn repo(s: Server, name: String, params: &Params) -> Result<PathBuf, Failu
     if !path.join(".git").exists() {
         return Err(bad("repo is not a git repository"));
     }
-    Ok(crate::platform::strip_windows_verbatim_path(&path))
+    Ok(path)
+}
+
+/// Display/event/DB-key spelling for a repository path: converts `\\?\` only when the ordinary
+/// Win32 path has identical semantics, preserving `\\?\Volume{GUID}\...`, trailing dot/space
+/// components (`\\?\C:\proj\repo.`), reserved names, etc. so distinct repos never collide.
+pub(super) fn repo_display(native: &std::path::Path) -> PathBuf {
+    crate::platform::strip_windows_verbatim_path(native)
+}
+
+/// Collision-free DB key for a repository path (canonicalized once while keeping distinct
+/// verbatim spellings for paths whose ordinary Win32 form would alter their target).
+pub(super) fn repo_key(native: &std::path::Path) -> String {
+    let canon = native.canonicalize().unwrap_or_else(|_| native.to_path_buf());
+    repo_display(&canon).to_string_lossy().into_owned()
+}
+
+/// Pure Win32 subprocess-spelling gate: if `raw` is a verbatim (`\\?\...`) path, strips `\\?\`
+/// only when `strip_windows_verbatim` guarantees identical Win32 semantics; otherwise fails closed
+/// so `git` never runs in a sibling directory (e.g. `repo.` resolving to `repo`).
+#[cfg(any(windows, test))]
+fn validate_windows_subprocess_spelling(raw: &str) -> Result<String, &'static str> {
+    if !raw.starts_with(r"\\?\") {
+        return Ok(raw.to_owned());
+    }
+    let candidate = crate::platform::strip_windows_verbatim(raw);
+    if candidate.starts_with(r"\\?\") {
+        return Err("Repository path cannot be safely resolved as a Windows Git working directory");
+    }
+    Ok(candidate)
+}
+
+/// Resolves a verified working directory for spawning `git` without ever silently redirecting a
+/// verbatim Windows repository (e.g. `\\?\C:\proj\repo.`) onto a sibling ordinary directory (`repo`).
+pub(super) fn subprocess_cwd(native: &std::path::Path) -> Result<PathBuf, Failure> {
+    #[cfg(windows)]
+    {
+        let raw = native.to_string_lossy();
+        if !raw.starts_with(r"\\?\") {
+            return Ok(native.to_path_buf());
+        }
+        let candidate = PathBuf::from(validate_windows_subprocess_spelling(&raw).map_err(bad)?);
+        let err = || {
+            bad("Repository path cannot be safely resolved as a Windows Git working directory")
+        };
+        let native_dir = crate::platform::open_dir_readonly(native).map_err(|_| err())?;
+        let cand_dir = crate::platform::open_dir_readonly(&candidate).map_err(|_| err())?;
+        let native_id = crate::platform::file_identity(&native_dir).map_err(|_| err())?;
+        let cand_id = crate::platform::file_identity(&cand_dir).map_err(|_| err())?;
+        if native_id != cand_id {
+            return Err(bad(
+                "Repository path resolves to a different directory under Windows Git",
+            ));
+        }
+        Ok(candidate)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(native.to_path_buf())
+    }
 }
 
 pub(crate) async fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
+    let cwd = subprocess_cwd(repo)?;
     let output = tokio::process::Command::new("git")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
-        .current_dir(repo)
+        .current_dir(&cwd)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
@@ -218,7 +278,7 @@ async fn stage(
     .await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":repo_display(&path)}).to_string());
     result
 }
 
@@ -406,6 +466,94 @@ async fn worktree_run(s: Server, name: String, q: Params, uri: axum::http::Uri, 
     .await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":repo_display(&path)}).to_string());
     result.map(api::ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn windows_repo_keys_and_subprocess_cwd_keep_trailing_dot_repos_distinct_and_fail_closed() {
+        let plain = Path::new(r"\\?\C:\proj\repo");
+        let dotted = Path::new(r"\\?\C:\proj\repo.");
+        let spaced = Path::new(r"\\?\C:\proj\repo ");
+        let reserved = Path::new(r"\\?\C:\proj\CON");
+        let volume = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo");
+
+        // Undo/draft keys for distinct native repos never collide.
+        assert_eq!(repo_display(plain), Path::new(r"C:\proj\repo"));
+        assert_eq!(repo_display(dotted), dotted);
+        assert_eq!(repo_display(spaced), spaced);
+        assert_eq!(repo_display(reserved), reserved);
+        assert_eq!(repo_display(volume), volume);
+        assert_ne!(repo_display(plain), repo_display(dotted));
+        assert_ne!(repo_display(plain), repo_display(spaced));
+
+        // Subprocess cwd spelling accepts ordinary drive/UNC paths (including non-ASCII)
+        // and fails closed on any verbatim-only path that would change meaning in Win32.
+        assert_eq!(
+            validate_windows_subprocess_spelling(r"\\?\C:\proj\repo"),
+            Ok(r"C:\proj\repo".to_owned())
+        );
+        assert_eq!(
+            validate_windows_subprocess_spelling(r"\\?\C:\Đồ án\repo"),
+            Ok(r"C:\Đồ án\repo".to_owned())
+        );
+        assert_eq!(
+            validate_windows_subprocess_spelling(r"\\?\UNC\srv\share\repo"),
+            Ok(r"\\srv\share\repo".to_owned())
+        );
+        assert!(validate_windows_subprocess_spelling(r"\\?\C:\proj\repo.").is_err());
+        assert!(validate_windows_subprocess_spelling(r"\\?\C:\proj\repo ").is_err());
+        assert!(validate_windows_subprocess_spelling(r"\\?\C:\proj\CON").is_err());
+        assert!(
+            validate_windows_subprocess_spelling(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo"
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_distinct_trailing_dot_scratch_repo_refuses_subprocess_cwd_without_touching_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let plain = root.join("repo");
+        let dotted = PathBuf::from(format!(r"{}\repo.", root.display()));
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&dotted).unwrap();
+        std::fs::write(plain.join("marker.txt"), "PLAIN").unwrap();
+        std::fs::write(dotted.join("marker.txt"), "DOTTED").unwrap();
+
+        let plain_id =
+            crate::platform::file_identity(&crate::platform::open_dir_readonly(&plain).unwrap())
+                .unwrap();
+        let dotted_id =
+            crate::platform::file_identity(&crate::platform::open_dir_readonly(&dotted).unwrap())
+                .unwrap();
+        assert_ne!(plain_id, dotted_id, "NTFS must create two distinct dirs");
+
+        // Distinct DB/undo keys.
+        assert_ne!(repo_key(&plain), repo_key(&dotted));
+        assert_eq!(repo_display(&dotted), dotted);
+
+        // Plain repo resolves to ordinary Win32 spelling with matching NTFS identity.
+        let plain_cwd = subprocess_cwd(&plain).expect("ordinary repo cwd succeeds");
+        let cwd_id =
+            crate::platform::file_identity(&crate::platform::open_dir_readonly(&plain_cwd).unwrap())
+                .unwrap();
+        assert_eq!(cwd_id, plain_id);
+
+        // Trailing-dot repo fails closed before spawning git or mutating sibling `repo`.
+        let err = subprocess_cwd(&dotted).expect_err("trailing-dot repo must fail closed");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_to_string(plain.join("marker.txt")).unwrap(), "PLAIN");
+        assert_eq!(std::fs::read_to_string(dotted.join("marker.txt")).unwrap(), "DOTTED");
+
+        let _ = std::fs::remove_dir_all(&dotted);
+    }
 }
