@@ -29,6 +29,8 @@ pub enum WaitEnded {
     Expired,
     Moved,
     Replaced,
+    // wired by Telegram /tasks task-message about/ask (TS assistant-telegram.service.ts:270), tracked as ppm/14
+    #[allow(dead_code)]
     Elsewhere,
     Ended,
 }

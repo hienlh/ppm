@@ -10,18 +10,19 @@
 //! Not in this build (Rust has no cards or tasks services yet): replies to cards, task words, the card desk, and a voice
 //! message that answers a card or a task. Photos and voice messages are read here (`photos.rs`, `voice.rs`).
 use super::{
-    approval_cards::{ApprovalCards, ApprovalPress},
+    approval_cards::{ApprovalCards, ApprovalPress, Relayed},
     backend::{Backend, Bound},
     buttons::{Codes, Take},
-    client::{Client, SendOptions},
     card_replies::{CardPress, CardReplies, CardReplyMessage, Say},
+    cards_desk::{CardsDesk, DeskHeldReplies, DeskPress, DeskReplyInput, DeskReplyRoute},
+    client::{Client, SendOptions},
     commands::{self, Ctx},
     photos::{fetch_photo, Cap, DEFAULT_CAP},
     ports::{self, BoxFut, Delivery, Image, SendRequest},
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
     typed_answers::TypedMessage,
-    voice::{Bundle, Pending as PendingVoices, Voice, VoiceDeps},
+    voice::{Bundle, BundleData, Pending as PendingVoices, Voice, VoiceDeps, VoiceWordsAim},
     voice_card::*,
 };
 use crate::notifications::escape_html;
@@ -51,6 +52,8 @@ pub enum Action {
     Card(CardPress),
     /// A button on an approval or question card of a chat (Allow, Deny, a choice, Send, Other…).
     Approval(ApprovalPress),
+    /// A button on the pinned card desk or a held-reply disambiguation prompt.
+    Desk(DeskPress),
 }
 
 struct Pending {
@@ -93,6 +96,8 @@ pub struct Deps {
     pub cards: Arc<CardReplies>,
     /// Approval and question cards of chats: their buttons, and words typed to them.
     pub approvals: ApprovalCards,
+    /// The pinned card desk, when enabled for this bridge.
+    pub desk: Option<Arc<CardsDesk>>,
 }
 
 pub struct Inbound {
@@ -104,6 +109,13 @@ pub struct Inbound {
     pub(super) voice: Arc<Voice>,
     /// When each chat last sent the Assistant a photo, so a voice arriving after it says it follows it.
     photo_sent_at: Mutex<HashMap<String, i64>>,
+    /// Replies to the pinned card desk held while asking which card the user meant.
+    held_replies: Option<DeskHeldReplies>,
+}
+
+enum ThroughDesk {
+    Message(Value),
+    Ask { ask: Vec<(String, String)>, ended: Vec<String> },
 }
 
 /// Who a forwarded message came from; None when the sender wrote it.
@@ -186,6 +198,15 @@ impl Inbound {
                 }),
             );
             let voice = Arc::new(Voice { deps: deps.voice.clone(), pending });
+            let held_replies = deps.desk.as_ref().map(|desk| {
+                let d = desk.clone();
+                DeskHeldReplies::new(
+                    deps.codes.clone(),
+                    deps.queue.clone(),
+                    deps.now_ms.clone(),
+                    Arc::new(move |chat, key| d.card_message(chat, key)),
+                )
+            });
             Self {
                 deps,
                 lanes: Mutex::default(),
@@ -194,6 +215,7 @@ impl Inbound {
                 stopped: Mutex::new(false),
                 voice,
                 photo_sent_at: Mutex::default(),
+                held_replies,
             }
         })
     }
@@ -252,11 +274,16 @@ impl Inbound {
     }
 
     /// Sends a bundle as one message, the voice part (if any) last, and confirms its updates.
-    pub(super) async fn deliver_bundle(&self, chat: &str, bundle: &Bundle, voice: Option<VoicePart>) {
-        let (mut parts, images) = {
+    pub(super) async fn deliver_bundle(self: &Arc<Self>, chat: &str, bundle: &Bundle, voice: Option<VoicePart>) {
+        let (mut parts, images, words) = {
             let b = bundle.lock().unwrap();
-            (b.parts.clone(), b.images.clone())
+            (b.parts.clone(), b.images.clone(), b.words.clone())
         };
+        if let (Some(aim), Some(v)) = (words, voice.as_ref()) {
+            self.answer_with_voice(chat, &aim, v).await;
+            self.confirm(bundle);
+            return;
+        }
         if let Some(v) = &voice {
             parts.push(encode_voice_part(v));
         }
@@ -356,6 +383,9 @@ impl Inbound {
         self.forget_refusals(chat);
         self.photo_sent_at.lock().unwrap().remove(chat);
         self.voice.forget_chat(chat);
+        if let Some(ref h) = self.held_replies {
+            h.forget_chat(chat);
+        }
     }
 
     fn forget_refusals(&self, chat: &str) {
@@ -384,6 +414,39 @@ impl Inbound {
         }
     }
 
+    fn through_desk(&self, chat: &str, m: &Value) -> ThroughDesk {
+        let (Some(replied), Some(ref desk)) = (m.get("reply_to_message").filter(|v| v.is_object()), &self.deps.desk) else {
+            return ThroughDesk::Message(m.clone());
+        };
+        let Some(replied_id) = replied["message_id"].as_i64() else {
+            return ThroughDesk::Message(m.clone());
+        };
+        let input = DeskReplyInput {
+            sent_at: m["date"].as_i64().unwrap_or(0) * 1000,
+            text: m["text"].as_str().or(m["caption"].as_str()).unwrap_or("").to_owned(),
+            quote: m["quote"]["text"].as_str().map(str::to_owned),
+        };
+        let Some(route) = desk.reply_for(chat, replied_id, &input) else {
+            return ThroughDesk::Message(m.clone());
+        };
+        match route {
+            DeskReplyRoute::Ask { ask, ended } => ThroughDesk::Ask { ask, ended },
+            DeskReplyRoute::To { to, key, why } => {
+                eprintln!("[telegram] Telegram chat {chat}: reply to the card list goes to card {key} ({why})");
+                let mut rewritten = m.clone();
+                if let Some(obj) = rewritten.as_object_mut() {
+                    obj.remove("quote");
+                    let mut rep = replied.clone();
+                    if let Some(rep_obj) = rep.as_object_mut() {
+                        rep_obj.insert("message_id".into(), json!(to));
+                    }
+                    obj.insert("reply_to_message".into(), rep);
+                }
+                ThroughDesk::Message(rewritten)
+            }
+        }
+    }
+
     /// True when the update was gathered (its delivery is reported on flush).
     async fn message(self: &Arc<Self>, chat: &str, m: &Value, update_id: i64) -> bool {
         let text = m["text"].as_str().or(m["caption"].as_str()).unwrap_or("");
@@ -409,6 +472,20 @@ impl Inbound {
         }
         // Allowed again (reconnected): a later refusal is worth saying once more.
         self.forget_refusals(chat);
+
+        // A reply to the pinned card desk is a reply to the card the user was reading, for everything
+        // below — or, when that is not certain, kept while the user is asked which card it answers.
+        let rewritten = match self.through_desk(chat, m) {
+            ThroughDesk::Ask { ask, ended } => {
+                if let Some(ref h) = self.held_replies {
+                    h.ask(chat, m.clone(), update_id, ask, ended);
+                }
+                return false;
+            }
+            ThroughDesk::Message(msg) => msg,
+        };
+        let m = &rewritten;
+        let text = m["text"].as_str().or(m["caption"].as_str()).unwrap_or("");
 
         let from = forwarded_from(m).or_else(|| via_inline_bot(m));
         // A forwarded "/stop" is someone else's text, not the owner's command.
@@ -563,12 +640,22 @@ impl Inbound {
         let reply = |html: String, markup: Option<Value>| self.reply(chat, html, markup);
         let switch = |session: &str| self.deps.codes.mint(chat, &format!("switch:{chat}:{update_id}"), Action::Switch { session_id: session.into() });
         let quiet = |on: bool| self.deps.codes.mint(chat, &format!("quiet:{chat}:{update_id}"), Action::Quiet { on });
-        let ctx = Ctx { chat_id: chat, reply: &reply, switch_code: &switch, quiet_code: &quiet };
+        let relay_card = |card: Relayed| self.deps.approvals.relayed(chat, card);
+        let cards_cb = || self.deps.desk.as_ref().and_then(|d| d.resend(chat));
+        let cards: Option<&(dyn Fn() -> Option<String> + Sync)> = self.deps.desk.as_ref().map(|_| &cards_cb as &(dyn Fn() -> Option<String> + Sync));
+        let ctx = Ctx {
+            chat_id: chat,
+            reply: &reply,
+            switch_code: &switch,
+            quiet_code: &quiet,
+            relay_card: &relay_card,
+            cards,
+        };
         commands::run_command(cmd, &ctx, self.deps.backend.as_ref()).await;
     }
 
     /// Sends what the chat gathered as one message. Runs on the chat's lane.
-    async fn flush(&self, chat: &str) {
+    async fn flush(self: &Arc<Self>, chat: &str) {
         let gathered = {
             let mut lanes = self.lanes.lock().unwrap();
             let Some(lane) = lanes.get_mut(chat) else { return };
@@ -605,6 +692,20 @@ impl Inbound {
             self.reply(chat, escape_html(&r), None);
             return false;
         }
+        if let Some(words) = self.voice_words_aim(chat, m).await {
+            // Like typed words to a card, it is never merged into a gathered message: what was gathered
+            // goes first, and nothing sent while it is read joins it.
+            self.flush(chat).await;
+            let bundle = Arc::new(Mutex::new(BundleData {
+                update_ids: vec![update_id],
+                parts: vec![],
+                images: vec![],
+                voice: None,
+                words: Some(words),
+            }));
+            self.voice.start(self, chat, m, bundle, audio_ext);
+            return true;
+        }
         // One voice per message: a burst a voice already owns is sent as it is.
         let held_voice = self.lanes.lock().unwrap().get(chat).and_then(|l| l.gathered.as_ref()).is_some_and(|b| b.lock().unwrap().voice.is_some());
         if held_voice {
@@ -622,6 +723,73 @@ impl Inbound {
         };
         self.voice.start(self, chat, m, bundle, audio_ext);
         true
+    }
+
+    async fn voice_words_aim(&self, chat: &str, m: &Value) -> Option<VoiceWordsAim> {
+        let replied_to = m["reply_to_message"]["message_id"].as_i64();
+        let is_card = match replied_to {
+            Some(id) => self.deps.cards.is_card_message(chat, id).await,
+            None => false,
+        };
+        let aimed = is_card || self.deps.approvals.wants_words(chat, replied_to);
+        aimed.then(|| VoiceWordsAim {
+            message_id: m["message_id"].as_i64(),
+            reply_to_message_id: replied_to,
+        })
+    }
+
+    async fn answer_with_voice(self: &Arc<Self>, chat: &str, aim: &VoiceWordsAim, voice: &VoicePart) {
+        let replied_to = aim.reply_to_message_id;
+        let text = voice.transcript.clone();
+        let spoken = json!({ "path": voice.path, "durationSec": voice.duration_sec });
+        let said = self.deps.approvals.typed(
+            chat,
+            &TypedMessage {
+                text: text.clone(),
+                reply_to_message_id: replied_to,
+                not_the_users: false,
+                has_photo: false,
+            },
+        );
+        if let Some(said) = said {
+            // A question's answer is its words: nothing names the audio, so it is not kept.
+            let _ = std::fs::remove_file(&voice.path);
+            self.reply(chat, said, None);
+            return;
+        }
+        if let Some(replied) = replied_to {
+            if self.deps.cards.is_card_message(chat, replied).await {
+                let reply = CardReplyMessage {
+                    text,
+                    images: vec![],
+                    reply_to_message_id: replied,
+                    message_id: aim.message_id,
+                    not_the_users: false,
+                    voice: Some(spoken),
+                };
+                let me = self.clone();
+                let chat_s = chat.to_owned();
+                let ask = move |card: &str, pending: &str| {
+                    me.mint(
+                        &chat_s,
+                        &format!("anyway:{pending}"),
+                        Action::Card(CardPress {
+                            card_id: card.into(),
+                            op: "send_anyway".into(),
+                            draft_sha256: None,
+                            option_id: None,
+                            pending_id: Some(pending.into()),
+                        }),
+                    )
+                };
+                let say = |s: Say| self.reply(chat, s.html, s.markup);
+                if self.deps.cards.clone().reply(chat, reply, &ask, &say).await {
+                    return;
+                }
+            }
+        }
+        // Nothing takes it any more (the card moved on while it was read): it goes to the Assistant.
+        self.deliver(chat, encode_voice_part(voice), vec![]).await;
     }
 
     /// A voice message while the feature is off: said plainly, with a button to turn it on when Whisper is there.
@@ -668,7 +836,28 @@ impl Inbound {
         self.reply(chat, backlog_question(date, &text), Some(markup));
     }
 
+    /// A press on the pinned card desk's message is a press on the card it shows (its buttons are the
+    /// card's own codes); the desk is drawn again afterwards, since a card's handler may have edited
+    /// the pressed message's buttons as if it were the card's own.
     async fn press(self: &Arc<Self>, chat: &str, cq: &Value) {
+        let own_button = matches!(
+            self.deps.codes.peek(cq["data"].as_str(), chat),
+            Take::Ok { action: Action::Desk(_), .. }
+        );
+        let on_desk = self
+            .deps
+            .desk
+            .as_ref()
+            .is_some_and(|d| d.pressed_on(chat, cq["message"]["message_id"].as_i64()));
+        self.press_action(chat, cq).await;
+        if on_desk && !own_button {
+            if let Some(ref desk) = self.deps.desk {
+                desk.redraw(chat);
+            }
+        }
+    }
+
+    async fn press_action(self: &Arc<Self>, chat: &str, cq: &Value) {
         let client = &self.deps.client;
         let id = cq["id"].as_str().unwrap_or_default();
         if self.deps.backend.check_access(&cq["message"]["chat"], &cq["from"]).is_err() {
@@ -709,12 +898,34 @@ impl Inbound {
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }
+        if let Action::Desk(press) = &action {
+            if matches!(press.op.as_str(), "assign" | "to_assistant" | "discard") {
+                if let Some(ref held) = self.held_replies {
+                    let taken = held.take(chat, press, &group);
+                    let _ = client.answer_callback_query(id, Some(&taken.toast)).await;
+                    if let Some(msg) = taken.message {
+                        Box::pin(self.message(chat, &msg, taken.update_id.unwrap_or(0))).await;
+                    }
+                } else {
+                    let _ = client.answer_callback_query(id, Some("This button is no longer valid.")).await;
+                }
+                return;
+            }
+            let toast = self
+                .deps
+                .desk
+                .as_ref()
+                .map(|d| d.press(chat, press, &group))
+                .unwrap_or_else(|| "This button is no longer valid.".into());
+            let _ = client.answer_callback_query(id, Some(&toast)).await;
+            return;
+        }
         self.deps.codes.drop_group(&group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) => {}
+            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -958,6 +1169,7 @@ pub mod tests {
             scale: |_| Duration::ZERO,
             voice,
             cards,
+            desk: None,
         });
         Rig { inbound, fake, backend, control, delivered, now, queue }
     }
@@ -1215,5 +1427,166 @@ pub mod tests {
         assert_eq!(r.fake.texts().last().unwrap(), "✅ Answer sent: <b>Nova</b>");
         assert!(r.control.sent.lock().unwrap().is_empty());
         assert!(r.delivered.lock().unwrap().contains(&3));
+    }
+
+    #[tokio::test]
+    async fn voice_reply_to_question_card_routes_via_wants_words_to_typed_answer() {
+        use super::super::voice::{ProcessInput, ProcessResult, VoiceDeps};
+        struct InstantVoice(tempfile::TempDir);
+        impl VoiceDeps for InstantVoice {
+            fn enabled(&self) -> bool { true }
+            fn whisper_ready(&self) -> bool { true }
+            fn enable(&self) -> Result<(), String> { Ok(()) }
+            fn review_before_send(&self) -> bool { false }
+            fn process(&self, _: ProcessInput) -> BoxFut<Result<ProcessResult, VoiceError>> {
+                Box::pin(async {
+                    Ok(ProcessResult {
+                        raw: "nova".into(),
+                        text: "Nova".into(),
+                        cleaned: true,
+                        cleanup_error: None,
+                        cleanup_skipped: false,
+                        transcribe_ms: 5,
+                        cleanup_ms: 5,
+                        fixes: vec![],
+                        learned: vec![],
+                    })
+                })
+            }
+            fn learn(&self, _: &str, _: &str, _: &str) -> BoxFut<Result<Vec<Learned>, String>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn uploads_dir(&self) -> std::path::PathBuf { self.0.path().to_path_buf() }
+        }
+
+        let _g = PORTS_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let voice_dir = dir.path().to_path_buf();
+        let r = rig_with(Arc::new(InstantVoice(dir)));
+        r.inbound.deps.approvals.shown(
+            "5",
+            "s1",
+            &json!({
+                "requestId": "qv1",
+                "tool": "AskUserQuestion",
+                "input": {},
+                "isQuestion": true,
+                "questions": [{"id": "q1", "question": "Name?", "options": [], "multiSelect": false, "allowsFreeText": true}]
+            }),
+        );
+        r.settle().await;
+        assert!(r.inbound.deps.approvals.wants_words("5", Some(101)));
+
+        r.fake.add_file("v_ans", "voice/ans.oga", &[0x4f, 0x67]);
+        let mut msg = r.text(10, "");
+        msg["message"].as_object_mut().unwrap().remove("text");
+        msg["message"]["voice"] = json!({"duration": 3, "file_id": "v_ans", "mime_type": "audio/ogg", "file_size": 2});
+        msg["message"]["reply_to_message"] = json!({"message_id": 101});
+        r.inbound.dispatch(msg);
+        r.settle().await;
+
+        assert_eq!(
+            *r.control.answered.lock().unwrap(),
+            [("s1".to_owned(), "qv1".to_owned(), json!({"approved": true, "answersById": {"q1": ["Nova"]}}))]
+        );
+        assert!(r.control.sent.lock().unwrap().is_empty(), "never sent to Assistant");
+        assert!(r.fake.texts().iter().any(|t| t == "✅ Answer sent: <b>Nova</b>"));
+        // Voice audio file deleted after answering question card.
+        let left: Vec<_> = std::fs::read_dir(&voice_dir).unwrap().flatten().collect();
+        assert!(left.is_empty(), "audio file removed: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn desk_reply_routes_through_desk_and_cards_command_resends() {
+        use super::super::cards_desk::{CardsDesk, CardsDeskDeps, DeskTiming, MemoryDeskStore};
+        use crate::assistant::telegram::card_relay::SystemClock;
+
+        let _g = PORTS_LOCK.lock().await;
+        let fake = Fake::new();
+        let backend = Arc::new(FakeBackend { allowed_user: Mutex::new(Some(5)), ..Default::default() });
+        let control = Arc::new(FakeControl::default());
+        super::super::ports::install(Ports { control: control.clone(), lifecycle: tokio::sync::broadcast::channel::<Lifecycle>(8).0 });
+        let c = Arc::new(client(&fake));
+        let can = backend.clone();
+        let queue = SendQueue::new(c.clone(), super::super::send_queue::Options { can_send: Arc::new(move |chat| can.can_send(chat)), scale: |_| Duration::ZERO });
+        let codes = Arc::new(Codes::system_clock());
+        let desk = CardsDesk::new(CardsDeskDeps {
+            queue: queue.clone(),
+            codes: codes.clone(),
+            store: Arc::new(MemoryDeskStore::default()),
+            enabled: Arc::new(|| true),
+            clock: Arc::new(SystemClock),
+            restore: None,
+            timing: DeskTiming { debounce_ms: 0, max_wait_ms: 0, remove_delay_ms: 0, min_gap_ms: 0 },
+            scrubber: None,
+        });
+        let real_now = Arc::new(|| jiff::Timestamp::now().as_millisecond());
+        let approvals = ApprovalCards::for_backend_with(
+            queue.clone(),
+            codes.clone(),
+            super::super::state::Store::new(super::super::state::State::default(), Arc::new(|_| {})),
+            backend.clone(),
+            real_now.clone(),
+            None,
+            Some(desk.clone()),
+            None,
+        );
+        let inbound = Inbound::new(Deps {
+            approvals: approvals.clone(),
+            desk: Some(desk.clone()),
+            client: c,
+            token: "1:x".into(),
+            queue: queue.clone(),
+            backend: backend.clone(),
+            codes,
+            delivered: Arc::new(|_| {}),
+            now_ms: real_now,
+            scale: |_| Duration::ZERO,
+            voice: Arc::new(super::super::voice::NoVoice),
+            cards: Arc::new(CardReplies::none()),
+        });
+
+        approvals.shown(
+            "5",
+            "s1",
+            &json!({
+                "requestId": "qd1",
+                "tool": "AskUserQuestion",
+                "input": {},
+                "isQuestion": true,
+                "questions": [{"id": "q1", "question": "Pick name?", "options": [], "multiSelect": false, "allowsFreeText": true}]
+            }),
+        );
+        queue.when_idle().await;
+        let desk_msg_id = desk.message_of("5").expect("desk message created");
+        assert!(fake.sent("pinChatMessage").len() == 1);
+
+        // /cards resends & repins the desk.
+        inbound.dispatch(json!({"update_id": 1, "message": {"message_id": 20, "date": 1_000_000_000, "chat": {"id": 5, "type": "private"}, "from": {"id": 5}, "text": "/cards"}}));
+        inbound.settle().await;
+        queue.when_idle().await;
+        let new_desk_msg_id = desk.message_of("5").expect("new desk message");
+        assert_ne!(new_desk_msg_id, desk_msg_id);
+        assert_eq!(fake.sent("pinChatMessage").len(), 2);
+        assert_eq!(fake.sent("unpinChatMessage").len(), 1);
+
+        // Replying directly to the pinned desk message routes to the shown question card (qd1).
+        inbound.dispatch(json!({
+            "update_id": 2,
+            "message": {
+                "message_id": 21,
+                "date": jiff::Timestamp::now().as_second(),
+                "chat": {"id": 5, "type": "private"},
+                "from": {"id": 5},
+                "text": "Atlas",
+                "reply_to_message": {"message_id": new_desk_msg_id}
+            }
+        }));
+        inbound.settle().await;
+        queue.when_idle().await;
+        assert_eq!(
+            *control.answered.lock().unwrap(),
+            [("s1".to_owned(), "qd1".to_owned(), json!({"approved": true, "answersById": {"q1": ["Atlas"]}}))]
+        );
     }
 }

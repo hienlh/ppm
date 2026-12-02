@@ -677,7 +677,7 @@ async fn run_approval_shown_inner(
         })
         .to_string(),
     );
-    if crate::assistant::telegram::bridge::suppresses_notification(&session_id) {
+    if crate::assistant::telegram::bridge::suppresses_notification(&session_id, "approval") {
         return Outcome::Off;
     }
     let (kind, payload) = approval_payload(
@@ -836,7 +836,7 @@ async fn run_chat_done_inner(
     if is_extension && !notify_on_done {
         return Outcome::Off;
     }
-    if crate::assistant::telegram::bridge::suppresses_notification(&session_id) {
+    if crate::assistant::telegram::bridge::suppresses_notification(&session_id, "done") {
         return Outcome::Off;
     }
     let payload = done_payload(

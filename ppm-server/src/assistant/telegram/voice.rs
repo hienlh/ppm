@@ -93,6 +93,13 @@ impl VoiceDeps for NoVoice {
     }
 }
 
+/// Aim of a voice message answering a card rather than the Assistant itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceWordsAim {
+    pub message_id: Option<i64>,
+    pub reply_to_message_id: Option<i64>,
+}
+
 /// What a chat gathered into one message. `voice`: the id of the voice message that owns it.
 #[derive(Default)]
 pub struct BundleData {
@@ -100,6 +107,7 @@ pub struct BundleData {
     pub parts: Vec<String>,
     pub images: Vec<Image>,
     pub voice: Option<String>,
+    pub words: Option<VoiceWordsAim>,
 }
 /// Shared by the chat's lane (which keeps gathering into it) and the voice job that owns it.
 pub type Bundle = Arc<Mutex<BundleData>>;
@@ -447,8 +455,17 @@ impl Voice {
             let st = job.st.lock().unwrap();
             (st.transcript.clone(), st.proposed.clone(), st.fixes.clone(), st.timing, st.learned.clone(), st.path.clone())
         };
+        let answers = job.bundle.lock().unwrap().words.is_some();
         let extras = |learned: &[Learned]| {
-            voice_sent_html(&transcript, &SentExtras { learned, fixes: (no_card && !fixes.is_empty()).then_some(&fixes[..]), timing: if no_card { timing } else { None } })
+            voice_sent_html(
+                &transcript,
+                &SentExtras {
+                    learned,
+                    fixes: (no_card && !fixes.is_empty()).then_some(&fixes[..]),
+                    timing: if no_card { timing } else { None },
+                    answers,
+                },
+            )
         };
         self.show(host, job, extras(&learned), None);
         job.bundle.lock().unwrap().voice = None;
@@ -463,7 +480,15 @@ impl Voice {
             match me.deps.learn(crate::assistant::sessions::PROJECT, &proposed, &transcript).await {
                 Ok(words) if !words.is_empty() => {
                     let all: Vec<Learned> = learned.iter().cloned().chain(words).collect();
-                    let html = voice_sent_html(&transcript, &SentExtras { learned: &all, fixes: (no_card && !fixes.is_empty()).then_some(&fixes[..]), timing: if no_card { timing } else { None } });
+                    let html = voice_sent_html(
+                        &transcript,
+                        &SentExtras {
+                            learned: &all,
+                            fixes: (no_card && !fixes.is_empty()).then_some(&fixes[..]),
+                            timing: if no_card { timing } else { None },
+                            answers,
+                        },
+                    );
                     me.show(&host, &job, html, None);
                 }
                 Ok(_) => {}

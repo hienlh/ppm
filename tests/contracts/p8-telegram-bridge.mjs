@@ -216,6 +216,64 @@ async function scenario(label,port,token,peer,home,file){
   await next(1,"c4 dismissed edit");
   ws.close();
 
+  // Pinned card desk: turning card_desk on via Settings triggers refresh_card_desk, pins a single
+  // desk listing open waiting cards with card_icon, supports tab switching, jump, /cards resend,
+  // automatic update on dismiss, and unpinning + OFF_DESK_HTML when turned back off.
+  assert.equal((await call("POST","/api/assistant/cards/"+c2+"/restore"))[0],200);
+  assert.equal((await call("POST","/api/assistant/cards/"+c3+"/restore"))[0],200);
+  const beforeDesk=await next(2,"c2 and c3 restored before card_desk on");
+  rec("cards restored before card_desk",beforeDesk);
+
+  assert.equal((await call("PUT","/api/settings/clawbot",{card_desk:true}))[0],200);
+  const deskStart=await next(2,"card desk created and pinned via refresh_card_desk");
+  const deskSend=deskStart.find(c=>c[0]==="sendMessage");
+  const deskPin=deskStart.find(c=>c[0]==="pinChatMessage");
+  assert.ok(deskSend && deskPin,JSON.stringify(deskStart));
+  assert.ok(deskSend[1].text.includes("Waiting for you (2)"),deskSend[1].text);
+  assert.ok(deskSend[1].text.includes("⚠️") && deskSend[1].text.includes("🔔"),deskSend[1].text);
+  const deskMsgId=deskPin[1].message_id;
+  rec("card desk created + pinned",deskStart);
+
+  // Switch to tab 2 on the desk.
+  const deskBtns=deskSend[1].reply_markup.inline_keyboard.flat();
+  const tab2=deskBtns.find(b=>b.text==="2");
+  assert.ok(tab2,"tab 2 button missing: "+JSON.stringify(deskBtns));
+  await press({from:owner,data:tab2.callback_data,message:{message_id:deskMsgId,chat:privateChat}});
+  const deskTab2=await next(2,"desk switched to tab 2");
+  const deskEdit2=deskTab2.find(c=>c[0]==="editMessageText");
+  assert.ok(deskEdit2 && deskEdit2[1].text.includes("• 2 •") || JSON.stringify(deskEdit2).includes("• 2 •"));
+  rec("card desk switch tab 2",deskTab2);
+
+  // Jump to card 2's message from the desk.
+  const jumpBtn=deskEdit2[1].reply_markup.inline_keyboard.flat().find(b=>b.text.includes("Go to the card"));
+  assert.ok(jumpBtn,"jump button missing");
+  await press({from:owner,data:jumpBtn.callback_data,message:{message_id:deskMsgId,chat:privateChat}});
+  const deskJump=await next(2,"desk jump to card 2");
+  rec("card desk jump",deskJump);
+
+  // /cards resends & repins the desk at the bottom and retires the old desk message.
+  await push({chat:privateChat,from:owner,text:"/cards"});
+  const deskResend=await next(4,"/cards resend + repin + retire old");
+  const newDeskPin=deskResend.find(c=>c[0]==="pinChatMessage");
+  assert.ok(newDeskPin,JSON.stringify(deskResend));
+  rec("card desk /cards resend",deskResend);
+
+  // Dismissing both cards updates the desk down to 1 card and then to the empty desk state.
+  assert.equal((await call("POST","/api/assistant/cards/"+c2+"/dismiss"))[0],200);
+  rec("card desk after c2 dismissed",await next(2,"c2 dismissed + desk updated to 1"));
+  assert.equal((await call("POST","/api/assistant/cards/"+c3+"/dismiss"))[0],200);
+  rec("card desk after c3 dismissed",await next(2,"c3 dismissed + desk empty"));
+
+  // /cards when nothing is waiting says so plainly.
+  await push({chat:privateChat,from:owner,text:"/cards"});
+  rec("card desk /cards empty",await next(1,"/cards empty"));
+
+  // Turning card_desk off via Settings retires & unpins the desk immediately via refresh_card_desk.
+  assert.equal((await call("PUT","/api/settings/clawbot",{card_desk:false}))[0],200);
+  rec("card desk turned off + unpinned",await next(2,"card desk off + unpinned"));
+  await push({chat:privateChat,from:owner,text:"/cards"});
+  rec("card desk /cards while off",await next(1,"/cards while off"));
+
   // Duplicate update_id (both repeated inside one batch and repeated on the next poll) is handled once.
   const dupUpdate={update_id:900,message:{message_id:990,date:Math.floor(Date.now()/1000),chat:privateChat,from:owner,text:"/help"}};
   await script("getUpdates",[

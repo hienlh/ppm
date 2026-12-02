@@ -11,10 +11,11 @@ use axum::extract::{FromRequest, Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::Path;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const DURATION_SLACK_SEC: f64 = 5.0;
 const MAX_TEXT_CHARS: usize = 10_000;
@@ -29,6 +30,19 @@ const REWRITE_MIN_ADDED_ALLOWED: usize = 6;
 const CLEANUP_TIMEOUT_MS: u64 = 45_000;
 const LEARN_TIMEOUT_MS: u64 = 20_000;
 const HAIKU_MODEL: &str = "claude-haiku-4-5";
+
+const SESSION_READ_MS: u64 = 3_000;
+const FILE_INDEX_MS: u64 = 1_000;
+const MAX_DOC_BYTES: usize = 512 * 1024;
+const CONTEXT_MESSAGES: usize = 8;
+const CONTEXT_MESSAGE_CHARS: usize = 400;
+const CONTEXT_TYPED_CHARS: usize = 2_000;
+const CONTEXT_INSTRUCTIONS_CHARS: usize = 3_000;
+const CONTEXT_MEMORY_CHARS: usize = 3_000;
+const CONTEXT_FILE_NAMES: usize = 400;
+const CONTEXT_NOTEBOOK_CHARS: usize = 3_000;
+const CONTEXT_PROJECT_NAMES: usize = 200;
+const ASSISTANT_PROJECT: &str = "__assistant__";
 
 const CLEANUP_RULES: &[&str] = &[
     "You clean a speech-to-text transcript of a user talking to an AI coding assistant.",
@@ -568,222 +582,621 @@ async fn ask_claude_haiku(
     }
 }
 
-pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Response {
-    let handler_started = Instant::now();
+// ---- voice context gathering (`voice-context.ts`, `voice-context-sources.ts`, `voice-cleanup.ts`) ----------------
 
-    let enabled = match api::db(s.clone(), |db| {
-        Ok(voice_settings::read_config(db)["enabled"] == true)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
-    if !enabled {
-        return fail(
-            StatusCode::CONFLICT,
-            "Voice messages are turned off",
-            Some("voice_messages_off"),
-        );
+#[derive(Default, Debug, Clone)]
+pub struct VoiceContext {
+    pub recent_messages: Vec<String>,
+    pub typed: String,
+    pub instructions: String,
+    pub memory: String,
+    pub file_names: Vec<String>,
+    pub words: Vec<String>,
+    pub project_names: Vec<String>,
+    pub notebook: String,
+    pub corrections: Vec<(String, String)>,
+}
+
+fn flat_text(text: &str, max: usize) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > max {
+        let head: String = one.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    } else {
+        one
     }
+}
 
-    if let Some(cl) = req
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        if cl > MAX_VOICE_AUDIO_BYTES + 64 * 1024 {
-            return fail(
-                StatusCode::BAD_REQUEST,
-                "The recording is too large",
-                Some("too_long"),
-            );
+fn cut_block(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_owned();
+    }
+    let cut: String = trimmed.chars().take(max).collect();
+    let chosen = match cut.rfind('\n') {
+        Some(pos) if cut[..pos].chars().count() * 10 > max * 6 => &cut[..pos],
+        _ => &cut,
+    };
+    chosen.trim().to_owned()
+}
+
+fn join_within(items: &[String], sep: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut out_len = 0usize;
+    let sep_len = sep.chars().count();
+    for item in items {
+        let item_len = item.chars().count();
+        let added = if out.is_empty() { item_len } else { sep_len + item_len };
+        if out_len + added > max {
+            break;
         }
+        if !out.is_empty() {
+            out.push_str(sep);
+        }
+        out.push_str(item);
+        out_len += added;
     }
+    out
+}
 
-    let is_multipart = req
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
-    if !is_multipart {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "audio must be a file",
-            Some("empty_audio"),
-        );
+fn split_voice_message(text: &str) -> (String, Option<String>) {
+    const PREFIX: &str = "[Voice message (";
+    const VOICE_NOTE: &str = "(Transcribed from voice — some words may be misheard.)";
+    let lines: Vec<&str> = text.split('\n').collect();
+    for i in (0..lines.len()).rev() {
+        let line = lines[i].trim_end_matches('\r');
+        if !line.starts_with(PREFIX) || !line.ends_with(']') {
+            continue;
+        }
+        let inner = &line[PREFIX.len()..line.len() - 1];
+        let Some((dur, rest)) = inner.split_once("): ") else {
+            continue;
+        };
+        let Some((mm, ss)) = dur.split_once(':') else {
+            continue;
+        };
+        if mm.is_empty()
+            || !mm.bytes().all(|b| b.is_ascii_digit())
+            || ss.len() != 2
+            || !ss.bytes().all(|b| b.is_ascii_digit())
+            || rest.is_empty()
+        {
+            continue;
+        }
+        let mut below = &lines[i + 1..];
+        if below.first().is_some_and(|l| l.trim_end_matches('\r') == VOICE_NOTE) {
+            below = &below[1..];
+        }
+        let before = lines[..i].join("\n").trim().to_owned();
+        let transcript = below.join("\n").trim().to_owned();
+        return (before, Some(transcript));
     }
+    (text.to_owned(), None)
+}
 
-    let Ok(mut multipart) = Multipart::from_request(req, &s).await else {
-        return fail(StatusCode::BAD_REQUEST, "Expected a multipart form", None);
+pub fn context_line_of(msg: &Value) -> Option<String> {
+    if msg["synthetic"] == true {
+        return None;
+    }
+    let role = msg["role"].as_str()?;
+    if role == "user" {
+        let raw = msg["content"].as_str().unwrap_or("");
+        let prompt = crate::basic::turns::prompt_text_of(raw)?;
+        let (before, voice) = split_voice_message(&prompt);
+        let mut parts = Vec::new();
+        if !before.is_empty() {
+            parts.push(before);
+        }
+        if let Some(t) = voice.filter(|t| !t.is_empty()) {
+            parts.push(t);
+        }
+        let said = parts.join("\n");
+        let trimmed = said.trim();
+        return (!trimmed.is_empty()).then(|| format!("User: {}", flat_text(trimmed, CONTEXT_MESSAGE_CHARS)));
+    }
+    if role == "assistant" {
+        let events = msg["events"].as_array();
+        let text = if let Some(evs) = events {
+            let top: Vec<&Value> = evs
+                .iter()
+                .filter(|ev| ev.get("parentToolUseId").is_none_or(Value::is_null))
+                .collect();
+            if top.iter().any(|ev| matches!(ev["type"].as_str(), Some("text" | "tool_use"))) {
+                top.iter()
+                    .filter(|ev| ev["type"] == "text")
+                    .filter_map(|ev| ev["content"].as_str())
+                    .collect::<String>()
+            } else {
+                msg["content"].as_str().unwrap_or("").to_owned()
+            }
+        } else {
+            msg["content"].as_str().unwrap_or("").to_owned()
+        };
+        let trimmed = text.trim();
+        return (!trimmed.is_empty())
+            .then(|| format!("Assistant: {}", flat_text(trimmed, CONTEXT_MESSAGE_CHARS)));
+    }
+    None
+}
+
+pub fn instructions_digest(markdown: &str, max: usize) -> String {
+    let mut headings: Vec<String> = Vec::new();
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |list: &mut Vec<String>, raw: &str| {
+        let value = raw.trim();
+        if value.is_empty() || value.chars().count() > 80 {
+            return;
+        }
+        let key = value.to_lowercase();
+        if seen.insert(key) {
+            list.push(value.to_owned());
+        }
     };
-
-    let mut audio_bytes: Option<Vec<u8>> = None;
-    let mut project: Option<String> = None;
-    let mut typed: Option<String> = None;
-    let mut lang_opt: Option<String> = None;
-
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) => {
-                let name = field.name().unwrap_or("").to_string();
-                let is_file = field.file_name().is_some();
-                if name == "audio" {
-                    if is_file {
-                        match field.bytes().await {
-                            Ok(b) => audio_bytes = Some(b.to_vec()),
-                            Err(_) => {
-                                return fail(
-                                    StatusCode::BAD_REQUEST,
-                                    "Expected a multipart form",
-                                    None,
-                                )
-                            }
-                        }
-                    } else {
-                        let _ = field.bytes().await;
-                    }
-                } else if let Ok(txt) = field.text().await {
-                    if !txt.is_empty() {
-                        match name.as_str() {
-                            "project" => project = Some(txt.chars().take(300).collect()),
-                            "typed" => typed = Some(txt.chars().take(MAX_TEXT_CHARS).collect()),
-                            "lang" => lang_opt = Some(txt.chars().take(8).collect()),
-                            _ => {}
-                        }
-                    }
+    let mut in_fence = false;
+    for line in markdown.split('\n') {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = line.bytes().take_while(|b| *b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &line[hashes..];
+            if rest.starts_with(|c: char| c.is_whitespace()) {
+                let heading = rest.trim().trim_end_matches('#').trim().replace('`', "");
+                add(&mut headings, &heading);
+            }
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut p = 0;
+        while p < chars.len() {
+            if chars[p] == '`' {
+                let mut q = p + 1;
+                while q < chars.len() && chars[q] != '`' && q - p - 1 <= 80 {
+                    q += 1;
+                }
+                if q > p + 1 && q < chars.len() && chars[q] == '`' && q - p - 1 <= 80 {
+                    let inside: String = chars[p + 1..q].iter().collect();
+                    add(&mut terms, &inside);
+                    p = q + 1;
+                    continue;
                 }
             }
-            Ok(None) => break,
-            Err(_) => return fail(StatusCode::BAD_REQUEST, "Expected a multipart form", None),
+            p += 1;
         }
     }
-
-    let receive_ms = handler_started.elapsed().as_millis() as u64;
-    let Some(audio) = audio_bytes else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "audio must be a file",
-            Some("empty_audio"),
-        );
+    let heading_part = if headings.is_empty() {
+        String::new()
+    } else {
+        format!("Headings: {}", join_within(&headings, "; ", max))
     };
-    if audio.len() > MAX_VOICE_AUDIO_BYTES {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "The recording is too large",
-            Some("too_long"),
-        );
+    let room = max.saturating_sub(heading_part.chars().count() + 1);
+    let term_part = if !terms.is_empty() && room > 20 {
+        format!("Terms: {}", join_within(&terms, ", ", room.saturating_sub(7)))
+    } else {
+        String::new()
+    };
+    match (heading_part.is_empty(), term_part.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => heading_part,
+        (true, false) => term_part,
+        (false, false) => format!("{heading_part}\n{term_part}"),
     }
-    let Some(project) = project else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "project is required",
-            Some("invalid_project"),
-        );
+}
+
+pub fn cleanup_prompt(raw: &str, ctx: &VoiceContext) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |label: &str, value: &Value| {
+        parts.push(format!("{label} (JSON): {}", serde_json::to_string(value).unwrap_or_default()));
     };
+    if !ctx.words.is_empty() {
+        add("Vocabulary the user often says", &json!(ctx.words));
+    }
+    if !ctx.corrections.is_empty() {
+        let corr: Vec<Value> = ctx
+            .corrections
+            .iter()
+            .map(|(heard, meant)| json!({ "heard": heard, "meant": meant }))
+            .collect();
+        add("Words this user's speech was misheard as before (heard -> meant)", &Value::Array(corr));
+    }
+    if !ctx.file_names.is_empty() {
+        add("File names in the project", &json!(ctx.file_names));
+    }
+    if !ctx.instructions.is_empty() {
+        add("The project's CLAUDE.md headings and terms", &json!(ctx.instructions));
+    }
+    if !ctx.memory.is_empty() {
+        add("The project's memory notes", &json!(ctx.memory));
+    }
+    if !ctx.project_names.is_empty() {
+        add("Projects registered in PPM", &json!(ctx.project_names));
+    }
+    if !ctx.notebook.is_empty() {
+        add("The assistant's notebook", &json!(ctx.notebook));
+    }
+    if !ctx.recent_messages.is_empty() {
+        add("The last messages of the chat, oldest first", &json!(ctx.recent_messages));
+    }
+    if !ctx.typed.is_empty() {
+        add("Text the user already typed into this same message", &json!(ctx.typed));
+    }
+    add("Transcript to clean", &json!(raw));
+    parts.push(
+        "Answer with the cleaned transcript only, in the transcript's own language, as {\"text\": \"...\"}."
+            .to_owned(),
+    );
+    parts.join("\n\n")
+}
+
+fn read_head(path: &Path, max_bytes: usize) -> String {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn claude_home_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".claude"))
+}
+
+fn read_recent_messages_sync(
+    home: &Path,
+    project_path: &str,
+    session_id: &str,
+    provider_id: &str,
+) -> Vec<String> {
+    use crate::basic::turns;
+    use crate::tab_tools::{codex_turns, turn_view::View};
+
+    let (path, view) = if provider_id == "claude" {
+        let Ok(path) = turns::session_file(project_path, session_id) else {
+            return vec![];
+        };
+        if !path.is_file() {
+            return vec![];
+        }
+        let Ok(scan) = turns::scan(&path) else {
+            return vec![];
+        };
+        (path, View::from_claude(scan))
+    } else if provider_id == "codex" {
+        let Some(path) = codex_turns::owned_rollout(
+            home,
+            codex_turns::default_sessions_root(),
+            project_path,
+            session_id,
+        ) else {
+            return vec![];
+        };
+        let Ok(view) = codex_turns::scan(&path) else {
+            return vec![];
+        };
+        (path, view)
+    } else {
+        return vec![];
+    };
+
+    let total = view.turns.len();
+    let start = total.saturating_sub(6);
+    let mut lines_out = Vec::new();
+    for turn in &view.turns[start..] {
+        let mut raw_lines = Vec::new();
+        for &(from, to) in &turn.ranges {
+            let end = to.unwrap_or(view.indexed_to);
+            if end <= from {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if let Ok(part) = turns::read_lines(&mut file, from, end) {
+                raw_lines.extend(part);
+            }
+        }
+        let msgs = if provider_id == "codex" {
+            codex_turns::rollout_messages(&raw_lines)
+        } else {
+            turns::parse_turn(&raw_lines, &view.summaries)
+        };
+        for m in msgs {
+            if let Some(line) = context_line_of(&m) {
+                lines_out.push(line);
+            }
+        }
+    }
+    let keep = lines_out.len().saturating_sub(CONTEXT_MESSAGES);
+    lines_out.drain(..keep);
+    lines_out
+}
+
+async fn session_recent_messages(
+    s: &Server,
+    project_path: &str,
+    session_id: Option<&str>,
+    provider_id: Option<&str>,
+) -> Vec<String> {
+    let (Some(sid), Some(prov)) = (session_id, provider_id) else {
+        return vec![];
+    };
+    if !crate::tab_tools::session_id_ok(sid) || (prov != "claude" && prov != "codex") {
+        return vec![];
+    }
+    let canonical = if prov == "codex" {
+        let asked = sid.to_owned();
+        api::db(s.clone(), move |db| {
+            let thread: Option<String> = db
+                .query_row("SELECT thread_id FROM codex_sessions WHERE id=?1", [&asked], |r| r.get(0))
+                .optional()?
+                .flatten();
+            Ok(thread.unwrap_or(asked))
+        })
+        .await
+        .unwrap_or_else(|_| sid.to_owned())
+    } else {
+        sid.to_owned()
+    };
+    let home = (*s.home).clone();
+    let proj = project_path.to_owned();
+    let provider = prov.to_owned();
+    let work = tokio::task::spawn_blocking(move || {
+        read_recent_messages_sync(&home, &proj, &canonical, &provider)
+    });
+    match tokio::time::timeout(Duration::from_millis(SESSION_READ_MS), work).await {
+        Ok(Ok(msgs)) => msgs,
+        _ => vec![],
+    }
+}
+
+pub async fn gather_voice_context(
+    s: &Server,
+    project: &str,
+    project_path: &str,
+    session_id: Option<&str>,
+    provider_id: Option<&str>,
+    typed: Option<&str>,
+    words: Vec<String>,
+    corrections: Vec<(String, String)>,
+) -> VoiceContext {
+    let typed = cut_block(typed.unwrap_or(""), CONTEXT_TYPED_CHARS);
+    if project == ASSISTANT_PROJECT {
+        let recent_messages = session_recent_messages(s, project_path, session_id, provider_id).await;
+        let (project_names, notebook) = api::db(s.clone(), |db| {
+            let names: Vec<String> = db
+                .prepare("SELECT name FROM projects WHERE name != '__assistant__' ORDER BY sort_order, rowid LIMIT ?1")?
+                .query_map([CONTEXT_PROJECT_NAMES as i64], |r| r.get(0))?
+                .filter_map(Result::ok)
+                .collect();
+            let notes: Vec<String> = db
+                .prepare("SELECT text FROM assistant_notes ORDER BY id")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .map(|t| flat_text(&t, 300))
+                .collect();
+            let nb = join_within(&notes, "\n", CONTEXT_NOTEBOOK_CHARS);
+            Ok((names, nb))
+        })
+        .await
+        .unwrap_or_default();
+        return VoiceContext {
+            recent_messages,
+            typed,
+            instructions: String::new(),
+            memory: String::new(),
+            file_names: vec![],
+            words,
+            project_names,
+            notebook,
+            corrections,
+        };
+    }
+
+    let proj_path = project_path.to_owned();
+    let docs_fut = tokio::task::spawn_blocking(move || {
+        let p = Path::new(&proj_path);
+        let canonical = std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let claude_md = read_head(&p.join("CLAUDE.md"), MAX_DOC_BYTES);
+        let memory_md = claude_home_dir()
+            .map(|h| {
+                let dir = crate::chat::shared_context::provider::claude_project_memory_dir(&h, &canonical);
+                read_head(&dir.join("MEMORY.md"), MAX_DOC_BYTES)
+            })
+            .unwrap_or_default();
+        (
+            instructions_digest(&claude_md, CONTEXT_INSTRUCTIONS_CHARS),
+            cut_block(&memory_md, CONTEXT_MEMORY_CHARS),
+        )
+    });
+    let names_fut = tokio::time::timeout(
+        Duration::from_millis(FILE_INDEX_MS),
+        crate::files::index::file_names(s.clone(), project.to_owned(), CONTEXT_FILE_NAMES),
+    );
+    let msgs_fut = session_recent_messages(s, project_path, session_id, provider_id);
+
+    let (recent_messages, docs_res, names_res) = tokio::join!(msgs_fut, docs_fut, names_fut);
+    let (instructions, memory) = docs_res.unwrap_or_default();
+    let file_names = names_res.unwrap_or_default();
+    VoiceContext {
+        recent_messages,
+        typed,
+        instructions,
+        memory,
+        file_names,
+        words,
+        project_names: vec![],
+        notebook: String::new(),
+        corrections,
+    }
+}
+
+pub struct VoiceMessageInput {
+    pub audio: Vec<u8>,
+    pub project: String,
+    pub surface: &'static str,
+    pub session_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub typed: Option<String>,
+    pub lang: Option<String>,
+}
+
+pub struct VoiceMessageOutput {
+    pub raw: String,
+    pub text: String,
+    pub cleaned: bool,
+    pub cleanup_error: Option<String>,
+    pub cleanup_skipped: bool,
+    pub fixes: Vec<Value>,
+    pub learned: Vec<Value>,
+    pub convert_ms: u64,
+    pub transcribe_ms: u64,
+    pub cleanup_ms: u64,
+    pub review_before_send: bool,
+}
+
+pub struct VoiceMessageError {
+    pub status: StatusCode,
+    pub code: Option<&'static str>,
+    pub message: String,
+}
+
+pub async fn process_voice_message(
+    s: &Server,
+    input: VoiceMessageInput,
+) -> Result<VoiceMessageOutput, VoiceMessageError> {
+    if input.audio.is_empty() {
+        return Err(VoiceMessageError {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("empty_audio"),
+            message: "The recording is empty".into(),
+        });
+    }
+    if input.audio.len() > MAX_VOICE_AUDIO_BYTES {
+        return Err(VoiceMessageError {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("too_long"),
+            message: "The recording is too large".into(),
+        });
+    }
     if !whisper_ready(&s.home) {
-        return fail(
-            StatusCode::CONFLICT,
-            "Whisper is not installed on this host",
-            Some("whisper_missing"),
-        );
+        return Err(VoiceMessageError {
+            status: StatusCode::CONFLICT,
+            code: Some("whisper_missing"),
+            message: "Whisper is not installed on this host".into(),
+        });
     }
 
-    // Load project check + settings + vocabulary
-    let proj_c = project.clone();
+    let proj_c = input.project.clone();
     let s_c = s.clone();
-    let loaded = match api::db(s.clone(), move |db| {
-        let known = voice_settings::project_known(db, &proj_c);
+    let loaded = api::db(s.clone(), move |db| {
+        let project_path: Option<String> = if proj_c == ASSISTANT_PROJECT {
+            Some(api::assistant_work_dir(&s_c.home).to_string_lossy().into_owned())
+        } else {
+            db.query_row("SELECT path FROM projects WHERE name=?", [&proj_c], |r| r.get(0))
+                .optional()?
+        };
         let cfg = voice_settings::read_config(db);
         let now_ms = jiff::Timestamp::now().as_millisecond();
         let self_learning = cfg["enabled"] == true && cfg["self_learning"] == true;
-        let auto = if known && self_learning && cfg["learn_auto_vocabulary"] != false {
+        let auto = if project_path.is_some() && self_learning && cfg["learn_auto_vocabulary"] != false {
             voice_settings::auto_vocabulary(&s_c, db, &proj_c, now_ms)
         } else {
             vec![]
         };
-        let hint_words = voice_settings::whisper_words(&cfg, &proj_c, self_learning, &auto, now_ms);
-        let own = voice_settings::project_words(&cfg, &proj_c);
-        let mut known_terms: HashSet<String> = HashSet::new();
-        for list_val in [&own["words"], &cfg["words"]] {
-            if let Some(arr) = list_val.as_array() {
-                for w in arr.iter().filter_map(Value::as_str) {
-                    known_terms.insert(w.to_lowercase());
-                }
-            }
-        }
-        if self_learning {
-            for t in &auto {
-                known_terms.insert(t.term.to_lowercase());
-            }
-        }
-        Ok((known, cfg, self_learning, hint_words, known_terms))
+        let lists = voice_settings::compose_voice_words(&cfg, &proj_c, self_learning, &auto, now_ms);
+        Ok((project_path, cfg, self_learning, lists))
     })
     .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
+    .map_err(|e| VoiceMessageError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: None,
+        message: e.1,
+    })?;
 
-    let (known, cfg, self_learning, hint_words, known_terms) = loaded;
-    if !known {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            format!("No project named \"{project}\""),
-            Some("invalid_project"),
-        );
-    }
-    if audio.is_empty() {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "The recording is empty",
-            Some("empty_audio"),
-        );
-    }
+    let (project_path, cfg, self_learning, lists) = loaded;
+    let Some(project_path) = project_path else {
+        return Err(VoiceMessageError {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("invalid_project"),
+            message: format!("No project named \"{}\"", input.project),
+        });
+    };
 
     let convert_started = Instant::now();
     let speech = Speech::new(&s.home);
-    let wav = match speech.to_wav(&audio).await {
-        Ok(w) => w,
-        Err(ve) => {
-            let status = match ve.code.as_deref() {
-                Some("ffmpeg_missing" | "unreadable_audio") => StatusCode::UNPROCESSABLE_ENTITY,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            return fail(status, ve.message, ve.code.as_deref());
-        }
-    };
+    let wav = speech.to_wav(&input.audio).await.map_err(|ve| {
+        let (status, code) = match ve.code.as_deref() {
+            Some("ffmpeg_missing") => (StatusCode::UNPROCESSABLE_ENTITY, Some("ffmpeg_missing")),
+            Some("unreadable_audio") => (StatusCode::UNPROCESSABLE_ENTITY, Some("unreadable_audio")),
+            _ => (StatusCode::BAD_REQUEST, Some("unreadable_audio")),
+        };
+        VoiceMessageError { status, code, message: ve.message }
+    })?;
     let convert_ms = convert_started.elapsed().as_millis() as u64;
 
     if let Some(secs) = wav_duration_sec(&wav) {
         if secs > VOICE_MAX_SECONDS + DURATION_SLACK_SEC {
-            return fail(
-                StatusCode::BAD_REQUEST,
-                format!("A voice message can be at most {} minutes long", (VOICE_MAX_SECONDS / 60.0) as u64),
-                Some("too_long"),
-            );
+            return Err(VoiceMessageError {
+                status: StatusCode::BAD_REQUEST,
+                code: Some("too_long"),
+                message: format!(
+                    "A voice message can be at most {} minutes long",
+                    (VOICE_MAX_SECONDS / 60.0) as u64
+                ),
+            });
         }
     }
 
-    let lang = lang_opt
+    let lang = input
+        .lang
         .as_deref()
         .filter(|l| valid_lang(l))
         .unwrap_or("vi");
-    let prompt_list = voice_settings::prompt_words(&hint_words);
+    let prompt_list = voice_settings::prompt_words(&lists.whisper);
     let prompt_str = prompt_list.join(", ");
+    let cleanup_on = cfg["transcript_fix"][input.surface] == "haiku";
+    let review_before_send = cfg["review_before_send"] != false;
 
-    let transcript = match transcribe_wav(&s.home, &wav, lang, Some(&prompt_str)).await {
-        Ok(t) => t,
-        Err(msg) => {
-            let (status, code) = if !whisper_ready(&s.home) {
-                (StatusCode::CONFLICT, "whisper_missing")
-            } else {
-                (StatusCode::INTERNAL_SERVER_ERROR, "transcribe_failed")
-            };
-            return fail(status, msg, Some(code));
-        }
+    let (transcript_res, context_opt) = if cleanup_on {
+        let (t, c) = tokio::join!(
+            transcribe_wav(&s.home, &wav, lang, Some(&prompt_str)),
+            gather_voice_context(
+                s,
+                &input.project,
+                &project_path,
+                input.session_id.as_deref(),
+                input.provider_id.as_deref(),
+                input.typed.as_deref(),
+                lists.cleanup,
+                lists.corrections,
+            )
+        );
+        (t, Some(c))
+    } else {
+        (transcribe_wav(&s.home, &wav, lang, Some(&prompt_str)).await, None)
     };
+
+    let transcript = transcript_res.map_err(|msg| {
+        let (status, code) = if !whisper_ready(&s.home) {
+            (StatusCode::CONFLICT, "whisper_missing")
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, "transcribe_failed")
+        };
+        VoiceMessageError { status, code: Some(code), message: msg }
+    })?;
 
     let heard = transcript.text.trim();
     let raw = if !heard.is_empty() && looks_like_prompt_echo(heard, &prompt_list) {
@@ -792,26 +1205,25 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
         heard.to_string()
     };
 
-    let review_before_send = cfg["review_before_send"] != false;
     if raw.is_empty() {
-        return api::ok(json!({
-            "raw": "",
-            "text": "",
-            "cleaned": false,
-            "convertMs": convert_ms,
-            "transcribeMs": transcript.ms,
-            "cleanupMs": 0,
-            "reviewBeforeSend": review_before_send,
-            "receiveMs": receive_ms,
-            "serverMs": handler_started.elapsed().as_millis() as u64,
-        }))
-        .into_response();
+        return Ok(VoiceMessageOutput {
+            raw: String::new(),
+            text: String::new(),
+            cleaned: false,
+            cleanup_error: None,
+            cleanup_skipped: false,
+            fixes: vec![],
+            learned: vec![],
+            convert_ms,
+            transcribe_ms: transcript.ms,
+            cleanup_ms: 0,
+            review_before_send,
+        });
     }
 
-    let cleanup_on = cfg["transcript_fix"]["composer"] == "haiku";
-    if !cleanup_on {
+    let Some(ctx) = context_opt else {
         if self_learning {
-            let proj_u = project.clone();
+            let proj_u = input.project.clone();
             let raw_u = raw.clone();
             let _ = api::db(s.clone(), move |db| {
                 mark_learned_use(db, &proj_u, &[&raw_u]);
@@ -819,22 +1231,21 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
             })
             .await;
         }
-        return api::ok(json!({
-            "raw": raw,
-            "text": raw,
-            "cleaned": false,
-            "cleanupSkipped": true,
-            "convertMs": convert_ms,
-            "transcribeMs": transcript.ms,
-            "cleanupMs": 0,
-            "reviewBeforeSend": review_before_send,
-            "receiveMs": receive_ms,
-            "serverMs": handler_started.elapsed().as_millis() as u64,
-        }))
-        .into_response();
-    }
+        return Ok(VoiceMessageOutput {
+            text: raw.clone(),
+            raw,
+            cleaned: false,
+            cleanup_error: None,
+            cleanup_skipped: true,
+            fixes: vec![],
+            learned: vec![],
+            convert_ms,
+            transcribe_ms: transcript.ms,
+            cleanup_ms: 0,
+            review_before_send,
+        });
+    };
 
-    // Haiku clean-up pass
     let cleanup_started = Instant::now();
     let viet_fixes = cfg["vietnamese_fixes"] != false;
     let sys_prompt = if viet_fixes {
@@ -845,30 +1256,8 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
     } else {
         CLEANUP_RULES.join(" ")
     };
-    let mut user_parts = Vec::new();
-    if !hint_words.is_empty() {
-        user_parts.push(format!(
-            "Vocabulary the user often says (JSON): {}",
-            serde_json::to_string(&hint_words).unwrap_or_default()
-        ));
-    }
-    if let Some(ref t) = typed {
-        user_parts.push(format!(
-            "Text the user already typed into this same message (JSON): {}",
-            serde_json::to_string(t).unwrap_or_default()
-        ));
-    }
-    user_parts.push(format!(
-        "Transcript to clean (JSON): {}",
-        serde_json::to_string(&raw).unwrap_or_default()
-    ));
-    user_parts.push(
-        "Answer with the cleaned transcript only, in the transcript's own language, as {\"text\": \"...\"}."
-            .to_string(),
-    );
-    let cleanup_prompt = user_parts.join("\n\n");
-
-    let cleanup_res = ask_claude_haiku(&s, &sys_prompt, &cleanup_prompt, CLEANUP_TIMEOUT_MS).await;
+    let prompt = cleanup_prompt(&raw, &ctx);
+    let cleanup_res = ask_claude_haiku(s, &sys_prompt, &prompt, CLEANUP_TIMEOUT_MS).await;
     let cleanup_ms = cleanup_started.elapsed().as_millis() as u64;
 
     let cleaned_out: Result<String, String> = match cleanup_res {
@@ -891,13 +1280,14 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
                 && cfg["learn_from_cleanup"] != false
                 && !holds_secret(&raw)
                 && !holds_secret(&text);
+            let known_terms = lists.known;
             let found = if learn_from_cleanup {
                 replacements(&raw, &text, &known_terms)
             } else {
                 vec![]
             };
             let learned = if learn_from_cleanup || self_learning {
-                let proj_l = project.clone();
+                let proj_l = input.project.clone();
                 let raw_l = raw.clone();
                 let text_l = text.clone();
                 api::db(s.clone(), move |db| {
@@ -916,28 +1306,23 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
             } else {
                 vec![]
             };
-            let server_ms = handler_started.elapsed().as_millis() as u64;
-            let mut map = serde_json::Map::new();
-            map.insert("raw".into(), json!(raw));
-            map.insert("text".into(), json!(text));
-            map.insert("cleaned".into(), json!(true));
-            map.insert("convertMs".into(), json!(convert_ms));
-            map.insert("transcribeMs".into(), json!(transcript.ms));
-            map.insert("cleanupMs".into(), json!(cleanup_ms));
-            if !fixes.is_empty() {
-                map.insert("fixes".into(), json!(fixes));
-            }
-            if !learned.is_empty() {
-                map.insert("learned".into(), json!(learned));
-            }
-            map.insert("reviewBeforeSend".into(), json!(review_before_send));
-            map.insert("receiveMs".into(), json!(receive_ms));
-            map.insert("serverMs".into(), json!(server_ms));
-            api::ok(Value::Object(map)).into_response()
+            Ok(VoiceMessageOutput {
+                raw,
+                text,
+                cleaned: true,
+                cleanup_error: None,
+                cleanup_skipped: false,
+                fixes,
+                learned,
+                convert_ms,
+                transcribe_ms: transcript.ms,
+                cleanup_ms,
+                review_before_send,
+            })
         }
         Err(err_msg) => {
             if self_learning {
-                let proj_u = project.clone();
+                let proj_u = input.project.clone();
                 let raw_u = raw.clone();
                 let _ = api::db(s.clone(), move |db| {
                     mark_learned_use(db, &proj_u, &[&raw_u]);
@@ -945,88 +1330,49 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
                 })
                 .await;
             }
-            let server_ms = handler_started.elapsed().as_millis() as u64;
-            api::ok(json!({
-                "raw": raw,
-                "text": raw,
-                "cleaned": false,
-                "cleanupError": err_msg,
-                "convertMs": convert_ms,
-                "transcribeMs": transcript.ms,
-                "cleanupMs": cleanup_ms,
-                "reviewBeforeSend": review_before_send,
-                "receiveMs": receive_ms,
-                "serverMs": server_ms,
-            }))
-            .into_response()
+            Ok(VoiceMessageOutput {
+                text: raw.clone(),
+                raw,
+                cleaned: false,
+                cleanup_error: Some(err_msg),
+                cleanup_skipped: false,
+                fixes: vec![],
+                learned: vec![],
+                convert_ms,
+                transcribe_ms: transcript.ms,
+                cleanup_ms,
+                review_before_send,
+            })
         }
     }
 }
 
-pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response {
-    let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-    let enabled = match api::db(s.clone(), |db| {
-        Ok(voice_settings::read_config(db)["enabled"] == true)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
-    if !enabled {
-        return fail(
-            StatusCode::CONFLICT,
-            "Voice messages are turned off",
-            Some("voice_messages_off"),
-        );
-    }
-
-    let Some(project) = parsed.get("project").and_then(Value::as_str) else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "Unknown project",
-            Some("invalid_project"),
-        );
-    };
+pub async fn learn_from_edit(
+    s: &Server,
+    project: &str,
+    before: &str,
+    after: &str,
+) -> Result<Vec<Value>, VoiceMessageError> {
     let proj_c = project.to_string();
-    let known = match api::db(s.clone(), move |db| {
-        Ok(voice_settings::project_known(db, &proj_c))
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
+    let known = api::db(s.clone(), move |db| Ok(voice_settings::project_known(db, &proj_c)))
+        .await
+        .map_err(|e| VoiceMessageError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: None,
+            message: e.1,
+        })?;
     if !known {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "Unknown project",
-            Some("invalid_project"),
-        );
+        return Err(VoiceMessageError {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("invalid_project"),
+            message: "Unknown project".into(),
+        });
     }
-
-    let (Some(before), Some(after)) = (
-        parsed.get("before").and_then(Value::as_str),
-        parsed.get("after").and_then(Value::as_str),
-    ) else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "before and after must be text",
-            None,
-        );
-    };
-    if before.encode_utf16().count() > MAX_TEXT_CHARS
-        || after.encode_utf16().count() > MAX_TEXT_CHARS
-    {
-        return fail(StatusCode::BAD_REQUEST, "The text is too long", None);
-    }
-
     if !is_learnable_edit(before, after) {
-        return api::ok(json!({ "learned": [] })).into_response();
+        return Ok(vec![]);
     }
-
     let proj_c = project.to_string();
-    let known_words: Vec<String> = match api::db(s.clone(), move |db| {
+    let known_words: Vec<String> = api::db(s.clone(), move |db| {
         let cfg = voice_settings::read_config(db);
         let own = voice_settings::project_words(&cfg, &proj_c);
         let mut all = Vec::new();
@@ -1048,36 +1394,35 @@ pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response 
         Ok(all)
     })
     .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
+    .map_err(|e| VoiceMessageError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: None,
+        message: e.1,
+    })?;
 
     let prompt = format!(
         "Transcript as recognised (JSON string): {}\n\nTranscript as the user sent it (JSON string): {}",
         serde_json::to_string(before).unwrap_or_default(),
         serde_json::to_string(after).unwrap_or_default()
     );
-    let answer = match ask_claude_haiku(&s, LEARN_SYSTEM_PROMPT, &prompt, LEARN_TIMEOUT_MS).await {
+    let answer = match ask_claude_haiku(s, LEARN_SYSTEM_PROMPT, &prompt, LEARN_TIMEOUT_MS).await {
         Ok(text) => text,
-        Err(_) => return api::ok(json!({ "learned": [] })).into_response(),
+        Err(_) => return Ok(vec![]),
     };
     let Some(json_ans) = extract_json(&answer) else {
-        return api::ok(json!({ "learned": [] })).into_response();
+        return Ok(vec![]);
     };
     let pairs = valid_pairs(&json_ans, before, after, &known_words);
     if pairs.is_empty() {
-        return api::ok(json!({ "learned": [] })).into_response();
+        return Ok(vec![]);
     }
-
     let at = now_iso();
     let entries: Vec<Value> = pairs
         .into_iter()
         .map(|(from, word)| json!({ "word": word, "from": from, "at": at, "source": "edit" }))
         .collect();
-
     let proj_c = project.to_string();
-    let added = match api::db(s.clone(), move |db| {
+    api::db(s.clone(), move |db| {
         let mut cfg = voice_settings::read_config(db);
         let own = voice_settings::project_words(&cfg, &proj_c);
         let mut seen: HashSet<String> = own["words"]
@@ -1147,10 +1492,278 @@ pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response 
         Ok(added)
     })
     .await
+    .map_err(|e| VoiceMessageError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: None,
+        message: e.1,
+    })
+}
+
+pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Response {
+    let handler_started = Instant::now();
+
+    let enabled = match api::db(s.clone(), |db| {
+        Ok(voice_settings::read_config(db)["enabled"] == true)
+    })
+    .await
     {
         Ok(v) => v,
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
     };
+    if !enabled {
+        return fail(
+            StatusCode::CONFLICT,
+            "Voice messages are turned off",
+            Some("voice_messages_off"),
+        );
+    }
 
-    api::ok(json!({ "learned": added })).into_response()
+    if let Some(cl) = req
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if cl > MAX_VOICE_AUDIO_BYTES + 64 * 1024 {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "The recording is too large",
+                Some("too_long"),
+            );
+        }
+    }
+
+    let is_multipart = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+    if !is_multipart {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "audio must be a file",
+            Some("empty_audio"),
+        );
+    }
+
+    let Ok(mut multipart) = Multipart::from_request(req, &s).await else {
+        return fail(StatusCode::BAD_REQUEST, "Expected a multipart form", None);
+    };
+
+    let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut project: Option<String> = None;
+    let mut session_id: Option<String> = None;
+    let mut provider_id: Option<String> = None;
+    let mut typed: Option<String> = None;
+    let mut lang_opt: Option<String> = None;
+
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                let name = field.name().unwrap_or("").to_string();
+                let is_file = field.file_name().is_some();
+                if name == "audio" {
+                    if is_file {
+                        match field.bytes().await {
+                            Ok(b) => audio_bytes = Some(b.to_vec()),
+                            Err(_) => {
+                                return fail(
+                                    StatusCode::BAD_REQUEST,
+                                    "Expected a multipart form",
+                                    None,
+                                )
+                            }
+                        }
+                    } else {
+                        let _ = field.bytes().await;
+                    }
+                } else if let Ok(txt) = field.text().await {
+                    if !txt.is_empty() {
+                        match name.as_str() {
+                            "project" => project = Some(txt.chars().take(300).collect()),
+                            "sessionId" => session_id = Some(txt.chars().take(200).collect()),
+                            "providerId" => provider_id = Some(txt.chars().take(40).collect()),
+                            "typed" => typed = Some(txt.chars().take(MAX_TEXT_CHARS).collect()),
+                            "lang" => lang_opt = Some(txt.chars().take(8).collect()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "Expected a multipart form", None),
+        }
+    }
+
+    let receive_ms = handler_started.elapsed().as_millis() as u64;
+    let Some(audio) = audio_bytes else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "audio must be a file",
+            Some("empty_audio"),
+        );
+    };
+    if audio.len() > MAX_VOICE_AUDIO_BYTES {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "The recording is too large",
+            Some("too_long"),
+        );
+    }
+    let Some(project) = project else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "project is required",
+            Some("invalid_project"),
+        );
+    };
+    if !whisper_ready(&s.home) {
+        return fail(
+            StatusCode::CONFLICT,
+            "Whisper is not installed on this host",
+            Some("whisper_missing"),
+        );
+    }
+
+    match process_voice_message(
+        &s,
+        VoiceMessageInput {
+            audio,
+            project,
+            surface: "composer",
+            session_id,
+            provider_id,
+            typed,
+            lang: lang_opt,
+        },
+    )
+    .await
+    {
+        Ok(out) => {
+            let server_ms = handler_started.elapsed().as_millis() as u64;
+            let mut map = serde_json::Map::new();
+            map.insert("raw".into(), json!(out.raw));
+            map.insert("text".into(), json!(out.text));
+            map.insert("cleaned".into(), json!(out.cleaned));
+            if let Some(err) = out.cleanup_error {
+                map.insert("cleanupError".into(), json!(err));
+            }
+            if out.cleanup_skipped {
+                map.insert("cleanupSkipped".into(), json!(true));
+            }
+            map.insert("convertMs".into(), json!(out.convert_ms));
+            map.insert("transcribeMs".into(), json!(out.transcribe_ms));
+            map.insert("cleanupMs".into(), json!(out.cleanup_ms));
+            if !out.fixes.is_empty() {
+                map.insert("fixes".into(), json!(out.fixes));
+            }
+            if !out.learned.is_empty() {
+                map.insert("learned".into(), json!(out.learned));
+            }
+            map.insert("reviewBeforeSend".into(), json!(out.review_before_send));
+            map.insert("receiveMs".into(), json!(receive_ms));
+            map.insert("serverMs".into(), json!(server_ms));
+            api::ok(Value::Object(map)).into_response()
+        }
+        Err(err) => fail(err.status, err.message, err.code),
+    }
+}
+
+pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response {
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let enabled = match api::db(s.clone(), |db| {
+        Ok(voice_settings::read_config(db)["enabled"] == true)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
+    };
+    if !enabled {
+        return fail(
+            StatusCode::CONFLICT,
+            "Voice messages are turned off",
+            Some("voice_messages_off"),
+        );
+    }
+
+    let Some(project) = parsed.get("project").and_then(Value::as_str) else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Unknown project",
+            Some("invalid_project"),
+        );
+    };
+    let (Some(before), Some(after)) = (
+        parsed.get("before").and_then(Value::as_str),
+        parsed.get("after").and_then(Value::as_str),
+    ) else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "before and after must be text",
+            None,
+        );
+    };
+    if before.encode_utf16().count() > MAX_TEXT_CHARS
+        || after.encode_utf16().count() > MAX_TEXT_CHARS
+    {
+        return fail(StatusCode::BAD_REQUEST, "The text is too long", None);
+    }
+
+    match learn_from_edit(&s, project, before, after).await {
+        Ok(added) => api::ok(json!({ "learned": added })).into_response(),
+        Err(err) => fail(err.status, err.message, err.code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instructions_digest_and_cleanup_prompt_include_context_and_recent_messages() {
+        let md = "# Architecture\nUses `NimbusQueue` and `ZephyrGateway`.\n```\n# ignored fence\n`NotATerm`\n```\n## Routing\nCalls `handle_turn`.";
+        let digest = instructions_digest(md, CONTEXT_INSTRUCTIONS_CHARS);
+        assert!(digest.contains("Headings: Architecture; Routing"), "{digest}");
+        assert!(digest.contains("NimbusQueue") && digest.contains("ZephyrGateway") && digest.contains("handle_turn"), "{digest}");
+        assert!(!digest.contains("NotATerm") && !digest.contains("ignored fence"), "{digest}");
+
+        let user_voice = json!({
+            "role": "user",
+            "content": "[Voice message (0:12): /tmp/uploads/a.ogg]\n(Transcribed from voice — some words may be misheard.)\nCheck ZephyrGateway"
+        });
+        assert_eq!(context_line_of(&user_voice).as_deref(), Some("User: Check ZephyrGateway"));
+
+        let asst_msg = json!({
+            "role": "assistant",
+            "events": [
+                {"type": "text", "content": "Inspecting ZephyrGateway"},
+                {"type": "text", "content": "subagent ignored", "parentToolUseId": "t1"}
+            ]
+        });
+        assert_eq!(context_line_of(&asst_msg).as_deref(), Some("Assistant: Inspecting ZephyrGateway"));
+
+        let ctx = VoiceContext {
+            recent_messages: vec!["User: Check ZephyrGateway".into()],
+            typed: "prefix".into(),
+            instructions: digest,
+            memory: "Remember Hono".into(),
+            file_names: vec!["router.rs".into()],
+            words: vec!["Hono".into()],
+            project_names: vec!["ppm".into()],
+            notebook: "Note 1".into(),
+            corrections: vec![("hồ nô".into(), "Hono".into())],
+        };
+        let prompt = cleanup_prompt("fix hồ nô", &ctx);
+        assert!(prompt.contains("Vocabulary the user often says (JSON): [\"Hono\"]"), "{prompt}");
+        assert!(prompt.contains("Words this user's speech was misheard as before (heard -> meant) (JSON): [{\"heard\":\"hồ nô\",\"meant\":\"Hono\"}]"), "{prompt}");
+        assert!(prompt.contains("File names in the project (JSON): [\"router.rs\"]"), "{prompt}");
+        assert!(prompt.contains("The project's CLAUDE.md headings and terms (JSON):"), "{prompt}");
+        assert!(prompt.contains("The project's memory notes (JSON): \"Remember Hono\""), "{prompt}");
+        assert!(prompt.contains("Projects registered in PPM (JSON): [\"ppm\"]"), "{prompt}");
+        assert!(prompt.contains("The assistant's notebook (JSON): \"Note 1\""), "{prompt}");
+        assert!(prompt.contains("The last messages of the chat, oldest first (JSON): [\"User: Check ZephyrGateway\"]"), "{prompt}");
+        assert!(prompt.contains("Text the user already typed into this same message (JSON): \"prefix\""), "{prompt}");
+        assert!(prompt.contains("Transcript to clean (JSON): \"fix hồ nô\""), "{prompt}");
+    }
 }

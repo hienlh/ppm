@@ -18,6 +18,7 @@ pub mod commands;
 pub mod connect;
 pub mod deciding_input;
 pub mod card_followups;
+pub mod cards_desk;
 pub mod followup_format;
 pub mod inbound;
 pub mod markdown;
@@ -36,6 +37,7 @@ pub mod typed_answers;
 pub mod voice;
 pub mod voice_card;
 pub mod voice_live;
+pub mod watch_relay;
 
 use crate::{
     api::{self, Failure, Reply},

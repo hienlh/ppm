@@ -12,18 +12,20 @@ use super::{
     voice_card::VoiceError,
 };
 use crate::{assistant::telegram::ports::BoxFut, notifications, Server};
-use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::LazyLock,
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(test)]
+use std::time::Instant;
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex};
 
 pub const VOICE_MAX_SECONDS: f64 = 120.0;
 /// A recorder stops a little after its limit; a few seconds over it is the same recording.
+#[cfg(test)]
 const DURATION_SLACK_SEC: f64 = 5.0;
 /// 16 kHz mono 16-bit is 32 KB/s, so a two-minute WAV is under 4 MB; this leaves room for other formats.
 pub const MAX_VOICE_AUDIO_BYTES: usize = 25 * 1024 * 1024;
@@ -31,12 +33,18 @@ pub const MAX_VOICE_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 /// length and is refused as too long rather than silently cut to two minutes.
 const DECODE_LIMIT_SEC: f64 = VOICE_MAX_SECONDS + 10.0;
 const CONVERT_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
 const WHISPER_TIMEOUT: Duration = Duration::from_secs(180);
 /// Longest vocabulary hint passed on: whisper keeps at most half its text context for it anyway.
+#[cfg(test)]
 const MAX_PROMPT_CHARS: usize = 1_000;
+#[cfg(test)]
 const PROMPT_MAX_CHARS: usize = 600;
+#[cfg(test)]
 const PROMPT_MAX_TOKENS: usize = 200;
+#[cfg(test)]
 const FADE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+#[cfg(test)]
 const ASSISTANT_PROJECT: &str = "__assistant__";
 
 /// The model files PPM installs, best last-resort first as the catalog lists them (`whisper-catalog.ts`).
@@ -135,6 +143,7 @@ pub fn parse_whisper_text(stdout: &str) -> String {
 
 /// `--prompt` is passed as its own argv element, so nothing in it can reach a shell. `carry_prompt` adds
 /// `--carry-initial-prompt`, so a two-minute message keeps its word list past the first half minute.
+#[cfg(test)]
 pub fn whisper_args(wav: &Path, model: &Path, vad_model: &Path, language: &str, prompt: &str, carry_prompt: bool, cpus: usize) -> Vec<String> {
     let hint: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_PROMPT_CHARS).collect();
     let mut a: Vec<String> = ["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-l", language, "-t", &thread_count(cpus).to_string(), "-nt", "-np", "--vad", "--vad-model", &vad_model.to_string_lossy()]
@@ -150,6 +159,7 @@ pub fn whisper_args(wav: &Path, model: &Path, vad_model: &Path, language: &str, 
     a
 }
 
+#[cfg(test)]
 fn estimate_tokens(word: &str) -> usize {
     let (ascii, other) = word.chars().fold((0usize, 0usize), |(a, o), c| if (c as u32) < 128 { (a + 1, o) } else { (a, o + 1) });
     ascii.div_ceil(3) + other * 2 + 1
@@ -157,6 +167,7 @@ fn estimate_tokens(word: &str) -> usize {
 
 /// The words in order, each once (compared without case), cut at a whole word within the characters and tokens Whisper's
 /// prompt can hold (`whisperPromptWords`).
+#[cfg(test)]
 pub fn prompt_words(words: &[String]) -> Vec<String> {
     let (mut seen, mut kept) = (std::collections::HashSet::new(), vec![]);
     let (mut length, mut tokens) = (0usize, 0usize);
@@ -196,12 +207,15 @@ pub fn looks_like_prompt_echo(transcript: &str, prompt: &[String]) -> bool {
 
 // ---- the word lists --------------------------------------------------------------------------------------------------
 
+#[cfg(test)]
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
+#[cfg(test)]
 fn is_self_taught(l: &Value) -> bool {
     matches!(l["source"].as_str(), Some("cleanup" | "chat"))
 }
+#[cfg(test)]
 fn is_faded(l: &Value, now_ms: i64) -> bool {
     if !is_self_taught(l) {
         return false;
@@ -209,13 +223,16 @@ fn is_faded(l: &Value, now_ms: i64) -> bool {
     let last = l["lastUsedAt"].as_str().unwrap_or_else(|| text(&l["at"]));
     last.parse::<jiff::Timestamp>().is_ok_and(|t| now_ms - t.as_millisecond() > FADE_MS)
 }
+#[cfg(test)]
 fn by_use(a: &Value, b: &Value) -> std::cmp::Ordering {
     let hits = |v: &Value| v["hits"].as_i64().unwrap_or(1);
     hits(b).cmp(&hits(a)).then_with(|| text(&b["at"]).cmp(text(&a["at"])))
 }
+#[cfg(test)]
 fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
+#[cfg(test)]
 fn dedupe(words: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     words.into_iter().filter(|w| seen.insert(w.to_lowercase())).collect()
@@ -225,6 +242,7 @@ fn dedupe(words: Vec<String>) -> Vec<String> {
 /// not phrases; what PPM taught itself only while self-learning is on), the user's global words, and — for the Assistant,
 /// which is spoken to about every project — what each project learned. Words picked up from a project's own text are not
 /// read here.
+#[cfg(test)]
 pub fn whisper_words(config: &Value, project: &str, now_ms: i64) -> Vec<String> {
     let self_learning = config["enabled"] == true && config["self_learning"] == true;
     let own = if project != "__proto__" { config["projects"].get(project).cloned().unwrap_or(Value::Null) } else { Value::Null };
@@ -328,6 +346,9 @@ impl Speech {
         let result = async {
             std::fs::write(&input, audio).map_err(|e| err("unreadable_audio", e.to_string()))?;
             let run = run(&ffmpeg, &ffmpeg_args(&input, &output), CONVERT_TIMEOUT).await.map_err(|e| err("ffmpeg_missing", format!("Could not start ffmpeg: {e}")))?;
+            if run.timed_out {
+                return Err(err("unreadable_audio", "ffmpeg took too long to read this audio"));
+            }
             if run.code != Some(0) {
                 let detail = run.stderr.trim().lines().last().map(str::to_owned).unwrap_or_else(|| format!("exit {}", run.code.map_or("?".into(), |c| c.to_string())));
                 return Err(err("unreadable_audio", format!("ffmpeg could not read this audio: {detail}")));
@@ -346,6 +367,7 @@ impl Speech {
 
     /// Whether this `whisper-cli` knows `--carry-initial-prompt`: an older build rejects an unknown flag and every
     /// transcription would fail. Asked from its own `--help`.
+    #[cfg(test)]
     async fn supports_carry_prompt(binary: &Path) -> bool {
         match run(binary, &["--help".into()], Duration::from_secs(3)).await {
             Ok(r) => r.stdout.contains("--carry-initial-prompt") || r.stderr.contains("--carry-initial-prompt"),
@@ -355,6 +377,7 @@ impl Speech {
 
     /// One `whisper-cli` run over a temp WAV, under the lock. Errors when Whisper is not installed, the run fails or it
     /// outruns the timeout.
+    #[cfg(test)]
     pub async fn transcribe(&self, wav: &[u8], language: &str, prompt: &str) -> Result<(String, u64), String> {
         let _held = WHISPER_LOCK.lock().await;
         let (Some(binary), Some(model)) = (self.binary(), self.model()) else { return Err("Whisper is not installed on this host".into()) };
@@ -380,6 +403,7 @@ impl Speech {
     }
 
     /// A voice message from audio to text (`processVoiceMessage`, the hints path). `words` are the project's hint words.
+    #[cfg(test)]
     pub async fn process(&self, audio: &[u8], words: &[String], lang: &str) -> Result<ProcessResult, VoiceError> {
         if audio.is_empty() {
             return Err(err("empty_audio", "The recording is empty"));
@@ -411,6 +435,7 @@ impl Speech {
 
 struct Run {
     code: Option<i32>,
+    #[cfg(test)]
     stdout: String,
     stderr: String,
     timed_out: bool,
@@ -428,8 +453,20 @@ async fn run(program: &Path, args: &[String], limit: Duration) -> std::io::Resul
         (o, e, status)
     };
     match tokio::time::timeout(limit, read).await {
-        Ok((stdout, stderr, status)) => Ok(Run { code: status?.code(), stdout, stderr, timed_out: false }),
-        Err(_) => Ok(Run { code: None, stdout: String::new(), stderr: String::new(), timed_out: true }),
+        Ok((_stdout, stderr, status)) => Ok(Run {
+            code: status?.code(),
+            #[cfg(test)]
+            stdout: _stdout,
+            stderr,
+            timed_out: false,
+        }),
+        Err(_) => Ok(Run {
+            code: None,
+            #[cfg(test)]
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+        }),
     }
 }
 
@@ -447,10 +484,6 @@ impl LiveVoice {
     }
     fn config(&self) -> Value {
         crate::storage::open_known(&self.s.home, Some(self.s.db_id)).ok().and_then(|db| notifications::read(&db, "voice_message")).unwrap_or(Value::Null)
-    }
-    fn project_known(&self, project: &str) -> bool {
-        project == ASSISTANT_PROJECT
-            || crate::storage::open_known(&self.s.home, Some(self.s.db_id)).ok().and_then(|db| db.query_row("SELECT 1 FROM projects WHERE name=?", [project], |_| Ok(())).optional().ok().flatten()).is_some()
     }
 }
 
@@ -471,19 +504,74 @@ impl VoiceDeps for LiveVoice {
         self.config()["review_before_send"] != false
     }
     fn process(&self, input: ProcessInput) -> BoxFut<Result<ProcessResult, VoiceError>> {
-        let (speech, config) = (self.speech.clone(), self.config());
-        if !self.project_known(&input.project) {
-            let message = format!("No project named \"{}\"", input.project);
-            return Box::pin(async move { Err(err("invalid_project", message)) });
-        }
+        let s = self.s.clone();
         Box::pin(async move {
-            let words = whisper_words(&config, &input.project, jiff::Timestamp::now().as_millisecond());
-            speech.process(&input.audio, &words, "vi").await
+            let out = crate::speech::voice::process_voice_message(
+                &s,
+                crate::speech::voice::VoiceMessageInput {
+                    audio: input.audio,
+                    project: input.project,
+                    surface: "telegram",
+                    session_id: input.session_id,
+                    provider_id: input.provider_id,
+                    typed: None,
+                    lang: None,
+                },
+            )
+            .await
+            .map_err(|e| VoiceError {
+                code: e.code.map(str::to_owned),
+                message: e.message,
+            })?;
+            let fixes = out
+                .fixes
+                .iter()
+                .filter_map(|f| {
+                    Some(super::voice_card::Fix {
+                        from: f["from"].as_str()?.to_owned(),
+                        to: f["to"].as_str()?.to_owned(),
+                    })
+                })
+                .collect();
+            let learned = out
+                .learned
+                .iter()
+                .filter_map(|l| {
+                    Some(super::voice_card::Learned {
+                        word: l["word"].as_str()?.to_owned(),
+                        from: l["from"].as_str().unwrap_or("").to_owned(),
+                    })
+                })
+                .collect();
+            Ok(ProcessResult {
+                raw: out.raw,
+                text: out.text,
+                cleaned: out.cleaned,
+                cleanup_error: out.cleanup_error,
+                cleanup_skipped: out.cleanup_skipped,
+                transcribe_ms: out.transcribe_ms,
+                cleanup_ms: out.cleanup_ms,
+                fixes,
+                learned,
+            })
         })
     }
-    fn learn(&self, _: &str, _: &str, _: &str) -> BoxFut<Result<Vec<super::voice_card::Learned>, String>> {
-        // Learning asks a model once, after the message went; a build with none teaches nothing, which is not an error.
-        Box::pin(async { Ok(vec![]) })
+    fn learn(&self, project: &str, before: &str, after: &str) -> BoxFut<Result<Vec<super::voice_card::Learned>, String>> {
+        let (s, project, before, after) = (self.s.clone(), project.to_owned(), before.to_owned(), after.to_owned());
+        Box::pin(async move {
+            let added = crate::speech::voice::learn_from_edit(&s, &project, &before, &after)
+                .await
+                .map_err(|e| e.message)?;
+            Ok(added
+                .iter()
+                .filter_map(|l| {
+                    Some(super::voice_card::Learned {
+                        word: l["word"].as_str()?.to_owned(),
+                        from: l["from"].as_str().unwrap_or("").to_owned(),
+                    })
+                })
+                .collect())
+        })
     }
     fn uploads_dir(&self) -> PathBuf {
         self.s.home.join("uploads")

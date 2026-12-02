@@ -3,6 +3,7 @@
 //! There is no `/restart`: restarting PPM is a change, and a change goes through an approval card.
 //! Commands only reach here from a chat that passed the access checks.
 use super::{
+    approval_cards::Relayed,
     backend::Backend,
     ports,
     redact::redact_for_telegram,
@@ -98,6 +99,10 @@ pub struct Ctx<'a> {
     pub switch_code: &'a (dyn Fn(&str) -> String + Sync),
     /// A button code that turns "quiet while at PPM" on or off when pressed.
     pub quiet_code: &'a (dyn Fn(bool) -> String + Sync),
+    /// Shows a waiting chat's approval or question card right after `/status`.
+    pub relay_card: &'a (dyn Fn(Relayed) + Sync),
+    /// Sends the pinned card desk again at the bottom of the chat; returns a note if it is off.
+    pub cards: Option<&'a (dyn Fn() -> Option<String> + Sync)>,
 }
 
 /// What "quiet while at PPM" is, said the same way by `/quiet` and its button.
@@ -116,11 +121,25 @@ pub async fn run_command(cmd: &Parsed, ctx: &Ctx<'_>, backend: &dyn Backend) {
         "start" | "help" => reply(help_text(&backend.assistant_name(), backend.org_enabled())),
         "new" => new_session(&cmd.args, ctx, backend).await,
         "sessions" => list_sessions(ctx, backend),
-        "status" => reply(backend.status_html().await),
-        // Gap: the task deck, team deck and card desk are not in Rust yet; these are the bridge's own fallbacks.
+        "status" => {
+            let status = backend.status_reply().await;
+            reply(status.html);
+            for mut card in status.cards {
+                card.asked_on_phone = true;
+                (ctx.relay_card)(card);
+            }
+        }
+        // Gap: the task deck and team deck are not in Rust yet; these are the bridge's own fallbacks.
         "tasks" => reply("Tasks are not available here.".into()),
         "team" => reply("The team view is not available here.".into()),
-        "cards" => reply("The card list is not available here.".into()),
+        "cards" => match ctx.cards {
+            Some(cards) => {
+                if let Some(said) = cards() {
+                    reply(said);
+                }
+            }
+            None => reply("The card list is not available here.".into()),
+        },
         "stop" => stop_turn(ctx, backend),
         "quiet" => quiet(&cmd.args, ctx, backend),
         other => reply(format!("Unknown command /{}. Send /help for the list.", escape_html(other))),

@@ -19,6 +19,9 @@ use super::{
     approval_format::*,
     buttons::Codes,
     card_format::{js_space, prefix, visible_length},
+    cards_desk::{CardsDesk, DeskEntry},
+    deciding_input::deciding_input,
+    followup_format::{place_link, OPEN_IN_PPM},
     inbound::Action,
     ports::ChatControl,
     question_wizard::{self as wiz, Press, Selection, WizardState, EARLIER_STEP},
@@ -60,12 +63,19 @@ pub struct Deps {
     pub zone: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     /// Whether the Assistant's quiet hours are on now.
     pub in_quiet: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether the user is at PPM, so a card goes out without a sound unless asked on the phone.
+    pub silent: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// The pinned card desk, where every card shown here is listed while it waits.
+    pub desk: Option<Arc<CardsDesk>>,
+    /// Link that opens the card's chat in PPM (`(project, provider, session_id)`).
+    pub chat_link: Option<Arc<dyn Fn(&str, Option<&str>, &str) -> Option<String> + Send + Sync>>,
 }
 
 /// A card of a chat other than the Assistant's own.
 pub struct Relayed {
     pub target_session_id: String,
     pub target_project: String,
+    pub target_provider: Option<String>,
     pub target_title: String,
     pub card: Value,
     /// A manager chat's card on a project whose Telegram detail is "title": only this title is shown, and only Deny is
@@ -75,6 +85,8 @@ pub struct Relayed {
     pub on_sent: Option<Arc<dyn Fn(i64) + Send + Sync>>,
     /// A project's manager chat: its turn is stopped on this card, so the headline says so.
     pub manager: bool,
+    /// Never silent: the user asked for it on the phone (`/status`).
+    pub asked_on_phone: bool,
 }
 
 struct How {
@@ -82,6 +94,38 @@ struct How {
     question_headline: String,
     title_only: Option<String>,
     on_sent: Option<Arc<dyn Fn(i64) + Send + Sync>>,
+    asked_on_phone: bool,
+    project: Option<String>,
+    provider: Option<String>,
+    chat_title: Option<String>,
+}
+
+/// The card's place on the pinned card desk.
+pub fn desk_key(request_id: &str) -> String {
+    format!("card:{request_id}")
+}
+
+fn desk_title(card: &Value, title_only: Option<&str>, chat_title: Option<&str>) -> String {
+    if let Some(t) = title_only {
+        return t.to_owned();
+    }
+    let what = if super::super::card_store::truthy(&card["isQuestion"]) {
+        let q0 = card["questions"].as_array().and_then(|a| a.first());
+        q0.and_then(|q| q["header"].as_str().filter(|s| !s.trim().is_empty()).or_else(|| q["question"].as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("A question")
+            .to_owned()
+    } else {
+        deciding_input(card).title
+    };
+    let chat = chat_title
+        .map(|c| c.split(js_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+        .filter(|c| !c.is_empty());
+    match chat {
+        Some(c) => format!("{c}: {what}"),
+        None => what,
+    }
 }
 
 struct Shown {
@@ -106,13 +150,27 @@ struct Shown {
     end_line: Option<String>,
     /// Its questions are shown whole with buttons, so words typed to it may answer them.
     takes_words: bool,
+    /// Inline link line appended to wizard steps when PPM has no public https button URL.
+    inline_link: String,
+    /// Public https URL button row appended to every step/view when available.
+    link_row: Option<Value>,
 }
 
 impl Shown {
     /// Its text and buttons as they stand now.
     fn view(&self) -> (String, Vec<Value>) {
         match &self.wizard {
-            Some(w) => (wiz::step_html(&self.questions, w.step, &self.selection, &self.headline), wiz::step_rows(&self.questions, w.step, &self.selection, &w.codes)),
+            Some(w) => {
+                let mut html = wiz::step_html(&self.questions, w.step, &self.selection, &self.headline);
+                if !self.inline_link.is_empty() {
+                    html.push_str(&self.inline_link);
+                }
+                let mut rows = wiz::step_rows(&self.questions, w.step, &self.selection, &w.codes);
+                if let Some(lr) = &self.link_row {
+                    rows.push(lr.clone());
+                }
+                (html, rows)
+            }
             None => (self.html.clone(), self.rows.clone()),
         }
     }
@@ -163,7 +221,21 @@ impl ApprovalCards {
     }
 
     /// The cards of one running bridge: the chat engine from the installed ports, the name, zone and quiet hours from `backend`.
+    #[cfg(test)]
     pub fn for_backend(queue: SendQueue, codes: Arc<Codes<Action>>, state: Store, backend: Arc<dyn super::backend::Backend>, now: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        Self::for_backend_with(queue, codes, state, backend, now, None, None, None)
+    }
+
+    pub fn for_backend_with(
+        queue: SendQueue,
+        codes: Arc<Codes<Action>>,
+        state: Store,
+        backend: Arc<dyn super::backend::Backend>,
+        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+        silent: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        desk: Option<Arc<CardsDesk>>,
+        chat_link: Option<Arc<dyn Fn(&str, Option<&str>, &str) -> Option<String> + Send + Sync>>,
+    ) -> Self {
         let (name, zone, quiet) = (backend.clone(), backend.clone(), backend);
         Self::new(Deps {
             queue,
@@ -174,13 +246,30 @@ impl ApprovalCards {
             name: Arc::new(move || name.assistant_name()),
             zone: Arc::new(move || zone.assistant_zone()),
             in_quiet: Arc::new(move || quiet.in_quiet_hours()),
+            silent,
+            desk,
+            chat_link,
         })
     }
 
     /// A card of the Assistant's own session.
     pub fn shown(&self, chat: &str, session_id: &str, card: &Value) {
         let name = (self.0.deps.name)();
-        self.show(chat, session_id, card, How { approval_headline: format!("{name} wants to"), question_headline: format!("{name} asks"), title_only: None, on_sent: None });
+        self.show(
+            chat,
+            session_id,
+            card,
+            How {
+                approval_headline: format!("{name} wants to"),
+                question_headline: format!("{name} asks"),
+                title_only: None,
+                on_sent: None,
+                asked_on_phone: false,
+                project: None,
+                provider: None,
+                chat_title: None,
+            },
+        );
     }
 
     /// Another chat's card, shown here because the user asked to hear about that chat (a watch). Same rules, same buttons;
@@ -192,7 +281,21 @@ impl ApprovalCards {
         } else {
             (format!("Chat {place} needs your decision"), format!("Chat {place} asks"))
         };
-        self.show(chat, &r.target_session_id, &r.card, How { approval_headline, question_headline, title_only: r.title_only, on_sent: r.on_sent });
+        self.show(
+            chat,
+            &r.target_session_id,
+            &r.card,
+            How {
+                approval_headline,
+                question_headline,
+                title_only: r.title_only,
+                on_sent: r.on_sent,
+                asked_on_phone: r.asked_on_phone,
+                project: Some(r.target_project),
+                provider: r.target_provider,
+                chat_title: Some(r.target_title),
+            },
+        );
     }
 
     /// Whether this chat already shows (or is about to show) that card.
@@ -228,6 +331,8 @@ impl ApprovalCards {
             done: false,
             end_line: None,
             takes_words: false,
+            inline_link: String::new(),
+            link_row: None,
         };
         if let Some(title) = &how.title_only {
             // The project keeps its details off the phone: the title, and nothing that acts on the rest.
@@ -296,17 +401,47 @@ impl ApprovalCards {
         if let Some(at) = card["expiresAt"].as_i64().filter(|a| *a != 0) {
             shown.html += &format!("\n\n{}", expiry_line(at, (inner.deps.now)(), (inner.deps.zone)().as_deref()));
         }
+        let mut fallback_html = None;
+        if let Some(ref link_fn) = inner.deps.chat_link {
+            let link_project = how.project.as_deref().unwrap_or(crate::assistant::sessions::PROJECT);
+            if let Some(url) = link_fn(link_project, how.provider.as_deref(), session_id).filter(|u| !u.is_empty()) {
+                let placed = place_link(&url, OPEN_IN_PPM);
+                if let Some(inline) = placed.inline {
+                    let suffix = format!("\n\n{inline}");
+                    shown.html.push_str(&suffix);
+                    shown.inline_link = suffix;
+                } else if let Some((text, addr)) = placed.button {
+                    let row = json!([{"text": text, "url": addr}]);
+                    shown.rows.push(row.clone());
+                    shown.link_row = Some(row);
+                    fallback_html = Some(format!("{}\n\n{}: {}", shown.view().0, escape_html(&text), escape_html(&addr)));
+                }
+            }
+        }
+        let d_title = desk_title(card, how.title_only.as_deref(), how.chat_title.as_deref());
+        let d_answers: Vec<String> = if is_question && questions.len() == 1 && how.title_only.is_none() {
+            q::options(&questions[0]).iter().map(|o| q::label(o).to_owned()).collect()
+        } else {
+            vec![]
+        };
+        let d_project = how.project.clone();
         let (first_html, first_rows) = shown.view();
         let card: Card = Arc::new(Mutex::new(shown));
         inner.cards.lock().unwrap().insert(key.clone(), card.clone());
 
         let mut opts = SendTaskOptions::new("approval card");
-        let (me, c, chat_s, on_sent) = (self.clone(), card.clone(), chat.to_owned(), how.on_sent.clone());
+        if let Some(ref silent) = inner.deps.silent {
+            let s_fn = silent.clone();
+            let asked = how.asked_on_phone;
+            opts.silent = Some(Arc::new(move || !asked && s_fn()));
+        }
+        let (me, c, chat_s, on_sent, req_s, group_sent, key_sent) =
+            (self.clone(), card.clone(), chat.to_owned(), how.on_sent.clone(), request_id.clone(), group.clone(), key.clone());
         opts.on_sent = Some(Arc::new(move |message_id, _silent| {
-            let (done, moved) = {
+            let (done, moved, is_q) = {
                 let mut s = c.lock().unwrap();
                 s.message_id = Some(message_id);
-                (s.done, s.wizard.is_some() && (s.wizard.as_ref().is_some_and(|w| w.step > 0) || !s.selection.is_empty()))
+                (s.done, s.wizard.is_some() && (s.wizard.as_ref().is_some_and(|w| w.step > 0) || !s.selection.is_empty()), s.is_question)
             };
             if let Some(f) = &on_sent {
                 f(message_id);
@@ -315,18 +450,45 @@ impl ApprovalCards {
                 me.finish(&c);
             } else {
                 me.0.deps.state.add(&chat_s, Kind::Cards, message_id);
+                if let Some(desk) = &me.0.deps.desk {
+                    let (me_w, c_w, k_w) = (me.clone(), c.clone(), key_sent.clone());
+                    let c_v = c.clone();
+                    desk.put(
+                        &chat_s,
+                        DeskEntry {
+                            key: desk_key(&req_s),
+                            icon: if is_q { "❓" } else { "🔐" }.into(),
+                            project: d_project.clone(),
+                            title: d_title.clone(),
+                            since: (me.0.deps.now)(),
+                            urgent: false,
+                            message_id: Some(message_id),
+                            still_waiting: Arc::new(move || {
+                                !c_w.lock().unwrap().done
+                                    && me_w.0.cards.lock().unwrap().get(&k_w).is_some_and(|x| Arc::ptr_eq(x, &c_w))
+                            }),
+                            view: Arc::new(move || Some(c_v.lock().unwrap().view())),
+                            groups: vec![group_sent.clone()],
+                            answers: d_answers.clone(),
+                        },
+                    );
+                }
                 // Pressed on before Telegram said the message was there: it still shows the first step.
                 if moved {
                     me.redraw(&c);
                 }
             }
         }));
-        let (me, group_s, key_s) = (self.clone(), group.clone(), key.clone());
+        let (me, group_s, key_s, chat_drop, req_drop) = (self.clone(), group.clone(), key.clone(), chat.to_owned(), request_id);
         opts.on_dropped = Some(Arc::new(move |_| {
             me.0.cards.lock().unwrap().remove(&key_s);
             me.0.deps.codes.drop_group(&group_s);
+            if let Some(desk) = &me.0.deps.desk {
+                desk.remove(&chat_drop, &desk_key(&req_drop));
+            }
         }));
-        inner.deps.queue.enqueue(chat, send_message_task(&inner.deps.queue, chat, Message { html: first_html, markup: Some(markup(&first_rows)), fallback_html: None, reply_to: None }, opts));
+        let sent_markup = (!first_rows.is_empty()).then(|| markup(&first_rows));
+        inner.deps.queue.enqueue(chat, send_message_task(&inner.deps.queue, chat, Message { html: first_html, markup: sent_markup, fallback_html, reply_to: None }, opts));
     }
 
     /// A card left (answered anywhere, or its turn moved on): its buttons go and it says why.
@@ -372,6 +534,8 @@ impl ApprovalCards {
     }
 
     /// The chat's next message is meant for something else now: it stops waiting for a typed answer.
+    // wired by Telegram /tasks task-message about/ask (TS assistant-telegram.service.ts:270), tracked as ppm/14
+    #[allow(dead_code)]
     pub fn stop_typed(&self, chat: &str) {
         self.0.armed.end(chat, WaitEnded::Elsewhere);
     }
@@ -633,6 +797,9 @@ impl ApprovalCards {
             (s.chat_id.clone(), s.message_id, s.group.clone())
         };
         let Some(message_id) = message_id else { return };
+        if let Some(desk) = &self.0.deps.desk {
+            desk.changed(&chat, false, false);
+        }
         let attempts = Arc::new(Mutex::new(0u32));
         let (c, me) = (card.clone(), self.clone());
         let chat_run = chat.clone();
@@ -690,6 +857,9 @@ impl ApprovalCards {
         };
         let key = key_of(&chat, &request);
         self.0.armed.end_card(&key, WaitEnded::Ended);
+        if let Some(desk) = &self.0.deps.desk {
+            desk.remove(&chat, &desk_key(&request));
+        }
         let Some(message_id) = message_id else { return };
         self.0.cards.lock().unwrap().remove(&key);
         let (attempts, state, chat_run) = (Arc::new(Mutex::new(0u32)), self.0.deps.state.clone(), chat.clone());
@@ -830,6 +1000,9 @@ mod tests {
                 let quiet = quiet.clone();
                 move || *quiet.lock().unwrap()
             }),
+            silent: None,
+            desk: None,
+            chat_link: None,
         });
         Rig { fake, queue, cards, codes, control, now, quiet, engine }
     }
@@ -957,11 +1130,13 @@ mod tests {
         r.cards.relayed("5", Relayed {
             target_session_id: "t1".into(),
             target_project: "ppm".into(),
+            target_provider: None,
             target_title: "Release  chat".into(),
             card: bash("r1", "rm -rf /"),
             title_only: Some("Deploy to production".into()),
             on_sent: Some(Arc::new(move |id| *log.lock().unwrap() = Some(id))),
             manager: true,
+            asked_on_phone: false,
         });
         r.settle().await;
         assert_eq!(r.fake.texts(), ["🔐 <b>Manager chat “Release chat” in ppm is stopped, waiting for your decision</b>\n<b>Deploy to production</b>"]);

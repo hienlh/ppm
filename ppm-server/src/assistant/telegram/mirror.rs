@@ -6,6 +6,7 @@
 use super::{
     approval_cards::ApprovalCards,
     backend::Backend,
+    cards_desk::CardsDesk,
     client::strip_html,
     ports::{ChatControl, Lifecycle, Outcome as TurnOutcome},
     redact::redact_for_telegram,
@@ -36,6 +37,8 @@ struct Inner {
     turns: Mutex<HashMap<(String, String), Renderer>>,
     /// The approval and question cards; none until the bridge hands them over.
     approvals: Mutex<Option<ApprovalCards>>,
+    /// The pinned card desk; database approval notices leave it when their approval resolves.
+    desk: Mutex<Option<Arc<CardsDesk>>>,
 }
 
 impl Mirror {
@@ -46,12 +49,27 @@ impl Mirror {
         store: Store,
         now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
-        Self(Arc::new(Inner { backend, control, queue, store, now_ms, chats: Mutex::default(), turns: Mutex::default(), approvals: Mutex::default() }))
+        Self(Arc::new(Inner {
+            backend,
+            control,
+            queue,
+            store,
+            now_ms,
+            chats: Mutex::default(),
+            turns: Mutex::default(),
+            approvals: Mutex::default(),
+            desk: Mutex::default(),
+        }))
     }
 
     /// The cards the session's approvals and questions are shown on.
     pub fn set_approvals(&self, cards: ApprovalCards) {
         *self.0.approvals.lock().unwrap() = Some(cards);
+    }
+
+    /// The pinned card desk, so database notices (`db:<requestId>`) leave when their approval resolves.
+    pub fn set_desk(&self, desk: Arc<CardsDesk>) {
+        *self.0.desk.lock().unwrap() = Some(desk);
     }
 
     /// Reads the bus until it closes or the task is aborted.
@@ -177,6 +195,9 @@ impl Mirror {
                 }
             }
             Lifecycle::ApprovalResolved { request_id, approved, reason, by, answers, .. } => {
+                if let Some(desk) = inner.desk.lock().unwrap().clone() {
+                    desk.remove_everywhere(&format!("db:{request_id}"));
+                }
                 if let Some(cards) = inner.approvals.lock().unwrap().clone() {
                     cards.resolved(&request_id, approved, &reason, by.as_deref(), answers.as_ref());
                 }
