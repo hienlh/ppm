@@ -257,8 +257,9 @@ describe("a file HEAD does not have", () => {
     writeFileSync(join(repo, ".gitignore"), ".env\n");
     git(repo, "add", ".gitignore");
     git(repo, "commit", "-qm", "ignore .env");
-    // Its timestamps are what say it was there first, so they must fall before the command.
-    await Bun.sleep(10);
+    // Its timestamps are what say it was there first, so they must fall before the command: on
+    // Linux files are stamped from a coarse clock (a 10 ms tick on HZ=100), so leave more than a tick.
+    await Bun.sleep(25);
   });
 
   test("is not taken for one the command created when a .gitignore rewrite un-ignores it", async () => {

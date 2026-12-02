@@ -66,5 +66,5 @@ export const UNCOVERED_CATEGORIES: readonly UncoveredCategory[] = [
   { category: "remote-access", reason: "Use `public_link_set` and `port_forward_*`; the rest needs a sign-in only the user can do." },
   { category: "schedules", reason: "Use the schedule tools (`schedules_list`, `schedule_save`, …)." },
   { category: "shortcuts", reason: "Key bindings are edited in Settings → Keyboard Shortcuts." },
-  { category: "web-browser", reason: "Turning it on starts a Chrome on this host, and its switches decide what that Chrome may reach (this machine, the network, a public link) and whether AI chats may drive it: the user changes them in Settings → Web Browser." },
+  { category: "web-browser", reason: "Turning it on starts a Chrome on this host, and its switches decide what that Chrome may open (this machine, the local network), whether it may be used through a public link, and whether AI chats may drive it: the user changes them in Settings → Web Browser." },
 ];
