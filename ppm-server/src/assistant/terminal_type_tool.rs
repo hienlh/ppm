@@ -101,6 +101,9 @@ fn start_folder(cwd: &Value, project: &Listed) -> Result<(Listed, PathBuf), Stri
     let Some(real_root) = canonical_path(&resolved_root).map(strip_verbatim) else {
         return Err(format!("There is no folder at {}.", project.path));
     };
+    let Some(real_root_str) = real_root.to_str() else {
+        return Err("`cwd` is not a valid folder path.".into());
+    };
     let Some(real_dir) = canonical_path(&resolved_dir).map(strip_verbatim) else {
         return Err(format!(
             "`cwd` must be a folder inside project \"{}\" ({}); {} is not.",
@@ -109,18 +112,21 @@ fn start_folder(cwd: &Value, project: &Listed) -> Result<(Listed, PathBuf), Stri
             dir.display()
         ));
     };
+    let Some(real_dir_str) = real_dir.to_str() else {
+        return Err("`cwd` is not a valid folder path.".into());
+    };
     if !inside_dir(&real_dir, &real_root) {
         return Err(format!(
             "`cwd` must be a folder inside project \"{}\" ({}); {} is not.",
             project.name,
             project.path,
-            real_dir.display()
+            real_dir_str
         ));
     }
     Ok((
         Listed {
             name: project.name.clone(),
-            path: real_root.to_string_lossy().into_owned(),
+            path: real_root_str.to_owned(),
         },
         real_dir,
     ))
@@ -179,7 +185,6 @@ pub(crate) async fn call(
     };
     let run_args = json!({
         "command": args["command"],
-        "cwd": dir.to_string_lossy(),
     });
     run_with_options(
         s,
@@ -191,6 +196,7 @@ pub(crate) async fn call(
             max_chars: TERMINAL_TYPE_MAX_CHARS,
             dock_current: true,
             read_hint: ReadHint::AssistantUi,
+            cwd_override: Some(dir),
         },
     )
     .await
@@ -435,6 +441,67 @@ mod tests {
             "expected downstream device-delivery refusal after passing validation, got `{sub_text}`"
         );
         assert!(server.terminals.list().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn utf8_alias_to_non_utf8_directory_is_rejected_without_redirected_terminal() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-home");
+        let app = dir.path().join("api");
+        let raw_target = app.join(OsString::from_vec(b"bad\xffdir".to_vec()));
+        let lossy_decoy = app.join("bad\u{fffd}dir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&raw_target).unwrap();
+        std::fs::create_dir_all(&lossy_decoy).unwrap();
+        std::os::unix::fs::symlink(&raw_target, app.join("alias")).unwrap();
+
+        // Direct validation rejects the non-UTF-8 canonical target before comparison/serialization.
+        let err = validate_call(
+            true,
+            false,
+            Some(&clean_ppm()),
+            &projects(&app),
+            &json!({"project": "api", "command": "pwd", "cwd": "alias"}),
+        )
+        .unwrap_err();
+        assert_eq!(err, "`cwd` is not a valid folder path.");
+
+        // End-to-end `call` refuses without creating any terminal (never redirected to `bad\u{fffd}dir`).
+        let server = crate::test_server(home);
+        let app_str = app.to_string_lossy().into_owned();
+        api::db(server.clone(), move |db| {
+            db.execute(
+                "INSERT INTO projects(name, path, sort_order) VALUES ('api', ?1, 0)",
+                [&app_str],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        server
+            .chats
+            .set_test_origin(ASSISTANT_PROJECT, "sess-utf8", Some(TurnOrigin::Ws));
+
+        let refused = call(
+            &server,
+            "sess-utf8",
+            Some(&clean_ppm()),
+            &json!({"project": "api", "command": "pwd", "cwd": "alias"}),
+        )
+        .await;
+        assert_eq!(refused["isError"], true);
+        assert_eq!(
+            refused["content"][0]["text"].as_str(),
+            Some("`cwd` is not a valid folder path.")
+        );
+        assert!(
+            server.terminals.list().is_empty(),
+            "non-UTF-8 alias must never create or redirect a terminal"
+        );
     }
 
     #[test]

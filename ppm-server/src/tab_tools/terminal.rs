@@ -193,11 +193,13 @@ pub(crate) enum ReadHint {
     AssistantUi,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RunOptions {
     pub max_chars: usize,
     pub dock_current: bool,
     pub read_hint: ReadHint,
+    /// Pre-validated canonical working directory, passed directly to `create_marked` without JSON round-tripping.
+    pub cwd_override: Option<PathBuf>,
 }
 
 impl Default for RunOptions {
@@ -206,6 +208,7 @@ impl Default for RunOptions {
             max_chars: RUN_IN_TERMINAL_MAX_CHARS,
             dock_current: false,
             read_hint: ReadHint::Default,
+            cwd_override: None,
         }
     }
 }
@@ -525,9 +528,17 @@ pub(crate) async fn run_with_options(
         return text_result(&invalid, true);
     }
     let command = args["command"].as_str().unwrap_or_default().trim().to_owned();
-    let dir = match start_dir(&args["cwd"], project) {
-        Ok(d) => d,
-        Err(e) => return text_result(&e, true),
+    let dir = if let Some(validated) = opts.cwd_override {
+        match std::fs::metadata(&validated) {
+            Ok(m) if m.is_dir() => validated,
+            Ok(_) => return text_result(&format!("{} is a file, not a folder.", validated.display()), true),
+            Err(_) => return text_result(&format!("There is no folder at {}.", validated.display()), true),
+        }
+    } else {
+        match start_dir(&args["cwd"], project) {
+            Ok(d) => d,
+            Err(e) => return text_result(&e, true),
+        }
     };
     let created = {
         let (terminals, home, dir) = (s.terminals.clone(), s.home.clone(), dir.clone());
