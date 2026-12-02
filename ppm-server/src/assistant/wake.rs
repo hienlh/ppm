@@ -9,6 +9,11 @@
 //! counts attempts and gives up its own way; one the user stopped closes the news without a retry.
 //! Everything outside is injected (`WakeDeps`): the chat engine's `ChatControl`, the lifecycle bus, the clock, quiet
 //! hours, the turn log, so the unit tests below run it with a fake clock and fake control.
+//!
+//! Lock order (the same for the whole crate, see `chat::socket`): a chat's `state`, then its `preview` or `cards`, then this
+//! queue's state, then the chats map. A chat holding its state may ask `reporting`, so while this queue holds its state it
+//! calls nothing outside it: no source, no `canon` (which reads the chats), no control, no quiet-hours read. Look those up
+//! before taking the state or after dropping it. Only the clock and the turn log (a settings row) are read under it.
 use super::telegram::ports::{ChatControl, Lifecycle, Outcome, WakeError, WakeSend};
 use serde_json::Value;
 use std::{
@@ -273,13 +278,13 @@ impl WakeQueue {
             }
             st.sources.clone()
         };
-        // Sources are asked with the queue's lock released, as `tick` does: they answer from the chats' locks, and a chat
-        // ending a turn asks `reporting` while it holds its own state, so asking them under this lock closed a cycle.
+        // Sources and quiet hours are asked with the queue's state released (see the lock order at the top).
         let mut batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)> =
             sources.iter().map(|s| (s.clone(), s.pending(&id))).filter(|(_, i)| !i.is_empty()).collect();
         if batch.is_empty() {
             return;
         }
+        let quiet = (d.quiet)().unwrap_or(true);
         let (batch, now) = {
             let mut st = self.0.st.lock().unwrap();
             if !st.running || st.turns.contains_key(&id) {
@@ -308,7 +313,7 @@ impl WakeQueue {
                 }
             }
             let urgent = batch.iter().any(|(_, i)| i.iter().any(|x| x.urgent));
-            if !urgent && (d.quiet)().unwrap_or(true) {
+            if !urgent && quiet {
                 return;
             }
             (batch, now)
@@ -341,7 +346,12 @@ impl WakeQueue {
             }
             st.turns.insert(id.clone(), Turn { batch: batch.clone(), started_at: now, sent: false, early_end: None });
         }
-        let result = d.control.send_wake(WakeSend { session_id: id.clone(), opener, provider_id, watch_events, wake_news }).await;
+        // The renamed id is looked up before the queue's state is taken again: `canon` reads the chats.
+        let result = d
+            .control
+            .send_wake(WakeSend { session_id: id.clone(), opener, provider_id, watch_events, wake_news })
+            .await
+            .map(|current| (d.canon)(&current));
         let mut st = self.0.st.lock().unwrap();
         if !st.turns.contains_key(&id) {
             return; // stopped meanwhile
@@ -357,7 +367,6 @@ impl WakeQueue {
                 self.record_failure(&id, &batch, &format!("the wake turn could not start: {e}"));
             }
             Ok(current) => {
-                let current = (d.canon)(&current);
                 let mut turn = st.turns.remove(&id).unwrap();
                 turn.sent = true;
                 st.times.as_mut().unwrap().entry(id.clone()).or_default().push(now);
@@ -626,12 +635,24 @@ pub mod tests {
         assert_eq!(r.control.sent.lock().unwrap()[0].2, 2, "the held news goes with the urgent one");
     }
 
-    /// A chat ending its turn asks `reporting` while it holds its own state, and a source answers from the chats' locks,
-    /// so the queue must not hold its lock while it asks a source. This source asks `reporting` itself: under the old
-    /// `pump` that is the queue's lock taken twice on one thread.
+    /// A chat holding its state asks `reporting` (lock order at the top of the file), so `pump` calls nothing while it holds
+    /// the queue's state: not a source, not quiet hours, not `canon` (which reads the chats), including the `canon` of a start
+    /// the provider renamed. Each of them notes whether the queue's state is held at the moment it is called.
     #[tokio::test]
-    async fn sources_are_asked_with_the_queue_lock_released() {
-        struct Asks(std::sync::OnceLock<WakeQueue>);
+    async fn pump_calls_out_only_with_the_queue_state_released() {
+        type Note = Arc<dyn Fn(&'static str) + Send + Sync>;
+        let cell: Arc<std::sync::OnceLock<WeakWakeQueue>> = Default::default();
+        let held: Arc<Mutex<Vec<&'static str>>> = Default::default();
+        let note: Note = {
+            let (cell, held) = (cell.clone(), held.clone());
+            Arc::new(move |who| {
+                let queue = cell.get().and_then(WeakWakeQueue::upgrade).expect("the queue is set");
+                if queue.0.st.try_lock().is_err() {
+                    held.lock().unwrap().push(who);
+                }
+            })
+        };
+        struct Asks(Note);
         impl WakeSource for Asks {
             fn name(&self) -> &'static str {
                 "asks"
@@ -639,9 +660,9 @@ pub mod tests {
             fn sessions(&self) -> Vec<String> {
                 vec![]
             }
-            fn pending(&self, id: &str) -> Vec<WakeItem> {
-                let _ = self.0.get().unwrap().reporting(id);
-                vec![]
+            fn pending(&self, _: &str) -> Vec<WakeItem> {
+                (self.0)("pending");
+                vec![FakeSource::item("w1", false, false)]
             }
             fn delivered(&self, _: &str, _: &[WakeItem], _: &str) {}
             fn failed(&self, _: &str, _: &[WakeItem], _: &str) -> bool {
@@ -649,16 +670,28 @@ pub mod tests {
             }
             fn ended(&self, _: &str, _: &[WakeItem], _: &str) {}
         }
-        let r = rig();
-        let asks = Arc::new(Asks(Default::default()));
-        let _ = asks.0.set(r.queue.clone());
-        r.queue.add_source(asks);
-        let (queue, (tx, rx)) = (r.queue.clone(), std::sync::mpsc::channel());
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(queue.pump("a1"));
-            let _ = tx.send(());
+        let control = Arc::new(FakeControl::default());
+        *control.next.lock().unwrap() = Some(Ok("a2".into()));
+        let mut deps = WakeDeps::new(control.clone(), Arc::new(|| 1_000_000));
+        let n = note.clone();
+        deps.canon = Arc::new(move |id| {
+            n("canon");
+            id.to_owned()
         });
-        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "pump asked a source while holding the queue's lock");
+        let n = note.clone();
+        deps.quiet = Arc::new(move || {
+            n("quiet");
+            Ok(false)
+        });
+        let queue = WakeQueue::new(deps);
+        let _ = cell.set(queue.downgrade());
+        queue.add_source(Arc::new(Asks(note)));
+        let (_tx, rx) = broadcast::channel(8);
+        queue.start(rx);
+        queue.pump("a1").await;
+        assert_eq!(control.sent.lock().unwrap().len(), 1, "the turn started");
+        assert!(queue.reporting("a2") && !queue.reporting("a1"), "the turn is kept under the id the provider gave it");
+        assert!(held.lock().unwrap().is_empty(), "called under the queue's state: {:?}", held.lock().unwrap());
     }
 
     #[tokio::test]

@@ -118,23 +118,50 @@ impl DeviceBroker {
         let f = self.canonical.lock().unwrap().clone();
         f(session)
     }
+    /// Locks the broker with every session name it holds already resolved by `canon`. `canon` reads the chats, so it is never
+    /// called under this lock (`chat::socket`'s lock order): names are resolved with the lock released, and a name that
+    /// appeared meanwhile sends it round once more.
+    fn lock_resolved(&self) -> (std::sync::MutexGuard<'_, Inner>, HashMap<String, String>) {
+        let mut names: HashMap<String, String> = HashMap::new();
+        loop {
+            let missing: Vec<String> = {
+                let inner = self.inner.lock().unwrap();
+                let missing: Vec<String> = inner
+                    .pending
+                    .values()
+                    .map(|p| &p.session)
+                    .chain(inner.recent.keys())
+                    .filter(|n| !names.contains_key(n.as_str()))
+                    .cloned()
+                    .collect();
+                if missing.is_empty() {
+                    return (inner, names);
+                }
+                missing
+            };
+            for name in missing {
+                let canonical = self.canon(&name);
+                names.insert(name, canonical);
+            }
+        }
+    }
 
     fn failed(&self, reason: Reason, message: String) -> Outcome {
         Outcome::Failed { reason, message }
     }
 
     /// Calls waiting on `session` (already canonical), including any asked under its old name.
-    fn in_flight(&self, inner: &Inner, session: &str) -> usize {
-        inner.pending.values().filter(|p| self.canon(&p.session) == session).count()
+    fn in_flight(&self, inner: &Inner, names: &HashMap<String, String>, session: &str) -> usize {
+        inner.pending.values().filter(|p| names.get(&p.session).is_some_and(|c| c == session)).count()
     }
 
     /// Records a call in the session's last-minute window; false when the window is full.
-    fn admit(&self, inner: &mut Inner, session: &str) -> bool {
+    fn admit(&self, inner: &mut Inner, names: &HashMap<String, String>, session: &str) -> bool {
         let now = (self.now)();
         let cutoff = now - MINUTE_MS;
         let mut times: Vec<i64> = inner.recent.get(session).map(|t| t.iter().copied().filter(|t| *t > cutoff).collect()).unwrap_or_default();
         // Calls made before a rename were counted under the old name; they still count.
-        let older: Vec<String> = inner.recent.keys().filter(|k| k.as_str() != session && self.canon(k) == session).cloned().collect();
+        let older: Vec<String> = inner.recent.keys().filter(|k| k.as_str() != session && names.get(*k).is_some_and(|c| c == session)).cloned().collect();
         for key in older {
             if let Some(earlier) = inner.recent.remove(&key) {
                 times.extend(earlier.into_iter().filter(|t| *t > cutoff));
@@ -158,11 +185,11 @@ impl DeviceBroker {
             return withdrawn();
         }
         let (id, rx) = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.pending.len() >= self.cfg.max_pending || self.in_flight(&inner, &session) >= self.cfg.max_in_flight_per_session {
+            let (mut inner, names) = self.lock_resolved();
+            if inner.pending.len() >= self.cfg.max_pending || self.in_flight(&inner, &names, &session) >= self.cfg.max_in_flight_per_session {
                 return self.failed(Reason::Busy, self.cfg.messages.busy.to_owned());
             }
-            if !self.admit(&mut inner, &session) {
+            if !self.admit(&mut inner, &names, &session) {
                 return self.failed(Reason::RateLimited, (self.cfg.messages.rate_limited)(self.cfg.per_minute));
             }
             use base64::Engine;
@@ -217,9 +244,10 @@ impl DeviceBroker {
     /// Settles a pending call with a device's answer; false when none is pending for this session.
     pub(crate) fn settle(&self, session: &str, result: &Value) -> bool {
         let Some(request_id) = result["requestId"].as_str() else { return false };
-        let mut inner = self.inner.lock().unwrap();
+        let session = self.canon(session);
+        let (mut inner, names) = self.lock_resolved();
         let Some(entry) = inner.pending.get(request_id) else { return false };
-        if self.canon(&entry.session) != self.canon(session) {
+        if names.get(&entry.session) != Some(&session) {
             return false;
         }
         let entry = inner.pending.remove(request_id).unwrap();
@@ -242,8 +270,9 @@ impl DeviceBroker {
     /// The ids of the calls waiting on a session.
     pub(crate) fn pending_for(&self, session: &str) -> Vec<String> {
         let id = self.canon(session);
-        let inner = self.inner.lock().unwrap();
-        let mut ids: Vec<String> = inner.pending.iter().filter(|(_, p)| self.canon(&p.session) == id).map(|(k, _)| k.clone()).collect();
+        let (inner, names) = self.lock_resolved();
+        let mut ids: Vec<String> =
+            inner.pending.iter().filter(|(_, p)| names.get(&p.session) == Some(&id)).map(|(k, _)| k.clone()).collect();
         ids.sort();
         ids
     }
@@ -251,8 +280,9 @@ impl DeviceBroker {
     /// Drops a session's rate window, under every name it went by.
     pub(crate) fn forget(&self, session: &str) {
         let id = self.canon(session);
-        let mut inner = self.inner.lock().unwrap();
-        let keys: Vec<String> = inner.recent.keys().filter(|k| k.as_str() == session || self.canon(k) == id).cloned().collect();
+        let (mut inner, names) = self.lock_resolved();
+        let keys: Vec<String> =
+            inner.recent.keys().filter(|k| k.as_str() == session || names.get(*k) == Some(&id)).cloned().collect();
         for key in keys {
             inner.recent.remove(&key);
         }

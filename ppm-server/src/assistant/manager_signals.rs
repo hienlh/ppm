@@ -109,11 +109,11 @@ impl WakeSource for LateReplySource {
 
     fn pending(&self, session_id: &str) -> Vec<WakeItem> {
         let id = (self.canon)(session_id);
-        self.replies
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| (self.canon)(&r.reply.assistant_session_id) == id)
+        // `canon` reads the chats, so the replies are copied out and matched with this lock released (`chat::socket`'s lock order).
+        let kept: Vec<(String, LateReply)> = self.replies.lock().unwrap().iter().map(|r| (r.key.clone(), r.reply.clone())).collect();
+        kept.into_iter()
+            .filter(|(_, reply)| (self.canon)(&reply.assistant_session_id) == id)
+            .map(|(key, reply)| Kept { reply, key, attempts: 0 })
             .map(|r| {
                 let mut news = json!({
                     "kind": "late_reply", "key": r.key, "project": r.reply.project, "sessionId": r.reply.manager_session_id,
@@ -231,11 +231,13 @@ impl ManagerSignals {
         let cards = &*self.deps.cards;
         match event {
             Lifecycle::UserMessage { session_id, origin, .. } => {
+                // Looked up before the lock: `canon` reads the chats.
+                let id = (self.deps.canon)(session_id);
                 let mut origins = self.origins.lock().unwrap();
                 if origins.len() > 1000 {
                     origins.clear();
                 }
-                origins.insert((self.deps.canon)(session_id), origin.clone());
+                origins.insert(id, origin.clone());
             }
             Lifecycle::ApprovalShown { session_id, request_id, card } => {
                 let card = self.live_card(card);
@@ -285,7 +287,8 @@ impl ManagerSignals {
             if (me.deps.showing)(&session).as_deref() != Some(request.as_str()) {
                 return;
             }
-            let scheduled = me.origins.lock().unwrap().get(&(me.deps.canon)(&session)).is_some_and(|o| o == "schedule");
+            let id = (me.deps.canon)(&session);
+            let scheduled = me.origins.lock().unwrap().get(&id).is_some_and(|o| o == "schedule");
             eprintln!("[assistant-cards] session={session} card {request} unanswered for {}s{}", ((me.deps.now)() - shown_at) / 1000, if scheduled { " (scheduled turn)" } else { "" });
             waiting_cards::mark_overdue(&session, &request, shown_at, scheduled, &*me.deps.cards);
         });
