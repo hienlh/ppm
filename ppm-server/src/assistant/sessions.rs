@@ -180,32 +180,13 @@ pub(crate) async fn remove(s: Server, id: String, raw: Option<String>) -> Reply 
         }
         let was_main = main_id(&tx)?.is_some_and(|m| m == orig || m == current);
         tx.execute("DELETE FROM assistant_sessions WHERE id=?", [&orig])?;
-        let mut ids = crate::basic::sessions::delete_session(&tx, &tabs, PROJECT, &path, &orig)?;
-        if current != orig && !ids.contains(&current) {
-            ids.push(current.clone());
-            for sql in [
-                "DELETE FROM session_pins WHERE session_id=?1",
-                "DELETE FROM session_archive WHERE session_id=?1",
-                "DELETE FROM session_titles WHERE session_id=?1",
-                "DELETE FROM session_tags WHERE session_id=?1",
-                "DELETE FROM session_unread WHERE session_id=?1",
-                "DELETE FROM chat_branches WHERE child=?1 OR parent=?1",
-            ] {
-                tx.execute(sql, [&current])?;
-            }
-            tx.execute(
-                "DELETE FROM chat_drafts WHERE project_path=?1 AND session_id=?2",
-                params![path, current],
-            )?;
-        }
-        if !ids.contains(&id) {
-            ids.push(id.clone());
-        }
+        let deleted = crate::basic::sessions::delete_session_in_tx(&tx, &path, &[&orig, &current, &id])?;
         if was_main {
             write_main_setting(&tx, None)?;
         }
         tx.commit()?;
-        Ok((was_main, ids))
+        deleted.apply_side_effects(&tabs);
+        Ok((was_main, deleted.ids))
     })
     .await?;
     if was_main {

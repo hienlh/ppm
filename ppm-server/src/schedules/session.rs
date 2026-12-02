@@ -160,7 +160,7 @@ pub fn resolve_target(db: &Connection, session: &str) -> Result<Target, String> 
             rusqlite::params![&id, session],
             |r| r.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| e.to_string())?;
     if is_assistant {
         return Err("A PPM Assistant chat does not take scheduled prompts.".into());
     }
@@ -180,7 +180,7 @@ pub fn resolve_target(db: &Connection, session: &str) -> Result<Target, String> 
     let other_provider: Option<String> = db
         .query_row("SELECT provider FROM other_chat_providers WHERE id=?", [&id], |r| r.get(0))
         .optional()
-        .unwrap_or(None);
+        .map_err(|e| e.to_string())?;
     if other_provider.as_deref().is_some_and(|p| p != "claude" && p != "codex") {
         return Err("The chat runs on a provider schedules cannot reach.".into());
     }
@@ -402,5 +402,36 @@ mod tests {
         assert_eq!(target.session_id, ok_chat);
         assert_eq!(target.project_name, "demo");
         assert_eq!(target.provider, "claude");
+    }
+
+    #[test]
+    fn resolve_target_propagates_classification_db_errors() {
+        let ok_chat = "00000000-0000-4000-8000-00000000d001";
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let db1 = crate::storage::open(dir1.path()).unwrap();
+        let proj1 = dir1.path().to_string_lossy().into_owned();
+        db1.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj1]).unwrap();
+        db1.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Normal','2026-12-02T00:00:00.000Z')",
+            [ok_chat],
+        )
+        .unwrap();
+        db1.execute_batch("DROP TABLE assistant_sessions;").unwrap();
+        let err1 = resolve_target(&db1, ok_chat).err().expect("assistant_sessions error must propagate");
+        assert!(err1.contains("assistant_sessions"), "unexpected error: {err1}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = crate::storage::open(dir2.path()).unwrap();
+        let proj2 = dir2.path().to_string_lossy().into_owned();
+        db2.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj2]).unwrap();
+        db2.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Normal','2026-12-02T00:00:00.000Z')",
+            [ok_chat],
+        )
+        .unwrap();
+        db2.execute_batch("DROP TABLE other_chat_providers;").unwrap();
+        let err2 = resolve_target(&db2, ok_chat).err().expect("other_chat_providers error must propagate");
+        assert!(err2.contains("other_chat_providers"), "unexpected error: {err2}");
     }
 }
