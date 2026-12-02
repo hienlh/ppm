@@ -78,7 +78,7 @@ impl Rules {
     }
 
     /// Why the read rules refuse `absolute` (checked as given, then at the real path), or `None`.
-    fn refusal(&self, absolute: &Path, real: &Path) -> Option<String> {
+    pub(crate) fn refusal(&self, absolute: &Path, real: &Path) -> Option<String> {
         (self.denied(absolute) || self.denied(real)).then(|| format!("PPM does not open {}: it is in a folder PPM keeps private.", absolute.display()))
     }
 }
