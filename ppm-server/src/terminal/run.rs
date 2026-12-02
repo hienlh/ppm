@@ -7,22 +7,42 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::{
-    os::fd::OwnedFd,
     process::Stdio,
     time::{Duration, Instant},
 };
 use tokio::io::AsyncReadExt;
+
+#[cfg(target_os = "linux")]
 struct RunTree {
     pid: u32,
     handle: Option<OwnedFd>,
 }
 // A namespace may expose processes whose session leader is outside it (session 0).
+#[cfg(target_os = "linux")]
 fn session_id(pid: i32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(") ")?.1.split_whitespace().nth(3)?.parse().ok()
 }
+#[cfg(target_os = "linux")]
 impl RunTree {
+    fn open(pid: u32) -> Result<Self, api::Failure> {
+        let handle = rustix::process::pidfd_open(
+            rustix::process::Pid::from_raw(pid as i32).unwrap(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .map_err(|e| bad(e.to_string()))?;
+        Ok(Self {
+            pid,
+            handle: Some(handle),
+        })
+    }
+    fn disarm(&mut self) {
+        self.handle.take();
+    }
+    fn mark_reaped(&self) {}
     fn terminate(&mut self) {
         let Some(root) = self.handle.take() else {
             return;
@@ -108,6 +128,141 @@ impl RunTree {
         });
     }
 }
+
+#[cfg(target_os = "macos")]
+struct RunTree {
+    pid: u32,
+    start: Option<super::proc_id::ProcStart>,
+    active: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl RunTree {
+    fn open(pid: u32) -> Result<Self, api::Failure> {
+        let start = i32::try_from(pid)
+            .ok()
+            .and_then(super::proc_id::macos::start_time);
+        Ok(Self {
+            pid,
+            start,
+            active: start.is_some(),
+        })
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+    fn mark_reaped(&self) {}
+    fn terminate(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let Some(root_start) = self.start else {
+            return;
+        };
+        let snap = super::proc_id::macos::snapshot();
+        let members = super::proc_id::collect_tree_members(self.pid, root_start, &snap);
+        for &(pid, start) in members.iter().rev() {
+            let _ = super::proc_id::macos::signal_if_same(
+                pid as i32,
+                start,
+                rustix::process::Signal::TERM,
+            );
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            for (pid, start) in members.into_iter().rev() {
+                let _ = super::proc_id::macos::signal_if_same(
+                    pid as i32,
+                    start,
+                    rustix::process::Signal::KILL,
+                );
+            }
+        });
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+struct RunTree {
+    pid: i32,
+    active: bool,
+    reaped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+impl RunTree {
+    fn open(pid: u32) -> Result<Self, api::Failure> {
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| bad("Shell PID unavailable"))?;
+        Ok(Self {
+            pid,
+            active: true,
+            reaped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+    fn mark_reaped(&self) {
+        self.reaped.store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn terminate(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let Some(rpid) = rustix::process::Pid::from_raw(self.pid) else {
+            return;
+        };
+        if rustix::process::kill_process(rpid, rustix::process::Signal::TERM).is_ok() {
+            let reaped = self.reaped.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if !reaped.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = rustix::process::kill_process(rpid, rustix::process::Signal::KILL);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+struct RunTree {
+    process: Option<super::proc_id::win::PinnedProcess>,
+    job: Option<super::proc_id::win::JobObject>,
+}
+
+#[cfg(windows)]
+impl RunTree {
+    fn open(pid: u32) -> Result<Self, api::Failure> {
+        let process =
+            super::proc_id::win::PinnedProcess::open(pid, true).map_err(|e| bad(e.to_string()))?;
+        let job = super::proc_id::win::JobObject::create_and_assign(&process);
+        Ok(Self {
+            process: Some(process),
+            job,
+        })
+    }
+    fn disarm(&mut self) {
+        self.job.take();
+        self.process.take();
+    }
+    fn mark_reaped(&self) {}
+    fn terminate(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.terminate();
+        }
+        if let Some(process) = self.process.take() {
+            let _ = process.terminate();
+        }
+    }
+}
+
 impl Drop for RunTree {
     fn drop(&mut self) {
         self.terminate();
@@ -160,8 +315,19 @@ pub(crate) async fn run(
         return Err(bad("Too long to run (over 16000 characters)"));
     }
     let cwd = api::db(s.clone(), move |db| api::project_path(db, &project)).await?;
-    let cmd=tokio::process::Command::new(std::env::var_os("SHELL").unwrap_or("/bin/sh".into()));
-    let output=run_command(&s,&cwd,cmd,"-lc",command,Duration::from_secs(120)).await?;
+    #[cfg(not(windows))]
+    let (cmd, flag) = (
+        tokio::process::Command::new(std::env::var_os("SHELL").unwrap_or("/bin/sh".into())),
+        "-lc",
+    );
+    #[cfg(windows)]
+    let (cmd, flag) = (
+        tokio::process::Command::new(
+            std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()),
+        ),
+        "/C",
+    );
+    let output = run_command(&s, &cwd, cmd, flag, command, Duration::from_secs(120)).await?;
     Ok(api::ok(output))
 }
 
@@ -180,6 +346,7 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
         .stdout(write.try_clone().map_err(|e| bad(e.to_string()))?)
         .stderr(write);
     // Isolate the shell from other terminal sessions without signalling a process group.
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
     }
@@ -194,21 +361,17 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
         }
     };
     let pid = child.id().ok_or_else(|| bad("Shell PID unavailable"))?;
-    let handle = rustix::process::pidfd_open(
-        rustix::process::Pid::from_raw(pid as i32).unwrap(),
-        rustix::process::PidfdFlags::empty(),
-    )
-    .map_err(|e| bad(e.to_string()))?;
-    let mut tree = RunTree {
-        pid,
-        handle: Some(handle),
-    };
+    let mut tree = RunTree::open(pid)?;
     let mut capture = Capture {
         first: Vec::new(),
         last: Default::default(),
         dropped: 0,
     };
-    let mut pipe = tokio::fs::File::from_std(std::fs::File::from(OwnedFd::from(read)));
+    #[cfg(unix)]
+    let mut pipe = tokio::fs::File::from_std(std::fs::File::from(std::os::fd::OwnedFd::from(read)));
+    #[cfg(windows)]
+    let mut pipe =
+        tokio::fs::File::from_std(std::fs::File::from(std::os::windows::io::OwnedHandle::from(read)));
     let result = tokio::time::timeout(timeout, async {
         let mut buf = [0; 8192];
         let mut pending = Vec::new();
@@ -232,8 +395,9 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
     if timeout {
         tree.terminate();
         let _ = child.wait().await;
+        tree.mark_reaped();
     } else {
-        tree.handle.take();
+        tree.disarm();
     }
     Ok(
         json!({"output":capture.finish(),"exitCode":result.ok().and_then(Result::ok).and_then(|s|s.code()),"timedOut":timeout,"stopped":false,"durationMs":start.elapsed().as_millis()}),
