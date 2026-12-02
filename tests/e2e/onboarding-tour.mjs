@@ -7,7 +7,8 @@ const harness = await createOnboardingHarness();
 const results = [];
 let currentPage;
 const diagnostics = [];
-const levels = ["I'm just getting started", "I've used similar tools", "I'm a developer / advanced user"];
+// The tour no longer asks how familiar the user is (it only picked a wording): one pass per goal.
+const levels = [null];
 const goals = { ai: "Work with AI", explore: "Explore a project", developer: "Use development tools" };
 const waitStep = (page, text) => page.getByRole("complementary", { name: "PPM guided tour" }).getByRole("heading", { name: text, exact: true }).waitFor({ timeout: 25000 });
 async function expand(page) {
@@ -76,8 +77,6 @@ try {
     });
     await page.goto(harness.web);
     await page.getByRole("button", { name: "Start guided tour", exact: true }).click();
-    if (level === 0 && goal === "ai") await screenshot(page, `${name}-choose-experience`);
-    await page.getByRole("button", { name: levels[level], exact: false }).click();
     if (level === 0 && goal === "ai") await screenshot(page, `${name}-choose-goal`);
     await page.getByRole("button", { name: goals[goal], exact: false }).click();
     if (!mobile && level === 0 && goal === "ai") {

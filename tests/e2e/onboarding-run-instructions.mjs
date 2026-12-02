@@ -34,7 +34,6 @@ async function setup(width = 1366) {
 }
 async function choose(page, goal = "Explore a project") {
   await page.getByRole("button", { name: "Start guided tour", exact: true }).click();
-  await page.getByRole("button", { name: "I'm just getting started", exact: false }).click();
   await page.getByRole("button", { name: goal, exact: false }).click();
 }
 async function action(page, name) {
@@ -90,8 +89,7 @@ try {
     assert.equal((await state(page)).completed.includes("run"), true);
     // A fresh guide clears readiness; the mounted preview must supply new evidence.
     await tour(page).getByRole("button", { name: "Try another guide", exact: true }).click();
-    await page.getByRole("button", { name: "I'm just getting started", exact: false }).click();
-    await page.getByRole("button", { name: "Use development tools", exact: false }).click();
+      await page.getByRole("button", { name: "Use development tools", exact: false }).click();
     await action(page, "Skip step");
     await action(page, "Skip step");
     await page.waitForFunction(async () => { const { useOnboardingStore } = await import("/stores/onboarding-store.ts"); return useOnboardingStore.getState().runDocumentReady === true; });

@@ -30,13 +30,8 @@ try {
     const errors=[]; page.on("pageerror", error => errors.push(error.message));
     await page.goto(h.web);
     await page.getByRole("button",{name:"Start guided tour",exact:true}).click();
-    await page.getByRole("button",{name:"I'm just getting started",exact:false}).click();
     await page.getByRole("heading",{name:"What would you like to do first?"}).waitFor();
     // Intentional pacing in the recorded demonstration, not a readiness condition.
-    await page.waitForTimeout(450);
-    await page.getByRole("button",{name:"Back",exact:true}).click();
-    await page.waitForTimeout(450);
-    await page.getByRole("button",{name:"I've used similar tools",exact:false}).click();
     await page.waitForTimeout(450);
     await page.getByRole("button",{name:"Explore a project",exact:false}).click();
     const tour = page.getByRole("complementary",{name:"PPM guided tour"});
@@ -52,7 +47,8 @@ try {
     const evidence = await page.evaluate(() => window.motionEvidence);
     if (reducedMotion === "reduce") assert.equal(evidence.length,0);
     else {
-      for (const step of ["goal","level","file","project","rail","palette"]) assert.ok(evidence.some(e=>e.step===step),step);
+      // The chooser is one screen now (no level -> goal step), so it has no transition of its own.
+      for (const step of ["file","project","rail","palette"]) assert.ok(evidence.some(e=>e.step===step),step);
       assert.ok(evidence.some(e=>e.frames[0].transform==="translateX(-12px)"));
       assert.ok(evidence.some(e=>e.frames[0].transform==="translateX(12px)"));
       assert.ok(evidence.every(e=>e.options.duration===200));
