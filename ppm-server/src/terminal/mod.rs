@@ -175,6 +175,13 @@ async fn attach(
                         json!({"type":"error","message":message}).to_string().into(),
                     ))
                     .await;
+                // The reference leaves the socket open after the error frame and the client ends it
+                // (a clean 1000); dropping it here would read as 1006.
+                while let Some(Ok(frame)) = ws.recv().await {
+                    if matches!(frame, Message::Close(_)) {
+                        break;
+                    }
+                }
                 return;
             }
         }

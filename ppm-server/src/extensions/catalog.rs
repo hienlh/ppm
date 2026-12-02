@@ -3,7 +3,7 @@ use crate::{api, Server};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, post},
+    routing::{get, patch, post, MethodRouter},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -113,16 +113,16 @@ fn info(e: &Entry, active: &Value) -> Value {
     let m = &e.manifest;
     json!({"id":m["id"],"version":m["version"],"displayName":m["displayName"],"description":m["description"].as_str().unwrap_or(""),"icon":m["icon"].as_str().unwrap_or(""),"enabled":e.enabled,"activated":active.as_array().is_some_and(|a|a.contains(&m["id"])),"manifest":m})
 }
-async fn active(s: &Server) -> Result<Value, api::Failure> {
-    super::ready(s)
-        .await
-        .map_err(failure)?
-        .call("ext:list-active", json!([]))
-        .await
-        .map_err(failure)
+/// The ids the host has activated. No host running means none: the reference reads its set of
+/// activated ids and never starts a worker for a listing.
+async fn active(s: &Server) -> Value {
+    match super::running(s).await {
+        Some(h) => h.call("ext:list-active", json!([])).await.unwrap_or_else(|_| json!([])),
+        None => json!([]),
+    }
 }
 async fn list(State(s): State<Server>) -> api::Reply {
-    let active = active(&s).await?;
+    let active = active(&s).await;
     Ok(api::ok(json!(entries(&s)
         .await?
         .iter()
@@ -142,7 +142,7 @@ async fn detail(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
             StatusCode::NOT_FOUND,
             "Extension not found".into(),
         ))?;
-    Ok(api::ok(info(&e, &active(&s).await?)))
+    Ok(api::ok(info(&e, &active(&s).await)))
 }
 async fn toggle(
     State(s): State<Server>,
@@ -175,14 +175,16 @@ async fn toggle(
             .await
             .map_err(failure)?;
     }
-    publish(&s, &h).await?;
+    publish(&s, Some(&h)).await?;
     detail(State(s.clone()), Path(id)).await
 }
-async fn publish(s: &Server, h: &Host) -> Result<(), api::Failure> {
+async fn publish(s: &Server, h: Option<&Host>) -> Result<(), api::Failure> {
     let c = super::contributions(s).await?;
-    let _ = h
-        .events
-        .send(json!({"type":"contributions:update","contributions":c}));
+    if let Some(h) = h {
+        let _ = h
+            .events
+            .send(json!({"type":"contributions:update","contributions":c}));
+    }
     let _ = s
         .events
         .send(json!({"type":"extensions:changed"}).to_string());
@@ -210,7 +212,7 @@ async fn register(s: &Server, folder: &FsPath) -> Result<Value, api::Failure> {
     if enabled {
         activate(s, &h, &e).await.map_err(failure)?;
     }
-    publish(s, &h).await?;
+    publish(s, Some(&h)).await?;
     Ok(m)
 }
 async fn link(
@@ -292,10 +294,13 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
         )));
     }
     let _guard = s.extension_changes.lock().await;
-    let h = super::ready(&s).await.map_err(failure)?;
-    h.call("ext:deactivate", json!([id]))
-        .await
-        .map_err(failure)?;
+    // Only an extension that is active is deactivated, and only on a host that is already running.
+    let host = super::running(&s).await;
+    if let Some(h) = &host {
+        if active(&s).await.as_array().is_some_and(|a| a.contains(&json!(id))) {
+            h.call("ext:deactivate", json!([id])).await.map_err(failure)?;
+        }
+    }
     let root = s.home.join("extensions");
     if entries(&s)
         .await?
@@ -313,18 +318,24 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
         Ok(())
     })
     .await?;
-    publish(&s, &h).await?;
+    publish(&s, host.as_ref()).await?;
     Ok(api::ok(json!({"removed":id})))
+}
+/// `PATCH /api/extensions/:id` for an id that is also a route of its own: the reference's router
+/// takes `install` or `commands/execute` as an extension id.
+fn patch_as(id: &'static str) -> MethodRouter<Server> {
+    patch(move |s: State<Server>, body: Json<Value>| toggle(s, Path(id.to_owned()), body))
 }
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/extensions", get(list))
         .route(
             "/api/extensions/commands/execute",
-            post(super::command::execute),
+            post(super::command::execute).merge(patch_as("commands/execute")),
         )
-        .route("/api/extensions/dev-link", post(link))
-        .route("/api/extensions/install", post(install))
+        .route("/api/extensions/dev-link", post(link).merge(patch_as("dev-link")))
+        .route("/api/extensions/install", post(install).merge(patch_as("install")))
+        .route("/api/extensions/contributions", patch_as("contributions"))
         .route(
             "/api/extensions/{*id}",
             get(detail).patch(toggle).delete(remove),

@@ -22,8 +22,15 @@ use std::{
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/projects/reorder", patch(reorder))
-        .route("/api/projects/suggest-dirs", get(suggest_dirs))
-        .route("/api/projects/last-clone-dir", get(last_clone_dir))
+        // `PATCH /api/projects/:name` also takes these two one-segment paths, as the reference's router does.
+        .route(
+            "/api/projects/suggest-dirs",
+            get(suggest_dirs).patch(|s: State<Server>, body: Bytes| update(s, Path("suggest-dirs".into()), body)),
+        )
+        .route(
+            "/api/projects/last-clone-dir",
+            get(last_clone_dir).patch(|s: State<Server>, body: Bytes| update(s, Path("last-clone-dir".into()), body)),
+        )
         .route("/api/projects/{name}", patch(update).delete(remove))
         .route("/api/projects/{name}/color", patch(color))
         .route(

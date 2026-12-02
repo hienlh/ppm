@@ -5,7 +5,7 @@ use super::{
 use crate::{api, Server};
 use axum::{
     extract::{
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
         Path, Query, State, WebSocketUpgrade,
     },
     http::StatusCode,
@@ -101,8 +101,17 @@ pub async fn upgrade(
     }
     ws.on_upgrade(move |ws| async move {
         let root = api::db(s.clone(), move |db| api::project_path(db, &name)).await;
-        if let Ok(root) = root {
-            let _ = serve(ws, PathBuf::from(root), s.home.as_path(),s.languages.clone()).await;
+        match root {
+            Ok(root) => {
+                let _ = serve(ws, PathBuf::from(root), s.home.as_path(),s.languages.clone()).await;
+            }
+            // The reference closes 1008 with the refusal's message rather than dropping the socket.
+            Err(refused) => {
+                let mut ws = ws;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame { code: 1008, reason: refused.1.into() })))
+                    .await;
+            }
         }
     })
 }
