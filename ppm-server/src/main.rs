@@ -541,25 +541,11 @@ async fn ws_guard(
 ) -> axum::response::Response {
     let path = req.uri().path();
     if path.starts_with("/ws/") && path != "/ws/health" {
-        let offered = req.uri().query().and_then(|query| {
-            url::form_urlencoded::parse(query.as_bytes())
-                .find(|(key, _)| key == "token")
-                .map(|(_, value)| value.into_owned())
-        });
-        if !s.token.is(offered.as_deref()) && auth_enabled(&s).await {
+        if !api::ws_authorized(&s, req.uri().query()).await {
             return (axum::http::StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
         }
     }
     next.run(req).await
-}
-
-/// `auth.enabled` in the settings; a missing or unreadable value means on.
-async fn auth_enabled(s: &Server) -> bool {
-    api::db(s.clone(), |db| {
-        Ok(bootstrap::choices::read(db, "auth")?["enabled"].as_bool().unwrap_or(true))
-    })
-    .await
-    .unwrap_or(true)
 }
 
 /// The probe's socket is answered with a close frame, as the reference does for a socket type it has
@@ -1129,6 +1115,59 @@ mod router_fallback_tests {
             .unwrap();
         let (status, _, _) = send(&app, Method::GET, "/ws/nope", &[]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A real HTTP/1.1 upgrade over TCP; the status line is what the browser's handshake sees.
+    async fn handshake(addr: std::net::SocketAddr, uri: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {uri} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        tcp.write_all(request.as_bytes()).await.unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !seen.windows(2).any(|w| w == b"\r\n") {
+            let n = tcp.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed before a status line: {uri}");
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&seen).lines().next().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_real_upgrade_is_decided_once_by_the_first_token_or_by_auth_being_off() {
+        let (_dir, server, app) = fixture_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sockets = ["/ws/project/demo/terminal/1", "/ws/project/demo/lsp", "/ws/project/demo/group/1", "/ws/global"];
+        let upgraded = "HTTP/1.1 101 Switching Protocols";
+        let refused = "HTTP/1.1 401 Unauthorized";
+        for path in sockets {
+            for (query, want) in [
+                ("token=test-token", upgraded),
+                // Both orders: the guard and the handler must read the same value.
+                ("token=test-token&token=wrong", upgraded),
+                ("token=wrong&token=test-token", refused),
+                ("token=wrong", refused),
+                ("", refused),
+            ] {
+                assert_eq!(handshake(addr, &format!("{path}?{query}")).await, want, "{path}?{query}");
+            }
+        }
+        // Switched off, no token is needed and a wrong one does not matter, at the handler too.
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO settings(key,value) VALUES('auth','{\"enabled\":false}')", [])
+            .unwrap();
+        for path in sockets {
+            for query in ["", "token=wrong", "token=wrong&token=test-token", "token=test-token&token=wrong"] {
+                assert_eq!(handshake(addr, &format!("{path}?{query}")).await, upgraded, "auth off: {path}?{query}");
+            }
+        }
     }
 
     #[tokio::test]

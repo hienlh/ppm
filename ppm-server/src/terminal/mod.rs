@@ -279,9 +279,10 @@ pub(crate) async fn upgrade(
     State(s): State<Server>,
     Path((project, id)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !s.token.is(q.get("token").map(String::as_str)) {
+    if !api::ws_authorized(&s, raw.as_deref()).await {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     ws.on_upgrade(move |ws| attach(s, ws, project, id, q.get("cwd").cloned()))

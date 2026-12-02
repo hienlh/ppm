@@ -123,5 +123,10 @@ for (const [label, build] of [["good then wrong", (tk) => "/ws/nope?token=" + tk
 await httpCase("DELETE /files/delete unknown project, 3 MiB body", "DELETE", "/api/project/no-such-project/files/delete", { body: { type: "application/json", text: "x".repeat(3 * 1024 * 1024) } });
 await same("GET /ws/health without upgrade is not refused as unauthorized", async (who) => { const r = await http(who, "GET", "/ws/health", { auth: false }); return { status: r.status, text: r.text.slice(0, 40) }; });
 
+// The same rule at the real upgrade, not only at the guard: the handler must read the first token too.
+for (const [label, base] of [["terminal", "/ws/project/no-such-project/terminal/9371"], ["lsp", "/ws/project/no-such-project/lsp"], ["group", "/ws/project/no-such-project/group/9371"], ["extensions", "/ws/extensions"]])
+  for (const [order, build] of [["good then wrong", (tk) => base + "?token=" + tk + "&token=wrong"], ["wrong then good", (tk) => base + "?token=wrong&token=" + tk], ["no token", () => base], ["good only", (tk) => base + "?token=" + tk]])
+    await same("socket " + label + " duplicate token: " + order, (who) => sock(who, build(encodeURIComponent(tokens[who])), { token: false }), (r) => ({ ...closeOf(r), frames: r.frames.map((f) => f.slice(0, 40)).filter((f) => f.includes("error")) }));
+
 console.log(failed ? "FAILED " + failed : "PASS all route parity cases");
 process.exitCode = failed ? 1 : 0;
