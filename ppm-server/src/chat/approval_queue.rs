@@ -3,7 +3,8 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::broadcast;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, watch, Notify};
 
 static NEXT_CLAIM_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -27,23 +28,6 @@ pub(super) enum ClaimOutcome {
     /// Card is definitively absent (already finished/withdrawn/expired) or is a non-provider card
     /// (`ppm:*` or `origin == "endpoint"`).
     Missing,
-}
-
-/// `take_persist`: the caller now owns one persistence-only retry of a decision the provider already
-/// took (never a second provider write) and hands it back with `settle_persist`; or another retry
-/// holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PersistTake {
-    Taken(PendingPersist),
-    Busy,
-}
-
-/// A decision the provider took whose mirrored DB card is still to be written (the write failed).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PendingPersist {
-    pub(super) approved: bool,
-    pub(super) by: Option<String>,
-    pub(super) session_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,9 +54,51 @@ pub(super) struct Cards {
     ppm: VecDeque<Value>,
     /// Exclusive claim state for each in-flight provider approval request.
     claims: HashMap<String, ClaimPhase>,
-    /// Decisions the provider took whose durable card write failed, and whether a retry holds one.
-    /// They outlive the turn: the mirrored card waits on them, not on the chat.
-    persists: HashMap<String, (PendingPersist, bool)>,
+    /// Decisions the provider took whose durable card write is not stored yet. Each has one writer, the task
+    /// `hold_persist` was called for; anyone else only nudges it and watches for the write, so nothing a caller
+    /// holds can be left behind when the caller is dropped. They outlive the turn: the mirrored card waits on them.
+    persists: HashMap<String, PersistEntry>,
+}
+
+/// What callers see of a pending durable write: a nudge for its writer, and whether it has been stored.
+struct PersistEntry {
+    nudge: Arc<Notify>,
+    written: watch::Receiver<bool>,
+}
+
+/// The writer's side of a pending durable write (`Cards::hold_persist`).
+pub(super) struct PersistWriter {
+    pub(super) nudge: Arc<Notify>,
+    pub(super) written: watch::Sender<bool>,
+}
+
+/// Owns a request's `Dispatching(token)` while the actor writes the decision to the provider and settles it. Dropped
+/// at any point — the write failed, or the actor's future went away mid-await — it hands the request back
+/// (`Dispatching(token) -> Open`), unless the decision already moved it on (finished, or a newer claim): the release
+/// is checked against the token, so it never undoes anything but its own dispatch.
+pub(super) struct DispatchGuard {
+    cards: Arc<Mutex<Cards>>,
+    id: String,
+    token: u64,
+}
+
+impl DispatchGuard {
+    /// `begin_dispatch`, owned by the returned guard; `None` when the claim is not `Queued(token)`.
+    pub(super) fn begin(cards: &Arc<Mutex<Cards>>, id: &str, token: u64) -> Option<Self> {
+        cards.lock().unwrap().begin_dispatch(id, token).then(|| Self { cards: cards.clone(), id: id.to_owned(), token })
+    }
+}
+
+impl std::fmt::Debug for DispatchGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DispatchGuard({}, {})", self.id, self.token)
+    }
+}
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        self.cards.lock().unwrap().release_dispatch(&self.id, self.token);
+    }
 }
 
 /// The kind of a card answered only with a password typed into PPM.
@@ -166,7 +192,7 @@ impl Cards {
     /// Distinguishes an in-flight claim (`Busy`, card still exists so callers must NOT mark the DB
     /// card stale) from a definitively absent or non-provider card (`Missing`).
     pub(super) fn claim(&mut self, state: &Value, id: &str) -> ClaimOutcome {
-        // The provider has decided; only the durable write is left, and only `take_persist` retries it.
+        // The provider has decided; only the durable write is left, and only its writer writes it.
         if self.persists.contains_key(id) {
             return ClaimOutcome::Busy;
         }
@@ -218,28 +244,24 @@ impl Cards {
         false
     }
 
-    /// Keeps a decision the provider took for a persistence-only retry, held by nobody yet.
-    pub(super) fn hold_persist(&mut self, id: &str, pending: PendingPersist) {
-        self.persists.insert(id.to_owned(), (pending, false));
+    /// Records that the provider took a decision for `id` whose card is still to be written, before anything is
+    /// written: from here every claim on `id` is busy (no second provider write) and the returned writer is the
+    /// only one that writes it.
+    pub(super) fn hold_persist(&mut self, id: &str) -> PersistWriter {
+        let nudge = Arc::new(Notify::new());
+        let (tx, rx) = watch::channel(false);
+        self.persists.insert(id.to_owned(), PersistEntry { nudge: nudge.clone(), written: rx });
+        PersistWriter { nudge, written: tx }
     }
 
-    /// Takes the one retry of a pending durable write; `None` when nothing is pending for `id`.
-    pub(super) fn take_persist(&mut self, id: &str) -> Option<PersistTake> {
-        let (pending, held) = self.persists.get_mut(id)?;
-        if *held {
-            return Some(PersistTake::Busy);
-        }
-        *held = true;
-        Some(PersistTake::Taken(pending.clone()))
+    /// A pending durable write's nudge and its outcome, for a caller that wants it written now; nothing is held.
+    pub(super) fn persist_watch(&self, id: &str) -> Option<(Arc<Notify>, watch::Receiver<bool>)> {
+        self.persists.get(id).map(|e| (e.nudge.clone(), e.written.clone()))
     }
 
-    /// Hands a taken retry back: `written` drops the pending write, otherwise it waits for the next.
-    pub(super) fn settle_persist(&mut self, id: &str, written: bool) {
-        if written {
-            self.persists.remove(id);
-        } else if let Some((_, held)) = self.persists.get_mut(id) {
-            *held = false;
-        }
+    /// The writer is done with `id`: stored, or given up.
+    pub(super) fn end_persist(&mut self, id: &str) {
+        self.persists.remove(id);
     }
 
     /// Whether a decision the provider took for `id` still waits for its durable write.

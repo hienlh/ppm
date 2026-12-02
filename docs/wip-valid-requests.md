@@ -74,6 +74,13 @@ Always acquire locks outermost-first: `Chats` map -> `Handle.state` -> (`Handle.
 - **Fix:** `answer_open_request_card` / `resolve_open_request_card` return `Result<bool, String>` (`Ok(false)` = no open mirror, `Err` = the database refused). `settle_provider_answer` (what `Turn::finish_answered_provider_card` runs) on `Err` keeps the decision in `Cards::persists` (`hold_persist`) before the live card and its claim go, then `spawn_persist_retry` retries the write (50 ms doubling to 5 s, up to an hour) and acks whoever still waits. While a write is pending, `claim` is `Busy`; `answer_provider_card` first takes the pending write (`take_persist`) and retries it alone, `busy` if it fails; an ack timeout with a write pending is `busy`, not `failed`.
 - **Test:** `http_card_answer_survives_a_refused_card_write_after_provider_success` with a per-request fault switch (`card_store::tests::fail_request_card_writes`): (a) the caller waits, one refused write, 200 answered; (b) the caller is gone and the database keeps refusing: the decision is kept, a retry is 409 `approval_in_progress` with the card open, and after recovery the card is answered with the provider's decision; one provider write in each.
 
+### Hold 8 (`b21fc3a8`): nothing a caller holds can outlive it
+
+- A pending card write has one owner, the task `settle_provider_answer` spawns (`write_answered_card`). It is registered (`Cards::hold_persist`) before the first try, so every claim on the request is busy from then on. The task writes until the card is stored, with backoff from 50 ms to 5 s, and gives up after an hour. It acks whoever still waits. The actor awaits only how the first try went, so dropping the actor's future does not stop the write.
+- An HTTP retry that finds a write pending takes no lease. It nudges the writer (`Notify`) and watches a `watch` channel for up to 2 s (`PERSIST_NUDGE_WAIT`), then answers `answered` or `busy`. If it is dropped, it leaves nothing behind.
+- The audit found manual `release_dispatch` after an await at three dispatch sites: Claude, Codex and ACP. The held-card path had no release at all. Each of the four now holds a `DispatchGuard`, which gives the request back (`Dispatching(token) -> Open`, checked against the token) when it is dropped. The caller-side claims were already RAII (`ClaimGuard`).
+- Test (c) in `http_card_answer_survives_a_refused_card_write_after_provider_success`: a retry is dropped while it waits on a write it nudged and that write was refused. After the database recovers, the card has the original decision, the pending record is gone, a later answer gets `already_answered`, and the provider was written once.
+
 ### The hold as raised
 
 **Reviewer A's exact hold:**

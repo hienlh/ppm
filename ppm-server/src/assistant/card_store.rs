@@ -394,11 +394,19 @@ pub(crate) mod tests {
         FAIL_REQUEST_CARD_WRITES.lock().unwrap().get_or_insert_with(Default::default).insert(request_id.to_owned(), times);
     }
 
+    /// Request id → how many of its writes `fail_request_card_write` has refused so far.
+    static REFUSED_REQUEST_CARD_WRITES: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> = std::sync::Mutex::new(None);
+
     pub(crate) fn fail_request_card_write(request_id: &str) -> bool {
         let mut map = FAIL_REQUEST_CARD_WRITES.lock().unwrap();
         let Some(left) = map.as_mut().and_then(|m| m.get_mut(request_id)).filter(|n| **n > 0) else { return false };
         *left -= 1;
+        *REFUSED_REQUEST_CARD_WRITES.lock().unwrap().get_or_insert_with(Default::default).entry(request_id.to_owned()).or_default() += 1;
         true
+    }
+
+    pub(crate) fn refused_request_card_writes(request_id: &str) -> u32 {
+        REFUSED_REQUEST_CARD_WRITES.lock().unwrap().as_ref().and_then(|m| m.get(request_id).copied()).unwrap_or(0)
     }
 
     #[test]
