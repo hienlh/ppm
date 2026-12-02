@@ -30,6 +30,10 @@
       "t": "bye"
     },
     {
+      "reason": "no-console-user",
+      "t": "bye"
+    },
+    {
       "algs": [
         -7,
         -8

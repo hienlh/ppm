@@ -4,7 +4,7 @@
 //! runs as the user signed in at the console.
 
 use super::pipes::{create_server_sized, wait_for_client, Direction};
-use super::session::console_session;
+use super::session::{console_session, user_signed_in};
 use crate::frame_link::FrameLink;
 use crate::gatekeeper::{Clock, Gatekeeper};
 use crate::handshake::Path;
@@ -119,13 +119,26 @@ unsafe fn token_user(token: HANDLE) -> Option<Vec<u8>> {
     Some(std::slice::from_raw_parts(sid.0 as *const u8, len).to_vec())
 }
 
-/// Whether the client of `pipe` runs as the expected user. A PPM token of one Windows user must
-/// never open another user's console.
+/// Whether a client running as `client` may use the relay, given who is signed in at the console
+/// (`None`: nobody). Nobody there is `no-console-user`, someone else is `wrong-user`: the viewer
+/// says "close Remote Desktop or sign in at the machine" for the first, "a different user" for the
+/// second.
+pub fn relay_client_verdict(console_user: Option<&[u8]>, client: Option<&[u8]>) -> Result<(), ByeReason> {
+    match (console_user, client) {
+        (None, _) => Err(ByeReason::NoConsoleUser),
+        (Some(expected), Some(c)) if c == expected => Ok(()),
+        _ => Err(ByeReason::WrongUser),
+    }
+}
+
+/// Whether the client of `pipe` runs as the expected user: `Ok(Ok(()))` admits it, `Ok(Err(reason))`
+/// refuses it with that reason. A PPM token of one Windows user must never open another user's
+/// console.
 ///
 /// Taken from the client's own token by impersonation, not by looking its process ID up: a process
 /// ID can be reused between the lookup and the check. Windows allows impersonation only after the
 /// server has read from the pipe, so the caller reads the first record first.
-fn client_is_expected_user(pipe: &File, check: ClientCheck) -> Result<bool, String> {
+fn client_is_expected_user(pipe: &File, check: ClientCheck) -> Result<Result<(), ByeReason>, String> {
     unsafe {
         ImpersonateNamedPipeClient(HANDLE(pipe.as_raw_handle())).map_err(|e| format!("impersonate the client: {e}"))?;
         let mut token = HANDLE::default();
@@ -137,7 +150,11 @@ fn client_is_expected_user(pipe: &File, check: ClientCheck) -> Result<bool, Stri
         let mut expected_token = HANDLE::default();
         match check {
             ClientCheck::ConsoleUser => {
-                let session = console_session().ok_or("no console session")?;
+                // No console session (Windows switching) or one with nobody signed in (the sign-in
+                // screen, a disconnected console, Remote Desktop holding the user's session).
+                let Some(session) = console_session().filter(|s| user_signed_in(*s)) else {
+                    return Ok(relay_client_verdict(None, client.as_deref()));
+                };
                 WTSQueryUserToken(session, &mut expected_token).map_err(|e| format!("console user token: {e}"))?;
             }
             ClientCheck::SameUserAsService => {
@@ -146,7 +163,11 @@ fn client_is_expected_user(pipe: &File, check: ClientCheck) -> Result<bool, Stri
         }
         let expected = token_user(expected_token);
         let _ = CloseHandle(expected_token);
-        Ok(client.is_some() && client == expected)
+        // A token with no user to read refuses, never admits.
+        Ok(match expected {
+            Some(e) => relay_client_verdict(Some(&e), client.as_deref()),
+            None => Err(ByeReason::WrongUser),
+        })
     }
 }
 
@@ -194,10 +215,14 @@ pub fn serve(cfg: RelayPipeConfig, gate: Arc<Gatekeeper>, screen: Arc<dyn Screen
                 _ => return,
             }
             match client_is_expected_user(&link.pipe, check) {
-                Ok(true) => {}
-                Ok(false) => {
-                    log("relay: refused a client that is not the console user");
-                    let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason: ByeReason::WrongUser }.to_json()).expect("fits"));
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    log(if reason == ByeReason::NoConsoleUser {
+                        "relay: refused a client: nobody is signed in at the console"
+                    } else {
+                        "relay: refused a client that is not the console user"
+                    });
+                    let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason }.to_json()).expect("fits"));
                     return;
                 }
                 Err(e) => {
@@ -224,6 +249,19 @@ mod tests {
         getrandom::getrandom(&mut nonce).unwrap();
         let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         format!(r"\\.\pipe\ppm-console-host-test-{name}-{hex}")
+    }
+
+    /// Nobody at the console is told apart from someone else at the console: the viewer tells the
+    /// user to close Remote Desktop or sign in for the first, "a different user" for the second.
+    #[test]
+    fn nobody_at_the_console_and_another_user_are_told_apart() {
+        let (me, other) = (b"S-1-5-21-1".as_slice(), b"S-1-5-21-2".as_slice());
+        assert_eq!(relay_client_verdict(None, Some(me)), Err(ByeReason::NoConsoleUser));
+        assert_eq!(relay_client_verdict(None, None), Err(ByeReason::NoConsoleUser));
+        assert_eq!(relay_client_verdict(Some(other), Some(me)), Err(ByeReason::WrongUser));
+        assert_eq!(relay_client_verdict(Some(me), None), Err(ByeReason::WrongUser), "a client with no user never gets in");
+        assert_eq!(relay_client_verdict(Some(me), Some(me)), Ok(()));
+        assert_eq!(serde_json::to_value(ByeReason::NoConsoleUser).unwrap(), "no-console-user");
     }
 
     /// Whether this test runs with an elevated token (then Administrators applies and the "no new
@@ -281,9 +319,11 @@ mod tests {
         write_record(&mut client, b"\x01{\"t\":\"hello\"}").unwrap();
         let first = link.recv(Duration::from_secs(2)).unwrap();
         assert_eq!(first.as_deref(), Some(&b"\x01{\"t\":\"hello\"}"[..]));
-        assert_eq!(client_is_expected_user(&link.pipe, ClientCheck::SameUserAsService), Ok(true), "the client's own token, by impersonation");
-        // Without SYSTEM, Windows will not say who is at the console: the installed check fails closed.
-        assert!(client_is_expected_user(&link.pipe, ClientCheck::ConsoleUser).is_err());
+        assert_eq!(client_is_expected_user(&link.pipe, ClientCheck::SameUserAsService), Ok(Ok(())), "the client's own token, by impersonation");
+        // Without SYSTEM, Windows will not say who is at the console (or, with nobody signed in there,
+        // the answer is no-console-user): either way the installed check never admits from here.
+        let installed = client_is_expected_user(&link.pipe, ClientCheck::ConsoleUser);
+        assert!(!matches!(installed, Ok(Ok(()))), "{installed:?}");
         link.held = first;
         assert_eq!(link.recv(Duration::from_millis(10)).unwrap().as_deref(), Some(&b"\x01{\"t\":\"hello\"}"[..]), "the held hello reaches the handshake");
         link.send(b"\x10reply").unwrap();

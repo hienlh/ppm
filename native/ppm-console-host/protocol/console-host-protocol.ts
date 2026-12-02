@@ -100,7 +100,9 @@ export type ViewerMsg = HelloMsg | ViewerPreSessionMsg | ViewerSessionMsg;
 
 export type ByeReason =
   | "closed" | "replaced" | "expired" | "off" | "service-stopping" | "protocol" | "auth-failed"
-  | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user";
+  | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user"
+  /** The relay: nobody is signed in at the console (sign-in screen, disconnected console, or Remote Desktop holding the user's session). */
+  | "no-console-user";
 
 export type SurfaceKind = "desktop" | "login" | "lock" | "uac" | "cad" | "elevated" | "secure" | "unknown";
 /** `needs-direct`: a capped session (the tunnel door with the signed-in user's rights) on a sensitive surface or an admin window (act on it over the direct path or the relay). `needs-confirm`: only when `caps.confirm` is true. */

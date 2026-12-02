@@ -61,6 +61,9 @@ pub enum ByeReason {
     RelayDisabled,
     /// The relay peer is not the user signed in at the console.
     WrongUser,
+    /// Nobody is signed in at the console (the sign-in screen, a disconnected console session, or
+    /// Remote Desktop holding the user's session), so there is no one the relay could act for.
+    NoConsoleUser,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

@@ -241,7 +241,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 | `pong{n}` | |
 | `confirm-challenge{n, nonce, surface, windowMs, process}` | Section 3.1 |
 | `confirmed{n, surface, untilMs}` | Section 3.1 |
-| `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user |
+| `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user, no-console-user |
 
 `vectors/messages.json` lists accepted and refused viewer messages and the exact JSON of every service message.
 
@@ -278,8 +278,9 @@ Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reser
   client never hangs. A viewer arriving while a session is open is **not** refused: it sees `active: true`
   in `challenge` and replaces the session if it authenticates.
 - The service accepts a pipe client only when the user of the process at the other end
-  (`GetNamedPipeClientProcessId` → token) is the user signed in at the console; otherwise
-  `bye{reason:"wrong-user"}`.
+  (`GetNamedPipeClientProcessId` → token) is the user signed in at the console. With nobody signed in
+  at the console (the sign-in screen, a disconnected console session, Remote Desktop holding the user's
+  session) it answers `bye{reason:"no-console-user"}`; with someone else signed in, `bye{reason:"wrong-user"}`.
 - Relay off in the service's config → `bye{reason:"relay-disabled"}` right after `hello`.
 
 ## 5. Control pipe (PPM ↔ service, not the viewer)

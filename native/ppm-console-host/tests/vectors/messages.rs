@@ -73,6 +73,7 @@ pub fn service_examples() -> Vec<ServiceMsg> {
         ServiceMsg::Challenge { v: 1, service_eph: "BAAA".into(), service_static: "BAAA".into(), static_sig: "c2ln".into(), nonce: "bm9uY2U".into(), rp_id: Some("hien-pc.tail1234.ts.net".into()), origin: Some("https://hien-pc.tail1234.ts.net:8444".into()), active: false, core_version: "1.0.0".into() },
         ServiceMsg::Challenge { v: 1, service_eph: "BAAA".into(), service_static: "BAAA".into(), static_sig: "c2ln".into(), nonce: "bm9uY2U".into(), rp_id: None, origin: None, active: true, core_version: "1.0.0".into() },
         ServiceMsg::Bye { reason: ByeReason::Busy },
+        ServiceMsg::Bye { reason: ByeReason::NoConsoleUser },
         ServiceMsg::EnrollOptions { service_proof: "cHJvb2Y".into(), rp_id: "ppm.example.com".into(), rp_name: "PPM Console Host".into(), user_id: "dXNlcg".into(), user_name: "hien-pc".into(), user_display_name: "PPM Console Host on HIEN-PC".into(), algs: vec![-7, -8], timeout_ms: 120_000 },
         ServiceMsg::Enrolled { cred_id: "Y3JlZA".into() },
         ServiceMsg::Session { session_id: "c2Vzcw".into(), path: Path::Relay, passkey_id: "Y3JlZGlk".into(), capped: false, control: false, displays: vec![display()], display: 0, caps: Caps { codecs: vec!["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: true, cursor: true, enroll_code: false, confirm: false }, quality: q.clone(), expires_at: 1_764_576_000_000, core_version: "1.0.0".into(), ui_version: Some("1.0.0".into()) },
