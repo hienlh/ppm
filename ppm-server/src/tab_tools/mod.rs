@@ -12,6 +12,7 @@ mod open;
 mod session_history;
 mod turn_refs;
 mod turn_view;
+mod work_stats;
 pub(crate) use open::parse_tab_open_result;
 pub(crate) use turn_refs::decode_turn_refs;
 

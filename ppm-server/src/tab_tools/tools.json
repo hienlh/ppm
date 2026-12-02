@@ -263,6 +263,39 @@
     }
   },
   {
+    "name": "work_stats",
+    "title": "Work facts for this project",
+    "description": "Facts about this project's work over one day or a range that you cannot easily get yourself, read from what PPM already records (never a transcript): every chat that ran (id, title, provider, turns, active minutes, the user's stops, errors, limit hits, cost and tokens where recorded), and the project's PPM Tasks health (open tasks by status, overdue, stuck with no change for N days, waiting on someone and for how long, reopened). Call it when reviewing how the work went — a daily suggestion or a weekly review — to find stuck work, repeated blockers and time sinks. Answers JSON. Without a day or range it covers today; a range spans at most 31 days.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "day": {
+          "type": "string",
+          "description": "YYYY-MM-DD, \"today\" or \"yesterday\"."
+        },
+        "from": {
+          "type": "string",
+          "description": "First day of a range, YYYY-MM-DD."
+        },
+        "to": {
+          "type": "string",
+          "description": "Last day of a range, YYYY-MM-DD (default: today)."
+        },
+        "stuck_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90,
+          "description": "An open task unchanged this many days counts as stuck (default 7)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "memory_search",
     "title": "Search PPM memory",
     "description": "Search the memories PPM keeps for this project and for every project, shared by Claude, Codex and Antigravity. Call it before you start work that may repeat something learned earlier (a preference of the user, a convention, a trap of this codebase), and when the chat's memory list says more were not listed. Answers one compact row per memory (id, scope, source, score, name, description); read the body with memory_read.",
