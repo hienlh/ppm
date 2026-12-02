@@ -8897,7 +8897,7 @@ async fn a_decision_write_settles_on_its_real_outcome() {
                         })]);
                         let r = req.clone();
                         match dispatch_acp_permission_response(&rpc, &cards, &mut pending, &req, token, true, Some(ack_tx), move |_, ack| {
-                            handoff.hand_off(&r, true, Some("ws".into()), None, None, ack, &cmd)
+                            handoff.hand_off(&r, true, Some("assistant_card".into()), None, None, ack, &cmd)
                         })
                         .await
                         {
@@ -8921,7 +8921,7 @@ async fn a_decision_write_settles_on_its_real_outcome() {
                     let dispatch = DispatchGuard::begin(&cards, &rid, token).unwrap();
                     Box::pin(async move {
                         let decided = send_decision(writer.send_owned(&frame), dispatch, Some(ack_tx), move |ack| {
-                            handoff.hand_off(&req, true, Some("ws".into()), None, None, ack, &cmd)
+                            handoff.hand_off(&req, true, Some("assistant_card".into()), None, None, ack, &cmd)
                         });
                         match decided.await.expect("the writer reports") {
                             Ok((handed, _dispatch)) => {
