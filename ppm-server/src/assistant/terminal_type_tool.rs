@@ -4,6 +4,7 @@
 //! at most [`TERMINAL_TYPE_MAX_CHARS`] characters, and the terminal keeps the AI-chat mark.
 use super::{
     full_mode::{TurnOrigin, UNATTENDED_REFUSAL},
+    private_paths::canonical_path,
     project_scope::{resolve_in, Listed},
     provenance::{AssistantProvenance, StartedBy},
     ASSISTANT_PROJECT,
@@ -56,22 +57,36 @@ fn turn_refusal(p: Option<&AssistantProvenance>) -> Option<String> {
     }
 }
 
-/// The folder the shell starts in: the project's own, or one inside it.
-fn start_folder(cwd: &Value, project: &Listed) -> Result<PathBuf, String> {
-    if cwd.is_null() || cwd == "" {
-        return Ok(PathBuf::from(&project.path));
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(crate::platform::strip_windows_verbatim(&path.to_string_lossy()))
     }
-    let Some(raw) = cwd
-        .as_str()
-        .filter(|c| c.encode_utf16().count() <= 4096 && !c.contains('\0'))
-    else {
-        return Err("`cwd` is not a valid folder path.".into());
-    };
-    let raw = raw.trim();
-    let dir = if Path::new(raw).has_root() || raw.starts_with('~') {
-        expand_user_path(raw)
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+/// The folder the shell starts in: the project's own, or one inside it, validated against both
+/// lexical spelling and resolved realpath so a symlink inside the project pointing outside cannot
+/// open a shell outside the project. Returns the validated canonical project root and target dir.
+fn start_folder(cwd: &Value, project: &Listed) -> Result<(Listed, PathBuf), String> {
+    let dir = if cwd.is_null() || cwd == "" {
+        PathBuf::from(&project.path)
     } else {
-        resolve_path(Path::new(&project.path), Path::new(raw))
+        let Some(raw) = cwd
+            .as_str()
+            .filter(|c| c.encode_utf16().count() <= 4096 && !c.contains('\0'))
+        else {
+            return Err("`cwd` is not a valid folder path.".into());
+        };
+        let raw = raw.trim();
+        if Path::new(raw).has_root() || raw.starts_with('~') {
+            expand_user_path(raw)
+        } else {
+            resolve_path(Path::new(&project.path), Path::new(raw))
+        }
     };
     let resolved_dir = resolve_path(&dir, Path::new(""));
     let resolved_root = resolve_path(Path::new(&project.path), Path::new(""));
@@ -83,7 +98,32 @@ fn start_folder(cwd: &Value, project: &Listed) -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    Ok(dir)
+    let Some(real_root) = canonical_path(&resolved_root).map(strip_verbatim) else {
+        return Err(format!("There is no folder at {}.", project.path));
+    };
+    let Some(real_dir) = canonical_path(&resolved_dir).map(strip_verbatim) else {
+        return Err(format!(
+            "`cwd` must be a folder inside project \"{}\" ({}); {} is not.",
+            project.name,
+            project.path,
+            dir.display()
+        ));
+    };
+    if !inside_dir(&real_dir, &real_root) {
+        return Err(format!(
+            "`cwd` must be a folder inside project \"{}\" ({}); {} is not.",
+            project.name,
+            project.path,
+            real_dir.display()
+        ));
+    }
+    Ok((
+        Listed {
+            name: project.name.clone(),
+            path: real_root.to_string_lossy().into_owned(),
+        },
+        real_dir,
+    ))
 }
 
 fn validate_call(
@@ -104,9 +144,8 @@ fn validate_call(
     if let Some(refused) = turn_refusal(provenance) {
         return Err(refused);
     }
-    let project = resolve_in(&args["project"], projects)?.clone();
-    let dir = start_folder(&args["cwd"], &project)?;
-    Ok((project, dir))
+    let project = resolve_in(&args["project"], projects)?;
+    start_folder(&args["cwd"], project)
 }
 
 pub(crate) async fn call(
@@ -266,6 +305,8 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let list = projects(&app);
+        let real_app = strip_verbatim(app.canonicalize().unwrap());
+        let real_sub = strip_verbatim(sub.canonicalize().unwrap());
 
         let (p, default_dir) = validate_call(
             true,
@@ -276,9 +317,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.name, "api");
-        assert_eq!(default_dir, app);
+        assert_eq!(PathBuf::from(&p.path), real_app);
+        assert_eq!(default_dir, real_app);
 
-        let (_, sub_dir) = validate_call(
+        let (p_sub, sub_dir) = validate_call(
             true,
             false,
             Some(&clean_ppm()),
@@ -286,7 +328,39 @@ mod tests {
             &json!({"project": "api", "command": "ls", "cwd": "sub"}),
         )
         .unwrap();
-        assert_eq!(sub_dir, sub);
+        assert_eq!(PathBuf::from(&p_sub.path), real_app);
+        assert_eq!(sub_dir, real_sub);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sub, app.join("inside-link")).unwrap();
+            let (_, linked_dir) = validate_call(
+                true,
+                false,
+                Some(&clean_ppm()),
+                &list,
+                &json!({"project": "api", "command": "ls", "cwd": "inside-link"}),
+            )
+            .unwrap();
+            assert_eq!(linked_dir, real_sub);
+
+            std::os::unix::fs::symlink(&outside, app.join("escape")).unwrap();
+            std::os::unix::fs::symlink(outside.join("dangling"), app.join("dangling")).unwrap();
+            for bad_cwd in ["escape", "escape/nested", "dangling"] {
+                let err = validate_call(
+                    true,
+                    false,
+                    Some(&clean_ppm()),
+                    &list,
+                    &json!({"project": "api", "command": "ls", "cwd": bad_cwd}),
+                )
+                .unwrap_err();
+                assert!(
+                    err.contains("must be a folder inside project \"api\""),
+                    "expected escape refusal for {bad_cwd}, got `{err}`"
+                );
+            }
+        }
 
         for (args, expected) in [
             (json!({"project": ASSISTANT_PROJECT, "command": "ls"}), "The Assistant's own chats are not a project"),
@@ -297,6 +371,70 @@ mod tests {
             let err = validate_call(true, false, Some(&clean_ppm()), &list, &args).unwrap_err();
             assert!(err.contains(expected), "expected `{expected}` in `{err}`");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outward_directory_link_is_refused_while_valid_subdirectory_passes_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-home");
+        let app = dir.path().join("api");
+        let sub = app.join("sub");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, app.join("escape")).unwrap();
+
+        let server = crate::test_server(home);
+        let app_str = app.to_string_lossy().into_owned();
+        api::db(server.clone(), move |db| {
+            db.execute(
+                "INSERT INTO projects(name, path, sort_order) VALUES ('api', ?1, 0)",
+                [&app_str],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        server
+            .chats
+            .set_test_origin(ASSISTANT_PROJECT, "sess-1", Some(TurnOrigin::Ws));
+
+        let refused = call(
+            &server,
+            "sess-1",
+            Some(&clean_ppm()),
+            &json!({"project": "api", "command": "pwd", "cwd": "escape"}),
+        )
+        .await;
+        assert_eq!(refused["isError"], true);
+        let text = refused["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("must be a folder inside project \"api\""), "{text}");
+        assert!(
+            server.terminals.list().is_empty(),
+            "no terminal may be created when cwd escapes via a symlink"
+        );
+
+        // Valid in-project subdirectory passes folder validation and reaches device delivery
+        // (here no viewer socket is attached, so device delivery fails and cleans up the terminal).
+        let sub_res = call(
+            &server,
+            "sess-1",
+            Some(&clean_ppm()),
+            &json!({"project": "api", "command": "pwd", "cwd": "sub"}),
+        )
+        .await;
+        let sub_text = sub_res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !sub_text.contains("must be a folder inside project"),
+            "valid subdirectory must pass cwd validation, got `{sub_text}`"
+        );
+        assert!(
+            sub_text.contains("Nothing was typed"),
+            "expected downstream device-delivery refusal after passing validation, got `{sub_text}`"
+        );
+        assert!(server.terminals.list().is_empty());
     }
 
     #[test]
