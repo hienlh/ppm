@@ -406,4 +406,28 @@ describe("service transport against the mock console host", () => {
     await until(() => s.rtts.length > 0, 7_000);
     expect(s.rtts[0]!).toBeGreaterThanOrEqual(0);
   }, 10_000);
+
+  test("a direct session gets a one-time relay code when it asks", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect(s.session()!.caps.enrollCode).toBe(true);
+    await t.send({ t: "enroll-code-request" });
+    await until(() => s.messages.some((m) => m.t === "enroll-code"));
+    const m = s.messages.find((x) => x.t === "enroll-code") as { code: string; path: string; expiresAt: number };
+    expect(m.path).toBe("relay");
+    expect(m.code).toMatch(/^[0-9A-Z]{12}$/);
+    expect(m.expiresAt).toBeGreaterThan(Date.now());
+  });
+
+  test("the relay is not told it may ask for one", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect(s.session()!.caps.enrollCode).toBe(false);
+  });
 });

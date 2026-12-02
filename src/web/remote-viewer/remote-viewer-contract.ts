@@ -13,6 +13,7 @@
  *   or privacy mode cannot work). PPM learns it from `/capabilities`, the console host from its
  *   `session` message.
  */
+import type { ReactNode } from "react";
 import type { QualityChoice, QualityPresetId } from "../../shared/remote-desktop-quality";
 import type { DecoderStatus } from "./use-h264-canvas-decoder";
 import type { InputBlocked } from "./remote-desktop-input-blocked-bar";
@@ -103,6 +104,8 @@ export interface RemoteViewerHost {
   cursorToggle?: boolean;
   /** A second line for the stats box: what the host itself reports. Absent = none. */
   statsExtra?: RemoteViewerStatsExtra | null;
+  /** Extra items at the end of the settings menu (desktop) and the More panel (phone). */
+  menuActions?: RemoteViewerMenuAction[];
   /** What fixes a host that has no clipboard tool; null when clipboard sync works. */
   clipboardFix: HostFixCommand | null;
   /** Runs a fix command on the host. Only PPM's viewer has a terminal to do it in. */
@@ -114,4 +117,12 @@ export interface RemoteViewerStatsExtra {
   line: string;
   /** Written as `data-*` attributes on the box, so a test or a screenshot script can read them. */
   data: Record<string, string | number>;
+}
+
+/** One action a host adds to the viewer's menus, e.g. the console host's relay code. */
+export interface RemoteViewerMenuAction {
+  id: string;
+  label: string;
+  icon: ReactNode;
+  onSelect: () => void;
 }

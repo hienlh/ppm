@@ -37,6 +37,7 @@ import {
 } from "./remote-desktop-resolution-list";
 import type { HostMode } from "./remote-viewer-host-types";
 import type { RemoteDisplay } from "./remote-viewer-host-types";
+import type { RemoteViewerMenuAction } from "./remote-viewer-contract";
 
 export interface RemoteDesktopToolbarProps {
   displays: RemoteDisplay[];
@@ -110,6 +111,8 @@ export interface RemoteDesktopToolbarProps {
 
   statsVisible: boolean;
   onToggleStats: () => void;
+  /** The host's own items, after the screenshot and recording ones. */
+  menuActions?: RemoteViewerMenuAction[];
 }
 
 const BUTTON = "flex size-7 shrink-0 items-center justify-center rounded bg-black/40 text-white/70 "
@@ -126,7 +129,7 @@ export function RemoteDesktopToolbar({
   privacyOn, privacyReason, privacyCanBlank, onSetPrivacyOn,
   recording, recordingElapsedSec, recordingSupported, onToggleRecording, onScreenshot,
   clipboardEnabled, onSetClipboardEnabled,
-  statsVisible, onToggleStats,
+  statsVisible, onToggleStats, menuActions,
 }: RemoteDesktopToolbarProps) {
   // The server treats "no displayId" as the primary, so the radio group has to resolve the same
   // way or the menu shows nothing selected on a session that never picked explicitly.
@@ -371,6 +374,12 @@ export function RemoteDesktopToolbar({
                 : <><Circle className="size-3.5" /> Start recording</>}
             </DropdownMenuItem>
           )}
+          {menuActions && menuActions.length > 0 && <DropdownMenuSeparator />}
+          {menuActions?.map((a) => (
+            <DropdownMenuItem key={a.id} onSelect={a.onSelect} data-testid={`remote-desktop-action-${a.id}`}>
+              {a.icon} {a.label}
+            </DropdownMenuItem>
+          ))}
         </DropdownMenuContent>
       </DropdownMenu>
 

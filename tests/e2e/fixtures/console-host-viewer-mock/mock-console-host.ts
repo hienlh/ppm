@@ -43,6 +43,11 @@ export interface MockConsoleHostOptions {
   tunnelOrigin?: string;
   /** An administrator gave the tunnel door full rights; by default it acts as the signed-in user. */
   tunnelFull?: boolean;
+  /** Report `capped: false` in `session` whatever the rights, as the service did before it sent
+   *  the real value; the rights themselves stay capped. */
+  reportUncapped?: boolean;
+  /** The relay code a direct session gets for `enroll-code-request` (default: the relay's own). */
+  relayCodeForRequest?: string;
   /** The machine has sound to send (`caps.audio`); false answers `audio{on}` with `blocked{unsupported}`. */
   audio?: boolean;
   /** Codes accepted for each path, as the installer would have printed them. */
@@ -283,7 +288,7 @@ class Connection {
     this.sessionId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
     const displays = this.host.opts.displays ?? [{ id: "\\\\.\\DISPLAY1", label: "Mock Monitor", primary: true, x: 0, y: 0, width: this.host.opts.width, height: this.host.opts.height }];
     await this.sendControl({
-      t: "session", sessionId: this.sessionId, path: this.path, capped: this.capped,
+      t: "session", sessionId: this.sessionId, path: this.path, capped: this.host.opts.reportUncapped ? false : this.capped,
       control: false, displays, display: 0, caps, quality: { tier: "balanced", fps: this.host.opts.fps ?? 15 },
       expiresAt: Date.now() + 8 * 3600_000, coreVersion: "0.0.0-mock", uiVersion: null,
     });
@@ -402,8 +407,13 @@ class Connection {
         return this.sendControl({ t: "clipboard", text: "copied on the mock host" });
       case "ping":
         return this.sendControl({ t: "pong", n: msg.n as number });
-      case "enroll-code-request":
-        return this.sendControl({ t: "enroll-code", code: "7K3M-9QXR-2ABP", path: "relay", expiresAt: Date.now() + 600_000 });
+      case "enroll-code-request": {
+        // Direct sessions only, as the service does; the code is the relay door's.
+        if (this.path !== "direct") throw new Error("enroll-code-request off the direct path");
+        const code = this.host.opts.relayCodeForRequest ?? this.host.opts.enrollCodes.relay ?? "4D8R-1ZXW-9HTN";
+        this.host.log(this.path, "relay-code");
+        return this.sendControl({ t: "enroll-code", code: code.replace(/-/g, ""), path: "relay", expiresAt: Date.now() + 600_000 });
+      }
       case "display": case "ack": case "keyframe":
         return;
       default:

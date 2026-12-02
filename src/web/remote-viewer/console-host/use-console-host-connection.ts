@@ -21,6 +21,10 @@ import { isDecoderReset, isKeyFrame, type ConfirmChallengeMsg } from "../transpo
 import { codecFromAccessUnit } from "./h264-codec-from-access-unit";
 import { toConsoleMessages } from "./console-input-mapper";
 import { nextDisplayId, toViewerDisplays } from "./console-host-displays";
+import type { RelayCodeState } from "./console-host-relay-code";
+
+/** How long to wait for the service's `enroll-code` before saying it did not answer. */
+const RELAY_CODE_TIMEOUT_MS = 8_000;
 
 /** The service's `stats`, about once a second. */
 export interface ConsoleServiceStats {
@@ -69,6 +73,10 @@ export interface ConsoleHostState {
   stats: ConsoleServiceStats | null;
   /** The latest ping round trip, ms. */
   rttMs: number | null;
+  /** A relay enrolment code asked for from this (direct) session. */
+  relayCode: RelayCodeState;
+  requestRelayCode: () => void;
+  dismissRelayCode: () => void;
   /** Per-action fingerprint confirmation (relay): the service asks for it with `caps.confirm`. */
   confirm: ConsoleConfirmState;
   requestConfirm: (kind: ConsoleActionKind) => void;
@@ -108,6 +116,8 @@ export function useConsoleHostConnection(
   const videoCodecRef = useRef<string | null>(null);
   const [serviceStats, setServiceStats] = useState<ConsoleServiceStats | null>(null);
   const [rttMs, setRttMs] = useState<number | null>(null);
+  const [relayCode, setRelayCode] = useState<RelayCodeState>({ status: "idle" });
+  const relayCodeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null, challenge: null });
   const challengeRef = useRef<ConfirmChallengeMsg | null>(null);
   const lastActionKind = useRef<ConsoleActionKind>("click");
@@ -217,6 +227,12 @@ export function useConsoleHostConnection(
         setServiceStats({ encoder: msg.encoder, fps: msg.fps, kbps: msg.kbps, queueMs: msg.queueMs, dropped: msg.dropped, width: msg.width, height: msg.height });
         return;
       case "displays": setSession((s) => (s ? { ...s, displays: msg.displays, display: msg.display } : s)); setDisplayIndex(msg.display); return;
+      case "enroll-code":
+        if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+        // Only the code this session asked for: one arriving unasked is not shown.
+        setRelayCode((c) => (c.status === "asking" && msg.path === "relay"
+          ? { status: "ready", code: msg.code, expiresAt: msg.expiresAt } : c));
+        return;
       case "clipboard": {
         if (!optsRef.current.clipboardSync) return;
         const text = msg.text;
@@ -277,7 +293,10 @@ export function useConsoleHostConnection(
     };
   }, [generation, opts.url, opts.path, onMessage, onVideo]);
 
-  useEffect(() => () => { if (clipboardTimer.current) clearTimeout(clipboardTimer.current); }, []);
+  useEffect(() => () => {
+    if (clipboardTimer.current) clearTimeout(clipboardTimer.current);
+    if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+  }, []);
 
   // As soon as a confirmation is needed, ask the service what it would confirm, so the prompt can
   // name the admin program before the user touches the fingerprint reader.
@@ -411,6 +430,18 @@ export function useConsoleHostConnection(
     video: videoInfo,
     stats: serviceStats,
     rttMs,
+    relayCode,
+    requestRelayCode: () => {
+      if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+      setRelayCode({ status: "asking" });
+      send({ t: "enroll-code-request" });
+      relayCodeTimer.current = setTimeout(() => setRelayCode((c) => (c.status === "asking"
+        ? { status: "error", message: "The machine did not answer. Try again." } : c)), RELAY_CODE_TIMEOUT_MS);
+    },
+    dismissRelayCode: () => {
+      if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
+      setRelayCode({ status: "idle" });
+    },
   };
 
   return { connection, console: consoleState };
