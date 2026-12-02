@@ -23,7 +23,7 @@ const MAX_ANCESTORS: usize = 20;
 const CRASH: &str = "\0crash";
 const ANSWER_ERROR: &str = "answer must be keep, open or revert, and files must name each file's path and version";
 mod turn_calls;
-mod comparison;
+pub(crate) mod comparison;
 mod answers;
 mod turn_revert;
 pub(crate) mod capture;

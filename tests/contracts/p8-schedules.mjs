@@ -13,17 +13,26 @@ const SERVERS = [
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const STAMPS = new Set(["created_at", "updated_at", "last_run_at", "started_at", "ended_at", "since", "restartAt"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_MINUTE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/;
+const ISO_SECOND = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$/;
+const isSixFieldCron = expr => typeof expr === "string" && expr.trim().split(/\s+/).length === 6;
 
 // What a record keeps of a value: clock stamps and generated ids are checked for shape, not value.
-function scrub(v, key = "") {
-  if (Array.isArray(v)) return v.map(x => scrub(x, key));
-  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x, k)]));
+function scrub(v, key = "", cronExpr = null) {
+  if (Array.isArray(v)) return v.map(x => scrub(x, key, cronExpr));
+  if (v && typeof v === "object") {
+    const nextCron = typeof v.cron_expr === "string" ? v.cron_expr : cronExpr;
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x, k, nextCron)]));
+  }
   if (key === "pid" && typeof v === "number") return "<pid>";
   if (typeof v === "string") {
     if (STAMPS.has(key)) return "<stamp>";
     if (UUID.test(v)) return "<uuid>";
-    // A seconds cron's next fire depends on which second each server was asked in.
-    if (key === "next_fire_at") return /^\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(v) ? "<minute>" : /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$/.test(v) ? "<second>" : v;
+    // Decide <second> vs <minute> by cron shape so a 6-field cron whose next fire lands on :00 stays "<second>".
+    if (key === "next_fire_at") {
+      if (isSixFieldCron(cronExpr)) return ISO_SECOND.test(v) ? "<second>" : v;
+      return ISO_MINUTE.test(v) ? "<minute>" : ISO_SECOND.test(v) ? "<second>" : v;
+    }
     return v.replace(/(sched|missing)-(8303|8305)/g, "$1-<port>").replace(/Invalid cron expression: .*/g, "Invalid cron expression: <library text>").replace(/failed:\d+/, "failed:<run>");
   }
   return v;

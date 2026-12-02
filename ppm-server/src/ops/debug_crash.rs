@@ -2,7 +2,7 @@
 //! Enabled only when `PPM_DEBUG_CRASH_ROUTE` is `1` or `true` (case-insensitive, trimmed).
 use crate::Server;
 use axum::{
-    extract::OriginalUri,
+    extract::{OriginalUri, State},
     http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -21,28 +21,22 @@ pub fn is_enabled() -> bool {
     is_enabled_value(std::env::var("PPM_DEBUG_CRASH_ROUTE").ok().as_deref())
 }
 
-async fn unmatched(
+pub fn routes() -> Router<Server> {
+    let debug = Router::new()
+        .route("/crash", get(crash))
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
+    Router::new().nest("/api/debug", debug)
+}
+
+async fn crash(
+    State(s): State<Server>,
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    if method == Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
-
-pub fn routes() -> Router<Server> {
-    let debug = Router::new()
-        .route("/crash", get(crash))
-        .fallback(unmatched)
-        .method_not_allowed_fallback(unmatched);
-    Router::new().nest("/api/debug", debug)
-}
-
-async fn crash(OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Response {
     if !is_enabled() {
-        return crate::app_shell(uri, headers).await;
+        return crate::static_files::unmatched_for(&s, &method, &uri, &headers).await;
     }
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(25)).await;

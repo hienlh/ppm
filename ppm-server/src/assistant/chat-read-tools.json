@@ -1,0 +1,108 @@
+[
+  {
+    "name": "chat_list_sessions",
+    "title": "List a project's chats",
+    "description": "List a project's chat sessions, pinned first, then most recently active. `query` keeps only chats whose title contains it; use chat_search to look inside the messages.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "query": {
+          "type": "string",
+          "description": "Only chats whose title contains this text."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "How many (default 30)."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many to skip, for the next page."
+        }
+      },
+      "required": ["project"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_search",
+    "title": "Search a project's chats",
+    "description": "Search a project's chats by title and message text. Each hit names its session id, provider and a snippet; read the conversation with chat_read_messages.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Words to look for."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "description": "How many hits (default 20)."
+        }
+      },
+      "required": ["project", "query"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_read_messages",
+    "title": "Read a chat",
+    "description": "Read the newest messages of one chat session in a project, oldest first. To read further back, call again with `before` set to the `start` the previous answer gave.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "The session id, from chat_list_sessions or chat_search."
+        },
+        "providerId": {
+          "type": "string",
+          "enum": ["claude", "codex"],
+          "description": "The session's provider, when known."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "How many messages (default 30)."
+        },
+        "before": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Read the messages before this index."
+        }
+      },
+      "required": ["project", "sessionId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  }
+]

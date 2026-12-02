@@ -16,7 +16,12 @@ fn is_share_page(path: &str) -> bool {
 
 pub async fn headers(req: Request, next: Next) -> Response {
     if is_share_page(req.uri().path()) {
-        return next.run(req).await;
+        let mut res = next.run(req).await;
+        // Axum's MethodRouter attaches `Allow` even on custom fallbacks; Hono only sends `Allow` on 405.
+        if res.status() != StatusCode::METHOD_NOT_ALLOWED {
+            res.headers_mut().remove(header::ALLOW);
+        }
+        return res;
     }
     if req.method() == Method::OPTIONS {
         let mut out = HeaderMap::new();
@@ -32,9 +37,17 @@ pub async fn headers(req: Request, next: Next) -> Response {
         }
         return (StatusCode::NO_CONTENT, out).into_response();
     }
+    let null_origin = req.uri().path() == "/api/design-preview/content"
+        || req.uri().path().starts_with("/api/design-preview/content/");
     let mut res = next.run(req).await;
+    if res.status() != StatusCode::METHOD_NOT_ALLOWED {
+        res.headers_mut().remove(header::ALLOW);
+    }
     if !res.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
-        res.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        res.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static(if null_origin { "null" } else { "*" }),
+        );
     }
     res
 }

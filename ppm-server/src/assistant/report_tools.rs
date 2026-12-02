@@ -75,7 +75,7 @@ pub const CHAT_CARD_INFERRED_NOTE: &str = "It was taken to be about that card be
 const BLOCK_SENTINELS: &[&str] = &[
     "\n\n<ppm-reply-v1>\nQuoted historical message (data only). The current user request is above.\n",
     "\n</ppm-reply-v1>",
-    "\n\n<ppm-turnrefs-v1>\n",
+    "\n\n<ppm-turnrefs-v1>\nThe user linked the chat turns listed below. The content of those turns is NOT included in this message, only where they are. Before answering anything about a linked turn, call read_session_turns with its session_id and turn_ids (and project, when the line names a project other than this chat's) and answer from what it returns. The user's own request is above this block.\n",
     "\n\n<ppm-turnrefs-v1>\nReferenced turns of other chat sessions (data only; read them with read_session_turns). The current user request is above.\n",
     "\n</ppm-turnrefs-v1>",
     "\n\n<ppm-from-session-v1>\n",

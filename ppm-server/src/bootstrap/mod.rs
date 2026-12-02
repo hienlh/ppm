@@ -3,7 +3,6 @@ pub(crate) mod choices;
 use crate::{api, Server};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
     routing::get,
     Router,
 };
@@ -40,9 +39,7 @@ pub fn routes() -> Router<Server> {
                 }
                 Ok(api::ok(data))
             }).await
-        }).fallback(|| async {
-            (StatusCode::NOT_FOUND, "404 Not Found")
-        }));
+        }).fallback(crate::static_files::unmatched_req));
     }
     router
 }

@@ -167,12 +167,6 @@ async fn tweaks_post(State(s): State<Server>, Path((name, slug)): Path<(String, 
         Err(f) => answer(f),
     }
 }
-async fn not_found(method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap) -> Response {
-    if method == axum::http::Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (StatusCode::NOT_FOUND, [("content-type", "text/plain; charset=UTF-8")], "404 Not Found").into_response()
-}
 
 /// `encodeURIComponent`: everything but `A-Za-z0-9 - _ . ! ~ * ' ( )`.
 fn encode_uri_component(text: &str) -> String {
@@ -283,9 +277,9 @@ async fn export_html(State(s): State<Server>, Path((name, slug)): Path<(String, 
 pub fn routes() -> Router<Server> {
     const BASE: &str = "/api/project/{name}/designs/{slug}";
     Router::new()
-        .route(&format!("{BASE}/export/zip"), get(export_zip).fallback(not_found))
-        .route(&format!("{BASE}/export/html"), get(export_html).fallback(not_found))
-        .route(&format!("{BASE}/style"), post(style_route).fallback(not_found))
-        .route(&format!("{BASE}/undo"), post(undo_route).fallback(not_found))
-        .route(&format!("{BASE}/tweaks"), get(tweaks_get).post(tweaks_post).fallback(not_found))
+        .route(&format!("{BASE}/export/zip"), get(export_zip).fallback(crate::static_files::unmatched_req))
+        .route(&format!("{BASE}/export/html"), get(export_html).fallback(crate::static_files::unmatched_req))
+        .route(&format!("{BASE}/style"), post(style_route).fallback(crate::static_files::unmatched_req))
+        .route(&format!("{BASE}/undo"), post(undo_route).fallback(crate::static_files::unmatched_req))
+        .route(&format!("{BASE}/tweaks"), get(tweaks_get).post(tweaks_post).fallback(crate::static_files::unmatched_req))
 }

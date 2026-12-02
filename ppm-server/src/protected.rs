@@ -1,8 +1,8 @@
 //! Credential identities are collected with metadata calls. Never read credential contents.
+use crate::storage::platform_win;
 use std::{
     collections::HashSet,
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::RwLock,
     time::SystemTime,
@@ -14,8 +14,10 @@ pub(crate) struct Identity {
     inode: u64,
     birth: Option<SystemTime>,
 }
+#[cfg(unix)]
 impl From<&fs::Metadata> for Identity {
     fn from(m: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
         Self {
             device: m.dev(),
             inode: m.ino(),
@@ -23,10 +25,22 @@ impl From<&fs::Metadata> for Identity {
         }
     }
 }
+#[cfg(windows)]
+fn win_meta_sig(m: &fs::Metadata) -> Option<(u64, u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    let ct = m.creation_time();
+    let wt = m.last_write_time();
+    if ct == 0 && wt == 0 {
+        return None;
+    }
+    Some((ct, wt, m.file_size()))
+}
 #[derive(Default)]
 struct Known {
     current: HashSet<(u64, u64)>,
     previous: HashSet<Identity>,
+    #[cfg(windows)]
+    win_meta: HashSet<(u64, u64, u64)>,
 }
 pub struct Protected {
     files: Vec<PathBuf>,
@@ -66,10 +80,22 @@ impl Protected {
     }
     pub fn refresh(&self) -> io::Result<()> {
         let mut ids = HashSet::new();
+        #[cfg(windows)]
+        let mut win_sigs = HashSet::new();
         for path in &self.files {
             match fs::metadata(path) {
                 Ok(m) => {
+                    #[cfg(unix)]
                     ids.insert(Identity::from(&m));
+                    #[cfg(windows)]
+                    {
+                        if let Ok((device, inode, _)) = platform_win::file_identity_path(path, true) {
+                            ids.insert(Identity { device, inode, birth: m.created().ok() });
+                        }
+                        if let Some(sig) = win_meta_sig(&m) {
+                            win_sigs.insert(sig);
+                        }
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),
@@ -82,8 +108,18 @@ impl Protected {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
+            #[cfg(unix)]
             ids.insert(Identity::from(&m));
-            if m.is_dir() {
+            #[cfg(windows)]
+            {
+                if let Ok((device, inode, _)) = platform_win::file_identity_path(&path, false) {
+                    ids.insert(Identity { device, inode, birth: m.created().ok() });
+                }
+                if let Some(sig) = win_meta_sig(&m) {
+                    win_sigs.insert(sig);
+                }
+            }
+            if m.is_dir() && !platform_win::is_symlink_or_reparse(&m) {
                 for entry in fs::read_dir(path)? {
                     pending.push(entry?.path());
                 }
@@ -96,6 +132,8 @@ impl Protected {
             .map_err(|_| io::Error::other("credential registry unavailable"))?;
         known.current = ids.iter().map(|id| (id.device, id.inode)).collect();
         known.previous.extend(ids);
+        #[cfg(windows)]
+        known.win_meta.extend(win_sigs);
         Ok(())
     }
     pub(crate) fn snapshot(&self) -> io::Result<Vec<Identity>> {
@@ -114,15 +152,63 @@ impl Protected {
         Ok(())
     }
     pub fn refuses(&self, m: &fs::Metadata) -> io::Result<bool> {
-        if m.is_file() && m.nlink() > 1 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if m.is_file() && m.nlink() > 1 {
+                self.refresh()?;
+            }
+            let known = self
+                .known
+                .read()
+                .map_err(|_| io::Error::other("credential registry unavailable"))?;
+            Ok(known.current.contains(&(m.dev(), m.ino()))
+                || known.previous.contains(&Identity::from(m)))
+        }
+        #[cfg(windows)]
+        {
+            let known = self
+                .known
+                .read()
+                .map_err(|_| io::Error::other("credential registry unavailable"))?;
+            Ok(win_meta_sig(m).is_some_and(|sig| known.win_meta.contains(&sig)))
+        }
+    }
+    #[allow(dead_code)]
+    pub fn refuses_file(&self, file: &fs::File) -> io::Result<bool> {
+        let meta = file.metadata()?;
+        let (dev, ino, nlink) = platform_win::file_identity_handle(file)?;
+        if meta.is_file() && nlink > 1 {
             self.refresh()?;
         }
         let known = self
             .known
             .read()
             .map_err(|_| io::Error::other("credential registry unavailable"))?;
-        Ok(known.current.contains(&(m.dev(), m.ino()))
-            || known.previous.contains(&Identity::from(m)))
+        let id = Identity {
+            device: dev,
+            inode: ino,
+            birth: meta.created().ok(),
+        };
+        Ok(known.current.contains(&(dev, ino)) || known.previous.contains(&id))
+    }
+    #[allow(dead_code)]
+    pub fn refuses_path(&self, path: &Path) -> io::Result<bool> {
+        let meta = fs::metadata(path)?;
+        let (dev, ino, nlink) = platform_win::file_identity_path(path, true)?;
+        if meta.is_file() && nlink > 1 {
+            self.refresh()?;
+        }
+        let known = self
+            .known
+            .read()
+            .map_err(|_| io::Error::other("credential registry unavailable"))?;
+        let id = Identity {
+            device: dev,
+            inode: ino,
+            birth: meta.created().ok(),
+        };
+        Ok(known.current.contains(&(dev, ino)) || known.previous.contains(&id))
     }
 }
 

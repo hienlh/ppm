@@ -135,6 +135,27 @@ pub(crate) fn parse_transcript(s:&Server,path:&std::path::Path,id:&str)->Result<
     if config==json!({}) {config=Value::Null;}
     Ok(Some((history, config)))
 }
+pub(crate) fn load_project_messages(s: &Server, path: &str, id: &str, provider_id: &str) -> Result<Vec<Value>, api::Failure> {
+    if provider_id == "codex" {
+        super::rollout::read(s, path, id)
+    } else {
+        transcript(s, path, id)
+    }
+}
+
+pub(crate) fn page_messages(all: &[Value], limit: usize, before: Option<usize>) -> (usize, usize, &[Value]) {
+    let total = all.len();
+    let end = before.unwrap_or(total).min(total);
+    let mut start = end.saturating_sub(limit);
+    if start > 0 && start < total {
+        start = (start.saturating_sub(limit)..=start)
+            .rev()
+            .find(|&n| all[n]["role"] == "user")
+            .unwrap_or(start);
+    }
+    (start, total, &all[start..end])
+}
+
 pub(crate) fn last_assistant(s:&Server,path:&str,id:&str,codex:bool)->Result<Value,api::Failure>{
     let messages=if codex { super::rollout::read(s,path,id)? } else { transcript(s,path,id)? };
     Ok(messages.into_iter().rev().find(|m|m["role"]=="assistant" && m["content"].as_str().is_some_and(|text|!text.is_empty())).map(|m|m["content"].clone()).unwrap_or(Value::Null))

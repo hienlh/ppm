@@ -15,7 +15,7 @@ use super::{
 use crate::{
     api,
     design_share::{
-        invalid_page,
+        invalid_page_for,
         limits::{self, Read},
         links::{self, Resolved},
     },
@@ -289,7 +289,7 @@ fn design_title(dir: &std::path::Path, slug: &str) -> String {
 }
 
 pub fn routes() -> Router<Server> {
-    let miss = || async { invalid_page().await };
+    let miss = invalid_page_for;
     Router::new()
         .route(
             "/{code}/comments",

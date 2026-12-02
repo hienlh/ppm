@@ -102,7 +102,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/grid/export", axum::routing::post(sqlite_routes::grid_export))
         .route("/api/db/connections/{id}/grid/cell", axum::routing::post(sqlite_routes::grid_cell))
         .route("/api/db/connections/{id}/export", get(sqlite_routes::export))
-        .route("/api/db/grid-export/{ticket}", axum::routing::any(export_routes::download))
+        .route("/api/db/grid-export/{ticket}", get(export_routes::download))
         .route("/api/db/connections/{id}/changeset/preview", axum::routing::post(sqlite_routes::changeset_preview))
         .route("/api/db/connections/{id}/changeset/apply", axum::routing::post(sqlite_routes::changeset_apply))
         .route("/api/db/connections/{id}/cell", axum::routing::put(sqlite_routes::cell))

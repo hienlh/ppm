@@ -3,6 +3,7 @@ use crate::{
     basic::settings_store,
     network::supervisor_state::read_status,
     notifications::http,
+    storage::platform_win,
     Server,
 };
 use axum::{
@@ -16,9 +17,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -113,11 +113,7 @@ fn atomic_write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         seq,
     ));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut f = platform_win::open_private_create_new(&tmp)?;
     if let Err(e) = f.write_all(content) {
         drop(f);
         let _ = fs::remove_file(&tmp);
@@ -148,12 +144,7 @@ pub fn get_machine_id(home: &Path) -> Result<String, String> {
     // Stage the complete private file before publishing so no concurrent process
     // or crash before publication can ever observe an empty or partial machine-id.
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
+        let mut f = platform_win::open_private_create_new(&tmp).map_err(|e| e.to_string())?;
         if let Err(e) = f.write_all(id.as_bytes()).and_then(|_| f.sync_data()) {
             drop(f);
             let _ = fs::remove_file(&tmp);
@@ -649,6 +640,7 @@ pub fn routes() -> Router<Server> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -670,8 +662,11 @@ mod tests {
             saved_at: "2026-12-01T00:00:00Z".into(),
         };
         save_cloud_auth(&dir, &auth).unwrap();
-        let mode = fs::metadata(auth_file(&dir)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(auth_file(&dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert_eq!(get_cloud_auth(&dir).unwrap().email, "a@b.test");
 
         let dev = CloudDevice {
@@ -683,8 +678,11 @@ mod tests {
             linked_at: "2026-12-01T00:00:00Z".into(),
         };
         save_cloud_device(&dir, &dev).unwrap();
-        let dmode = fs::metadata(device_file(&dir)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(dmode, 0o600);
+        #[cfg(unix)]
+        {
+            let dmode = fs::metadata(device_file(&dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode, 0o600);
+        }
         assert_eq!(get_cloud_device(&dir).unwrap().device_id, "dev-1");
 
         remove_cloud_auth(&dir);
@@ -760,8 +758,11 @@ mod tests {
         for id in &observed {
             assert_eq!(id, &persisted);
         }
-        let mode = fs::metadata(machine_id_file(&dir)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(machine_id_file(&dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -140,15 +140,24 @@ fn save(home: &Path) {
         s.issues.retain(|i| now - i.last_seen < KEEP_ISSUES_MS);
         s.dismissed.retain(|_, at| now - at.as_f64().unwrap_or(0.0) as i64 <= 2 * KEEP_ISSUES_MS);
         s.skipped.retain(|_, at| now - at.as_f64().unwrap_or(0.0) as i64 <= KEEP_ISSUES_MS);
-        let tmp = format!("{}.tmp", state_path(home).display());
+        let tmp = format!(
+            "{}.{}.{}.tmp",
+            state_path(home).display(),
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
         let text = serde_json::to_string(&*s).unwrap_or_default();
         let wrote = {
-            use std::os::unix::fs::OpenOptionsExt;
             use std::io::Write;
-            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()))
+            crate::storage::platform_win::open_private_create_new(Path::new(&tmp))
+                .and_then(|mut f| f.write_all(text.as_bytes()))
         };
         if wrote.is_ok() {
-            let _ = std::fs::rename(&tmp, state_path(home));
+            if std::fs::rename(&tmp, state_path(home)).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     });
 }

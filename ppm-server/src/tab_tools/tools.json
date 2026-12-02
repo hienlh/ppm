@@ -53,6 +53,56 @@
     }
   },
   {
+    "name": "open_url",
+    "title": "Show a running web app in PPM",
+    "description": "Show a web server running on this machine, such as a dev server at http://localhost:5173, in a PPM tab on the device the user is chatting from. On a phone or another computer PPM reaches it through a private Tailscale forward when the host has Tailscale. Call it once the server is up, so the user watches the app while you work on it. Only this machine's own servers: give the user any other link in your reply. Nothing about the page comes back; check it with your own tools if you need to.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "The page on this machine, such as http://localhost:5173/admin, or just its port."
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "open_branch_review",
+    "title": "Open Branch Review in PPM",
+    "description": "Open PPM's Branch Review tab on the device the user is chatting from: every file a branch changed against the branch it was cut from, one diff per file, each with a box the user ticks once reviewed. Call it when you finish work on a branch, so the user reviews it there. It shows commits only: commit your work first. The result says how many files changed, and how many still have uncommitted changes that the review leaves out. Without `head` it reviews the branch checked out; without `base`, main or master.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string",
+          "description": "The branch the work is measured against (default main, else master)."
+        },
+        "head": {
+          "type": "string",
+          "description": "The branch to review (default the branch checked out)."
+        },
+        "repo": {
+          "type": "string",
+          "description": "The repository's folder, relative to the project folder or absolute. Needed only when the project folder holds several repositories."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "search_sessions",
     "title": "Search this project's chats",
     "description": "Search the titles and the prompt and answer text of this project's earlier chat sessions (Claude and Codex). Call it when the user mentions something discussed or decided in another chat (\"where we talked about X\", \"the fix from last week\") instead of asking them to find it. Each content match names its session and turn; read the turn with read_session_turns. It does not search what tools printed, and it reads only what PPM has already indexed: the answer says when that index is incomplete.",
