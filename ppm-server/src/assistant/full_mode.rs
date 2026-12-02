@@ -24,6 +24,30 @@ pub(crate) const PER_TURN: usize = 10;
 pub(crate) const PER_HOUR: usize = 30;
 const HOUR_MS: i64 = 60 * 60_000;
 
+/// How a message arriving during a running turn should be scheduled (`priority` field).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MessagePriority {
+    /// Interrupt or steer immediately (`priority: "now"`, or legacy WS `queued && sendNow`).
+    Now,
+    /// Steer at the next step when steerable (`priority: "next"`).
+    Next,
+    /// Wait behind the running turn and open its own turn once it finishes (`priority: "later"`).
+    Later,
+}
+
+impl MessagePriority {
+    /// Explicit priority on the message (`None` for a plain browser WS message that omits `priority` and `sendNow`).
+    pub(crate) fn of_message(msg: &Value) -> Option<Self> {
+        match msg["priority"].as_str() {
+            Some("now") => Some(Self::Now),
+            Some("next") => Some(Self::Next),
+            Some("later") => Some(Self::Later),
+            _ if msg["queued"] == true && msg["sendNow"] == true => Some(Self::Now),
+            _ => None,
+        }
+    }
+}
+
 /// Who started a turn, as the server saw its opening message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnOrigin {
@@ -37,6 +61,8 @@ pub(crate) enum TurnOrigin {
     Watch,
     /// Another chat's message.
     Session,
+    /// An extension or headless REST turn (`_extension`).
+    Extension,
 }
 impl TurnOrigin {
     /// The origin a queued message carries into its turn. Flags are the server's: the socket reader strips
@@ -48,6 +74,8 @@ impl TurnOrigin {
             Self::Telegram
         } else if msg["_watchTurn"] == true {
             Self::Watch
+        } else if msg["_extension"].is_string() {
+            Self::Extension
         } else if msg["_systemTurn"] == true {
             Self::PpmUi
         } else {
@@ -59,7 +87,14 @@ impl TurnOrigin {
         matches!(self, Self::Ws | Self::Telegram)
     }
     pub(crate) fn channel(self) -> &'static str {
-        match self { Self::Ws=>"ws", Self::Telegram=>"telegram", Self::Watch=>"watch", Self::Session=>"session", Self::PpmUi=>"ppm" }
+        match self {
+            Self::Ws => "ws",
+            Self::Telegram => "telegram",
+            Self::Watch => "watch",
+            Self::Session => "session",
+            Self::PpmUi => "ppm",
+            Self::Extension => "extension",
+        }
     }
     /// `telegram` when the turn was typed there, else `ppm`: what a settings change records as its origin.
     pub(crate) fn change_origin(self) -> &'static str {
@@ -68,6 +103,39 @@ impl TurnOrigin {
         } else {
             "ppm"
         }
+    }
+    /// Matches TS `chat-turn-origin.ts:49` (`!m.scripted && m.priority !== "later" && m.origin !== "extension"`):
+    /// sets `active` when opening from idle or when a non-scripted, non-extension, non-watch message with
+    /// priority != `later` joins a running turn (including a `Session` `next` steer, which drops a user turn
+    /// from `Ws`/`Telegram` to `Session` so Full mode no longer auto-approves it).
+    pub(crate) fn claim_on_arrive(
+        active: &mut Option<Self>,
+        next: &mut Option<Self>,
+        running: bool,
+        incoming: Self,
+        priority: Option<MessagePriority>,
+    ) {
+        let joins_running = !matches!(incoming, Self::Extension | Self::Watch) && priority != Some(MessagePriority::Later);
+        if !running {
+            *active = Some(incoming);
+            *next = None;
+        } else if joins_running {
+            *active = Some(incoming);
+        }
+    }
+    /// Matches TS `noteQueuedTurnOrigin` (+ person overriding queued extension turn): records who will own the
+    /// next turn opened from the queue behind a running turn.
+    pub(crate) fn note_queued(next: &mut Option<Self>, was_running: bool, incoming: Self) {
+        if !was_running {
+            return;
+        }
+        if next.is_none() || (incoming.is_user() && *next == Some(Self::Extension)) {
+            *next = Some(incoming);
+        }
+    }
+    /// Matches TS `turnOriginAfterTurn`: promotes the queued message's owner once the running turn ends.
+    pub(crate) fn after_turn(active: &mut Option<Self>, next: &mut Option<Self>) {
+        *active = next.take();
     }
 }
 
@@ -183,10 +251,74 @@ mod tests {
     fn a_message_says_who_started_its_turn() {
         assert_eq!(TurnOrigin::of_message(&json!({"_fromUserSocket":true})), TurnOrigin::Ws);
         assert_eq!(TurnOrigin::of_message(&json!({"_fromTelegram":true})), TurnOrigin::Telegram);
+        assert_eq!(TurnOrigin::of_message(&json!({"_extension":"rest"})), TurnOrigin::Extension);
         assert_eq!(TurnOrigin::of_message(&json!({"_systemTurn":true})), TurnOrigin::PpmUi);
         assert_eq!(TurnOrigin::of_message(&json!({"_watchTurn":true})), TurnOrigin::Watch);
         assert_eq!(TurnOrigin::of_message(&json!({})), TurnOrigin::Session);
         assert_eq!(TurnOrigin::of_message(&json!({"_systemTurn":true,"_fromUserSocket":true})), TurnOrigin::Ws);
-        assert_eq!((TurnOrigin::Ws.change_origin(), TurnOrigin::Telegram.change_origin(), TurnOrigin::PpmUi.change_origin()), ("ppm", "telegram", "ppm"));
+        assert_eq!((TurnOrigin::Ws.change_origin(), TurnOrigin::Telegram.change_origin(), TurnOrigin::PpmUi.change_origin(), TurnOrigin::Extension.change_origin()), ("ppm", "telegram", "ppm", "ppm"));
+    }
+
+    #[test]
+    fn turn_origin_transitions_respect_later_and_user_takeover() {
+        let mut active = None;
+        let mut next = None;
+        // Watch opens from idle.
+        TurnOrigin::claim_on_arrive(&mut active, &mut next, false, TurnOrigin::Watch, None);
+        assert_eq!(active, Some(TurnOrigin::Watch));
+        // User's `later` message leaves running watch turn untouched and claims next turn.
+        TurnOrigin::claim_on_arrive(&mut active, &mut next, true, TurnOrigin::Ws, Some(MessagePriority::Later));
+        TurnOrigin::note_queued(&mut next, true, TurnOrigin::Ws);
+        assert_eq!(active, Some(TurnOrigin::Watch));
+        assert_eq!(next, Some(TurnOrigin::Ws));
+        // When watch turn ends, queued Ws message owns the next turn.
+        TurnOrigin::after_turn(&mut active, &mut next);
+        assert_eq!(active, Some(TurnOrigin::Ws));
+        assert_eq!(next, None);
+        // Session `later` digest ask behind running user turn keeps user origin active.
+        TurnOrigin::claim_on_arrive(&mut active, &mut next, true, TurnOrigin::Session, Some(MessagePriority::Later));
+        TurnOrigin::note_queued(&mut next, true, TurnOrigin::Session);
+        assert_eq!(active, Some(TurnOrigin::Ws));
+        assert_eq!(next, Some(TurnOrigin::Session));
+        // User typing `next` into a running Watch/Extension turn takes ownership immediately.
+        active = Some(TurnOrigin::Extension);
+        next = None;
+        TurnOrigin::claim_on_arrive(&mut active, &mut next, true, TurnOrigin::Telegram, Some(MessagePriority::Next));
+        assert_eq!(active, Some(TurnOrigin::Telegram));
+        // Person queued behind an extension overrides queued extension ownership.
+        next = None;
+        TurnOrigin::note_queued(&mut next, true, TurnOrigin::Extension);
+        assert_eq!(next, Some(TurnOrigin::Extension));
+        TurnOrigin::note_queued(&mut next, true, TurnOrigin::Ws);
+        assert_eq!(next, Some(TurnOrigin::Ws));
+        // Non-scripted Session priority `next` joining a running Ws turn takes active ownership (TS chat-turn-origin.ts:49),
+        // dropping the running turn out of Full mode's user-started scope while preserving any subsequent queued owner.
+        active = Some(TurnOrigin::Ws);
+        next = Some(TurnOrigin::Ws);
+        TurnOrigin::claim_on_arrive(&mut active, &mut next, true, TurnOrigin::Session, Some(MessagePriority::Next));
+        assert_eq!(active, Some(TurnOrigin::Session));
+        assert_eq!(next, Some(TurnOrigin::Ws));
+        let full = FullMode::default();
+        assert_eq!(
+            full.verdict("s-steer", true, active, None, 1_000),
+            Verdict::Ask("Full mode applies only to turns the user started".into())
+        );
+        // After the steered turn finishes, the queued Ws message regains ownership of the subsequent turn.
+        TurnOrigin::after_turn(&mut active, &mut next);
+        assert_eq!(active, Some(TurnOrigin::Ws));
+        assert_eq!(next, None);
+        // Extension priority `next` never takes over a running Ws turn.
+        TurnOrigin::claim_on_arrive(&mut active, &mut next, true, TurnOrigin::Extension, Some(MessagePriority::Next));
+        assert_eq!(active, Some(TurnOrigin::Ws));
+    }
+
+    #[test]
+    fn message_priority_parsing_handles_explicit_and_legacy_send_now() {
+        assert_eq!(MessagePriority::of_message(&json!({"priority":"now"})), Some(MessagePriority::Now));
+        assert_eq!(MessagePriority::of_message(&json!({"priority":"next"})), Some(MessagePriority::Next));
+        assert_eq!(MessagePriority::of_message(&json!({"priority":"later"})), Some(MessagePriority::Later));
+        assert_eq!(MessagePriority::of_message(&json!({"queued":true,"sendNow":true})), Some(MessagePriority::Now));
+        assert_eq!(MessagePriority::of_message(&json!({"queued":true,"sendNow":false})), None);
+        assert_eq!(MessagePriority::of_message(&json!({})), None);
     }
 }

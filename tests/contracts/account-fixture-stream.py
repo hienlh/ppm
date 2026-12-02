@@ -13,6 +13,7 @@ account_label = labels.get(key, "unbound")
 args = sys.argv[1:]
 session = next((args[args.index(k)+1] for k in ("--session-id", "--resume") if k in args), str(uuid.uuid4()))
 hooks = []
+prompt_hooks = []
 def send(frame):
     print(json.dumps(frame), flush=True)
 for line in sys.stdin:
@@ -20,6 +21,7 @@ for line in sys.stdin:
     if frame["type"] == "control_request":
         if frame["request"].get("subtype") == "initialize":
             hooks = [i for m in (frame["request"].get("hooks") or {}).get("PreToolUse", []) for i in m.get("hookCallbackIds", [])]
+            prompt_hooks = [i for m in (frame["request"].get("hooks") or {}).get("UserPromptSubmit", []) for i in m.get("hookCallbackIds", [])]
         send({"type":"control_response","response":{"subtype":"success","request_id":frame["request_id"],"response":{"commands":[],"models":[],"agents":[],"account":{}}}})
     elif frame["type"] == "user":
         if "pause-account-turn" in json.dumps(frame):
@@ -30,6 +32,17 @@ for line in sys.stdin:
             else: raise TimeoutError("fixture never released the turn")
         session = frame.get("session_id") or session
         label = account_label
+        # The trace scenarios get what the real CLI sends at a turn's start: its init message, then the prompt hooks.
+        if "trace" in json.dumps(frame["message"]["content"]):
+            send({"type":"system","subtype":"init","session_id":session,"uuid":str(uuid.uuid4()),"cwd":os.getcwd(),"tools":[],"mcp_servers":[],"model":"fixture","permissionMode":"default","apiKeySource":"none"})
+            content=frame["message"]["content"]
+            typed=content if isinstance(content,str) else "\n".join(b.get("text","") for b in content if b.get("type")=="text")
+            prompt_id=str(uuid.uuid4())
+            for n,hook in enumerate(prompt_hooks):
+                send({"type":"control_request","request_id":"fixture-prompt-%d"%n,"request":{"subtype":"hook_callback","callback_id":hook,"input":{"hook_event_name":"UserPromptSubmit","session_id":session,"cwd":os.getcwd(),"prompt_id":prompt_id,"prompt":typed}}})
+                for extra in sys.stdin:
+                    extra=json.loads(extra)
+                    if extra.get("type")=="control_response" and extra["response"].get("request_id")=="fixture-prompt-%d"%n: break
         message = {"role":"assistant","model":"fixture","type":"message","id":str(uuid.uuid4()),"content":[{"type":"text","text":label}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}
         answer={"type":"assistant","session_id":session,"message":message,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None}
         base=pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR","/scratch/home/.claude"))
@@ -67,6 +80,28 @@ for line in sys.stdin:
         if '"type": "image"' in prompt and "fixture-switch-delta" in prompt:
             label=label+"-image"
             message["content"][0]["text"]=label
+        # Session-trace scenarios: a turn that ends in an error, and one that waits on an approval and runs a tool.
+        if "fixture-trace-error" in prompt:
+            send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["fixture boom"]})
+            continue
+        if "fixture-trace-approval" in prompt:
+            tool={"command":"echo fixture"}
+            def await_answer(request_id):
+                for extra in sys.stdin:
+                    extra=json.loads(extra)
+                    if extra.get("type")=="control_response" and extra["response"].get("request_id")==request_id:
+                        return extra["response"]
+                    if extra.get("type")=="control_request":
+                        send({"type":"control_response","response":{"subtype":"success","request_id":extra["request_id"],"response":{}}})
+                raise SystemExit(0)
+            for n,hook in enumerate(hooks):
+                send({"type":"control_request","request_id":"fixture-hook-%d"%n,"request":{"subtype":"hook_callback","callback_id":hook,"tool_use_id":"fixture-tool","input":{"hook_event_name":"PreToolUse","session_id":session,"cwd":os.getcwd(),"tool_name":"Bash","tool_input":tool,"tool_use_id":"fixture-tool"}}})
+                await_answer("fixture-hook-%d"%n)
+            send({"type":"control_request","request_id":"fixture-approval","request":{"subtype":"can_use_tool","tool_name":"Bash","input":tool,"tool_use_id":"fixture-tool"}})
+            await_answer("fixture-approval")
+            use={"role":"assistant","model":"fixture","type":"message","id":str(uuid.uuid4()),"content":[{"type":"tool_use","id":"fixture-tool","name":"Bash","input":tool}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}
+            send({"type":"assistant","session_id":session,"message":use,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
+            send({"type":"user","session_id":session,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-tool","content":"fixture","is_error":False}]},"uuid":str(uuid.uuid4()),"parent_tool_use_id":None})
         switch=next((kind for kind in ("429","401","limit","mid","approval","steer","delta") if "fixture-switch-"+kind in prompt),None)
         if switch and key!="fixture-bob":
             if switch=="delta":
@@ -119,6 +154,14 @@ for line in sys.stdin:
             send(answer)
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[]})
             continue
-        send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":label}}})
+        # An answer longer than a trace row may hold, streamed in small deltas: the row keeps its head and length. The
+        # emoji sits where the reference's 64 Ki head cuts the row's JSON, between its two UTF-16 halves.
+        if "trace-long" in prompt:
+            label="a"*(65535-26)+"\U0001F600"+("tail \"y\"\n"*130000)
+            message["content"][0]["text"]=label
+            for at in range(0,len(label),997):
+                send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":label[at:at+997]}}})
+        else:
+            send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":label}}})
         send(answer)
         send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"result":label,"total_cost_usd":0,"usage":message["usage"],"modelUsage":{},"permission_denials":[]})

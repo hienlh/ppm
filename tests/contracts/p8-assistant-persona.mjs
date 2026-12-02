@@ -78,6 +78,13 @@ async function traceAbortReasons(side, sessionId) {
     .map((e) => e.payload?.reason ?? null);
 }
 
+/** The `priority` of each user message the chat's trace holds, in order: a fresh run's first message has none. */
+async function tracePriorities(side, sessionId) {
+  const r = await call(side, "/api/trace/sessions/" + sessionId);
+  assert.equal(r.status, 200, side + ": trace read failed: " + JSON.stringify(r.body));
+  return (r.body?.data?.events ?? []).filter((e) => e.type === "user_message").map((e) => e.payload?.priority ?? null);
+}
+
 async function waitForAbortCount(side, sessionId, expected, timeoutMs = 4000) {
   const deadline = Date.now() + timeoutMs;
   let reasons = [];
@@ -342,6 +349,7 @@ async function runSide(side) {
       t3ColdWs: doneCold(idleT3.done),
       ordT2ColdWs: doneCold(ordT2.done),
       ordT2ColdRoute: ordT2UsageRoute,
+      priorities: await tracePriorities(side, idleAsstId),
     };
   } finally {
     idleAsst.ws.close();
@@ -403,6 +411,7 @@ async function runSide(side) {
       t3ColdRoute: busyT3UsageRoute,
       t3Cards: busyT3.newCards.length,
       deviceAfterBusyFull,
+      priorities: await tracePriorities(side, busyAsstId),
     };
   } finally {
     busyAsst.ws.close();
@@ -470,6 +479,7 @@ async function runSide(side) {
         afterBgColdRoute: afterBgRoute,
         afterBgCards: afterBg.newCards.length,
         deviceAfterBg,
+        priorities: await tracePriorities(side, bgId),
       };
     } finally {
       bgChat.ws.close();
@@ -549,6 +559,8 @@ assert.deepEqual(rs.openIdleResult.deviceAfterIdle, { key: "device_name", approv
 assert.deepEqual(rs.openIdleResult.t3ColdWs, { coldStart: false, coldReason: null });
 assert.deepEqual(rs.openIdleResult.ordT2ColdWs, { coldStart: false, coldReason: null });
 assert.deepEqual(rs.openIdleResult.ordT2ColdRoute, { coldStart: false, coldReason: null });
+// The restart ends the trace run: the next message opens a fresh one, with no `priority`.
+assert.deepEqual(rs.openIdleResult.priorities, [null, "next", null, "next"]);
 
 // Open busy Assistant chat deferred restart -> idle restart -> next turn coldReason + Full permissions
 assert.deepEqual(rs.openBusyResult.t1Cold, { coldStart: false, coldReason: null });

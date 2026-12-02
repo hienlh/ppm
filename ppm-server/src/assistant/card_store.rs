@@ -159,6 +159,92 @@ pub(crate) fn failure(e: rusqlite::Error) -> Failure {
     e.into()
 }
 
+const EXPIRED_REASON: &str = "expired";
+const EXPIRED_NOTE: &str = "Expired: nobody answered in time, so nothing was done";
+
+/// Mirrors TS `manager-signals.ts:onApprovalResolved` + `assistant-cards-db.ts:findOpenRequestCard`:
+/// resolves an open mirrored approval/question card in SQLite when the approval is settled outside
+/// `/api/assistant/cards/:id/answer` (chat WebSocket, Telegram, cancellation, turn end, or timeout).
+pub fn resolve_open_request_card_in_db(
+    db: &mut Connection,
+    request_id: &str,
+    approved: bool,
+    reason: &str,
+    by: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Option<Moved>> {
+    if by == Some("assistant_card") || request_id.is_empty() {
+        return Ok(None);
+    }
+    let found: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT id, payload_json FROM assistant_cards \
+             WHERE status = 'open' AND kind IN ('approval', 'question') AND json_extract(payload_json, '$.requestId') = ?1 \
+             ORDER BY created_at DESC LIMIT 1",
+            [request_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((card_id, payload_json)) = found else {
+        return Ok(None);
+    };
+    let payload: Value = payload_json
+        .as_deref()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or(Value::Null);
+    let answered = reason == "answered";
+    let chat = if payload.get("chat").is_some_and(|v| !v.is_null()) {
+        "in the chat"
+    } else {
+        "in the manager chat"
+    };
+    let where_str = if by == Some("telegram") {
+        Some("on Telegram")
+    } else if answered {
+        Some(chat)
+    } else {
+        None
+    };
+    let note = match where_str {
+        Some(w) => format!("Answered {w}"),
+        None if reason == EXPIRED_REASON => EXPIRED_NOTE.to_owned(),
+        None => "No longer waiting".to_owned(),
+    };
+    let mut answer = json!({
+        "by": if answered { "user" } else { "ppm" },
+        "channel": if by == Some("telegram") { "telegram" } else { "chat" },
+        "at": now,
+        "note": note,
+    });
+    if answered {
+        answer["approved"] = json!(approved);
+    }
+    cas(db, &card_id, "open", "resolved", Some(&answer), now).map(Some)
+}
+
+pub async fn resolve_open_request_card(
+    s: &Server,
+    request_id: &str,
+    approved: bool,
+    reason: &str,
+    by: Option<&str>,
+) {
+    if by == Some("assistant_card") || request_id.is_empty() {
+        return;
+    }
+    let req = request_id.to_owned();
+    let rsn = reason.to_owned();
+    let actor = by.map(str::to_owned);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let moved = crate::api::db(s.clone(), move |db| {
+        Ok(resolve_open_request_card_in_db(db, &req, approved, &rsn, actor.as_deref(), now)?)
+    })
+    .await;
+    if let Ok(Some(Moved { ok: true, card: Some(card), waiting_moved })) = moved {
+        announce(s, &card, waiting_moved, "changed").await;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn memory_db() -> Connection {
     let db = Connection::open_in_memory().unwrap();

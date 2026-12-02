@@ -138,6 +138,7 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
         "images",
         "timeoutMs",
         "permissionMode",
+        "priority",
     ] {
         if let Some(v) = p.get(key) {
             msg[key] = v.clone();

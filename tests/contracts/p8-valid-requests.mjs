@@ -194,7 +194,7 @@ async function runScenario(label, port, home, file, tokenSql) {
   assert.equal(staleRes[1].data.card.status, "resolved");
   rec("card answer stale", scrubCard(staleRes, projectPath));
 
-  // Helper: start a live Codex turn that raises an approval_request, run `onApproval(sessionId, requestId)`, and await `done`.
+  // Helper: start a live Codex turn that raises an approval_request, run `onApproval(sessionId, requestId, ctx)`, and await `done`.
   async function liveApprovalTurn(prompt, onApproval) {
     const sid = (await api("POST", "project/valid-req/chat/sessions", { providerId: "codex", title: prompt }))[1].data.id;
     const ws = new WebSocket(
@@ -204,6 +204,43 @@ async function runScenario(label, port, home, file, tokenSql) {
     let handled = false;
     let approvalPromise = null;
     const texts = [];
+    const staleFrames = [];
+    const resolvedFrames = [];
+    const waiters = [];
+    const notifyWaiters = () => {
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].check()) {
+          const w = waiters.splice(i, 1)[0];
+          clearTimeout(w.timer);
+          w.resolve(w.value());
+        }
+      }
+    };
+    const waitForFrame = (arr, requestId, ms = 5000) => {
+      const find = () => arr.find((f) => f.requestId === requestId);
+      const hit = find();
+      if (hit) return Promise.resolve(hit);
+      return new Promise((resolve, reject) => {
+        const entry = {
+          check: () => Boolean(find()),
+          value: () => find(),
+          resolve,
+          timer: setTimeout(() => {
+            const idx = waiters.indexOf(entry);
+            if (idx >= 0) waiters.splice(idx, 1);
+            reject(new Error(label + " timed out waiting for frame on " + requestId));
+          }, ms),
+        };
+        waiters.push(entry);
+      });
+    };
+    const ctx = {
+      ws,
+      staleFrames,
+      resolvedFrames,
+      waitForStale: (requestId, ms) => waitForFrame(staleFrames, requestId, ms),
+      waitForResolved: (requestId, ms) => waitForFrame(resolvedFrames, requestId, ms),
+    };
     try {
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(label + " live approval turn timeout: " + prompt)), 20000);
@@ -214,13 +251,15 @@ async function runScenario(label, port, home, file, tokenSql) {
             const f = JSON.parse(e.data);
             if (f.type === "session_migrated") canonical = f.newSessionId;
             if (f.type === "text") texts.push(f.content);
+            if (f.type === "approval_stale") { staleFrames.push(f); notifyWaiters(); }
+            if (f.type === "approval_resolved") { resolvedFrames.push(f); notifyWaiters(); }
             if (f.type === "session_state" && !sent) {
               sent = true;
               ws.send(JSON.stringify({ type: "message", content: prompt, permissionMode: "default", clientMessageId: crypto.randomUUID() }));
             }
             if (f.type === "approval_request" && !handled) {
               handled = true;
-              approvalPromise = Promise.resolve().then(() => onApproval(canonical, f.requestId));
+              approvalPromise = Promise.resolve().then(() => onApproval(canonical, f.requestId, ctx));
               approvalPromise.catch((err) => { clearTimeout(timer); reject(err); });
             }
             if (f.type === "done") {
@@ -238,7 +277,7 @@ async function runScenario(label, port, home, file, tokenSql) {
     } finally {
       ws.close();
     }
-    return { canonical, texts };
+    return { canonical, texts, staleFrames, resolvedFrames };
   }
 
   const markerPath = projectPath + "/fixture-marker";
@@ -328,6 +367,131 @@ async function runScenario(label, port, home, file, tokenSql) {
     deny: scrubCard(patchDenyRes, projectPath),
     texts: patchTurn.texts,
   });
+
+  const STALE_WS_MSG =
+    "This approval request is no longer valid — it was already answered, timed out or withdrawn, or PPM restarted. Nothing was run.";
+
+  // (f) Conflicting HTTP allow vs WS deny (HTTP first): HTTP wins and provider runs allow; WS gets approval_stale.
+  cleanMarker();
+  let httpFirstRes, httpFirstStale;
+  const httpFirstTurn = await liveApprovalTurn("approval fixture", async (sessionId, requestId, ctx) => {
+    const cid = cardId(707);
+    insertCard(cid, sessionId, requestId, true);
+    httpFirstRes = await api("POST", "assistant/cards/" + cid + "/answer", { decision: "allow" });
+    ctx.ws.send(JSON.stringify({ type: "approval_response", requestId, approved: false }));
+    httpFirstStale = await ctx.waitForStale(requestId);
+  });
+  assert.equal(httpFirstRes[0], 200);
+  assert.equal(httpFirstRes[1].data.stale, undefined);
+  assert.equal(httpFirstRes[1].data.card.status, "answered");
+  assert.equal(httpFirstRes[1].data.card.answer.approved, true);
+  assert.equal(httpFirstStale.type, "approval_stale");
+  assert.equal(httpFirstStale.message, STALE_WS_MSG);
+  assert.equal(existsSync(markerPath), true, label + " HTTP allow won but fixture-marker missing");
+  rec("card answer conflict HTTP allow then WS deny", {
+    http: scrubCard(httpFirstRes, projectPath),
+    wsStale: { type: httpFirstStale.type, message: httpFirstStale.message },
+    markerExists: existsSync(markerPath),
+    texts: httpFirstTurn.texts,
+  });
+
+  // (g) Conflicting WS deny vs HTTP allow (WS first): WS wins, resolves the open DB card, and provider runs deny;
+  //     HTTP gets 409 already_answered (card status: "resolved", note: "Answered in the manager chat"), matching TS.
+  cleanMarker();
+  let wsFirstRes;
+  const wsFirstTurn = await liveApprovalTurn("approval fixture", async (sessionId, requestId, ctx) => {
+    const cid = cardId(708);
+    insertCard(cid, sessionId, requestId, true);
+    ctx.ws.send(JSON.stringify({ type: "approval_response", requestId, approved: false }));
+    await ctx.waitForResolved(requestId);
+    wsFirstRes = await api("POST", "assistant/cards/" + cid + "/answer", { decision: "allow" });
+  });
+  assert.equal(wsFirstRes[0], 409, label + " WS deny won so HTTP allow must return 409: " + JSON.stringify(wsFirstRes));
+  assert.equal(wsFirstRes[1].error, "already_answered");
+  assert.equal(wsFirstRes[1].data.card.status, "resolved");
+  assert.equal(wsFirstRes[1].data.card.answer.approved, false);
+  assert.equal(wsFirstRes[1].data.card.answer.note, "Answered in the manager chat");
+  assert.equal(wsFirstTurn.staleFrames.length, 0, label + " winning WS must not receive approval_stale");
+  assert.equal(existsSync(markerPath), false, label + " WS deny won so fixture-marker must not exist");
+  rec("card answer conflict WS deny then HTTP allow", {
+    http: scrubCard(wsFirstRes, projectPath),
+    wsStaleCount: wsFirstTurn.staleFrames.length,
+    markerExists: existsSync(markerPath),
+    texts: wsFirstTurn.texts,
+  });
+
+  // (h) Simultaneous conflicting race between HTTP and WS on the same live card (both directions and launch orders).
+  //     Invariant: whichever side wins the single atomic claim dictates the exact decision delivered to the provider;
+  //     HTTP reports `answered` if and only if provider executed HTTP's decision (and WS receives `approval_stale`).
+  const racePlans = [
+    { id: 711, httpDecision: "allow", wsApproved: false, wsLaunchFirst: true },
+    { id: 712, httpDecision: "allow", wsApproved: false, wsLaunchFirst: false },
+    { id: 713, httpDecision: "deny", wsApproved: true, wsLaunchFirst: true },
+    { id: 714, httpDecision: "deny", wsApproved: true, wsLaunchFirst: false },
+    { id: 715, httpDecision: "allow", wsApproved: false, wsLaunchFirst: true },
+    { id: 716, httpDecision: "deny", wsApproved: true, wsLaunchFirst: true },
+  ];
+  const raceSummary = [];
+  for (const plan of racePlans) {
+    cleanMarker();
+    let httpRes;
+    let capturedReqId;
+    const raceTurn = await liveApprovalTurn("approval fixture", async (sessionId, requestId, ctx) => {
+      capturedReqId = requestId;
+      const cid = cardId(plan.id);
+      insertCard(cid, sessionId, requestId, true);
+      if (plan.wsLaunchFirst) {
+        ctx.ws.send(JSON.stringify({ type: "approval_response", requestId, approved: plan.wsApproved }));
+        httpRes = await api("POST", "assistant/cards/" + cid + "/answer", { decision: plan.httpDecision });
+      } else {
+        const p = api("POST", "assistant/cards/" + cid + "/answer", { decision: plan.httpDecision });
+        ctx.ws.send(JSON.stringify({ type: "approval_response", requestId, approved: plan.wsApproved }));
+        httpRes = await p;
+      }
+      // If HTTP won the atomic claim, wait for the server's approval_stale response to the losing WS frame before closing.
+      if (httpRes[0] === 200 && httpRes[1].data.stale === undefined) {
+        const stale = await ctx.waitForStale(requestId, 3000);
+        assert.equal(stale.message, STALE_WS_MSG);
+      }
+    });
+    const markerExists = existsSync(markerPath);
+    const providerRanAllow = markerExists;
+    const expectedTexts = providerRanAllow ? allowTurn.texts : denyTurn.texts;
+    assert.deepEqual(raceTurn.texts, expectedTexts, label + " provider texts disagreed with marker on race " + plan.id);
+    if (httpRes[0] === 200 && httpRes[1].data.stale === undefined) {
+      // HTTP claimed the card: provider MUST have executed HTTP's decision, and WS MUST have received approval_stale.
+      const httpWantedAllow = plan.httpDecision === "allow";
+      assert.equal(httpRes[1].data.card.status, "answered");
+      assert.equal(httpRes[1].data.card.answer.approved, httpWantedAllow);
+      assert.equal(
+        providerRanAllow,
+        httpWantedAllow,
+        label + " SPLIT-BRAIN on race " + plan.id + ": HTTP reported answered(" + httpWantedAllow + ") but provider ran allow=" + providerRanAllow,
+      );
+      assert.ok(
+        raceTurn.staleFrames.some((f) => f.requestId === capturedReqId && f.message === STALE_WS_MSG),
+        label + " missing approval_stale on WS after HTTP won race " + plan.id,
+      );
+    } else {
+      // WS claimed the card: HTTP MUST report 409 already_answered (or 200 stale:true) with card status "resolved",
+      // provider MUST have executed WS's decision, and WS got no approval_stale.
+      const isConflict = httpRes[0] === 409 && httpRes[1].error === "already_answered" && httpRes[1].data?.card?.status === "resolved";
+      const isStale = httpRes[0] === 200 && httpRes[1].data?.stale === true && httpRes[1].data?.card?.status === "resolved";
+      assert.ok(isConflict || isStale, label + " WS won race " + plan.id + " but HTTP returned unexpected: " + JSON.stringify(httpRes));
+      assert.equal(
+        providerRanAllow,
+        plan.wsApproved,
+        label + " SPLIT-BRAIN on race " + plan.id + ": HTTP reported rejected/stale but provider ran allow=" + providerRanAllow + " instead of WS=" + plan.wsApproved,
+      );
+      assert.equal(
+        raceTurn.staleFrames.filter((f) => f.requestId === capturedReqId).length,
+        0,
+        label + " winning WS received spurious approval_stale on race " + plan.id,
+      );
+    }
+    raceSummary.push({ id: plan.id, consistent: true });
+  }
+  rec("card answer conflicting HTTP vs WS simultaneous races", raceSummary);
 
   console.log("RAN p8-valid-requests", label, port, log.length, "steps");
   return log;

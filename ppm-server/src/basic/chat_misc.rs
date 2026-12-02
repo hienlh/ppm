@@ -231,7 +231,7 @@ async fn cancel(State(s): State<Server>, Path((name, id)): Path<(String, String)
         Ok((k.project, id))
     })
     .await?;
-    chats.cancel(&row.0, &row.1).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    chats.cancel_by(&row.0, &row.1, "extension").map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(ok(json!({"cancelled":true})))
 }
 

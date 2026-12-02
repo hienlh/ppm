@@ -3,8 +3,8 @@
 //! schema the reference creates (`session_events`, `trace_aliases`, `trace_devices`, version 2), so the file means the same
 //! thing to both servers. Both routes are behind the login.
 //!
-//! The agent half of the trace (a provider's stream, PPM's own inputs and outcomes) is not written by this server yet; a
-//! timeline therefore holds the browser rows and whatever else the file already carries.
+//! The agent half (`trace-recorder.ts`): each chat's runs write what opened a turn, every event the provider sent, the
+//! decisions taken on its behalf and how it ended, through one batching writer thread (`trace-writer.ts`). See `Recorder`.
 use crate::{
     api::{bad, ok, Failure, Reply},
     basic::system_procs::redact_secrets,
@@ -149,7 +149,11 @@ fn redact_deep(value: &Value, depth: usize) -> Value {
 
 struct Row {
     trace_id: String,
+    turn_id: Option<String>,
     ts: i64,
+    source: &'static str,
+    origin: String,
+    provider_id: Option<String>,
     ref_id: Option<String>,
     kind: String,
     payload_json: String,
@@ -180,7 +184,17 @@ fn browser_rows(batch: &Batch, now: i64, scrubber: Option<&crate::vault::scrubbe
                     object.insert(k, v);
                 }
             }
-            Row { trace_id: format!("browser:{}", batch.device_id), ts, ref_id: entry.ref_id.clone(), kind: entry.kind.clone(), payload_json: Value::Object(object).to_string() }
+            Row {
+                trace_id: format!("browser:{}", batch.device_id),
+                turn_id: None,
+                ts,
+                source: "browser",
+                origin: "browser".into(),
+                provider_id: None,
+                ref_id: entry.ref_id.clone(),
+                kind: entry.kind.clone(),
+                payload_json: Value::Object(object).to_string(),
+            }
         })
         .collect()
 }
@@ -280,17 +294,17 @@ fn failure(status: StatusCode, message: &str) -> Failure {
     Failure(status, message.to_owned())
 }
 
-fn append(home: &FsPath, rows: &[Row]) -> rusqlite::Result<()> {
+fn append<'a>(home: &FsPath, rows: impl IntoIterator<Item = &'a Row>) -> rusqlite::Result<()> {
     let mut db = open(home)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         // One statement, so the MAX and the insert cannot be split by another writer.
         let mut insert = tx.prepare(
             "INSERT INTO session_events (trace_id, seq, turn_id, ts, source, origin, provider_id, ref_id, type, payload_json)
-             SELECT ?1, COALESCE(MAX(seq), 0) + 1, NULL, ?2, 'browser', 'browser', NULL, ?3, ?4, ?5 FROM session_events WHERE trace_id = ?1",
+             SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM session_events WHERE trace_id = ?1",
         )?;
         for r in rows {
-            insert.execute(params![r.trace_id, r.ts, r.ref_id, r.kind, r.payload_json])?;
+            insert.execute(params![r.trace_id, r.turn_id, r.ts, r.source, r.origin, r.provider_id, r.ref_id, r.kind, r.payload_json])?;
         }
     }
     tx.commit()
@@ -364,15 +378,61 @@ pub(crate) fn js_number(text: &str) -> f64 {
     t.parse().unwrap_or(f64::NAN)
 }
 
-fn event(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    let payload_json: String = r.get("payload_json")?;
-    let payload = serde_json::from_str(&payload_json).unwrap_or(Value::String(payload_json));
-    Ok(json!({
-        "traceId": r.get::<_, String>("trace_id")?, "seq": r.get::<_, i64>("seq")?, "turnId": r.get::<_, Option<String>>("turn_id")?,
-        "ts": r.get::<_, i64>("ts")?, "source": r.get::<_, String>("source")?, "origin": r.get::<_, String>("origin")?,
-        "providerId": r.get::<_, Option<String>>("provider_id")?, "refId": r.get::<_, Option<String>>("ref_id")?,
-        "type": r.get::<_, String>("type")?, "payload": payload,
-    }))
+/// A stored payload as `JSON.parse` reads it (`toEvent`). JSON that serde cannot hold in a `Value` but JavaScript reads
+/// (an oversized row's head cut inside a surrogate pair ends in a lone `\udXXX`) goes out as stored, which is what the
+/// reference's parse and stringify give back; text that is not JSON at all goes out as a string.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Payload {
+    Parsed(Value),
+    Stored(Box<serde_json::value::RawValue>),
+}
+
+impl Payload {
+    fn read(stored: String) -> Self {
+        match serde_json::from_str(&stored) {
+            Ok(value) => Payload::Parsed(value),
+            Err(_) => match serde_json::value::RawValue::from_string(stored.clone()) {
+                Ok(raw) => Payload::Stored(raw),
+                Err(_) => Payload::Parsed(Value::String(stored)),
+            },
+        }
+    }
+}
+
+/// One timeline row, its fields in the reference's order.
+#[derive(serde::Serialize)]
+struct Event {
+    #[serde(rename = "traceId")]
+    trace_id: String,
+    seq: i64,
+    #[serde(rename = "turnId")]
+    turn_id: Option<String>,
+    ts: i64,
+    source: String,
+    origin: String,
+    #[serde(rename = "providerId")]
+    provider_id: Option<String>,
+    #[serde(rename = "refId")]
+    ref_id: Option<String>,
+    #[serde(rename = "type")]
+    kind: String,
+    payload: Payload,
+}
+
+fn event(r: &rusqlite::Row) -> rusqlite::Result<Event> {
+    Ok(Event {
+        trace_id: r.get("trace_id")?,
+        seq: r.get("seq")?,
+        turn_id: r.get("turn_id")?,
+        ts: r.get("ts")?,
+        source: r.get("source")?,
+        origin: r.get("origin")?,
+        provider_id: r.get("provider_id")?,
+        ref_id: r.get("ref_id")?,
+        kind: r.get("type")?,
+        payload: Payload::read(r.get("payload_json")?),
+    })
 }
 
 /// Recover the top-level turn outcome for a watch whose listener missed the live event.
@@ -432,7 +492,7 @@ fn describe_stop(message: &str, subtype: Option<&str>) -> String {
 }
 
 /// The session's own trace plus every browser row filed against it, under any id the session has had, oldest first.
-fn read_timeline(home: &FsPath, session: &str, limit: i64) -> rusqlite::Result<Vec<Value>> {
+fn read_timeline(home: &FsPath, session: &str, limit: i64) -> rusqlite::Result<Vec<Event>> {
     let db = open(home)?;
     let trace_id: String = db
         .query_row("SELECT trace_id FROM trace_aliases WHERE alias_id = ?", [session], |r| r.get(0))
@@ -451,15 +511,711 @@ fn read_timeline(home: &FsPath, session: &str, limit: i64) -> rusqlite::Result<V
     rows
 }
 
-async fn timeline(State(s): State<Server>, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Reply {
+async fn timeline(State(s): State<Server>, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Result<Response, Failure> {
     let asked = js_number(query.get("limit").map(String::as_str).unwrap_or(""));
     let limit = if asked.is_nan() || asked == 0.0 { 5_000.0 } else { asked };
     let limit = limit.max(1.0).min(MAX_TIMELINE_ROWS).floor() as i64;
     let home = s.home.clone();
     match tokio::task::spawn_blocking(move || read_timeline(&home, &id, limit)).await {
-        Ok(Ok(events)) => Ok(Json(json!({"ok": true, "data": {"events": events}}))),
+        // Serialised as typed rows, never through `json!`: a stored payload must reach the wire as stored.
+        Ok(Ok(events)) => {
+            #[derive(serde::Serialize)]
+            struct Data {
+                events: Vec<Event>,
+            }
+            #[derive(serde::Serialize)]
+            struct Body {
+                ok: bool,
+                data: Data,
+            }
+            Ok(Json(Body { ok: true, data: Data { events } }).into_response())
+        }
         Ok(Err(e)) => Err(Failure::from(e)),
         Err(e) => Err(failure(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
+    }
+}
+
+// ---- the agent half: `trace-recorder.ts`, `trace-writer.ts`, `trace-coalescer.ts`, `trace-payload-trim.ts`
+
+/// A row bigger than this is stored as its head plus its length: a log must not hold one 50 MB event.
+const MAX_ROW_CHARS: usize = 1024 * 1024;
+const TRUNCATED_HEAD_CHARS: usize = 64 * 1024;
+/// Text longer than this (in UTF-16 units, as the reference counts) keeps its first and last 4 KB around a marker.
+const TRACE_TEXT_LIMIT: usize = 8192;
+const TRIM_KEEP: usize = 4096;
+const MAX_TRIM_DEPTH: usize = 8;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_BUFFERED_ROWS: usize = 2_000;
+/// What a text or thinking block keeps of its streamed content, in UTF-16 units. The reference stores a block whole up to
+/// `MAX_ROW_CHARS` of JSON and past that only the JSON's first `TRUNCATED_HEAD_CHARS` and its length, so everything it can
+/// store lies in the first 1 MiB; the 64 Ki over that leaves room for a vault value that crosses the 1 MiB mark to be
+/// scrubbed whole. What streams past it is only counted, as the JSON it would have been.
+const BLOCK_KEEP_UNITS: usize = MAX_ROW_CHARS + TRUNCATED_HEAD_CHARS;
+/// Renames waiting for the writer, and the renames it remembers. A rename the waiting list has no room for is dropped and
+/// counted like a row; the writer's memory is cleared when full and read back from the database as it is needed.
+const MAX_PENDING_ALIASES: usize = 10_000;
+const MAX_CACHED_ALIASES: usize = 4_096;
+
+/// What the writer may hold, queued or buffered and not yet committed, before a new row is refused. The reference writes
+/// synchronously, so a slow disk stalls its event loop instead; here a chat never waits on the disk, and a writer that
+/// falls behind loses the rows past this backlog, counted and logged (docs/deviations.md, "Session trace, chat runs").
+const MAX_BACKLOG_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BACKLOG_JOBS: usize = 20_000;
+
+/// A row's `trace_id` is the id the run started under; the writer files it under that id's root (`resolveTraceId`), so
+/// the lookup never runs on the chat's thread.
+enum Job {
+    Row(std::path::PathBuf, Row),
+    Flush,
+    /// Nothing to write: wakes the writer for a rename waiting beside the queue.
+    Wake,
+}
+
+impl Job {
+    /// What the job holds in memory, as the backlog counts it.
+    fn size(&self) -> usize {
+        match self {
+            Job::Row(home, r) => {
+                256 + home.as_os_str().len() + r.trace_id.len() + r.origin.len() + r.kind.len() + r.payload_json.len()
+                    + r.turn_id.as_ref().map_or(0, String::len)
+            }
+            Job::Flush | Job::Wake => 0,
+        }
+    }
+}
+
+type Sink = Box<dyn FnMut(&FsPath, &[&Row]) -> rusqlite::Result<()> + Send>;
+
+/// One thread owns every write, so rows reach SQLite in the order they were recorded and no chat ever waits on the disk.
+/// The queue in front of it is bounded twice, by jobs and by bytes; a job that would pass either is dropped.
+struct Writer {
+    tx: std::sync::mpsc::SyncSender<Job>,
+    backlog: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Renames (home, new id, the id it renames), taken before the next job so every row queued after a rename is filed
+    /// by it. Kept beside the queue so a full queue cannot lose one.
+    aliases: std::sync::Arc<Mutex<std::collections::VecDeque<(std::path::PathBuf, String, String)>>>,
+    max_bytes: usize,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl Writer {
+    fn start(sink: Sink, max_bytes: usize, max_jobs: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(max_jobs);
+        let backlog = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let held = backlog.clone();
+        let aliases: std::sync::Arc<Mutex<std::collections::VecDeque<_>>> = Default::default();
+        let renames = aliases.clone();
+        std::thread::Builder::new().name("session-trace".into()).spawn(move || write_loop(rx, sink, held, renames)).expect("session trace writer");
+        Self { tx, backlog, aliases, max_bytes, dropped: Default::default() }
+    }
+
+    /// `recordTraceAlias`: `alias` now names the conversation `trace` belongs to. Never blocks.
+    fn alias(&self, home: &FsPath, alias: &str, trace: &str) {
+        {
+            let mut waiting = self.aliases.lock().unwrap();
+            if waiting.len() >= MAX_PENDING_ALIASES {
+                drop(waiting);
+                self.refuse();
+                return;
+            }
+            waiting.push_back((home.to_path_buf(), alias.to_owned(), trace.to_owned()));
+        }
+        // A full queue means the writer is busy and takes the rename before its next job anyway.
+        let _ = self.tx.try_send(Job::Wake);
+    }
+
+    /// Never blocks: a job the backlog has no room for is dropped and counted. Says whether it was taken.
+    fn submit(&self, job: Job) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let size = job.size();
+        let counted = matches!(job, Job::Row(..));
+        if self.backlog.fetch_add(size, SeqCst) + size > self.max_bytes {
+            self.backlog.fetch_sub(size, SeqCst);
+            if counted {
+                self.refuse();
+            }
+            return false;
+        }
+        if self.tx.try_send(job).is_err() {
+            self.backlog.fetch_sub(size, SeqCst);
+            if counted {
+                self.refuse();
+            }
+            return false;
+        }
+        true
+    }
+
+    fn refuse(&self) {
+        let total = self.dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        warn(&format!("the writer is behind: {total} row(s) dropped so far"));
+    }
+
+    fn backlog(&self) -> usize {
+        self.backlog.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+static WRITER: LazyLock<Writer> = LazyLock::new(|| {
+    Writer::start(Box::new(|home, rows| append(home, rows.iter().copied())), MAX_BACKLOG_BYTES, MAX_BACKLOG_JOBS)
+});
+
+fn submit(job: Job) {
+    WRITER.submit(job);
+}
+
+fn warn(message: &str) {
+    // One broken disk must not print a line per streamed event.
+    static LAST: Mutex<i64> = Mutex::new(0);
+    let now = now_ms();
+    let mut last = LAST.lock().unwrap();
+    if now - *last >= 60_000 {
+        *last = now;
+        eprintln!("[session-trace] {message}");
+    }
+}
+
+/// The roots the writer has looked up or stored, keyed by (home, id). Bounded: cleared when full, then read back from
+/// `trace_aliases` as rows need them.
+#[derive(Default)]
+struct Roots(HashMap<(std::path::PathBuf, String), String>);
+
+impl Roots {
+    /// `resolveTraceId`: the root a session's rows are filed under, itself or the id it was first traced as.
+    fn resolve(&mut self, home: &FsPath, id: &str) -> String {
+        use rusqlite::OptionalExtension;
+        let key = (home.to_path_buf(), id.to_owned());
+        if let Some(root) = self.0.get(&key) {
+            return root.clone();
+        }
+        match open(home).and_then(|db| db.query_row("SELECT trace_id FROM trace_aliases WHERE alias_id = ?", [id], |r| r.get::<_, String>(0)).optional()) {
+            Ok(found) => {
+                let root = found.unwrap_or_else(|| id.to_owned());
+                self.remember(key, root.clone());
+                root
+            }
+            // A file that cannot be read now is asked again for the next row, never remembered as having no rename.
+            Err(_) => id.to_owned(),
+        }
+    }
+
+    fn remember(&mut self, key: (std::path::PathBuf, String), root: String) {
+        if self.0.len() >= MAX_CACHED_ALIASES {
+            self.0.clear();
+        }
+        self.0.insert(key, root);
+    }
+
+    /// Stores a rename; from here on rows under `alias` are filed under `trace`'s root.
+    fn record(&mut self, home: &FsPath, alias: &str, trace: &str) {
+        let root = self.resolve(home, trace);
+        if alias == root {
+            return;
+        }
+        let stored = open(home).and_then(|db| {
+            db.execute("INSERT OR IGNORE INTO trace_aliases (alias_id, trace_id, ts) VALUES (?, ?, ?)", params![alias, root, now_ms()])
+        });
+        if let Err(e) = stored {
+            warn(&format!("alias failed: {e}"));
+        }
+        // Remembered even when the write failed: this process still files the renamed chat with its root.
+        self.remember((home.to_path_buf(), alias.to_owned()), root);
+    }
+}
+
+fn write_loop(
+    rx: std::sync::mpsc::Receiver<Job>,
+    mut sink: Sink,
+    backlog: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    aliases: std::sync::Arc<Mutex<std::collections::VecDeque<(std::path::PathBuf, String, String)>>>,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut roots = Roots::default();
+    let renames = |roots: &mut Roots| loop {
+        let Some((home, alias, trace)) = aliases.lock().unwrap().pop_front() else { break };
+        roots.record(&home, &alias, &trace);
+    };
+    let mut buffer: Vec<(std::path::PathBuf, Row)> = Vec::new();
+    let mut deadline: Option<std::time::Instant> = None;
+    let mut commit = |buffer: &mut Vec<(std::path::PathBuf, Row)>| {
+        let rows = std::mem::take(buffer);
+        let mut start = 0;
+        while start < rows.len() {
+            let home = rows[start].0.clone();
+            let end = rows[start..].iter().position(|(h, _)| *h != home).map_or(rows.len(), |n| start + n);
+            let batch: Vec<&Row> = rows[start..end].iter().map(|(_, r)| r).collect();
+            // A failed write is dropped with a warning, never raised.
+            if let Err(e) = sink(&home, &batch) {
+                warn(&format!("dropped {} row(s): {e}", end - start));
+            }
+            start = end;
+        }
+        let freed: usize = rows.into_iter().map(|(home, row)| Job::Row(home, row).size()).sum();
+        backlog.fetch_sub(freed, std::sync::atomic::Ordering::SeqCst);
+    };
+    loop {
+        let job = match deadline {
+            None => match rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(std::time::Instant::now())) {
+                Ok(job) => job,
+                Err(RecvTimeoutError::Timeout) => {
+                    renames(&mut roots);
+                    commit(&mut buffer);
+                    deadline = None;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        renames(&mut roots);
+        match job {
+            Job::Row(home, mut row) => {
+                row.trace_id = roots.resolve(&home, &row.trace_id);
+                buffer.push((home, row));
+                if buffer.len() >= MAX_BUFFERED_ROWS {
+                    commit(&mut buffer);
+                    deadline = None;
+                } else if deadline.is_none() {
+                    deadline = Some(std::time::Instant::now() + FLUSH_INTERVAL);
+                }
+            }
+            Job::Wake => {}
+            Job::Flush => {
+                commit(&mut buffer);
+                deadline = None;
+            }
+        }
+    }
+    renames(&mut roots);
+    commit(&mut buffer);
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xdc00..=0xdfff).contains(&unit)
+}
+
+/// `trimTraceText`: the text itself when short enough, else its head and tail around a marker with the original length.
+fn trim_text(text: &str) -> Option<String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() <= TRACE_TEXT_LIMIT {
+        return None;
+    }
+    // Never between the two halves of a surrogate pair: the head gives up one unit there, the tail takes one more.
+    let head_end = if is_low_surrogate(units[TRIM_KEEP]) { TRIM_KEEP - 1 } else { TRIM_KEEP };
+    let tail_start = units.len() - TRIM_KEEP - usize::from(is_low_surrogate(units[units.len() - TRIM_KEEP]));
+    Some(format!(
+        "{}\n…[trimmed {} of {} chars]…\n{}",
+        String::from_utf16_lossy(&units[..head_end]),
+        tail_start - head_end,
+        units.len(),
+        String::from_utf16_lossy(&units[tail_start..])
+    ))
+}
+
+fn trim_input(value: &Value, path: &str, lengths: &mut Map<String, Value>, depth: usize) -> Option<Value> {
+    let child = |key: &str| if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") };
+    match value {
+        Value::String(text) => {
+            let trimmed = trim_text(text)?;
+            lengths.insert(if path.is_empty() { "input".into() } else { path.to_owned() }, json!(text.encode_utf16().count()));
+            Some(Value::String(trimmed))
+        }
+        _ if depth >= MAX_TRIM_DEPTH => None,
+        Value::Array(items) => {
+            let mut changed = false;
+            let out = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| trim_input(item, &child(&i.to_string()), lengths, depth + 1).inspect(|_| changed = true).unwrap_or_else(|| item.clone()))
+                .collect();
+            changed.then_some(Value::Array(out))
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            let out = map
+                .iter()
+                .map(|(k, item)| (k.clone(), trim_input(item, &child(k), lengths, depth + 1).inspect(|_| changed = true).unwrap_or_else(|| item.clone())))
+                .collect();
+            changed.then_some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+/// `trimTracePayload`: long tool output and long strings in a tool call's input are cut; an error result is kept whole.
+fn trim_payload(mut payload: Value) -> Value {
+    match payload["type"].as_str() {
+        Some("tool_result") if payload["isError"] != true => {
+            if let Some(output) = payload["output"].as_str() {
+                if let Some(trimmed) = trim_text(output) {
+                    let length = output.encode_utf16().count();
+                    payload["output"] = json!(trimmed);
+                    payload["outputLength"] = json!(length);
+                    payload["trimmed"] = json!(true);
+                }
+            }
+        }
+        Some("tool_use") => {
+            let mut lengths = Map::new();
+            if let Some(input) = trim_input(&payload["input"], "", &mut lengths, 0) {
+                payload["input"] = input;
+                payload["inputLengths"] = Value::Object(lengths);
+                payload["trimmed"] = json!(true);
+            }
+        }
+        _ => {}
+    }
+    payload
+}
+
+/// Trimmed and run through the vault's filter first (`vault-trace-filter.ts`, shared with the other trace doors): a locked
+/// `vault_read` keeps only the item names, a `vault_propose` never its value, and any value held for the chat, wherever it
+/// sits in the row, is stored as `[vault:<name>]`. Only then does the row leave for the writer.
+///
+/// `spilled` is the JSON length of block content streamed past `BLOCK_KEEP_UNITS` and not kept: such a row is always
+/// over the limit, and its length is what the whole block's would have been.
+fn serialise(payload: Value, session: &str, scrubber: &crate::vault::scrubber::TurnSecretScrubber, vault_names: &dyn Fn() -> Vec<String>, spilled: usize) -> String {
+    let kind = payload["type"].clone();
+    // The item names are read only for a result that can be a locked read.
+    let names = if payload["type"] == "tool_result" && payload["output"].as_str().is_some_and(|o| o.contains("Vault items (")) { vault_names() } else { Vec::new() };
+    let filtered = crate::vault::scrubber::filter_vault_trace_record(Some(session), &payload, scrubber, &names);
+    let text = trim_payload(filtered).to_string();
+    let chars = text.encode_utf16().count() + spilled;
+    if chars <= MAX_ROW_CHARS && spilled == 0 {
+        return text;
+    }
+    truncated_row(&kind, chars, &text)
+}
+
+/// The reference's oversized row: `json.slice(0, TRUNCATED_HEAD_CHARS)` counts UTF-16 units, and a cut through a
+/// surrogate pair keeps its first half, which `JSON.stringify` writes as `\udXXX`; written here the same way.
+fn truncated_row(kind: &Value, chars: usize, text: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().take(TRUNCATED_HEAD_CHARS).collect();
+    let lone = units.last().copied().filter(|u| (0xd800..=0xdbff).contains(u));
+    let head = String::from_utf16_lossy(&units[..units.len() - usize::from(lone.is_some())]);
+    let mut out = json!({"type": kind, "truncated": true, "originalChars": chars, "head": head}).to_string();
+    if let Some(unit) = lone {
+        // `head` is the last field: its closing quote and the brace end the row.
+        out.insert_str(out.len() - 2, &format!("\\u{unit:04x}"));
+    }
+    out
+}
+
+/// What one character of a JSON string costs once escaped, in UTF-16 units (`JSON.stringify`, as serde writes it too).
+fn json_units(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf16(),
+    }
+}
+
+/// `userMessagePayload`: what was sent, images described by size and hash, never copied.
+fn user_message_payload(msg: &Value) -> Value {
+    use base64::Engine;
+    use sha2::Digest;
+    let mut payload = json!({"type": "user_message", "text": msg["content"].as_str().unwrap_or("")});
+    let images: Vec<Value> = msg["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|img| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(img["data"].as_str().unwrap_or("")).unwrap_or_default();
+            json!({"mediaType": img["mediaType"], "bytes": bytes.len(), "sha256": format!("{:x}", sha2::Sha256::digest(&bytes))})
+        })
+        .collect();
+    if !images.is_empty() {
+        payload["images"] = json!(images);
+    }
+    if msg["imagePaths"].as_array().is_some_and(|p| !p.is_empty()) {
+        payload["imagePaths"] = msg["imagePaths"].clone();
+    }
+    for key in ["permissionMode", "model", "effort"] {
+        if msg[key].as_str().is_some_and(|v| !v.is_empty()) {
+            payload[key] = msg[key].clone();
+        }
+    }
+    for key in ["thinkingBudget", "maxTurns"] {
+        if !msg[key].is_null() {
+            payload[key] = msg[key].clone();
+        }
+    }
+    if msg["priority"].as_str().is_some_and(|v| !v.is_empty()) {
+        payload["priority"] = msg["priority"].clone();
+    }
+    payload
+}
+
+/// Text or thinking deltas of one author, folded into one row (`TraceCoalescer`). Holds at most `BLOCK_KEEP_UNITS` of
+/// content however long the answer streams; the rest is counted.
+struct Block {
+    kind: String,
+    parent: Option<String>,
+    content: String,
+    /// `content`'s length in UTF-16 units.
+    units: usize,
+    /// Content has passed the keep: nothing more is appended, only counted into `spilled`.
+    full: bool,
+    spilled: usize,
+    ts: i64,
+    signals: Map<String, Value>,
+}
+
+impl Block {
+    fn new(kind: String, parent: Option<String>, ts: i64) -> Self {
+        Block { kind, parent, content: String::new(), units: 0, full: false, spilled: 0, ts, signals: Map::new() }
+    }
+
+    fn push(&mut self, delta: &str) {
+        if !self.full {
+            let n = delta.encode_utf16().count();
+            if self.units + n <= BLOCK_KEEP_UNITS {
+                self.content.push_str(delta);
+                self.units += n;
+                return;
+            }
+        }
+        for c in delta.chars() {
+            if !self.full && self.units + c.len_utf16() <= BLOCK_KEEP_UNITS {
+                self.content.push(c);
+                self.units += c.len_utf16();
+            } else {
+                self.full = true;
+                self.spilled += json_units(c);
+            }
+        }
+    }
+}
+
+struct Run {
+    trace_id: String,
+    origin: String,
+    /// The turn the next provider event belongs to; `None` between turns.
+    turn: Option<String>,
+    /// Follow-ups sent while a turn ran, each waiting for the one before it to end.
+    pending: std::collections::VecDeque<String>,
+    open: Option<Block>,
+    /// The provider has sent something in this run, and has said `done` at least once.
+    heard: bool,
+    answered: bool,
+}
+
+/// One chat's trace: the run its provider stream is (possibly many turns long), the turn now running, and the rows
+/// written for both. Like the reference's `TraceRun`, it only observes: nothing here can fail or change a chat.
+pub(crate) struct Recorder {
+    home: std::path::PathBuf,
+    session: String,
+    provider: &'static str,
+    scrubber: crate::vault::scrubber::TurnSecretScrubber,
+    vault_names: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    run: Option<Run>,
+}
+
+impl Recorder {
+    pub(crate) fn new(
+        home: std::path::PathBuf,
+        session: String,
+        provider: &'static str,
+        scrubber: crate::vault::scrubber::TurnSecretScrubber,
+        vault_names: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        Self { home, session, provider, scrubber, vault_names, run: None }
+    }
+
+    fn row(&self, trace_id: &str, origin: &str, turn: Option<String>, source: &'static str, ts: i64, payload: Value) {
+        self.row_spilled(trace_id, origin, turn, source, ts, payload, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row_spilled(&self, trace_id: &str, origin: &str, turn: Option<String>, source: &'static str, ts: i64, payload: Value, spilled: usize) {
+        let kind = payload["type"].as_str().unwrap_or("").to_owned();
+        submit(Job::Row(
+            self.home.clone(),
+            Row {
+                trace_id: trace_id.to_owned(),
+                turn_id: turn,
+                ts,
+                source,
+                origin: origin.to_owned(),
+                provider_id: Some(self.provider.to_owned()),
+                ref_id: None,
+                kind,
+                // The session the run started under: the vault follows its renames (`TurnSecretScrubber::rekey`).
+                payload_json: serialise(payload, &self.session, &self.scrubber, &*self.vault_names, spilled),
+            },
+        ));
+    }
+
+    /// Close the text block in progress, so whatever comes next lands after what streamed before it.
+    fn close_block(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        let Some(block) = run.open.take() else { return };
+        let mut payload = json!({"type": block.kind, "content": block.content});
+        if let Some(parent) = block.parent {
+            payload["parentToolUseId"] = json!(parent);
+        }
+        if !block.signals.is_empty() {
+            payload["signals"] = Value::Object(block.signals);
+        }
+        let (trace_id, origin, turn) = (run.trace_id.clone(), run.origin.clone(), run.turn.clone());
+        self.row_spilled(&trace_id, &origin, turn, "agent", block.ts, payload, block.spilled);
+    }
+
+    /// A message reached the provider. With no run live it opens one (`new TraceRun`); otherwise it is a follow-up
+    /// pushed into the live stream and opens a turn of its own (`traceFollowUp`). Says whether a run was opened.
+    pub(crate) fn user_message(&mut self, msg: &Value, origin: &str) -> bool {
+        let turn = uuid::Uuid::new_v4().to_string();
+        let mut payload = user_message_payload(msg);
+        let opened = self.run.is_none();
+        if opened {
+            // The writer files it under its root: no lookup here, so a cold run never waits on the database.
+            self.run = Some(Run {
+                trace_id: self.session.clone(),
+                origin: origin.to_owned(),
+                turn: Some(turn.clone()),
+                pending: Default::default(),
+                open: None,
+                heard: false,
+                answered: false,
+            });
+        } else {
+            self.close_block();
+            let run = self.run.as_mut().expect("live run");
+            if run.turn.is_none() {
+                run.turn = Some(turn.clone());
+                // Queued ids still here at an idle point were merged into the turn that just ended.
+                run.pending.clear();
+            } else {
+                run.pending.push_back(turn.clone());
+            }
+            if payload.get("priority").is_none() {
+                payload["priority"] = json!("next");
+            }
+        }
+        let trace_id = self.run.as_ref().expect("live run").trace_id.clone();
+        self.row(&trace_id, origin, Some(turn), "server", now_ms(), payload);
+        opened
+    }
+
+    /// The provider has sent something in this run.
+    pub(crate) fn heard(&mut self) {
+        if let Some(run) = self.run.as_mut() {
+            run.heard = true;
+        }
+    }
+
+    /// One event the provider yielded, as the browser is sent it. Observes only.
+    pub(crate) fn observe(&mut self, event: &Value) {
+        let now = now_ms();
+        let Some(run) = self.run.as_mut() else { return };
+        if run.turn.is_none() && !run.pending.is_empty() {
+            // Anything still open was written between turns; it is not the queued turn's.
+            self.close_block();
+            let run = self.run.as_mut().expect("live run");
+            run.turn = run.pending.pop_front();
+        }
+        let run = self.run.as_mut().expect("live run");
+        let kind = event["type"].as_str().unwrap_or("").to_owned();
+        if matches!(kind.as_str(), "text" | "thinking") && event["content"].is_string() {
+            let parent = event["parentToolUseId"].as_str().map(str::to_owned);
+            let content = event["content"].as_str().unwrap_or("");
+            if let Some(block) = run.open.as_mut().filter(|b| b.kind == kind && b.parent == parent) {
+                block.push(content);
+                return;
+            }
+            self.close_block();
+            let mut block = Block::new(kind, parent, now);
+            block.push(content);
+            self.run.as_mut().expect("live run").open = Some(block);
+            return;
+        }
+        let bare = kind == "system" && event["subtype"].is_string() && event.as_object().is_some_and(|o| o.iter().all(|(k, v)| k == "type" || k == "subtype" || v.is_null()));
+        if bare {
+            if let Some(block) = run.open.as_mut() {
+                let subtype = event["subtype"].as_str().unwrap_or("").to_owned();
+                let count = block.signals.get(&subtype).and_then(Value::as_u64).unwrap_or(0) + 1;
+                block.signals.insert(subtype, json!(count));
+                return;
+            }
+        }
+        self.close_block();
+        let run = self.run.as_mut().expect("live run");
+        // What the reference's provider leaves undefined is absent from its row, not null.
+        let mut payload = event.clone();
+        if let Value::Object(map) = &mut payload {
+            map.retain(|k, v| !v.is_null() && k != "streamSeq");
+        }
+        let (trace_id, origin, turn) = (run.trace_id.clone(), run.origin.clone(), run.turn.clone());
+        self.row(&trace_id, &origin, turn, "agent", now, payload);
+        let run = self.run.as_mut().expect("live run");
+        if kind == "session_migrated" {
+            if let Some(new) = event["newSessionId"].as_str() {
+                // Follow-ups, aborts and the next run all arrive under the new id from here on.
+                WRITER.alias(&self.home, new, &run.trace_id.clone());
+            }
+        } else if kind == "done" {
+            run.turn = None;
+            run.answered = true;
+            submit(Job::Flush);
+        }
+    }
+
+    /// A row PPM writes about the session itself: an answer, an abort, a refusal (`traceServerEvent`).
+    pub(crate) fn server(&mut self, payload: Value) {
+        self.close_block();
+        let (trace_id, origin, turn) = match &self.run {
+            Some(run) => (run.trace_id.clone(), run.origin.clone(), run.turn.clone()),
+            None => (self.session.clone(), "unknown".to_owned(), None),
+        };
+        self.row(&trace_id, &origin, turn, "server", now_ms(), payload);
+    }
+
+    /// `traceApproval`: the answer to an approval or a question, whoever gave it.
+    pub(crate) fn approval(&mut self, request_id: &str, approved: bool, data: Option<&Value>) {
+        let mut payload = json!({"type": "approval_resolved", "requestId": request_id, "approved": approved});
+        if let Some(data) = data.filter(|d| !d.is_null()) {
+            payload["data"] = data.clone();
+        }
+        self.server(payload);
+    }
+
+    /// The provider failed: written down, and the run is over (`fail`, then `end("failed")`).
+    pub(crate) fn fail(&mut self, message: &str) {
+        if self.run.is_none() {
+            return;
+        }
+        self.server(json!({"type": "run_failed", "message": message}));
+        self.run = None;
+        submit(Job::Flush);
+    }
+
+    /// The stream is over. Only a turn left unanswered (the one running, or a follow-up queued behind it) gets a row:
+    /// `no_done` when the provider returned mid-turn, `consumer_closed` when the reader stopped.
+    pub(crate) fn end(&mut self, consumer_closed: bool) {
+        self.close_block();
+        let Some(run) = self.run.take() else { return };
+        if let Some(turn) = run.turn.clone().or_else(|| run.pending.front().cloned()) {
+            let reason = if consumer_closed { "consumer_closed" } else { "no_done" };
+            self.row(&run.trace_id, &run.origin, Some(turn), "server", now_ms(), json!({"type": "run_closed", "reason": reason}));
+        }
+        submit(Job::Flush);
+    }
+
+    /// A Claude stream closed by a Stop. The reference's provider still finishes its stream: it says the CLI never
+    /// answered when nothing came back at all, and closes a turn that never said `done`; then the run ends.
+    pub(crate) fn claude_stopped(&mut self, session_id: &str) {
+        let Some(run) = self.run.as_ref() else { return };
+        let (heard, answered) = (run.heard, run.answered);
+        if !heard {
+            self.observe(&json!({"type": "error", "message": "Claude did not respond. Check that 'claude' CLI works in your terminal."}));
+        }
+        if !answered {
+            self.observe(&json!({"type": "done", "sessionId": session_id}));
+        }
+        self.end(false);
     }
 }
 
@@ -530,4 +1286,299 @@ mod tests {
         assert!(take("rate-device-a", 1, 5_000_000 + 60_000).is_ok());
         assert!(take("rate-device-b", 1_001, 5_000_000).is_err());
     }
+
+    fn stored(home: &FsPath, want: usize) -> Vec<(i64, Option<String>, String, String, String, Value)> {
+        for _ in 0..200 {
+            if let Ok(db) = open(home) {
+                let rows: Vec<_> = db
+                    .prepare("SELECT seq, turn_id, source, origin, type, payload_json FROM session_events ORDER BY trace_id, seq")
+                    .unwrap()
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, serde_json::from_str(&r.get::<_, String>(5)?).unwrap())))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                if rows.len() >= want {
+                    return rows;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the writer never stored {want} rows");
+    }
+
+    /// (trace_id, payload_json as stored), once at least `want` rows are there.
+    fn raw_rows(home: &FsPath, want: usize) -> Vec<(String, String)> {
+        for _ in 0..300 {
+            if let Ok(db) = open(home) {
+                let rows: Vec<(String, String)> = db
+                    .prepare("SELECT trace_id, payload_json FROM session_events ORDER BY trace_id, seq")
+                    .unwrap()
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                if rows.len() >= want {
+                    return rows;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the writer never stored {want} rows");
+    }
+
+    fn recorder(home: &FsPath, session: &str) -> Recorder {
+        Recorder::new(home.to_path_buf(), session.into(), "claude", Default::default(), Box::new(|| vec!["db-password".into()]))
+    }
+
+    #[test]
+    fn a_run_writes_its_message_its_coalesced_stream_and_its_end_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = recorder(dir.path(), "s-1");
+        assert!(trace.user_message(&json!({"content": "hi", "permissionMode": "default"}), "ws"));
+        trace.heard();
+        trace.observe(&json!({"type": "text", "content": "he"}));
+        trace.observe(&json!({"type": "system", "subtype": "thinking_tokens"}));
+        trace.observe(&json!({"type": "text", "content": "llo"}));
+        trace.observe(&json!({"type": "text", "content": "sub", "parentToolUseId": "t-1"}));
+        trace.observe(&json!({"type": "done", "sessionId": "s-1", "numTurns": null, "streamSeq": 4}));
+        assert!(!trace.user_message(&json!({"content": "again"}), "ws"), "a live run takes a follow-up");
+        trace.server(json!({"type": "turn_aborted", "reason": "ws_cancel"}));
+        trace.claude_stopped("s-1");
+        let rows = stored(dir.path(), 7);
+        let kinds: Vec<_> = rows.iter().map(|r| r.4.as_str()).collect();
+        // Stopped after the stream had answered once: no "did not respond", no closing done, and the follow-up is
+        // written down as left unanswered.
+        assert_eq!(kinds, ["user_message", "text", "text", "done", "user_message", "turn_aborted", "run_closed"]);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), (1..=7).collect::<Vec<_>>());
+        assert_eq!(rows[0].5, json!({"type": "user_message", "text": "hi", "permissionMode": "default"}));
+        assert_eq!(rows[1].5, json!({"type": "text", "content": "hello", "signals": {"thinking_tokens": 1}}));
+        assert_eq!(rows[2].5, json!({"type": "text", "content": "sub", "parentToolUseId": "t-1"}));
+        assert_eq!(rows[3].5, json!({"type": "done", "sessionId": "s-1"}), "undefined fields are absent, never null");
+        assert_eq!(rows[4].5["priority"], "next");
+        assert_eq!(rows[6].5, json!({"type": "run_closed", "reason": "no_done"}));
+        let (first, second) = (rows[0].1.clone().unwrap(), rows[4].1.clone().unwrap());
+        assert!(rows[..4].iter().all(|r| r.1.as_deref() == Some(first.as_str())));
+        assert!(rows[4..].iter().all(|r| r.1.as_deref() == Some(second.as_str())));
+        assert_ne!(first, second);
+        assert_eq!((rows[0].2.as_str(), rows[1].2.as_str(), rows[5].2.as_str(), rows[0].3.as_str()), ("server", "agent", "server", "ws"));
+    }
+
+    #[test]
+    fn a_stop_before_the_cli_answered_says_so_and_a_rename_files_the_new_id_under_the_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = recorder(dir.path(), "s-2");
+        trace.user_message(&json!({"content": "x"}), "ws");
+        trace.observe(&json!({"type": "session_migrated", "oldSessionId": "s-2", "newSessionId": "thread-2"}));
+        trace.server(json!({"type": "turn_aborted", "reason": "ws_cancel"}));
+        trace.claude_stopped("s-2");
+        let rows = stored(dir.path(), 5);
+        assert_eq!(rows.iter().map(|r| r.4.as_str()).collect::<Vec<_>>(), ["user_message", "session_migrated", "turn_aborted", "error", "done"]);
+        assert_eq!(rows[3].5["message"], "Claude did not respond. Check that 'claude' CLI works in your terminal.");
+        // The next run arrives under the new id and is filed by the writer under the first one.
+        let mut next = recorder(dir.path(), "thread-2");
+        next.user_message(&json!({"content": "again"}), "ws");
+        next.end(false);
+        let ids = raw_rows(dir.path(), 7).into_iter().map(|r| r.0).collect::<Vec<_>>();
+        assert!(ids.iter().all(|id| id == "s-2"), "{ids:?}");
+        for _ in 0..200 {
+            let on_disk: Option<String> = open(dir.path()).unwrap().query_row("SELECT trace_id FROM trace_aliases WHERE alias_id='thread-2'", [], |r| r.get(0)).ok();
+            if on_disk.is_some() {
+                assert_eq!(on_disk.as_deref(), Some("s-2"));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the alias never reached the database");
+    }
+
+    #[test]
+    fn long_tool_text_keeps_its_ends_and_an_error_or_a_short_one_is_kept_whole() {
+        let long = format!("{}{}", "a".repeat(5000), "b".repeat(5000));
+        let cut = trim_payload(json!({"type": "tool_result", "output": long, "isError": false}));
+        assert_eq!(cut["outputLength"], 10_000);
+        assert_eq!(cut["trimmed"], true);
+        let text = cut["output"].as_str().unwrap();
+        assert!(text.starts_with(&"a".repeat(4096)) && text.ends_with(&"b".repeat(4096)));
+        assert!(text.contains("\n…[trimmed 1808 of 10000 chars]…\n"));
+        let error = json!({"type": "tool_result", "output": long, "isError": true});
+        assert_eq!(trim_payload(error.clone()), error);
+        let short = json!({"type": "tool_result", "output": "ok"});
+        assert_eq!(trim_payload(short.clone()), short);
+        let call = trim_payload(json!({"type": "tool_use", "input": {"edits": [{"old_string": long, "n": 1}], "path": "x"}}));
+        assert_eq!(call["inputLengths"], json!({"edits.0.old_string": 10_000}));
+        assert_eq!(call["input"]["path"], "x");
+        // A surrogate pair at the cut is never split.
+        let emoji = format!("{}😀{}", "a".repeat(4095), "b".repeat(8000));
+        let kept = trim_text(&emoji).unwrap();
+        assert!(kept.starts_with(&"a".repeat(4095)) && !kept.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn a_held_vault_value_never_reaches_the_queue_and_follows_the_chat_through_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let scrubber = crate::vault::scrubber::TurnSecretScrubber::default();
+        scrubber.hold("orig-3", &[("NI number".into(), "SYNTH-HELD-7731".into())]);
+        let mut trace = Recorder::new(dir.path().to_path_buf(), "orig-3".into(), "codex", scrubber.clone(), Box::new(|| vec!["NI number".into()]));
+        trace.user_message(&json!({"content": "go"}), "ws");
+        trace.observe(&json!({"type": "session_migrated", "oldSessionId": "orig-3", "newSessionId": "thread-3"}));
+        // As `emit` does right after recording the rename.
+        scrubber.rekey("orig-3", "thread-3");
+        trace.observe(&json!({"type": "text", "content": "it is synth-held-7731, and the public tag SYNTH-PUB-1 stays"}));
+        trace.observe(&json!({"type": "tool_use", "tool": "Bash", "input": {"command": "echo SYNTH-HELD-7731"}, "toolUseId": "t"}));
+        trace.observe(&json!({"type": "tool_result", "output": "Vault items (secure tier)\n- NI number (ni_number): SYNTH-HELD-7731", "isError": false, "toolUseId": "t"}));
+        trace.observe(&json!({"type": "tool_use", "tool": "mcp__ppm-sessions__vault_propose", "input": {"name": "k", "value": "s3cret-proposal"}}));
+        trace.observe(&json!({"type": "done", "sessionId": "thread-3"}));
+        let rows = stored(dir.path(), 7);
+        let all: String = rows.iter().map(|r| r.5.to_string()).collect();
+        assert!(!all.contains("7731") && !all.contains("s3cret-proposal"), "{all}");
+        assert_eq!(rows[2].5["content"], "it is [vault:NI number], and the public tag SYNTH-PUB-1 stays");
+        assert_eq!(rows[3].5["input"]["command"], "echo [vault:NI number]");
+        assert_eq!(rows[4].5, json!({"type": "tool_result", "isError": false, "toolUseId": "t", "withheld": true, "tier": "secure", "items": ["NI number"]}));
+        assert_eq!(rows[5].5["input"]["value"], "[withheld]");
+    }
+
+    #[test]
+    fn a_stalled_writer_drops_what_its_backlog_cannot_hold_and_never_blocks_a_chat() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let committed = Arc::new(AtomicUsize::new(0));
+        let seen = committed.clone();
+        let writer = Writer::start(
+            Box::new(move |_, rows| {
+                // The disk never answers until the test lets it.
+                let _ = stalled.recv();
+                seen.fetch_add(rows.len(), Ordering::SeqCst);
+                Ok(())
+            }),
+            1024 * 1024,
+            1_000,
+        );
+        let row = |n: usize| {
+            Job::Row(
+                "/nonexistent".into(),
+                Row { trace_id: "t".into(), turn_id: None, ts: 0, source: "agent", origin: "ws".into(), provider_id: None, ref_id: None, kind: "text".into(), payload_json: format!("{n:01024}") },
+            )
+        };
+        assert!(writer.submit(row(0)));
+        assert!(writer.submit(Job::Flush));
+        std::thread::sleep(Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        let taken = (1..=100_000).filter(|n| writer.submit(row(*n))).count();
+        assert!(started.elapsed() < Duration::from_secs(2), "a full queue never blocks: {:?}", started.elapsed());
+        assert!(taken > 0 && taken < 1_000, "taken {taken}");
+        assert!(writer.backlog() <= 1024 * 1024, "the backlog stays under its cap: {}", writer.backlog());
+        assert_eq!(writer.dropped.load(Ordering::SeqCst) as usize, 100_000 - taken);
+        drop(release);
+        for _ in 0..200 {
+            if writer.backlog() == 0 {
+                assert_eq!(committed.load(Ordering::SeqCst), 1 + taken, "everything taken is still written");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the writer never drained: {}", writer.backlog());
+    }
+
+    #[test]
+    fn a_long_answer_streams_into_bounded_memory_and_is_stored_as_the_reference_stores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let scrubber = crate::vault::scrubber::TurnSecretScrubber::default();
+        scrubber.hold("s-long", &[("Long key".into(), "SYNTH-LONG-4410".into())]);
+        let mut trace = Recorder::new(dir.path().to_path_buf(), "s-long".into(), "claude", scrubber.clone(), Box::new(Vec::new));
+        // 8 MiB of answer in 4 KiB deltas: a held value split across two deltas near the start, an emoji that the
+        // reference's 64 Ki head cuts in half, quotes, newlines and control characters to escape.
+        let mut full = String::new();
+        full.push_str("the key is SYNTH-LO");
+        full.push_str("NG-4410 \"quoted\"\n");
+        // The row's JSON so far: 26 units of `{"type":"text","content":"`, 40 of the scrubbed and escaped prefix.
+        full.push_str(&"a".repeat(65_535 - 26 - 40));
+        full.push('😀');
+        while full.len() < 8 * 1024 * 1024 {
+            full.push_str("tail \"y\"\u{1}😀\n");
+        }
+        trace.user_message(&json!({"content": "long"}), "ws");
+        let deltas: Vec<String> = full.chars().collect::<Vec<_>>().chunks(4096).map(|c| c.iter().collect()).collect();
+        let mut most = 0;
+        for delta in &deltas {
+            trace.observe(&json!({"type": "text", "content": delta}));
+            let block = trace.run.as_ref().unwrap().open.as_ref().unwrap();
+            most = most.max(block.content.capacity());
+            assert!(block.units <= BLOCK_KEEP_UNITS);
+        }
+        assert!(most <= 2 * BLOCK_KEEP_UNITS * 4, "the block held {most} bytes for an 8 MiB answer");
+        trace.observe(&json!({"type": "done", "sessionId": "s-long"}));
+        let rows = raw_rows(dir.path(), 3);
+        // What the unbounded path (the reference's: whole block, filtered, then cut) writes for the same answer.
+        let whole = serialise(json!({"type": "text", "content": full}), "s-long", &scrubber, &Vec::<String>::new, 0);
+        assert_eq!(rows[1].1, whole);
+        // Read back as the timeline route reads it: an object, the head as stored.
+        let wire = serde_json::to_string(&Payload::read(rows[1].1.clone())).unwrap();
+        assert_eq!(wire, rows[1].1);
+        let chars: usize = rows[1].1.split(r#""originalChars":"#).nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+        assert_eq!(chars, serde_json::to_string(&json!({"type": "text", "content": scrubber.scrub(&full, Some("s-long"))})).unwrap().encode_utf16().count());
+        assert!(rows[1].1.contains(r#""head":"{\"type\":\"text\",\"content\":\"the key is [vault:Long key] \\\"quoted\\\"\\n"#));
+        assert!(!rows[1].1.contains("4410"));
+        assert!(rows[1].1.ends_with(r#"aaaa\ud83d"}"#), "the head is cut inside the emoji, as the reference cuts it");
+    }
+
+    #[test]
+    fn an_oversized_row_cuts_its_head_where_the_reference_does_even_inside_a_surrogate_pair() {
+        // From the reference: JSON.stringify of the same row is 65614 units and ends `aaaa\ud83d"}`; the whole row's
+        // JSON was 1165539 units.
+        let content = format!("{}😀{}", "a".repeat(65_535 - 26), "b".repeat(1_100_000));
+        let out = serialise(json!({"type": "text", "content": content}), "s", &Default::default(), &Vec::<String>::new, 0);
+        assert_eq!(out.encode_utf16().count(), 65_614);
+        assert!(out.ends_with(r#"aaaa\ud83d"}"#), "{}", &out[out.len() - 20..]);
+        assert!(out.starts_with(r#"{"type":"text","truncated":true,"originalChars":1165539,"head":"#));
+        // Bounded or whole, the same row.
+        let mut block = Block::new("text".into(), None, 0);
+        block.push(&content);
+        assert!(block.full);
+        let kept = serialise(json!({"type": "text", "content": block.content}), "s", &Default::default(), &Vec::<String>::new, block.spilled);
+        assert_eq!(kept, out);
+    }
+
+    #[test]
+    fn the_timeline_reads_an_oversized_row_back_as_the_object_the_reference_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = recorder(dir.path(), "s-wire");
+        trace.user_message(&json!({"content": "long"}), "ws");
+        trace.observe(&json!({"type": "text", "content": format!("{}😀{}", "a".repeat(65_535 - 26), "b".repeat(1_100_000))}));
+        trace.observe(&json!({"type": "done", "sessionId": "s-wire"}));
+        raw_rows(dir.path(), 3);
+        let wire = serde_json::to_string(&read_timeline(dir.path(), "s-wire", 10).unwrap()).unwrap();
+        // What the reference's `JSON.stringify(JSON.parse(stored))` sends: the payload an object, its head ending in
+        // the lone half of the emoji, escaped.
+        assert!(wire.contains(r#""type":"text","payload":{"type":"text","truncated":true,"originalChars":1165539,"head":"{\"type\":\"text\",\"content\":\"aaaa"#), "{}", &wire[..400]);
+        assert!(wire.contains(r#"aaaa\ud83d"}}"#));
+        assert!(!wire.contains(r#""payload":"{"#), "never the stored text as a string");
+        // Text that is not JSON at all is still sent as a string, as `toEvent` falls back.
+        assert_eq!(serde_json::to_string(&Payload::read("not json".into())).unwrap(), r#""not json""#);
+    }
+
+    #[test]
+    fn a_cold_run_never_waits_on_a_locked_trace_file() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()).unwrap());
+        let lock = Connection::open(dir.path().join("session-trace.db")).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let mut trace = recorder(dir.path(), "s-cold");
+        let started = std::time::Instant::now();
+        assert!(trace.user_message(&json!({"content": "hi"}), "ws"));
+        trace.observe(&json!({"type": "text", "content": "answer"}));
+        trace.observe(&json!({"type": "done", "sessionId": "s-cold"}));
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(100), "the message waited {took:?} on the database");
+        std::thread::sleep(Duration::from_millis(300));
+        lock.execute_batch("ROLLBACK").unwrap();
+        let rows = raw_rows(dir.path(), 3);
+        assert!(rows.iter().all(|r| r.0 == "s-cold"));
+    }
+
+    #[test]
+    fn a_message_is_described_and_its_images_are_hashed_never_copied() {
+        let payload = user_message_payload(&json!({"content": "look", "images": [{"mediaType": "image/png", "data": "aGVsbG8="}], "model": "m", "maxTurns": 3, "effort": ""}));
+        assert_eq!(payload, json!({"type": "user_message", "text": "look", "images": [{"mediaType": "image/png", "bytes": 5, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}], "model": "m", "maxTurns": 3}));
+    }
+
 }

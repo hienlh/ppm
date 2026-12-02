@@ -2,13 +2,13 @@
 
 **Paired route sweep and valid-request audit passed on `p8-valid-requests`.** All **193 HTTP method+route pairs** and the **group WebSocket** matched the pinned TypeScript reference (`b22b8718`) with **0 HTTP 501s**, **0 unexpected 405/HTML responses**, and **0 status diffs**. Every row below names both the paired sweep (`p8-route-coverage`) and the dedicated **valid-request paired contract fixture** that reaches the success path (existing IDs, valid bodies, live capability tokens) on both TS and Rust. The P8 feature gate remains tracked in [the checklist](p8-checklist.md).
 
-- **Verified binary SHA-256**: `eff18770b3e37c84564becd136bbc7b35b40cec57f361136cdd9cf89caa4193c`
+- **Verified binary SHA-256**: `ac4359089f7317915792bdf44e402d9e0320db1b66db17d02dc5c6bd5dfa5786` (merged `main@124d7e3e`, including Digest and trace writer; Digest adds no new HTTP routes).
 - **Paired sweep**: `PPM_RS_BINARY=<verified binary> tests/contracts/run-p1.sh p8-route-coverage` -> `Probed 193 HTTP method/route pairs. 0 returned 501. Status diffs: 0.` + Group WS `101`/`101`.
 - **Valid-request audit additions**:
-  - Fixed `POST /api/assistant/cards/:id/answer` returning HTTP 503 (`ChatControl::answer_approval` implemented in `ppm-server/src/assistant/chat_control.rs`, backed by atomic provider-approval claiming in `chat/approval_queue.rs` and `chat/socket.rs` and collab settlement in `collab/approvals.rs`).
+  - Fixed `POST /api/assistant/cards/:id/answer` returning HTTP 503 and serialized every approval surface (HTTP `assistant_card`, WebSocket, Telegram, extension timeout) through a single atomic claim in `chat/approval_queue.rs` + `chat/socket.rs`, with `assistant/card_store.rs::resolve_open_request_card` mirroring TS `onApprovalResolved` (`409 already_answered` / `approval_stale` on losing surfaces) and `assistant/chat_control.rs` enforcing TS guards (`ppm_ui`, `vault.broker`, `ppm:db_execute`, incomplete `deciding_input`, `collab_approvals`, `assistant_approvals`).
   - Fixed `ppm-server/src/mcp_http.rs::bearer` to match TS `/^Bearer\s+(\S+)$/i` (multi-space/tab whitespace and rejection of trailing words).
   - Fixed project-existence lookup order in `ppm-server/src/specs/{mod.rs,submit.rs,tasks.rs,testing.rs}` so unknown projects return `404` before body/phase/task validation, matching TS `projectScopedRouter` middleware.
-  - Added paired `tests/contracts/p8-valid-requests.mjs` (94 paired steps: live approval card allow/deny/stale/incomplete + all 7 HTTP verbs across `/api/assistant-mcp`, `/api/sessions-mcp`, `/api/specs-mcp` with live capability tokens and auth/Origin/CORS matrices).
+  - Added paired `tests/contracts/p8-valid-requests.mjs` (97 paired steps: live approval card allow/deny/stale/incomplete, conflicting HTTP vs WS deterministic + simultaneous race parity, and all 7 HTTP verbs across `/api/assistant-mcp`, `/api/sessions-mcp`, `/api/specs-mcp` with live capability tokens and auth/Origin/CORS matrices).
   - Upgraded `tests/contracts/p8-memory.mjs` so `POST /api/memory/embedding/install` runs paired on both TS (offline loopback stub registry) and Rust (`memory-fixture-bun.sh`).
   - Upgraded `tests/contracts/basic-media-unavailable.mjs` to pair both `/api/project/:name/files/transcode` and `/api/fs/transcode` (501 parity) plus `/probe`.
 
