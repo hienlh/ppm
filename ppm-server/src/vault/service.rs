@@ -133,12 +133,13 @@ fn one_line_ending(text: &str) -> String {
 }
 
 fn is_auth_token(password: &str, auth_token: &str) -> bool {
+    use subtle::ConstantTimeEq;
     if auth_token.is_empty() {
         return false;
     }
     let a = Sha256::digest(password.as_bytes());
     let b = Sha256::digest(auth_token.as_bytes());
-    openssl::memcmp::eq(&a, &b)
+    bool::from(a.as_slice().ct_eq(b.as_slice()))
 }
 
 pub fn check_password_shape(

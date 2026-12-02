@@ -166,11 +166,12 @@ async fn read_proxy_config(s: &Server) -> (bool, Option<String>) {
 }
 
 fn key_matches(auth_header: Option<&str>, stored_key: Option<&str>) -> bool {
+    use subtle::ConstantTimeEq;
     let (Some(hdr), Some(key)) = (auth_header, stored_key) else {
         return false;
     };
     let token = hdr.strip_prefix("Bearer ").unwrap_or(hdr);
-    token.len() == key.len() && openssl::memcmp::eq(token.as_bytes(), key.as_bytes())
+    bool::from(token.as_bytes().ct_eq(key.as_bytes()))
 }
 
 #[derive(Clone, Copy)]
