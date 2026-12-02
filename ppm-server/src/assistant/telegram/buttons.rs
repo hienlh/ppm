@@ -28,9 +28,8 @@ pub struct Codes<T> {
 
 fn random_code() -> String {
     use base64::Engine;
-    use std::io::Read;
     let mut bytes = [0u8; 12];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).expect("no random source");
+    crate::platform::fill_random_bytes(&mut bytes).expect("no random source");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 

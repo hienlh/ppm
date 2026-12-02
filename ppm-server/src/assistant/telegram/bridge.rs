@@ -30,6 +30,7 @@ use super::{
     task_created::TelegramTaskCreated,
     task_followups::{TaskFollowupDeps, TelegramTaskFollowups},
     task_message::TelegramTaskMessages,
+    team::TelegramTeam,
     watch_relay::{WatchRelay, WatchRelayDeps},
 };
 use crate::{
@@ -376,10 +377,12 @@ impl Bridge {
         created.attach();
         Arc::new(TasksBridge { server: s.clone(), tasks, created, messages })
     });
+    let team = s.map(|s| TelegramTeam::live(s.clone(), queue.clone(), codes.clone()));
     let inbound = Inbound::new(Deps {
         approvals: approvals.clone(),
         desk: Some(desk.clone()),
         tasks: tasks_bridge.clone(),
+        team,
         client: client.clone(),
         token: token.clone(),
         queue: queue.clone(),
@@ -434,11 +437,24 @@ impl Bridge {
         let _ = handle.await;
         health.abort();
     });
+    // Primes absolute paths in Telegram messages against the live server's disk rules before formatting.
+    let prime_paths: Option<Arc<dyn Fn(String) -> ports::BoxFut<()> + Send + Sync>> = s.map(|s| {
+        let s = s.clone();
+        Arc::new(move |md: String| {
+            let s = s.clone();
+            Box::pin(async move {
+                super::path_links::prime_telegram_path_links(&s, md).await;
+            }) as ports::BoxFut<()>
+        }) as Arc<dyn Fn(String) -> ports::BoxFut<()> + Send + Sync>
+    });
     // The chat engine installs its ports at startup, before the bridge is synced; without them there is nothing to mirror.
     let mirror = ports::get().map(|p| {
         let m = Mirror::new(backend.clone(), p.control.clone(), queue.clone(), store.clone(), Arc::new(|| jiff::Timestamp::now().as_millisecond()));
         m.set_approvals(approvals.clone());
         m.set_desk(desk.clone());
+        if let Some(prime) = prime_paths.clone() {
+            m.set_prime_paths(prime);
+        }
         if let (Some(enabled), Some(in_ppm)) = (quiet_enabled_flag.clone(), in_ppm_flag.clone()) {
             m.set_silence(super::mirror::Silence { enabled, in_ppm });
         }
@@ -563,6 +579,7 @@ impl Bridge {
                         task_card_extras::task_card_extras(&db, card, &task_card_extras::default_chat_link)
                     }))
                 },
+                prime_paths: prime_paths.clone(),
             });
             *restore_slot.lock().unwrap() = Some(relay_concrete.clone());
             let relay: Arc<dyn Sink> = relay_concrete.clone();
@@ -700,6 +717,7 @@ impl Bridge {
             threaded_in: Arc::new(move |card, chat| {
                 threaded_relay.as_ref().is_some_and(|r| r.threaded_in(card, chat))
             }),
+            prime_paths: prime_paths.clone(),
         }));
         card_followup::attach_sink(sink.clone());
         card_followup::ensure_started(s.clone());
@@ -904,6 +922,16 @@ fn saver(s: Server) -> Arc<dyn Fn(Value) + Send + Sync> {
     Arc::new(move |v| {
         let _ = tx.send(v);
     })
+}
+
+/// The agent org chart's switch moved: the bot's menu gains or loses `/team` now.
+pub fn refresh_commands() {
+    let target = BRIDGE.run.lock().unwrap().as_ref().map(|r| (r.client.clone(), r.backend.clone()));
+    if let Some((client, backend)) = target {
+        tokio::spawn(async move {
+            let _ = client.set_my_commands(&bot_commands(backend.org_enabled())).await;
+        });
+    }
 }
 
 /// The pinned card desk's switch moved (Settings, or the feature's question): applied now.

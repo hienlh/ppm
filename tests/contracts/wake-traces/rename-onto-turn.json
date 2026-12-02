@@ -1,0 +1,11 @@
+{
+ "steps": [
+  {"op": "setItems", "items": [{"key": "w1"}]},
+  {"op": "pump", "session": "a1"},
+  {"op": "setItems", "items": [{"key": "w2"}]},
+  {"op": "pump", "session": "a2"},
+  {"op": "migrated", "old": "a1", "new": "a2"},
+  {"op": "turnEnded", "session": "a2", "text": "answer"},
+  {"op": "tick"}
+ ]
+}

@@ -223,6 +223,7 @@ async fn settings(State(s): State<Server>, raw: Bytes) -> Reply {
     })
     .await?;
     changed(&s, &[]);
+    crate::assistant::telegram::bridge::refresh_commands();
     if turned_on {
         rules::guard::announce_rules_in_use(&s).await;
     }

@@ -397,7 +397,7 @@ async function runSide(side) {
     readLeaksPurpose: String(readNotice.body?.text ?? "").includes("PRIVATE_PURPOSE"),
   };
 
-  // ---- Scenario D: Gathered >10 silent-send cards keep insertion order & cap at 10 ----
+  // ---- Scenario D: Gathered >10 silent-send cards cap at 10 with omitted count ----
   const gWsD = new WebSocket(`ws://127.0.0.1:${port}/ws/global?token=${encodeURIComponent(TOKENS[side])}`);
   await new Promise((resolve, reject) => {
     const t = setTimeout(() => reject(new Error(`${side} global ws D open timeout`)), 8000);
@@ -431,6 +431,9 @@ async function runSide(side) {
     }
     wdb.close();
   }
+  // Refresh presence right before the burst so all 12 cards arrive silent within the quiet window.
+  gWsD.send(JSON.stringify({ type: "presence:input" }));
+  await Bun.sleep(50);
   const tgBeforeOrder = (await tg.outgoing()).length;
   for (const id of orderIds) {
     assert.equal((await call(side, `/api/assistant/cards/${id}/restore`, "POST", {})).status, 200);
@@ -446,13 +449,28 @@ async function runSide(side) {
   }
   gWsD.close();
 
+  // Over HTTP, async card delivery (chatLink) can deliver the 12 cards to SendQueue in arbitrary order,
+  // so which 10 distinct members of 01..12 appear is order-dependent while the total (12), cap (10),
+  // "…and 2 more in PPM" footer, loud flag, and exact HTML template are deterministic.
+  // Exact same-clock insertion-order tie-breaking is covered deterministically in Rust unit tests.
+  const rawHtml = gatheredReminder.body?.text ?? "";
+  const lines = rawHtml.split("\n");
+  const bulletLines = lines.filter((l) => l.startsWith("• "));
+  const cardNums = bulletLines.map((l) => {
+    const m = /^• demo · Order card (0[1-9]|1[0-2])$/.exec(l);
+    return m ? m[1] : null;
+  });
+  const uniqueValid = new Set(cardNums.filter((n) => n !== null));
   const scenarioD = {
-    reminderHtml: gatheredReminder.body?.text ?? null,
+    templateHtml: rawHtml.replace(/Order card (?:0[1-9]|1[0-2])/g, "Order card NN"),
+    shownCount: bulletLines.length,
+    distinctValidCount: uniqueValid.size,
     reminderLoud: gatheredReminder.body?.disable_notification !== true,
   };
-  assert.ok(scenarioD.reminderHtml?.includes("• demo · Order card 01\n• demo · Order card 02"), `${side} bad order: ${scenarioD.reminderHtml}`);
-  assert.ok(scenarioD.reminderHtml?.includes("• demo · Order card 10\n…and 2 more in PPM"), `${side} bad cap: ${scenarioD.reminderHtml}`);
-  assert.ok(!scenarioD.reminderHtml?.includes("Order card 11"), `${side} leaked 11th: ${scenarioD.reminderHtml}`);
+  assert.equal(scenarioD.shownCount, 10, `${side} expected 10 shown bullets: ${rawHtml}`);
+  assert.equal(scenarioD.distinctValidCount, 10, `${side} expected 10 distinct members of 01..12: ${rawHtml}`);
+  assert.equal(scenarioD.reminderLoud, true, `${side} expected loud gathered reminder`);
+  assert.equal(lines.at(-1), "…and 2 more in PPM", `${side} expected omitted footer: ${rawHtml}`);
 
   // ---- Scenario E: Turn renderer silent-while-at-PPM (ws silent/loud-on-leave, telegram loud, switch off) ----
   assert.equal(

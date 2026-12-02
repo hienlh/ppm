@@ -174,14 +174,20 @@ export function startBashScriptApi(): BashScriptApi {
           : [];
         if (found.length) [scriptAt, calls] = [i, found];
       });
+      const echoOf = (txt: string) => [...txt.matchAll(/^ECHO: (.*)$/gm)].map((m) => m[1]!);
       // Side requests (a title, a summary) carry no script: answer them with text.
-      if (!calls.length) return reply({ type: "text", text: "Scripted session" });
+      if (!calls.length) {
+        const echoed = echoOf(lastText);
+        return reply({ type: "text", text: echoed.length ? echoed.join("\n") : "Scripted session" });
+      }
       const done = messages.slice(scriptAt + 1)
         .flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b: any) => b.type === "tool_result") : [])).length;
       if (done < calls.length) {
         record.answeredWith = calls[done]!;
         return reply({ type: "tool_use", call: calls[done]! });
       }
+      const echoed = echoOf(textOf(messages[scriptAt]?.content));
+      if (echoed.length) return reply({ type: "text", text: echoed.join("\n") });
       const followup = JSON.stringify(messages).includes("fixture background follow-up");
       return reply({ type: "text", text: followup ? "FOLLOW-UP RECEIVED" : "DONE" });
     },
