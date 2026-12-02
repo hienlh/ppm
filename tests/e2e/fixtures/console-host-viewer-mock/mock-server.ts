@@ -56,8 +56,7 @@ const common = {
 };
 const hosts: Record<Path, MockConsoleHost> = {
   direct: await new MockConsoleHost({ ...common, pictures: jpegPictures() }).init(),
-  // The relay reports capped:false like the service does today; the tunnel reports the real value.
-  relay: await new MockConsoleHost({ ...common, pictures: h264Pictures(), reportUncapped: true }).init(),
+  relay: await new MockConsoleHost({ ...common, pictures: h264Pictures() }).init(),
   tunnel: await new MockConsoleHost({ ...common, pictures: jpegPictures() }).init(),
 };
 
@@ -132,10 +131,12 @@ Bun.serve<WsData>({
 const PARENT_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PPM (test parent)</title><style>html,body{margin:0;height:100%;background:#222;color:#eee;font:13px system-ui}
 #box{position:relative;height:calc(100% - 28px)}iframe{border:0;width:100%;height:100%}
-#cover{display:none;position:absolute;inset:0;background:rgba(255,0,0,.05)}#log{height:28px;line-height:28px;padding:0 8px}</style></head>
+#cover{display:none;position:absolute;inset:0;background:rgba(255,0,0,.05)}
+#badge{display:none;position:fixed;left:0;padding:2px 6px;background:#f59e0b;color:#000;font-size:11px;pointer-events:none}
+#chip{display:none;position:absolute;left:50%;top:50%;width:60px;height:24px;margin:-12px 0 0 -30px;background:#2563eb;pointer-events:none}#log{height:28px;line-height:28px;padding:0 8px}</style></head>
 <body><div id="log">PPM test parent</div><div id="box">
 <iframe id="frame" src="${ORIGIN}/embed" allow="publickey-credentials-get ${ORIGIN}; publickey-credentials-create ${ORIGIN}; clipboard-write; autoplay; keyboard-map"
- sandbox="allow-scripts allow-same-origin allow-downloads allow-popups"></iframe><div id="cover"></div></div>
+ sandbox="allow-scripts allow-same-origin allow-downloads allow-popups"></iframe><div id="cover"></div><div id="badge">BETA</div><div id="chip"></div></div>
 <script>
 window.__ready = 0; window.__files = []; window.__pulls = 0;
 const frame = document.getElementById("frame");
@@ -150,6 +151,14 @@ addEventListener("message", (e) => {
   if (d.type === "ppm-file-pull") window.__pulls++;
 });
 window.__cover = (on) => { document.getElementById("cover").style.display = on ? "block" : "none"; };
+// "over": on the frame's top-left corner; "beside": in the bar above the frame; null: hidden.
+window.__badge = (where) => {
+  const b = document.getElementById("badge");
+  b.style.display = where ? "block" : "none";
+  b.style.top = where === "over" ? "32px" : "4px";
+};
+window.__chip = (on) => { document.getElementById("chip").style.display = on ? "block" : "none"; };
+window.__shift = (px) => { document.getElementById("box").style.marginLeft = px + "px"; };
 </script></body></html>`;
 
 Bun.serve({
