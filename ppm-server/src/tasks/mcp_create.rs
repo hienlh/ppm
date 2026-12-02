@@ -2,9 +2,10 @@
 //! `ppm-task-chat-scope.ts`).
 //!
 //! Derives actor identity and turn provenance strictly from the server-bound session token and live
-//! `Chats::turn_origin` (never from tool arguments), commits the task + history row first, and emits
-//! `TaskCreatedEvent` only after `tx.commit()` succeeds so Created Task Cards on Telegram are produced
-//! exclusively by committed Assistant turns started from Telegram.
+//! `Chats::turn_origin` (never from tool arguments), re-validates tool availability, design/extension
+//! exclusion, and current target-project manager identity from successful reads inside the
+//! `BEGIN IMMEDIATE` creation transaction (failing closed on any DB error), commits the task + history
+//! row first, and emits `TaskCreatedEvent` only after `tx.commit()` succeeds.
 use super::{list, store, write};
 use crate::{
     api,
@@ -24,7 +25,13 @@ pub(crate) const PPM_TASK_CREATE_TOOL: &str = "ppm_task_create";
 const MAX_LABEL: usize = 200;
 const MAX_REASON: usize = 500;
 
+enum Resolve<T> {
+    Ok(T),
+    Refuse(String),
+}
+
 /// Whether `ppm-sessions` should be attached to a project chat for `ppm_task_create` (`ppmTasksAttachFor`).
+/// Fails closed (`false`, not attached) on any read error.
 pub(crate) fn attach_for(
     db: &Connection,
     ai: &Value,
@@ -43,7 +50,91 @@ pub(crate) fn attach_for(
     .unwrap_or(false)
 }
 
-/// Why `ppm_task_create` is unavailable for this chat, or `None` when allowed (`ppmTaskToolOffReason`).
+fn push_unique(out: &mut Vec<String>, val: String) {
+    if !val.is_empty() && !out.iter().any(|x| x == &val) {
+        out.push(val);
+    }
+}
+
+fn resolve_live_id(db: &Connection, id: &str) -> rusqlite::Result<String> {
+    for (table, column) in crate::basic::sessions::PROVIDER_ID_MAPS {
+        if let Some(mapped) = db
+            .query_row(
+                &format!("SELECT {column} FROM {table} WHERE id=?1 AND {column} IS NOT NULL"),
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(mapped);
+        }
+    }
+    Ok(id.to_owned())
+}
+
+fn session_aliases(db: &Connection, session: &str, canonical: &str) -> rusqlite::Result<Vec<String>> {
+    let mut out = Vec::with_capacity(4);
+    push_unique(&mut out, session.to_owned());
+    push_unique(&mut out, canonical.to_owned());
+    let seeds = out.clone();
+    for seed in &seeds {
+        push_unique(&mut out, resolve_live_id(db, seed)?);
+        for (table, column) in crate::basic::sessions::PROVIDER_ID_MAPS {
+            if let Some(row_id) = db
+                .query_row(
+                    &format!("SELECT id FROM {table} WHERE {column}=?1"),
+                    [seed],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                push_unique(&mut out, row_id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_extension_bound(db: &Connection, aliases: &[String]) -> rusqlite::Result<bool> {
+    for alias in aliases {
+        let hit: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?1)",
+            [alias],
+            |r| r.get(0),
+        )?;
+        if hit {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_design_session(db: &Connection, aliases: &[String]) -> rusqlite::Result<bool> {
+    for alias in aliases {
+        let hit: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?1)",
+            [alias],
+            |r| r.get(0),
+        )?;
+        if hit {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks whether a session (or any of its provider aliases) is bound to an extension, failing closed on DB error.
+pub(crate) fn is_extension_bound_for(
+    db: &Connection,
+    session: &str,
+    canonical: &str,
+) -> rusqlite::Result<bool> {
+    let aliases = session_aliases(db, session, canonical)?;
+    is_extension_bound(db, &aliases)
+}
+
+/// Why `ppm_task_create` is unavailable for this chat, or `Ok(None)` when allowed (`ppmTaskToolOffReason`).
+/// Propagates every DB error so callers fail closed rather than permitting a restricted chat.
 pub(crate) fn off_reason(
     db: &Connection,
     ai: &Value,
@@ -51,56 +142,154 @@ pub(crate) fn off_reason(
     session: &str,
     canonical: &str,
     is_assistant: bool,
-    bound: bool,
-) -> Option<String> {
+) -> rusqlite::Result<Option<String>> {
     if ai["ppm_tools"][PPM_TASK_CREATE_TOOL] == false {
-        return Some(format!(
+        return Ok(Some(format!(
             "The user turned off {PPM_TASK_CREATE_TOOL} in PPM's settings (Settings → Tools), so it did nothing."
-        ));
+        )));
     }
     if is_assistant {
-        let any_enabled: bool = db
-            .query_row("SELECT EXISTS(SELECT 1 FROM task_projects WHERE enabled=1)", [], |r| r.get(0))
-            .unwrap_or(false);
-        return if any_enabled {
+        let any_enabled: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_projects WHERE enabled=1)",
+            [],
+            |r| r.get(0),
+        )?;
+        return Ok(if any_enabled {
             None
         } else {
             Some(format!(
                 "{PPM_TASK_CREATE_TOOL} did nothing: no project has Tasks switched on in PPM."
             ))
-        };
+        });
     }
-    let is_design: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id IN (?1, ?2))",
-            rusqlite::params![session, canonical],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if bound || is_design {
-        return Some(format!("{PPM_TASK_CREATE_TOOL} is not available in this chat."));
+    let aliases = session_aliases(db, session, canonical)?;
+    if is_extension_bound(db, &aliases)? || is_design_session(db, &aliases)? {
+        return Ok(Some(format!("{PPM_TASK_CREATE_TOOL} is not available in this chat.")));
     }
-    let path: Option<String> = db
+    let project_key: Option<String> = db
         .query_row("SELECT path FROM projects WHERE name=?", [project], |r| r.get(0))
-        .optional()
-        .ok()
-        .flatten();
-    let Some(project_key) = path else {
-        return Some(format!("{PPM_TASK_CREATE_TOOL} did nothing: this chat has no project."));
+        .optional()?;
+    let Some(project_key) = project_key else {
+        return Ok(Some(format!("{PPM_TASK_CREATE_TOOL} did nothing: this chat has no project.")));
     };
-    let enabled: bool = db
-        .query_row(
-            "SELECT coalesce((SELECT enabled FROM task_projects WHERE project_key=?),0)",
-            [&project_key],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let enabled: bool = db.query_row(
+        "SELECT coalesce((SELECT enabled FROM task_projects WHERE project_key=?),0)",
+        [&project_key],
+        |r| r.get(0),
+    )?;
     if !enabled {
-        return Some(format!(
+        return Ok(Some(format!(
             "{PPM_TASK_CREATE_TOOL} did nothing: Tasks is switched off for this chat's project in PPM."
+        )));
+    }
+    Ok(None)
+}
+
+fn read_ai_settings_strict(db: &Connection) -> Result<Value, api::Failure> {
+    let raw: Option<String> = db
+        .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
+        .optional()?;
+    let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+    if !ai.is_object() {
+        return Err(api::Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Invalid ai settings".into(),
         ));
     }
-    None
+    Ok(ai)
+}
+
+fn list_enabled_projects_strict(db: &Connection) -> rusqlite::Result<Vec<store::TaskProjectInfo>> {
+    let mut stmt = db.prepare(
+        "SELECT tp.project_key, tp.project_path, p.name
+         FROM task_projects tp
+         LEFT JOIN projects p ON p.path = tp.project_key
+         WHERE tp.enabled = 1",
+    )?;
+    let mut out: Vec<store::TaskProjectInfo> = stmt
+        .query_map([], |r| {
+            let key: String = r.get(0)?;
+            let path: String = r.get(1)?;
+            let registered: Option<String> = r.get(2)?;
+            let name = registered
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&path)
+                        .to_owned()
+                });
+            Ok(store::TaskProjectInfo { project_key: key, project_path: path, name })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+fn list_statuses_strict(db: &Connection, project_key: &str) -> rusqlite::Result<Vec<store::TaskStatusInfo>> {
+    let mut stmt = db.prepare(
+        "SELECT id, name, base_group, closed_as, position
+         FROM task_statuses
+         WHERE project_key = ?
+         ORDER BY position, name",
+    )?;
+    let out = stmt
+        .query_map([project_key], |r| {
+            Ok(store::TaskStatusInfo {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                base_group: r.get(2)?,
+                closed_as: r.get(3)?,
+                position: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>();
+    out
+}
+
+fn current_target_manager(
+    db: &Connection,
+    project_key: &str,
+    aliases: &[String],
+) -> rusqlite::Result<(bool, bool)> {
+    let manager_sid: Option<String> = db
+        .query_row(
+            "SELECT session_id FROM manager_chats WHERE project_key=?",
+            [project_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(mgr_sid) = manager_sid else {
+        return Ok((false, false));
+    };
+    let mgr_live = resolve_live_id(db, &mgr_sid)?;
+    let is_mgr = aliases.iter().any(|a| a == &mgr_sid || a == &mgr_live);
+    Ok((true, is_mgr))
+}
+
+fn session_title_strict(db: &Connection, aliases: &[String]) -> rusqlite::Result<Option<String>> {
+    for alias in aliases {
+        if let Some(title) = db
+            .query_row(
+                "SELECT coalesce(nullif((SELECT title FROM session_titles WHERE session_id=s.id),''), s.title)
+                 FROM chat_sessions s
+                 LEFT JOIN codex_sessions c ON c.id = s.id
+                 WHERE s.id = ?1 OR c.thread_id = ?1
+                 LIMIT 1",
+                [alias],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_owned()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn clean_inline(text: &str, max: usize) -> String {
@@ -130,15 +319,15 @@ fn resolve_target_project(
     is_assistant: bool,
     own_project: &str,
     named: Option<&str>,
-) -> Result<(String, String), String> {
-    let enabled = store::enabled_projects(db);
+) -> rusqlite::Result<Resolve<(String, String)>> {
+    let enabled = list_enabled_projects_strict(db)?;
     let named = named.map(str::trim).filter(|s| !s.is_empty());
     if is_assistant {
         let Some(name) = named else {
-            return Err(format!(
+            return Ok(Resolve::Refuse(format!(
                 "Name the project: pass `project`. Projects with Tasks on: {}.",
                 enabled_list_text(&enabled)
-            ));
+            )));
         };
         let registered: Option<(String, String)> = db
             .query_row(
@@ -146,93 +335,103 @@ fn resolve_target_project(
                 [name],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()
-            .map_err(|e| e.to_string())?;
+            .optional()?;
         let Some((reg_name, reg_path)) = registered else {
-            return Err(format!(
+            return Ok(Resolve::Refuse(format!(
                 "No project named \"{}\" in PPM. Projects with Tasks on: {}.",
                 clean_inline(name, 100),
                 enabled_list_text(&enabled)
-            ));
+            )));
         };
         if !enabled.iter().any(|p| p.project_key == reg_path) {
-            return Err(format!(
+            return Ok(Resolve::Refuse(format!(
                 "Tasks is switched off for {reg_name} in PPM. Projects with Tasks on: {}.",
                 enabled_list_text(&enabled)
-            ));
+            )));
         }
-        return Ok((reg_name, reg_path));
+        return Ok(Resolve::Ok((reg_name, reg_path)));
     }
     if let Some(name) = named {
         if !name.eq_ignore_ascii_case(own_project) {
-            return Err(format!(
+            return Ok(Resolve::Refuse(format!(
                 "This chat can only access tasks in {own_project}, not \"{}\".",
                 clean_inline(name, 100)
-            ));
+            )));
         }
     }
     let path: Option<String> = db
         .query_row("SELECT path FROM projects WHERE name=?", [own_project], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
+        .optional()?;
     let Some(project_key) = path else {
-        return Err("This chat has no project.".into());
+        return Ok(Resolve::Refuse("This chat has no project.".into()));
     };
     if !enabled.iter().any(|p| p.project_key == project_key) {
-        return Err(format!("Tasks is switched off for {own_project} in PPM."));
+        return Ok(Resolve::Refuse(format!(
+            "Tasks is switched off for {own_project} in PPM."
+        )));
     }
-    Ok((own_project.to_owned(), project_key))
+    Ok(Resolve::Ok((own_project.to_owned(), project_key)))
 }
 
-fn resolve_status(db: &Connection, project_key: &str, raw: &Value) -> Result<(String, String), String> {
+fn resolve_status(
+    db: &Connection,
+    project_key: &str,
+    raw: &Value,
+) -> rusqlite::Result<Resolve<(String, String)>> {
     let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err("status must be a status name or id of the project.".into());
+        return Ok(Resolve::Refuse(
+            "status must be a status name or id of the project.".into(),
+        ));
     };
-    let statuses = store::list_statuses(db, project_key);
+    let statuses = list_statuses_strict(db, project_key)?;
     let hit = statuses
         .iter()
         .find(|st| st.id == s)
         .or_else(|| statuses.iter().find(|st| st.name.eq_ignore_ascii_case(s)));
-    match hit {
-        Some(st) => Ok((st.id.clone(), st.base_group.clone())),
+    Ok(match hit {
+        Some(st) => Resolve::Ok((st.id.clone(), st.base_group.clone())),
         None => {
             let names = statuses
                 .iter()
                 .map(|st| clean_inline(&st.name, 60))
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(format!(
+            Resolve::Refuse(format!(
                 "No status \"{}\" in this project. Its statuses: {names}.",
                 clean_inline(s, 60)
             ))
         }
-    }
+    })
 }
 
-fn resolve_member(db: &Connection, project_key: &str, raw: &Value) -> Result<Value, String> {
+fn resolve_member(
+    db: &Connection,
+    project_key: &str,
+    raw: &Value,
+) -> rusqlite::Result<Resolve<Value>> {
     if raw.is_null() {
-        return Ok(Value::Null);
+        return Ok(Resolve::Ok(Value::Null));
     }
     let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err("A member is named by name or id, `me` for the user, or null.".into());
+        return Ok(Resolve::Refuse(
+            "A member is named by name or id, `me` for the user, or null.".into(),
+        ));
     };
     if s.eq_ignore_ascii_case("me") || s.eq_ignore_ascii_case("you") {
-        return Ok(json!("me"));
+        return Ok(Resolve::Ok(json!("me")));
     }
-    let mut stmt = db
-        .prepare("SELECT id, name FROM task_members WHERE project_key=? AND archived_at IS NULL ORDER BY position, name")
-        .map_err(|e| e.to_string())?;
+    let mut stmt = db.prepare(
+        "SELECT id, name FROM task_members WHERE project_key=? AND archived_at IS NULL ORDER BY position, name",
+    )?;
     let members: Vec<(String, String)> = stmt
-        .query_map([project_key], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .collect();
+        .query_map([project_key], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     if let Some((id, _)) = members
         .iter()
         .find(|(id, _)| id == s)
         .or_else(|| members.iter().find(|(_, name)| name.eq_ignore_ascii_case(s)))
     {
-        return Ok(json!(id));
+        return Ok(Resolve::Ok(json!(id)));
     }
     let names = if members.is_empty() {
         "none".to_owned()
@@ -243,18 +442,23 @@ fn resolve_member(db: &Connection, project_key: &str, raw: &Value) -> Result<Val
             .collect::<Vec<_>>()
             .join(", ")
     };
-    Err(format!(
+    Ok(Resolve::Refuse(format!(
         "No member \"{}\" in this project. Members: {names} (add one with ppm_task_project_update).",
         clean_inline(s, 100)
-    ))
+    )))
 }
 
-fn resolve_parent(db: &Connection, project_key: &str, project_name: &str, raw: &Value) -> Result<Value, String> {
+fn resolve_parent(
+    db: &Connection,
+    project_key: &str,
+    project_name: &str,
+    raw: &Value,
+) -> rusqlite::Result<Resolve<Value>> {
     if raw.is_null() {
-        return Ok(Value::Null);
+        return Ok(Resolve::Ok(Value::Null));
     }
     let Some(text) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err("Name the task: project/123, #123 or its id.".into());
+        return Ok(Resolve::Refuse("Name the task: project/123, #123 or its id.".into()));
     };
     if uuid::Uuid::parse_str(text).is_ok() {
         let found: Option<String> = db
@@ -263,26 +467,25 @@ fn resolve_parent(db: &Connection, project_key: &str, project_name: &str, raw: &
                 rusqlite::params![text, project_key],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        return match found {
-            Some(id) => Ok(json!(id)),
-            None => Err(format!("No task {text} in {project_name}.")),
-        };
+            .optional()?;
+        return Ok(match found {
+            Some(id) => Resolve::Ok(json!(id)),
+            None => Resolve::Refuse(format!("No task {text} in {project_name}.")),
+        });
     }
     let num_str = if let Some((proj, num)) = text.split_once('/') {
         if !proj.eq_ignore_ascii_case(project_name) {
-            return Err(format!("No task {text} in {project_name}."));
+            return Ok(Resolve::Refuse(format!("No task {text} in {project_name}.")));
         }
         num
     } else {
         text.strip_prefix('#').unwrap_or(text)
     };
     let Ok(number) = num_str.parse::<i64>() else {
-        return Err(format!(
+        return Ok(Resolve::Refuse(format!(
             "\"{}\" is not a task reference: use project/123, #123 or the task's id.",
             clean_inline(text, 80)
-        ));
+        )));
     };
     let found: Option<String> = db
         .query_row(
@@ -290,20 +493,20 @@ fn resolve_parent(db: &Connection, project_key: &str, project_name: &str, raw: &
             rusqlite::params![project_key, number],
             |r| r.get(0),
         )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    match found {
-        Some(id) => Ok(json!(id)),
-        None => Err(format!("No task {text} in {project_name}.")),
-    }
+        .optional()?;
+    Ok(match found {
+        Some(id) => Resolve::Ok(json!(id)),
+        None => Resolve::Refuse(format!("No task {text} in {project_name}.")),
+    })
 }
 
 /// Handles `tools/call` for `ppm_task_create` on `/api/sessions-mcp`.
+/// Enforces tool availability, design/extension exclusion, and current target-project manager identity
+/// strictly from fresh, successful reads inside the `BEGIN IMMEDIATE` creation transaction.
 pub(crate) async fn call(
     s: Server,
     project: String,
     session: String,
-    is_manager: bool,
     args: Value,
 ) -> Result<Value, api::Failure> {
     let is_assistant = project == ASSISTANT_PROJECT;
@@ -336,14 +539,21 @@ pub(crate) async fn call(
 
     api::db(s, move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // 1. Re-enforce tool availability, design/extension exclusion, and Tasks switch inside tx.
+        let ai = read_ai_settings_strict(&tx)?;
+        if let Some(reason) = off_reason(&tx, &ai, &project, &session, &canonical, is_assistant)? {
+            return Ok(text_result(&reason, true));
+        }
+
         let (project_name, project_key) = match resolve_target_project(
             &tx,
             is_assistant,
             &project,
             a.get("project").and_then(Value::as_str),
-        ) {
-            Ok(pair) => pair,
-            Err(msg) => return Ok(text_result(&msg, true)),
+        )? {
+            Resolve::Ok(pair) => pair,
+            Resolve::Refuse(msg) => return Ok(text_result(&msg, true)),
         };
 
         let Some(title) = a.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -374,36 +584,36 @@ pub(crate) async fn call(
 
         let mut resolved_status_group: Option<String> = None;
         if let Some(raw_status) = a.get("status") {
-            match resolve_status(&tx, &project_key, raw_status) {
-                Ok((status_id, group)) => {
+            match resolve_status(&tx, &project_key, raw_status)? {
+                Resolve::Ok((status_id, group)) => {
                     body.insert("statusId".into(), json!(status_id));
                     resolved_status_group = Some(group);
                 }
-                Err(msg) => return Ok(text_result(&msg, true)),
+                Resolve::Refuse(msg) => return Ok(text_result(&msg, true)),
             }
         }
         if let Some(raw_assignee) = a.get("assignee") {
-            match resolve_member(&tx, &project_key, raw_assignee) {
-                Ok(v) => {
+            match resolve_member(&tx, &project_key, raw_assignee)? {
+                Resolve::Ok(v) => {
                     body.insert("assigneeMemberId".into(), v);
                 }
-                Err(msg) => return Ok(text_result(&msg, true)),
+                Resolve::Refuse(msg) => return Ok(text_result(&msg, true)),
             }
         }
         if let Some(raw_waiting) = a.get("waiting_on") {
-            match resolve_member(&tx, &project_key, raw_waiting) {
-                Ok(v) => {
+            match resolve_member(&tx, &project_key, raw_waiting)? {
+                Resolve::Ok(v) => {
                     body.insert("waitingOnMemberId".into(), v);
                 }
-                Err(msg) => return Ok(text_result(&msg, true)),
+                Resolve::Refuse(msg) => return Ok(text_result(&msg, true)),
             }
         }
         if let Some(raw_parent) = a.get("parent") {
-            match resolve_parent(&tx, &project_key, &project_name, raw_parent) {
-                Ok(v) => {
+            match resolve_parent(&tx, &project_key, &project_name, raw_parent)? {
+                Resolve::Ok(v) => {
                     body.insert("parentId".into(), v);
                 }
-                Err(msg) => return Ok(text_result(&msg, true)),
+                Resolve::Refuse(msg) => return Ok(text_result(&msg, true)),
             }
         }
         let mut working_session: Option<String> = None;
@@ -444,15 +654,22 @@ pub(crate) async fn call(
             Some(_) => return Ok(text_result("reason must be text.", true)),
         };
 
-        let manager_row = store::manager_chat(&tx, &project_key);
-        let has_manager = manager_row.is_some();
-        let caller_is_manager = !is_assistant
-            && (is_manager
-                || manager_row.as_ref().is_some_and(|m| {
-                    let ml = crate::basic::sessions::live_id(&tx, &m.session_id);
-                    ml == crate::basic::sessions::live_id(&tx, &session)
-                        || ml == crate::basic::sessions::live_id(&tx, &canonical)
-                }));
+        // 2. Resolve current target-project manager identity strictly inside tx (never from preflight).
+        let aliases = if is_assistant {
+            Vec::new()
+        } else {
+            session_aliases(&tx, &session, &canonical)?
+        };
+        let (has_manager, caller_is_manager) = if is_assistant {
+            let has: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",
+                [&project_key],
+                |r| r.get(0),
+            )?;
+            (has, false)
+        } else {
+            current_target_manager(&tx, &project_key, &aliases)?
+        };
         let actor_kind: &'static str = if is_assistant {
             "assistant"
         } else if caller_is_manager {
@@ -462,7 +679,7 @@ pub(crate) async fn call(
         };
         if actor_kind == "chat" {
             if let Some(w) = working_session.as_deref() {
-                if w != canonical {
+                if !aliases.iter().any(|a| a == w) {
                     return Ok(text_result(
                         &format!(
                             "This chat may not hand a task to another chat (working_session): only the project's manager chat does. {}",
@@ -483,10 +700,7 @@ pub(crate) async fn call(
         let actor_label: String = match actor_kind {
             "assistant" => "Assistant".into(),
             "manager" => format!("Manager {project_name}").chars().take(MAX_LABEL).collect(),
-            _ => store::session_info(&tx, &canonical)
-                .or_else(|| store::session_info(&tx, &session))
-                .map(|i| i.title.trim().to_owned())
-                .filter(|t| !t.is_empty())
+            _ => session_title_strict(&tx, &aliases)?
                 .unwrap_or_else(|| format!("Chat {}", canonical.chars().take(8).collect::<String>()))
                 .chars()
                 .take(MAX_LABEL)
@@ -558,6 +772,7 @@ mod tests {
         tasks,
     };
     use axum::{body::{to_bytes, Body}, http::Request, routing::post, Router};
+    use std::time::Duration;
     use tokio::sync::broadcast;
     use tower::ServiceExt;
 
@@ -627,6 +842,25 @@ mod tests {
             out.push(ev);
         }
         out
+    }
+
+    fn assert_no_task_history_or_event(
+        server: &Server,
+        rx: &mut broadcast::Receiver<store::TaskCreatedEvent>,
+        actor_sid: &str,
+    ) {
+        let db = store::open_db(server).unwrap();
+        let task_count: i64 = db.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        let hist_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM task_history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(task_count, 0, "refused/failed call must not write a task");
+        assert_eq!(hist_count, 0, "refused/failed call must not write task_history");
+        let events = drain_events(rx);
+        assert!(
+            !events.iter().any(|e| e.actor_session_id.as_deref() == Some(actor_sid)),
+            "refused/failed call must not emit TaskCreatedEvent: {events:?}"
+        );
     }
 
     #[tokio::test]
@@ -829,6 +1063,7 @@ mod tests {
         .await;
         assert_eq!(closed_res["result"]["isError"], true);
         assert!(closed_res["result"]["content"][0]["text"].as_str().unwrap().contains("already closed"));
+        assert_no_task_history_or_event(&server, &mut rx, chat_sid);
 
         let (_, handoff_res) = post_mcp(
             &app,
@@ -841,10 +1076,7 @@ mod tests {
         .await;
         assert_eq!(handoff_res["result"]["isError"], true);
         assert!(handoff_res["result"]["content"][0]["text"].as_str().unwrap().contains("hand a task to another chat"));
-        assert!(
-            !drain_events(&mut rx).iter().any(|e| e.actor_session_id.as_deref() == Some(chat_sid)),
-            "refused calls must emit no events"
-        );
+        assert_no_task_history_or_event(&server, &mut rx, chat_sid);
 
         // Ordinary chat CAN create a task for itself (`working_session: "self"`).
         let (_, self_res) = post_mcp(
@@ -897,5 +1129,369 @@ mod tests {
         .await;
         assert_eq!(off_res["result"]["isError"], true);
         assert!(off_res["result"]["content"][0]["text"].as_str().unwrap().contains("turned off ppm_task_create"));
+    }
+
+    #[tokio::test]
+    async fn design_and_extension_chats_are_refused_with_no_task_history_or_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let alpha_path = server.home.join("alpha").to_string_lossy().into_owned();
+        seed_project(&server, "alpha", &alpha_path, true);
+
+        let design_sid = "chat-design-excl-1";
+        let design_tok = "tok-design-excl-1";
+        let ext_sid = "chat-ext-excl-1";
+        let ext_tok = "tok-ext-excl-1";
+        {
+            let db = store::open_db(&server).unwrap();
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'alpha','Ext chat','2026-11-16T00:00:00Z')",
+                [ext_sid],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_designs(session_id,design_slug) VALUES(?,'hero')",
+                [design_sid],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO extension_sessions(id,owner,bindable,binding,closed) VALUES(?,'ext-1',1,'{}',0)",
+                [ext_sid],
+            )
+            .unwrap();
+        }
+        server.sessions_tokens.insert_test(design_tok, "alpha", design_sid);
+        server.sessions_tokens.insert_test(ext_tok, "alpha", ext_sid);
+
+        let mut rx = store::subscribe_task_created();
+        let app = tasks::routes()
+            .route("/api/sessions-mcp", post(mcp::sessions))
+            .with_state(server.clone());
+
+        for (label, tok, sid) in [("design", design_tok, design_sid), ("extension", ext_tok, ext_sid)] {
+            let _ = drain_events(&mut rx);
+            // Both via HTTP /api/sessions-mcp and direct mcp_create::call (inside tx).
+            let (_, http_res) = post_mcp(
+                &app,
+                tok,
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"ppm_task_create","arguments":{"title":format!("Blocked {label}")}}
+                }),
+            )
+            .await;
+            assert_eq!(http_res["result"]["isError"], true, "{label} HTTP must refuse: {http_res}");
+            assert!(
+                http_res["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not available in this chat"),
+                "{label}: {http_res}"
+            );
+            assert_no_task_history_or_event(&server, &mut rx, sid);
+
+            let direct = call(
+                server.clone(),
+                "alpha".into(),
+                sid.into(),
+                json!({"title": format!("Direct blocked {label}")}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(direct["isError"], true, "{label} direct call must refuse: {direct}");
+            assert_no_task_history_or_event(&server, &mut rx, sid);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_guard_reads_fail_closed_with_no_task_history_or_event() {
+        let cases: &[(&str, &str)] = &[
+            ("extension_sessions", "DROP TABLE extension_sessions"),
+            ("session_designs", "DROP TABLE session_designs"),
+            ("manager_chats", "DROP TABLE manager_chats"),
+            ("task_projects", "DROP TABLE task_projects"),
+            ("codex_sessions", "DROP TABLE codex_sessions"),
+            (
+                "corrupt_ai_json",
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('ai','{not-json')",
+            ),
+            (
+                "non_object_ai_json",
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('ai','null')",
+            ),
+        ];
+
+        for (idx, (label, sabotage_sql)) in cases.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let server = crate::test_server(dir.path());
+            let alpha_path = server.home.join("alpha").to_string_lossy().into_owned();
+            seed_project(&server, "alpha", &alpha_path, true);
+
+            let sid = format!("chat-guard-fail-{idx}");
+            let tok = format!("tok-guard-fail-{idx}");
+            server.sessions_tokens.insert_test(&tok, "alpha", &sid);
+
+            // Sabotage the guard table/setting BEFORE the call.
+            {
+                let db = store::open_db(&server).unwrap();
+                db.execute_batch(sabotage_sql).unwrap();
+            }
+
+            let mut rx = store::subscribe_task_created();
+            let app = tasks::routes()
+                .route("/api/sessions-mcp", post(mcp::sessions))
+                .with_state(server.clone());
+
+            let _ = drain_events(&mut rx);
+            let (_, http_res) = post_mcp(
+                &app,
+                &tok,
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"ppm_task_create","arguments":{"title":"Must fail closed","status":"Done"}}
+                }),
+            )
+            .await;
+            assert_eq!(
+                http_res["error"]["code"], -32603,
+                "case {label} via HTTP must return JSON-RPC -32603: {http_res}"
+            );
+            assert_no_task_history_or_event(&server, &mut rx, &sid);
+
+            // Direct call (bypassing preflight) must also fail closed inside the creation transaction.
+            let direct = call(
+                server.clone(),
+                "alpha".into(),
+                sid.clone(),
+                json!({"title":"Must fail closed direct","status":"Done"}),
+            )
+            .await;
+            assert!(
+                direct.is_err(),
+                "case {label} direct call must fail closed inside tx, got {direct:?}"
+            );
+            assert_no_task_history_or_event(&server, &mut rx, &sid);
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_reassignment_and_guard_changes_between_preflight_and_write_are_enforced_in_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let alpha_path = server.home.join("alpha").to_string_lossy().into_owned();
+        seed_project(&server, "alpha", &alpha_path, false);
+
+        let mgr1_sid = "chat-mgr-race-1";
+        let mgr1_tok = "tok-mgr-race-1";
+        let mgr2_sid = "chat-mgr-race-2";
+        let mgr2_tok = "tok-mgr-race-2";
+        let worker_sid = "chat-worker-race-1";
+        {
+            let db = store::open_db(&server).unwrap();
+            for (id, title) in [
+                (mgr1_sid, "Former manager"),
+                (mgr2_sid, "New manager"),
+                (worker_sid, "Worker"),
+            ] {
+                db.execute(
+                    "INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'alpha',?,'2026-11-16T00:00:00Z')",
+                    rusqlite::params![id, title],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at,telegram_detail) VALUES(?,?,?,'claude','user',1,'full')",
+                rusqlite::params![&alpha_path, &alpha_path, mgr1_sid],
+            )
+            .unwrap();
+        }
+        server.sessions_tokens.insert_test(mgr1_tok, "alpha", mgr1_sid);
+        server.sessions_tokens.insert_test(mgr2_tok, "alpha", mgr2_sid);
+
+        let mut rx = store::subscribe_task_created();
+        let app = tasks::routes()
+            .route("/api/sessions-mcp", post(mcp::sessions))
+            .with_state(server.clone());
+
+        // Helper: hold a WAL write lock with an uncommitted mutation so HTTP preflight sees the OLD
+        // snapshot and passes, then mcp_create::call blocks at BEGIN IMMEDIATE until we COMMIT.
+        async fn race_between_preflight_and_write(
+            server: &Server,
+            app: &Router,
+            tok: &str,
+            args: Value,
+            mutation_sql: &str,
+            mutation_param: &str,
+        ) -> Value {
+            let blocker = store::open_db(server).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+            if mutation_param.is_empty() {
+                blocker.execute_batch(mutation_sql).unwrap();
+            } else {
+                blocker.execute(mutation_sql, [mutation_param]).unwrap();
+            }
+            let app_bg = app.clone();
+            let tok_bg = tok.to_owned();
+            let handle = tokio::spawn(async move {
+                post_mcp(
+                    &app_bg,
+                    &tok_bg,
+                    json!({
+                        "jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":"ppm_task_create","arguments":args}
+                    }),
+                )
+                .await
+            });
+            // Let preflight finish reading the old WAL snapshot and block at BEGIN IMMEDIATE.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                !handle.is_finished(),
+                "request should have passed preflight and blocked waiting for BEGIN IMMEDIATE"
+            );
+            blocker.execute_batch("COMMIT").unwrap();
+            drop(blocker);
+            let (status, body) = handle.await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            body
+        }
+
+        // 1. Manager reassigned to mgr2 between preflight and BEGIN IMMEDIATE -> mgr1 loses closed-create privilege.
+        let _ = drain_events(&mut rx);
+        let reassigned_res = race_between_preflight_and_write(
+            &server,
+            &app,
+            mgr1_tok,
+            json!({"title":"Stale manager closed","status":"Done"}),
+            "UPDATE manager_chats SET session_id='chat-mgr-race-2' WHERE project_key=?",
+            &alpha_path,
+        )
+        .await;
+        assert_eq!(reassigned_res["result"]["isError"], true, "{reassigned_res}");
+        assert!(
+            reassigned_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("already closed"),
+            "{reassigned_res}"
+        );
+        assert_no_task_history_or_event(&server, &mut rx, mgr1_sid);
+
+        // 2. Manager cleared between preflight and BEGIN IMMEDIATE -> mgr2 loses handoff privilege.
+        let _ = drain_events(&mut rx);
+        let cleared_res = race_between_preflight_and_write(
+            &server,
+            &app,
+            mgr2_tok,
+            json!({"title":"Stale manager handoff","working_session":worker_sid}),
+            "DELETE FROM manager_chats WHERE project_key=?",
+            &alpha_path,
+        )
+        .await;
+        assert_eq!(cleared_res["result"]["isError"], true, "{cleared_res}");
+        assert!(
+            cleared_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("hand a task to another chat"),
+            "{cleared_res}"
+        );
+        assert_no_task_history_or_event(&server, &mut rx, mgr2_sid);
+
+        // 3. Tool turned off in Settings -> Tools between preflight and BEGIN IMMEDIATE -> refused in tx.
+        let _ = drain_events(&mut rx);
+        let tool_off_res = race_between_preflight_and_write(
+            &server,
+            &app,
+            mgr1_tok,
+            json!({"title":"Tool turned off mid-call"}),
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('ai','{\"ppm_tools\":{\"ppm_task_create\":false}}')",
+            "",
+        )
+        .await;
+        assert_eq!(tool_off_res["result"]["isError"], true, "{tool_off_res}");
+        assert!(
+            tool_off_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("turned off ppm_task_create"),
+            "{tool_off_res}"
+        );
+        assert_no_task_history_or_event(&server, &mut rx, mgr1_sid);
+
+        // Re-enable tool for next race checks.
+        store::open_db(&server)
+            .unwrap()
+            .execute("DELETE FROM settings WHERE key='ai'", [])
+            .unwrap();
+
+        // 4. Design exclusion inserted between preflight and BEGIN IMMEDIATE -> refused in tx.
+        let _ = drain_events(&mut rx);
+        let design_race_res = race_between_preflight_and_write(
+            &server,
+            &app,
+            mgr1_tok,
+            json!({"title":"Became design chat mid-call"}),
+            "INSERT INTO session_designs(session_id,design_slug) VALUES(?,'hero')",
+            mgr1_sid,
+        )
+        .await;
+        assert_eq!(design_race_res["result"]["isError"], true, "{design_race_res}");
+        assert!(
+            design_race_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not available in this chat"),
+            "{design_race_res}"
+        );
+        assert_no_task_history_or_event(&server, &mut rx, mgr1_sid);
+
+        // 5. Extension exclusion inserted between preflight and BEGIN IMMEDIATE -> refused in tx.
+        let _ = drain_events(&mut rx);
+        let ext_race_res = race_between_preflight_and_write(
+            &server,
+            &app,
+            mgr2_tok,
+            json!({"title":"Became extension chat mid-call"}),
+            "INSERT INTO extension_sessions(id,owner,bindable,binding,closed) VALUES(?,'ext-1',1,'{}',0)",
+            mgr2_sid,
+        )
+        .await;
+        assert_eq!(ext_race_res["result"]["isError"], true, "{ext_race_res}");
+        assert!(
+            ext_race_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not available in this chat"),
+            "{ext_race_res}"
+        );
+        assert_no_task_history_or_event(&server, &mut rx, mgr2_sid);
+
+        // 6. Clean up restrictions and confirm the current manager CAN create a closed handed-off task.
+        {
+            let db = store::open_db(&server).unwrap();
+            db.execute("DELETE FROM extension_sessions WHERE id=?", [mgr2_sid]).unwrap();
+            db.execute(
+                "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at,telegram_detail) VALUES(?,?,?,'claude','user',2,'full')",
+                rusqlite::params![&alpha_path, &alpha_path, mgr2_sid],
+            )
+            .unwrap();
+        }
+        let _ = drain_events(&mut rx);
+        let (_, ok_res) = post_mcp(
+            &app,
+            mgr2_tok,
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"ppm_task_create","arguments":{"title":"Current manager done","status":"Done","working_session":worker_sid}}
+            }),
+        )
+        .await;
+        assert_ne!(ok_res["result"]["isError"], true, "{ok_res}");
+        let ev = drain_events(&mut rx)
+            .into_iter()
+            .find(|e| e.actor_session_id.as_deref() == Some(mgr2_sid))
+            .expect("current manager create event");
+        assert_eq!(ev.actor_kind, "manager");
     }
 }

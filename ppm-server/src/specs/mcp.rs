@@ -206,17 +206,17 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         r.get(0)
                     })
                     .optional()?;
-                let bound: bool = db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?1)",
-                        [&sess_lookup],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
+                let bound: bool = crate::tasks::mcp_create::is_extension_bound_for(
+                    db,
+                    &sess_lookup,
+                    &canonical_lookup,
+                )?;
                 let is_manager: bool =
-                    crate::assistant::report_tools::is_reporting_manager(db, &sess_lookup)
-                        .unwrap_or(false);
+                    crate::assistant::report_tools::is_reporting_manager(db, &sess_lookup)?;
                 let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+                if !ai.is_object() {
+                    return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "Invalid ai settings".into()));
+                }
                 let task_create_off = if sessions {
                     crate::tasks::mcp_create::off_reason(
                         db,
@@ -225,8 +225,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         &sess_lookup,
                         &canonical_lookup,
                         is_assistant,
-                        bound,
-                    )
+                    )?
                 } else {
                     None
                 };
@@ -294,7 +293,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         } else if tool == "report_withdraw" {
                             crate::assistant::report_tools::call_withdraw(s, session, args).await
                         } else if tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
-                            crate::tasks::mcp_create::call(s, project, session, is_manager, args).await
+                            crate::tasks::mcp_create::call(s, project, session, args).await
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }
