@@ -1138,7 +1138,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
@@ -1223,6 +1223,9 @@ struct Turn {
 }
 /// Which door a message came through, as the trace names it (`TraceOrigin`).
 fn trace_origin(msg: &Value) -> &'static str {
+    if msg["_traceOrigin"].as_str() == Some("scheduler") {
+        return "scheduler";
+    }
     if msg["_extension"].is_string() {
         return "extension";
     }
@@ -1249,14 +1252,19 @@ impl Turn {
     }
     fn publish_end(&self,subtype:&str){
         use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
+        let preview=self.preview.lock().unwrap();
+        let session_id=preview.canonical.clone().unwrap_or_else(||self.id.clone());
+        let turn_still_running=!self.queue_paused && !self.queue.is_empty();
+        if self.project=="__assistant__" && !turn_still_running{
+            self.server.assistant_provenance.turn_ended(&session_id);
+        }
         if let Some(ports)=ports::get(){
-            let preview=self.preview.lock().unwrap();
             let outcome=if self.cancel_origin.is_some(){Outcome::Stopped}
                 else if subtype.starts_with("error") || self.last_error.is_some(){Outcome::Failed}else{Outcome::Done};
             let _=ports.lifecycle.send(Lifecycle::TurnEnded{
-                session_id:preview.canonical.clone().unwrap_or_else(||self.id.clone()),outcome,
+                session_id,outcome,
                 final_text:(!preview.final_text.is_empty()).then(||preview.final_text.clone()),error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
-                turn_still_running:!self.queue_paused && !self.queue.is_empty(),
+                turn_still_running,
                 origin:preview.origin.map(|o|o.channel().into()),
                 project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
@@ -1281,11 +1289,16 @@ impl Turn {
         if origin.is_user() && self.project=="__assistant__"{
             self.server.collab_send_guards.user_wrote(&self.server,&[&self.id,&canonical]);
         }
+        let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+        let trace_origin=msg["_traceOrigin"].as_str().map(str::to_owned);
+        let lifecycle_origin: String = if trace_origin.is_some(){"ws".into()}else if msg["origin"].as_str()==Some("schedule") && msg["_fromUserSocket"]!=true{"schedule".into()}else{origin.channel().into()};
+        let text=crate::assistant::provenance::encode_lifecycle_message_text(msg["content"].as_str().unwrap_or_default(),msg.get("replyTo"),&session_id,self.provider.as_str(),msg["_fromUserSocket"]==true);
+        if self.project=="__assistant__"{
+            self.server.assistant_provenance.note_message_known_assistant(&session_id,&text,&lifecycle_origin,trace_origin.as_deref());
+        }
         if let Some(ports)=ports::get(){
-            let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
-                session_id,text:msg["content"].as_str().unwrap_or_default().into(),
-                origin:origin.channel().into(),
+                session_id,text,origin:lifecycle_origin,trace_origin,
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
                 project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
@@ -1456,8 +1469,22 @@ impl Turn {
                 self.server.vault.redactor.rekey(old, new);
             }
         }
+        let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+        if self.project=="__assistant__"{
+            match event["type"].as_str(){
+                Some("tool_use")=>{
+                    let live_origin=self.preview.lock().unwrap().origin.map(|o|o.channel());
+                    self.server.assistant_provenance.note_tool_use_known_assistant(&session_id,&event,live_origin);
+                }
+                Some("session_migrated")=>{
+                    if let (Some(old),Some(new))=(event["oldSessionId"].as_str(),event["newSessionId"].as_str()){
+                        self.server.assistant_provenance.migrated(old,new);
+                    }
+                }
+                _=>{}
+            }
+        }
         if let Some(ports)=ports::get(){
-            let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
             match event["type"].as_str(){
                 Some("turn_started"|"text"|"tool_use")=>{
                     let _=ports.lifecycle.send(Lifecycle::Stream{session_id,event:event.clone()});
@@ -2531,7 +2558,10 @@ impl Turn {
         self.preview.lock().unwrap().model=effective_codex_model.clone().or_else(||response["model"].as_str().map(str::to_owned));
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
-        if self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
+        if self.id!=canonical{
+            self.server.devices.rekey(&self.id,&canonical);
+            if self.project=="__assistant__"{self.server.assistant_provenance.migrated(&self.id,&canonical);}
+        }
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
@@ -4213,4 +4243,189 @@ fn session_next_steer_updates_active_owner_and_preserves_subsequent_queued_owner
     TurnOrigin::after_turn(&mut preview.origin, &mut preview.next_origin);
     assert_eq!(preview.origin, Some(TurnOrigin::Ws));
     assert_eq!(preview.next_origin, None);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadcast_subscriber() {
+    use tokio::sync::Barrier;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    let sid = "asst-sync-1";
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Asst','2026-12-01T00:00:00Z')",
+            [sid],
+        )
+        .unwrap();
+    }
+
+    let (events, mut slow_rx) = broadcast::channel(4);
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","pendingApproval":null})));
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let (commands, _commands_rx) = mpsc::channel(4);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    server.chats.0.lock().unwrap().insert(
+        format!("__assistant__/{sid}"),
+        Handle {
+            server: server.weak.clone(),
+            project: "__assistant__".into(),
+            provider: Provider::Claude,
+            wakes,
+            cards: cards.clone(),
+            tab_results: broadcast::channel(1).0,
+            preview: preview.clone(),
+            commands,
+            events: events.clone(),
+            state: state.clone(),
+        },
+    );
+
+    let turn = Turn {
+        provider: Provider::Claude,
+        acp: None,
+        cancel_origin: None,
+        last_error: None,
+        cards,
+        preview: preview.clone(),
+        project: "__assistant__".into(),
+        server: server.clone(),
+        id: sid.into(),
+        cwd: tmp.path().to_path_buf(),
+        events,
+        state: state.clone(),
+        started: true,
+        queue: Default::default(),
+        queue_paused: false,
+        held_cards: Vec::new(),
+        trace: Mutex::new(crate::session_trace::Recorder::new(
+            (*server.home).clone(),
+            sid.into(),
+            "claude",
+            server.vault.scrubber.clone(),
+            Box::new(Vec::new),
+        )),
+    };
+
+    // Park a slow broadcast subscriber behind a barrier so it processes ZERO events while MCP runs.
+    let sub_parked = Arc::new(Barrier::new(2));
+    let release_sub = Arc::new(Barrier::new(2));
+    let b_park = sub_parked.clone();
+    let b_rel = release_sub.clone();
+    let slow_sub = tokio::spawn(async move {
+        b_park.wait().await;
+        b_rel.wait().await;
+        slow_rx.recv().await
+    });
+    sub_parked.wait().await;
+
+    // Case 1: clean user turn -> outside-text Read tool_use -> immediate MCP notebook_add
+    // BEFORE the slow broadcast subscriber has woken up to process any event.
+    turn.publish_user_message(&json!({
+        "type": "message",
+        "content": "Read README and save a note",
+        "_fromUserSocket": true,
+    }));
+    state.lock().unwrap()["phase"] = json!("streaming");
+
+    let clean_note = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "before outside read"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_note["unverified"], false);
+
+    turn.emit(json!({"type": "tool_use", "tool": "Read", "input": {"file_path": "README.md"}}));
+    let after_read = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "after outside read"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_read["unverified"], true);
+    assert_eq!(server.assistant_provenance.provenance(sid, None).reason.as_deref(), Some("read"));
+
+    // Case 2: end turn, start a fresh clean turn, flood past broadcast capacity (4) while slow
+    // subscriber stays parked so Read is evicted from the broadcast ring buffer, then write notebook.
+    turn.emit(json!({"type": "done", "resultSubtype": "success"}));
+    assert!(server.assistant_provenance.is_untrusted(sid));
+    turn.publish_user_message(&json!({
+        "type": "message",
+        "content": "Second turn with heavy streaming",
+        "_fromUserSocket": true,
+    }));
+    state.lock().unwrap()["phase"] = json!("streaming");
+    let turn2_clean = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "turn 2 before flood"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(turn2_clean["unverified"], false);
+
+    for i in 0..6 {
+        turn.emit(json!({"type": "text", "content": format!("pre-{i}")}));
+    }
+    turn.emit(json!({"type": "tool_use", "tool": "Read", "input": {"file_path": "secret.txt"}}));
+    for i in 0..6 {
+        turn.emit(json!({"type": "text", "content": format!("post-{i}")}));
+    }
+    let after_flood = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "turn 2 after flooded read"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_flood["unverified"], true);
+    assert_eq!(server.assistant_provenance.provenance(sid, None).reason.as_deref(), Some("read"));
+
+    // Release slow subscriber and prove the broadcast channel genuinely overflowed / lagged.
+    release_sub.wait().await;
+    let lagged = slow_sub.await.unwrap();
+    assert!(
+        matches!(lagged, Err(broadcast::error::RecvError::Lagged(n)) if n >= 1),
+        "expected slow broadcast subscriber to lag, got {lagged:?}"
+    );
+
+    // Case 3: migrated session stays clean before Read and taints synchronously after Read.
+    turn.emit(json!({"type": "done", "resultSubtype": "success"}));
+    turn.publish_user_message(&json!({
+        "type": "message",
+        "content": "Migrated clean turn",
+        "_fromUserSocket": true,
+    }));
+    let migrated_id = "asst-thread-2";
+    preview.lock().unwrap().canonical = Some(migrated_id.into());
+    turn.emit(json!({"type": "session_migrated", "oldSessionId": sid, "newSessionId": migrated_id}));
+    let clean_migrated = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "clean after migration"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_migrated["unverified"], false);
+    turn.emit(json!({"type": "tool_use", "tool": "Read", "input": {"file_path": "notes.txt"}}));
+    let tainted_migrated = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "tainted after migration read"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tainted_migrated["unverified"], true);
 }

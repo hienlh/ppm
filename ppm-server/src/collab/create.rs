@@ -204,7 +204,14 @@ async fn create_manager(
         } else {
             None
         };
-        let message = super::send::envelope(&caller_project, &parent, &task);
+        let body = if assign_error.is_none() {
+            let turn_id = s.chats.assistant_canonical(&parent.id);
+            let prov = s.assistant_provenance.provenance(&turn_id, None);
+            crate::assistant::provenance::encode_provenance(&task, &prov)
+        } else {
+            task.clone()
+        };
+        let message = super::send::envelope(&caller_project, &parent, &body);
         match crate::chat::socket::deliver_collab(
             s.clone(),
             target_project.clone(),
@@ -227,8 +234,9 @@ async fn create_manager(
             }
         }
     }
-    let view = super::status(s, caller_project, parent.original, json!({"session_ids":[child]}), reply.is_some()).await?;
+    let view = super::status(s.clone(), caller_project.clone(), parent.original.clone(), json!({"session_ids":[child]}), reply.is_some()).await?;
     let data: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
+    super::note_ai_text_read(&s, &caller_project, &parent.original, &[data["sessions"][0].clone()], reply.as_ref());
     let mut result = json!({
         "sessionId": child,
         "title": title,
@@ -429,8 +437,9 @@ pub(super) async fn call(
         ),
         None => None,
     };
-    let view = super::status(s, project, parent.original, json!({"session_ids":[child]}),reply.is_some()).await?;
+    let view = super::status(s.clone(), project.clone(), parent.original.clone(), json!({"session_ids":[child]}),reply.is_some()).await?;
     let data: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
+    super::note_ai_text_read(&s, &project, &parent.original, &[data["sessions"][0].clone()], reply.as_ref());
     let shown_id = data["sessions"][0]["sessionId"].as_str().unwrap_or(&child).to_owned();
     let mut result = json!({"sessionId":shown_id,"title":title,"providerId":provider,"model":model,"status":data["sessions"][0]});
     if is_assistant {

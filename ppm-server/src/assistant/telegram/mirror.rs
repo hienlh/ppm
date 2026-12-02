@@ -308,6 +308,7 @@ mod tests {
                 session_id: "s1".into(),
                 text: "deploy <b>it</b>".into(),
                 origin: origin.into(),
+                trace_origin: None,
                 image_count: 2,
                 project_name: "__assistant__".into(),
                 provider_id: "claude".into(),

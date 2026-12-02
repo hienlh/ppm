@@ -1,0 +1,78 @@
+[
+  {
+    "name": "chat_watch",
+    "title": "Watch a chat",
+    "description": "Ask PPM to tell you when one of a project's chats finishes its run: when it ends (finished, stopped by an error, or cut off by a PPM restart) PPM wakes this conversation for a short report, even after a restart. While watched, the chat's approval cards and questions always go to the user directly, whatever `notifyOn` says, and never wake you. A chat that already finished after the user asked is reported at once instead; an idle chat is watched through its next run. Expires after 24 hours; at most 20 at a time. Never asks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "The chat's session id."
+        },
+        "providerId": {
+          "type": "string",
+          "enum": ["claude", "codex"],
+          "description": "The chat's provider, when known."
+        },
+        "notifyOn": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["done", "stopped"]
+          },
+          "description": "Which ends of the run wake you for a report (default both): `done` a finished run, `stopped` one ended by an error or a restart. It does not affect the chat's approval cards, which always go to the user."
+        }
+      },
+      "required": ["project", "sessionId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_unwatch",
+    "title": "Stop watching a chat",
+    "description": "Stop a watch this conversation set, including news it has not reported yet. Never asks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "watchId": {
+          "type": "string",
+          "description": "The watch's id, from chat_watch or chat_list_watches."
+        }
+      },
+      "required": ["watchId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_list_watches",
+    "title": "List watched chats",
+    "description": "The chats this conversation watches, with what happened to each: watching, reported, or waiting to be reported.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  }
+]

@@ -348,7 +348,14 @@ pub(crate) async fn call(
         } else {
             None
         };
-        let body = envelope(&project, &from, message);
+        let body = if is_assistant && is_manager {
+            let turn_id = s.chats.assistant_canonical(&from.id);
+            let prov = s.assistant_provenance.provenance(&turn_id, Some(&to.project));
+            let with_prov = crate::assistant::provenance::encode_provenance(message, &prov);
+            envelope(&project, &from, &with_prov)
+        } else {
+            envelope(&project, &from, message)
+        };
         let queued = crate::chat::socket::deliver_collab(
             s.clone(),
             to.project.clone(),
@@ -410,8 +417,9 @@ pub(crate) async fn call(
         ),
         None => None,
     };
-    let view = super::status(s, project, from.original, json!({"session_ids":[to.id]}),reply.is_some()).await?;
+    let view = super::status(s.clone(), project.clone(), from.original.clone(), json!({"session_ids":[to.id]}),reply.is_some()).await?;
     let status: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
+    super::note_ai_text_read(&s, &project, &from.original, &[status["sessions"][0].clone()], reply.as_ref());
     let mut result = json!({"delivered":delivered,"status":status["sessions"][0]});
     if let Some(reply) = reply {
         result["reply"] = reply;

@@ -157,6 +157,39 @@ pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, arg
     }
     if tool!="session_status" {let Some(_slot)=s.collab_slots.acquire(&caller) else{return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))};if tool=="create_session"{create::call(s,project,caller,args).await}else{send::call(s,project,caller,args).await}} else {status(s,project,caller,args,true).await}
 }
+/// Matches TS `collab-status.ts::noteAiTextRead`: whether a session-collab result brings another AI's
+/// words (a chat's `lastAssistantText`, a reply it waited for, or a `waiting_for_user` card title).
+pub(super) fn ai_text_read(
+    statuses: &[serde_json::Value],
+    reply: Option<&serde_json::Value>,
+) -> bool {
+    let ai_text = reply.is_some_and(|r| {
+        r["replied"] == true || r["reason"].as_str() == Some("waiting_for_user")
+    });
+    let has_last = statuses
+        .iter()
+        .any(|st| st["lastAssistantText"].as_str().is_some_and(|t| !t.is_empty()));
+    ai_text || has_last
+}
+
+/// Marks the PPM Assistant's running turn untrusted (`read`) when [`ai_text_read`] is true.
+pub(super) fn note_ai_text_read(
+    s: &Server,
+    project: &str,
+    caller: &str,
+    statuses: &[serde_json::Value],
+    reply: Option<&serde_json::Value>,
+) {
+    if project != crate::assistant::sessions::PROJECT {
+        return;
+    }
+    if ai_text_read(statuses, reply) {
+        let canon = s.chats.assistant_canonical(caller);
+        s.assistant_provenance
+            .mark_untrusted(&canon, crate::assistant::provenance::UntrustedReason::Read);
+    }
+}
+
 pub(crate) async fn status(
     s: Server,
     project: String,
@@ -218,6 +251,7 @@ pub(crate) async fn status(
             };
             errors.push(format!("{}: {reason}",raw.chars().take(64).collect::<String>()));
         }
+        note_ai_text_read(&s, &project, &caller, &sessions, None);
         let failed=sessions.is_empty() && !errors.is_empty();
         let mut result=json!({"sessions":sessions});
         if !errors.is_empty(){result["errors"]=json!(errors);}
@@ -234,3 +268,24 @@ pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
 }
 
 pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session"].iter().any(|name|enabled(ai,name))}
+
+#[cfg(test)]
+mod tests {
+    use super::ai_text_read;
+    use serde_json::json;
+
+    #[test]
+    fn ai_text_read_matches_ts_note_ai_text_read() {
+        let clean = [json!({"sessionId": "s1", "lastAssistantText": null})];
+        let empty_text = [json!({"sessionId": "s1", "lastAssistantText": ""})];
+        let with_last = [json!({"sessionId": "s1", "lastAssistantText": "Done building."})];
+        assert!(!ai_text_read(&[], None));
+        assert!(!ai_text_read(&clean, None));
+        assert!(!ai_text_read(&empty_text, None));
+        assert!(!ai_text_read(&clean, Some(&json!({"replied": false, "reason": "timeout"}))));
+        assert!(!ai_text_read(&clean, Some(&json!({"replied": false, "reason": "turn_ended_without_reply"}))));
+        assert!(ai_text_read(&with_last, None));
+        assert!(ai_text_read(&clean, Some(&json!({"replied": true, "text": "ok"}))));
+        assert!(ai_text_read(&clean, Some(&json!({"replied": false, "reason": "waiting_for_user", "card": {"kind": "approval", "title": "Bash"}}))));
+    }
+}

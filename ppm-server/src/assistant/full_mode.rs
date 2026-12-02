@@ -76,7 +76,7 @@ impl TurnOrigin {
             Self::Watch
         } else if msg["_extension"].is_string() {
             Self::Extension
-        } else if msg["_systemTurn"] == true {
+        } else if msg["_systemTurn"] == true || msg["_traceOrigin"].is_string() {
             Self::PpmUi
         } else {
             Self::Session
@@ -253,6 +253,8 @@ mod tests {
         assert_eq!(TurnOrigin::of_message(&json!({"_fromTelegram":true})), TurnOrigin::Telegram);
         assert_eq!(TurnOrigin::of_message(&json!({"_extension":"rest"})), TurnOrigin::Extension);
         assert_eq!(TurnOrigin::of_message(&json!({"_systemTurn":true})), TurnOrigin::PpmUi);
+        assert_eq!(TurnOrigin::of_message(&json!({"_traceOrigin":"scheduler"})), TurnOrigin::PpmUi);
+        assert!(!TurnOrigin::of_message(&json!({"_traceOrigin":"scheduler"})).is_user());
         assert_eq!(TurnOrigin::of_message(&json!({"_watchTurn":true})), TurnOrigin::Watch);
         assert_eq!(TurnOrigin::of_message(&json!({})), TurnOrigin::Session);
         assert_eq!(TurnOrigin::of_message(&json!({"_systemTurn":true,"_fromUserSocket":true})), TurnOrigin::Ws);

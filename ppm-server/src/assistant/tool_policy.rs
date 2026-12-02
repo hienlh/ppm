@@ -22,7 +22,7 @@ fn is_always_allowed(tool_name: &str) -> bool {
 /// The Assistant's own MCP tools and PPM's session/vault/task/org MCP tools, matched whole.
 /// A prefix check would also pass a user server named `ppm-assistant_`, whose tools Claude spells
 /// `mcp__ppm-assistant___<tool>`.
-static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         // ASSISTANT_TOOLS (mcp__ppm-assistant__*)
         "mcp__ppm-assistant__projects_list",

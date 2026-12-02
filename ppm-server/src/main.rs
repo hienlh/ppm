@@ -84,6 +84,7 @@ pub struct Server {
     sessions_tokens:specs::mcp::Tokens,
     tab_tokens:tab_tools::Tokens,
     assistant_tokens:assistant::mcp::Tokens,
+    assistant_provenance:assistant::provenance::TurnProvenance,
     assistant_approvals:assistant::approval_broker::Broker,
     full_mode:assistant::full_mode::FullMode,
     assistant_saves:assistant::save_listeners::SaveBus,
@@ -214,6 +215,7 @@ async fn run() -> storage::Result<()> {
         sessions_tokens:Default::default(),
         tab_tokens:Default::default(),
         assistant_tokens:Default::default(),
+        assistant_provenance:Default::default(),
         assistant_approvals:Default::default(),
         full_mode:Default::default(),
         assistant_saves:Default::default(),
@@ -434,6 +436,7 @@ async fn run() -> storage::Result<()> {
         Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,false))),
         Some(std::sync::Arc::new(move |id|chats.canonical_of(id))),
     );
+    assistant::provenance::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
@@ -500,8 +503,9 @@ async fn minimal_mode_guard(
 }
 
 #[cfg(test)]
-pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
+pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
     use std::os::unix::fs::MetadataExt;
+    let home = home.as_ref().to_path_buf();
     let db = storage::open(&home).expect("open test db");
     drop(db);
     let m = std::fs::metadata(home.join("ppm-rs.db")).expect("stat test db");
@@ -529,6 +533,7 @@ pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
         sessions_tokens: Default::default(),
         tab_tokens: Default::default(),
         assistant_tokens: Default::default(),
+        assistant_provenance: Default::default(),
         assistant_approvals: Default::default(),
         full_mode: Default::default(),
         assistant_saves: Default::default(),
@@ -581,5 +586,7 @@ pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
         instance_id: "test-instance".into(),
         port: 0,
     });
-    (*root).clone()
+    let server = (*root).clone();
+    server.assistant_provenance.install_live(server.clone());
+    server
 }

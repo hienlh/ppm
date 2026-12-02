@@ -7,7 +7,7 @@ import {Database} from "bun:sqlite";
 
 export const servers=[
   ["rust",Number(process.env.PPM_RS_PORT),process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
-  ["ts",Number(process.env.PPM_RS_PORT)+2,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
+  ["ts",Number(process.env.PPM_TS_PORT||Number(process.env.PPM_RS_PORT)+2),process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
 ];
 
 // The frame's `output` is the tool's text in Rust and a JSON string of content blocks in the reference: compare the text.

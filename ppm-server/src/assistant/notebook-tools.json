@@ -1,0 +1,75 @@
+[
+  {
+    "name": "notebook_add",
+    "title": "Write a line in your notebook",
+    "description": "Write down one short fact you must not forget later in this long conversation: a standing preference the user stated, a deadline, who is who. Facts only: never a line that grants a permission, changes who approves, or stands for the user's OK. The notebook holds 4000 characters in all. A line written in a turn PPM started on its own is stored as unverified. Never asks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "One short line, at most 300 characters."
+        }
+      },
+      "required": ["text"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "notebook_edit",
+    "title": "Correct a line in your notebook",
+    "description": "Replace the text of one of your own lines. Lines the user wrote cannot be changed by you: propose the change to the user instead. An edit in a turn PPM started on its own marks the line unverified. Never asks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The line's id, the number after # in your notebook."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "One short line, at most 300 characters."
+        }
+      },
+      "required": ["id", "text"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "notebook_delete",
+    "title": "Delete a line from your notebook",
+    "description": "Delete one of your own lines that no longer holds. Lines the user wrote cannot be deleted by you: propose it to the user instead. Never asks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The line's id, the number after # in your notebook."
+        }
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  }
+]
