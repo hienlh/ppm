@@ -433,6 +433,30 @@ await runPaired(
       const waiting1 = await openWaitingChat("beta", betaAskChat, "RUN: echo hub-attention-probe");
       const reqId1 = waiting1.card.requestId;
 
+      // The waiting card mirrored for the Assistant (`kind: "approval"` naming the chat), as its card list shows it;
+      // `until` waits for the mirror listener to catch up with the chat.
+      const betaCards = async (until = () => true) => {
+        let list = [];
+        for (let i = 0; i < 40; i++) {
+          const data = (await call("GET", "/api/assistant/cards?project=beta"))[1]?.data;
+          list = (Array.isArray(data) ? data : data?.cards ?? [])
+            .filter((c) => c.kind === "approval")
+            .sort((a, b) => a.createdAt - b.createdAt)
+            .map((c) => ({
+              kind: c.kind,
+              title: c.title,
+              status: c.status,
+              chat: c.sessionId === betaAskChat ? "beta ask" : c.sessionId,
+              requestId: c.payload?.requestId === reqId1 ? "first" : c.payload?.requestId ? "other" : null,
+              answer: c.answer ? { by: c.answer.by, channel: c.answer.channel, note: c.answer.note, approved: c.answer.approved } : null,
+            }));
+          if (until(list)) break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        return list;
+      };
+      rec("mirror: the waiting Bash card", await betaCards((l) => l.some((c) => c.kind === "approval")));
+
       try {
         await refusals("chats_attention: refusals", "chats_attention", [
           ["unknown project", { project: "ghost" }],
@@ -460,6 +484,13 @@ await runPaired(
           })),
           note: parsedAll.note,
         });
+        // chats_attention also lists the mirrored card among the Assistant's own cards.
+        rec(
+          "chats_attention: mirrored approval card",
+          parsedAll.assistantCards
+            .filter((c) => c.project === "beta")
+            .map((c) => ({ kind: c.kind, project: c.project, title: c.title, body: c.body, okOffered: c.okOffered, hasDraft: c.hasDraft, choices: c.choices })),
+        );
 
         const attAlpha = await turn(tool("chats_attention", { project: "alpha", since: "6h" }));
         assertNoCard(attAlpha, "chats_attention alpha filter");
@@ -487,6 +518,7 @@ await runPaired(
           () => false,
         );
         rec("chat_answer_approval: deny confirmation leaves target waiting", denyAns);
+        rec("mirror: still open after the refused confirmation", await betaCards());
 
         // Allow on Assistant's card -> answers target chat's Bash card cleanly!
         const allowAns = await turn(
@@ -495,6 +527,7 @@ await runPaired(
         );
         await waiting1.waitDone();
         rec("chat_answer_approval: allow executes target chat card", allowAns);
+        rec("mirror: after chat_answer_approval allowed it", await betaCards((l) => l.every((c) => c.status !== "open")));
       } finally {
         waiting1.close();
       }
@@ -516,6 +549,7 @@ await runPaired(
           },
         );
         rec("chat_answer_approval: stale when answered elsewhere", staleAns);
+        rec("mirror: the second card, answered in the chat", await betaCards((l) => l.length >= 2 && l.every((c) => c.status !== "open")));
       } finally {
         waiting2.close();
       }

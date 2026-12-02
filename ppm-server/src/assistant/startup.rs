@@ -12,6 +12,7 @@ use super::{
     digest::{self, AskOut, Cancel, Deps as DigestDeps, Digest, DigestSettings, Manager, RowState},
     card_followup, digest_cards, digest_sections, forward_blocks,
     manager_signals::{self, ManagerSignals, SignalDeps},
+    waiting_cards::{self, CardOps, CardOwner, NewCard},
     restart_news::{self, RowStore, Scans, SourceDeps},
     restart_scan,
     sessions,
@@ -86,20 +87,152 @@ fn assistant_settings(s: &Server) -> Result<Value, String> {
     Ok(stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or(Value::Null))
 }
 
-/// The project name of the manager chat `id` is, if it is one (`managerChats.forSession`: the id or the one it goes by now).
-fn manager_project(s: &Server, id: &str) -> Option<String> {
+/// The manager chat `id` is, if it is one (`managerChats.forSession`: the id or the one it goes by now), as the owner of
+/// its cards: the project's name, the key its cards are filed under, and the manager's session id as stored.
+fn manager_project(s: &Server, id: &str) -> Option<CardOwner> {
     let db = open(s).ok()?;
     let now = s.chats.canonical_of(id);
-    let (name, path): (String, String) = db
+    let (name, key, path, session): (String, String, String, String) = db
         .query_row(
-            "SELECT coalesce(p.name,''),m.project_path FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
+            "SELECT coalesce(p.name,''),m.project_key,m.project_path,m.session_id FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
               WHERE m.session_id IN (?1,?2) LIMIT 1",
             [id, now.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()??;
+    let project_name = if name.is_empty() { path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned() } else { name };
+    Some(CardOwner { project_name, project_key: key, session_id: session, chat: None, design: None })
+}
+
+/// An ordinary chat of a registered project, when its waiting cards are the Assistant's to show (`ordinaryChatFor`).
+fn ordinary_chat(s: &Server, id: &str) -> Option<CardOwner> {
+    let place = s.chats.card_place(id)?;
+    let db = open(s).ok()?;
+    // The chat's project: by its folder, else by its name.
+    let (name, key): (String, String) = db
+        .query_row(
+            "SELECT name,path FROM projects WHERE path=?1 OR name=?2 ORDER BY path=?1 DESC LIMIT 1",
+            [place.project_path.as_str(), place.project_name.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .ok()??;
-    Some(if name.is_empty() { path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned() } else { name })
+    let is_assistant: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)", [id], |r| r.get(0))
+        .unwrap_or(false);
+    let design_slug: Option<String> = db.query_row("SELECT design_slug FROM session_designs WHERE session_id=?1", [id], |r| r.get(0)).optional().ok().flatten();
+    let facts = waiting_cards::ChatFacts { is_assistant, is_manager: manager_project(s, id).is_some(), extension_turn: place.extension_turn, design_slug, title: title_of(s, id) };
+    waiting_cards::ordinary_chat_owner(id, &name, Some(&key), &place.provider_id, &facts)
+}
+
+/// The reports a manager chat made since `since` (`countSessionCardsSince` over `REPORT_KINDS`).
+fn reports_since(s: &Server, id: &str, since: i64) -> i64 {
+    let Ok(db) = open(s) else { return 0 };
+    db.query_row(
+        "SELECT COUNT(*) FROM assistant_cards WHERE session_id=?1 AND kind IN ('needs_decision','urgent','done','failed','digest') AND created_at>=?2",
+        rusqlite::params![id, since],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// The card store as the waiting-card mirror uses it: the server's database, every change told in order by one task.
+struct LiveCards {
+    s: Server,
+    told: tokio::sync::mpsc::UnboundedSender<(Value, bool, &'static str)>,
+}
+
+impl LiveCards {
+    fn tell(&self, db: &Connection, id: &str, waiting_moved: Option<bool>, change: &'static str) {
+        if let Ok(Some(card)) = card_store::read(db, id) {
+            let moved = waiting_moved.unwrap_or_else(|| card_store::is_waiting(&card));
+            let _ = self.told.send((card, moved, change));
+        }
+    }
+}
+
+impl CardOps for LiveCards {
+    fn open_request_card(&self, session_id: Option<&str>, request_id: &str) -> Option<Value> {
+        let db = open(&self.s).ok()?;
+        // The chat under every id it had: the one the event names, its canonical id, and a Codex chat's thread.
+        let sessions = session_id.map(|id| {
+            let mut ids = vec![id.to_owned(), self.s.chats.canonical_of(id)];
+            for known in ids.clone() {
+                if let Ok(mut q) = db.prepare("SELECT id FROM codex_sessions WHERE thread_id=?1 UNION SELECT thread_id FROM codex_sessions WHERE id=?1") {
+                    if let Ok(rows) = q.query_map([&known], |r| r.get::<_, Option<String>>(0)) {
+                        ids.extend(rows.flatten().flatten());
+                    }
+                }
+            }
+            ids.retain(|i| !i.is_empty());
+            ids.sort();
+            ids.dedup();
+            serde_json::to_string(&ids).unwrap_or_default()
+        });
+        db.query_row(
+            "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+              WHERE c.status='open' AND c.kind IN ('approval','question')
+                AND json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.requestId')=?1
+                AND (?2 IS NULL OR c.session_id IN (SELECT value FROM json_each(?2)))
+              ORDER BY c.created_at DESC LIMIT 1",
+            rusqlite::params![request_id, sessions],
+            super::cards::render,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    fn create(&self, card: NewCard) {
+        let Ok(db) = open(&self.s) else { return };
+        let (id, now) = (uuid::Uuid::new_v4().to_string(), now_ms());
+        let mut payload = card.payload;
+        payload["projectName"] = json!(card.project_name);
+        let stored = db.execute(
+            "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,'open','none',?8,?8)",
+            rusqlite::params![id, card.kind, card.project_key, card.session_id, card.title, card.body, payload.to_string(), now],
+        );
+        match stored {
+            Ok(_) => {
+                eprintln!("[assistant-cards] card {id} {} project={}", card.kind, card.project_name);
+                self.tell(&db, &id, None, "created");
+            }
+            Err(e) => eprintln!("[assistant-cards] could not store a {} card: {e}", card.kind),
+        }
+    }
+
+    fn patch_payload(&self, id: &str, patch: serde_json::Map<String, Value>, change: &'static str) {
+        let Ok(db) = open(&self.s) else { return };
+        let stored: Option<Option<String>> = db.query_row("SELECT payload_json FROM assistant_cards WHERE id=?1 AND status='open'", [id], |r| r.get(0)).optional().ok().flatten();
+        let Some(raw) = stored else { return };
+        let mut payload: Value = raw.and_then(|r| serde_json::from_str(&r).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let merged = payload.as_object_mut().expect("an object");
+        for (k, v) in patch {
+            if v.is_null() {
+                merged.remove(&k);
+            } else {
+                merged.insert(k, v);
+            }
+        }
+        if db.execute("UPDATE assistant_cards SET payload_json=?1,updated_at=?2 WHERE id=?3 AND status='open'", rusqlite::params![payload.to_string(), now_ms(), id]).unwrap_or(0) > 0 {
+            self.tell(&db, id, Some(false), change);
+        }
+    }
+
+    fn resolve(&self, id: &str, answer: Value) {
+        let Ok(mut db) = open(&self.s) else { return };
+        if let Ok(moved) = card_store::cas(&mut db, id, "open", "resolved", Some(&answer), now_ms()) {
+            if let (true, Some(card)) = (moved.ok, moved.card) {
+                let _ = self.told.send((card, moved.waiting_moved, "changed"));
+            }
+        }
+    }
+
+    fn scrub(&self, value: Value, session_id: &str) -> Value {
+        self.s.vault.scrubber.scrub_in(&value, Some(session_id))
+    }
 }
 
 fn main_session(s: &Server) -> Option<String> {
@@ -563,6 +696,8 @@ pub struct Started {
     pub start: Option<restart_news::ServerStart>,
     save_listener: Mutex<Option<super::save_listeners::Subscription>>,
     card_news: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The waiting-card mirror's listener and the task telling its card changes.
+    mirror: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 static STARTED: Mutex<Option<Arc<Started>>> = Mutex::new(None);
@@ -627,14 +762,45 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         manager_signals::LateReplySource::for_queue(Arc::new(move |id| cl.chats.assistant_canonical(id)), &queue)
     };
     queue.add_source(late.clone());
-    let (mp, cm) = (s.clone(), s.clone());
-    manager_signals::install(Some(ManagerSignals::new(SignalDeps {
+    // The cards every chat waits on, mirrored for the Assistant: stored here, told in order by one task.
+    let (told, mut to_tell) = tokio::sync::mpsc::unbounded_channel::<(Value, bool, &'static str)>();
+    let announcer = {
+        let s = s.clone();
+        tokio::spawn(async move {
+            while let Some((card, moved, change)) = to_tell.recv().await {
+                card_store::announce(&s, &card, moved, change).await;
+            }
+        })
+    };
+    let (mp, cm, oc, sh, ex, rs) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
+    let signals = ManagerSignals::new(SignalDeps {
         manager_for: Arc::new(move |id| manager_project(&mp, id)),
+        chat_for: Arc::new(move |id| ordinary_chat(&oc, id)),
+        cards: Arc::new(LiveCards { s: s.clone(), told }),
+        showing: Arc::new(move |id| sh.chats.card_place(id).and_then(|p| p.showing)),
+        expires_at: Arc::new(move |id| ex.collab_approvals.expires_at(id)),
+        // An end-to-end test shortens the wait (`PPM_APPROVAL_OVERDUE_MS`); nothing else sets it.
+        reports_since: Arc::new(move |id, since| reports_since(&rs, id, since)),
+        grace_ms: manager_signals::FAILED_CARD_GRACE_MS,
+        overdue_ms: std::env::var("PPM_APPROVAL_OVERDUE_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&ms| ms > 0).unwrap_or(manager_signals::APPROVAL_OVERDUE_MS),
         canon: Arc::new(move |id| cm.chats.canonical_of(id)),
         now: Arc::new(now_ms),
         answers_card_reply: Arc::new(|id| card_followup::tracker().is_some_and(|t| !t.answering(Some(id)).is_empty())),
         late_reply: Arc::new(move |reply| late.add(reply)),
-    })));
+    });
+    manager_signals::install(Some(signals.clone()));
+    let mirror = {
+        let mut rx = lifecycle.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => signals.on_lifecycle(&event),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+    };
     queue.start(lifecycle.subscribe());
     // A new card may carry news: the main session hears of it as soon as the queue lets it.
     let card_news = {
@@ -666,7 +832,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     });
 
     stop_on_signals(s.clone());
-    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)) });
+    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer]) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
 }
@@ -679,6 +845,9 @@ pub fn stop() {
         task.abort();
     }
     manager_signals::install(None);
+    for task in started.mirror.lock().unwrap().drain(..) {
+        task.abort();
+    }
     started.digest.stop();
     started.queue.stop();
     started.watch.stop();

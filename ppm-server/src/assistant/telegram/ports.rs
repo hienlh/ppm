@@ -153,9 +153,18 @@ pub enum Lifecycle {
         origin: Option<String>,
         project_name: String,
         provider_id: String,
+        /// How an error ended the turn (`TurnStop`: `message`, `subtype`, `at`), when it did.
+        stop: Option<Value>,
     },
     Migrated { old_session_id: String, new_session_id: String },
     ApprovalShown { session_id: String, request_id: String, card: Value },
+    /// A card waits behind another of its chat (a provider card, or a session tool's card held in its broker).
+    ApprovalQueued { session_id: String, card: Value },
+    /// A `db_execute` or vault card reached the front: answered with a password typed into PPM, so listeners only hear
+    /// that the chat waits (`ppm_only_card_shown`); never an `ApprovalShown`.
+    PpmOnlyCardShown { session_id: String, request_id: String, kind: &'static str },
+    /// MCP servers that were connected in this chat now need a sign-in (`mcp_sign_in_needed`).
+    McpSignInNeeded { session_id: String, servers: Vec<String> },
     /// `by`: who answered (`telegram`, `assistant`, `ws`…); `answers`: a question card's answers, in question order.
     ApprovalResolved { session_id: String, request_id: String, approved: bool, reason: String, by: Option<String>, answers: Option<Value> },
 }
