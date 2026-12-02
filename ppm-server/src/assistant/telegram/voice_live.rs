@@ -19,13 +19,13 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use std::time::Instant;
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex};
 
 pub const VOICE_MAX_SECONDS: f64 = 120.0;
 /// A recorder stops a little after its limit; a few seconds over it is the same recording.
-#[cfg(test)]
+#[cfg(all(unix, test))]
 const DURATION_SLACK_SEC: f64 = 5.0;
 /// 16 kHz mono 16-bit is 32 KB/s, so a two-minute WAV is under 4 MB; this leaves room for other formats.
 pub const MAX_VOICE_AUDIO_BYTES: usize = 25 * 1024 * 1024;
@@ -33,7 +33,7 @@ pub const MAX_VOICE_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 /// length and is refused as too long rather than silently cut to two minutes.
 const DECODE_LIMIT_SEC: f64 = VOICE_MAX_SECONDS + 10.0;
 const CONVERT_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(test)]
+#[cfg(all(unix, test))]
 const WHISPER_TIMEOUT: Duration = Duration::from_secs(180);
 /// Longest vocabulary hint passed on: whisper keeps at most half its text context for it anyway.
 #[cfg(test)]
@@ -367,7 +367,7 @@ impl Speech {
 
     /// Whether this `whisper-cli` knows `--carry-initial-prompt`: an older build rejects an unknown flag and every
     /// transcription would fail. Asked from its own `--help`.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     async fn supports_carry_prompt(binary: &Path) -> bool {
         match run(binary, &["--help".into()], Duration::from_secs(3)).await {
             Ok(r) => r.stdout.contains("--carry-initial-prompt") || r.stderr.contains("--carry-initial-prompt"),
@@ -377,7 +377,7 @@ impl Speech {
 
     /// One `whisper-cli` run over a temp WAV, under the lock. Errors when Whisper is not installed, the run fails or it
     /// outruns the timeout.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub async fn transcribe(&self, wav: &[u8], language: &str, prompt: &str) -> Result<(String, u64), String> {
         let _held = WHISPER_LOCK.lock().await;
         let (Some(binary), Some(model)) = (self.binary(), self.model()) else { return Err("Whisper is not installed on this host".into()) };
@@ -403,7 +403,7 @@ impl Speech {
     }
 
     /// A voice message from audio to text (`processVoiceMessage`, the hints path). `words` are the project's hint words.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub async fn process(&self, audio: &[u8], words: &[String], lang: &str) -> Result<ProcessResult, VoiceError> {
         if audio.is_empty() {
             return Err(err("empty_audio", "The recording is empty"));
@@ -449,7 +449,7 @@ impl Speech {
 
 struct Run {
     code: Option<i32>,
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     stdout: String,
     stderr: String,
     timed_out: bool,
@@ -469,14 +469,14 @@ async fn run(program: &Path, args: &[String], limit: Duration) -> std::io::Resul
     match tokio::time::timeout(limit, read).await {
         Ok((_stdout, stderr, status)) => Ok(Run {
             code: status?.code(),
-            #[cfg(test)]
+            #[cfg(all(unix, test))]
             stdout: _stdout,
             stderr,
             timed_out: false,
         }),
         Err(_) => Ok(Run {
             code: None,
-            #[cfg(test)]
+            #[cfg(all(unix, test))]
             stdout: String::new(),
             stderr: String::new(),
             timed_out: true,
