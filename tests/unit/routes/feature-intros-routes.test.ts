@@ -5,7 +5,7 @@ import { configService } from "../../../src/services/config.service.ts";
 import { getDb } from "../../../src/services/db.service.ts";
 import { createFeatureIntroRoutes } from "../../../src/server/routes/feature-intros.ts";
 import { settingsRoutes } from "../../../src/server/routes/settings.ts";
-import { forgetFeatureIntroSettings } from "../../helpers/forget-feature-intro-settings.ts";
+import { forgetEveryChat, forgetFeatureIntroSettings } from "../../helpers/forget-feature-intro-settings.ts";
 import {
   FEATURE_INTRO_SKIP_WINDOW_MS, FEATURE_INTROS, FEATURE_INTROS_CHANGED_EVENT, type FeatureIntroStates,
 } from "../../../src/shared/feature-intros.ts";
@@ -33,13 +33,13 @@ beforeEach(() => {
   configService.set("feature_intros", otherIntrosAnswered());
   const { ppm_tools: _drop, ...rest } = configService.get("ai");
   configService.set("ai", rest);
-  getDb().run("DELETE FROM session_metadata");
+  forgetEveryChat();
   // An install in use: a new one is given the recommended answers and never asked (tested below).
   getDb().run("INSERT INTO session_metadata (session_id) VALUES ('in-use')");
 });
 afterEach(() => {
   configService.set("feature_intros", {});
-  getDb().run("DELETE FROM session_metadata");
+  forgetEveryChat();
 });
 
 describe("/api/feature-intros", () => {
@@ -136,7 +136,7 @@ describe("/api/feature-intros", () => {
 
 describe("/api/feature-intros on a new install (no chat yet)", () => {
   beforeEach(() => {
-    getDb().run("DELETE FROM session_metadata");
+    forgetEveryChat();
     configService.set("feature_intros", {});
     forgetFeatureIntroSettings();
   });
@@ -154,6 +154,20 @@ describe("/api/feature-intros on a new install (no chat yet)", () => {
     expect(data.newInSettingsAnswers).toEqual(Object.fromEntries(FEATURE_INTROS.map((i) => [i.id, i.recommended])));
     await view();
     expect(events).toHaveLength(1);
+  });
+
+  it("does nothing for an install whose chats were all deleted, after a restart too", async () => {
+    // Used: a chat was recorded and one feature put off once; then every chat was deleted.
+    getDb().run("INSERT INTO session_metadata (session_id) VALUES ('deleted-later')");
+    configService.set("feature_intros", { [INTRO.id]: { answer: null, skips: 1, lastSkipAt: new Date().toISOString() } });
+    getDb().run("DELETE FROM session_metadata");
+    const before = JSON.stringify(configService.get("feature_intros"));
+    const data = await view();
+    expect(JSON.stringify(configService.get("feature_intros"))).toBe(before);
+    expect(configService.get("ai").ppm_tools).toBeUndefined();
+    expect(data.isExistingUser).toBe(true);
+    expect((data.pending as Array<{ id: string }>).length).toBeGreaterThan(0);
+    expect(events).toEqual([]);
   });
 });
 

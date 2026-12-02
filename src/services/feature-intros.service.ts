@@ -7,8 +7,8 @@
  * how and when the question ended, and how many times it was put off.
  */
 import { configService } from "./config.service.ts";
-import { getDb } from "./db.service.ts";
 import { createLogger } from "./logger.ts";
+import { chatHistory, installUse } from "./install-use-state.ts";
 import { voiceMessagesEnabled } from "./voice-message/voice-settings.ts";
 import { answerFromSetting, writeSettingAnswer } from "./feature-intro-setting-values.ts";
 import {
@@ -97,32 +97,36 @@ function applyAnswer(intro: FeatureIntro, answer: FeatureIntroAnswer): void {
 }
 
 /**
- * An install somebody has used: a chat session was ever recorded. Projects do not count, because
- * `ppm init` adds every git repository under the home directory and the basic tour's first step
- * picks one, so a brand-new install usually has projects before anyone has used it.
+ * An install somebody has used: a chat session was ever recorded, even if every chat has since
+ * been deleted (`install-use-state.ts`). Projects do not count, because `ppm init` adds every git
+ * repository under the home directory and the basic tour's first step picks one, so a brand-new
+ * install usually has projects before anyone has used it. Decides only whether the basic tour is
+ * offered, so a failed read counts as new there, as it always has: the settle below never writes
+ * on that answer.
  */
 export function isExistingUser(): boolean {
-  try {
-    return getDb().query("SELECT 1 FROM session_metadata LIMIT 1").get() !== null;
-  } catch (e) {
-    log.warn(`Could not read session metadata, treating the install as new: ${(e as Error).message}`);
-    return false;
-  }
+  return chatHistory() === "chatted";
 }
 
 /**
- * A new install — no chat yet, the same test as {@link isExistingUser} — is asked nothing: every
+ * A new install — no chat ever recorded, and nothing about features ever asked or set
+ * ({@link installUse}) — is asked nothing: every
  * feature not yet decided takes its recommended answer, recorded as `via: "install"`, which
  * Settings marks NEW for one visit. A feature whose switch or setting is already set keeps that
  * value and is recorded the same way: on an install nobody has used yet, that value came from the
  * defaults a new config is created with (Smart and remembered approvals start on), not from a
  * choice the user made, so it is NEW to them like the rest. Returns whether anything was written.
  * An install in use is left alone: its features are new to it, and it answers them on one screen.
+ * So is one whose database cannot be read: not knowing is never a reason to turn a feature on.
  * Run it before {@link settleFeaturesDecidedInSettings}, which would record those values as the
  * user's own choice.
  */
 export function settleNewInstall(now = new Date()): boolean {
-  if (isExistingUser()) return false;
+  const use = installUse();
+  if (use !== "new") {
+    if (use === "unknown") log.warn("Could not tell whether this install is new; its new features are left as they are");
+    return false;
+  }
   const states = readFeatureIntroStates();
   let changed = false;
   for (const intro of FEATURE_INTROS) {

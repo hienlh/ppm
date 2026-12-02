@@ -104,7 +104,7 @@ new install is asked nothing.
   change (its socket was down) is ignored: the first decision, or the per-tool choices made in
   Settings since, stand.
 - **A new install is asked nothing** (`settleNewInstall`, run by `GET /api/feature-intros`): while
-  the install has no chat, its first app open gives every feature not yet decided its recommended
+  the install is new, its first app open gives every feature not yet decided its recommended
   answer (`via: "install"`); one whose value the new config already set (Smart and remembered
   approvals start on, `configService.createDefault`) keeps it, recorded the same way. It runs
   before the "decided in Settings" settle, which would otherwise call those defaults the user's
@@ -112,6 +112,14 @@ new install is asked nothing.
   turn was 12 questions before anyone had used PPM. Settings → Tools marks them **NEW** for one
   visit: a tool feature's switches carry the marker, and a setting feature is listed at the top
   (`new-features-settings-block.tsx`) with its answer and a link to where it lives.
+  "New" is decided by `installUse()` (`src/services/install-use-state.ts`), and every doubt answers
+  "not new", because a wrong "new" turns features on that the user was promised stay off until
+  they choose. An install is not new once a chat was ever recorded: a `session_metadata` row, or
+  the `first_chat` milestone a trigger writes into `install_milestones` on the first such row
+  (migration 89, `install-milestones-schema.ts`), which deleting chats never removes, since
+  deleting a chat deletes its `session_metadata` row. Nor once the install was asked or decided
+  anything: any entry in the `feature_intros` record, or any switch set in `ai.ppm_tools`. A failed
+  read of the database is "unknown", and the settle then writes nothing.
 - **Who sees the screen when** (`featurePartAllowed`, `useTourOfferHidden` in
   `src/web/components/onboarding/onboarding-feature-intro.tsx`):
   - An install is **in use** once it has a chat session (`session_metadata`). Projects do not

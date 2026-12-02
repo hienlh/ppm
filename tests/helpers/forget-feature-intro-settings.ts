@@ -5,6 +5,17 @@
  * "in Settings" before they are asked. Call it before and after any test that settles a new install.
  */
 import { configService } from "../../src/services/config.service.ts";
+import { getDb } from "../../src/services/db.service.ts";
+
+/**
+ * Makes the test database look like an install where no chat was ever recorded: every
+ * `session_metadata` row and the durable `first_chat` milestone gone. Deleting the rows alone is
+ * no longer enough, since deleting every chat is exactly what the milestone must survive.
+ */
+export function forgetEveryChat(): void {
+  getDb().run("DELETE FROM session_metadata");
+  getDb().run("DELETE FROM install_milestones");
+}
 
 type Bag = Record<string, unknown>;
 

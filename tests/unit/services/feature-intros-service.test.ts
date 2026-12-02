@@ -9,7 +9,8 @@ import {
 import { FEATURE_INTROS, MAX_FEATURE_INTRO_SKIPS } from "../../../src/shared/feature-intros.ts";
 import { PPM_TOOLS, ppmToolOn } from "../../../src/shared/ppm-tools.ts";
 import type { ProjectConfig } from "../../../src/types/config.ts";
-import { forgetFeatureIntroSettings } from "../../helpers/forget-feature-intro-settings.ts";
+import { forgetEveryChat, forgetFeatureIntroSettings } from "../../helpers/forget-feature-intro-settings.ts";
+import { applyInstallMilestonesSchema } from "../../../src/services/install-milestones-schema.ts";
 
 const INTRO = FEATURE_INTROS[0]!;
 /** The features introduced after this one, already answered, so only this one is asked here. */
@@ -28,7 +29,7 @@ beforeEach(() => {
   configService.set("voice_message", { review_before_send: true, words: [], projects: {} });
   const { ppm_tools: _drop, ...rest } = ai();
   configService.set("ai", { ...rest, session_collab: { askBeforeCreate: false } });
-  getDb().run("DELETE FROM session_metadata");
+  forgetEveryChat();
 });
 afterEach(() => {
   configService.set("projects", savedProjects);
@@ -304,12 +305,9 @@ describe("a new install (no chat yet)", () => {
   });
 
   it("keeps a value already set (a new config's defaults), recorded as the install's and marked NEW", () => {
-    configService.set("ai", { ...ai(), ppm_tools: { create_session: true } });
     configService.set("smart_approvals", { enabled: true });
     settleNewInstall();
-    expect(readFeatureIntroStates()[INTRO.id]).toMatchObject({ answer: "on", via: "install" });
     expect(readFeatureIntroStates()["smart-approvals-2026-11"]).toMatchObject({ answer: "on", via: "install" });
-    expect(ai().ppm_tools?.create_session).toBe(true);
     expect(featureIntrosView().newInSettings).toContain("smart-approvals-2026-11");
   });
 
@@ -317,6 +315,56 @@ describe("a new install (no chat yet)", () => {
     setSessionMetadata("in-use");
     expect(settleNewInstall()).toBe(false);
     expect(featureIntrosView().pending.length).toBeGreaterThan(0);
+  });
+
+  /** Everything a settle could write, to prove one wrote nothing. */
+  const snapshot = () => JSON.stringify({ intros: configService.get("feature_intros"), ai: ai().ppm_tools, voice: configService.get("voice_message") });
+
+  it("never takes an install whose chats were all deleted for a new one, after a restart too", () => {
+    setSessionMetadata("used-once");
+    getDb().run("DELETE FROM session_metadata");
+    // A restart re-runs the schema step; it must not forget the chat either.
+    applyInstallMilestonesSchema(getDb());
+    const before = snapshot();
+    expect(settleNewInstall()).toBe(false);
+    expect(snapshot()).toBe(before);
+    expect(isExistingUser()).toBe(true);
+    expect(featureIntrosView().pending.length).toBeGreaterThan(0);
+  });
+
+  it("leaves an install alone that was already asked, even with no chat ever recorded", () => {
+    configService.set("feature_intros", { [INTRO.id]: { answer: null, skips: 1, lastSkipAt: new Date().toISOString() } });
+    const before = snapshot();
+    expect(settleNewInstall()).toBe(false);
+    expect(snapshot()).toBe(before);
+  });
+
+  it("leaves an install alone that set any tool switch itself", () => {
+    configService.set("ai", { ...ai(), ppm_tools: { open_file: false } });
+    const before = snapshot();
+    expect(settleNewInstall()).toBe(false);
+    expect(snapshot()).toBe(before);
+  });
+
+  it("writes nothing when the database cannot say whether a chat was ever recorded", () => {
+    // A real failed read: the milestone table is briefly missing, as on a locked or half-migrated database.
+    getDb().run("ALTER TABLE install_milestones RENAME TO install_milestones_away");
+    try {
+      const before = snapshot();
+      expect(settleNewInstall()).toBe(false);
+      expect(snapshot()).toBe(before);
+      // The tour offer keeps its old answer for a failed read: shown.
+      expect(isExistingUser()).toBe(false);
+    } finally {
+      getDb().run("ALTER TABLE install_milestones_away RENAME TO install_milestones");
+    }
+  });
+
+  it("records the first chat for good: deleting it does not make the install new again", () => {
+    expect(isExistingUser()).toBe(false);
+    setSessionMetadata("first");
+    getDb().run("DELETE FROM session_metadata");
+    expect(isExistingUser()).toBe(true);
   });
 });
 
