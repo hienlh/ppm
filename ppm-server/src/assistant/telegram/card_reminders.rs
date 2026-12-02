@@ -104,6 +104,7 @@ struct Due {
     req: ReminderRequest,
     due_at: i64,
     delay: i64,
+    seq: u64,
 }
 
 struct TimerSlot {
@@ -117,6 +118,7 @@ struct State {
     due: HashMap<String, HashMap<String, Due>>,
     timers: HashMap<String, TimerSlot>,
     next_timer_id: u64,
+    next_seq: u64,
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
 }
@@ -154,7 +156,9 @@ impl CardReminders {
                     break;
                 }
             }
-            st.due.entry(chat_id.clone()).or_default().insert(key, Due { req, due_at, delay });
+            st.next_seq = st.next_seq.wrapping_add(1);
+            let seq = st.next_seq;
+            st.due.entry(chat_id.clone()).or_default().insert(key, Due { req, due_at, delay, seq });
         }
         self.arm(&chat_id, due_at);
     }
@@ -271,7 +275,7 @@ impl CardReminders {
             (ready, next_due)
         };
         let mut waiting: Vec<Due> = ready.into_iter().filter(|d| (d.req.still_waiting)()).collect();
-        waiting.sort_by_key(|d| d.due_at);
+        waiting.sort_by_key(|d| (d.due_at, d.seq));
         if !waiting.is_empty() {
             self.send(chat_id, waiting.into_iter().map(|d| d.req).collect());
         }
@@ -555,5 +559,39 @@ mod tests {
         assert!(html.contains("• Card 10"));
         assert!(!html.contains("• Card 11"));
         assert!(html.contains("…and 2 more in PPM"));
+    }
+
+    #[tokio::test]
+    async fn same_clock_cards_keep_insertion_order_and_cap_at_ten() {
+        let fake = Fake::new();
+        let queue = SendQueue::new(Arc::new(unthrottled(&fake)), Options { can_send: Arc::new(|_| true), scale: |_| Duration::ZERO });
+        let clock = SafeClock::new(1_000_000);
+        let rem = CardReminders::new(CardRemindersDeps {
+            queue: queue.clone(),
+            clock: clock.clone(),
+            quiet_end: Arc::new(|| None),
+            delay_ms: Some(5 * 60_000),
+            settings: Arc::new(CardReminderSettings::default),
+            desk_message: None,
+        });
+        let waiting = Arc::new(AtomicBool::new(true));
+        // Schedule 12 cards at the exact same millisecond (no clock advance between calls):
+        // insertion order must be preserved and control which 10 titles appear in the capped list.
+        for i in 1..=12 {
+            rem.schedule(req("7", 1000 + i, waiting.clone(), Some("demo"), Some(&format!("Same-tick {i:02}")), None));
+        }
+        clock.advance(5 * 60_000);
+        queue.when_idle().await;
+        let calls = fake.sent("sendMessage");
+        assert_eq!(calls.len(), 1);
+        let expected_lines: Vec<String> = [
+            "⏰ <b>Still waiting for you: 12 cards</b>".to_owned(),
+            "Nobody has answered these yet:".to_owned(),
+        ]
+        .into_iter()
+        .chain((1..=10).map(|i| format!("• demo · Same-tick {i:02}")))
+        .chain(["…and 2 more in PPM".to_owned()])
+        .collect();
+        assert_eq!(calls[0]["text"], expected_lines.join("\n"));
     }
 }

@@ -5,7 +5,8 @@
 //! if the setting asks, the bare names of the tools it ran are sent, never a tool's input or output, all of it after
 //! redaction. Telegram does not notify about an *edited* message, so a turn that took a while (or one started by a
 //! watch) ends with its answer as a new message, so the phone buzzes; the draft is then deleted, or collapsed to a
-//! pointer if Telegram refuses. Gap: no "silent while at PPM" rule yet, so every message goes out with a sound.
+//! pointer if Telegram refuses. A turn told to be silent (the user is at PPM) sends its new messages without a sound
+//! and finishes in place.
 use super::{
     client::{Client, SendOptions},
     markdown::{markdown_to_telegram_html, split_telegram_html},
@@ -38,6 +39,9 @@ pub struct Deps {
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Checks absolute paths in the final answer before formatting so they become `/files?path=` links.
     pub prime_paths: Option<Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>>,
+    /// Whether the turn's new messages go out without a sound, asked as each draft page is sent (`"draft"`)
+    /// and once for the final answer (`"final"`). A silent final answer is never re-sent as a new message.
+    pub silent: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 /// `mcp__ppm-assistant__chat_search` and `ppm_assistant:chat_search` are both `chat_search`.
@@ -62,6 +66,10 @@ struct St {
     shown: Vec<Option<String>>,
     final_sent: usize,
     finished: bool,
+    /// Whether the final answer goes out silently; decided when it is first written.
+    final_silent: Option<bool>,
+    /// A draft page went out without a sound: a final answer that must ring cannot be an edit of it.
+    silent_draft: bool,
     attempts: u32,
 }
 
@@ -193,6 +201,10 @@ impl Inner {
         st.attempts
     }
 
+    fn is_silent(&self, phase: &str) -> bool {
+        self.deps.silent.as_ref().is_some_and(|f| f(phase))
+    }
+
     async fn write_draft(&self, client: &Client) -> Outcome {
         let attempts = self.attempt();
         let pages = self.pages(false);
@@ -209,8 +221,12 @@ impl Inner {
                     Err(f) => return outcome_of(&Err(f), attempts),
                 },
                 None => {
-                    if let Err(o) = self.send_new(client, html, true, attempts).await {
+                    let silent = self.is_silent("draft");
+                    if let Err(o) = self.send_new(client, html, true, silent, attempts).await {
                         return o;
+                    }
+                    if silent {
+                        self.st.lock().unwrap().silent_draft = true;
                     }
                 }
             }
@@ -227,8 +243,22 @@ impl Inner {
             prime(md).await;
         }
         let pages = self.pages(true);
-        let as_new = self.deps.origin == "watch" || (self.deps.now_ms)() - self.started_ms > LONG_TURN_MS;
-        let ids_len = self.st.lock().unwrap().ids.len();
+        // Decided at the first attempt, so a retried final answer does not change its mind.
+        let existing_quiet = self.st.lock().unwrap().final_silent;
+        let quiet = match existing_quiet {
+            Some(q) => q,
+            None => {
+                let q = self.is_silent("final");
+                *self.st.lock().unwrap().final_silent.get_or_insert(q)
+            }
+        };
+        let (silent_draft, ids_len) = {
+            let st = self.st.lock().unwrap();
+            (st.silent_draft, st.ids.len())
+        };
+        // A final answer that must ring after a silent draft is a new message however short the turn:
+        // Telegram never notifies about an edit.
+        let as_new = !quiet && (silent_draft || self.deps.origin == "watch" || (self.deps.now_ms)() - self.started_ms > LONG_TURN_MS);
         let in_place = pages.len().min(if as_new { ids_len.saturating_sub(1) } else { ids_len });
         for i in 0..in_place {
             let (id, same) = {
@@ -246,7 +276,7 @@ impl Inner {
         // The rest goes out as new messages before any draft is removed, so the chat never shows a gap.
         let resume = in_place + self.st.lock().unwrap().final_sent;
         for page in pages.iter().skip(resume) {
-            if let Err(o) = self.send_new(client, page, false, attempts).await {
+            if let Err(o) = self.send_new(client, page, false, quiet, attempts).await {
                 return o;
             }
             self.st.lock().unwrap().final_sent += 1;
@@ -280,8 +310,9 @@ impl Inner {
     }
 
     /// Sends a message; a draft one is remembered so a restart can mark it as cut off.
-    async fn send_new(&self, client: &Client, html: &str, remember: bool, attempts: u32) -> Result<(), Outcome> {
-        match client.send_message(&self.deps.chat_id, html, &SendOptions::default()).await {
+    async fn send_new(&self, client: &Client, html: &str, remember: bool, silent: bool, attempts: u32) -> Result<(), Outcome> {
+        let opts = SendOptions { silent, ..Default::default() };
+        match client.send_message(&self.deps.chat_id, html, &opts).await {
             Err(f) => Err(outcome_of(&Err(f), attempts)),
             Ok(sent) => {
                 self.deps.queue.note_sent(&self.deps.chat_id);
@@ -333,6 +364,9 @@ mod tests {
     }
     impl Rig {
         fn renderer(&self, origin: &str) -> Renderer {
+            self.renderer_with_silent(origin, None)
+        }
+        fn renderer_with_silent(&self, origin: &str, silent: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>) -> Renderer {
             let (clock, delivered) = (self.clock.clone(), self.delivered.clone());
             Renderer::new(Deps {
                 queue: self.queue.clone(),
@@ -343,6 +377,7 @@ mod tests {
                 on_delivered: Some(Arc::new(move || *delivered.lock().unwrap() += 1)),
                 now_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
                 prime_paths: None,
+                silent,
             })
         }
     }
@@ -452,6 +487,7 @@ mod tests {
                     super::super::path_links::cache_set(p, Some(href), crate::notifications::now_ms());
                 })
             })),
+            silent: None,
         });
         t.start();
         t.text(&format!("See `{path}`"));
@@ -467,5 +503,72 @@ mod tests {
             "final answer must render primed path link: {:?}",
             edits
         );
+    }
+
+    #[tokio::test]
+    async fn silent_draft_and_silent_final_stay_silent_and_edit_in_place_even_when_long_or_watch() {
+        for (origin, long) in [("ws", true), ("watch", false)] {
+            let r = rig();
+            let t = r.renderer_with_silent(origin, Some(Arc::new(|_| true)));
+            t.text("working");
+            r.queue.when_idle().await;
+            if long {
+                r.clock.store(LONG_TURN_MS + 1, Ordering::Relaxed);
+            }
+            t.finish("");
+            r.queue.when_idle().await;
+            let sends = r.fake.sent("sendMessage");
+            assert_eq!(sends.len(), 1, "{origin}: silent final finishes in place");
+            assert_eq!(sends[0]["disable_notification"], true);
+            assert!(r.fake.sent("deleteMessage").is_empty());
+            let edits = r.fake.sent("editMessageText");
+            assert_eq!(edits.last().unwrap()["text"], "working");
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_draft_with_loud_final_sends_new_loud_message_and_deletes_draft() {
+        let r = rig();
+        let t = r.renderer_with_silent("ws", Some(Arc::new(|phase| phase == "draft")));
+        t.text("quick reply");
+        r.queue.when_idle().await;
+        t.finish("");
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage");
+        assert_eq!(sends.len(), 2, "loud final after silent draft must send as a new message");
+        assert_eq!(sends[0]["disable_notification"], true);
+        assert!(sends[1].get("disable_notification").is_none(), "final must ring");
+        assert_eq!(sends[1]["text"], "quick reply");
+        assert_eq!(r.fake.sent("deleteMessage").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retried_final_keeps_first_silence_decision() {
+        use std::sync::atomic::AtomicUsize;
+        let r = rig();
+        let final_calls = Arc::new(AtomicUsize::new(0));
+        let fc = final_calls.clone();
+        let t = r.renderer_with_silent(
+            "ws",
+            Some(Arc::new(move |phase| {
+                if phase == "draft" {
+                    true
+                } else {
+                    // First "final" check says silent (true); any later call would say loud (false).
+                    fc.fetch_add(1, Ordering::SeqCst) == 0
+                }
+            })),
+        );
+        t.text("answer");
+        r.queue.when_idle().await;
+        // First final edit fails transiently; the retry must keep the first quiet=true decision.
+        r.fake.script("editMessageText", refused(500, "transient"));
+        t.finish("");
+        r.queue.when_idle().await;
+        assert_eq!(final_calls.load(Ordering::SeqCst), 1, "silence asked once for final");
+        let sends = r.fake.sent("sendMessage");
+        assert_eq!(sends.len(), 1, "retried final must keep initial quiet=true decision and edit in place");
+        assert!(r.fake.sent("deleteMessage").is_empty());
+        assert_eq!(r.fake.sent("editMessageText").last().unwrap()["text"], "answer");
     }
 }

@@ -10,6 +10,10 @@ if [ "${1:-}" = p8-telegram-tasks ]; then
     export PPM_CONTRACT=p8-telegram-tasks PPM_PEER=telegram-bridge-peer.ts
     exec "$repo/tests/contracts/run-p8-telegram.sh" --inside-scope
 fi
+if [ "${1:-}" = p8-telegram-connect ]; then
+    export PPM_CONTRACT=p8-telegram-connect PPM_PEER=telegram-connect-peer.ts
+    exec "$repo/tests/contracts/run-p8-telegram.sh" --inside-scope
+fi
 reference=${PPM_REFERENCE:-"$repo/../ppm"}
 binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
 rust_port=${PPM_RS_PORT:-8303}
