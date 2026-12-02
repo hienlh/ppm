@@ -147,7 +147,7 @@ impl Handshake {
                         let checked = (|| {
                             let cred = st.credentials.find(&cred_id, self.path).ok_or("no such passkey on this path")?.clone();
                             let count = verify_assertion(&cred, self.path, Framing::for_path(self.path, tunnel_framers(id)), &auth_challenge(&th), &unb64(&authenticator_data)?, &unb64(&client_data_json)?, &unb64(&signature)?)?;
-                            st.credentials.set_sign_count(&cred_id, count);
+                            st.credentials.mark_used(&cred_id, count, now_ms / 1000);
                             Ok::<_, String>(())
                         })();
                         match checked {

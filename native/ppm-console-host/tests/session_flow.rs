@@ -273,6 +273,39 @@ fn enrolling_a_passkey_is_logged_with_its_device_name() {
     assert_eq!(w.logs.lock().unwrap().iter().filter(|l| l.contains("passkey enrolled")).count(), 1);
 }
 
+/// Removing a passkey ends the session it opened, and it never signs in again; a sign-in with a
+/// passkey is recorded as its last use.
+#[test]
+fn a_removed_passkey_loses_its_session_and_never_signs_in_again() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(45);
+    let (_l1, _v1, _s1, svc1) = enroll(&w, Path::Relay, None, 45, &auth);
+    assert_eq!(w.gate.passkeys()[0].last_used_at, None, "not used since enrolling");
+    drop(_l1);
+    svc1.join().unwrap();
+    // Sign in again: that is a use.
+    let sign_in = |auth: &mut Authenticator, seed: u8| {
+        let (mut l, theirs) = memory_pair();
+        let svc = w.serve(theirs, Path::Relay, None);
+        let mut v = Viewer::new(Path::Relay, seed);
+        handshake(&mut l, &mut v);
+        l.send(&v.seal(&auth.assert(&v.th(), RELAY_RP, RELAY_ORIGIN))).unwrap();
+        (l, v, svc)
+    };
+    let (mut l, mut v, svc) = sign_in(&mut auth, 46);
+    next(&mut l, &mut v, "session");
+    let listed = w.gate.passkeys();
+    assert!(listed[0].last_used_at.is_some());
+    let (removed, ended) = w.gate.remove_passkey(&listed[0].id, &|_| {}).unwrap();
+    assert_eq!((removed.path, ended), (Path::Relay, true));
+    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "replaced", "its open session ends");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::Replaced));
+    assert!(w.gate.passkeys().is_empty());
+    let (mut l2, mut v2, svc2) = sign_in(&mut auth, 47);
+    assert_eq!(next(&mut l2, &mut v2, "bye")["reason"], "auth-failed", "a removed passkey signs in nowhere");
+    assert_eq!(svc2.join().unwrap(), None);
+}
+
 /// `status` counts the passkeys enrolled on each door.
 #[test]
 fn the_overview_counts_passkeys_per_door() {

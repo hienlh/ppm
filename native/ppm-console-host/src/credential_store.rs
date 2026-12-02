@@ -37,6 +37,25 @@ impl CredentialStore {
         }
     }
 
+    /// A sign-in with `id` checked out: its new counter, and when (Unix seconds).
+    pub fn mark_used(&mut self, id: &str, count: u32, now_secs: u64) {
+        if let Some(c) = self.credentials.iter_mut().find(|c| c.id == id) {
+            c.sign_count = count;
+            c.last_used_at = Some(now_secs);
+        }
+    }
+
+    /// The passkeys whose id starts with `prefix`.
+    pub fn matching(&self, prefix: &str) -> Vec<&Credential> {
+        self.credentials.iter().filter(|c| c.id.starts_with(prefix)).collect()
+    }
+
+    /// Removes the passkey with exactly this id.
+    pub fn remove(&mut self, id: &str) -> Option<Credential> {
+        let i = self.credentials.iter().position(|c| c.id == id)?;
+        Some(self.credentials.remove(i))
+    }
+
     /// Adds a newly enrolled passkey. Re-enrolling the same id replaces it; a full path refuses.
     pub fn add(&mut self, cred: Credential) -> Result<(), String> {
         self.credentials.retain(|c| c.id != cred.id);
@@ -93,7 +112,7 @@ mod tests {
     use super::*;
 
     fn cred(id: &str, path: Path) -> Credential {
-        Credential { id: id.into(), path, rp_id: "r".into(), origin: "https://r".into(), alg: -7, public_key: "AA".into(), sign_count: 0, enrolled_at: 0, name: None }
+        Credential { id: id.into(), path, rp_id: "r".into(), origin: "https://r".into(), alg: -7, public_key: "AA".into(), sign_count: 0, enrolled_at: 0, name: None, last_used_at: None }
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

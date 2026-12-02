@@ -301,6 +301,12 @@ A bare `off` line (earlier clients) still turns the service off. `ppm-console-ho
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
 `{"cmd":"enroll-code","path":"direct|relay|tunnel"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
 `{"cmd":"reopen","path":"direct|relay|tunnel"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`),
+`{"cmd":"list-passkeys"}` (answered `{"ok":true,"passkeys":[{"path","id","name","enrolledAt","lastUsedAt","origin"}]}`,
+oldest first: `id` is the first 8 characters of the credential id, as in the log; `name` the device name given at
+enrollment or `null`; times in Unix seconds, `lastUsedAt` `null` until the passkey signs in after enrolling; never a key),
+`{"cmd":"remove-passkey","id":"<at least those 8 characters>"}` (removes the one passkey whose id starts with that, ends
+the session it opened and its resume tickets; answered `{"ok":true,"removed":{…},"endedSession"}`, refused when no passkey
+or more than one matches),
 `{"cmd":"set-tunnel","hostname","tunnelId","ppmOrigins":["https://…"],"full":false,"credentials":"<cloudflared credentials JSON>"}`
 (answered `{"ok":true,"hostname","full","endedSession","removedPasskeys"}`; checks the hostname (not `*.ts.net`, not `*.trycloudflare.com`), the tunnel id,
 the origins and that the credentials belong to that tunnel, then writes `ProgramData\PPM Console Host\tunnel\` with its own
@@ -309,8 +315,8 @@ DACL and opens the tunnel door at once; `full` defaults to false, the signed-in 
 and enrollment codes; removing the door or changing its hostname also removes the passkeys enrolled under the old
 hostname. The credentials never appear in a reply or the log. All only when the
 caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
-caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`. PPM has no
-reason to open it.
+caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`, `reopen`,
+`passkeys` and `remove-passkey <id>`. PPM has no reason to open it.
 
 ## 7. Developer mode (for the viewer's and PPM's end-to-end tests)
 

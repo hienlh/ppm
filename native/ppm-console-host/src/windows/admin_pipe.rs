@@ -1,5 +1,6 @@
-//! The admin door: issues enrollment codes, reopens a locked path and sets up or removes the tunnel
-//! door (`set-tunnel`, `clear-tunnel`), nothing a normal user may ask for. Kept apart from
+//! The admin door: issues enrollment codes, reopens a locked path, lists and removes passkeys
+//! (`list-passkeys`, `remove-passkey`) and sets up or removes the tunnel door (`set-tunnel`,
+//! `clear-tunnel`), nothing a normal user may ask for. Kept apart from
 //! the control pipe (which every signed-in user may open to turn the service off) so that pipe's
 //! narrow list stays narrow.
 //!
@@ -38,7 +39,7 @@ pub const ADMIN_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ppm-conso
 pub const SDDL_ADMIN: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 /// Room for `set-tunnel`, whose request carries cloudflared's credentials file.
 const MAX_REQUEST: usize = 8192;
-const HELP: &str = "commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"}, {\"cmd\":\"set-tunnel\",\"hostname\",\"tunnelId\",\"ppmOrigins\",\"full\",\"credentials\"}, {\"cmd\":\"clear-tunnel\"}";
+const HELP: &str = "commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"}, {\"cmd\":\"list-passkeys\"}, {\"cmd\":\"remove-passkey\",\"id\"}, {\"cmd\":\"set-tunnel\",\"hostname\",\"tunnelId\",\"ppmOrigins\",\"full\",\"credentials\"}, {\"cmd\":\"clear-tunnel\"}";
 
 /// Whether the client of `pipe` is an administrator running elevated. Must be called after a read:
 /// Windows lets a pipe server impersonate only once the client has written.
@@ -107,7 +108,7 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
     let refuse = |why: &str| serde_json::json!({"ok": false, "error": why}).to_string();
     let Some(v) = serde_json::from_str::<serde_json::Value>(request).ok() else { return refuse(HELP) };
     let cmd = v["cmd"].as_str().unwrap_or("").to_string();
-    if !["enroll-code", "reopen", "set-tunnel", "clear-tunnel"].contains(&cmd.as_str()) {
+    if !["enroll-code", "reopen", "list-passkeys", "remove-passkey", "set-tunnel", "clear-tunnel"].contains(&cmd.as_str()) {
         return refuse(HELP);
     }
     match caller_ok {
@@ -124,6 +125,17 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
     if cmd == "set-tunnel" || cmd == "clear-tunnel" {
         let Some(files) = tunnel else { return refuse("the tunnel door cannot be set up in this mode") };
         return tunnel_command(&cmd, &v, files, gate, log);
+    }
+    // The list never carries a key; a removal ends the session that passkey opened.
+    if cmd == "list-passkeys" {
+        return serde_json::json!({"ok": true, "passkeys": gate.passkeys()}).to_string();
+    }
+    if cmd == "remove-passkey" {
+        let Some(id) = v["id"].as_str() else { return refuse("remove-passkey needs id: the short id list-passkeys shows") };
+        return match gate.remove_passkey(id, log) {
+            Ok((removed, ended)) => serde_json::json!({"ok": true, "removed": removed, "endedSession": ended}).to_string(),
+            Err(e) => refuse(&e),
+        };
     }
     let path = match v["path"].as_str() {
         Some("direct") => Path::Direct,
@@ -234,6 +246,10 @@ mod tests {
     }
 
     fn gate() -> Arc<Gatekeeper> {
+        gate_with(Default::default())
+    }
+
+    fn gate_with(credentials: crate::credential_store::CredentialStore) -> Arc<Gatekeeper> {
         use crate::handshake_server::ServiceIdentity;
         let identity = ServiceIdentity {
             static_key: p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap(),
@@ -245,7 +261,7 @@ mod tests {
             allow_localhost_relay: false,
             tunnel: None,
         };
-        Arc::new(Gatekeeper::new(identity, Default::default(), Default::default(), None, Box::new(|b: &mut [u8]| getrandom::getrandom(b).unwrap())))
+        Arc::new(Gatekeeper::new(identity, credentials, Default::default(), None, Box::new(|b: &mut [u8]| getrandom::getrandom(b).unwrap())))
     }
 
     fn elevated() -> bool {
@@ -299,6 +315,45 @@ mod tests {
         assert_eq!(reopen["reopened"], true);
         let reopen_no: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"reopen","path":"direct"}"#, Ok(false), &g, None, &|_| {})).unwrap();
         assert_eq!(reopen_no["ok"], false, "reopening needs an elevated administrator too");
+    }
+
+    /// The list shows each passkey's door, short id, name and dates, never its key or its whole id;
+    /// both commands are an elevated administrator's only.
+    #[test]
+    fn passkeys_are_listed_without_keys_and_removed_only_by_an_elevated_admin() {
+        use crate::webauthn_verify::Credential;
+        let cred = |id: &str, path, at| Credential {
+            id: id.into(),
+            path,
+            rp_id: "pc.example.com".into(),
+            origin: "https://pc.example.com".into(),
+            alg: -7,
+            public_key: "PUBLICKEYBYTES".into(),
+            sign_count: 3,
+            enrolled_at: at,
+            name: Some("Test phone".into()),
+            last_used_at: Some(at + 5),
+        };
+        let store = crate::credential_store::CredentialStore { credentials: vec![cred("abcdefgh-relay-one", Path::Relay, 200), cred("zyxwvuts-direct-one", Path::Direct, 100)] };
+        let g = gate_with(store);
+        let ask = |req: &str, ok: bool| -> serde_json::Value { serde_json::from_str(&answer(req, Ok(ok), &g, None, &|_| {})).unwrap() };
+
+        let text = answer(r#"{"cmd":"list-passkeys"}"#, Ok(true), &g, None, &|_| {});
+        assert!(!text.contains("PUBLICKEYBYTES") && !text.contains("abcdefgh-relay-one"), "no key, no whole id: {text}");
+        let list = ask(r#"{"cmd":"list-passkeys"}"#, true);
+        assert_eq!(list["passkeys"].as_array().unwrap().len(), 2);
+        assert_eq!(list["passkeys"][0], serde_json::json!({"path": "direct", "id": "zyxwvuts", "name": "Test phone", "enrolledAt": 100, "lastUsedAt": 105, "origin": "https://pc.example.com"}), "oldest first");
+        assert_eq!(ask(r#"{"cmd":"list-passkeys"}"#, false)["ok"], false, "a normal user sees no list");
+
+        assert_eq!(ask(r#"{"cmd":"remove-passkey","id":"abcdefgh"}"#, false)["ok"], false, "a normal user removes nothing");
+        assert_eq!(ask(r#"{"cmd":"remove-passkey","id":"abc"}"#, true)["ok"], false, "too short to be sure which one");
+        assert_eq!(ask(r#"{"cmd":"remove-passkey","id":"nomatch1"}"#, true)["ok"], false);
+        assert_eq!(ask(r#"{"cmd":"remove-passkey"}"#, true)["ok"], false);
+        assert_eq!(g.passkeys().len(), 2, "nothing removed so far");
+        let removed = ask(r#"{"cmd":"remove-passkey","id":"abcdefgh"}"#, true);
+        assert_eq!((removed["ok"].as_bool(), removed["removed"]["path"].as_str(), removed["endedSession"].as_bool()), (Some(true), Some("relay"), Some(false)));
+        assert_eq!(g.passkeys().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["zyxwvuts"]);
+        assert_eq!(ask(r#"{"cmd":"remove-passkey","id":"abcdefgh"}"#, true)["ok"], false, "gone");
     }
 
     #[test]

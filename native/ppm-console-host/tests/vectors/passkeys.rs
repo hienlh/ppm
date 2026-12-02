@@ -62,6 +62,7 @@ pub fn credentials() -> (Credential, Credential) {
         sign_count: 5,
         enrolled_at: 1_764_547_200,
         name: None,
+        last_used_at: None,
     };
     let ed = Credential { id: b64(b"ed25519-credential-id"), alg: ALG_EDDSA, public_key: b64(ed_key().verifying_key().as_bytes()), sign_count: 0, ..es.clone() };
     (es, ed)
