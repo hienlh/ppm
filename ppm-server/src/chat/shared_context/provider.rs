@@ -73,15 +73,15 @@ pub(crate) mod confine {
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum EntryKind {
+    pub(crate) enum EntryKind {
         Dir,
         File,
         Other,
     }
 
-    pub(super) struct WalkEntry {
-        pub(super) name: String,
-        pub(super) kind: EntryKind,
+    pub(crate) struct WalkEntry {
+        pub(crate) name: String,
+        pub(crate) kind: EntryKind,
     }
 
     pub(crate) struct OpenedFile {
@@ -376,14 +376,23 @@ pub(crate) mod confine {
     #[cfg(unix)]
     impl OpenedDir {
         pub(super) fn read_entries(&self) -> Option<Vec<WalkEntry>> {
+            self.read_entries_bounded(usize::MAX).map(|(entries, _)| entries)
+        }
+
+        pub(crate) fn read_entries_bounded(&self, limit: usize) -> Option<(Vec<WalkEntry>, bool)> {
             use rustix::fs::{AtFlags, Dir, FileType, RawMode};
             let mut dir = Dir::read_from(&self.fd).ok()?;
             let mut out = Vec::new();
+            let mut truncated = false;
             while let Some(res) = dir.read() {
                 let Ok(entry) = res else { continue };
                 let Ok(name) = entry.file_name().to_str() else { continue };
                 if name == "." || name == ".." {
                     continue;
+                }
+                if out.len() >= limit {
+                    truncated = true;
+                    break;
                 }
                 let mut ft = entry.file_type();
                 if ft == FileType::Unknown {
@@ -398,7 +407,7 @@ pub(crate) mod confine {
                 };
                 out.push(WalkEntry { name: name.to_owned(), kind });
             }
-            Some(out)
+            Some((out, truncated))
         }
 
         pub(crate) fn open_child_file_no_symlinks_checked(&self, name: &str) -> ConfinedOpen {
@@ -685,13 +694,22 @@ pub(crate) mod confine {
     #[cfg(windows)]
     impl OpenedDir {
         pub(super) fn read_entries(&self) -> Option<Vec<WalkEntry>> {
+            self.read_entries_bounded(usize::MAX).map(|(entries, _)| entries)
+        }
+
+        pub(crate) fn read_entries_bounded(&self, limit: usize) -> Option<(Vec<WalkEntry>, bool)> {
             use std::os::windows::fs::MetadataExt;
             let rd = fs::read_dir(&self.real_path).ok()?;
             let mut out = Vec::new();
+            let mut truncated = false;
             for entry in rd.flatten() {
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
+                if out.len() >= limit {
+                    truncated = true;
+                    break;
+                }
                 let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                     continue;
                 };
@@ -708,7 +726,7 @@ pub(crate) mod confine {
                 };
                 out.push(WalkEntry { name, kind });
             }
-            Some(out)
+            Some((out, truncated))
         }
 
         pub(crate) fn open_child_file_no_symlinks_checked(&self, name: &str) -> ConfinedOpen {

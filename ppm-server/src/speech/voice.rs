@@ -48,6 +48,12 @@ const MAX_TRANSCRIPT_RECORD_BYTES: usize = 128 * 1024;
 const MAX_TRANSCRIPT_RECORDS: usize = 4_000;
 const TRANSCRIPT_READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_ACCUMULATED_CONTEXT_BYTES: usize = 32 * 1024;
+const MAX_CODEX_DISCOVERY_DIRS: usize = 256;
+const MAX_CODEX_DISCOVERY_ENTRIES: usize = 2_000;
+const MAX_CODEX_DISCOVERY_DEPTH: usize = 6;
+const MAX_CODEX_HEADER_PROBES: usize = 64;
+const MAX_CODEX_HEADER_BYTES: u64 = 128 * 1024;
+const MAX_CODEX_DISCOVERY_BYTES: u64 = 2 * 1024 * 1024;
 const CONTEXT_MESSAGES: usize = 8;
 const CONTEXT_MESSAGE_CHARS: usize = 400;
 const CONTEXT_TYPED_CHARS: usize = 2_000;
@@ -896,30 +902,7 @@ fn read_confined_file_head(
 
 fn open_confined_no_symlinks_file(root: &Path, rel: &Path, protected: &Protected) -> Option<File> {
     let confined = confine::ConfinedRoot::open(root)?;
-    let mut dir = confined.open_root_dir()?;
-    let mut comps = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(name) => comps.push(name.to_str()?),
-            Component::CurDir => continue,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    let (file_name, parent_dirs) = comps.split_last()?;
-    for sub in parent_dirs {
-        dir = dir.open_child_dir_no_symlinks(sub)?;
-    }
-    let opened = match dir.open_child_file_no_symlinks_checked(file_name) {
-        confine::ConfinedOpen::Opened(f) => f,
-        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => return None,
-    };
-    if !opened.file.metadata().ok()?.is_file() {
-        return None;
-    }
-    if protected.refuses_file(&opened.file).unwrap_or(true) {
-        return None;
-    }
-    Some(opened.file)
+    open_confined_no_symlinks_file_from_root(&confined, rel, protected)
 }
 
 fn read_project_voice_docs(
@@ -1010,7 +993,206 @@ fn open_claude_transcript(
     open_confined_no_symlinks_file(claude_home, &rel, protected)
 }
 
-fn open_codex_transcript(
+fn open_confined_no_symlinks_dir(
+    confined: &Arc<confine::ConfinedRoot>,
+    rel: &Path,
+) -> Option<confine::OpenedDir> {
+    let mut dir = confined.open_root_dir()?;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(name) => dir = dir.open_child_dir_no_symlinks(name.to_str()?)?,
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(dir)
+}
+
+fn open_confined_no_symlinks_file_from_root(
+    confined: &Arc<confine::ConfinedRoot>,
+    rel: &Path,
+    protected: &Protected,
+) -> Option<File> {
+    let mut comps = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(name) => comps.push(name.to_str()?),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let (file_name, parent_dirs) = comps.split_last()?;
+    let mut dir = confined.open_root_dir()?;
+    for sub in parent_dirs {
+        dir = dir.open_child_dir_no_symlinks(sub)?;
+    }
+    let opened = match dir.open_child_file_no_symlinks_checked(file_name) {
+        confine::ConfinedOpen::Opened(f) => f,
+        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => return None,
+    };
+    if !opened.file.metadata().ok()?.is_file() {
+        return None;
+    }
+    if protected.refuses_file(&opened.file).unwrap_or(true) {
+        return None;
+    }
+    Some(opened.file)
+}
+
+fn codex_resolved_dir(p: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in Path::new(p).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn codex_same_dir(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let norm = |s: &str| {
+            let p = codex_resolved_dir(s);
+            let raw = p.to_string_lossy();
+            let stripped = raw
+                .strip_prefix(r"\\?\UNC\")
+                .map(|r| format!(r"\\{r}"))
+                .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+                .unwrap_or_else(|| raw.into_owned());
+            stripped.replace('/', r"\").trim_end_matches('\\').to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        codex_resolved_dir(a) == codex_resolved_dir(b)
+    }
+}
+
+struct CodexSessionMeta {
+    id: Option<String>,
+    cwd: Option<String>,
+}
+
+enum HeaderProbe {
+    Found(CodexSessionMeta),
+    NoMatch,
+    Exhausted,
+}
+
+fn read_codex_session_meta_from_handle(
+    file: &mut File,
+    max_header_bytes: u64,
+    remaining_discovery_bytes: &mut u64,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> HeaderProbe {
+    const MAX_HEADER_LINES: usize = 8;
+    if cancel.load(Ordering::Relaxed)
+        || Instant::now() >= deadline
+        || *remaining_discovery_bytes == 0
+    {
+        return HeaderProbe::Exhausted;
+    }
+    if max_header_bytes == 0 || file.seek(SeekFrom::Start(0)).is_err() {
+        return HeaderProbe::NoMatch;
+    }
+    let file_limit = max_header_bytes.min(*remaining_discovery_bytes);
+    let mut read_this_file: u64 = 0;
+    let mut lines_checked: usize = 0;
+    let mut chunk = [0u8; TRANSCRIPT_READ_CHUNK_BYTES];
+    let mut line_buf = Vec::<u8>::with_capacity((file_limit as usize).min(4096));
+
+    loop {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return HeaderProbe::Exhausted;
+        }
+        let rem_file = file_limit.saturating_sub(read_this_file);
+        if rem_file == 0 {
+            return if *remaining_discovery_bytes == 0 {
+                HeaderProbe::Exhausted
+            } else {
+                HeaderProbe::NoMatch
+            };
+        }
+        let want = (chunk.len() as u64).min(rem_file) as usize;
+        let n = match file.read(&mut chunk[..want]) {
+            Ok(0) => return HeaderProbe::NoMatch,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return HeaderProbe::NoMatch,
+        };
+        read_this_file = read_this_file.saturating_add(n as u64);
+        *remaining_discovery_bytes = remaining_discovery_bytes.saturating_sub(n as u64);
+
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return HeaderProbe::Exhausted;
+            }
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let part = &slice[..nl];
+                slice = &slice[nl + 1..];
+                if !append_bounded(&mut line_buf, part, file_limit as usize) {
+                    return if *remaining_discovery_bytes == 0 {
+                        HeaderProbe::Exhausted
+                    } else {
+                        HeaderProbe::NoMatch
+                    };
+                }
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+                lines_checked += 1;
+                if contains_bytes(&line_buf, b"\"session_meta\"") {
+                    if let Ok(rec) = serde_json::from_slice::<Value>(&line_buf) {
+                        if rec["type"] == "session_meta" {
+                            let id = rec["payload"]["id"].as_str().map(str::to_owned);
+                            let cwd = rec["payload"]["cwd"].as_str().map(str::to_owned);
+                            return HeaderProbe::Found(CodexSessionMeta { id, cwd });
+                        }
+                    }
+                }
+                line_buf.clear();
+                if lines_checked >= MAX_HEADER_LINES {
+                    return HeaderProbe::NoMatch;
+                }
+            } else {
+                if !append_bounded(&mut line_buf, slice, file_limit as usize) {
+                    return if *remaining_discovery_bytes == 0 {
+                        HeaderProbe::Exhausted
+                    } else {
+                        HeaderProbe::NoMatch
+                    };
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodexDiscoveryStats {
+    #[cfg(test)]
+    dirs_visited: usize,
+    #[cfg(test)]
+    entries_seen: usize,
+    #[cfg(test)]
+    header_probes: usize,
+    #[cfg(test)]
+    header_bytes_read: u64,
+    #[cfg(test)]
+    exhausted: bool,
+}
+
+fn open_codex_transcript_with_hooks(
     home: &Path,
     default_root: Option<PathBuf>,
     project_path: &str,
@@ -1018,26 +1200,240 @@ fn open_codex_transcript(
     protected: &Protected,
     deadline: Instant,
     cancel: &AtomicBool,
-) -> Option<File> {
-    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        return None;
+    bounds: TranscriptBounds,
+    on_before_open: &mut dyn FnMut(&Path),
+    on_after_verify: &mut dyn FnMut(&Path),
+) -> (Option<File>, CodexDiscoveryStats) {
+    let mut stats = CodexDiscoveryStats::default();
+    let mark_exhausted = |_stats: &mut CodexDiscoveryStats| {
+        #[cfg(test)]
+        {
+            _stats.exhausted = true;
+        }
+    };
+    if uuid::Uuid::parse_str(session_id).is_err() {
+        return (None, stats);
     }
-    let path = crate::tab_tools::codex_turns::owned_rollout(
-        home,
-        default_root.clone(),
-        project_path,
-        session_id,
-    )?;
-    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        return None;
+    if cancel.load(Ordering::Relaxed)
+        || Instant::now() >= deadline
+        || bounds.max_discovery_dirs == 0
+        || bounds.max_discovery_entries == 0
+        || bounds.max_header_probes == 0
+        || bounds.max_discovery_bytes == 0
+    {
+        mark_exhausted(&mut stats);
+        return (None, stats);
     }
-    let roots = crate::tab_tools::codex_turns::sessions_roots(home, default_root);
-    for root in roots {
-        if let Ok(rel) = path.strip_prefix(&root) {
-            return open_confined_no_symlinks_file(&root, rel, protected);
+
+    let canonical_project = confine::ConfinedRoot::open(Path::new(project_path))
+        .map(|r| r.canonical.to_string_lossy().into_owned());
+    let matches_project = |cwd: &str| {
+        codex_same_dir(cwd, project_path)
+            || canonical_project
+                .as_deref()
+                .is_some_and(|c| codex_same_dir(cwd, c))
+    };
+
+    let raw_roots = crate::tab_tools::codex_turns::sessions_roots(home, default_root);
+    let mut roots: Vec<(PathBuf, Arc<confine::ConfinedRoot>)> = Vec::new();
+    for raw in raw_roots {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            mark_exhausted(&mut stats);
+            return (None, stats);
+        }
+        if let Some(confined) = confine::ConfinedRoot::open(&raw) {
+            roots.push((raw, confined));
         }
     }
-    None
+    if roots.is_empty() {
+        return (None, stats);
+    }
+
+    let named_suffix = format!("-{session_id}.jsonl");
+    let mut dirs_visited: usize = 0;
+    let mut entries_seen: usize = 0;
+    let mut probes_used: usize = 0;
+    let mut remaining_discovery_bytes = bounds.max_discovery_bytes;
+    let mut fallback_candidates: Vec<(usize, PathBuf)> = Vec::new();
+
+    for (root_idx, (raw_root, confined)) in roots.iter().enumerate() {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::new(), 0)];
+        while let Some((rel_dir, depth)) = stack.pop() {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                mark_exhausted(&mut stats);
+                return (None, stats);
+            }
+            if dirs_visited >= bounds.max_discovery_dirs {
+                mark_exhausted(&mut stats);
+                return (None, stats);
+            }
+            let Some(dir) = open_confined_no_symlinks_dir(confined, &rel_dir) else {
+                continue;
+            };
+            dirs_visited += 1;
+            #[cfg(test)]
+            {
+                stats.dirs_visited = dirs_visited;
+            }
+            let remaining_entries = bounds.max_discovery_entries.saturating_sub(entries_seen);
+            let Some((mut entries, truncated)) = dir.read_entries_bounded(remaining_entries) else {
+                continue;
+            };
+            entries_seen = entries_seen.saturating_add(entries.len());
+            #[cfg(test)]
+            {
+                stats.entries_seen = entries_seen;
+            }
+            if truncated {
+                mark_exhausted(&mut stats);
+                return (None, stats);
+            }
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+            // Push subdirectories in ascending order so LIFO stack visits newest YYYY/MM/DD first.
+            if depth < bounds.max_discovery_depth {
+                for entry in &entries {
+                    if entry.kind == confine::EntryKind::Dir {
+                        stack.push((rel_dir.join(&entry.name), depth + 1));
+                    }
+                }
+            }
+
+            // Check newest rollout files first; named matches are validated immediately on a held handle.
+            for entry in entries.iter().rev() {
+                if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    mark_exhausted(&mut stats);
+                    return (None, stats);
+                }
+                if entry.kind != confine::EntryKind::File
+                    || !entry.name.starts_with("rollout-")
+                    || !entry.name.ends_with(".jsonl")
+                {
+                    continue;
+                }
+                let rel_file = rel_dir.join(&entry.name);
+                if entry.name.ends_with(&named_suffix) {
+                    if probes_used >= bounds.max_header_probes || remaining_discovery_bytes == 0 {
+                        mark_exhausted(&mut stats);
+                        return (None, stats);
+                    }
+                    let disk_path = raw_root.join(&rel_file);
+                    on_before_open(&disk_path);
+                    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        mark_exhausted(&mut stats);
+                        return (None, stats);
+                    }
+                    let mut file = match dir.open_child_file_no_symlinks_checked(&entry.name) {
+                        confine::ConfinedOpen::Opened(opened) => opened.file,
+                        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => continue,
+                    };
+                    if !file.metadata().ok().is_some_and(|m| m.is_file()) {
+                        continue;
+                    }
+                    if protected.refuses_file(&file).unwrap_or(true) {
+                        continue;
+                    }
+                    probes_used += 1;
+                    #[cfg(test)]
+                    {
+                        stats.header_probes = probes_used;
+                    }
+                    let before_rem = remaining_discovery_bytes;
+                    let probe = read_codex_session_meta_from_handle(
+                        &mut file,
+                        bounds.max_header_bytes,
+                        &mut remaining_discovery_bytes,
+                        deadline,
+                        cancel,
+                    );
+                    #[cfg(test)]
+                    {
+                        stats.header_bytes_read = stats
+                            .header_bytes_read
+                            .saturating_add(before_rem.saturating_sub(remaining_discovery_bytes));
+                    }
+                    let _ = before_rem;
+                    match probe {
+                        HeaderProbe::Found(meta) => {
+                            if meta.id.as_deref() == Some(session_id)
+                                && meta.cwd.as_deref().is_some_and(&matches_project)
+                            {
+                                on_after_verify(&disk_path);
+                                return (Some(file), stats);
+                            }
+                        }
+                        HeaderProbe::NoMatch => {}
+                        HeaderProbe::Exhausted => {
+                            mark_exhausted(&mut stats);
+                            return (None, stats);
+                        }
+                    }
+                } else {
+                    fallback_candidates.push((root_idx, rel_file));
+                }
+            }
+        }
+    }
+
+    // Fallback for misnamed rollouts whose `session_meta.id` matches `session_id`, strictly bounded.
+    for (root_idx, rel_file) in fallback_candidates {
+        if cancel.load(Ordering::Relaxed)
+            || Instant::now() >= deadline
+            || probes_used >= bounds.max_header_probes
+            || remaining_discovery_bytes == 0
+        {
+            mark_exhausted(&mut stats);
+            return (None, stats);
+        }
+        let (raw_root, confined) = &roots[root_idx];
+        let disk_path = raw_root.join(&rel_file);
+        on_before_open(&disk_path);
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            mark_exhausted(&mut stats);
+            return (None, stats);
+        }
+        let Some(mut file) = open_confined_no_symlinks_file_from_root(confined, &rel_file, protected)
+        else {
+            continue;
+        };
+        probes_used += 1;
+        #[cfg(test)]
+        {
+            stats.header_probes = probes_used;
+        }
+        let before_rem = remaining_discovery_bytes;
+        let probe = read_codex_session_meta_from_handle(
+            &mut file,
+            bounds.max_header_bytes,
+            &mut remaining_discovery_bytes,
+            deadline,
+            cancel,
+        );
+        #[cfg(test)]
+        {
+            stats.header_bytes_read = stats
+                .header_bytes_read
+                .saturating_add(before_rem.saturating_sub(remaining_discovery_bytes));
+        }
+        let _ = before_rem;
+        match probe {
+            HeaderProbe::Found(meta) => {
+                if meta.id.as_deref() == Some(session_id)
+                    && meta.cwd.as_deref().is_some_and(&matches_project)
+                {
+                    on_after_verify(&disk_path);
+                    return (Some(file), stats);
+                }
+            }
+            HeaderProbe::NoMatch => {}
+            HeaderProbe::Exhausted => {
+                mark_exhausted(&mut stats);
+                return (None, stats);
+            }
+        }
+    }
+
+    (None, stats)
 }
 
 #[derive(Clone, Copy)]
@@ -1045,6 +1441,12 @@ struct TranscriptBounds {
     max_scan_bytes: u64,
     max_record_bytes: usize,
     max_records: usize,
+    max_discovery_dirs: usize,
+    max_discovery_entries: usize,
+    max_discovery_depth: usize,
+    max_header_probes: usize,
+    max_header_bytes: u64,
+    max_discovery_bytes: u64,
 }
 
 impl Default for TranscriptBounds {
@@ -1053,6 +1455,12 @@ impl Default for TranscriptBounds {
             max_scan_bytes: MAX_TRANSCRIPT_SCAN_BYTES,
             max_record_bytes: MAX_TRANSCRIPT_RECORD_BYTES,
             max_records: MAX_TRANSCRIPT_RECORDS,
+            max_discovery_dirs: MAX_CODEX_DISCOVERY_DIRS,
+            max_discovery_entries: MAX_CODEX_DISCOVERY_ENTRIES,
+            max_discovery_depth: MAX_CODEX_DISCOVERY_DEPTH,
+            max_header_probes: MAX_CODEX_HEADER_PROBES,
+            max_header_bytes: MAX_CODEX_HEADER_BYTES,
+            max_discovery_bytes: MAX_CODEX_DISCOVERY_BYTES,
         }
     }
 }
@@ -1684,6 +2092,62 @@ fn read_bounded_transcript_messages(
     }
 }
 
+fn read_recent_messages_with_hooks(
+    home: &Path,
+    claude_home: Option<&Path>,
+    codex_default_root: Option<PathBuf>,
+    project_path: &str,
+    session_id: &str,
+    provider_id: &str,
+    protected: &Protected,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    bounds: TranscriptBounds,
+    on_before_open: &mut dyn FnMut(&Path),
+    on_after_verify: &mut dyn FnMut(&Path),
+) -> (Vec<String>, CodexDiscoveryStats) {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        let mut stats = CodexDiscoveryStats::default();
+        #[cfg(test)]
+        {
+            stats.exhausted = true;
+        }
+        return (vec![], stats);
+    }
+    let (mut file, stats) = if provider_id == "claude" {
+        let Some(ch) = claude_home else {
+            return (vec![], CodexDiscoveryStats::default());
+        };
+        let Some(f) = open_claude_transcript(project_path, ch, session_id, protected) else {
+            return (vec![], CodexDiscoveryStats::default());
+        };
+        (f, CodexDiscoveryStats::default())
+    } else if provider_id == "codex" {
+        let (file_opt, stats) = open_codex_transcript_with_hooks(
+            home,
+            codex_default_root,
+            project_path,
+            session_id,
+            protected,
+            deadline,
+            cancel,
+            bounds,
+            on_before_open,
+            on_after_verify,
+        );
+        let Some(f) = file_opt else {
+            return (vec![], stats);
+        };
+        (f, stats)
+    } else {
+        return (vec![], CodexDiscoveryStats::default());
+    };
+
+    let msgs =
+        read_bounded_transcript_messages(&mut file, provider_id, bounds, deadline, cancel).messages;
+    (msgs, stats)
+}
+
 fn read_recent_messages_sync(
     home: &Path,
     claude_home: Option<&Path>,
@@ -1696,35 +2160,21 @@ fn read_recent_messages_sync(
     cancel: &AtomicBool,
     bounds: TranscriptBounds,
 ) -> Vec<String> {
-    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        return vec![];
-    }
-    let mut file = if provider_id == "claude" {
-        let Some(ch) = claude_home else {
-            return vec![];
-        };
-        let Some(f) = open_claude_transcript(project_path, ch, session_id, protected) else {
-            return vec![];
-        };
-        f
-    } else if provider_id == "codex" {
-        let Some(f) = open_codex_transcript(
-            home,
-            codex_default_root,
-            project_path,
-            session_id,
-            protected,
-            deadline,
-            cancel,
-        ) else {
-            return vec![];
-        };
-        f
-    } else {
-        return vec![];
-    };
-
-    read_bounded_transcript_messages(&mut file, provider_id, bounds, deadline, cancel).messages
+    read_recent_messages_with_hooks(
+        home,
+        claude_home,
+        codex_default_root,
+        project_path,
+        session_id,
+        provider_id,
+        protected,
+        deadline,
+        cancel,
+        bounds,
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .0
 }
 
 async fn session_recent_messages(
@@ -3063,7 +3513,10 @@ mod tests {
         let exhausted = read_bounded_transcript_messages(
             &mut mf2,
             "claude",
-            TranscriptBounds { max_scan_bytes: MAX_TRANSCRIPT_SCAN_BYTES, max_record_bytes: MAX_TRANSCRIPT_RECORD_BYTES, max_records: 3 },
+            TranscriptBounds {
+                max_records: 3,
+                ..TranscriptBounds::default()
+            },
             deadline,
             &cancel,
         );
@@ -3169,5 +3622,428 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(1), "FIFO transcript blocked for {:?}", started.elapsed());
         assert!(msgs.is_empty(), "FIFO transcript should be omitted");
+    }
+
+    fn write_codex_rollout(path: &Path, id: &str, cwd: &str, user_msg: &str, pad_bytes: usize) {
+        use std::io::Write;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = File::create(path).unwrap();
+        let pad = "p".repeat(pad_bytes);
+        writeln!(
+            f,
+            "{}",
+            json!({ "type": "session_meta", "payload": { "id": id, "cwd": cwd, "pad": pad } })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({ "type": "event_msg", "payload": { "type": "user_message", "message": user_msg } })
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn codex_voice_discovery_validates_same_handle_and_rejects_replaced_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        let other_proj = tmp.path().join("other-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&other_proj).unwrap();
+
+        let sessions = tmp.path().join("codex-sessions");
+        let target_id = "66666666-6666-4666-8666-666666666666";
+        let other_id = "77777777-7777-4777-8777-777777777777";
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // 1. Named rollout replaced on disk with another chat's rollout in the SAME project -> rejected via production entry.
+        let named = sessions
+            .join("2026/12/01")
+            .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        write_codex_rollout(&named, other_id, &proj.to_string_lossy(), "OTHER_CHAT_SECRET", 0);
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "mismatched session_meta.id leaked: {msgs:?}");
+
+        // 2. Named rollout with matching id but ANOTHER project's cwd -> rejected via production entry.
+        write_codex_rollout(&named, target_id, &other_proj.to_string_lossy(), "OTHER_PROJECT_SECRET", 0);
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "mismatched session_meta.cwd leaked: {msgs:?}");
+
+        // 3. Misnamed rollout (filename carries another UUID, session_meta.id/cwd match) -> discovered & validated.
+        std::fs::remove_file(&named).unwrap();
+        let misnamed = sessions
+            .join("2026/12/01")
+            .join(format!("rollout-2026-12-01T10-00-00-{other_id}.jsonl"));
+        write_codex_rollout(&misnamed, target_id, &proj.to_string_lossy(), "Misnamed match works", 0);
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert_eq!(msgs, vec!["User: Misnamed match works"]);
+        std::fs::remove_file(&misnamed).unwrap();
+
+        // 4. Mid-flight swap BEFORE open: candidate replaced with another chat's regular rollout between discovery and open.
+        write_codex_rollout(&named, target_id, &proj.to_string_lossy(), "Original before swap", 0);
+        let replacement = tmp.path().join("replacement-other-chat.jsonl");
+        write_codex_rollout(&replacement, other_id, &proj.to_string_lossy(), "STOLEN_BEFORE_OPEN", 0);
+        let mut swapped = false;
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+            &mut |candidate| {
+                if !swapped && candidate == named {
+                    swapped = true;
+                    #[cfg(windows)]
+                    let _ = std::fs::remove_file(candidate);
+                    std::fs::rename(&replacement, candidate).unwrap();
+                }
+            },
+            &mut |_| {},
+        );
+        assert!(swapped, "hook should have fired for discovered candidate");
+        assert_eq!(stats.header_probes, 1);
+        assert!(msgs.is_empty(), "replaced candidate before open leaked: {msgs:?}");
+
+        // 5. Mid-flight swap AFTER header verify, BEFORE tail read (POSIX rename over open fd):
+        //    tail MUST still read the SAME held File handle.
+        #[cfg(unix)]
+        {
+            write_codex_rollout(&named, target_id, &proj.to_string_lossy(), "Original target message", 0);
+            let replacement2 = tmp.path().join("replacement-after-verify.jsonl");
+            write_codex_rollout(&replacement2, other_id, &proj.to_string_lossy(), "STOLEN_AFTER_OPEN", 0);
+            let mut swapped_after = false;
+            let (msgs, _) = read_recent_messages_with_hooks(
+                &data,
+                None,
+                Some(sessions.clone()),
+                &proj.to_string_lossy(),
+                target_id,
+                "codex",
+                &protected,
+                deadline,
+                &cancel,
+                TranscriptBounds::default(),
+                &mut |_| {},
+                &mut |verified_path| {
+                    if !swapped_after && verified_path == named {
+                        swapped_after = true;
+                        std::fs::rename(&replacement2, verified_path).unwrap();
+                    }
+                },
+            );
+            assert!(swapped_after, "after-verify hook should have fired");
+            assert_eq!(msgs, vec!["User: Original target message"]);
+            assert!(!msgs.iter().any(|m| m.contains("STOLEN_AFTER_OPEN")));
+        }
+
+        // 6. Hard-linked protected file at named rollout path is rejected.
+        std::fs::remove_file(&named).unwrap();
+        std::fs::hard_link(data.join("ppm-rs.db"), &named).unwrap();
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "protected codex rollout should be rejected");
+    }
+
+    #[test]
+    fn codex_voice_discovery_enforces_budgets_and_cancellation_through_production_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let target_id = "88888888-8888-4888-8888-888888888888";
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // 1. Default production header probe budget (MAX_CODEX_HEADER_PROBES = 64):
+        //    70 misnamed rollouts with the matching one oldest -> stops at 64 probes and skips context via production entry.
+        let sessions_probes = tmp.path().join("codex-probes");
+        let oldest = sessions_probes
+            .join("2026/12/01")
+            .join("rollout-2026-12-01T00-00-00-00000000-0000-4000-8000-000000000000.jsonl");
+        write_codex_rollout(&oldest, target_id, &proj.to_string_lossy(), "Should not be reached", 0);
+        for i in 1..=70u32 {
+            let p = sessions_probes
+                .join("2026/12/01")
+                .join(format!("rollout-2026-12-01T10-00-{i:02}-00000000-0000-4000-8000-{i:012}.jsonl"));
+            write_codex_rollout(&p, &format!("00000000-0000-4000-8000-{i:012}"), &proj.to_string_lossy(), "noise", 0);
+        }
+        let prod_msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions_probes.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(prod_msgs.is_empty(), "production probe cap should skip context: {prod_msgs:?}");
+
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_probes.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty());
+        assert!(stats.exhausted);
+        assert_eq!(stats.header_probes, MAX_CODEX_HEADER_PROBES);
+
+        // 2. Flat-dir entry budget exhaustion (`read_entries_bounded` truncates before loading all entries).
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_probes.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_entries: 10,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert!(stats.entries_seen <= 10, "entries_seen={}", stats.entries_seen);
+        assert_eq!(stats.header_probes, 0);
+
+        // 3. Directory-count budget exhaustion across date subdirs.
+        let sessions_dirs = tmp.path().join("codex-dirs");
+        for day in 1..=8u32 {
+            let p = sessions_dirs
+                .join(format!("2026/12/{day:02}"))
+                .join(format!("rollout-2026-12-{day:02}T10-00-00-00000000-0000-4000-8000-{day:012}.jsonl"));
+            let id = if day == 1 { target_id.to_owned() } else { format!("00000000-0000-4000-8000-{day:012}") };
+            write_codex_rollout(&p, &id, &proj.to_string_lossy(), "dir test", 0);
+        }
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_dirs),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_dirs: 4,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert!(stats.dirs_visited <= 4, "dirs_visited={}", stats.dirs_visited);
+
+        // 4. Total discovery header-bytes budget exhaustion.
+        let sessions_bytes = tmp.path().join("codex-bytes");
+        let oldest_b = sessions_bytes
+            .join("2026/12/01")
+            .join("rollout-2026-12-01T00-00-00-00000000-0000-4000-8000-000000000000.jsonl");
+        write_codex_rollout(&oldest_b, target_id, &proj.to_string_lossy(), "Too far in bytes", 18 * 1024);
+        for i in 1..=5u32 {
+            let p = sessions_bytes
+                .join("2026/12/01")
+                .join(format!("rollout-2026-12-01T10-00-{i:02}-00000000-0000-4000-8000-{i:012}.jsonl"));
+            write_codex_rollout(&p, &format!("00000000-0000-4000-8000-{i:012}"), &proj.to_string_lossy(), "noise", 18 * 1024);
+        }
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_bytes),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_bytes: 32 * 1024,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert!(stats.header_bytes_read <= 32 * 1024, "header_bytes_read={}", stats.header_bytes_read);
+
+        // 5. Pre-expired deadline, pre-set cancel, and mid-discovery cancel halt immediately.
+        let expired_msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions_probes.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            Instant::now() - Duration::from_secs(1),
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(expired_msgs.is_empty());
+
+        let mid_cancel = AtomicBool::new(false);
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_probes),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &mid_cancel,
+            TranscriptBounds::default(),
+            &mut |_| {
+                mid_cancel.store(true, Ordering::Relaxed);
+            },
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert_eq!(stats.header_probes, 0, "mid-discovery cancel should prevent opening/probing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_voice_discovery_rejects_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let outside = tmp.path().join("outside");
+        let target_id = "99999999-9999-4999-8999-999999999999";
+        let outside_rollout = outside.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        write_codex_rollout(&outside_rollout, target_id, &proj.to_string_lossy(), "LEAKED_CODEX_SYMLINK", 0);
+
+        let sessions = tmp.path().join("codex-sessions");
+        let day_dir = sessions.join("2026/12/01");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Escaping file symlink
+        let linked_file = day_dir.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        symlink(&outside_rollout, &linked_file).unwrap();
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "escaping codex symlink leaked: {msgs:?}");
+
+        // Escaping directory symlink
+        std::fs::remove_dir_all(&day_dir).unwrap();
+        symlink(&outside, &day_dir).unwrap();
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "escaping codex dir symlink leaked: {msgs:?}");
+
+        // FIFO named as a Codex rollout
+        std::fs::remove_file(&day_dir).unwrap();
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let fifo_rollout = day_dir.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        let st = std::process::Command::new("mkfifo").arg(&fifo_rollout).status().unwrap();
+        assert!(st.success(), "mkfifo failed");
+        let started = Instant::now();
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "FIFO codex rollout blocked for {:?}", started.elapsed());
+        assert!(msgs.is_empty(), "FIFO codex rollout should be omitted");
     }
 }
