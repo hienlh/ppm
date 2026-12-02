@@ -226,16 +226,22 @@ pub(super) async fn answer(State(s): State<Server>, Path(id): Path<String>, body
         .answer
         .send(answer.clone())
         .map_err(|_| Failure(StatusCode::NOT_FOUND, GONE.into()))?;
-    crate::chat::remembered_approvals::record_answer(
-        &s,
-        "ppm:session_collab",
-        &removed.input,
-        &removed.project_path,
-        &removed.project,
-        answer != "deny",
-        remember,
-        "ws",
-    )
+    // The broker has the answer: remembering it is a task of its own, so a caller that goes away here cannot lose it;
+    // the reply still waits for it.
+    let (server, approved) = (s.clone(), answer != "deny");
+    let _ = tokio::spawn(async move {
+        crate::chat::remembered_approvals::record_answer(
+            &server,
+            "ppm:session_collab",
+            &removed.input,
+            &removed.project_path,
+            &removed.project,
+            approved,
+            remember,
+            "ws",
+        )
+        .await;
+    })
     .await;
     Ok(api::ok(json!({"answer":answer})))
 }

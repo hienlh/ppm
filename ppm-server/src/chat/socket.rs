@@ -902,39 +902,134 @@ const PERSIST_NUDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(2
 /// How long a decision's card write is retried before it is given up.
 const PERSIST_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// What follows the provider taking a decision (`Turn::finish_answered_provider_card`): the mirrored card's durable
-/// answer, then `finish` (the live card and its claim go), then the ack. The write is registered before it is tried
-/// (every claim meanwhile is busy, so no caller can mark the card stale or reach the provider again) and done by a
-/// task of its own, the write's only owner: this future awaiting it can be dropped and the write still completes. A
-/// write the database refuses does not undo the provider's decision: the live card goes as usual, and the writer keeps
-/// trying and acks whoever still waits once the card is stored.
+/// A person's answer to be remembered (`remembered_approvals::record_answer`), owned so the writer can carry it.
+pub(super) struct RememberAnswer {
+    tool: String,
+    input: Value,
+    project_path: String,
+    project_name: String,
+    approved: bool,
+    allow_remember: bool,
+    origin: String,
+}
+
+impl RememberAnswer {
+    fn new(tool: &str, input: &Value, project_path: &str, project_name: &str, approved: bool, allow_remember: bool, origin: &str) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            input: input.clone(),
+            project_path: project_path.to_owned(),
+            project_name: project_name.to_owned(),
+            approved,
+            allow_remember,
+            origin: origin.to_owned(),
+        }
+    }
+    async fn record(self, server: &Server) {
+        super::remembered_approvals::record_answer(
+            server,
+            &self.tool,
+            &self.input,
+            &self.project_path,
+            &self.project_name,
+            self.approved,
+            self.allow_remember,
+            &self.origin,
+        )
+        .await;
+    }
+}
+
+/// A decision the provider took, already handed to its writer (`accept_provider_answer`). Settling it only finishes
+/// the live card and acks: dropping it at any point loses nothing durable.
+#[must_use = "settle it, so the live card goes and the caller hears"]
+struct AcceptedAnswer {
+    id: String,
+    /// The writer's first try is in (stored or refused).
+    first: tokio::sync::oneshot::Receiver<()>,
+    /// The live card is finished; dropped unsent, the writer acks without waiting for it.
+    finished: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Hands a decision the provider just took to its one writer, with no await: call it as the very next statement after
+/// the provider write succeeds. The write is registered before it is tried (every claim meanwhile is busy, so no
+/// caller can mark the card stale or reach the provider again), and the spawned writer, which nothing a caller or the
+/// actor holds can cancel, remembers the answer (`remember`), stores the mirrored card and acks, in that order, whether
+/// or not anyone settles the returned `AcceptedAnswer`.
 #[allow(clippy::too_many_arguments)]
-async fn settle_provider_answer(
+fn accept_provider_answer(
     server: &Server,
     cards: &Arc<Mutex<Cards>>,
     session_ids: Vec<String>,
     id: &str,
     approved: bool,
     by: Option<String>,
+    remember: Option<RememberAnswer>,
     ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
-    finish: impl FnOnce(&str),
-) {
+) -> AcceptedAnswer {
     let writer = cards.lock().unwrap().hold_persist(id);
-    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(write_answered_card(server.clone(), cards.clone(), id.to_owned(), session_ids, approved, by, writer, ack, first_tx));
-    match first_rx.await {
-        // Stored at the first try: the live card goes, then the caller hears.
-        Ok(Ok(ack)) => {
-            finish(id);
-            let _ = send_ack(ack, ApprovalAck::Answered);
-        }
-        // Refused: the live card goes now, and the writer acks once it has stored the card.
-        Ok(Err(())) | Err(_) => finish(id),
+    let (first_tx, first) = tokio::sync::oneshot::channel();
+    let (finished, finished_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(write_answered_card(
+        server.clone(),
+        cards.clone(),
+        id.to_owned(),
+        session_ids,
+        approved,
+        by,
+        remember,
+        writer,
+        ack,
+        first_tx,
+        finished_rx,
+    ));
+    AcceptedAnswer { id: id.to_owned(), first, finished }
+}
+
+impl AcceptedAnswer {
+    /// What follows the handoff (`Turn::finish_handed_off`): once the writer's first try is in, `finish` (the live
+    /// card and its claim go), then the writer is told, and it acks once the card is stored. A write the database
+    /// refuses does not undo the provider's decision: the live card goes as usual. Dropped anywhere, the writer acks
+    /// regardless: the ack is never in the actor's hands.
+    async fn settle(self, finish: impl FnOnce(&str)) {
+        let _ = self.first.await;
+        finish(&self.id);
+        let _ = self.finished.send(());
     }
 }
 
-/// The one writer of a decision's mirrored card (`settle_provider_answer`): it writes until the card is stored or an
-/// hour has passed, trying again at once when a caller nudges it. `first` hears how the first try went, with the ack
+/// Test barrier on the decision writer's steps (before remembering, before each card write): a test that gates
+/// `id` releases the writer one step per permit. Nothing gated, nothing waits.
+#[cfg(test)]
+static WRITER_GATES: std::sync::Mutex<Option<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+fn gate_writer(id: &str) -> Arc<tokio::sync::Semaphore> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    WRITER_GATES.lock().unwrap().get_or_insert_with(Default::default).insert(id.to_owned(), gate.clone());
+    gate
+}
+async fn writer_step(id: &str) {
+    #[cfg(test)]
+    {
+        let gate = WRITER_GATES.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned());
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = id;
+}
+
+/// A turn's `AcceptedAnswer` with the live card's resolution (`Turn::hand_off_answer`).
+struct HandedOff {
+    accepted: AcceptedAnswer,
+    resolved: ResolvedCard,
+}
+
+/// The one writer of a decision's mirrored card (`accept_provider_answer`): it first remembers the answer, then writes
+/// the card until it is stored or an hour has passed, trying again at once when a caller nudges it. It owns the ack:
+/// sent once the card is stored and the actor has finished the live card (or gone away). `first` hears how the first try went, with the ack
 /// when it stored the card (the actor finishes the live card before acking); if nobody is there to hear it, or the first
 /// try was refused, this acks itself once the card is stored.
 #[allow(clippy::too_many_arguments)]
@@ -945,33 +1040,38 @@ async fn write_answered_card(
     session_ids: Vec<String>,
     approved: bool,
     by: Option<String>,
+    remember: Option<RememberAnswer>,
     writer: PersistWriter,
-    mut ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
-    first: tokio::sync::oneshot::Sender<Result<Option<tokio::sync::oneshot::Sender<ApprovalAck>>, ()>>,
+    ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+    first: tokio::sync::oneshot::Sender<()>,
+    finished: tokio::sync::oneshot::Receiver<()>,
 ) {
+    // Remembered before anything acks, as the reference does before it answers the caller.
+    writer_step(&id).await;
+    if let Some(remember) = remember {
+        remember.record(&server).await;
+    }
     let started = std::time::Instant::now();
     let mut wait = std::time::Duration::from_millis(50);
     let mut first = Some(first);
     loop {
+        writer_step(&id).await;
         match persist_answered_card(&server, &session_ids, &id, approved, by.as_deref()).await {
             Ok(()) => {
                 cards.lock().unwrap().end_persist(&id);
                 let _ = writer.written.send(true);
-                let ack = match first.take() {
-                    Some(tx) => match tx.send(Ok(ack.take())) {
-                        Ok(()) => None,
-                        Err(Ok(unheard)) => unheard,
-                        Err(Err(())) => None,
-                    },
-                    None => ack.take(),
-                };
+                if let Some(tx) = first.take() {
+                    let _ = tx.send(());
+                }
+                // The live card goes before the caller hears; an actor that went away cannot hold this up.
+                let _ = finished.await;
                 let _ = send_ack(ack, ApprovalAck::Answered);
                 return;
             }
             Err(e) => {
                 eprintln!("[approvals] the card write for {id} failed after the provider took the answer: {e}");
                 if let Some(tx) = first.take() {
-                    let _ = tx.send(Err(()));
+                    let _ = tx.send(());
                 }
             }
         }
@@ -2080,23 +2180,28 @@ impl Turn {
         }
         self.server.chats.restart_if_idle(&self.server,&self.project,&self.id);
     }
-    /// After the provider took the decision: writes the mirrored DB card's answer, then clears the in-memory card and its
-    /// `Dispatching` claim, then tells the caller. The actor is the one owner of that durable answer, whatever the caller
-    /// does meanwhile: while the write runs the claim still stands (a second caller is `Busy`), and once the claim is gone
-    /// the card is no longer open, so no caller can find the request gone while its card still waits.
-    async fn finish_answered_provider_card(
+    /// Call as the very next statement after the provider took the decision, with no await in between: hands the
+    /// decision, the answer to remember and the ack to the writer (`accept_provider_answer`), which nothing the actor
+    /// holds can cancel. The writer remembers the answer, then writes the mirrored DB card; `finish_handed_off` then
+    /// clears the in-memory card and its `Dispatching` claim, then tells the caller. While the write runs every claim
+    /// is busy, and once the live card is gone the DB card is no longer open, so no caller finds the request gone
+    /// while its card still waits.
+    fn hand_off_answer(
         &self,
         id: &str,
         approved: bool,
         by: Option<String>,
         answers: Option<Value>,
+        remember: Option<RememberAnswer>,
         ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
-    ) {
+    ) -> HandedOff {
         let resolved = ResolvedCard::answered(approved, by.clone(), answers);
-        settle_provider_answer(&self.server, &self.cards, self.session_ids(), id, approved, by, ack, |id| {
-            self.finish_provider_card(id, Some(resolved))
-        })
-        .await;
+        let accepted = accept_provider_answer(&self.server, &self.cards, self.session_ids(), id, approved, by, remember, ack);
+        HandedOff { accepted, resolved }
+    }
+    async fn finish_handed_off(&self, handed: HandedOff) {
+        let HandedOff { accepted, resolved } = handed;
+        accepted.settle(|id| self.finish_provider_card(id, Some(resolved))).await;
     }
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
@@ -2114,7 +2219,8 @@ impl Turn {
     ) -> Result<(), Option<tokio::sync::oneshot::Sender<ApprovalAck>>> {
         let Some(at)=self.held_cards.iter().position(|h|h==id) else{return Err(ack)};
         self.held_cards.remove(at);
-        self.finish_answered_provider_card(id, approved, by, None, ack).await;
+        let handed = self.hand_off_answer(id, approved, by, None, None, ack);
+        self.finish_handed_off(handed).await;
         Ok(())
     }
     fn approval(&self, mut event:Value, extension:bool) {
@@ -2731,6 +2837,7 @@ impl Turn {
                             };
                             match conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await {
                                 Ok(()) => {
+                                    // PROVIDER-ACCEPTED: the provider took the decision; no await before `hand_off_answer` (source-checked).
                                     if entry.hook && approved {
                                         if let Some(ref rule) = entry.rule {
                                             if v["_fromUserSocket"] == true && v["_recordRemember"] == true {
@@ -2752,25 +2859,20 @@ impl Turn {
                                         }
                                     }
                                     self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
-                                    if v["_recordRemember"] != false
+                                    let remember = (v["_recordRemember"] != false
                                         && !restricted
-                                        && entry.tool != "AskUserQuestion"
-                                    {
-                                        let origin = by.as_deref().unwrap_or("extension");
-                                        let allow_rem = v["_allowRemember"] == true;
-                                        super::remembered_approvals::record_answer(
-                                            &self.server,
+                                        && entry.tool != "AskUserQuestion")
+                                        .then(|| RememberAnswer::new(
                                             &entry.tool,
                                             &entry.input,
                                             &cwd_str,
                                             &self.project,
                                             approved,
-                                            allow_rem,
-                                            origin,
-                                        )
-                                        .await;
-                                    }
-                                    self.finish_answered_provider_card(id, approved, by.clone(), answers, ack).await;
+                                            v["_allowRemember"] == true,
+                                            by.as_deref().unwrap_or("extension"),
+                                        ));
+                                    let handed = self.hand_off_answer(id, approved, by.clone(), answers, remember, ack);
+                                    self.finish_handed_off(handed).await;
                                 }
                                 Err(e) => {
                                     pending.insert(id.to_owned(), entry);
@@ -3821,28 +3923,23 @@ impl Turn {
                                 let decision=match (entry.legacy,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
                                 match rpc.send(&json!({"id":entry.rpc_id,"result":{"decision":decision}})).await {
                                     Ok(()) => {
+                                        // PROVIDER-ACCEPTED: the provider took the decision; no await before `hand_off_answer` (source-checked).
                                         self.trace.lock().unwrap().approval(req_id,approved,cmd.get("data"));
                                         let by = cmd["_answerBy"].as_str().map(str::to_owned)
                                             .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
                                             .or_else(|| is_extension_turn.then(|| "extension".into()));
-                                        if cmd["_recordRemember"] != false
-                                            && !is_assistant
-                                        {
-                                            let origin = by.as_deref().unwrap_or("extension");
-                                            let allow_rem = cmd["_allowRemember"] == true;
-                                            super::remembered_approvals::record_answer(
-                                                &self.server,
+                                        let remember = (cmd["_recordRemember"] != false && !is_assistant)
+                                            .then(|| RememberAnswer::new(
                                                 &entry.tool,
                                                 &entry.input,
                                                 &cwd_str,
                                                 &self.project,
                                                 approved,
-                                                allow_rem,
-                                                origin,
-                                            )
-                                            .await;
-                                        }
-                                        self.finish_answered_provider_card(req_id, approved, by.clone(), None, ack).await;
+                                                cmd["_allowRemember"] == true,
+                                                by.as_deref().unwrap_or("extension"),
+                                            ));
+                                        let handed = self.hand_off_answer(req_id, approved, by.clone(), None, remember, ack);
+                                        self.finish_handed_off(handed).await;
                                     }
                                     Err(e) => {
                                         pending.insert(req_id.to_owned(), entry);
@@ -4897,28 +4994,24 @@ impl Turn {
                                 .await
                                 {
                                     Ok(AcpDispatch::Sent(entry, _dispatch)) => {
+                                        // PROVIDER-ACCEPTED: the provider took the decision; no await before `hand_off_answer` (source-checked).
                                         let by = v["_answerBy"].as_str().map(str::to_owned)
                                             .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
                                             .or_else(|| is_extension_turn.then(|| "extension".into()));
-                                        if v["_recordRemember"] != false
+                                        let remember = (v["_recordRemember"] != false
                                             && !is_assistant
-                                            && entry.tool != "AskUserQuestion"
-                                        {
-                                            let origin = by.as_deref().unwrap_or("extension");
-                                            let allow_rem = v["_allowRemember"] == true;
-                                            super::remembered_approvals::record_answer(
-                                                &self.server,
+                                            && entry.tool != "AskUserQuestion")
+                                            .then(|| RememberAnswer::new(
                                                 &entry.tool,
                                                 &entry.input,
                                                 &cwd_str,
                                                 &self.project,
                                                 approved,
-                                                allow_rem,
-                                                origin,
-                                            )
-                                            .await;
-                                        }
-                                        self.finish_answered_provider_card(req_id, approved, by.clone(), None, ack).await;
+                                                v["_allowRemember"] == true,
+                                                by.as_deref().unwrap_or("extension"),
+                                            ));
+                                        let handed = self.hand_off_answer(req_id, approved, by.clone(), None, remember, ack);
+                                        self.finish_handed_off(handed).await;
                                     }
                                     Ok(AcpDispatch::Cancelled) => {
                                         let _ = send_ack(ack, ApprovalAck::Failed);
@@ -6513,7 +6606,7 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 .respond(json!(102), crate::antigravity::acp::permission_outcome(&opts_actor, approved))
                 .await
                 .unwrap();
-            // Mirror `Turn::finish_answered_provider_card`: durable answer, then the claim, then the (closed) ack.
+            // Mirror `Turn::hand_off_answer` + `finish_handed_off`: durable answer, then the claim, then the (closed) ack.
             persist_answered_card(&srv_actor, &["sess-delay-mid".to_owned()], "req-delay-mid", approved, Some("assistant_card")).await.unwrap();
             {
                 let mut st = state_actor.lock().unwrap();
@@ -6969,7 +7062,7 @@ async fn http_card_answer_durable_success_is_owned_by_the_actor_after_provider_s
     ];
     /// One live chat waiting on `request_id`, whose actor answers the provider, then stops at `provider_done` /
     /// `go_persist`, writes the durable answer, stops at `persisted` / `go_finish`, clears the claim and acks, in the
-    /// order of `Turn::finish_answered_provider_card`. Answers whether the ack reached a caller, and the provider's output.
+    /// order of `Turn::hand_off_answer` + `finish_handed_off`. Answers whether the ack reached a caller, and the provider's output.
     struct Barriers {
         provider_done: Arc<Notify>,
         go_persist: Arc<Notify>,
@@ -7262,7 +7355,7 @@ async fn http_card_answer_survives_a_refused_card_write_after_provider_success()
             provider_done.notify_one();
             go.notified().await;
             let resolved = ResolvedCard::answered(approved, by.clone(), None);
-            settle_provider_answer(&srv, &cards_actor, vec![session_id.to_owned()], request_id, approved, by, ack, |id| {
+            accept_provider_answer(&srv, &cards_actor, vec![session_id.to_owned()], request_id, approved, by, None, ack).settle(|id| {
                 let mut st = state.lock().unwrap();
                 cards_actor.lock().unwrap().finish(&mut st, &chat_events, id, Some(resolved));
             })
@@ -7386,6 +7479,146 @@ async fn http_card_answer_survives_a_refused_card_write_after_provider_success()
         assert_eq!(b3["error"], "already_answered");
         assert_eq!(b3["data"]["card"]["answer"]["approved"], true, "the original decision, not the dropped retry's");
         one_allow(&output);
+    }
+}
+
+/// Hold 9: once the provider took a decision, the actor may go away at any await that follows and nothing durable is
+/// lost. The actor's arm is replayed from the provider write on (the same calls, in the same order) and dropped after
+/// 0, 1 or 2 polls, with the decision's writer held before remembering, before its first card write, or before a retry
+/// (the database refusing the first write): every time the answer is remembered, the card is stored with the provider's
+/// decision, the claim and the pending write are gone, and the caller hears `Answered`, never before the rule exists.
+#[cfg(test)]
+#[tokio::test]
+async fn a_decision_the_provider_took_survives_the_actor_dropped_at_every_await() {
+    use crate::assistant::card_store::tests::{fail_request_card_writes, refused_request_card_writes};
+    use std::future::Future;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let db = || crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db().execute(
+        "INSERT INTO settings(key, value) VALUES('remembered_approvals', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [json!({ "enabled": true }).to_string()],
+    )
+    .unwrap();
+    let rules = |project: &str| -> i64 {
+        db().query_row("SELECT COUNT(*) FROM approval_rules WHERE project_name = ?1", [project], |r| r.get(0)).unwrap()
+    };
+    async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    }
+
+    let mut case = 0;
+    for refused in [0u32, 1] {
+        for steps in 0..=2usize {
+            for polls in 0..=2usize {
+                case += 1;
+                let what = format!("refused {refused}, writer steps {steps}, actor polls {polls}");
+                let (sid, rid, project) = (format!("sess-h9-{case}"), format!("req-h9-{case}"), format!("proj-h9-{case}"));
+                let cid = format!("00000000-0000-4000-8000-{:012}", 9600 + case);
+                db().execute(
+                    "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                     VALUES(?1, 'approval', '/proj', ?2, 'Run command', 'Body', 'open', ?3, 100, 100)",
+                    rusqlite::params![cid, sid, json!({
+                        "projectName": "proj", "requestId": rid,
+                        "deciding": { "kind": "command", "title": "Bash", "facts": [], "text": "printf ok", "complete": true }
+                    }).to_string()],
+                )
+                .unwrap();
+                let chat_events = broadcast::channel(8).0;
+                let cards: Arc<Mutex<Cards>> = Default::default();
+                let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"waiting_approval","pendingApproval":null})));
+                let input = json!({"command":"printf ok"});
+                cards.lock().unwrap().offer(
+                    &mut state.lock().unwrap(),
+                    &chat_events,
+                    json!({"type":"approval_request","requestId":rid,"tool":"Bash","input":input}),
+                );
+                let claimed = cards.lock().unwrap().claim(&state.lock().unwrap(), &rid);
+                let ClaimOutcome::Claimed { token, .. } = claimed else { panic!("{what}: not claimed") };
+                if refused > 0 {
+                    fail_request_card_writes(&rid, refused);
+                }
+                let gate = gate_writer(&rid);
+                let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+
+                // The actor's arm: the claim is dispatched, the provider takes the decision, and the very next
+                // statement hands it off; what is left is the cancellable settling.
+                let dispatch = DispatchGuard::begin(&cards, &rid, token).unwrap();
+                // Answered on the Assistant's card, as `POST /api/assistant/cards/:id/answer` does.
+                let by = "assistant_card";
+                let remember = Some(RememberAnswer::new("Bash", &input, &format!("/tmp/{project}"), &project, true, true, by));
+                let accepted =
+                    accept_provider_answer(&server, &cards, vec![sid.clone()], &rid, true, Some(by.into()), remember, Some(ack_tx));
+                let (cards_f, state_f, events_f) = (cards.clone(), state.clone(), chat_events.clone());
+                let mut actor = Box::pin(async move {
+                    let _dispatch = dispatch;
+                    accepted
+                        .settle(|id| {
+                            let mut st = state_f.lock().unwrap();
+                            cards_f.lock().unwrap().finish(&mut st, &events_f, id, Some(ResolvedCard::answered(true, Some(by.into()), None)));
+                        })
+                        .await;
+                });
+
+                // Let the writer through `steps` barriers, and wait until it stands at the next one.
+                gate.add_permits(steps);
+                if steps >= 1 {
+                    eventually(&format!("{what}: remembered"), || rules(&project) == 1).await;
+                }
+                if steps >= 2 {
+                    eventually(&format!("{what}: first write tried"), || {
+                        refused_request_card_writes(&rid) >= refused && (refused > 0 || !cards.lock().unwrap().persist_waiting(&rid))
+                    })
+                    .await;
+                }
+                let mut finished = false;
+                for _ in 0..polls {
+                    finished = std::future::poll_fn(|cx| std::task::Poll::Ready(actor.as_mut().poll(cx).is_ready())).await;
+                    if finished {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                if steps < 2 {
+                    assert!(!finished, "{what}: the actor finished before the writer's first try");
+                }
+                drop(actor);
+
+                gate.add_permits(1000);
+                let heard = tokio::time::timeout(std::time::Duration::from_secs(5), &mut ack_rx).await;
+                assert!(matches!(heard, Ok(Ok(ApprovalAck::Answered))), "{what}: the caller hears {heard:?}");
+                assert_eq!(rules(&project), 1, "{what}: remembered before the caller hears");
+                eventually(&format!("{what}: the write ends"), || !cards.lock().unwrap().persist_waiting(&rid)).await;
+                let card = crate::assistant::card_store::read(&db(), &cid).unwrap().unwrap();
+                assert_eq!((card["status"].clone(), card["answer"]["approved"].clone()), (json!("answered"), json!(true)), "{what}");
+                assert_eq!(rules(&project), 1, "{what}: the answer is remembered");
+                assert_eq!(cards.lock().unwrap().claim_phase(&rid), None, "{what}: the dispatch is released");
+            }
+        }
+    }
+}
+
+/// Hold 9: between the provider taking a decision and `hand_off_answer` there is no await in any provider arm, so the
+/// actor cannot be dropped there. Each arm marks that point; this reads the source and checks the span.
+#[cfg(test)]
+#[test]
+fn nothing_awaits_between_a_provider_success_and_its_hand_off() {
+    let src = include_str!("socket.rs");
+    let marker = concat!("// PROVIDER", "-ACCEPTED:");
+    let sites: Vec<usize> = src.match_indices(marker).map(|(at, _)| at).collect();
+    assert_eq!(sites.len(), 3, "Claude, Codex and ACP each mark where the provider took the decision");
+    for at in sites {
+        let rest = &src[at..];
+        let end = rest.find("self.hand_off_answer(").expect("each marked arm hands the decision off");
+        let span = &rest[..end];
+        assert!(!span.contains(".await"), "an await between the provider's success and the hand-off:\n{span}");
     }
 }
 

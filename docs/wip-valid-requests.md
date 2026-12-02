@@ -81,6 +81,28 @@ Always acquire locks outermost-first: `Chats` map -> `Handle.state` -> (`Handle.
 - The audit found manual `release_dispatch` after an await at three dispatch sites: Claude, Codex and ACP. The held-card path had no release at all. Each of the four now holds a `DispatchGuard`, which gives the request back (`Dispatching(token) -> Open`, checked against the token) when it is dropped. The caller-side claims were already RAII (`ClaimGuard`).
 - Test (c) in `http_card_answer_survives_a_refused_card_write_after_provider_success`: a retry is dropped while it waits on a write it nudged and that write was refused. After the database recovers, the card has the original decision, the pending record is gone, a later answer gets `already_answered`, and the provider was written once.
 
+### Hold 9 (`f3bf6578`): nothing awaits between the provider's success and the hand-off
+
+- Rule: the statement after a successful provider write hands everything to the writer task, with no await in between. That covers the decision, the answer to remember, the card write and the ack. `Turn::hand_off_answer` is synchronous and calls `accept_provider_answer`, which registers the write (`hold_persist`) and spawns `write_answered_card`. The actor keeps an `AcceptedAnswer` whose `settle` only finishes the live card. Dropping it at any point loses nothing.
+- The writer remembers the answer first (`RememberAnswer`, `remembered_approvals::record_answer`), then writes the card, and only then acks. It owns the ack. It waits for the actor's `finished` signal (or its drop), so the live card still goes before the caller hears. Before this change the first try handed the ack to the actor, so an actor dropped after the first try was in, but before it read the result, dropped the ack.
+- Each provider arm marks its success point with `// PROVIDER-ACCEPTED:`. `nothing_awaits_between_a_provider_success_and_its_hand_off` reads `socket.rs` and fails if any `.await` appears between a marker and `self.hand_off_answer(`.
+- `a_decision_the_provider_took_survives_the_actor_dropped_at_every_await` replays the arm from the provider write on. It drops the actor after 0, 1 or 2 polls. The writer is held at a test barrier (`gate_writer`) before remembering, before its first write, or before a retry, with the database refusing the first write or not: 18 cases. In every case:
+  - the rule exists;
+  - the card is answered with the provider's decision;
+  - the claim and the pending write are gone;
+  - the caller hears `Answered`, and the rule already exists at that moment.
+
+Await audit, from each provider write to the hand-off:
+
+| Path | Provider write | Awaits after success, before the hand-off | Now |
+|---|---|---|---|
+| Claude (`control_response`) | `conn.send(…).await` | `remembered_approvals::record_answer(…).await` (`api::db`) | moved into the writer; the remaining steps are sync (the `allow_for_chat`/`allow_for_project` rule, the `emit`, the `trace`) |
+| Codex (`approval_response`) | `rpc.send(…).await` | `record_answer(…).await` | moved into the writer; the remaining step (the `trace`) is sync |
+| ACP / agy (`approval_response`) | `rpc.respond(…).await` inside `dispatch_acp_permission_response`, which returns `Sent` with no further await | `record_answer(…).await` | moved into the writer |
+| Held card (Claude and agy loops) | none (the CLI that asked is gone) | none: `answer_held_card` removes the id and hands off synchronously | unchanged |
+| After the hand-off, in the actor | – | `AcceptedAnswer::settle` → `first.await` | cancel-safe: the writer owns remember, the write and the ack |
+| `collab/approvals.rs` `answer` (session-collab card, not a provider) | `removed.answer.send(…)` (sync) | `record_answer(…).await` in the HTTP handler | spawned, and the reply awaits the task's handle, so a dropped caller no longer loses the rule |
+
 ### The hold as raised
 
 **Reviewer A's exact hold:**
