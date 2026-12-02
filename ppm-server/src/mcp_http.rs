@@ -78,3 +78,58 @@ pub(crate) async fn message(req: Request) -> Result<Value, Response> {
     }
     Ok(msg)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn req_with(method: Method, headers: &[(&str, &str)], body: impl Into<Body>) -> Request {
+        let mut builder = Request::builder().method(method).uri("/api/specs-mcp");
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        builder.body(body.into()).unwrap()
+    }
+
+    #[test]
+    fn bearer_matches_ts_regex_and_origin_rules() {
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "Bearer tok123")], "")).unwrap(), Some("tok123"));
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "bearer tok123")], "")).unwrap(), Some("tok123"));
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "Bearer   tok123")], "")).unwrap(), Some("tok123"));
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "Bearer\ttok123")], "")).unwrap(), Some("tok123"));
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "Bearer")], "")).unwrap(), None);
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "Bearer   ")], "")).unwrap(), None);
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "Bearer a b")], "")).unwrap(), None);
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "Bearer  two  words")], "")).unwrap(), None);
+        assert_eq!(bearer(&req_with(Method::POST, &[("authorization", "Basic abc")], "")).unwrap(), None);
+        assert_eq!(bearer(&req_with(Method::POST, &[], "")).unwrap(), None);
+        assert_eq!(
+            bearer(&req_with(Method::POST, &[("origin", ""), ("authorization", "Bearer tok123")], "")).unwrap(),
+            Some("tok123")
+        );
+        let browser = bearer(&req_with(Method::POST, &[("origin", "http://localhost:5173"), ("authorization", "Bearer tok123")], "")).unwrap_err();
+        assert_eq!(browser.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn message_handles_methods_notifications_and_errors() {
+        let del = message(req_with(Method::DELETE, &[], "")).await.unwrap_err();
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+        for m in [Method::GET, Method::HEAD, Method::PUT, Method::PATCH] {
+            let res = message(req_with(m.clone(), &[], "")).await.unwrap_err();
+            assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{m}");
+            assert_eq!(res.headers().get("allow").unwrap(), "POST, DELETE");
+        }
+        let notif = message(req_with(Method::POST, &[], r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)).await.unwrap_err();
+        assert_eq!(notif.status(), StatusCode::ACCEPTED);
+        let bad_json = message(req_with(Method::POST, &[], "{")).await.unwrap_err();
+        assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+        let bad_rpc = message(req_with(Method::POST, &[], r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#)).await.unwrap_err();
+        assert_eq!(bad_rpc.status(), StatusCode::BAD_REQUEST);
+        let huge = message(req_with(Method::POST, &[], "x".repeat(65537))).await.unwrap_err();
+        assert_eq!(huge.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let ok = message(req_with(Method::POST, &[], r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)).await.unwrap();
+        assert_eq!(ok["method"], "ping");
+    }
+}

@@ -126,6 +126,11 @@ fn reserve(parent: &File, base: &str) -> Result<(String, File), Failure> {
 fn field<'a>(b: &'a Value, k: &str) -> &'a str {
     b[k].as_str().unwrap_or("").trim()
 }
+async fn ensure_project(s: &Server, name: &str) -> Result<(), Failure> {
+    let project = name.to_owned();
+    api::db(s.clone(), move |db| api::project_path(db, &project).map(|_| ())).await
+}
+
 async fn create(
     State(s): State<Server>,
     Path(name): Path<String>,
@@ -133,11 +138,11 @@ async fn create(
 ) -> Result<(StatusCode, Json<Value>), Failure> {
     let b: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let title: String = field(&b, "title").chars().take(120).collect();
-    if title.is_empty() {
-        return Err(api::bad("A spec needs a title"));
-    }
     let view = api::db(s.clone(), move |db| {
         let path = api::project_path(db, &name)?;
+        if title.is_empty() {
+            return Err(api::bad("A spec needs a title"));
+        }
         create_in_project(db, &s, &name, &path, &b, &title)
     })
     .await?;
@@ -149,6 +154,7 @@ async fn request_changes(
     Path((name, slug, phase)): Path<(String, String, String)>,
     raw: Bytes,
 ) -> api::Reply {
+    ensure_project(&s, &name).await?;
     if !matches!(phase.as_str(), "requirements" | "design" | "tasks" | "drawing") {
         return Err(api::bad("Unknown phase"));
     }
@@ -189,6 +195,7 @@ async fn checks(
     Path((name, slug)): Path<(String, String)>,
     raw: Bytes,
 ) -> api::Reply {
+    ensure_project(&s, &name).await?;
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let checks = match body["checks"].as_str() {
         Some("standard") => "standard",
@@ -212,11 +219,11 @@ async fn attach(
 ) -> api::Reply {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let session: String = field(&body, "sessionId").chars().take(200).collect();
-    if session.is_empty() {
-        return Err(api::bad("sessionId is required"));
-    }
     let result = api::db(s.clone(), move |db| {
         let path = api::project_path(db, &name)?;
+        if session.is_empty() {
+            return Err(api::bad("sessionId is required"));
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut input = read::load(&s, &name, &path, &slug)?;
         let state_dir = state_dir(&s, &path);

@@ -195,6 +195,7 @@ pub(super) async fn task_route(
     State(s): State<Server>,
     Path((name, slug, id, kind)): Path<(String, String, String, String)>,
 ) -> api::Reply {
+    ensure_project(&s, &name).await?;
     if !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(api::bad("Unknown task"));
     }

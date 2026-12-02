@@ -311,6 +311,67 @@ for line in sys.stdin:
             done()
         elif scenario.endswith("approval fixture") or ("paired child needs approval" in scenario and "<ppm-from-session-v1>" in scenario):
             emit({"id":"approval-fixture","method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn,"itemId":"marker","command":"printf fixture","cwd":str(Path.cwd()),"reason":"fixture decision"}})
+        elif scenario.endswith("incomplete patch fixture"):
+            emit({"id":"approval-fixture","method":"item/fileChange/requestApproval","params":{"threadId":thread,"turnId":turn,"itemId":"patch","files":["a.txt"],"reason":"fixture patch"}})
+        elif scenario.endswith("mcp methods fixture"):
+            import http.client, urllib.parse
+            def probe(url, method, headers, body=None):
+                parsed = urllib.parse.urlparse(url)
+                conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+                try:
+                    conn.request(method, parsed.path, body=body, headers=headers)
+                    res = conn.getresponse()
+                    raw = b"" if method == "HEAD" else res.read()
+                    parsed_body = None
+                    if raw:
+                        try: parsed_body = json.loads(raw.decode("utf-8"))
+                        except Exception: parsed_body = raw.decode("utf-8", errors="replace")
+                    return {
+                        "status": res.status,
+                        "allow": res.getheader("allow"),
+                        "acao": res.getheader("access-control-allow-origin"),
+                        "acam": res.getheader("access-control-allow-methods"),
+                        "acah": res.getheader("access-control-allow-headers"),
+                        "vary": res.getheader("vary"),
+                        "body": parsed_body,
+                    }
+                finally:
+                    conn.close()
+            report = {}
+            for key in ("mcp_servers.ppm_specs", "mcp_servers.ppm_sessions", "mcp_servers.ppm_assistant"):
+                if key not in config:
+                    continue
+                server = config[key]
+                url = server["url"]
+                token = os.environ[server["bearer_token_env_var"]]
+                auth = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+                init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+                ping_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+                list_body = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+                notif_body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                listed = probe(url, "POST", auth, list_body)
+                listed_ok = isinstance(listed["body"], dict) and isinstance((listed["body"].get("result") or {}).get("tools"), list) and len(listed["body"]["result"]["tools"]) > 0
+                report[key] = {
+                    "OPTIONS": probe(url, "OPTIONS", {"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type , Authorization"}),
+                    "POST_init": probe(url, "POST", auth, init_body),
+                    "POST_ping": probe(url, "POST", auth, ping_body),
+                    "POST_ping_multi_space": probe(url, "POST", {"Content-Type": "application/json", "Authorization": "bearer   " + token}, ping_body),
+                    "POST_ping_trailing_word": probe(url, "POST", {"Content-Type": "application/json", "Authorization": "Bearer " + token + " extra"}, ping_body),
+                    "POST_list_status": listed["status"],
+                    "POST_list_nonempty": listed_ok,
+                    "POST_notif": probe(url, "POST", auth, notif_body),
+                    "POST_bad_json": probe(url, "POST", auth, "{"),
+                    "POST_bad_rpc": probe(url, "POST", auth, json.dumps({"jsonrpc": "1.0", "id": 4, "method": "ping"})),
+                    "POST_origin_with_token": probe(url, "POST", {**auth, "Origin": "http://example.test"}, ping_body),
+                    "POST_empty_origin_with_token": probe(url, "POST", {**auth, "Origin": ""}, ping_body),
+                    "DELETE": probe(url, "DELETE", {"Authorization": "Bearer " + token}),
+                    "GET": probe(url, "GET", {"Authorization": "Bearer " + token}),
+                    "HEAD": probe(url, "HEAD", {"Authorization": "Bearer " + token}),
+                    "PUT": probe(url, "PUT", auth, ping_body),
+                    "PATCH": probe(url, "PATCH", auth, ping_body),
+                }
+            notice("item/agentMessage/delta", {"delta": json.dumps(report, sort_keys=True), "itemId": "mcp", "turnId": turn})
+            done()
         elif scenario.endswith("specs fixture"):
             import urllib.request
             server=config["mcp_servers.ppm_specs"]

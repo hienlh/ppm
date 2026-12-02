@@ -48,10 +48,10 @@ pub(super) fn apply(
     phase: &str,
     approve: bool,
 ) -> Result<Value, Failure> {
+    let path = api::project_path(db, &name)?;
     if !matches!(phase, "requirements" | "design" | "tasks") {
         return Err(api::bad("Unknown phase"));
     }
-    let path = api::project_path(db, &name)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut input = read::load(&s, &name, &path, &slug)?;
     input["format"] = json!(if approve { "approve" } else { "submit" });
@@ -115,6 +115,7 @@ pub(super) async fn undo_manager(
     State(s): State<Server>,
     Path((name, slug, phase)): Path<(String, String, String)>,
 ) -> api::Reply {
+    ensure_project(&s, &name).await?;
     if !matches!(phase.as_str(), "requirements" | "design" | "tasks") {
         return Err(api::bad("Unknown phase"));
     }

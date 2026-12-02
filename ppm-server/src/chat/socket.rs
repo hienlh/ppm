@@ -3508,3 +3508,50 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     for t in threads{t.join().unwrap();}
     assert_eq!(chats.canonical_of("nobody"),"nobody");
 }
+
+#[cfg(test)]
+#[test]
+fn answer_provider_approval_matches_canonical_id_and_answers_once() {
+    let (commands, mut commands_rx) = mpsc::channel(4);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    preview.lock().unwrap().canonical = Some("canonical-thread".into());
+    let events = broadcast::channel(8).0;
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let state = Arc::new(Mutex::new(json!({"sessionId":"orig-id","phase":"waiting_approval","pendingApproval":null})));
+    {
+        let mut s = state.lock().unwrap();
+        cards.lock().unwrap().offer(
+            &mut s,
+            &events,
+            json!({"type":"approval_request","requestId":"req-1","tool":"Bash","input":{"command":"printf ok"}}),
+        );
+    }
+    let handle = Handle {
+        provider: Provider::Codex,
+        wakes,
+        cards,
+        tab_results: broadcast::channel(1).0,
+        preview,
+        commands,
+        events,
+        state,
+    };
+    let chats = Chats::default();
+    chats.0.lock().unwrap().insert("app/orig-id".into(), handle);
+
+    let (canon, found) = chats.find_pending_card("canonical-thread", "req-1").unwrap();
+    assert_eq!(canon, "canonical-thread");
+    assert_eq!(found.unwrap()["tool"], "Bash");
+    assert!(chats.find_pending_card("absent", "req-1").is_none());
+
+    assert!(chats.answer_provider_approval("canonical-thread", "req-1", true));
+    // Second answer for the same pending provider request is refused atomically.
+    assert!(!chats.answer_provider_approval("orig-id", "req-1", false));
+    let dispatched = commands_rx.try_recv().unwrap();
+    assert_eq!(dispatched["type"], "approval_response");
+    assert_eq!(dispatched["requestId"], "req-1");
+    assert_eq!(dispatched["approved"], true);
+    assert_eq!(dispatched["_emitResolved"], true);
+    assert!(commands_rx.try_recv().is_err());
+}

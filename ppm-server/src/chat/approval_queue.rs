@@ -143,4 +143,26 @@ mod tests {
         assert!(state["pendingApproval"].is_null());
         assert!(received.try_recv().is_err());
     }
+
+    #[test]
+    fn claim_provider_is_atomic_and_rejects_ppm_cards() {
+        let (events, _rx) = broadcast::channel(8);
+        let mut cards = Cards::default();
+        let mut state = json!({"pendingApproval": null});
+        cards.offer(&mut state, &events, json!({"requestId":"v1","tool":"ppm:vault"}));
+        cards.offer(&mut state, &events, json!({"requestId":"d1","tool":"ppm:db_execute"}));
+        cards.offer(&mut state, &events, json!({"requestId":"c1","tool":"ppm:session_collab"}));
+        cards.offer(&mut state, &events, json!({"requestId":"p1","tool":"Bash","input":{"command":"echo hi"}}));
+        assert!(cards.find(&state, "v1").is_some());
+        assert!(cards.find(&state, "p1").is_some());
+        assert!(!cards.claim_provider(&state, "v1"));
+        assert!(!cards.claim_provider(&state, "d1"));
+        assert!(!cards.claim_provider(&state, "c1"));
+        assert!(cards.claim_provider(&state, "p1"));
+        assert!(!cards.claim_provider(&state, "p1"));
+        cards.unclaim("p1");
+        assert!(cards.claim_provider(&state, "p1"));
+        cards.finish(&mut state, &events, "p1", None);
+        assert!(!cards.claim_provider(&state, "p1"));
+    }
 }
