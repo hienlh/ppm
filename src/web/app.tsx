@@ -7,6 +7,7 @@ import { TabPool } from "@/components/layout/tab-pool";
 import { Sidebar } from "@/components/layout/sidebar";
 import { StatusBar } from "@/components/layout/status-bar";
 import { WindowLayer } from "@/components/floating-window/window-layer";
+import { useToastPositionClearOfConsoleHost } from "@/components/console-host/console-host-frame-presence";
 import { TaskSheetHost } from "@/components/ppm-tasks/mobile/task-sheet-host";
 import { CLOSE_NAVIGATION } from "@/lib/ppm-tasks/close-navigation";
 import { MobileNav } from "@/components/layout/mobile-nav";
@@ -83,6 +84,8 @@ export function App() {
   useFileIndexInvalidation();
   const [authState, setAuthState] = useState<AuthState>("checking");
   const isMobileViewport = useIsMobile();
+  // Moves to a corner clear of the Console Host's framed page while one is on screen.
+  const toastPosition = useToastPositionClearOfConsoleHost(isMobileViewport ? "top-center" : "bottom-left");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<SidebarActiveTab | undefined>();
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
@@ -537,7 +540,7 @@ export function App() {
             terminal toolbar — a toast lands directly on the buttons that raised
             it — so phones get them out of the thumb zone instead. */}
         <Toaster
-          position={isMobileViewport ? "top-center" : "bottom-left"}
+          position={toastPosition}
           closeButton
           toastOptions={{
             className: "bg-surface border-border text-foreground",

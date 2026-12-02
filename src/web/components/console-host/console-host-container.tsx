@@ -20,7 +20,7 @@ import type { PathChoiceReason } from "./console-host-path-choice";
 import { ConsoleHostRelayView } from "./console-host-relay-view";
 import { ConsoleHostBar, type BarNote } from "./console-host-bar";
 import { parseFrameFileMessage, sendFilesToMachine } from "./console-host-file-actions";
-import { useConsoleHostFrameMark } from "./console-host-frame-presence";
+import { onToastHiddenOverConsoleHost, useConsoleHostFrameMark } from "./console-host-frame-presence";
 
 const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
   "relay-off":
@@ -40,8 +40,10 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
   const origin = state.status?.directOrigin;
   const [filesOpen, setFilesOpen] = useState(false);
   const [note, setNote] = useState<BarNote | null>(null);
-  // Nothing of PPM's may paint over the frame while it is on screen.
-  useConsoleHostFrameMark(showFrame);
+  // Nothing of PPM's may paint over the frame while it is on screen. A toast that cannot move
+  // clear of it is hidden, and said here on PPM's strip instead.
+  useConsoleHostFrameMark(showFrame, frameRef);
+  useEffect(() => (showFrame ? onToastHiddenOverConsoleHost(setNote) : undefined), [showFrame]);
 
   // A note on the strip fades after a few seconds; an error stays a little longer.
   useEffect(() => {

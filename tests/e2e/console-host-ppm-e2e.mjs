@@ -19,8 +19,10 @@ import { createHtmlPreviewHarness } from "./fixtures/html-preview-harness.mjs";
 //     frame, no ancestor is faded, filtered or transformed beyond a move, and the stand-in page's
 //     own visibility observer reports it visible. The BETA ribbon stays on screen on desktop (it
 //     sits over the nav rail) and is hidden in the phone sheet, which it would otherwise cover.
-//     Stand-ins carrying the attributes of PPM's toasts and tooltips are hidden over the frame;
-//     lifting the page's mark makes the observer report the frame covered, so the check can fail.
+//   - Toasts are never hidden wholesale: a real toast moves to a corner clear of a window low on
+//     the left, and with the window maximized (no clear corner) it is hidden on its own and said
+//     on PPM's strip. A tooltip over the frame is hidden; lifting the page's mark makes the
+//     observer report the frame covered, so the check can fail.
 // Run in the capped image (tests/e2e/docker/Dockerfile), e.g.
 //   docker run --rm --cpus=4 --memory=6g --ulimit core=0 -v <repo>:/app:ro -v ppm-e2e-nm:/app/node_modules \
 //     -v <out>:/out -w /app -e PPM_HTML_PREVIEW_ARTIFACTS=/out ppm-e2e-chromium:latest \
@@ -113,6 +115,31 @@ async function assertFrameClear(page, where, { phone }) {
   else assert.notEqual(ribbon.display, "none", `${where}: the BETA ribbon stays on screen on desktop`);
   await frameSays(page, "visible yes");
 }
+// A toast through the app's own sonner: the module URL Vite gave PPM's code, so it is the same
+// instance the app's <Toaster> renders.
+const appToast = (page, title, description) => page.evaluate(async ({ title, description }) => {
+  const src = await (await fetch("/components/console-host/console-host-file-actions.ts")).text();
+  const url = src.match(/from\s*["']([^"']*\/sonner(?:\.js)?(?:\?[^"']*)?)["']/)[1];
+  (await import(url)).toast.success(title, { description, duration: 20000 });
+}, { title, description });
+const toastState = (page, title) => page.evaluate((title) => {
+  const t = [...document.querySelectorAll("[data-sonner-toast]")].find((e) => e.textContent.includes(title));
+  if (!t) return null;
+  const f = document.querySelector('[data-testid="console-host-frame"]').getBoundingClientRect();
+  const r = t.getBoundingClientRect();
+  const toaster = t.closest("[data-sonner-toaster]");
+  return {
+    visibility: getComputedStyle(t).visibility,
+    marked: t.hasAttribute("data-over-console-host"),
+    overFrame: r.left < f.right && f.left < r.right && r.top < f.bottom && f.top < r.bottom,
+    position: `${toaster?.getAttribute("data-y-position")}-${toaster?.getAttribute("data-x-position")}`,
+  };
+}, title);
+const dismissToasts = (page) => page.evaluate(async () => {
+  const src = await (await fetch("/components/console-host/console-host-file-actions.ts")).text();
+  const url = src.match(/from\s*["']([^"']*\/sonner(?:\.js)?(?:\?[^"']*)?)["']/)[1];
+  (await import(url)).toast.dismiss();
+});
 const ribbonShown = async (page) => (await frameStateless(page)).every((r) => r.display !== "none");
 const frameStateless = (page) => page.evaluate(() => [...document.querySelectorAll("[data-ppm-floating-chrome]")]
   .filter((e) => e.textContent.trim() === "BETA").map((e) => ({ display: getComputedStyle(e).display, marked: document.documentElement.hasAttribute("data-console-host-frame") })));
@@ -200,11 +227,19 @@ try {
         await page.waitForTimeout(600); // the sheet's slide-in has finished
         await assertFrameClear(page, "phone sheet", { phone: true });
         await shot(page, "phone-service-page-390");
+        // The sheet fills the screen, so a toast has no clear corner: hidden on its own, said on the strip.
+        await appToast(page, "Chat finished in ppm", "the reply is ready");
+        await page.locator('[data-testid="console-host-bar-note"]', { hasText: "Chat finished in ppm" }).waitFor({ timeout: 5000 });
+        const phoneToast = await toastState(page, "Chat finished in ppm");
+        assert.ok(phoneToast && phoneToast.marked && phoneToast.visibility === "hidden", `phone toast hidden on its own ${JSON.stringify(phoneToast)}`);
+        await assertFrameClear(page, "phone sheet with a toast", { phone: true });
+        await shot(page, "phone-toast-on-strip-390");
+        await dismissToasts(page);
         await close.click();
         await page.locator('[data-testid="remote-desktop-mobile-sheet"]').waitFor({ state: "detached", timeout: 5000 });
         const back = await frameStateless(page);
         assert.ok(back.length === 1 && back[0].display !== "none" && !back[0].marked, `the ribbon is back once the frame is gone ${JSON.stringify(back)}`);
-        pass("phone: the service's page fills the sheet, nothing of PPM's over it (BETA ribbon hidden while shown, back after); PPM's strip closes it; icon buttons 22px");
+        pass("phone: the service's page fills the sheet, nothing of PPM's over it (BETA ribbon hidden while shown, back after; a toast hidden and said on the strip); PPM's strip closes it; icon buttons 22px");
 
         await setMode("on-no-direct");
         await openSheet();
@@ -225,14 +260,16 @@ try {
   {
     const pass = (name) => { results.push(`1440px ${name}`); console.log(`PASS 1440px ${name}`); };
     const { context, page } = await newPage(VIEWPORTS[0]);
-    // `corner`: "top-right" / "top-left" places the window there; otherwise the store's own cascade.
+    // `corner`: "top-right" / "top-left" / "bottom-left" places the window there; otherwise the store's own cascade.
     const openWindow = (corner) => page.evaluate(async (corner) => {
       const store = (await import("/components/floating-window/window-store.ts")).useWindowStore;
       for (const w of Object.values(store.getState().windows)) store.getState().close(w.id);
       await new Promise((r) => setTimeout(r, 100));
       const { bounds } = store.getState();
       const w = 760, h = 520;
-      const rect = corner === "top-right" ? { x: bounds.w - w, y: 0, w, h } : corner === "top-left" ? { x: 0, y: 0, w, h } : undefined;
+      const rect = corner === "top-right" ? { x: bounds.w - w, y: 0, w, h }
+        : corner === "top-left" ? { x: 0, y: 0, w, h }
+        : corner === "bottom-left" ? { x: 0, y: bounds.h - h, w, h } : undefined;
       store.getState().open("remote-desktop", undefined, rect);
       return { bounds, rect };
     }, corner);
@@ -284,32 +321,58 @@ try {
       await shot(page, "window-over-newer-window-1440");
       pass("a newer window opened over it stays behind Remote Desktop while the frame is shown");
 
-      // The check can fail: stand-ins carrying the attributes of PPM's toasts and tooltips, placed
-      // over the frame, are hidden while the page is marked; without the mark the frame is covered.
-      const probes = await page.evaluate(() => {
-        const f = document.querySelector('[data-testid="console-host-frame"]').getBoundingClientRect();
-        const attrs = [["data-sonner-toaster", ""], ["data-slot", "tooltip-content"]];
-        return attrs.map(([k, v], i) => {
-          const d = document.createElement("div");
-          d.setAttribute(k, v);
-          d.className = "e2e-overlay-probe";
-          Object.assign(d.style, { position: "fixed", left: `${f.left + 4}px`, top: `${f.top + 4 + i * 50}px`, width: "160px", height: "40px", background: "#f00", zIndex: "60" });
-          document.body.appendChild(d);
-          return getComputedStyle(d).display;
-        });
+      // ---- Toasts move clear of the frame; only one with nowhere to go is hidden -------------
+      await openWindow("bottom-left");
+      await page.frameLocator('[data-testid="console-host-frame"]').getByText(/^box \d+ x \d+$/).waitFor({ timeout: 10000 });
+      await page.waitForTimeout(400);
+      await appToast(page, "Chat finished in ppm", "the reply is ready");
+      let t = null;
+      for (let i = 0; i < 40 && !(t && t.visibility === "visible" && !t.overFrame); i++) { await page.waitForTimeout(100); t = await toastState(page, "Chat finished in ppm"); }
+      assert.ok(t && t.visibility === "visible" && !t.marked && !t.overFrame && t.position !== "bottom-left", `toast moved clear and shown ${JSON.stringify(t)}`);
+      await assertFrameClear(page, "window low on the left, toast shown", { phone: false });
+      await page.waitForTimeout(700); // the toast's slide-in has finished, for the picture
+      await shot(page, "window-toast-moved-1440");
+      pass(`a toast moves to ${t.position} clear of a window low on the left, and is shown; the frame stays visible`);
+
+      await dismissToasts(page);
+      await page.evaluate(async () => {
+        const store = (await import("/components/floating-window/window-store.ts")).useWindowStore;
+        const rd = Object.values(store.getState().windows).find((w) => w.kind === "remote-desktop");
+        store.getState().setState(rd.id, "maximized");
       });
-      assert.deepEqual(probes, ["none", "none"], "toast and tooltip stand-ins hidden over the frame");
+      await page.waitForTimeout(500);
+      await appToast(page, "Upload failed", "disk full");
+      await page.locator('[data-testid="console-host-bar-note"]', { hasText: "Upload failed: disk full" }).waitFor({ timeout: 5000 });
+      t = await toastState(page, "Upload failed");
+      assert.ok(t && t.marked && t.visibility === "hidden", `with no clear corner the toast is hidden on its own ${JSON.stringify(t)}`);
+      await assertFrameClear(page, "maximized, toast hidden", { phone: false });
+      await shot(page, "window-maximized-toast-on-strip-1440");
+      pass("maximized (no clear corner): the toast is hidden on its own and said on PPM's strip; the frame stays visible");
+
+      // A tooltip that lands on the frame is hidden; lift the page's mark and the frame is covered.
+      await page.evaluate(() => {
+        const f = document.querySelector('[data-testid="console-host-frame"]').getBoundingClientRect();
+        const wrap = document.createElement("div");
+        wrap.setAttribute("data-radix-popper-content-wrapper", "");
+        wrap.className = "e2e-overlay-probe";
+        Object.assign(wrap.style, { position: "fixed", left: `${f.left + 40}px`, top: `${f.top + 40}px`, zIndex: "60" });
+        wrap.innerHTML = '<div data-slot="tooltip-content" style="background:#f00;color:#fff;padding:8px 12px">a tooltip over the frame</div>';
+        document.body.appendChild(wrap);
+      });
+      await page.waitForFunction(() => document.querySelector(".e2e-overlay-probe")?.hasAttribute("data-over-console-host"));
+      assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".e2e-overlay-probe")).visibility), "hidden");
       await frameSays(page, "visible yes");
       await page.evaluate(() => document.documentElement.removeAttribute("data-console-host-frame"));
       await frameSays(page, "visible no");
-      assert.ok((await frameState(page)).covered.length > 0, "without the mark the stand-ins cover the frame");
+      assert.ok((await frameState(page)).covered.length > 0, "without the mark the tooltip covers the frame");
       await shot(page, "window-control-covered-1440");
       await page.evaluate(() => {
         document.documentElement.setAttribute("data-console-host-frame", "");
         for (const d of document.querySelectorAll(".e2e-overlay-probe")) d.remove();
       });
       await frameSays(page, "visible yes");
-      pass("control: overlays with PPM's toast/tooltip attributes are hidden; lift the page's mark and the frame reports itself covered");
+      await dismissToasts(page);
+      pass("a tooltip over the frame is hidden; control: lift the page's mark and the frame reports itself covered");
 
       await page.evaluate(async () => {
         const store = (await import("/components/floating-window/window-store.ts")).useWindowStore;
