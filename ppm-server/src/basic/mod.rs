@@ -30,6 +30,7 @@ pub mod settings_store;
 pub mod system_info;
 pub mod system_procs;
 pub mod tags;
+pub mod theme_import;
 pub mod turns;
 pub mod turn_usage;
 
