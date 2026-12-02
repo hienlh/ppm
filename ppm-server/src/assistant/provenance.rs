@@ -738,24 +738,8 @@ fn restart_chats_carried(session_id: &str, project_name: &str) -> Vec<String> {
     let Some(started) = super::startup::started() else {
         return vec![];
     };
-    let mut ids = Vec::new();
-    for item in started.queue.carried_items(session_id, RESTART_SOURCE_NAME) {
-        let Some(restart) = item.news.as_ref().and_then(|n| n.get("restart")) else {
-            continue;
-        };
-        for key in ["chats", "background"] {
-            if let Some(arr) = restart[key].as_array() {
-                for c in arr {
-                    if c["projectName"].as_str() == Some(project_name) {
-                        if let Some(sid) = c["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                            ids.push(sid.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    ids
+    let items = started.queue.carried_items(session_id, RESTART_SOURCE_NAME);
+    super::restart_news::restart_chats_carried(&items, project_name)
 }
 
 /// Installs live deps on `s.assistant_provenance`.
@@ -1029,5 +1013,53 @@ mod tests {
         let p = t.provenance("asst-lag", None);
         assert!(p.untrusted, "lagged broadcast consumer must fail closed as untrusted");
         assert_eq!(p.reason.as_deref(), Some("unknown"));
+    }
+
+    #[test]
+    fn provenance_carries_restart_background_chats_using_ts_json_key() {
+        use super::super::wake::WakeItem;
+
+        // Exact TS restart-news payload shape (`restart-news-source.ts`: `chats` + `backgroundChats`).
+        let items = vec![WakeItem {
+            key: "restart:1767225600000".into(),
+            at: 1_767_225_600_000,
+            urgent: true,
+            cap_exempt: true,
+            watch: None,
+            news: Some(json!({
+                "kind": "restart",
+                "key": "restart:1767225600000",
+                "project": "",
+                "sessionId": "",
+                "at": 1_767_225_600_000i64,
+                "restart": {
+                    "restarts": [{"at": 1_767_225_600_000i64, "kind": "restart", "toVersion": "1.0.0"}],
+                    "chats": [
+                        {"sessionId": "cut-1", "providerId": "claude", "projectName": "app", "title": "Cut", "lastAt": 10, "restartAt": 20},
+                        {"sessionId": "other-cut", "providerId": "claude", "projectName": "other", "title": "Other", "lastAt": 10, "restartAt": 20}
+                    ],
+                    "backgroundChats": [
+                        {"sessionId": "bg-1", "providerId": "claude", "projectName": "app", "title": "Bg", "lastAt": 12, "restartAt": 20, "tasks": []},
+                        {"sessionId": "cut-1", "providerId": "claude", "projectName": "app", "title": "Dup", "lastAt": 13, "restartAt": 20, "tasks": []}
+                    ],
+                    "background": [
+                        {"sessionId": "wrong-key", "providerId": "claude", "projectName": "app", "title": "Wrong", "lastAt": 14, "restartAt": 20}
+                    ]
+                }
+            })),
+        }];
+        let t = TurnProvenance::new(Deps {
+            is_assistant: Arc::new(|id| id.starts_with("asst-")),
+            live_origin: Arc::new(|_| Some("ppm".into())),
+            restart_chats_for: Arc::new(move |_, proj| {
+                super::super::restart_news::restart_chats_carried(&items, proj)
+            }),
+        });
+        t.note_message("asst-restart", "[PPM] PPM restarted", "ppm", None);
+        let p = t.provenance("asst-restart", Some("app"));
+        assert_eq!(p.restart_chats, vec!["cut-1".to_owned(), "bg-1".to_owned()]);
+        let encoded = encode_provenance("Please check on these chats.", &p);
+        assert!(encoded.contains("\"restartChats\":[\"cut-1\",\"bg-1\"]"), "encoded={encoded}");
+        assert!(!encoded.contains("wrong-key"));
     }
 }
