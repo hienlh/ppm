@@ -112,7 +112,10 @@ fn real_prompt_message(m: &Value) -> Option<String> {
 
 /// The message's two searchable columns: its prose, and its tools' names, arguments and output.
 fn columns(msg: &Value) -> (String, String) {
-    let body = msg["content"].as_str().unwrap_or("").to_string();
+    let body = msg["content"]
+        .as_str()
+        .map(crate::speech::voice_hints::strip_trailing_user_blocks)
+        .unwrap_or_default();
     let (parts, rest): (Vec<String>, String) = if msg["role"] == "user" {
         match real_prompt_message(msg) {
             None => (vec![], body),
@@ -544,7 +547,8 @@ fn first_prompt(path: &std::path::Path) -> String {
             Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" "),
             _ => continue,
         };
-        let one_line = super::turns::strip_shared_context(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+        let stripped = crate::speech::voice_hints::strip_trailing_user_blocks(&super::turns::strip_shared_context(&text));
+        let one_line = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
         if !one_line.is_empty() {
             return one_line;
         }

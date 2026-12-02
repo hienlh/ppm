@@ -409,7 +409,7 @@ fn list_disk_sessions_in(dir: &Path, only_cwd: Option<&str>) -> Vec<(String, Str
                 {
                     if let Ok(meta) = serde_json::from_str::<Value>(&json_str) {
                         if let Some(name) = meta.get("name").and_then(Value::as_str) {
-                            let cleaned = strip_shared_context(name);
+                            let cleaned = crate::speech::voice_hints::strip_trailing_user_blocks(&strip_shared_context(name));
                             let first_line: String = cleaned
                                 .lines()
                                 .next()

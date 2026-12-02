@@ -324,7 +324,7 @@ fn ready_to_learn(r: &Replacement, hits: u64, known: &HashSet<String>) -> bool {
     }
 }
 
-fn word_used_in(text: &str, word: &str) -> bool {
+pub(crate) fn word_used_in(text: &str, word: &str) -> bool {
     let trimmed = word.trim();
     if trimmed.is_empty() {
         return false;
@@ -659,41 +659,6 @@ fn join_within(items: &[String], sep: &str, max: usize) -> String {
     out
 }
 
-fn split_voice_message(text: &str) -> (String, Option<String>) {
-    const PREFIX: &str = "[Voice message (";
-    const VOICE_NOTE: &str = "(Transcribed from voice — some words may be misheard.)";
-    let lines: Vec<&str> = text.split('\n').collect();
-    for i in (0..lines.len()).rev() {
-        let line = lines[i].trim_end_matches('\r');
-        if !line.starts_with(PREFIX) || !line.ends_with(']') {
-            continue;
-        }
-        let inner = &line[PREFIX.len()..line.len() - 1];
-        let Some((dur, rest)) = inner.split_once("): ") else {
-            continue;
-        };
-        let Some((mm, ss)) = dur.split_once(':') else {
-            continue;
-        };
-        if mm.is_empty()
-            || !mm.bytes().all(|b| b.is_ascii_digit())
-            || ss.len() != 2
-            || !ss.bytes().all(|b| b.is_ascii_digit())
-            || rest.is_empty()
-        {
-            continue;
-        }
-        let mut below = &lines[i + 1..];
-        if below.first().is_some_and(|l| l.trim_end_matches('\r') == VOICE_NOTE) {
-            below = &below[1..];
-        }
-        let before = lines[..i].join("\n").trim().to_owned();
-        let transcript = below.join("\n").trim().to_owned();
-        return (before, Some(transcript));
-    }
-    (text.to_owned(), None)
-}
-
 pub fn context_line_of(msg: &Value) -> Option<String> {
     if msg["synthetic"] == true {
         return None;
@@ -701,13 +666,14 @@ pub fn context_line_of(msg: &Value) -> Option<String> {
     let role = msg["role"].as_str()?;
     if role == "user" {
         let raw = msg["content"].as_str().unwrap_or("");
-        let prompt = crate::basic::turns::prompt_text_of(raw)?;
-        let (before, voice) = split_voice_message(&prompt);
+        let stripped = crate::speech::voice_hints::strip_trailing_user_blocks(raw);
+        let prompt = crate::basic::turns::prompt_text_of(&stripped)?;
+        let (before, voice) = crate::speech::voice_hints::split_voice_message(&prompt);
         let mut parts = Vec::new();
         if !before.is_empty() {
             parts.push(before);
         }
-        if let Some(t) = voice.filter(|t| !t.is_empty()) {
+        if let Some(t) = voice.map(|v| v.transcript).filter(|t| !t.is_empty()) {
             parts.push(t);
         }
         let said = parts.join("\n");

@@ -172,6 +172,8 @@ fn parse_user_message(content: &str) -> Parsed {
     static AGENT: OnceLock<Regex> = OnceLock::new();
     static CMD_NAME: OnceLock<Regex> = OnceLock::new();
     static CMD_ARGS: OnceLock<Regex> = OnceLock::new();
+    let decoded = crate::speech::voice_hints::strip_trailing_user_blocks(content);
+    let content = decoded.as_str();
     let after_ide = js_trim(&strip_tag_pairs(content, &|n| n == "ide_opened_file", false)).to_string();
     let after_ide = if content.contains("<ide_opened_file>") { after_ide } else { content.to_string() };
     // terminal code fences at the front

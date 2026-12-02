@@ -372,8 +372,9 @@ fn result_status(result: Option<&&Value>) -> String {
 }
 
 fn user_lines(msg: &Value, reader_project: &str) -> Vec<String> {
-    let (body, refs) = turn_refs::decode_turn_refs(msg["content"].as_str().unwrap_or(""));
-    let Some(prompt) = prompt_text_of(&body) else { return vec![] };
+    let (after_refs, refs) = turn_refs::decode_turn_refs(msg["content"].as_str().unwrap_or(""));
+    let (body, _) = crate::speech::voice_hints::decode_voice_hints(&after_refs);
+    let Some(prompt) = prompt_text_of(body) else { return vec![] };
     let mut lines = vec![format!("User: {}", cut_text(&prompt))];
     for r in refs.into_iter().flatten() {
         lines.push(format!("  (links to {})", turn_refs::header_line(&r, reader_project)));

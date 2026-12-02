@@ -26,6 +26,8 @@ pub(crate) use turn_admission::{admit as admit_turn_refs, Admitted};
 pub(crate) use turn_grants::{delete as delete_turn_grants, GrantScope};
 #[cfg(test)]
 pub(crate) use turn_grants::{ledger_exists as turn_grant_ledger_exists, record_sample as record_sample_turn_grant};
+#[cfg(test)]
+pub(crate) use turn_refs::{encode_turn_refs, TurnRef};
 
 use crate::{
     api,

@@ -148,11 +148,15 @@ impl Mirror {
         match event {
             Lifecycle::UserMessage { session_id, text, origin, image_count, .. } => {
                 let line = match origin.as_str() {
-                    "ws" => format!(
-                        "🖥 <i>(PPM)</i> {}{}",
-                        escape_html(&redact_for_telegram(&strip_html(text.trim()))),
-                        if image_count > 0 { format!(" <i>[+{image_count} image{}]</i>", if image_count == 1 { "" } else { "s" }) } else { String::new() }
-                    ),
+                    "ws" => {
+                        let stripped = crate::speech::voice_hints::strip_trailing_user_blocks(&text);
+                        let plain = crate::speech::voice_hints::voice_plain_text(&stripped);
+                        format!(
+                            "🖥 <i>(PPM)</i> {}{}",
+                            escape_html(&redact_for_telegram(&strip_html(plain.trim()))),
+                            if image_count > 0 { format!(" <i>[+{image_count} image{}]</i>", if image_count == 1 { "" } else { "s" }) } else { String::new() }
+                        )
+                    }
                     "watch" => "🔔 PPM: news about a watched chat".to_owned(),
                     // A message from Telegram is already on the phone; schedules and sessions speak through their answer.
                     _ => return,

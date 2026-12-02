@@ -93,6 +93,22 @@ impl ChatControl for Control {
     fn send_user_message(&self, request: SendRequest) -> BoxFut<Result<Delivery, String>> {
         let server = self.0.clone();
         Box::pin(async move {
+            let tagged = if request.origin == "telegram" {
+                crate::schedules::neutralize_ppm_tags(&request.text)
+            } else {
+                request.text
+            };
+            let hints = if request.origin == "telegram" && crate::speech::voice_hints::own_voice_part(&tagged).is_some() {
+                crate::speech::voice_hints::voice_hints_for_message(&server, &tagged, "__assistant__", "telegram").await
+            } else {
+                None
+            };
+            let mut content = super::report_tools::neutralize_block_markers(&tagged);
+            if let Some(ref hints) = hints {
+                if let Ok(encoded) = crate::speech::voice_hints::encode_voice_hints(&content, Some(hints)) {
+                    content = encoded;
+                }
+            }
             let images: Vec<_> = request
                 .images
                 .iter()
@@ -106,7 +122,7 @@ impl ChatControl for Control {
                 .submit(json!({
                     "type": "message",
                     "clientMessageId": uuid::Uuid::new_v4().to_string(),
-                    "content": request.text,
+                    "content": content,
                     "images": images,
                     "priority": "next",
                     "_fromTelegram": request.origin == "telegram",
