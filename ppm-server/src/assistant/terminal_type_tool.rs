@@ -57,15 +57,17 @@ fn turn_refusal(p: Option<&AssistantProvenance>) -> Option<String> {
     }
 }
 
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+/// Validates that a canonical `PathBuf` is valid UTF-8 before any string conversion or verbatim
+/// prefix stripping (so neither Unix non-UTF-8 bytes nor Windows unpaired UTF-16 surrogates can
+/// collapse into U+FFFD and alias another directory).
+fn validated_utf8_path(path: PathBuf) -> Option<(String, PathBuf)> {
+    let text = path.to_str()?;
     #[cfg(windows)]
-    {
-        PathBuf::from(crate::platform::strip_windows_verbatim(&path.to_string_lossy()))
-    }
+    let clean = crate::platform::strip_windows_verbatim(text);
     #[cfg(not(windows))]
-    {
-        path
-    }
+    let clean = text.to_owned();
+    let out_path = PathBuf::from(&clean);
+    Some((clean, out_path))
 }
 
 /// The folder the shell starts in: the project's own, or one inside it, validated against both
@@ -98,13 +100,13 @@ fn start_folder(cwd: &Value, project: &Listed) -> Result<(Listed, PathBuf), Stri
             dir.display()
         ));
     }
-    let Some(real_root) = canonical_path(&resolved_root).map(strip_verbatim) else {
+    let Some(canon_root) = canonical_path(&resolved_root) else {
         return Err(format!("There is no folder at {}.", project.path));
     };
-    let Some(real_root_str) = real_root.to_str() else {
+    let Some((real_root_str, real_root)) = validated_utf8_path(canon_root) else {
         return Err("`cwd` is not a valid folder path.".into());
     };
-    let Some(real_dir) = canonical_path(&resolved_dir).map(strip_verbatim) else {
+    let Some(canon_dir) = canonical_path(&resolved_dir) else {
         return Err(format!(
             "`cwd` must be a folder inside project \"{}\" ({}); {} is not.",
             project.name,
@@ -112,7 +114,7 @@ fn start_folder(cwd: &Value, project: &Listed) -> Result<(Listed, PathBuf), Stri
             dir.display()
         ));
     };
-    let Some(real_dir_str) = real_dir.to_str() else {
+    let Some((real_dir_str, real_dir)) = validated_utf8_path(canon_dir) else {
         return Err("`cwd` is not a valid folder path.".into());
     };
     if !inside_dir(&real_dir, &real_root) {
@@ -126,7 +128,7 @@ fn start_folder(cwd: &Value, project: &Listed) -> Result<(Listed, PathBuf), Stri
     Ok((
         Listed {
             name: project.name.clone(),
-            path: real_root_str.to_owned(),
+            path: real_root_str,
         },
         real_dir,
     ))
@@ -311,8 +313,8 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let list = projects(&app);
-        let real_app = strip_verbatim(app.canonicalize().unwrap());
-        let real_sub = strip_verbatim(sub.canonicalize().unwrap());
+        let (_, real_app) = validated_utf8_path(app.canonicalize().unwrap()).unwrap();
+        let (_, real_sub) = validated_utf8_path(sub.canonicalize().unwrap()).unwrap();
 
         let (p, default_dir) = validate_call(
             true,
@@ -449,13 +451,25 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
+        // Pure non-UTF-8 rejection runs on every Unix host (including macOS APFS).
+        assert!(
+            validated_utf8_path(PathBuf::from(OsString::from_vec(b"/tmp/bad\xffdir".to_vec()))).is_none()
+        );
+
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("ppm-home");
         let app = dir.path().join("api");
         let raw_target = app.join(OsString::from_vec(b"bad\xffdir".to_vec()));
         let lossy_decoy = app.join("bad\u{fffd}dir");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&raw_target).unwrap();
+        if let Err(err) = std::fs::create_dir_all(&raw_target) {
+            // macOS APFS refuses non-UTF-8 filenames with EILSEQ (92); keep Linux strict.
+            #[cfg(target_os = "macos")]
+            if err.raw_os_error() == Some(92) {
+                return;
+            }
+            panic!("failed to create non-UTF-8 fixture directory: {err}");
+        }
         std::fs::create_dir_all(&lossy_decoy).unwrap();
         std::os::unix::fs::symlink(&raw_target, app.join("alias")).unwrap();
 
@@ -501,6 +515,25 @@ mod tests {
         assert!(
             server.terminals.list().is_empty(),
             "non-UTF-8 alias must never create or redirect a terminal"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unpaired_utf16_surrogate_is_rejected_before_verbatim_strip() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        // `\\?\C:\work\` followed by an unpaired high surrogate U+D800.
+        let mut units: Vec<u16> = r"\\?\C:\work\".encode_utf16().collect();
+        units.push(0xD800);
+        let invalid = PathBuf::from(OsString::from_wide(&units));
+        assert!(validated_utf8_path(invalid).is_none());
+
+        let valid = PathBuf::from(r"\\?\C:\work\app");
+        assert_eq!(
+            validated_utf8_path(valid),
+            Some((r"C:\work\app".to_owned(), PathBuf::from(r"C:\work\app")))
         );
     }
 
