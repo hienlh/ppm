@@ -94,6 +94,13 @@ impl VoiceDeps for NoVoice {
     }
 }
 
+/// A voice message aimed at a card or a task rather than the Assistant.
+#[derive(Clone, Debug)]
+pub struct VoiceWordsAim {
+    pub message_id: i64,
+    pub reply_to_message_id: Option<i64>,
+}
+
 /// What a chat gathered into one message. `voice`: the id of the voice message that owns it.
 #[derive(Default)]
 pub struct BundleData {
@@ -101,6 +108,7 @@ pub struct BundleData {
     pub parts: Vec<String>,
     pub images: Vec<Image>,
     pub voice: Option<String>,
+    pub words: Option<VoiceWordsAim>,
 }
 /// Shared by the chat's lane (which keeps gathering into it) and the voice job that owns it.
 pub type Bundle = Arc<Mutex<BundleData>>;

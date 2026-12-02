@@ -57,10 +57,11 @@ fn forwarded_content(request: &DeliverWords) -> Result<String, String> {
         })
         .collect();
     blocks.push(words);
-    forward_blocks::encode_forwarded(
+    forward_blocks::encode_forwarded_with_tasks(
         &blocks.join("\n\n"),
         &request.user_words,
         request.card_context.as_ref(),
+        &request.task_refs,
     )
     .map_err(str::to_owned)
 }

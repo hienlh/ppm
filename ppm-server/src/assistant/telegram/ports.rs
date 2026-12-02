@@ -95,6 +95,7 @@ pub struct DeliverWords {
     pub voice: Option<Value>,
     pub user_words: super::super::forward_blocks::UserWords,
     pub card_context: Option<super::super::forward_blocks::CardContext>,
+    pub task_refs: Vec<super::super::forward_blocks::TaskReference>,
     pub supersede: bool,
     /// Chosen by the caller so it can follow the turn the words open: `card-<uuid>`.
     pub client_message_id: String,
