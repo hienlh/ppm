@@ -160,7 +160,14 @@ async function runScenario(label, port, home, file, tokenSql) {
   rec("live mcp methods assistant", assistantReport);
 
   // ── 3. Valid POST /api/assistant/cards/:id/answer paired against TS ──
-  const insertCard = (id, sessionId, requestId, decidingComplete = true) => {
+  // TS's onApprovalShown auto-creates a mirrored card at Date.now() for ordinary project chats; start
+  // fixture card timestamps strictly ahead of Date.now() so ORDER BY created_at DESC never ties with it.
+  let nextCardTs = Date.now() + 10_000;
+  const allocCardTs = () => {
+    nextCardTs = Math.max(nextCardTs + 10, Date.now() + 10_000);
+    return nextCardTs;
+  };
+  const insertCard = (id, sessionId, requestId, decidingComplete = true, createdAt = allocCardTs()) => {
     const wdb = new Database(home + "/" + file);
     wdb.exec("PRAGMA busy_timeout=5000");
     try {
@@ -176,11 +183,21 @@ async function runScenario(label, port, home, file, tokenSql) {
           requestId,
           deciding: { kind: "command", title: "Bash", facts: [], text: "printf fixture", complete: decidingComplete },
         }),
-        Date.now(),
-        Date.now(),
+        createdAt,
+        createdAt,
       );
     } finally {
       wdb.close();
+    }
+  };
+  const readCardDb = (id) => {
+    const rdb = new Database(home + "/" + file, { readonly: true });
+    rdb.exec("PRAGMA busy_timeout=5000");
+    try {
+      const row = rdb.query("SELECT status, answer_json FROM assistant_cards WHERE id = ?").get(id);
+      return row ? { status: row.status, answer: row.answer_json ? JSON.parse(row.answer_json) : null } : null;
+    } finally {
+      rdb.close();
     }
   };
   const cardId = (n) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
@@ -492,6 +509,156 @@ async function runScenario(label, port, home, file, tokenSql) {
     raceSummary.push({ id: plan.id, consistent: true });
   }
   rec("card answer conflicting HTTP vs WS simultaneous races", raceSummary);
+
+  // (i) Two distinct live Codex sessions with colliding requestId in assistant_cards:
+  //     session A holds open cardA(sessA, reqA, createdAt=t) and session B holds a NEWER colliding card
+  //     cardCollision(sessB, reqA, createdAt=t+1000) plus its own live cardB(sessB, reqB).
+  //     Answering sessA via WS deny must resolve ONLY cardA (leaving cardCollision on sessB open on Rust;
+  //     TS's unscoped findOpenRequestCard resolves the newer wrong-session row — documented in docs/deviations.md),
+  //     and each session's provider receives its own exact decision.
+  {
+    cleanMarker();
+    const startPendingTurn = async (title) => {
+      const sid = (await api("POST", "project/valid-req/chat/sessions", { providerId: "codex", title }))[1].data.id;
+      const ws = new WebSocket(
+        "ws://127.0.0.1:" + port + "/ws/project/valid-req/chat/" + sid + "?providerId=codex&token=" + encodeURIComponent(token),
+      );
+      let canonical = sid;
+      const texts = [];
+      let resolveAsked, rejectAsked, resolveDone, rejectDone, resolveResolved;
+      const asked = new Promise((res, rej) => { resolveAsked = res; rejectAsked = rej; });
+      const done = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
+      const resolved = new Promise((res) => { resolveResolved = res; });
+      const timer = setTimeout(() => {
+        const err = new Error(label + " two-session approval timeout: " + title);
+        rejectAsked(err);
+        rejectDone(err);
+      }, 20000);
+      let sent = false;
+      ws.onerror = (e) => { clearTimeout(timer); rejectAsked(e); rejectDone(e); };
+      ws.onmessage = (e) => {
+        const f = JSON.parse(e.data);
+        if (f.type === "session_migrated") canonical = f.newSessionId;
+        if (f.type === "text") texts.push(f.content);
+        if (f.type === "session_state" && !sent) {
+          sent = true;
+          ws.send(JSON.stringify({ type: "message", content: "approval fixture", permissionMode: "default", clientMessageId: crypto.randomUUID() }));
+        }
+        if (f.type === "approval_request") resolveAsked({ sessionId: canonical, requestId: f.requestId });
+        if (f.type === "approval_resolved") resolveResolved(f);
+        if (f.type === "done") { clearTimeout(timer); resolveDone(); }
+      };
+      const req = await asked;
+      return { sid, ws, canonical: req.sessionId, requestId: req.requestId, texts, done, resolved };
+    };
+
+    const sessA = await startPendingTurn("collision session A");
+    const sessB = await startPendingTurn("collision session B");
+    try {
+      assert.notEqual(sessA.canonical, sessB.canonical);
+      const t0 = allocCardTs();
+      const cardAId = cardId(720);
+      const cardCollisionId = cardId(721);
+      const cardBId = cardId(722);
+      // cardA belongs to sessA (older); cardCollision belongs to sessB with the SAME requestId as sessA (NEWER!).
+      insertCard(cardAId, sessA.canonical, sessA.requestId, true, t0);
+      insertCard(cardCollisionId, sessB.canonical, sessA.requestId, true, t0 + 1000);
+      insertCard(cardBId, sessB.canonical, sessB.requestId, true, t0 + 2000);
+      nextCardTs = t0 + 2000;
+
+      // Answer sessA via WS deny -> provider A must run deny (no marker).
+      sessA.ws.send(JSON.stringify({ type: "approval_response", requestId: sessA.requestId, approved: false }));
+      await sessA.resolved;
+      await sessA.done;
+      assert.equal(existsSync(markerPath), false, label + " sessA WS deny must not create marker");
+      assert.deepEqual(sessA.texts, denyTurn.texts);
+
+      const persistedA = readCardDb(cardAId);
+      const persistedCollision = readCardDb(cardCollisionId);
+      if (label === "rs") {
+        // Rust scopes card resolution by owning session + requestId: cardA resolved, cardCollision untouched.
+        assert.equal(persistedA.status, "resolved", "Rust cardA must be resolved");
+        assert.equal(persistedA.answer?.approved, false);
+        assert.equal(persistedA.answer?.note, "Answered in the manager chat");
+        assert.equal(persistedCollision.status, "open", "Rust must NOT resolve another session's card with colliding requestId");
+        assert.equal(persistedCollision.answer, null);
+        const retryA = await api("POST", "assistant/cards/" + cardAId + "/answer", { decision: "allow" });
+        assert.equal(retryA[0], 409);
+        assert.equal(retryA[1].error, "already_answered");
+      } else {
+        // Pin TS's documented unscoped behavior (`docs/deviations.md`): TS resolved the newer wrong-session card.
+        assert.equal(persistedCollision.status, "resolved");
+        assert.equal(persistedA.status, "open");
+      }
+
+      // Now answer sessB via HTTP allow on cardB -> provider B must run allow (marker created with "x").
+      const ansB = await api("POST", "assistant/cards/" + cardBId + "/answer", { decision: "allow" });
+      await sessB.done;
+      assert.equal(ansB[0], 200);
+      assert.equal(ansB[1].data.stale, undefined);
+      assert.equal(ansB[1].data.card.status, "answered");
+      assert.equal(ansB[1].data.card.answer.approved, true);
+      assert.equal(existsSync(markerPath), true, label + " sessB HTTP allow must create marker");
+      assert.equal(readFileSync(markerPath, "utf8"), "x");
+      assert.deepEqual(sessB.texts, allowTurn.texts);
+      assert.equal(readCardDb(cardBId).status, "answered");
+
+      rec("two distinct sessions colliding requestId provider decisions", {
+        sessATexts: sessA.texts,
+        sessBTexts: sessB.texts,
+        sessBHttpStatus: ansB[0],
+        sessBCardStatus: ansB[1].data.card.status,
+        marker: readFileSync(markerPath, "utf8"),
+      });
+    } finally {
+      sessA.ws.close();
+      sessB.ws.close();
+    }
+  }
+
+  // (j) Live session deleted/shut down while approval is pending: no provider allow executes,
+  //     and a late HTTP allow on the card never reports `answered` (must report stale/resolved or 409).
+  {
+    cleanMarker();
+    const sid = (await api("POST", "project/valid-req/chat/sessions", { providerId: "codex", title: "shutdown mid approval" }))[1].data.id;
+    const ws = new WebSocket(
+      "ws://127.0.0.1:" + port + "/ws/project/valid-req/chat/" + sid + "?providerId=codex&token=" + encodeURIComponent(token),
+    );
+    let canonical = sid;
+    const asked = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(label + " shutdown fixture timeout")), 15000);
+      let sent = false;
+      ws.onerror = (e) => { clearTimeout(timer); reject(e); };
+      ws.onmessage = (e) => {
+        const f = JSON.parse(e.data);
+        if (f.type === "session_migrated") canonical = f.newSessionId;
+        if (f.type === "session_state" && !sent) {
+          sent = true;
+          ws.send(JSON.stringify({ type: "message", content: "approval fixture", permissionMode: "default", clientMessageId: crypto.randomUUID() }));
+        }
+        if (f.type === "approval_request") {
+          clearTimeout(timer);
+          resolve({ sessionId: canonical, requestId: f.requestId });
+        }
+      };
+    });
+    const shutdownCardId = cardId(725);
+    insertCard(shutdownCardId, asked.sessionId, asked.requestId, true);
+    const delRes = await api("DELETE", "project/valid-req/chat/sessions/" + asked.sessionId + "?providerId=codex");
+    assert.equal(delRes[0], 200, label + " delete session mid-approval failed: " + JSON.stringify(delRes));
+    ws.close();
+    await Bun.sleep(100);
+    const lateAllow = await api("POST", "assistant/cards/" + shutdownCardId + "/answer", { decision: "allow" });
+    assert.equal(existsSync(markerPath), false, label + " deleted session must never execute allow");
+    const lateStale = lateAllow[0] === 200 && lateAllow[1].data?.stale === true && lateAllow[1].data?.card?.status === "resolved";
+    const lateConflict = lateAllow[0] === 409 && lateAllow[1].error === "already_answered" && lateAllow[1].data?.card?.status === "resolved";
+    assert.ok(lateStale || lateConflict, label + " late allow after session shutdown returned unexpected: " + JSON.stringify(lateAllow));
+    rec("session shutdown mid-approval refuses late allow", {
+      deleteStatus: delRes[0],
+      markerExists: existsSync(markerPath),
+      lateResolvedNotAnswered: true,
+    });
+  }
 
   console.log("RAN p8-valid-requests", label, port, log.length, "steps");
   return log;

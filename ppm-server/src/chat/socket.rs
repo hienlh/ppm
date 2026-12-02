@@ -165,6 +165,32 @@ impl Chats {
         }
         Ok(())
     }
+    /// Tears down a deleted session's live turn: clears every pending approval synchronously
+    /// (so no late card/WS answer can still claim or dispatch after DELETE returns) and cancels the actor.
+    pub(crate) fn delete_session(&self, project: &str, id: &str) {
+        let handle = {
+            let map = self.0.lock().unwrap();
+            if let Some(h) = map.get(&format!("{project}/{id}")) {
+                Some(h.clone())
+            } else {
+                let prefix = format!("{project}/");
+                map.iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .find(|(_, h)| {
+                        h.state.lock().unwrap()["sessionId"] == id
+                            || h.preview.lock().unwrap().canonical.as_deref() == Some(id)
+                    })
+                    .map(|(_, h)| h.clone())
+            }
+        };
+        if let Some(handle) = handle {
+            {
+                let mut state = handle.state.lock().unwrap();
+                handle.cards.lock().unwrap().clear_all(&mut state, &handle.events, "cancelled", true);
+            }
+            let _ = handle.commands.try_send(json!({"type": "cancel", "_cancelBy": "delete"}));
+        }
+    }
     /// Stops whichever live chat owns `id` (original or canonical) on behalf of `by`; false when idle or unknown.
     pub(crate) fn cancel_session_by(&self, id: &str, by: &str) -> bool {
         let handle = {
@@ -1038,7 +1064,11 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                                 let settled = server.assistant_approvals.settle(&session, &id, approved)
                                     || canonical.as_deref().is_some_and(|c| c != session && server.assistant_approvals.settle(c, &id, approved));
                                 if settled {
-                                    crate::assistant::card_store::resolve_open_request_card(&server, &id, approved, "answered", Some("ws")).await;
+                                    let mut ids = vec![session.clone()];
+                                    if let Some(c) = canonical.filter(|c| !c.is_empty() && c != &session) {
+                                        ids.push(c);
+                                    }
+                                    crate::assistant::card_store::resolve_open_request_card(&server, &ids, &id, approved, "answered", Some("ws")).await;
                                 } else {
                                     let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
                                     if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
@@ -1046,26 +1076,17 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                                 continue;
                             }
                             // Provider approvals share the exact same atomic claim across WS, HTTP, Telegram, and extension timeouts.
-                            let claimed = {
-                                let state = h.state.lock().unwrap();
-                                h.cards.lock().unwrap().claim_provider(&state, &id)
-                            };
-                            if !claimed {
-                                let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
-                                if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
-                                continue;
+                            // Never persist or announce card resolution here: only the actor loop persists it after the provider
+                            // actually receives the decision (so actor exit while waiting on a full mailbox leaves the card open).
+                            match dispatch_ws_provider_approval(&h.state, &h.cards, &h.commands, &id, v).await {
+                                WsApprovalHandoff::Dispatched => continue,
+                                WsApprovalHandoff::Stale => {
+                                    let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
+                                    if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
+                                    continue;
+                                }
+                                WsApprovalHandoff::Closed => return,
                             }
-                            if h.commands.is_closed() {
-                                h.cards.lock().unwrap().unclaim(&id);
-                                return;
-                            }
-                            // Mirror TS synchronous onApprovalResolved before the actor loop broadcasts approval_resolved.
-                            crate::assistant::card_store::resolve_open_request_card(&server, &id, approved, "answered", Some("ws")).await;
-                            if h.commands.send(v).await.is_err() {
-                                h.cards.lock().unwrap().unclaim(&id);
-                                return;
-                            }
-                            continue;
                         }
                         Some("message")=>{server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);}
                         _=>{}
@@ -1078,6 +1099,34 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsApprovalHandoff {
+    Dispatched,
+    Stale,
+    Closed,
+}
+
+async fn dispatch_ws_provider_approval(
+    state: &Mutex<Value>,
+    cards: &Mutex<Cards>,
+    commands: &mpsc::Sender<Value>,
+    id: &str,
+    frame: Value,
+) -> WsApprovalHandoff {
+    let claimed = {
+        let s = state.lock().unwrap();
+        cards.lock().unwrap().claim_provider(&s, id)
+    };
+    if !claimed {
+        return WsApprovalHandoff::Stale;
+    }
+    if commands.send(frame).await.is_err() {
+        cards.lock().unwrap().unclaim(id);
+        return WsApprovalHandoff::Closed;
+    }
+    WsApprovalHandoff::Dispatched
+}
+
 fn provider_card(server: &Server, session: &str, event: &Value) {
     let Some(tool) = event["tool"].as_str() else {
         return;
@@ -1214,12 +1263,44 @@ impl Turn {
             });
         }
     }
+    fn session_ids(&self) -> Vec<String> {
+        let mut ids = vec![self.id.clone()];
+        if let Some(canon) = self.preview.lock().unwrap().canonical.clone() {
+            if !canon.is_empty() && !ids.contains(&canon) {
+                ids.push(canon);
+            }
+        }
+        let mapped = self.server.chats.canonical_of(&self.id);
+        if !mapped.is_empty() && !ids.contains(&mapped) {
+            ids.push(mapped);
+        }
+        ids
+    }
     fn finish_provider_card(&self,id:&str,resolved:Option<ResolvedCard>){
         {
             let mut state=self.state.lock().unwrap();
             self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
         }
         self.server.chats.restart_if_idle(&self.server,&self.project,&self.id);
+    }
+    /// Persists the mirrored DB card resolution (scoped to this chat's session IDs) ONLY after the
+    /// provider has actually received the decision, and strictly before broadcasting `approval_resolved`.
+    async fn resolve_and_finish_provider_card(&self, id: &str, resolved: Option<ResolvedCard>) {
+        if let Some(r) = &resolved {
+            if r.by.as_deref() != Some("assistant_card") {
+                let ids = self.session_ids();
+                crate::assistant::card_store::resolve_open_request_card(
+                    &self.server,
+                    &ids,
+                    id,
+                    r.approved,
+                    r.reason,
+                    r.by.as_deref(),
+                )
+                .await;
+            }
+        }
+        self.finish_provider_card(id, resolved);
     }
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
@@ -1228,10 +1309,10 @@ impl Turn {
         }
     }
     /// An answer to a held card only takes it away: the CLI that asked is gone.
-    fn answer_held_card(&mut self,id:&str,approved:bool,by:Option<String>)->bool{
+    async fn answer_held_card(&mut self,id:&str,approved:bool,by:Option<String>)->bool{
         let Some(at)=self.held_cards.iter().position(|h|h==id) else{return false};
         self.held_cards.remove(at);
-        self.finish_provider_card(id,Some(ResolvedCard::answered(approved,by,None)));
+        self.resolve_and_finish_provider_card(id,Some(ResolvedCard::answered(approved,by,None))).await;
         true
     }
     fn approval(&self, mut event:Value, extension:bool) {
@@ -1678,7 +1759,7 @@ impl Turn {
                         let by = v["_answerBy"].as_str().map(str::to_owned)
                             .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
                             .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
-                        if self.answer_held_card(id,v["approved"]==true,by.clone()){continue;}
+                        if self.answer_held_card(id,v["approved"]==true,by.clone()).await{continue;}
                         if let Some((hook,tool_name,mut input))=pending.remove(id){
                             let approved = v["approved"] == true;
                             let answers = v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned();
@@ -1700,7 +1781,7 @@ impl Turn {
                             };
                             conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
                             self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
-                            self.finish_provider_card(id,Some(ResolvedCard::answered(approved,by,answers)));
+                            self.resolve_and_finish_provider_card(id,Some(ResolvedCard::answered(approved,by,answers))).await;
                         }
                     }}
                     Some("message"|"queue_send_now")=>{
@@ -2048,7 +2129,7 @@ async fn run(
         if msg["type"]=="approval_response" {
             if let Some(id)=msg["requestId"].as_str(){
                 let by = msg["_answerBy"].as_str().map(str::to_owned).or_else(|| (msg["_fromUserSocket"] == true).then(|| "ws".into()));
-                turn.answer_held_card(id,msg["approved"]==true,by);
+                turn.answer_held_card(id,msg["approved"]==true,by).await;
             }
             continue;
         }
@@ -2453,6 +2534,7 @@ impl Turn {
                         let by = cmd["_cancelBy"].as_str().unwrap_or_else(|| if cmd["_fromUserSocket"] == true { "ws" } else { "user" });
                         self.cancel_origin=Some(by.to_owned());
                         {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}
+                        pending.clear();
                         rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
                     }
                     Some("message"|"queue_send_now")=>{
@@ -2492,7 +2574,7 @@ impl Turn {
                         let by = cmd["_answerBy"].as_str().map(str::to_owned)
                             .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
                             .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
-                        self.finish_provider_card(cmd["requestId"].as_str().unwrap(),Some(ResolvedCard::answered(approved,by,None)));
+                        self.resolve_and_finish_provider_card(cmd["requestId"].as_str().unwrap(),Some(ResolvedCard::answered(approved,by,None))).await;
                     },_=>{}
                 }},
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
@@ -3363,7 +3445,7 @@ impl Turn {
                                     let by = v["_answerBy"].as_str().map(str::to_owned)
                                         .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
                                         .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
-                                    self.finish_provider_card(req_id, Some(ResolvedCard::answered(approved, by, None)));
+                                    self.resolve_and_finish_provider_card(req_id, Some(ResolvedCard::answered(approved, by, None))).await;
                                 }
                             }
                         }
@@ -3927,6 +4009,76 @@ fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command() {
         assert!(commands_rx.try_recv().is_err(), "loser must never enqueue a second decision");
         assert_eq!(delivered["approved"], if http_won { http_approved } else { ws_approved });
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ws_handoff_aborted_during_actor_shutdown_leaves_card_open_and_unclaimed() {
+    let db = crate::assistant::card_store::memory_db();
+    db.execute(
+        "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+         VALUES('card-shutdown', 'approval', '/proj', 'sess-shutdown', 'Run command', 'Body', 'open', ?1, 100, 100)",
+        [json!({"requestId":"req-shutdown"}).to_string()],
+    )
+    .unwrap();
+
+    // Fill the mailbox to capacity (1) so WS handoff must await capacity on `commands.send(v).await`.
+    let (commands_tx, commands_rx) = mpsc::channel(1);
+    commands_tx.try_send(json!({"type": "noop"})).unwrap();
+    let events = broadcast::channel(8).0;
+    let cards = Arc::new(Mutex::new(Cards::default()));
+    let state = Arc::new(Mutex::new(json!({"sessionId":"sess-shutdown","phase":"waiting_approval","pendingApproval":null})));
+    cards.lock().unwrap().offer(
+        &mut state.lock().unwrap(),
+        &events,
+        json!({"type":"approval_request","requestId":"req-shutdown","tool":"Bash","input":{"command":"printf shutdown"}}),
+    );
+
+    let st_task = state.clone();
+    let cards_task = cards.clone();
+    let tx_task = commands_tx.clone();
+    let handoff = tokio::spawn(async move {
+        dispatch_ws_provider_approval(
+            &st_task,
+            &cards_task,
+            &tx_task,
+            "req-shutdown",
+            json!({"type":"approval_response","requestId":"req-shutdown","approved":true,"_fromUserSocket":true}),
+        )
+        .await
+    });
+
+    // Wait until the handoff task has claimed the card and is awaiting the full mailbox.
+    for _ in 0..50 {
+        if !cards.lock().unwrap().claim_provider(&state.lock().unwrap(), "req-shutdown") {
+            break;
+        }
+        cards.lock().unwrap().unclaim("req-shutdown");
+        tokio::task::yield_now().await;
+    }
+    // While awaiting capacity, another concurrent WS caller sees Stale and DB card is untouched (`open`).
+    assert_eq!(
+        dispatch_ws_provider_approval(
+            &state,
+            &cards,
+            &commands_tx,
+            "req-shutdown",
+            json!({"type":"approval_response","requestId":"req-shutdown","approved":false}),
+        )
+        .await,
+        WsApprovalHandoff::Stale
+    );
+    assert_eq!(crate::assistant::card_store::read(&db, "card-shutdown").unwrap().unwrap()["status"], "open");
+
+    // Actor shuts down before reading the queued approval.
+    drop(commands_rx);
+
+    assert_eq!(handoff.await.unwrap(), WsApprovalHandoff::Closed);
+    // In-memory claim was released AND the DB card remained `open` (never marked resolved for an undispatched decision).
+    assert!(cards.lock().unwrap().claim_provider(&state.lock().unwrap(), "req-shutdown"));
+    let persisted = crate::assistant::card_store::read(&db, "card-shutdown").unwrap().unwrap();
+    assert_eq!(persisted["status"], "open");
+    assert!(persisted["answer"].is_null());
 }
 
 #[cfg(test)]

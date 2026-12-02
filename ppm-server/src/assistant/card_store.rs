@@ -162,11 +162,48 @@ pub(crate) fn failure(e: rusqlite::Error) -> Failure {
 const EXPIRED_REASON: &str = "expired";
 const EXPIRED_NOTE: &str = "Expired: nobody answered in time, so nothing was done";
 
-/// Mirrors TS `manager-signals.ts:onApprovalResolved` + `assistant-cards-db.ts:findOpenRequestCard`:
-/// resolves an open mirrored approval/question card in SQLite when the approval is settled outside
-/// `/api/assistant/cards/:id/answer` (chat WebSocket, Telegram, cancellation, turn end, or timeout).
+/// Collects every non-empty session identifier for `session_ids`, expanding `codex_sessions`
+/// row/thread aliases when the table is present.
+pub fn session_aliases(db: &Connection, session_ids: &[&str]) -> rusqlite::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for &id in session_ids {
+        if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+            out.push(id.to_owned());
+        }
+    }
+    let has_codex_sessions: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_sessions')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_codex_sessions {
+        let seed = out.clone();
+        for id in &seed {
+            let mut stmt = db.prepare_cached(
+                "SELECT id FROM codex_sessions WHERE thread_id = ?1 \
+                 UNION SELECT thread_id FROM codex_sessions WHERE id = ?1",
+            )?;
+            let rows = stmt.query_map([id], |r| r.get::<_, Option<String>>(0))?;
+            for row in rows {
+                if let Some(alias) = row? {
+                    if !alias.is_empty() && !out.contains(&alias) {
+                        out.push(alias);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Mirrors TS `manager-signals.ts:onApprovalResolved`, tightened to scope by the owning session
+/// (including canonical/row aliases) as well as `requestId` so coinciding provider-local IDs on
+/// two distinct chats never resolve the wrong chat's card.
 pub fn resolve_open_request_card_in_db(
     db: &mut Connection,
+    session_ids: &[&str],
     request_id: &str,
     approved: bool,
     reason: &str,
@@ -176,14 +213,25 @@ pub fn resolve_open_request_card_in_db(
     if by == Some("assistant_card") || request_id.is_empty() {
         return Ok(None);
     }
+    let aliases = session_aliases(db, session_ids)?;
+    if aliases.is_empty() {
+        return Ok(None);
+    }
+    let placeholders = vec!["?"; aliases.len()].join(", ");
+    let sql = format!(
+        "SELECT id, payload_json FROM assistant_cards \
+         WHERE status = 'open' AND kind IN ('approval', 'question') \
+         AND session_id IN ({placeholders}) \
+         AND json_extract(payload_json, '$.requestId') = ? \
+         ORDER BY created_at DESC LIMIT 1"
+    );
+    let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(aliases.len() + 1);
+    for a in &aliases {
+        bind.push(a);
+    }
+    bind.push(&request_id);
     let found: Option<(String, Option<String>)> = db
-        .query_row(
-            "SELECT id, payload_json FROM assistant_cards \
-             WHERE status = 'open' AND kind IN ('approval', 'question') AND json_extract(payload_json, '$.requestId') = ?1 \
-             ORDER BY created_at DESC LIMIT 1",
-            [request_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row(&sql, bind.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((card_id, payload_json)) = found else {
         return Ok(None);
@@ -224,20 +272,23 @@ pub fn resolve_open_request_card_in_db(
 
 pub async fn resolve_open_request_card(
     s: &Server,
+    session_ids: &[String],
     request_id: &str,
     approved: bool,
     reason: &str,
     by: Option<&str>,
 ) {
-    if by == Some("assistant_card") || request_id.is_empty() {
+    if by == Some("assistant_card") || request_id.is_empty() || session_ids.is_empty() {
         return;
     }
+    let sids = session_ids.to_vec();
     let req = request_id.to_owned();
     let rsn = reason.to_owned();
     let actor = by.map(str::to_owned);
     let now = jiff::Timestamp::now().as_millisecond();
     let moved = crate::api::db(s.clone(), move |db| {
-        Ok(resolve_open_request_card_in_db(db, &req, approved, &rsn, actor.as_deref(), now)?)
+        let refs: Vec<&str> = sids.iter().map(String::as_str).collect();
+        Ok(resolve_open_request_card_in_db(db, &refs, &req, approved, &rsn, actor.as_deref(), now)?)
     })
     .await;
     if let Ok(Some(Moved { ok: true, card: Some(card), waiting_moved })) = moved {
@@ -251,4 +302,46 @@ pub(crate) fn memory_db() -> Connection {
     db.execute_batch("CREATE TABLE projects(name TEXT, path TEXT);").unwrap();
     db.execute_batch(include_str!("schema.sql")).unwrap();
     db
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_open_request_card_scopes_by_session_and_codex_alias() {
+        let mut db = memory_db();
+        db.execute_batch("CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT);").unwrap();
+        db.execute("INSERT INTO codex_sessions(id, thread_id) VALUES('sess-a', 'thread-a')", []).unwrap();
+        let insert = "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                      VALUES(?1, 'approval', '/proj', ?2, 'Run command', 'Body', 'open', ?3, ?4, ?4)";
+        // sess-a card is older (created_at=100); sess-b card shares the exact same requestId and is NEWER (created_at=200).
+        db.execute(insert, params!["card-a", "sess-a", json!({"requestId":"dup-req-42"}).to_string(), 100]).unwrap();
+        db.execute(insert, params!["card-b", "sess-b", json!({"requestId":"dup-req-42"}).to_string(), 200]).unwrap();
+
+        // Empty session scope resolves nothing.
+        assert!(resolve_open_request_card_in_db(&mut db, &[], "dup-req-42", false, "answered", Some("ws"), 300).unwrap().is_none());
+
+        // Resolving via sess-a's migrated canonical thread_id resolves ONLY card-a, leaving newer card-b untouched.
+        let moved_a = resolve_open_request_card_in_db(&mut db, &["thread-a"], "dup-req-42", false, "answered", Some("ws"), 500)
+            .unwrap()
+            .expect("card-a must resolve via thread-a alias");
+        assert!(moved_a.ok);
+        let card_a = read(&db, "card-a").unwrap().unwrap();
+        let card_b = read(&db, "card-b").unwrap().unwrap();
+        assert_eq!(card_a["status"], "resolved");
+        assert_eq!(card_a["answer"]["approved"], false);
+        assert_eq!(card_a["answer"]["note"], "Answered in the manager chat");
+        assert_eq!(card_b["status"], "open");
+        assert!(card_b["answer"].is_null());
+
+        // Resolving via sess-b resolves card-b with its own independent decision.
+        let moved_b = resolve_open_request_card_in_db(&mut db, &["sess-b"], "dup-req-42", true, "answered", Some("ws"), 600)
+            .unwrap()
+            .expect("card-b must resolve for sess-b");
+        assert!(moved_b.ok);
+        let card_b_after = read(&db, "card-b").unwrap().unwrap();
+        assert_eq!(card_b_after["status"], "resolved");
+        assert_eq!(card_b_after["answer"]["approved"], true);
+    }
 }

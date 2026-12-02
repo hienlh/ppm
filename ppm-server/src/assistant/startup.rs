@@ -597,9 +597,15 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     let card_resolver = tokio::spawn(async move {
         loop {
             match card_rx.recv().await {
-                Ok(Lifecycle::ApprovalResolved { request_id, approved, reason, by, .. }) => {
+                Ok(Lifecycle::ApprovalResolved { session_id, request_id, approved, reason, by, .. }) => {
+                    let mut ids = vec![session_id.clone()];
+                    let canonical = card_server.chats.canonical_of(&session_id);
+                    if !canonical.is_empty() && !ids.contains(&canonical) {
+                        ids.push(canonical);
+                    }
                     super::card_store::resolve_open_request_card(
                         &card_server,
+                        &ids,
                         &request_id,
                         approved,
                         &reason,
