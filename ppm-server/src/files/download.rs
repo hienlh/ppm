@@ -91,9 +91,141 @@ async fn archive(
         ))
     })
     .await?;
-    let mut response = super::raw_response(file, &name, true, req).await?;
-    response
-        .headers_mut()
-        .insert("content-type", "application/zip".parse().unwrap());
-    Ok(response)
+    super::stream_file_response(file, &name, "application/zip", true, req.method()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use std::io::{Cursor, Read, Write};
+
+    #[tokio::test]
+    async fn stream_file_response_serves_unlinked_zip_tempfile_without_reopening_path() {
+        let spool = tempfile::tempfile().unwrap();
+        let mut writer = zip::ZipWriter::new(spool);
+        let options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(5));
+        writer.start_file("renamed.txt", options).unwrap();
+        writer.write_all("Xin chào\n".as_bytes()).unwrap();
+        let file = writer.finish().unwrap();
+        let expected_len = file.metadata().unwrap().len();
+
+        // HEAD returns headers and empty body without consuming or reopening path.
+        let head_file = file.try_clone().unwrap();
+        let head_res = super::super::stream_file_response(
+            head_file,
+            "nested.zip",
+            "application/zip",
+            true,
+            &axum::http::Method::HEAD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_res.status(), StatusCode::OK);
+        assert_eq!(head_res.headers()["content-type"], "application/zip");
+        assert_eq!(head_res.headers()["content-length"], expected_len.to_string());
+        assert_eq!(
+            head_res.headers()["content-disposition"],
+            "attachment; filename=\"nested.zip\""
+        );
+        assert!(to_bytes(head_res.into_body(), usize::MAX).await.unwrap().is_empty());
+
+        // GET streams the complete ZIP directly from the open handle.
+        let res = super::super::stream_file_response(
+            file,
+            "nested.zip",
+            "application/zip",
+            true,
+            &axum::http::Method::GET,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], "application/zip");
+        assert_eq!(res.headers()["content-length"], expected_len.to_string());
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.len() as u64, expected_len);
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(body)).unwrap();
+        let mut entry = archive.by_name("renamed.txt").unwrap();
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "Xin chào\n");
+    }
+
+    #[tokio::test]
+    async fn archive_route_streams_folder_zip_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(proj.join("nested/.git")).unwrap();
+        std::fs::write(proj.join("nested/hello.txt"), "Xin chào\n").unwrap();
+        std::fs::write(proj.join("nested/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let s = crate::test_server(&home);
+        {
+            let db = s._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+
+        let mut q = Params::new();
+        q.insert("path".into(), "nested".into());
+
+        // End-to-end GET through the ZIP archive route (spools via tempfile::tempfile() and streams open handle).
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/api/project/demo/files/download/zip?path=nested")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = archive(State(s.clone()), Path("demo".into()), Query(q.clone()), req)
+            .await
+            .expect("GET /files/download/zip must stream directly from open spool handle");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], "application/zip");
+        assert_eq!(
+            res.headers()["content-disposition"],
+            "attachment; filename=\"nested.zip\""
+        );
+        let declared_len: usize = res.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.len(), declared_len);
+
+        let mut zip = zip::ZipArchive::new(Cursor::new(body)).unwrap();
+        assert_eq!(zip.len(), 1, ".git must be skipped");
+        let mut entry = zip.by_name("hello.txt").unwrap();
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "Xin chào\n");
+
+        // End-to-end HEAD returns identical headers and an empty body.
+        let head_req = axum::http::Request::builder()
+            .method(axum::http::Method::HEAD)
+            .uri("/api/project/demo/files/download/zip?path=nested")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let head_res = archive(State(s), Path("demo".into()), Query(q), head_req)
+            .await
+            .expect("HEAD /files/download/zip must succeed");
+        assert_eq!(head_res.status(), StatusCode::OK);
+        assert_eq!(head_res.headers()["content-type"], "application/zip");
+        assert_eq!(
+            head_res.headers()["content-length"],
+            declared_len.to_string()
+        );
+        assert!(to_bytes(head_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty());
+    }
 }
