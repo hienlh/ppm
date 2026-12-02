@@ -1584,18 +1584,86 @@ pub(crate) fn is_path_owned_by_current_user(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Returns true if an already-opened `file` handle is owned by the current user (no path TOCTOU).
-#[cfg(any(not(unix), test))]
-pub(crate) fn is_file_owned_by_current_user(file: &File) -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(file.metadata()?.uid() == rustix::process::geteuid().as_raw())
+/// Principal classification of a Windows DACL ACE for handle privacy checks.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsAcePrincipal {
+    CurrentUser,
+    LocalSystem,
+    Other,
+}
+
+/// ACE type classification for Windows handle privacy checks.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsAceKind {
+    AccessAllowed,
+    AccessDenied,
+    Other,
+}
+
+/// Decoded ACE entry evaluated by [`evaluate_windows_dacl_privacy`].
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsDaclAce {
+    pub(crate) kind: WindowsAceKind,
+    pub(crate) principal: WindowsAcePrincipal,
+}
+
+/// Result of checking a Windows file or directory handle's owner SID and DACL.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsPrivacyCheck {
+    Private,
+    NotOwnedByCurrentUser,
+    ReadableByOthers,
+}
+
+/// Evaluates whether a Windows security descriptor is private to the current user (and
+/// `LOCAL_SYSTEM`):
+/// - Owner SID must match the current user.
+/// - A non-NULL DACL must be present (`SE_DACL_PRESENT` with non-null `PACL`; a NULL or absent
+///   DACL grants full access to everyone and is refused).
+/// - Every ACE must be `ACCESS_DENIED_ACE_TYPE`, or `ACCESS_ALLOWED_ACE_TYPE` granted solely to
+///   `CurrentUser` or `LocalSystem`. Any allow ACE for another principal (e.g. Everyone, Users,
+///   Authenticated Users, Administrators, another user) or any unrecognized/object/callback ACE
+///   type fails closed as [`WindowsPrivacyCheck::ReadableByOthers`].
+#[cfg(any(windows, test))]
+pub(crate) fn evaluate_windows_dacl_privacy(
+    owner_matches_current_user: bool,
+    dacl_present: bool,
+    dacl_is_null: bool,
+    aces: &[WindowsDaclAce],
+) -> WindowsPrivacyCheck {
+    if !owner_matches_current_user {
+        return WindowsPrivacyCheck::NotOwnedByCurrentUser;
     }
-    #[cfg(windows)]
-    {
-        windows_file_owned_by_current_user(file)
+    if !dacl_present || dacl_is_null {
+        return WindowsPrivacyCheck::ReadableByOthers;
     }
+    for ace in aces {
+        match ace.kind {
+            WindowsAceKind::AccessDenied => {}
+            WindowsAceKind::AccessAllowed => {
+                if !matches!(
+                    ace.principal,
+                    WindowsAcePrincipal::CurrentUser | WindowsAcePrincipal::LocalSystem
+                ) {
+                    return WindowsPrivacyCheck::ReadableByOthers;
+                }
+            }
+            WindowsAceKind::Other => return WindowsPrivacyCheck::ReadableByOthers,
+        }
+    }
+    WindowsPrivacyCheck::Private
+}
+
+/// Inspects an already-opened `file` (or directory) handle's owner SID and DACL without any
+/// pathname TOCTOU, refusing non-owner handles, NULL/missing DACLs, and any allow ACE for a
+/// principal other than the current user or `LOCAL_SYSTEM`.
+#[cfg(windows)]
+pub(crate) fn check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck> {
+    windows_check_file_privacy(file)
 }
 
 /// Sends a named POSIX signal (`TERM`, `KILL`, `STOP`, `CONT`, `HUP`, `INT`, `USR1`, `USR2`).
@@ -2506,20 +2574,12 @@ fn windows_current_user_sid() -> io::Result<WindowsCurrentUserSid> {
 }
 
 #[cfg(windows)]
-fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuard> {
+fn windows_current_user_sid_string() -> io::Result<String> {
     use std::ffi::c_void;
-
-    const SDDL_REVISION_1: u32 = 1;
 
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertSidToStringSidW(Sid: *mut c_void, StringSid: *mut *mut u16) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            StringSecurityDescriptor: *const u16,
-            StringSDRevision: u32,
-            SecurityDescriptor: *mut *mut c_void,
-            SecurityDescriptorSize: *mut u32,
-        ) -> i32;
     }
 
     let current_sid = windows_current_user_sid()?;
@@ -2542,7 +2602,26 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
     if sid_str.is_empty() || !sid_str.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(io::Error::other("unexpected SID format"));
     }
+    Ok(sid_str)
+}
 
+#[cfg(windows)]
+fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuard> {
+    use std::ffi::c_void;
+
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: *const u16,
+            StringSDRevision: u32,
+            SecurityDescriptor: *mut *mut c_void,
+            SecurityDescriptorSize: *mut u32,
+        ) -> i32;
+    }
+
+    let sid_str = windows_current_user_sid_string()?;
     let inherit = if for_dir { "OICI" } else { "" };
     let sddl = format!("D:P(A;{inherit};FA;;;{sid_str})(A;{inherit};FA;;;SY)\0");
     let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
@@ -2616,12 +2695,39 @@ fn windows_path_owned_by_current_user(path: &Path) -> io::Result<bool> {
 }
 
 #[cfg(windows)]
-fn windows_file_owned_by_current_user(file: &File) -> io::Result<bool> {
+fn windows_check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
 
     const SE_FILE_OBJECT: u32 = 1;
-    const OWNER_SECURITY_INFORMATION: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        _ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    struct AccessAllowedAce {
+        _header: AceHeader,
+        _mask: u32,
+        sid_start: u32,
+    }
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -2635,20 +2741,44 @@ fn windows_file_owned_by_current_user(file: &File) -> io::Result<bool> {
             ppSacl: *mut *mut c_void,
             ppSecurityDescriptor: *mut *mut c_void,
         ) -> u32;
+        fn GetSecurityDescriptorControl(
+            pSecurityDescriptor: *mut c_void,
+            pControl: *mut u16,
+            lpdwRevision: *mut u32,
+        ) -> i32;
+        fn GetAclInformation(
+            pAcl: *mut c_void,
+            pAclInformation: *mut c_void,
+            nAclInformationLength: u32,
+            dwAclInformationClass: u32,
+        ) -> i32;
+        fn GetAce(pAcl: *mut c_void, dwAceIndex: u32, pAce: *mut *mut c_void) -> i32;
+        fn ConvertStringSidToSidW(StringSid: *const u16, Sid: *mut *mut c_void) -> i32;
+        fn IsValidSid(pSid: *mut c_void) -> i32;
         fn EqualSid(pSid1: *mut c_void, pSid2: *mut c_void) -> i32;
     }
 
     let current = windows_current_user_sid()?;
+    let system_sid_w: Vec<u16> = "S-1-5-18\0".encode_utf16().collect();
+    let mut system_sid: *mut c_void = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(system_sid_w.as_ptr(), &mut system_sid) } == 0
+        || system_sid.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _system_guard = LocalMemGuard(system_sid);
+
     let mut owner_sid: *mut c_void = std::ptr::null_mut();
+    let mut dacl: *mut c_void = std::ptr::null_mut();
     let mut sd: *mut c_void = std::ptr::null_mut();
     let rc = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner_sid,
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            &mut dacl,
             std::ptr::null_mut(),
             &mut sd,
         )
@@ -2657,10 +2787,181 @@ fn windows_file_owned_by_current_user(file: &File) -> io::Result<bool> {
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
     let _sd_guard = LocalMemGuard(sd);
-    if owner_sid.is_null() {
-        return Ok(false);
+
+    let owner_matches = !owner_sid.is_null()
+        && unsafe { IsValidSid(owner_sid) != 0 && EqualSid(owner_sid, current.as_ptr()) != 0 };
+
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { EqualSid(owner_sid, current.as_ptr()) != 0 })
+    let dacl_present = (control & SE_DACL_PRESENT) != 0;
+    let dacl_is_null = dacl.is_null();
+
+    let mut aces = Vec::new();
+    if dacl_present && !dacl_is_null {
+        let mut size_info = AclSizeInformation::default();
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                &mut size_info as *mut AclSizeInformation as *mut c_void,
+                std::mem::size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        aces.reserve(size_info.ace_count as usize);
+        for idx in 0..size_info.ace_count {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let hdr = unsafe { &*(ace_ptr as *const AceHeader) };
+            let entry = match hdr.ace_type {
+                ACCESS_DENIED_ACE_TYPE => WindowsDaclAce {
+                    kind: WindowsAceKind::AccessDenied,
+                    principal: WindowsAcePrincipal::Other,
+                },
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if (hdr.ace_size as usize) < std::mem::size_of::<AccessAllowedAce>() {
+                        WindowsDaclAce {
+                            kind: WindowsAceKind::Other,
+                            principal: WindowsAcePrincipal::Other,
+                        }
+                    } else {
+                        let ace = unsafe { &*(ace_ptr as *const AccessAllowedAce) };
+                        let ace_sid = (&ace.sid_start as *const u32) as *mut c_void;
+                        if unsafe { IsValidSid(ace_sid) == 0 } {
+                            WindowsDaclAce {
+                                kind: WindowsAceKind::Other,
+                                principal: WindowsAcePrincipal::Other,
+                            }
+                        } else {
+                            let principal = if unsafe { EqualSid(ace_sid, current.as_ptr()) != 0 } {
+                                WindowsAcePrincipal::CurrentUser
+                            } else if unsafe { EqualSid(ace_sid, system_sid) != 0 } {
+                                WindowsAcePrincipal::LocalSystem
+                            } else {
+                                WindowsAcePrincipal::Other
+                            };
+                            WindowsDaclAce {
+                                kind: WindowsAceKind::AccessAllowed,
+                                principal,
+                            }
+                        }
+                    }
+                }
+                _ => WindowsDaclAce {
+                    kind: WindowsAceKind::Other,
+                    principal: WindowsAcePrincipal::Other,
+                },
+            };
+            aces.push(entry);
+        }
+    }
+
+    Ok(evaluate_windows_dacl_privacy(
+        owner_matches,
+        dacl_present,
+        dacl_is_null,
+        &aces,
+    ))
+}
+
+/// Test helper: sets a protected owner+SYSTEM DACL plus optional `extra_aces` SDDL fragment
+/// (e.g. `"(A;;FR;;;WD)"`) on `path`.
+#[cfg(all(windows, test))]
+pub(crate) fn test_set_path_dacl_sddl(
+    path: &Path,
+    for_dir: bool,
+    extra_aces: &str,
+) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: *const u16,
+            StringSDRevision: u32,
+            SecurityDescriptor: *mut *mut c_void,
+            SecurityDescriptorSize: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            pSecurityDescriptor: *mut c_void,
+            lpbDaclPresent: *mut i32,
+            pDacl: *mut *mut c_void,
+            lpbDaclDefaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            pObjectName: *mut u16,
+            ObjectType: u32,
+            SecurityInfo: u32,
+            psidOwner: *mut c_void,
+            psidGroup: *mut c_void,
+            pDacl: *mut c_void,
+            pSacl: *mut c_void,
+        ) -> u32;
+    }
+
+    let sid_str = windows_current_user_sid_string()?;
+    let inherit = if for_dir { "OICI" } else { "" };
+    let sddl = format!("D:P(A;{inherit};FA;;;{sid_str})(A;{inherit};FA;;;SY){extra_aces}\0");
+    let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _sd_guard = LocalMemGuard(sd);
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    if unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+    } == 0
+        || dacl_present == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -3131,7 +3432,11 @@ mod tests {
         {
             let mut f = open_append_create_private_0600(&fpath).unwrap();
             f.write_all(b"x").unwrap();
-            assert!(is_file_owned_by_current_user(&f).unwrap());
+        }
+        #[cfg(windows)]
+        {
+            let rf = open_regular_nofollow(&fpath).unwrap();
+            assert_eq!(check_file_privacy(&rf).unwrap(), WindowsPrivacyCheck::Private);
         }
         assert_eq!(
             file_identity_from_path(&fpath).unwrap(),
@@ -3140,6 +3445,83 @@ mod tests {
         publish_noreplace_at(&priv_dir, "secret.key", b"first-winner").unwrap();
         publish_noreplace_at(&priv_dir, "secret.key", b"second-loser").unwrap();
         assert_eq!(fs::read(priv_dir.join("secret.key")).unwrap(), b"first-winner");
+    }
+
+    #[test]
+    fn windows_dacl_privacy_policy_enforces_owner_and_system_only() {
+        let owner_and_system = [
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::CurrentUser,
+            },
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::LocalSystem,
+            },
+        ];
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &owner_and_system),
+            WindowsPrivacyCheck::Private
+        );
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &owner_and_system[..1]),
+            WindowsPrivacyCheck::Private
+        );
+
+        // Extra readable principal (e.g. Everyone, Users, Authenticated Users, another user) must fail.
+        let with_extra_reader = [
+            owner_and_system[0],
+            owner_and_system[1],
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::Other,
+            },
+        ];
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &with_extra_reader),
+            WindowsPrivacyCheck::ReadableByOthers
+        );
+
+        // Deny ACEs do not grant read access, while any non-(owner|SYSTEM) allow or unknown ACE fails closed.
+        let with_deny = [
+            owner_and_system[0],
+            owner_and_system[1],
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessDenied,
+                principal: WindowsAcePrincipal::Other,
+            },
+        ];
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &with_deny),
+            WindowsPrivacyCheck::Private
+        );
+        let with_unknown_ace = [
+            owner_and_system[0],
+            WindowsDaclAce {
+                kind: WindowsAceKind::Other,
+                principal: WindowsAcePrincipal::CurrentUser,
+            },
+        ];
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &with_unknown_ace),
+            WindowsPrivacyCheck::ReadableByOthers
+        );
+
+        // Absent or NULL DACL grants everyone full access and must be refused.
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, false, false, &owner_and_system),
+            WindowsPrivacyCheck::ReadableByOthers
+        );
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, true, &[]),
+            WindowsPrivacyCheck::ReadableByOthers
+        );
+
+        // Wrong owner fails even if the DACL looks private.
+        assert_eq!(
+            evaluate_windows_dacl_privacy(false, true, false, &owner_and_system),
+            WindowsPrivacyCheck::NotOwnedByCurrentUser
+        );
     }
 
     #[test]

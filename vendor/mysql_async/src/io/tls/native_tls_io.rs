@@ -56,6 +56,8 @@ impl Endpoint {
             Endpoint::Secure(_) => unreachable!(),
             #[cfg(unix)]
             Endpoint::Socket(_) => unreachable!(),
+            // PPM-PATCH
+            Endpoint::Custom(_) => unreachable!(),
         };
 
         Ok(())

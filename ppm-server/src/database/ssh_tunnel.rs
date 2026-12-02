@@ -927,44 +927,6 @@ pub(crate) async fn socket_bridge(settings: &Settings, target: &Target) -> Resul
     Ok(path)
 }
 
-/// One-shot loopback TCP bridge for non-Unix hosts (Windows), where `mysql_async` cannot dial a
-/// Unix domain socket. Binds `127.0.0.1:0`, accepts at most ONE connection within `accept_timeout`,
-/// drops the listener immediately on accept (or timeout) so no second local process can connect,
-/// and copies bidirectionally into the SSH tunnel stream.
-#[cfg(any(not(unix), test))]
-async fn spawn_one_shot_tcp_bridge<S>(mut stream: S, accept_timeout: Duration) -> io::Result<u16>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let port = listener.local_addr()?.port();
-    tokio::spawn(async move {
-        let accepted = tokio::time::timeout(accept_timeout, listener.accept()).await;
-        // Close the listener immediately so no second connection can ride the tunnel.
-        drop(listener);
-        if let Ok(Ok((mut local, _))) = accepted {
-            let _ = local.set_nodelay(true);
-            let _ = tokio::io::copy_bidirectional(&mut local, &mut stream).await;
-        }
-    });
-    Ok(port)
-}
-
-#[cfg(not(unix))]
-pub(crate) async fn tcp_bridge(settings: &Settings, target: &Target) -> Result<u16, SshError> {
-    // Authenticate the SSH hop first so SSH errors report as tunnel errors, not driver errors.
-    let stream = open(settings, target).await?;
-    let made = |e: io::Error| {
-        SshError::new(
-            Kind::Network,
-            format!("Cannot make the tunnel's loopback bridge: {e}"),
-        )
-    };
-    spawn_one_shot_tcp_bridge(stream, Duration::from_secs(30))
-        .await
-        .map_err(made)
-}
-
 /// Tests only: how long an unused session stays open.
 #[allow(dead_code)]
 pub(crate) fn set_idle_close_ms(ms: u64) {
@@ -1001,43 +963,5 @@ mod tests {
     fn port_22_is_written_bare() {
         assert_eq!(known_host_name("Host.Example", 22), "host.example");
         assert_eq!(known_host_name("host", 2200), "[host]:2200");
-    }
-
-    #[tokio::test]
-    async fn tcp_bridge_forwards_one_connection_and_refuses_second() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (bridge_stream, mut remote) = tokio::io::duplex(1024);
-        let port = spawn_one_shot_tcp_bridge(bridge_stream, Duration::from_secs(5))
-            .await
-            .unwrap();
-
-        let mut client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-            .await
-            .unwrap();
-        client.write_all(b"hello-tunnel").await.unwrap();
-        let mut received = [0u8; 12];
-        remote.read_exact(&mut received).await.unwrap();
-        assert_eq!(&received, b"hello-tunnel");
-
-        // While the first connection is still open, the listener must already be closed.
-        let second = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await;
-        assert!(second.is_err(), "second connection must be refused after first accept");
-
-        remote.write_all(b"reply-ok").await.unwrap();
-        let mut reply = [0u8; 8];
-        client.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"reply-ok");
-    }
-
-    #[tokio::test]
-    async fn tcp_bridge_closes_listener_after_accept_timeout() {
-        let (bridge_stream, _remote) = tokio::io::duplex(64);
-        let port = spawn_one_shot_tcp_bridge(bridge_stream, Duration::from_millis(50))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let late = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await;
-        assert!(late.is_err(), "listener must close when no client connects before timeout");
     }
 }

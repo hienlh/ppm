@@ -38,6 +38,30 @@ fn refuse(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+#[cfg(any(not(unix), test))]
+fn validate_windows_dir_privacy(check: crate::platform::WindowsPrivacyCheck) -> io::Result<()> {
+    match check {
+        crate::platform::WindowsPrivacyCheck::Private => Ok(()),
+        crate::platform::WindowsPrivacyCheck::NotOwnedByCurrentUser
+        | crate::platform::WindowsPrivacyCheck::ReadableByOthers => {
+            Err(refuse("The secrets folder must be private to this user"))
+        }
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn validate_windows_key_privacy(check: crate::platform::WindowsPrivacyCheck) -> io::Result<()> {
+    match check {
+        crate::platform::WindowsPrivacyCheck::Private => Ok(()),
+        crate::platform::WindowsPrivacyCheck::NotOwnedByCurrentUser => {
+            Err(refuse("The database key belongs to another user"))
+        }
+        crate::platform::WindowsPrivacyCheck::ReadableByOthers => {
+            Err(refuse("The database key is readable by other users"))
+        }
+    }
+}
+
 fn private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -66,10 +90,7 @@ fn private_dir(dir: &Path) -> io::Result<()> {
         }
         let dir_handle = crate::platform::open_dir_nofollow(dir)
             .map_err(|_| refuse("The secrets folder is not a folder"))?;
-        if !crate::platform::is_file_owned_by_current_user(&dir_handle)? {
-            return Err(refuse("The secrets folder must be private to this user"));
-        }
-        Ok(())
+        validate_windows_dir_privacy(crate::platform::check_file_privacy(&dir_handle)?)
     }
 }
 
@@ -90,9 +111,8 @@ fn read_key(path: &Path) -> io::Result<[u8; 32]> {
     }
     #[cfg(not(unix))]
     {
-        if !crate::platform::is_file_owned_by_current_user(&file)? {
-            return Err(refuse("The database key belongs to another user"));
-        }
+        // Validate both owner SID and DACL on the opened handle before reading any key bytes.
+        validate_windows_key_privacy(crate::platform::check_file_privacy(&file)?)?;
     }
     if crate::platform::file_nlink(&file)? != 1 {
         return Err(refuse("The database key has another hard link"));
@@ -293,6 +313,18 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             assert!(load_key(&data, &guard).is_ok());
         }
+        #[cfg(windows)]
+        {
+            // Extra readable principal (Everyone / Users) on an existing user-owned 32-byte key must be refused.
+            crate::platform::test_set_path_dacl_sddl(&path, false, "(A;;FR;;;WD)").unwrap();
+            let err = load_key(&data, &guard).unwrap_err();
+            assert!(err.to_string().contains("readable by other users"), "{err}");
+            crate::platform::test_set_path_dacl_sddl(&path, false, "(A;;FR;;;BU)").unwrap();
+            assert!(load_key(&data, &guard).is_err());
+            // Restoring owner+SYSTEM only must be accepted again.
+            crate::platform::test_set_path_dacl_sddl(&path, false, "").unwrap();
+            assert!(load_key(&data, &guard).is_ok());
+        }
         let alias = t.path().join("alias");
         fs::hard_link(&path, &alias).unwrap();
         assert!(load_key(&data, &guard).is_err());
@@ -315,14 +347,60 @@ mod tests {
         assert!(load_key(&data, &guard).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn refuses_a_secrets_folder_open_to_others() {
         let (_t, data, _home, guard) = setup();
-        fs::create_dir(data.join("secrets")).unwrap();
-        fs::set_permissions(data.join("secrets"), fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = data.join("secrets");
+        fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(windows)]
+        crate::platform::test_set_path_dacl_sddl(&dir, true, "(A;OICI;FR;;;WD)").unwrap();
         assert!(load_key(&data, &guard).is_err());
         assert!(!key_path(&data).exists());
+    }
+
+    #[test]
+    fn windows_key_and_dir_privacy_accept_owner_plus_system_and_refuse_extra_readable_principal() {
+        use crate::platform::{
+            evaluate_windows_dacl_privacy, WindowsAceKind, WindowsAcePrincipal, WindowsDaclAce,
+        };
+
+        let owner_and_system = [
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::CurrentUser,
+            },
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::LocalSystem,
+            },
+        ];
+        let ok = evaluate_windows_dacl_privacy(true, true, false, &owner_and_system);
+        assert!(validate_windows_key_privacy(ok).is_ok());
+        assert!(validate_windows_dir_privacy(ok).is_ok());
+
+        let with_extra_reader = [
+            owner_and_system[0],
+            owner_and_system[1],
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::Other,
+            },
+        ];
+        let leaked = evaluate_windows_dacl_privacy(true, true, false, &with_extra_reader);
+        let key_err = validate_windows_key_privacy(leaked).unwrap_err();
+        assert!(key_err.to_string().contains("readable by other users"), "{key_err}");
+        let dir_err = validate_windows_dir_privacy(leaked).unwrap_err();
+        assert!(dir_err.to_string().contains("private to this user"), "{dir_err}");
+
+        let wrong_owner = evaluate_windows_dacl_privacy(false, true, false, &owner_and_system);
+        let owner_err = validate_windows_key_privacy(wrong_owner).unwrap_err();
+        assert!(owner_err.to_string().contains("another user"), "{owner_err}");
+
+        let null_dacl = evaluate_windows_dacl_privacy(true, true, true, &[]);
+        assert!(validate_windows_key_privacy(null_dacl).is_err());
+        assert!(validate_windows_dir_privacy(null_dacl).is_err());
     }
 
     #[test]
