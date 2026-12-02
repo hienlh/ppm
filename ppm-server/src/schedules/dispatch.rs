@@ -834,12 +834,6 @@ async fn pause(s: &Server, schedule: &Value, reason: &str) {
     .await;
 }
 
-/// The fire stays held until a later turn ends or one of its schedules comes due; whether this
-/// schedule's pending fire is held is read from the chat's hold.
-pub fn is_held(s: &Server, session: &str) -> bool {
-    s.schedules.dispatch().0.lock().unwrap().held.contains(session)
-}
-
 /// Hands every fire still pending to the dispatcher: a pending fire outlives a restart.
 pub async fn hand_over_pending(s: &Server) {
     let pending = q(s, |db| store::query(db, "SELECT * FROM schedules WHERE kind='session' AND enabled=1 AND paused_reason IS NULL AND pending_since IS NOT NULL ORDER BY pending_since, id", [])).await.unwrap_or_default();

@@ -51,7 +51,7 @@ fn parse_body(v: Option<&Value>, required: bool) -> Res<Option<String>> {
 }
 fn guest_of(actor: &Option<Actor>) -> Res<Option<Guest>> {
     match actor {
-        None | Some(Actor::Owner) => Ok(None),
+        None => Ok(None),
         Some(Actor::Guest { who, .. }) => {
             if !link_id(&who.link_id) || !key_hash(&who.key_hash) {
                 return Err(bad_comment("Invalid reviewer"));
@@ -62,7 +62,7 @@ fn guest_of(actor: &Option<Actor>) -> Res<Option<Guest>> {
 }
 fn new_author(actor: &Option<Actor>) -> Res<Author> {
     match actor {
-        None | Some(Actor::Owner) => Ok(Author::Owner),
+        None => Ok(Author::Owner),
         Some(Actor::Guest { who, name }) => {
             let who = guest_of(actor)?.unwrap_or_else(|| who.clone());
             let name = parse_guest_name(name.as_ref().map(|n| Value::String(n.clone())).as_ref()).map_err(bad_comment)?;

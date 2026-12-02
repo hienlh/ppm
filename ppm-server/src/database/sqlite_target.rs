@@ -430,10 +430,6 @@ pub(super) async fn with_file<T: Send + 'static>(
     .map_err(|e| bad(e.to_string()))?
 }
 
-pub(super) fn refuse(status: StatusCode, message: &str) -> Response {
-    super::server_routes::refuse(status, message)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

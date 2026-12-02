@@ -165,7 +165,6 @@ fn strip_tag_pairs(text: &str, names: &dyn Fn(&str) -> bool, keep_inner: bool) -
 }
 
 fn parse_user_message(content: &str) -> Parsed {
-    static IDE: OnceLock<Regex> = OnceLock::new();
     static FENCE: OnceLock<Regex> = OnceLock::new();
     static INLINE: OnceLock<Regex> = OnceLock::new();
     static SINGLE: OnceLock<Regex> = OnceLock::new();
@@ -463,7 +462,6 @@ fn attach(scan: &mut Scan, uuid: &str, counts: bool) {
 struct Session {
     id: String,
     path: PathBuf,
-    project_path: String,
     project: String,
 }
 
@@ -494,7 +492,7 @@ fn resolve(project: &str, project_path: &str, query: &HashMap<String, String>, i
     if !path.is_file() {
         return Err(missing());
     }
-    Ok(Session { id: id.to_string(), path, project_path: project_path.to_string(), project: project.to_string() })
+    Ok(Session { id: id.to_string(), path, project: project.to_string() })
 }
 
 pub(crate) fn title_of(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {

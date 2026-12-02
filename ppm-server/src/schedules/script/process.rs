@@ -76,15 +76,10 @@ pub struct ScriptInit {
 
 #[derive(Clone, Debug)]
 pub struct ScriptExit {
-    pub code: Option<i32>,
-    /// The harness reported `done`: the script's function returned or threw.
-    pub finished: bool,
     /// What the script threw, or why it ended without finishing. Not yet masked.
     pub error: Option<String>,
     /// `ctx.state` as JSON when the script finished.
     pub state: Option<String>,
-    /// Set when PPM ended the run: a stop, a timeout, a missed heartbeat.
-    pub stop_reason: Option<String>,
 }
 
 pub type OnLine = Arc<dyn Fn(&str, bool) + Send + Sync>;
@@ -120,13 +115,7 @@ fn build_exit(
     reason: Option<String>,
 ) -> ScriptExit {
     match done {
-        Some((state, error)) => ScriptExit {
-            code: status,
-            finished: true,
-            error,
-            state,
-            stop_reason: reason,
-        },
+        Some((state, error)) => ScriptExit { error, state },
         None => {
             let error = match (&reason, status) {
                 (Some(r), _) => Some(format!("Stopped: {r}")),
@@ -136,13 +125,7 @@ fn build_exit(
                     code.map_or("unknown".to_owned(), |c| c.to_string())
                 )),
             };
-            ScriptExit {
-                code: status,
-                finished: false,
-                error,
-                state: None,
-                stop_reason: reason,
-            }
+            ScriptExit { error, state: None }
         }
     }
 }
@@ -400,7 +383,7 @@ impl ScriptProcess {
                 return exit;
             }
             if rx.changed().await.is_err() {
-                return rx.borrow().clone().unwrap_or(ScriptExit { code: None, finished: false, error: Some("lost".into()), state: None, stop_reason: None });
+                return rx.borrow().clone().unwrap_or(ScriptExit { error: Some("lost".into()), state: None });
             }
         }
     }

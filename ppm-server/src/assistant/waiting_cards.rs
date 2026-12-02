@@ -10,7 +10,6 @@ use super::report_tools::clean_card_title;
 use super::telegram::{deciding_input::deciding_input, questions};
 use serde_json::{json, Map, Value};
 
-pub const DESIGN_REASON: &str = "Answer it in the design in PPM: a Design chat is answered where its canvas is.";
 pub const MCP_SIGN_IN_REASON: &str = "Sign in from the chat in PPM; the chat cannot use the server until then.";
 /// Why a card that takes a password typed into PPM is answered there and nowhere else.
 pub const PPM_ONLY_REASON: &str = "Answer it in the chat in PPM: it needs a password typed there, which is never asked for anywhere else.";

@@ -34,7 +34,6 @@ enum Tok {
     Space,
     Unknown,
     End,
-    Invalid,
 }
 impl Tok {
     fn fixed(self, n: usize) -> Option<i64> {
@@ -476,7 +475,6 @@ pub fn parse_ms_in(input: &str, zone: &TimeZone) -> Option<i64> {
                 }
             }
             Tok::Sym('+' | '-' | ')') if read_number => return None,
-            Tok::Invalid => return None,
             _ => {}
         }
     }

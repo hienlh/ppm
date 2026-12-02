@@ -785,6 +785,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn test_install_build() -> &'static str {
+        if whisper_build_asset("cpu", current_platform(), current_arch()).is_some() {
+            "cpu"
+        } else {
+            "system"
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_start_whisper_install_claims_atomically_and_blocks_uninstall() {
         let dir = tempfile::tempdir().unwrap();
@@ -833,7 +842,7 @@ mod tests {
             threads.push(std::thread::spawn(move || {
                 b.wait();
                 let _guard = rt.enter();
-                start_whisper_install(&st, &h, Some(DEFAULT_MODEL_ID), Some("cpu"))
+                start_whisper_install(&st, &h, Some(DEFAULT_MODEL_ID), Some(test_install_build()))
             }));
         }
         let mut ok_count = 0usize;
@@ -903,7 +912,7 @@ mod tests {
             .unwrap();
 
         let state = SpeechState::default();
-        start_whisper_install(&state, home, Some(DEFAULT_MODEL_ID), Some("cpu")).unwrap();
+        start_whisper_install(&state, home, Some(DEFAULT_MODEL_ID), Some(test_install_build())).unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             let st = get_whisper_status(&state, home);

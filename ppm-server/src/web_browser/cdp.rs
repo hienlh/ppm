@@ -31,6 +31,7 @@ const DEVTOOLS_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CdpTransportKind {
+    #[cfg(unix)]
     Pipe,
     Port,
 }
@@ -102,6 +103,7 @@ pub fn chrome_launch_args(
         "--window-size=1280,800".into(),
     ];
     match transport {
+        #[cfg(unix)]
         CdpTransportKind::Pipe => args.push("--remote-debugging-pipe".into()),
         CdpTransportKind::Port => {
             let port = devtools_port
@@ -737,96 +739,87 @@ pub async fn start_chrome(
         .kill_on_drop(false);
 
     let (child, cdp) = match transport {
+        #[cfg(unix)]
         CdpTransportKind::Pipe => {
-            #[cfg(unix)]
-            {
-                let (to_r, mut to_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
-                let (mut from_r, from_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
-                let to_r_fd = to_r.as_raw_fd();
-                let from_w_fd = from_w.as_raw_fd();
-                // SAFETY: runs in forked child before exec, uses only async-signal-safe fcntl/dup2.
-                unsafe {
-                    cmd.as_std_mut().pre_exec(move || {
-                        let tmp_r = rustix::io::fcntl_dupfd_cloexec(
-                            BorrowedFd::borrow_raw(to_r_fd),
-                            10,
-                        )
-                        .map_err(std::io::Error::from)?;
-                        let tmp_w = rustix::io::fcntl_dupfd_cloexec(
-                            BorrowedFd::borrow_raw(from_w_fd),
-                            10,
-                        )
-                        .map_err(std::io::Error::from)?;
-                        let mut fd3 = OwnedFd::from_raw_fd(3);
-                        rustix::io::dup2(&tmp_r, &mut fd3).map_err(std::io::Error::from)?;
-                        std::mem::forget(fd3);
-                        let mut fd4 = OwnedFd::from_raw_fd(4);
-                        rustix::io::dup2(&tmp_w, &mut fd4).map_err(std::io::Error::from)?;
-                        std::mem::forget(fd4);
-                        Ok(())
-                    });
-                }
-                let child = cmd
-                    .spawn()
-                    .map_err(|e| format!("failed to spawn browser {executable}: {e}"))?;
-                drop(to_r);
-                drop(from_w);
-
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-                let (conn, pending, events, closed) = CdpConnection::new(out_tx);
-                let closed_w = closed.clone();
-                tokio::task::spawn_blocking(move || {
-                    while let Some(msg) = out_rx.blocking_recv() {
-                        if to_w.write_all(msg.as_bytes()).is_err()
-                            || to_w.write_all(&[0u8]).is_err()
-                            || to_w.flush().is_err()
-                        {
-                            break;
-                        }
-                    }
-                    closed_w.store(true, Ordering::SeqCst);
+            let (to_r, mut to_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
+            let (mut from_r, from_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
+            let to_r_fd = to_r.as_raw_fd();
+            let from_w_fd = from_w.as_raw_fd();
+            // SAFETY: runs in forked child before exec, uses only async-signal-safe fcntl/dup2.
+            unsafe {
+                cmd.as_std_mut().pre_exec(move || {
+                    let tmp_r = rustix::io::fcntl_dupfd_cloexec(
+                        BorrowedFd::borrow_raw(to_r_fd),
+                        10,
+                    )
+                    .map_err(std::io::Error::from)?;
+                    let tmp_w = rustix::io::fcntl_dupfd_cloexec(
+                        BorrowedFd::borrow_raw(from_w_fd),
+                        10,
+                    )
+                    .map_err(std::io::Error::from)?;
+                    let mut fd3 = OwnedFd::from_raw_fd(3);
+                    rustix::io::dup2(&tmp_r, &mut fd3).map_err(std::io::Error::from)?;
+                    std::mem::forget(fd3);
+                    let mut fd4 = OwnedFd::from_raw_fd(4);
+                    rustix::io::dup2(&tmp_w, &mut fd4).map_err(std::io::Error::from)?;
+                    std::mem::forget(fd4);
+                    Ok(())
                 });
-                tokio::task::spawn_blocking(move || {
-                    const MAX_PIPE_MSG: usize = 64 * 1024 * 1024;
-                    let mut buf = [0u8; 16384];
-                    let mut acc = Vec::new();
-                    'read: loop {
-                        match from_r.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                let slice = &buf[..n];
-                                let mut start = 0usize;
-                                while let Some(pos) = slice[start..].iter().position(|&b| b == 0) {
-                                    if acc.len().saturating_add(pos) > MAX_PIPE_MSG {
-                                        break 'read;
-                                    }
-                                    acc.extend_from_slice(&slice[start..start + pos]);
-                                    let raw = String::from_utf8_lossy(&acc).into_owned();
-                                    acc.clear();
-                                    dispatch_raw(&raw, &pending, &events);
-                                    start += pos + 1;
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn browser {executable}: {e}"))?;
+            drop(to_r);
+            drop(from_w);
+
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+            let (conn, pending, events, closed) = CdpConnection::new(out_tx);
+            let closed_w = closed.clone();
+            tokio::task::spawn_blocking(move || {
+                while let Some(msg) = out_rx.blocking_recv() {
+                    if to_w.write_all(msg.as_bytes()).is_err()
+                        || to_w.write_all(&[0u8]).is_err()
+                        || to_w.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+                closed_w.store(true, Ordering::SeqCst);
+            });
+            tokio::task::spawn_blocking(move || {
+                const MAX_PIPE_MSG: usize = 64 * 1024 * 1024;
+                let mut buf = [0u8; 16384];
+                let mut acc = Vec::new();
+                'read: loop {
+                    match from_r.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let slice = &buf[..n];
+                            let mut start = 0usize;
+                            while let Some(pos) = slice[start..].iter().position(|&b| b == 0) {
+                                if acc.len().saturating_add(pos) > MAX_PIPE_MSG {
+                                    break 'read;
                                 }
-                                if start < slice.len() {
-                                    if acc.len().saturating_add(slice.len() - start) > MAX_PIPE_MSG {
-                                        break 'read;
-                                    }
-                                    acc.extend_from_slice(&slice[start..]);
+                                acc.extend_from_slice(&slice[start..start + pos]);
+                                let raw = String::from_utf8_lossy(&acc).into_owned();
+                                acc.clear();
+                                dispatch_raw(&raw, &pending, &events);
+                                start += pos + 1;
+                            }
+                            if start < slice.len() {
+                                if acc.len().saturating_add(slice.len() - start) > MAX_PIPE_MSG {
+                                    break 'read;
                                 }
+                                acc.extend_from_slice(&slice[start..]);
                             }
                         }
                     }
-                    closed.store(true, Ordering::SeqCst);
-                    fail_all_pending(&pending, "connection closed");
-                });
-                (child, conn)
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(
-                    "Pipe CDP transport is only supported on Unix; use Port transport on Windows"
-                        .to_string(),
-                );
-            }
+                }
+                closed.store(true, Ordering::SeqCst);
+                fail_all_pending(&pending, "connection closed");
+            });
+            (child, conn)
         }
         CdpTransportKind::Port => {
             let port = devtools_port.ok_or("missing DevTools port")?;
