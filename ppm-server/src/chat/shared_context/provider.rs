@@ -1498,7 +1498,9 @@ pub(crate) fn build_shared_provider_context(
     options: SharedProviderContextOptions<'_>,
 ) -> String {
     let project = resolve_abs(project_path);
-    let canonical_raw = fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
+    let canonical_raw = fs::canonicalize(&project)
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
+        .unwrap_or_else(|_| project.clone());
     let canonical_project = ComposingNormalizer::new_nfc()
         .normalize(&canonical_raw.to_string_lossy())
         .into_owned();

@@ -43,14 +43,27 @@ pub(crate) enum DirEntryKind {
 }
 
 /// Strips a Windows extended-length prefix (`\\?\UNC\server\share` -> `\\server\share`,
-/// `\\?\C:\foo` -> `C:\foo`). No-op on Unix paths.
+/// `\\?\C:\foo` -> `C:\foo`), matching `UNC\` case-insensitively. No-op on Unix paths.
 pub(crate) fn strip_windows_verbatim(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
+    if let Some(after) = raw.strip_prefix(r"\\?\") {
+        if after.len() >= 4 && after[..4].eq_ignore_ascii_case(r"unc\") {
+            format!(r"\\{}", &after[4..])
+        } else {
+            after.to_owned()
+        }
     } else {
         raw.to_owned()
+    }
+}
+
+/// Strips a Windows extended-length prefix from a `Path` (e.g. from `std::fs::canonicalize`).
+pub(crate) fn strip_windows_verbatim_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = strip_windows_verbatim(&raw);
+    if stripped == raw {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(stripped)
     }
 }
 
@@ -106,6 +119,29 @@ pub(crate) fn is_single_normal_component(name: &str) -> bool {
     }
     let mut comps = Path::new(name).components();
     matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Pure helper for `claude_config_dir()` (testable without mutating process env).
+pub(crate) fn resolve_claude_config_dir(
+    claude_config_dir: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = claude_config_dir.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    home.filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .map(|h| PathBuf::from(h).join(".claude"))
+}
+
+/// Claude Code's config folder (`CLAUDE_CONFIG_DIR`, else `<HOME or USERPROFILE>/.claude`),
+/// matching TS `claudeConfigDir()` (`os.homedir()`).
+pub(crate) fn claude_config_dir() -> Option<PathBuf> {
+    let cfg = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let home = std::env::var_os("HOME");
+    let userprofile = std::env::var_os("USERPROFILE");
+    resolve_claude_config_dir(cfg.as_deref(), home.as_deref(), userprofile.as_deref())
 }
 
 /// Returns the user's home directory (`HOME`, falling back to `USERPROFILE` on Windows).

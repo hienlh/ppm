@@ -36,6 +36,8 @@ pub fn list(root: &Path) -> Value {
 }
 
 pub(crate) fn list_with_limit(root:&Path,mut remaining:usize)->Value {
+    let root = crate::platform::strip_windows_verbatim_path(root);
+    let root = root.as_path();
     let mut repos = Vec::new();
     let is_repo = root.join(".git").exists();
 
@@ -78,5 +80,19 @@ fn walk(root: &Path, dir: &Path, depth: u8, remaining: &mut usize, repos: &mut V
         } else {
             walk(root, &path, depth + 1, remaining, repos);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn list_strips_windows_verbatim_prefix_from_root() {
+        let out = list(Path::new(r"\\?\C:\Users\ppm\proj"));
+        assert_eq!(out["root"], r"C:\Users\ppm\proj");
+        let unc = list(Path::new(r"\\?\UNC\srv\share\proj"));
+        assert_eq!(unc["root"], r"\\srv\share\proj");
     }
 }

@@ -233,9 +233,14 @@ fn refusal_with_user_home(
 /// Where `file` really is: its own real path, or its parent's with the name kept for a file that is not there yet.
 fn real_path(full: &Path) -> PathBuf {
     if let Ok(real) = fs::canonicalize(full) {
-        return real;
+        return crate::platform::strip_windows_verbatim_path(&real);
     }
-    match (full.parent().and_then(|p| fs::canonicalize(p).ok()), full.file_name()) {
+    match (
+        full.parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(|p| crate::platform::strip_windows_verbatim_path(&p)),
+        full.file_name(),
+    ) {
         (Some(parent), Some(name)) => parent.join(name),
         _ => full.to_path_buf(),
     }

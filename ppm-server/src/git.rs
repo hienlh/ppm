@@ -114,8 +114,14 @@ async fn repo(s: Server, name: String, params: &Params) -> Result<PathBuf, Failu
         return Ok(root);
     };
     let path = PathBuf::from(path);
-    let root = root.canonicalize().unwrap_or(root);
-    let path = path.canonicalize().unwrap_or(path);
+    let root = root
+        .canonicalize()
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
+        .unwrap_or(root);
+    let path = path
+        .canonicalize()
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
+        .unwrap_or(path);
     if !path.starts_with(&root) {
         return Err(bad("repo is outside the project"));
     }

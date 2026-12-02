@@ -42,8 +42,12 @@ fn validate_jsonl(input: &str) -> Result<PathBuf, String> {
     if !resolved.exists() {
         return Err("File not found".into());
     }
-    let real = std::fs::canonicalize(&resolved).map_err(|_| "File not found".to_string())?;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let real = std::fs::canonicalize(&resolved)
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
+        .map_err(|_| "File not found".to_string())?;
+    let home = crate::platform::user_home_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let norm = |p: &FsPath| p.to_string_lossy().replace('\\', "/");
     let claude = norm(&resolve(&format!("{home}/.claude"))) + "/";
     if !(norm(&real) + "/").starts_with(&claude) {

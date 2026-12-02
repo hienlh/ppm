@@ -122,18 +122,34 @@ impl ShellHandle {
 }
 
 #[cfg(windows)]
-struct ShellHandle(proc_id::win::PinnedProcess);
+struct ShellHandle {
+    process: proc_id::win::PinnedProcess,
+    job: Option<proc_id::win::JobObject>,
+}
 
 #[cfg(windows)]
 impl ShellHandle {
     fn open(pid: u32) -> Result<Self, String> {
-        proc_id::win::PinnedProcess::open(pid, false)
-            .map(Self)
-            .map_err(|e| e.to_string())
+        let process = proc_id::win::PinnedProcess::open(pid, true).map_err(|e| e.to_string())?;
+        let job = proc_id::win::JobObject::create_and_assign(&process);
+        Ok(Self { process, job })
     }
     fn mark_reaped(&self) {}
     async fn expire(&self) {
-        let _ = self.0.terminate();
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.process.terminate();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ShellHandle {
+    fn drop(&mut self) {
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.process.terminate();
     }
 }
 
@@ -164,7 +180,7 @@ struct Session {
     cwd: PathBuf,
     /// When it started (ms since the epoch).
     created_at: u64,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     shell: ShellHandle,
     state: Mutex<Output>,
@@ -229,7 +245,7 @@ fn create(home: &std::path::Path, cwd: PathBuf, ai_mark: bool) -> Result<Arc<Ses
     let session = Arc::new(Session {
         cwd,
         created_at: now_ms(),
-        master: Mutex::new(pair.master),
+        master: Mutex::new(Some(pair.master)),
         writer: Mutex::new(writer),
         shell,
         state: Mutex::new(Output {
@@ -266,13 +282,28 @@ fn create(home: &std::path::Path, cwd: PathBuf, ai_mark: bool) -> Result<Arc<Ses
         if !pending.is_empty() {
             output.send(String::from_utf8_lossy(&pending).into_owned());
         }
-        let _ = child.wait();
-        output.shell.mark_reaped();
+        #[cfg(not(windows))]
+        {
+            let _ = child.wait();
+            output.shell.mark_reaped();
+        }
         output.send("\r\n[Process exited]\r\n".into());
         let mut state = output.state.lock().unwrap();
         state.exited = true;
         let _ = output.events.send(json!({"type":"exited"}).to_string());
     });
+    #[cfg(windows)]
+    {
+        let waiter = session.clone();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            waiter.shell.mark_reaped();
+            // ConPTY keeps the output pipe open until ClosePseudoConsole (MasterPty::drop) runs.
+            // Drop the master outside the mutex while the reader thread actively drains stdout.
+            let master = waiter.master.lock().unwrap().take();
+            drop(master);
+        });
+    }
     Ok(session)
 }
 pub(crate) async fn upgrade(
@@ -380,7 +411,7 @@ async fn attach(
                 frame=ws.recv()=>{let text=match frame{Some(Ok(Message::Text(t)))=>t.to_string(),Some(Ok(Message::Binary(b)))=>String::from_utf8_lossy(&b).into_owned(),Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,_=>break};
                     if session.state.lock().unwrap().generation!=generation{break;}
                     if text=="\x01PING"{if ws.send(Message::Text("\x01PONG".into())).await.is_err(){break;}}
-                    else if let Some((cols,rows))=text.strip_prefix("\x01RESIZE:").and_then(|s|s.split_once(',')){if let (Ok(c),Ok(r))=(cols.parse::<u16>(),rows.parse::<u16>()){if c>=20 && r>=2 && session.master.lock().unwrap().resize(size(c,r)).is_ok(){let mut state=session.state.lock().unwrap();state.cols=c;state.rows=r;}}}
+                    else if let Some((cols,rows))=text.strip_prefix("\x01RESIZE:").and_then(|s|s.split_once(',')){if let (Ok(c),Ok(r))=(cols.parse::<u16>(),rows.parse::<u16>()){if c>=20 && r>=2 && session.master.lock().unwrap().as_ref().is_some_and(|m|m.resize(size(c,r)).is_ok()){let mut state=session.state.lock().unwrap();state.cols=c;state.rows=r;}}}
                     else{let shell=session.clone();let _=tokio::task::spawn_blocking(move||shell.writer.lock().unwrap().write_all(text.as_bytes())).await;}
                 }
             }
@@ -497,6 +528,23 @@ impl Sessions {
             session.shell.expire().await;
         });
     }
+
+    /// Terminates every active PTY session (and its Windows Job Object tree) during server shutdown.
+    pub(crate) async fn kill_all(&self) {
+        let drained: Vec<Arc<Session>> = {
+            let mut map = self.0.lock().unwrap();
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for session in &drained {
+            if let Some(timer) = session.state.lock().unwrap().expiry.take() {
+                timer.abort();
+            }
+        }
+        futures_util::future::join_all(drained.into_iter().map(|s| async move {
+            s.shell.expire().await;
+        }))
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -551,5 +599,27 @@ mod tests {
         .await
         .expect("detached shell must exit and be reaped");
         assert!(!sessions.0.lock().unwrap().contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn kill_all_terminates_live_pty_sessions_on_shutdown() {
+        let sessions = Sessions::default();
+        let home = tempfile::tempdir().unwrap();
+        let id = sessions
+            .create_marked(home.path(), home.path().to_path_buf())
+            .unwrap();
+        let session = sessions.0.lock().unwrap().get(&id).cloned().unwrap();
+        assert!(!session.state.lock().unwrap().exited);
+
+        sessions.kill_all().await;
+
+        assert!(sessions.list().is_empty());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.state.lock().unwrap().exited {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("kill_all must terminate live PTY shell");
     }
 }

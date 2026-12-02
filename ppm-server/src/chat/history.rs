@@ -14,19 +14,23 @@ use std::{
 pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/sessions/{id}/messages", get(read))
 }
-/// The folder Claude keeps a project's transcripts in: the project's canonical path with everything but ASCII letters and digits as `-`.
-pub(crate) fn project_transcript_dir(path:&str)->Result<PathBuf,api::Failure>{
-    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".claude")))
-        .ok_or_else(|| api::bad("Claude config directory unavailable"))?;
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-    let slug: String = canonical
-        .to_string_lossy()
+/// Encodes a canonical project path the way Claude Code names per-project transcript folders:
+/// strips any Windows `\\?\` / `\\?\UNC\` verbatim prefix first, then replaces every non-ASCII
+/// alphanumeric character with `-`.
+pub(crate) fn project_slug(canonical: &std::path::Path) -> String {
+    let clean = crate::platform::strip_windows_verbatim(&canonical.to_string_lossy());
+    clean
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    Ok(base.join("projects").join(slug))
+        .collect()
+}
+
+/// The folder Claude keeps a project's transcripts in: the project's canonical path with everything but ASCII letters and digits as `-`.
+pub(crate) fn project_transcript_dir(path:&str)->Result<PathBuf,api::Failure>{
+    let base = crate::platform::claude_config_dir()
+        .ok_or_else(|| api::bad("Claude config directory unavailable"))?;
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    Ok(base.join("projects").join(project_slug(&canonical)))
 }
 pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
     if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}
@@ -195,4 +199,57 @@ async fn read(
         }
         Ok(api::ok(json!({"messages":all[start..end],"start":start,"total":total,"predecessorId":start.checked_sub(1).map(|n|&all[n]["id"]),"userOrdinalOffset":all[..start].iter().filter(|m|m["role"]=="user").count(),"versionMap":{}})))
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn project_slug_strips_windows_verbatim_and_unc_prefixes() {
+        assert_eq!(
+            project_slug(Path::new(r"\\?\C:\Users\ppm\work\proj")),
+            "C--Users-ppm-work-proj"
+        );
+        assert_eq!(
+            project_slug(Path::new(r"\\?\UNC\filesrv\share\proj")),
+            "--filesrv-share-proj"
+        );
+        assert_eq!(
+            project_slug(Path::new(r"\\?\unc\filesrv\share\proj")),
+            "--filesrv-share-proj"
+        );
+        assert_eq!(project_slug(Path::new("/home/alice/proj")), "-home-alice-proj");
+    }
+
+    #[test]
+    fn claude_config_dir_falls_back_to_userprofile_when_home_unset() {
+        assert_eq!(
+            crate::platform::resolve_claude_config_dir(
+                Some(OsStr::new(r"C:\custom\claude")),
+                Some(OsStr::new(r"C:\Users\home")),
+                Some(OsStr::new(r"C:\Users\profile")),
+            ),
+            Some(PathBuf::from(r"C:\custom\claude"))
+        );
+        assert_eq!(
+            crate::platform::resolve_claude_config_dir(
+                None,
+                None,
+                Some(OsStr::new(r"C:\Users\ppm")),
+            ),
+            Some(PathBuf::from(r"C:\Users\ppm").join(".claude"))
+        );
+        assert_eq!(
+            crate::platform::resolve_claude_config_dir(
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Some(OsStr::new(r"C:\Users\ppm")),
+            ),
+            Some(PathBuf::from(r"C:\Users\ppm").join(".claude"))
+        );
+        assert_eq!(crate::platform::resolve_claude_config_dir(None, None, None), None);
+    }
 }

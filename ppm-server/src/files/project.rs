@@ -57,13 +57,52 @@ fn io_error(e: io::Error, name: &str) -> Failure {
 /// `\\?\C:\foo` -> `C:\foo`). No-op on plain paths.
 #[allow(dead_code)]
 pub(crate) fn strip_windows_verbatim(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.to_owned()
+    crate::platform::strip_windows_verbatim(raw)
+}
+
+/// True when a single path segment names a Windows reserved DOS device (`CON`, `PRN`, `AUX`,
+/// `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`), case-insensitively, including with any extension
+/// (`CON.txt`), NTFS alternate data stream (`CON:stream`), or trailing dots/spaces (`NUL. `).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_windows_reserved_name(component: &str) -> bool {
+    let trimmed = component.trim_end_matches([' ', '.']);
+    let stem = trimmed.split(['.', ':']).next().unwrap_or("");
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Refuses any path containing a Windows reserved DOS device name segment with HTTP 400.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn check_windows_reserved_path(path: &str) -> Result<()> {
+    for seg in path.split(['/', '\\']) {
+        if !seg.is_empty() && is_windows_reserved_name(seg) {
+            return Err(bad(format!("Invalid reserved Windows filename: {seg}")));
+        }
     }
+    Ok(())
 }
 
 /// Case-insensitive, component-wise containment check for Windows paths.
@@ -2325,6 +2364,7 @@ impl Project {
     }
 
     pub fn create(&self, name: &str, directory: bool) -> Result<()> {
+        check_windows_reserved_path(name)?;
         let (parent, leaf) = self.parent(name, true)?;
         let leaf_str = leaf.to_str().ok_or_else(|| forbidden(name))?;
         let res = if directory {
@@ -2341,6 +2381,7 @@ impl Project {
     }
 
     pub fn write(&self, name: &str, mut content: impl Read) -> Result<()> {
+        check_windows_reserved_path(name)?;
         let (parent, leaf) = self.parent(name, true)?;
         let leaf_str = leaf.to_str().ok_or_else(|| forbidden(name))?;
         let is_link = matches!(
@@ -2440,6 +2481,7 @@ impl Project {
     }
 
     pub fn copy(&self, from: &str, to: &str) -> Result<()> {
+        check_windows_reserved_path(to)?;
         struct StageCleanup<'a>(&'a File, String);
         impl Drop for StageCleanup<'_> {
             fn drop(&mut self) {
@@ -2729,6 +2771,7 @@ impl Project {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        check_windows_reserved_path(to)?;
         let (src, src_name) = self.source(from)?;
         self.check_tree_at(&src, &src_name, &self.relative(from)?)?;
         self.check_destination(from, to)?;
@@ -2921,5 +2964,71 @@ mod xplat_tests {
             std::fs::read_to_string(outside_dir.join("keep.txt")).unwrap(),
             "DECOY_DIR"
         );
+    }
+
+    #[test]
+    fn windows_reserved_device_names_refused_with_400_and_lookalikes_allowed() {
+        for bad_path in [
+            "CON",
+            "con",
+            "NUL",
+            "PRN",
+            "AUX",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "CON.txt",
+            "nul.tar.gz",
+            "sub/CON.txt",
+            r"sub\COM1.log",
+            "CON/child.txt",
+            "NUL. ",
+            "AUX..",
+            "CON:stream",
+        ] {
+            let err = check_windows_reserved_path(bad_path)
+                .expect_err(&format!("expected 400 for {bad_path}"));
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "path={bad_path}");
+        }
+
+        for ok_path in [
+            "CONSOLE",
+            "con_file.txt",
+            "mycon.txt",
+            "null.txt",
+            "COM0",
+            "COM10",
+            "LPT0",
+            "LPT10",
+            "nested/renamed.txt",
+            r"C:\Users\ppm\work\proj\notes.txt",
+        ] {
+            assert!(
+                check_windows_reserved_path(ok_path).is_ok(),
+                "expected allowed for {ok_path}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_project_write_create_rename_copy_refuse_reserved_names_with_400() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let guard = std::sync::Arc::new(crate::protected::Protected::new(&home, &home).unwrap());
+        let root = Project::open(proj.clone(), &home, "", guard).unwrap();
+        root.write("plain.txt", &b"hello"[..]).unwrap();
+
+        for name in ["CON", "NUL", "COM1", "LPT1", "CON.txt", "sub/PRN.log"] {
+            assert_eq!(root.write(name, &b"x"[..]).unwrap_err().0, StatusCode::BAD_REQUEST);
+            assert_eq!(root.create(name, false).unwrap_err().0, StatusCode::BAD_REQUEST);
+            assert_eq!(root.create(name, true).unwrap_err().0, StatusCode::BAD_REQUEST);
+            assert_eq!(root.rename("plain.txt", name).unwrap_err().0, StatusCode::BAD_REQUEST);
+            assert_eq!(root.copy("plain.txt", name).unwrap_err().0, StatusCode::BAD_REQUEST);
+        }
     }
 }

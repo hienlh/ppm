@@ -856,6 +856,7 @@ pub fn stop() {
 /// stops the Telegram bridge, and tears down the Assistant wake services.
 pub(crate) async fn shutdown(s: &Server, trigger: &str) {
     record_clean_stop(s, trigger);
+    s.terminals.kill_all().await;
     crate::schedules::stop(s).await;
     super::telegram::bridge::stop().await;
     stop();

@@ -518,8 +518,11 @@ mod win {
     const SDDL_REVISION_1: u32 = 1;
     const ERROR_FILE_EXISTS: u32 = 80;
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
     const GENERIC_WRITE: u32 = 0x4000_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const FILE_TYPE_DISK: u32 = 0x0001;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -640,10 +643,6 @@ mod win {
             pDacl: *mut c_void,
             pSacl: *mut c_void,
         ) -> u32;
-    }
-    #[cfg(test)]
-    #[link(name = "advapi32")]
-    extern "system" {
         fn GetSecurityInfo(
             handle: *mut c_void,
             ObjectType: u32,
@@ -822,7 +821,52 @@ mod win {
         Err(io::Error::from_raw_os_error(err as i32))
     }
 
+    fn read_dacl_sddl_handle(handle: *mut c_void) -> io::Result<String> {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != 0 || sd.is_null() {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _sd_guard = LocalMemGuard(sd);
+        let mut str_ptr: *mut u16 = std::ptr::null_mut();
+        if unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut str_ptr,
+                std::ptr::null_mut(),
+            )
+        } == 0
+            || str_ptr.is_null()
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _str_guard = LocalMemGuard(str_ptr as *mut c_void);
+        let mut len = 0usize;
+        while unsafe { *str_ptr.add(len) } != 0 {
+            len += 1;
+            if len > 65536 {
+                return Err(io::Error::other("SDDL string too long"));
+            }
+        }
+        let slice = unsafe { std::slice::from_raw_parts(str_ptr, len) };
+        String::from_utf16(slice).map_err(|_| io::Error::other("invalid SDDL UTF-16"))
+    }
+
     pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
+        let sid = current_user_sid()?;
         let sd = owner_only_sd(true)?;
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
@@ -842,10 +886,13 @@ mod win {
         if err != ERROR_ALREADY_EXISTS {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
+        // `SetSecurityInfo` on a directory with `PROTECTED_DACL_SECURITY_INFORMATION` reads the
+        // current DACL (`READ_CONTROL`) and propagates inheritable ACEs (`FILE_LIST_DIRECTORY |
+        // SYNCHRONIZE`). Opening without them fails with `ERROR_ACCESS_DENIED` (5).
         let handle = unsafe {
             CreateFileW(
                 w.as_ptr(),
-                WRITE_DAC | FILE_READ_ATTRIBUTES,
+                READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -875,6 +922,14 @@ mod win {
                 io::ErrorKind::AlreadyExists,
                 "existing private directory path is not a plain directory",
             ));
+        }
+        // If the directory already carries our protected owner+SYSTEM DACL (the common case for
+        // a second CLI/search process or server restart), avoid re-running `SetSecurityInfo` so
+        // Windows never walks or touches open SQLite WAL/SHM files inside it.
+        if let Ok(existing_sddl) = read_dacl_sddl_handle(handle) {
+            if super::dacl_sddl_is_owner_only(&existing_sddl, &sid, true) {
+                return Ok(());
+            }
         }
         apply_owner_only_dacl(handle, true)
     }
@@ -917,7 +972,7 @@ mod win {
         let handle = unsafe {
             CreateFileW(
                 w.as_ptr(),
-                GENERIC_WRITE | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                GENERIC_WRITE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -959,7 +1014,7 @@ mod win {
         let handle = unsafe {
             CreateFileW(
                 w.as_ptr(),
-                WRITE_DAC | FILE_READ_ATTRIBUTES,
+                READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -1112,7 +1167,6 @@ mod win {
 
     #[cfg(test)]
     pub(super) fn read_dacl_sddl(path: &Path) -> io::Result<String> {
-        const READ_CONTROL: u32 = 0x0002_0000;
         let w = wide(path);
         let handle = unsafe {
             CreateFileW(
@@ -1129,48 +1183,83 @@ mod win {
             return Err(io::Error::last_os_error());
         }
         let _guard = HandleGuard(handle);
-        let mut sd: *mut c_void = std::ptr::null_mut();
-        let status = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        if status != 0 || sd.is_null() {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        let _sd_guard = LocalMemGuard(sd);
-        let mut str_ptr: *mut u16 = std::ptr::null_mut();
-        if unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut str_ptr,
-                std::ptr::null_mut(),
-            )
-        } == 0
-            || str_ptr.is_null()
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let _str_guard = LocalMemGuard(str_ptr as *mut c_void);
-        let mut len = 0usize;
-        while unsafe { *str_ptr.add(len) } != 0 {
-            len += 1;
-            if len > 65536 {
-                return Err(io::Error::other("SDDL string too long"));
-            }
-        }
-        let slice = unsafe { std::slice::from_raw_parts(str_ptr, len) };
-        String::from_utf16(slice).map_err(|_| io::Error::other("invalid SDDL UTF-16"))
+        read_dacl_sddl_handle(handle)
     }
+}
+
+/// Returns true iff an SDDL DACL string is protected (`P`) and grants access exclusively to
+/// `user_sid` (full access, with `OI`+`CI` when `inherit_children` is true) and optionally
+/// LocalSystem (`SY` / `S-1-5-18`). Any other trustee, deny ACE, or unprotected DACL returns false.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dacl_sddl_is_owner_only(sddl: &str, user_sid: &str, inherit_children: bool) -> bool {
+    let Some(rest) = sddl.strip_prefix("D:") else {
+        return false;
+    };
+    let Some(first_ace) = rest.find('(') else {
+        return false;
+    };
+    let dacl_flags = &rest[..first_ace];
+    if !dacl_flags.contains('P') {
+        return false;
+    }
+    let mut rem = &rest[first_ace..];
+    let mut saw_user = false;
+    let mut count = 0usize;
+    while !rem.is_empty() {
+        let Some(after_open) = rem.strip_prefix('(') else {
+            return false;
+        };
+        let Some(close) = after_open.find(')') else {
+            return false;
+        };
+        let ace = &after_open[..close];
+        rem = &after_open[close + 1..];
+        let mut parts = ace.split(';');
+        let (
+            Some(ace_type),
+            Some(ace_flags),
+            Some(rights),
+            Some(obj_guid),
+            Some(inh_guid),
+            Some(trustee),
+            None,
+        ) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        )
+        else {
+            return false;
+        };
+        if ace_type != "A" || !obj_guid.is_empty() || !inh_guid.is_empty() {
+            return false;
+        }
+        // Reject inherited ACEs (`ID`) and accept only owner or LocalSystem trustees.
+        if ace_flags.contains("ID") {
+            return false;
+        }
+        let is_user = trustee == user_sid;
+        let is_system = trustee == "SY" || trustee == "S-1-5-18";
+        if !is_user && !is_system {
+            return false;
+        }
+        let full_access = rights == "FA" || rights.eq_ignore_ascii_case("0x1f01ff");
+        if is_user {
+            if !full_access {
+                return false;
+            }
+            if inherit_children && !(ace_flags.contains("OI") && ace_flags.contains("CI")) {
+                return false;
+            }
+            saw_user = true;
+        }
+        count += 1;
+    }
+    count > 0 && saw_user
 }
 
 #[cfg(windows)]
@@ -1373,5 +1462,74 @@ mod tests {
             r"\\?\đề\sub\app.db",
             r"\\?\UNC\server\share"
         ));
+    }
+
+    #[test]
+    fn dacl_sddl_is_owner_only_accepts_protected_owner_and_system_only() {
+        let user = "S-1-5-21-1000-2000-3000-1001";
+        assert!(dacl_sddl_is_owner_only(
+            &format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"),
+            user,
+            true
+        ));
+        assert!(dacl_sddl_is_owner_only(
+            &format!("D:PAI(A;OICI;FA;;;{user})(A;OICI;FA;;;S-1-5-18)"),
+            user,
+            true
+        ));
+        assert!(dacl_sddl_is_owner_only(
+            &format!("D:P(A;;0x1f01ff;;;{user})(A;;FA;;;SY)"),
+            user,
+            false
+        ));
+        // Unprotected DACL (missing P) must be tightened.
+        assert!(!dacl_sddl_is_owner_only(
+            &format!("D:(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"),
+            user,
+            true
+        ));
+        // Extra trustee (Everyone / Builtin Users / Builtin Administrators) must be tightened.
+        assert!(!dacl_sddl_is_owner_only(
+            &format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FR;;;WD)"),
+            user,
+            true
+        ));
+        assert!(!dacl_sddl_is_owner_only(
+            &format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;BA)"),
+            user,
+            true
+        ));
+        // Missing user SID or missing OI/CI on directory must be tightened.
+        assert!(!dacl_sddl_is_owner_only("D:P(A;OICI;FA;;;SY)", user, true));
+        assert!(!dacl_sddl_is_owner_only(
+            &format!("D:P(A;;FA;;;{user})(A;OICI;FA;;;SY)"),
+            user,
+            true
+        ));
+        // Deny ACE or inherited ACE flag must be tightened.
+        assert!(!dacl_sddl_is_owner_only(
+            &format!("D:P(D;OICI;FA;;;WD)(A;OICI;FA;;;{user})"),
+            user,
+            true
+        ));
+        assert!(!dacl_sddl_is_owner_only(
+            &format!("D:P(A;OICIID;FA;;;{user})(A;OICI;FA;;;SY)"),
+            user,
+            true
+        ));
+    }
+
+    #[test]
+    fn create_private_dir_all_succeeds_on_existing_dir_and_refuses_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-home");
+        create_private_dir_all(&home).unwrap();
+        // Calling a second time while a file lives inside must succeed (CLI / search host).
+        let db = home.join("ppm-rs.db");
+        fs::write(&db, b"sqlite-placeholder").unwrap();
+        let _held = File::open(&db).unwrap();
+        create_private_dir_all(&home).unwrap();
+        // Calling on an existing regular file must still fail.
+        assert!(create_private_dir_all(&db).is_err());
     }
 }

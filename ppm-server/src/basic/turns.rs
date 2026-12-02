@@ -466,12 +466,10 @@ struct Session {
 }
 
 pub(crate) fn session_file(project_path: &str, id: &str) -> Result<PathBuf, TurnError> {
-    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".claude")))
+    let base = crate::platform::claude_config_dir()
         .ok_or_else(|| invalid("Claude config directory unavailable"))?;
     let canonical = std::fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
-    let slug: String = canonical.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let slug = crate::chat::history::project_slug(&canonical);
     Ok(base.join("projects").join(slug).join(format!("{id}.jsonl")))
 }
 

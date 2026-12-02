@@ -183,15 +183,10 @@ impl<'a> Copies<'a> {
     }
 }
 fn claude(copies: &mut Copies<'_>, project: &str) -> Result<()> {
-    let home = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude"));
+    let home = crate::platform::claude_config_dir()
+        .ok_or("Claude config directory unavailable")?;
     let absolute = fs::canonicalize(project).unwrap_or_else(|_| PathBuf::from(project));
-    let slug: String = absolute
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
+    let slug = crate::chat::history::project_slug(&absolute);
     let paths = files(&home.join("projects").join(slug).join("memory"))?;
     for path in paths {
         let Some(stem) = path.file_stem().and_then(|v| v.to_str()) else {

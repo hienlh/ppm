@@ -182,6 +182,7 @@ pub(super) async fn discard(
     let path = repo(s.clone(), name.clone(), &q)
         .await?
         .canonicalize()
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
         .map_err(failure)?;
     let _lock = s.discards.lock().await;
     let by_hunk = uri.path().ends_with("/discard-hunks");
@@ -239,6 +240,7 @@ pub(super) async fn undo(
     let path = repo(s.clone(), name.clone(), &q)
         .await?
         .canonicalize()
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
         .map_err(failure)?;
     let _lock = s.discards.lock().await;
     let id = b["id"]

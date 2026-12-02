@@ -33,7 +33,10 @@ pub(super) async fn get_draft(
     Query(q): Query<Params>,
 ) -> Reply {
     let path = repo(s.clone(), name, &q).await?;
-    let key = path.canonicalize().unwrap_or(path);
+    let key = path
+        .canonicalize()
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
+        .unwrap_or(path);
     api::db(s, move |db| read(db, &key.to_string_lossy()))
         .await
         .map(api::ok)
@@ -50,7 +53,10 @@ pub(super) async fn put_draft(
         .as_str()
         .ok_or_else(|| bad("Missing: message"))?
         .to_owned();
-    let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let key = path
+        .canonicalize()
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
+        .unwrap_or_else(|_| path.clone());
     let draft = api::db(s.clone(), move |db| {
         let tx = db.transaction()?;
         let v = write(&tx, &key.to_string_lossy(), &message)?;
@@ -87,6 +93,7 @@ pub(super) async fn commit(
         }
         let key = path
             .canonicalize()
+            .map(|p| crate::platform::strip_windows_verbatim_path(&p))
             .unwrap_or_else(|_| path.clone())
             .to_string_lossy()
             .into_owned();
@@ -197,6 +204,7 @@ pub(super) async fn undo(
         .map_err(|e| refuse(e.1.trim()))?;
         let key = path
             .canonicalize()
+            .map(|p| crate::platform::strip_windows_verbatim_path(&p))
             .unwrap_or_else(|_| path.clone())
             .to_string_lossy()
             .into_owned();
