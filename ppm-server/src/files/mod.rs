@@ -245,8 +245,19 @@ fn reference_json(body: &[u8]) -> Result<Value, Failure> {
 async fn remove(
     State(s): State<Server>,
     Path(project): Path<String>,
-    body: axum::body::Bytes,
-) -> Reply {
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::{extract::FromRequest, response::IntoResponse};
+    // The project is resolved before the body is read, as the reference's middleware does: an unknown
+    // project is a 404 whatever the body is, an oversized one included.
+    let name = project.clone();
+    if let Err(refused) = api::db(s.clone(), move |db| api::project_path(db, &name).map(drop)).await {
+        return refused.into_response();
+    }
+    let body = match axum::body::Bytes::from_request(req, &()).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let parsed = reference_json(&body);
     let path = parsed
         .as_ref()
@@ -261,6 +272,7 @@ async fn remove(
         Ok(api::ok(json!({"deleted":path})))
     })
     .await
+    .into_response()
 }
 async fn move_file(
     State(s): State<Server>,

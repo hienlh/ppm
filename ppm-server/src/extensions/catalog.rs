@@ -113,16 +113,21 @@ fn info(e: &Entry, active: &Value) -> Value {
     let m = &e.manifest;
     json!({"id":m["id"],"version":m["version"],"displayName":m["displayName"],"description":m["description"].as_str().unwrap_or(""),"icon":m["icon"].as_str().unwrap_or(""),"enabled":e.enabled,"activated":active.as_array().is_some_and(|a|a.contains(&m["id"])),"manifest":m})
 }
-/// The ids the host has activated. No host running means none: the reference reads its set of
-/// activated ids and never starts a worker for a listing.
-async fn active(s: &Server) -> Value {
+/// The ids a running host has activated. No host running means none: the reference reads its set of
+/// activated ids and never starts a worker for a listing. A host that is running and cannot answer is
+/// an error, not an empty set: a removal that took it for "nothing active" would leave the extension
+/// running with its record gone.
+async fn active_on(h: &Host) -> Result<Value, api::Failure> {
+    h.call("ext:list-active", json!([])).await.map_err(failure)
+}
+async fn active(s: &Server) -> Result<Value, api::Failure> {
     match super::running(s).await {
-        Some(h) => h.call("ext:list-active", json!([])).await.unwrap_or_else(|_| json!([])),
-        None => json!([]),
+        Some(h) => active_on(&h).await,
+        None => Ok(json!([])),
     }
 }
 async fn list(State(s): State<Server>) -> api::Reply {
-    let active = active(&s).await;
+    let active = active(&s).await?;
     Ok(api::ok(json!(entries(&s)
         .await?
         .iter()
@@ -142,7 +147,7 @@ async fn detail(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
             StatusCode::NOT_FOUND,
             "Extension not found".into(),
         ))?;
-    Ok(api::ok(info(&e, &active(&s).await)))
+    Ok(api::ok(info(&e, &active(&s).await?)))
 }
 async fn toggle(
     State(s): State<Server>,
@@ -297,7 +302,8 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     // Only an extension that is active is deactivated, and only on a host that is already running.
     let host = super::running(&s).await;
     if let Some(h) = &host {
-        if active(&s).await.as_array().is_some_and(|a| a.contains(&json!(id))) {
+        // The same host answers the question and takes the deactivation.
+        if active_on(h).await?.as_array().is_some_and(|a| a.contains(&json!(id))) {
             h.call("ext:deactivate", json!([id])).await.map_err(failure)?;
         }
     }
@@ -340,4 +346,63 @@ pub fn routes() -> Router<Server> {
             "/api/extensions/{*id}",
             get(detail).patch(toggle).delete(remove),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A server whose extension slot holds a host answering as `reply` says; returns the methods it was asked.
+    async fn with_host(
+        reply: impl Fn(&str) -> io::Result<Value> + Send + 'static,
+    ) -> (tempfile::TempDir, Server, Arc<Mutex<Vec<String>>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let host = Host::answering(move |method| {
+            log.lock().unwrap().push(method.to_owned());
+            reply(method)
+        });
+        *server.extensions.lock().await = Some(host);
+        (dir, server, asked)
+    }
+
+    fn asked(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn removing_deactivates_an_active_extension_on_the_running_host() {
+        let (_dir, s, log) = with_host(|m| Ok(if m == "ext:list-active" { json!(["sample"]) } else { json!({"ok":true}) })).await;
+        remove(State(s), Path("sample".into())).await.unwrap();
+        assert_eq!(asked(&log), ["ext:list-active", "ext:deactivate"]);
+    }
+
+    #[tokio::test]
+    async fn removing_leaves_an_inactive_extension_alone() {
+        let (_dir, s, log) = with_host(|_| Ok(json!(["another"]))).await;
+        remove(State(s), Path("sample".into())).await.unwrap();
+        assert_eq!(asked(&log), ["ext:list-active"], "nothing to deactivate");
+    }
+
+    #[tokio::test]
+    async fn a_running_host_that_cannot_answer_is_an_error_not_an_empty_set() {
+        let (_dir, s, log) = with_host(|_| Err(io::Error::other("host is wedged"))).await;
+        let refused = remove(State(s.clone()), Path("sample".into())).await.unwrap_err();
+        assert_eq!((refused.0, refused.1.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "host is wedged"));
+        assert_eq!(asked(&log), ["ext:list-active"], "no deactivation was attempted on a guess");
+        // A listing says so too, rather than reporting every extension as inactive.
+        assert!(list(State(s)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn with_no_host_running_the_set_is_empty_and_none_is_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        assert_eq!(active(&s).await.unwrap(), json!([]));
+        remove(State(s.clone()), Path("sample".into())).await.unwrap();
+        assert!(s.extensions.lock().await.is_none(), "removing must not start a host");
+    }
 }

@@ -113,6 +113,14 @@ for (const [label, path, auth] of [["unknown, no token", "/ws/nope", false], ["u
     const r = await http(who, "GET", path.replace("%TOKEN%", encodeURIComponent(tokens[who])), { auth });
     return { status: r.status, ct: r.ct, text: r.status === 401 ? r.text : r.text.slice(0, 15) };
   });
+// URLSearchParams.get takes the first token; a map that keeps the last would answer these the other way round.
+for (const [label, build] of [["good then wrong", (tk) => "/ws/nope?token=" + tk + "&token=wrong"], ["wrong then good", (tk) => "/ws/nope?token=wrong&token=" + tk], ["encoded good", (tk) => "/ws/nope?token=" + encodeURIComponent(tk)]])
+  await same("GET /ws/nope duplicate token: " + label, async (who) => {
+    const r = await http(who, "GET", build(encodeURIComponent(tokens[who])), { auth: false });
+    return { status: r.status, ct: r.ct, text: r.status === 401 ? r.text : r.text.slice(0, 15) };
+  });
+// The project is resolved before a body is read: an unknown project is a 404 even past the body limit.
+await httpCase("DELETE /files/delete unknown project, 3 MiB body", "DELETE", "/api/project/no-such-project/files/delete", { body: { type: "application/json", text: "x".repeat(3 * 1024 * 1024) } });
 await same("GET /ws/health without upgrade is not refused as unauthorized", async (who) => { const r = await http(who, "GET", "/ws/health", { auth: false }); return { status: r.status, text: r.text.slice(0, 40) }; });
 
 console.log(failed ? "FAILED " + failed : "PASS all route parity cases");

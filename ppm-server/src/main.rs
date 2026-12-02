@@ -531,7 +531,9 @@ fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
 
 /// Every socket but the health probe is authenticated at upgrade time, whatever the path: `/ws/nope`
 /// without the token is a 401 text/plain, not the app shell (the reference checks `/ws/*` before it
-/// looks at which socket was asked for). The browser sends the token as `?token=`.
+/// looks at which socket was asked for). The browser sends the token as `?token=`; as with
+/// `URLSearchParams.get`, the first one counts. With authentication switched off in the settings every
+/// upgrade is allowed, as in the reference's `isWsUpgradeAuthorized`.
 async fn ws_guard(
     axum::extract::State(s): axum::extract::State<Server>,
     req: axum::extract::Request,
@@ -539,12 +541,25 @@ async fn ws_guard(
 ) -> axum::response::Response {
     let path = req.uri().path();
     if path.starts_with("/ws/") && path != "/ws/health" {
-        let token = axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(req.uri()).ok();
-        if !s.token.is(token.as_ref().and_then(|q| q.get("token")).map(String::as_str)) {
+        let offered = req.uri().query().and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "token")
+                .map(|(_, value)| value.into_owned())
+        });
+        if !s.token.is(offered.as_deref()) && auth_enabled(&s).await {
             return (axum::http::StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
         }
     }
     next.run(req).await
+}
+
+/// `auth.enabled` in the settings; a missing or unreadable value means on.
+async fn auth_enabled(s: &Server) -> bool {
+    api::db(s.clone(), |db| {
+        Ok(bootstrap::choices::read(db, "auth")?["enabled"].as_bool().unwrap_or(true))
+    })
+    .await
+    .unwrap_or(true)
 }
 
 /// The probe's socket is answered with a close frame, as the reference does for a socket type it has
@@ -1072,5 +1087,60 @@ mod router_fallback_tests {
         let (status, _, text) = send(&app, Method::GET, "/ws/health", &[]).await;
         assert_ne!(text, "Unauthorized");
         assert_ne!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_first_token_in_the_query_is_the_one_that_counts() {
+        let (_dir, _server, app) = fixture_app();
+        // URLSearchParams.get takes the first value; a map that keeps the last would flip both.
+        let (status, _, text) = send(&app, Method::GET, "/ws/nope?token=test-token&token=wrong", &[]).await;
+        assert_eq!(status, StatusCode::OK, "first token good: {text}");
+        let (status, _, text) = send(&app, Method::GET, "/ws/nope?token=wrong&token=test-token", &[]).await;
+        assert_eq!((status, text.as_str()), (StatusCode::UNAUTHORIZED, "Unauthorized"), "first token bad");
+        let (status, _, _) = send(&app, Method::GET, "/ws/nope?x=1&token=test%2Dtoken", &[]).await;
+        assert_eq!(status, StatusCode::OK, "a percent-encoded token is decoded");
+    }
+
+    #[tokio::test]
+    async fn with_authentication_off_no_socket_path_needs_a_token() {
+        let (_dir, server, app) = fixture_app();
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO settings(key,value) VALUES('auth','{\"enabled\":false}')", [])
+            .unwrap();
+        // An unknown path is routed on (the app shell), a known one reaches its own handler, which
+        // refuses a plain request for want of an upgrade: neither is the guard's 401.
+        let (status, _, text) = send(&app, Method::GET, "/ws/nope", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("<div id=root>"));
+        for uri in ["/ws/global", "/ws/project/demo/terminal/1", "/ws/extensions"] {
+            let (status, _, text) = send(&app, Method::GET, uri, &[]).await;
+            assert_ne!(text, "Unauthorized", "{uri}");
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        // And back on: the same requests are refused again.
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("UPDATE settings SET value='{\"enabled\":true}' WHERE key='auth'", [])
+            .unwrap();
+        let (status, _, _) = send(&app, Method::GET, "/ws/nope", &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_project_is_a_404_before_the_body_of_a_delete_is_read() {
+        let (_dir, _server, app) = fixture_app();
+        // Past axum's default body limit (2 MiB): the extractor would answer 413 if it ran first.
+        let big = "x".repeat(3 * 1024 * 1024);
+        let (status, _, text) = send_body(&app, Method::DELETE, "/api/project/nope/files/delete", Some("application/json"), &big).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(text, r#"{"ok":false,"error":"Project not found: nope"}"#);
+        // A project that exists still refuses the oversized body.
+        let (status, _, _) = send_body(&app, Method::DELETE, "/api/project/demo/files/delete", Some("application/json"), &big).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
