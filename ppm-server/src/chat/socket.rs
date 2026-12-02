@@ -5227,10 +5227,8 @@ impl Turn {
                             self.queue_paused = !self.queue.is_empty();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
-                            if let Some(pid) = child.id() {
-                                if let Some(raw) = rustix::process::Pid::from_raw(pid as i32) {
-                                    let _ = rustix::process::kill_process(raw, rustix::process::Signal::TERM);
-                                }
+                            if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
+                                let _ = crate::platform::terminate_pid(pid);
                             }
                             let exited = tokio::time::timeout(
                                 std::time::Duration::from_secs(2),

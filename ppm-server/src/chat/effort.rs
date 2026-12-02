@@ -6,7 +6,6 @@ use axum::{
 };
 use regex::Regex;
 use serde_json::{json, Value};
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::LazyLock;
 use std::{collections::HashMap, io::Read, path::PathBuf};
 
@@ -82,13 +81,7 @@ pub(crate) fn claude_status(s: &Server, project: Option<&std::path::Path>, model
             sources.push(("projectSettings", project.join(".claude/settings.json"), ".claude/settings.json".into()));
         }
         for (source, path, file) in sources {
-            let Ok(input) = std::fs::File::options()
-                .read(true)
-                .custom_flags(
-                    (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
-                )
-                .open(path)
-            else {
+            let Ok(input) = crate::platform::open_regular_nofollow(&path) else {
                 continue;
             };
             let meta = input.metadata().map_err(|e| api::bad(e.to_string()))?;

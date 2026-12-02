@@ -3,9 +3,9 @@ use super::{
     history::map_tool_call,
     models::AgyModels,
 };
+use crate::platform::{kill_pid, terminate_pid, ProcessId};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
-use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -310,21 +310,18 @@ impl AcpClient {
 
     pub async fn close(self) {
         self.rpc.close_stdin().await;
-        let pid = self
-            .child_pid
-            .and_then(|p| i32::try_from(p).ok())
-            .and_then(Pid::from_raw);
+        let pid = self.child_pid.and_then(ProcessId::from_u32);
         let closed = self.rpc.closed.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if !closed.load(Ordering::Relaxed) {
                 if let Some(p) = pid {
-                    let _ = kill_process(p, Signal::TERM);
+                    let _ = terminate_pid(p);
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 if !closed.load(Ordering::Relaxed) {
                     if let Some(p) = pid {
-                        let _ = kill_process(p, Signal::KILL);
+                        let _ = kill_pid(p);
                     }
                 }
             }

@@ -19,22 +19,38 @@ pub enum Ownership {
 
 pub fn ownership(pid: u32, token: &str) -> Ownership {
     let marker = format!("PPM_SCHEDULE_RUN={token}");
-    match std::fs::read(format!("/proc/{pid}/environ")) {
-        Ok(env) => {
-            if env.split(|b| *b == 0).any(|e| e == marker.as_bytes()) { Ownership::Ours } else { Ownership::NotOurs }
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read(format!("/proc/{pid}/environ")) {
+            Ok(env) => {
+                if env.split(|b| *b == 0).any(|e| e == marker.as_bytes()) { Ownership::Ours } else { Ownership::NotOurs }
+            }
+            // EACCES: another user's process, which a child of ours never is. ENOENT: gone meanwhile.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound) => Ownership::NotOurs,
+            Err(_) => Ownership::Unknown,
         }
-        // EACCES: another user's process, which a child of ours never is. ENOENT: gone meanwhile.
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound) => Ownership::NotOurs,
-        Err(_) => Ownership::Unknown,
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match std::process::Command::new("ps")
+            .args(["-E", "-p", &pid.to_string(), "-o", "command="])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                if String::from_utf8_lossy(&out.stdout).contains(&marker) { Ownership::Ours } else { Ownership::NotOurs }
+            }
+            _ => Ownership::Unknown,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, marker);
+        Ownership::Unknown
     }
 }
 
 pub fn is_alive(pid: u32) -> bool {
-    let Some(pid) = rustix::process::Pid::from_raw(pid as i32) else { return false };
-    match rustix::process::test_kill_process(pid) {
-        Ok(()) => true,
-        Err(e) => e != rustix::io::Errno::SRCH,
-    }
+    crate::platform::ProcessId::from_u32(pid).is_some_and(crate::platform::pid_exists)
 }
 
 async fn wait_gone(pid: u32, wait: Duration) -> bool {
@@ -90,8 +106,8 @@ async fn settle(id: i64, pid: u32, token: Option<&str>, kill_wait: Duration, unk
         Ownership::NotOurs => true,
         Ownership::Ours => {
             eprintln!("Schedule {id}: killing child {pid}, left running by the previous server");
-            if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
-                let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+            if let Some(p) = crate::platform::ProcessId::from_u32(pid) {
+                let _ = crate::platform::kill_pid(p);
             }
             wait_gone(pid, kill_wait).await
         }

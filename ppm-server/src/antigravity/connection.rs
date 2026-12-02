@@ -1,5 +1,5 @@
+use crate::platform::{pid_is_alive, terminate_pid, ProcessId};
 use regex::Regex;
-use rustix::process::{kill_process, test_kill_process, Pid, Signal};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -150,10 +150,7 @@ pub fn parse_http_port_from_ls_log(log_content: &str) -> Option<u16> {
 }
 
 fn is_pid_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    Pid::from_raw(pid).is_some_and(|p| test_kill_process(p).is_ok())
+    ProcessId::from_raw(pid).is_some_and(pid_is_alive)
 }
 
 pub fn discover_daemon_connection(home: &Path) -> Option<LanguageServerConnection> {
@@ -329,8 +326,8 @@ pub fn touch_managed_daemon(custom_home: &Path) {
 
 pub fn stop_managed_language_server(custom_home: &Path) {
     if let Some(mut entry) = MANAGED_DAEMONS.lock().unwrap().remove(custom_home) {
-        if let Some(pid) = entry.pid.and_then(|p| i32::try_from(p).ok()).and_then(Pid::from_raw) {
-            let _ = kill_process(pid, Signal::TERM);
+        if let Some(pid) = entry.pid.and_then(ProcessId::from_u32) {
+            let _ = terminate_pid(pid);
         }
         if let Some(stop) = entry.stop.take() {
             let _ = stop.send(());
@@ -342,8 +339,8 @@ pub async fn stop_managed_language_server_wait(custom_home: &Path) {
     let done = {
         let mut map = MANAGED_DAEMONS.lock().unwrap();
         if let Some(mut entry) = map.remove(custom_home) {
-            if let Some(pid) = entry.pid.and_then(|p| i32::try_from(p).ok()).and_then(Pid::from_raw) {
-                let _ = kill_process(pid, Signal::TERM);
+            if let Some(pid) = entry.pid.and_then(ProcessId::from_u32) {
+                let _ = terminate_pid(pid);
             }
             if let Some(stop) = entry.stop.take() {
                 let _ = stop.send(());
@@ -454,8 +451,8 @@ pub async fn ensure_language_server_connection(
         loop {
             tokio::select! {
                 _ = &mut stop_rx => {
-                    if let Some(p) = child.id().and_then(|p| i32::try_from(p).ok()).and_then(Pid::from_raw) {
-                        let _ = kill_process(p, Signal::TERM);
+                    if let Some(p) = child.id().and_then(ProcessId::from_u32) {
+                        let _ = terminate_pid(p);
                     }
                     let _ = child.start_kill();
                     let _ = child.wait().await;
@@ -469,8 +466,8 @@ pub async fn ensure_language_server_connection(
                     deadline.as_mut().reset(tokio::time::Instant::now() + ttl);
                 }
                 _ = &mut deadline => {
-                    if let Some(p) = child.id().and_then(|p| i32::try_from(p).ok()).and_then(Pid::from_raw) {
-                        let _ = kill_process(p, Signal::TERM);
+                    if let Some(p) = child.id().and_then(ProcessId::from_u32) {
+                        let _ = terminate_pid(p);
                     }
                     let _ = child.start_kill();
                     let _ = child.wait().await;

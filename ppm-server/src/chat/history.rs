@@ -7,9 +7,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    fs::File,
     io::{BufRead, BufReader, Read},
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
 
@@ -44,11 +42,7 @@ fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failu
 }
 
 pub(crate) fn parse_transcript(s:&Server,path:&std::path::Path,id:&str)->Result<Option<(Vec<Value>,Value)>,api::Failure>{
-    let file = match File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-    {
+    let file = match crate::platform::open_regular_nofollow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(api::bad(e.to_string())),
