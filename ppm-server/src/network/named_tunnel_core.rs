@@ -17,7 +17,6 @@ use regex::Regex;
 use serde_json::Value;
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::OnceLock,
@@ -58,13 +57,35 @@ impl SetupError {
     }
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        env::var_os("HOME").map(PathBuf::from)
+    }
+    #[cfg(windows)]
+    {
+        if let Some(p) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+        if let (Some(drive), Some(path)) = (
+            env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+            env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
 pub fn get_origin_cert_path() -> PathBuf {
     if let Some(p) = env::var_os("TUNNEL_ORIGIN_CERT").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let home = user_home_dir().unwrap_or_else(|| PathBuf::from("/"));
     home.join(".cloudflared").join("cert.pem")
 }
 
@@ -225,6 +246,7 @@ pub fn ensure_named_tunnel_config(home: &Path) -> Result<PathBuf, String> {
     }
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
         if let Ok(m) = fs::metadata(&path) {
             let mut perms = m.permissions();
             perms.set_mode(0o600);
@@ -280,6 +302,13 @@ fn os_hostname() -> String {
             return t.to_owned();
         }
     }
+    #[cfg(windows)]
+    if let Ok(s) = env::var("COMPUTERNAME") {
+        let t = s.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
     env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into())
 }
 
@@ -297,9 +326,19 @@ fn sanitize_slug(s: &str) -> String {
 }
 
 pub fn ppm_home_suffix(home: &Path) -> String {
-    let user_home = env::var_os("HOME").map(PathBuf::from);
+    let user_home = user_home_dir();
     let is_default = user_home.as_ref().is_some_and(|h| {
-        home == h.join(".ppm") || home == h.join(".ppm-rs")
+        #[cfg(unix)]
+        {
+            home == h.join(".ppm") || home == h.join(".ppm-rs")
+        }
+        #[cfg(windows)]
+        {
+            use crate::storage::platform_win::path_strip_prefix_components;
+            path_strip_prefix_components(home, &h.join(".ppm")).is_some_and(|c| c.is_empty())
+                || path_strip_prefix_components(home, &h.join(".ppm-rs"))
+                    .is_some_and(|c| c.is_empty())
+        }
     });
     if is_default {
         return String::new();

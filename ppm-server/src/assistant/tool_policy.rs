@@ -444,8 +444,11 @@ mod tests {
         let (_tmp, home, proj, places) = setup();
         std::fs::write(proj.join("hello.txt"), "hi").unwrap();
         std::fs::write(home.join(".ssh/id_rsa"), "key").unwrap();
-        std::os::unix::fs::symlink(home.join(".ssh/id_rsa"), proj.join("leak")).unwrap();
-        std::os::unix::fs::symlink(home.join(".aws/missing"), proj.join("dangling")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.join(".ssh/id_rsa"), proj.join("leak")).unwrap();
+            std::os::unix::fs::symlink(home.join(".aws/missing"), proj.join("dangling")).unwrap();
+        }
         let ctx = PolicyContext {
             cwd: Some(home.join(".ppm/assistant")),
             project_roots: vec![proj.clone()],
@@ -458,8 +461,11 @@ mod tests {
         assert_eq!(assistant_tool_decision("Grep", &json!({"path": proj, "pattern": "hi"}), &ctx), ToolDecision::Allow);
         // Escapes and private paths
         assert_eq!(assistant_tool_decision("Read", &json!({"file_path": "~/.ssh/id_rsa"}), &ctx), ToolDecision::Ask);
-        assert_eq!(assistant_tool_decision("Read", &json!({"file_path": proj.join("leak")}), &ctx), ToolDecision::Ask);
-        assert_eq!(assistant_tool_decision("Read", &json!({"file_path": proj.join("dangling")}), &ctx), ToolDecision::Ask);
+        #[cfg(unix)]
+        {
+            assert_eq!(assistant_tool_decision("Read", &json!({"file_path": proj.join("leak")}), &ctx), ToolDecision::Ask);
+            assert_eq!(assistant_tool_decision("Read", &json!({"file_path": proj.join("dangling")}), &ctx), ToolDecision::Ask);
+        }
         assert_eq!(assistant_tool_decision("Read", &json!({"file_path": "/proc/self/environ"}), &ctx), ToolDecision::Ask);
         assert_eq!(assistant_tool_decision("Read", &json!({"file_path": home.join(".ppm/ppm.db")}), &ctx), ToolDecision::Ask);
         assert_eq!(assistant_tool_decision("Glob", &json!({"path": proj, "pattern": "{..,src}/**"}), &ctx), ToolDecision::Ask);

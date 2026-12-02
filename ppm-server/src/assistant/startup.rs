@@ -856,6 +856,7 @@ pub fn stop() {
 /// SIGTERM and SIGINT end the process the way the reference's shutdown does: the stop is written to the run log first
 /// (`noteServerStop`), so the next start reads as a restart and not a crash. SIGKILL, a power cut and a panic leave no
 /// stop behind, which is exactly how the next start tells them apart.
+#[cfg(unix)]
 fn stop_on_signals(s: Server) {
     use tokio::signal::unix::{signal, SignalKind};
     tokio::spawn(async move {
@@ -864,6 +865,67 @@ fn stop_on_signals(s: Server) {
             return;
         };
         let trigger = tokio::select! { _ = term.recv() => "SIGTERM", _ = int.recv() => "SIGINT" };
+        record_clean_stop(&s, trigger);
+        super::telegram::bridge::stop().await;
+        stop();
+        std::process::exit(0);
+    });
+}
+
+#[cfg(any(windows, test))]
+fn take_shutdown_file(path: &std::path::Path) -> bool {
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+        true
+    } else {
+        false
+    }
+}
+
+/// On Windows, SIGTERM maps to TerminateProcess and never fires graceful handlers. Listen for
+/// console control events (`ctrl_c`/`ctrl_break`/`ctrl_close`/`ctrl_shutdown`) and poll
+/// `<ppm-home>/.server-shutdown` every 200ms just like `src/server/index.ts`.
+#[cfg(windows)]
+fn stop_on_signals(s: Server) {
+    use std::time::Duration;
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+    tokio::spawn(async move {
+        let mut sig_int = ctrl_c().ok();
+        let mut sig_break = ctrl_break().ok();
+        let mut sig_close = ctrl_close().ok();
+        let mut sig_shutdown = ctrl_shutdown().ok();
+        if sig_int.is_none() && sig_break.is_none() && sig_close.is_none() && sig_shutdown.is_none() {
+            eprintln!("[assistant-startup] could not install Windows console control handlers; relying on .server-shutdown polling");
+        }
+        let shutdown_file = s.home.join(".server-shutdown");
+        let mut poll = tokio::time::interval(Duration::from_millis(200));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let trigger = loop {
+            tokio::select! {
+                res = async { sig_int.as_mut().unwrap().recv().await }, if sig_int.is_some() => {
+                    if res.is_some() { break "SIGINT"; }
+                    sig_int = None;
+                }
+                res = async { sig_break.as_mut().unwrap().recv().await }, if sig_break.is_some() => {
+                    if res.is_some() { break "SIGTERM"; }
+                    sig_break = None;
+                }
+                res = async { sig_close.as_mut().unwrap().recv().await }, if sig_close.is_some() => {
+                    if res.is_some() { break "SIGTERM"; }
+                    sig_close = None;
+                }
+                res = async { sig_shutdown.as_mut().unwrap().recv().await }, if sig_shutdown.is_some() => {
+                    if res.is_some() { break "SIGTERM"; }
+                    sig_shutdown = None;
+                }
+                _ = poll.tick() => {
+                    if take_shutdown_file(&shutdown_file) {
+                        break "shutdown file";
+                    }
+                }
+            }
+        };
         record_clean_stop(&s, trigger);
         super::telegram::bridge::stop().await;
         stop();
@@ -928,5 +990,16 @@ mod tests {
                 "items": ["alpha: CI green", "alpha: PR #12"],
             })
         );
+    }
+
+    #[test]
+    fn take_shutdown_file_consumes_marker_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(".server-shutdown");
+        assert!(!take_shutdown_file(&marker));
+        std::fs::write(&marker, "1").unwrap();
+        assert!(take_shutdown_file(&marker));
+        assert!(!marker.exists());
+        assert!(!take_shutdown_file(&marker));
     }
 }
