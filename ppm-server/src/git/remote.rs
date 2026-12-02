@@ -153,11 +153,11 @@ pub(super) async fn handle(
     Path(name): Path<String>,
     Query(q): Query<Params>,
     OriginalUri(uri): OriginalUri,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    crate::body::Body(body, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Reply {
     let path = repo(s.clone(), name.clone(), &q).await?;
     let action = uri.path().rsplit('/').next().unwrap();
-    let result = execute(&path, action, &body.map(|x| x.0).unwrap_or_default()).await;
+    let result = execute(&path, action, &body).await;
     let _ = s
         .events
         .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
@@ -166,7 +166,7 @@ pub(super) async fn handle(
 
 pub(super) async fn clone_project(
     State(s): State<Server>,
-    Json(v): Json<Value>,
+    crate::body::Body(v, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Result<(StatusCode, Json<Value>), Failure> {
     let url = v["url"]
         .as_str()
@@ -196,7 +196,7 @@ pub(super) async fn clone_project(
     let path = parent.join(name);
     let path = path.to_str().ok_or_else(|| bad("Invalid project path"))?;
     git(std::path::Path::new("."), &["clone", "--", url, path]).await?;
-    let (_, project) = api::add(State(s.clone()), Json(json!({"path":path})))
+    let (_, project) = api::add(State(s.clone()), crate::body::Body(json!({"path":path}), std::marker::PhantomData))
         .await
         .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.1))?;
     let value = json!(target).to_string();

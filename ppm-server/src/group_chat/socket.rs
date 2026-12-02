@@ -3,24 +3,25 @@ use crate::{api, Server};
 use axum::{
     extract::{
         ws::{Message, WebSocket},
-        Path, Query, State, WebSocketUpgrade,
+        Path, State,
     },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub async fn upgrade(
     State(s): State<Server>,
     Path((_, id)): Path<(String, String)>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: WebSocketUpgrade,
+    ws: api::MaybeUpgrade,
 ) -> Response {
     if !api::ws_authorized(&s, raw.as_deref()).await {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
+    let ws = match api::upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
     ws.on_upgrade(move |socket| serve(s, id, socket))
 }
 

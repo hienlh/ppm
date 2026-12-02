@@ -1,5 +1,9 @@
 use super::{host::Host, ID};
-use crate::{api, Server};
+use crate::{
+    api,
+    body::{AsEmpty, Body},
+    Server,
+};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -152,7 +156,7 @@ async fn detail(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
 async fn toggle(
     State(s): State<Server>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
+    Body(body, _): Body<Value, AsEmpty>,
 ) -> api::Reply {
     let enabled = body["enabled"]
         .as_bool()
@@ -222,7 +226,7 @@ async fn register(s: &Server, folder: &FsPath) -> Result<Value, api::Failure> {
 }
 async fn link(
     State(s): State<Server>,
-    Json(body): Json<Value>,
+    Body(body, _): Body<Value, AsEmpty>,
 ) -> Result<(StatusCode, Json<Value>), api::Failure> {
     let path = body["path"]
         .as_str()
@@ -257,7 +261,7 @@ async fn package_manager(root: &FsPath, verb: &str, name: &str) -> Result<(), ap
 }
 async fn install(
     State(s): State<Server>,
-    Json(body): Json<Value>,
+    Body(body, _): Body<Value, AsEmpty>,
 ) -> Result<(StatusCode, Json<Value>), api::Failure> {
     let name = body["name"]
         .as_str()
@@ -330,7 +334,7 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
 /// `PATCH /api/extensions/:id` for an id that is also a route of its own: the reference's router
 /// takes `install` or `commands/execute` as an extension id.
 fn patch_as(id: &'static str) -> MethodRouter<Server> {
-    patch(move |s: State<Server>, body: Json<Value>| toggle(s, Path(id.to_owned()), body))
+    patch(move |s: State<Server>, body: Body<Value, AsEmpty>| toggle(s, Path(id.to_owned()), body))
 }
 pub fn routes() -> Router<Server> {
     Router::new()
@@ -376,14 +380,16 @@ mod tests {
     #[tokio::test]
     async fn removing_deactivates_an_active_extension_on_the_running_host() {
         let (_dir, s, log) = with_host(|m| Ok(if m == "ext:list-active" { json!(["sample"]) } else { json!({"ok":true}) })).await;
-        remove(State(s), Path("sample".into())).await.unwrap();
+        let reply = remove(State(s), Path("sample".into())).await.unwrap();
+        assert_eq!(reply.0["ok"], true);
         assert_eq!(asked(&log), ["ext:list-active", "ext:deactivate"]);
     }
 
     #[tokio::test]
     async fn removing_leaves_an_inactive_extension_alone() {
         let (_dir, s, log) = with_host(|_| Ok(json!(["another"]))).await;
-        remove(State(s), Path("sample".into())).await.unwrap();
+        let reply = remove(State(s), Path("sample".into())).await.unwrap();
+        assert_eq!(reply.0["ok"], true);
         assert_eq!(asked(&log), ["ext:list-active"], "nothing to deactivate");
     }
 
@@ -402,7 +408,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path());
         assert_eq!(active(&s).await.unwrap(), json!([]));
-        remove(State(s.clone()), Path("sample".into())).await.unwrap();
+        let reply = remove(State(s.clone()), Path("sample".into())).await.unwrap();
+        assert_eq!(reply.0["ok"], true);
         assert!(s.extensions.lock().await.is_none(), "removing must not start a host");
     }
 }

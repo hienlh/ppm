@@ -112,7 +112,7 @@ pub async fn list(State(s): State<Server>) -> Reply {
 }
 pub async fn add(
     State(s): State<Server>,
-    Json(v): Json<Value>,
+    crate::body::Body(v, _): crate::body::Body<Value, crate::body::Caught400>,
 ) -> std::result::Result<(StatusCode, Json<Value>), Failure> {
     let sender = s.events.clone();
     db(s,move|c|{
@@ -162,7 +162,7 @@ pub async fn workspace(State(s): State<Server>, Path(name): Path<String>) -> Rep
 pub async fn save_workspace(
     State(s): State<Server>,
     Path(name): Path<String>,
-    Json(v): Json<Value>,
+    crate::body::Body(v, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Reply {
     db(s,move|c|{
         if !c.prepare("SELECT 1 FROM projects WHERE name=?1")?.exists([&name])?{return Err(missing(&name));}
@@ -281,7 +281,11 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
 }
 
 pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
-    let parsed: Value = serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+    let mut parsed = crate::body::parse_or_failure(&body, StatusCode::BAD_REQUEST)?;
+    // `Object.entries` of an array, a number or a string yields no preference the handler knows.
+    if !parsed.is_object() && !parsed.is_null() {
+        parsed = json!({});
+    }
     let Some(map) = parsed.as_object() else {
         return Err(bad("Body must be a JSON object"));
     };
@@ -369,16 +373,26 @@ pub fn ws_token_ok(s: &Server, query: Option<&str>, auth_enabled: bool) -> bool 
     !auth_enabled || s.token.is(first_token(query).as_deref())
 }
 
+/// A socket path asked without a real upgrade. Taking `Result<WebSocketUpgrade, _>` keeps axum's own
+/// 400 ("Connection header did not include 'upgrade'") from running ahead of the handler's checks.
+pub type MaybeUpgrade = Result<axum::extract::WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>;
+
+/// The reference's `upgradeFailed`: a plain 400 once the handler's own refusals have had their say.
+pub fn upgrade_of(ws: MaybeUpgrade) -> Result<axum::extract::WebSocketUpgrade, Response> {
+    ws.map_err(|_| (StatusCode::BAD_REQUEST, "WebSocket upgrade failed").into_response())
+}
+
 pub async fn socket(
     State(s): State<Server>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: axum::extract::WebSocketUpgrade,
+    ws: MaybeUpgrade,
 ) -> Response {
     use axum::extract::ws::Message;
 
     if !ws_authorized(&s, raw.as_deref()).await {
         return Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
+    let ws = match upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
     ws.on_upgrade(move|mut ws|async move{
         let mut events=s.events.subscribe();
         let mut watch:Option<(String,std::sync::Arc<crate::files::watch::Subscription>)>=None;

@@ -44,7 +44,7 @@ async fn design(State(server): State<Server>, Path((name, id)): Path<(String, St
 async fn create(
     State(s): State<Server>,
     Path(name): Path<String>,
-    Json(body): Json<Value>,
+    crate::body::Body(body, _): crate::body::Body<Value, crate::body::Caught400>,
 ) -> Result<(axum::http::StatusCode, Json<Value>), api::Failure> {
     let provider = body["providerId"].as_str().filter(|p|!p.is_empty()).unwrap_or("claude");
     let codex=provider=="codex";
