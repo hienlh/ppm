@@ -1119,3 +1119,40 @@ async fn write(State(s): State<Server>, body: Bytes) -> Result<Response, Failure
     })
     .await
 }
+
+/// Turned on from Telegram's "Turn voice messages on" button (`defaultTelegramVoiceDeps.enable`):
+/// writes normalized `voice_message` settings with `enabled: true` and settles any feature intro
+/// that this switch answers.
+pub(crate) fn enable_from_telegram(s: &Server) -> Result<(), String> {
+    let mut db = crate::storage::open_known(&s.home, Some(s.db_id)).map_err(|e| e.to_string())?;
+    if enable_in_db(&mut db)? {
+        let _ = s.events.send(json!({"type": "feature-intros:changed", "change": "settings"}).to_string());
+    }
+    Ok(())
+}
+
+fn enable_in_db(db: &mut Connection) -> Result<bool, String> {
+    let mut config = read_config(db);
+    config["enabled"] = json!(true);
+    notifications::write(db, "voice_message", &normalize(&config)).map_err(|e| e.to_string())?;
+    crate::bootstrap::choices::settle_decided_in_settings(db).map_err(|e| e.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enable_from_telegram_normalizes_settings_and_settles_feature_intros() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open_known(dir.path(), None).unwrap();
+        let settled = enable_in_db(&mut db).unwrap();
+        assert!(settled, "turning voice on from Telegram settles the voice feature intro");
+        let saved = notifications::read(&db, "voice_message").unwrap();
+        assert_eq!(saved["enabled"], true);
+        assert!(saved["transcript_fix"].is_object(), "saved config is normalized: {saved}");
+        let intros = notifications::read(&db, "feature_intros").unwrap();
+        assert_eq!(intros["voice-messages-2026-11"]["answer"], "on");
+        assert_eq!(intros["voice-messages-2026-11"]["via"], "settings");
+    }
+}
