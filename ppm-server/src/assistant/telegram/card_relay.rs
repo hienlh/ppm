@@ -8,10 +8,12 @@
 //! a decision sent silently, threading a card under the user's reply or the card it replaces, waiting notices, and the
 //! Approve / Revert buttons of a rules change. `Live*` are the production pieces on the server's database.
 use super::{
+    approval_cards::Relayed,
     buttons::Codes,
     card_followups::CARD_FOLLOWUP_LOUD_MS,
-    card_format::{card_end_line, format_file_size, format_manager_card, CardView, Detail, Op},
+    card_format::{card_end_line, card_icon, format_file_size, format_manager_card, CardView, Detail, Op},
     card_replies::{Actions, CardPress},
+    cards_desk::{CardsDesk, DeskEntry},
     client::{Client, SendOptions},
     followup_format::{place_link, OPEN_IN_PPM},
     inbound::Action,
@@ -34,6 +36,7 @@ use crate::{
     },
     card_files::stage::TELEGRAM_UPLOAD_MAX_BYTES,
     notifications::escape_html,
+    vault::scrubber::TurnSecretScrubber,
     Server,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -47,6 +50,92 @@ use std::{
 /// Copies of one card the store keeps, oldest dropped first; follow-up messages are kept apart (a handful).
 const MAX_REFS: usize = 20;
 const MAX_FOLLOWUP_REFS: usize = 5;
+
+pub const WAITING_CARD_KINDS: &[&str] = &[
+    "needs_decision",
+    "urgent",
+    "approval",
+    "question",
+    "rules_change",
+    "budget",
+];
+
+pub fn mcard_desk_key(card_id: &str) -> String {
+    format!("mcard:{card_id}")
+}
+
+fn waits_on_user(card: &Value) -> bool {
+    card["status"] == "open"
+        && WAITING_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or_default())
+}
+
+/// Whether the card is sent as a notice rather than relayed with buttons (`isLinkOnlyCard`).
+pub fn is_link_only_card(card: &Value) -> bool {
+    matches!(
+        card["payload"]["answerInPpm"].as_str(),
+        Some("design" | "mcp_sign_in")
+    )
+}
+
+fn notice_clock_time(ms: i64, zone: Option<&str>) -> String {
+    let ts = jiff::Timestamp::from_millisecond(ms).unwrap_or_default();
+    let tz = zone
+        .and_then(|z| jiff::tz::TimeZone::get(z).ok())
+        .unwrap_or_else(jiff::tz::TimeZone::system);
+    let dt = ts.to_zoned(tz);
+    format!("{:02}:{:02}", dt.hour(), dt.minute())
+}
+
+fn notice_asker(card: &Value) -> String {
+    let project = escape_html(
+        card["projectName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("a project"),
+    );
+    if let Some(chat) = card["payload"].get("chat").filter(|v| v.is_object()) {
+        let title = escape_html(chat["title"].as_str().unwrap_or(""));
+        format!("Chat “{title}” in {project}")
+    } else {
+        format!("The {project} manager chat")
+    }
+}
+
+/// Waiting notice HTML without link (TS `assistant-telegram-waiting-notices.ts`).
+pub fn waiting_notice_html(card: &Value, kind: &str, zone: Option<&str>) -> String {
+    let title = escape_html(card["title"].as_str().unwrap_or(""));
+    if kind == "design" {
+        return format!(
+            "🎨 <b>A Design chat waits for you</b>\n{}: <b>{title}</b>\nAnswer it in the design in PPM.",
+            notice_asker(card)
+        );
+    }
+    if kind == "mcp_sign_in" {
+        let server = escape_html(
+            card["payload"]["mcpServer"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("an MCP server"),
+        );
+        return format!(
+            "🔑 <b>{server} needs a sign-in</b>\n{} can no longer use it. Sign in from the chat in PPM.",
+            notice_asker(card)
+        );
+    }
+    let since = card["payload"]["waitingSince"]
+        .as_i64()
+        .or_else(|| card["createdAt"].as_i64())
+        .unwrap_or(0);
+    let who = if card["payload"]["scheduledTurn"] == true {
+        format!("{} (a scheduled run)", notice_asker(card))
+    } else {
+        notice_asker(card)
+    };
+    format!(
+        "⏰ <b>Still waiting for you since {}</b>\n{who} has done nothing since: <b>{title}</b>",
+        escape_html(&notice_clock_time(since, zone))
+    )
+}
 
 /// Where a card's Telegram copies are recorded, and why one never arrived.
 pub trait RelayStore: Send + Sync {
@@ -76,6 +165,26 @@ pub struct Relay {
     pub answering: Option<Arc<dyn Fn(Option<&str>) -> Vec<AnsweredReply> + Send + Sync>>,
     /// Cards sent threaded under a user's Telegram reply (`"card\nchat"` -> asked).
     pub threaded: Arc<Mutex<HashMap<String, bool>>>,
+    /// Relays a live approval or question card with buttons (`ApprovalCards::relayed`).
+    pub relay_card: Option<Arc<dyn Fn(&str, Relayed) + Send + Sync>>,
+    /// Whether a request card is already shown in a chat (`ApprovalCards::is_showing`).
+    pub is_showing: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>,
+    /// Looks up a live approval/question card for `(session_id, request_id)` when it is still in front of the chat.
+    pub live_card: Option<Arc<dyn Fn(&str, &str) -> Option<Value> + Send + Sync>>,
+    /// Title of a chat session (for relayed manager approval cards).
+    pub session_title: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    /// Provider of a chat session (for relayed manager approval cards).
+    pub session_provider: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    /// The pinned card desk, where open waiting cards are listed.
+    pub desk: Option<Arc<CardsDesk>>,
+    /// Checks whether a card is still open in storage (`stillWaiting` for the card desk).
+    pub is_open: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    /// Lists currently open waiting cards for restoring the card desk after restart.
+    pub open_cards: Option<Arc<dyn Fn() -> Vec<Value> + Send + Sync>>,
+    /// Secret scrubber for titles placed on the card desk.
+    pub scrubber: Option<TurnSecretScrubber>,
+    /// User's timezone for notice timestamps.
+    pub zone: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// Rewrites a task-changes card's body per project detail (`task_card_extras::card_for_telegram`).
     pub rewrite_card: Option<Arc<dyn Fn(&Value) -> Value + Send + Sync>>,
     /// Extra `Open chat` links and `Undo` buttons PPM Tasks adds under a card (`task_card_extras::task_card_extras`).
@@ -238,16 +347,231 @@ impl Relay {
         (html, rows, fallback_html)
     }
 
+    fn put_on_desk(
+        &self,
+        chat: &str,
+        card: &Value,
+        message_id: i64,
+        html: String,
+        rows: Vec<Value>,
+        group: Option<String>,
+    ) {
+        let Some(ref desk) = self.desk else { return };
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        let kind = card["kind"].as_str().unwrap_or_default();
+        let raw_title = card["title"].as_str().unwrap_or("");
+        let title = match &self.scrubber {
+            Some(sc) if sc.any() => sc.scrub(raw_title, None),
+            _ => raw_title.to_owned(),
+        };
+        let is_open = self.is_open.clone();
+        let id_check = id.clone();
+        let still_waiting: Arc<dyn Fn() -> bool + Send + Sync> = match is_open {
+            Some(f) => Arc::new(move || f(&id_check)),
+            None => Arc::new(|| true),
+        };
+        let answers: Vec<String> = card["payload"]["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["label"].as_str().map(str::to_owned))
+            .collect();
+        let view_html = html;
+        let view_rows = rows;
+        desk.put(
+            chat,
+            DeskEntry {
+                key: mcard_desk_key(&id),
+                icon: card_icon(kind).to_owned(),
+                project: card["projectName"].as_str().map(str::to_owned),
+                title,
+                since: card["createdAt"].as_i64().unwrap_or_else(now_ms),
+                urgent: kind == "urgent",
+                message_id: Some(message_id),
+                still_waiting,
+                view: Arc::new(move || Some((view_html.clone(), view_rows.clone()))),
+                groups: group.into_iter().collect(),
+                answers,
+            },
+        );
+    }
+
+    /// Restores open non-approval waiting cards shown in `chat` onto its pinned card desk with fresh buttons.
+    pub fn restore_desk(&self, chat: &str) {
+        let (Some(ref desk), Some(ref open_cards)) = (&self.desk, &self.open_cards) else {
+            return;
+        };
+        for card in open_cards() {
+            let id = card["id"].as_str().unwrap_or_default();
+            let kind = card["kind"].as_str().unwrap_or_default();
+            if !waits_on_user(&card) || kind == "approval" || kind == "question" {
+                continue;
+            }
+            if desk.has(chat, &mcard_desk_key(id)) {
+                continue;
+            }
+            let Some((_, message_id)) = self.store.refs(id).into_iter().find(|(c, _)| c == chat) else {
+                continue;
+            };
+            let detail = (self.detail_of)(&card);
+            let base = self.base_for(&card);
+            let url = self.chat_link.as_ref().and_then(|f| f(&card));
+            let rewritten = self.rewrite_card.as_ref().map(|f| f(&card));
+            let shown = rewritten.as_ref().unwrap_or(&card);
+            let extras = self.task_extras.as_ref().and_then(|f| f(&card));
+            let (html, rows, _) = self.message(chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
+            self.put_on_desk(chat, &card, message_id, html, rows, Some(group_of(id, chat)));
+        }
+    }
+
+    fn send_notice(&self, chat: &str, card: &Value, url: Option<&str>, kind: &str, loud: bool) {
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        let zone = self.zone.as_ref().and_then(|f| f());
+        let mut html = waiting_notice_html(card, kind, zone.as_deref());
+        let mut rows = vec![];
+        let mut fallback_html = None;
+        if let Some(u) = url.filter(|u| !u.is_empty()) {
+            let link = place_link(u, OPEN_IN_PPM);
+            if let Some(inline) = link.inline {
+                html = format!("{html}\n\n{inline}");
+            } else if let Some((text, addr)) = link.button {
+                fallback_html = Some(format!("{html}\n\n{}: {}", escape_html(&text), escape_html(&addr)));
+                rows.push(json!([{"text": text, "url": addr}]));
+            }
+        }
+        let mut opts = SendTaskOptions::new(&format!("{kind} notice"));
+        let silent = self.silent.clone();
+        opts.silent = Some(Arc::new(move || !loud && silent()));
+        if kind != "overdue" {
+            let store = self.store.clone();
+            let chat_s = chat.to_owned();
+            let id_s = id.clone();
+            let desk = self.desk.clone();
+            let is_open = self.is_open.clone();
+            let scrubber = self.scrubber.clone();
+            let card_c = card.clone();
+            let html_d = html.clone();
+            let rows_d = rows.clone();
+            opts.on_sent = Some(Arc::new(move |message_id, _| {
+                store.add_ref(&id_s, &chat_s, message_id);
+                if waits_on_user(&card_c) {
+                    if let Some(ref desk) = desk {
+                        let raw_title = card_c["title"].as_str().unwrap_or("");
+                        let title = match &scrubber {
+                            Some(sc) if sc.any() => sc.scrub(raw_title, None),
+                            _ => raw_title.to_owned(),
+                        };
+                        let id_check = id_s.clone();
+                        let still_waiting: Arc<dyn Fn() -> bool + Send + Sync> = match &is_open {
+                            Some(f) => {
+                                let f = f.clone();
+                                Arc::new(move || f(&id_check))
+                            }
+                            None => Arc::new(|| true),
+                        };
+                        let (vh, vr) = (html_d.clone(), rows_d.clone());
+                        desk.put(
+                            &chat_s,
+                            DeskEntry {
+                                key: mcard_desk_key(&id_s),
+                                icon: card_icon(card_c["kind"].as_str().unwrap_or_default()).to_owned(),
+                                project: card_c["projectName"].as_str().map(str::to_owned),
+                                title,
+                                since: card_c["createdAt"].as_i64().unwrap_or_else(now_ms),
+                                urgent: card_c["kind"] == "urgent",
+                                message_id: Some(message_id),
+                                still_waiting,
+                                view: Arc::new(move || Some((vh.clone(), vr.clone()))),
+                                groups: vec![],
+                                answers: vec![],
+                            },
+                        );
+                    }
+                }
+            }));
+        }
+        let message = Message {
+            html,
+            markup: (!rows.is_empty()).then(|| json!({"inline_keyboard": rows})),
+            fallback_html,
+            reply_to: None,
+        };
+        self.queue.enqueue(chat, send_message_task(&self.queue, chat, message, opts));
+    }
+
     fn send_one(&self, chat: &str, card: &Value, reply_thread: Option<(i64, bool)>) {
         let id = card["id"].as_str().unwrap_or_default().to_owned();
         let kind = card["kind"].as_str().unwrap_or_default().to_owned();
+        let detail = (self.detail_of)(card);
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
         if kind == "approval" || kind == "question" {
-            eprintln!("[telegram] card {id}: its request is relayed by the chat engine, not here");
+            // A Design chat's card and an MCP sign-in are told with a link and nothing to press.
+            if is_link_only_card(card) {
+                let nkind = card["payload"]["answerInPpm"].as_str().unwrap_or("design");
+                self.send_notice(chat, card, url.as_deref(), nkind, false);
+                return;
+            }
+            // A `db_execute` or vault card already has its own notice on Telegram, with no buttons.
+            if card["payload"].get("answerInPpm").is_some_and(|v| {
+                !v.is_null() && *v != Value::Bool(false) && v.as_str() != Some("")
+            }) {
+                return;
+            }
+            let session_id = card["sessionId"].as_str().unwrap_or_default();
+            let request_id = card["payload"]["requestId"].as_str().unwrap_or_default();
+            let live = if !session_id.is_empty() && !request_id.is_empty() {
+                self.live_card.as_ref().and_then(|f| f(session_id, request_id))
+            } else {
+                None
+            };
+            let Some(live) = live else {
+                eprintln!("[telegram] card {id}: not relayed to Telegram, its request is no longer in front of the chat");
+                return;
+            };
+            let live_req = live["requestId"].as_str().unwrap_or(request_id);
+            if self.is_showing.as_ref().is_some_and(|f| f(chat, live_req)) {
+                eprintln!("[telegram] card {id}: already on Telegram chat {chat} through the relay");
+                return;
+            }
+            let Some(ref relay_card) = self.relay_card else {
+                return;
+            };
+            let chat_obj = card["payload"].get("chat").filter(|v| v.is_object());
+            let target_provider = chat_obj
+                .and_then(|c| c["providerId"].as_str())
+                .map(str::to_owned)
+                .or_else(|| self.session_provider.as_ref().and_then(|f| f(session_id)))
+                .or_else(|| Some("claude".into()));
+            let target_title = chat_obj
+                .and_then(|c| c["title"].as_str())
+                .map(str::to_owned)
+                .or_else(|| self.session_title.as_ref().and_then(|f| f(session_id)))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Manager".into());
+            let store = self.store.clone();
+            let id_rec = id.clone();
+            let chat_rec = chat.to_owned();
+            let on_sent: Arc<dyn Fn(i64) + Send + Sync> = Arc::new(move |message_id| {
+                store.add_ref(&id_rec, &chat_rec, message_id);
+            });
+            relay_card(
+                chat,
+                Relayed {
+                    target_session_id: session_id.to_owned(),
+                    target_project: card["projectName"].as_str().unwrap_or("project").to_owned(),
+                    target_provider,
+                    target_title,
+                    card: live,
+                    title_only: (detail == Detail::Title)
+                        .then(|| card["title"].as_str().unwrap_or("").to_owned()),
+                    on_sent: Some(on_sent),
+                    manager: chat_obj.is_none(),
+                    asked_on_phone: false,
+                },
+            );
             return;
         }
-        let detail = (self.detail_of)(card);
         let base = self.base_for(card);
-        let url = self.chat_link.as_ref().and_then(|f| f(card));
         let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
         let shown = rewritten.as_ref().unwrap_or(card);
         let extras = self.task_extras.as_ref().and_then(|f| f(card));
@@ -264,9 +588,56 @@ impl Relay {
         opts.silent = Some(Arc::new(move || kind_for_silent != "urgent" && !loud_thread && silent()));
         let id_sent = id.clone();
         let msg_slot = card_msg_id.clone();
+        let desk_sent = self.desk.clone();
+        let is_open_sent = self.is_open.clone();
+        let scrubber_sent = self.scrubber.clone();
+        let card_sent = card.clone();
+        let html_desk = html.clone();
+        let rows_desk = rows.clone();
+        let group_desk = group.clone();
         opts.on_sent = Some(Arc::new(move |message_id, _silent| {
             *msg_slot.lock().unwrap() = Some(message_id);
             store.add_ref(&id_sent, &chat_s, message_id);
+            if waits_on_user(&card_sent) {
+                if let Some(ref desk) = desk_sent {
+                    let raw_title = card_sent["title"].as_str().unwrap_or("");
+                    let title = match &scrubber_sent {
+                        Some(sc) if sc.any() => sc.scrub(raw_title, None),
+                        _ => raw_title.to_owned(),
+                    };
+                    let id_check = id_sent.clone();
+                    let still_waiting: Arc<dyn Fn() -> bool + Send + Sync> = match &is_open_sent {
+                        Some(f) => {
+                            let f = f.clone();
+                            Arc::new(move || f(&id_check))
+                        }
+                        None => Arc::new(|| true),
+                    };
+                    let answers: Vec<String> = card_sent["payload"]["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|o| o["label"].as_str().map(str::to_owned))
+                        .collect();
+                    let (vh, vr) = (html_desk.clone(), rows_desk.clone());
+                    desk.put(
+                        &chat_s,
+                        DeskEntry {
+                            key: mcard_desk_key(&id_sent),
+                            icon: card_icon(card_sent["kind"].as_str().unwrap_or_default()).to_owned(),
+                            project: card_sent["projectName"].as_str().map(str::to_owned),
+                            title,
+                            since: card_sent["createdAt"].as_i64().unwrap_or_else(now_ms),
+                            urgent: card_sent["kind"] == "urgent",
+                            message_id: Some(message_id),
+                            still_waiting,
+                            view: Arc::new(move || Some((vh.clone(), vr.clone()))),
+                            groups: vec![group_desk.clone()],
+                            answers,
+                        },
+                    );
+                }
+            }
         }));
         // Refused (a 400 is never retried), past its deadline or its chat gone: on record, not assumed sent.
         let threaded_drop = self.threaded.clone();
@@ -420,20 +791,29 @@ impl Sink for Relay {
     }
 
     fn changed(&self, card: &Value) {
+        let id = card["id"].as_str().unwrap_or_default();
+        if let Some(ref desk) = self.desk {
+            desk.remove_everywhere(&mcard_desk_key(id));
+        }
         let kind = card["kind"].as_str().unwrap_or_default();
-        // The relay's own cards end themselves when their request does.
-        if kind == "approval" || kind == "question" {
+        // The relay's own cards end themselves when their request does; a notice is rewritten below.
+        if (kind == "approval" || kind == "question") && !is_link_only_card(card) {
             return;
         }
-        let id = card["id"].as_str().unwrap_or_default();
         let base = self.base_for(card);
         let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
         let shown = rewritten.as_ref().unwrap_or(card);
-        let html = format!(
-            "{}\n\n{}",
-            format_manager_card(Self::view(shown, base.as_deref()), (self.detail_of)(card)).html,
-            card_end_line(card)
-        );
+        let body = if is_link_only_card(card) {
+            let zone = self.zone.as_ref().and_then(|f| f());
+            waiting_notice_html(
+                card,
+                card["payload"]["answerInPpm"].as_str().unwrap_or("design"),
+                zone.as_deref(),
+            )
+        } else {
+            format_manager_card(Self::view(shown, base.as_deref()), (self.detail_of)(card)).html
+        };
+        let html = format!("{body}\n\n{}", card_end_line(card));
         let reachable = (self.recipients)();
         for (chat, message_id) in self.store.refs(id) {
             self.codes.drop_group(&group_of(id, &chat));
@@ -713,6 +1093,16 @@ mod tests {
             file_link_base: None,
             answering: None,
             threaded: Arc::default(),
+            relay_card: None,
+            is_showing: None,
+            live_card: None,
+            session_title: None,
+            session_provider: None,
+            desk: None,
+            is_open: None,
+            open_cards: None,
+            scrubber: None,
+            zone: None,
             rewrite_card: None,
             task_extras: None,
         };
@@ -851,5 +1241,124 @@ mod tests {
         t.relay.send(&[card], None);
         t.relay.queue.when_idle().await;
         assert!(t.fake.sent("sendDocument").is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_card_relays_with_dedupe_title_only_and_link_only_notices() {
+        use crate::assistant::telegram::{
+            approval_cards::ApprovalCards,
+            inbound::tests::FakeBackend,
+            state::{State, Store as BridgeStore},
+        };
+        let mut r = rig(vec!["5"], Detail::Full);
+        let backend = Arc::new(FakeBackend::default());
+        let approvals = ApprovalCards::for_backend(
+            r.relay.queue.clone(),
+            r.codes.clone(),
+            BridgeStore::new(State::default(), Arc::new(|_| {})),
+            backend,
+            Arc::new(|| 1_000_000),
+        );
+        let live_card = json!({
+            "requestId": "req-99",
+            "tool": "Bash",
+            "input": {"command": "echo ok"},
+            "isQuestion": false
+        });
+        let a_relay = approvals.clone();
+        let a_showing = approvals.clone();
+        r.relay.relay_card = Some(Arc::new(move |chat, rel| a_relay.relayed(chat, rel)));
+        r.relay.is_showing = Some(Arc::new(move |chat, req| a_showing.is_showing(chat, req)));
+        r.relay.live_card = Some(Arc::new(move |sid, req| {
+            (sid == "mgr-1" && req == "req-99").then(|| live_card.clone())
+        }));
+        r.relay.session_title = Some(Arc::new(|_| Some("Main Manager".into())));
+
+        let approval = json!({
+            "id": "card-a1",
+            "kind": "approval",
+            "projectName": "ppm",
+            "sessionId": "mgr-1",
+            "title": "Run echo ok",
+            "body": "",
+            "payload": {"requestId": "req-99"},
+            "status": "open",
+            "createdAt": 1000
+        });
+        r.relay.send(&[approval.clone()], None);
+        r.relay.queue.when_idle().await;
+        assert_eq!(r.fake.sent("sendMessage").len(), 1);
+        assert!(r.fake.texts()[0].contains("Main Manager"));
+        assert!(approvals.is_showing("5", "req-99"));
+        assert_eq!(r.store.refs("card-a1").len(), 1, "on_sent records Telegram ref");
+
+        // Second relay for the same live request is deduped via ApprovalCards::is_showing.
+        r.relay.send(&[approval], None);
+        r.relay.queue.when_idle().await;
+        assert_eq!(r.fake.sent("sendMessage").len(), 1, "is_showing prevented duplicate relay");
+
+        // Link-only waiting notice (design) goes out with notice HTML and no buttons, and edits on changed().
+        let design = json!({
+            "id": "card-d1",
+            "kind": "approval",
+            "projectName": "ppm",
+            "sessionId": "des-1",
+            "title": "Approve layout",
+            "body": "",
+            "payload": {"answerInPpm": "design"},
+            "status": "open",
+            "createdAt": 2000
+        });
+        r.relay.send(&[design.clone()], None);
+        r.relay.queue.when_idle().await;
+        assert_eq!(r.fake.sent("sendMessage").len(), 2);
+        assert!(r.fake.texts()[1].contains("A Design chat waits for you"));
+        let mut ended_design = design;
+        ended_design["status"] = json!("answered");
+        ended_design["answer"] = json!({"by": "user", "note": "Approved in PPM."});
+        r.relay.changed(&ended_design);
+        r.relay.queue.when_idle().await;
+        assert_eq!(r.fake.sent("editMessageText").len(), 1);
+        assert!(r.fake.sent("editMessageText")[0]["text"].as_str().unwrap().contains("Approved in PPM."));
+    }
+
+    #[tokio::test]
+    async fn waiting_card_puts_on_desk_with_card_icon_restores_and_changed_removes() {
+        use crate::assistant::telegram::cards_desk::{
+            CardsDesk, CardsDeskDeps, DeskTiming, MemoryDeskStore,
+        };
+        let mut r = rig(vec!["5"], Detail::Full);
+        let desk = CardsDesk::new(CardsDeskDeps {
+            queue: r.relay.queue.clone(),
+            codes: r.codes.clone(),
+            store: Arc::new(MemoryDeskStore::default()),
+            enabled: Arc::new(|| true),
+            clock: Arc::new(SystemClock),
+            restore: None,
+            timing: DeskTiming { debounce_ms: 0, max_wait_ms: 0, remove_delay_ms: 0, min_gap_ms: 0 },
+            scrubber: None,
+        });
+        r.relay.desk = Some(desk.clone());
+        let mut urgent = decision("u-desk");
+        urgent["kind"] = json!("urgent");
+        urgent["createdAt"] = json!(1000);
+        r.relay.send(&[urgent.clone()], None);
+        r.relay.queue.when_idle().await;
+        let waiting = desk.waiting("5");
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].key, mcard_desk_key("u-desk"));
+        assert_eq!(waiting[0].icon, card_icon("urgent"));
+
+        // changed() removes the card from the desk.
+        let mut done = urgent.clone();
+        done["status"] = json!("dismissed");
+        r.relay.changed(&done);
+        r.relay.queue.when_idle().await;
+        assert!(desk.waiting("5").is_empty());
+
+        // restore_desk puts open cards with existing refs back on the desk.
+        r.relay.open_cards = Some(Arc::new(move || vec![urgent.clone()]));
+        r.relay.restore_desk("5");
+        assert!(desk.has("5", &mcard_desk_key("u-desk")));
     }
 }

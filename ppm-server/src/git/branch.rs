@@ -102,7 +102,7 @@ pub(super) async fn change(
     let result = apply(&path, uri.path().rsplit('/').next().unwrap(), &b).await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":repo_display(&path)}).to_string());
     result.map(api::ok)
 }
 

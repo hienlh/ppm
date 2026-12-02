@@ -331,12 +331,41 @@ pub(crate) async fn run(
     Ok(api::ok(output))
 }
 
+/// Formats a Windows `cmd.exe /d /s /c` raw command-line argument matching TS
+/// `src/services/code-block-run.ts` (`["cmd.exe", "/d", "/s", "/c", \`"${command}"\`]` with
+/// `windowsVerbatimArguments: true`). Wrapping with outer quotes under `/s /c` makes `cmd.exe`
+/// strip only the outer pair and preserve all inner quotes verbatim.
+#[cfg(any(windows, test))]
+fn windows_cmd_raw_arg(command: &str) -> String {
+    format!("\"{command}\"")
+}
+
+/// Returns the fixed `cmd.exe` switch prefix plus the verbatim raw argument for Windows `shell/run`.
+#[cfg(test)]
+fn windows_cmd_invocation(command: &str) -> ([&'static str; 3], String) {
+    (["/d", "/s", "/c"], windows_cmd_raw_arg(command))
+}
+
 pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration)->Result<Value,api::Failure>{
     let start = Instant::now();
     // A single pipe preserves the order in which the shell writes stdout and stderr.
     let (read, write) = std::io::pipe().map_err(|e| bad(e.to_string()))?;
-    cmd.args([option, command])
-        .current_dir(cwd)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if option.eq_ignore_ascii_case("/C") {
+            cmd.as_std_mut()
+                .args(["/d", "/s", "/c"])
+                .raw_arg(windows_cmd_raw_arg(command));
+        } else {
+            cmd.args([option, command]);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args([option, command]);
+    }
+    cmd.current_dir(cwd)
         .env_remove("PPM_AI_CHAT")
         .env("TERM", "dumb")
         .env("NO_COLOR", "1")
@@ -402,4 +431,48 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
     Ok(
         json!({"output":capture.finish(),"exitCode":result.ok().and_then(Result::ok).and_then(|s|s.code()),"timedOut":timeout,"stopped":false,"durationMs":start.elapsed().as_millis()}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_cmd_raw_arg_preserves_quoted_exe_with_spaces_and_args_verbatim() {
+        let quoted = r#""C:\path with space\x.exe" "arg""#;
+        let (flags, raw) = windows_cmd_invocation(quoted);
+        assert_eq!(flags, ["/d", "/s", "/c"]);
+        assert_eq!(raw, r#"""C:\path with space\x.exe" "arg"""#);
+        // Must NOT backslash-escape inner quotes (cmd.exe /C does not unescape MSVCRT \").
+        assert!(!raw.contains(r#"\""#));
+
+        let chained = r#"echo "hello world" & exit /b 3"#;
+        assert_eq!(
+            windows_cmd_raw_arg(chained),
+            r#""echo "hello world" & exit /b 3""#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_raw_arg_executes_quoted_path_with_spaces() {
+        use std::os::windows::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("path with space");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let script = spaced.join("x.cmd");
+        std::fs::write(&script, "@echo off\r\necho GOT:%~1\r\n").unwrap();
+        let command = format!("\"{}\" \"arg with space\"", script.display());
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/d", "/s", "/c"])
+            .raw_arg(windows_cmd_raw_arg(&command))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("GOT:arg with space"),
+            "stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }

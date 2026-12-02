@@ -131,9 +131,7 @@ struct Named {
 
 fn named(path: &str, windows: bool) -> Named {
     let (volume, rest) = if windows {
-        let path = path.replace('/', "\\").to_lowercase();
-        let path = path.strip_prefix("\\\\?\\unc\\").map(|p| format!("\\\\{p}")).unwrap_or(path);
-        let path = path.strip_prefix("\\\\?\\").map(str::to_owned).unwrap_or(path);
+        let path = crate::platform::strip_windows_verbatim(&path.replace('/', "\\").to_lowercase());
         if let Some(unc) = path.strip_prefix("\\\\") {
             let mut it = unc.splitn(3, '\\');
             let (server, share) = (it.next().unwrap_or(""), it.next().unwrap_or(""));

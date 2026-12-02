@@ -129,8 +129,9 @@ pub(super) fn check_path(file: &str) -> Result<(), Failure> {
 }
 async fn read(repo: &Dir, file: &str, index: bool) -> Result<Diff, Failure> {
     check_path(file)?;
+    let cwd = subprocess_cwd(repo)?;
     let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(repo)
+    cmd.current_dir(&cwd)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .kill_on_drop(true);
@@ -152,7 +153,7 @@ async fn read(repo: &Dir, file: &str, index: bool) -> Result<Diff, Failure> {
         let dir = tempfile::tempdir().map_err(|e| fail(e.to_string()))?;
         let index_path = dir.path().join("index");
         let added = tokio::process::Command::new("git")
-            .current_dir(repo)
+            .current_dir(&cwd)
             .env("GIT_INDEX_FILE", &index_path)
             .args(["--literal-pathspecs", "add", "-N", "--", file])
             .output()
@@ -371,7 +372,7 @@ pub(super) async fn apply(
     .await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":repo_display(&path)}).to_string());
     result
 }
 
@@ -438,8 +439,9 @@ pub(super) async fn apply_bytes(
     cached: bool,
     reverse: bool,
 ) -> Result<(), Failure> {
+    let cwd = subprocess_cwd(path)?;
     let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(path).arg("apply");
+    cmd.current_dir(&cwd).arg("apply");
     if cached {
         cmd.arg("--cached");
     }

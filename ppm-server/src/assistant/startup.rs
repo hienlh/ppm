@@ -308,8 +308,9 @@ fn watch_deps(s: &Server, control: Arc<dyn ChatControl>) -> watch::Deps {
             }
         }),
         turn_end_since: Arc::new(move |id, since| crate::session_trace::turn_end_since(&trace_home, id, since).ok().flatten()),
-        // `watch_decision` / `watch_reported` reach nobody until the Telegram relay listens for them.
-        emit: Arc::new(|_, _| {}),
+        emit: Arc::new(|kind, payload| {
+            let _ = watch::watch_events().send((kind.to_owned(), payload));
+        }),
     }
 }
 
@@ -856,6 +857,7 @@ pub fn stop() {
 /// stops the Telegram bridge, and tears down the Assistant wake services.
 pub(crate) async fn shutdown(s: &Server, trigger: &str) {
     record_clean_stop(s, trigger);
+    s.terminals.kill_all().await;
     crate::schedules::stop(s).await;
     super::telegram::bridge::stop().await;
     stop();

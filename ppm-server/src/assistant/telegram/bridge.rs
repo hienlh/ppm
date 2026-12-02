@@ -13,38 +13,45 @@ use super::{
     card_followups::{live_chat_link, CardFollowups, Deps as FollowupDeps},
     card_relay::{live_detail, LiveActions, LiveDeps, LiveStore, Relay, SystemClock},
     card_replies::CardReplies,
+    cards_desk::{card_desk_enabled, CardsDesk, CardsDeskDeps, ConfigDeskStore, DeskStore, MemoryDeskStore, DESK_TIMING},
     client::Client,
     commands::bot_commands,
     connect,
     inbound::{Deps, Inbound, TasksBridge},
-    poller::Poller,
-    send_queue::{Options as QueueOptions, Outcome, SendQueue, Task},
     mirror::Mirror,
-    ports, settings, state,
+    poller::Poller,
+    ports,
+    send_queue::{Options as QueueOptions, Outcome, SendQueue, Task},
+    settings, state,
     task_actions::TelegramTasks,
     task_card_extras,
     task_created::TelegramTaskCreated,
     task_followups::{TaskFollowupDeps, TelegramTaskFollowups},
     task_message::TelegramTaskMessages,
+    watch_relay::{WatchRelay, WatchRelayDeps},
 };
 use crate::{
     api,
     assistant::{
         card_followup::{self, CardFollowupSink},
         card_outbound::{CardOutbound, Sink},
+        quiet_hours::{window_end, Quiet},
         task_words_followup::{self, TaskFollowupSink},
     },
-    notifications::telegram as telegram_api,
+    notifications::{self, telegram as telegram_api},
     Server,
 };
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::{
     sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const POLL_TIMEOUT_S: u64 = 25;
 pub const RESTARTED_TEXT: &str = "⚠️ PPM restarted — this answer was cut off.";
+/// A session that just got a Telegram message does not need a duplicate push notification within this window.
+pub const SUPPRESS_WINDOW_MS: u64 = 60_000;
 
 /// Everything one running bridge holds; gone when it stops.
 struct Running {
@@ -52,6 +59,10 @@ struct Running {
     poller: Arc<Poller>,
     queue: SendQueue,
     inbound: Arc<Inbound>,
+    backend: Arc<dyn Backend>,
+    approvals: ApprovalCards,
+    desk: Arc<CardsDesk>,
+    watch_relay: Option<(Arc<WatchRelay>, tokio::task::JoinHandle<()>)>,
     state: state::Store,
     codes: Arc<Codes<super::inbound::Action>>,
     client: Arc<Client>,
@@ -154,7 +165,73 @@ fn start_with(parts: Parts, s: Option<&Server>) {
             }
         })
     };
-    let approvals = ApprovalCards::for_backend(queue.clone(), codes.clone(), store.clone(), backend.clone(), Arc::new(|| jiff::Timestamp::now().as_millisecond()));
+    // Whether the user is actively at PPM and "quiet while at PPM" is on.
+    let in_ppm_flag = s.map(|s| {
+        let s = s.clone();
+        Arc::new(move || {
+            if !s.presence.telegram_in_ppm() {
+                return false;
+            }
+            crate::storage::open_known(&s.home, Some(s.db_id))
+                .map(|db| super::quiet_while_in_ppm(&db))
+                .unwrap_or(false)
+        }) as Arc<dyn Fn() -> bool + Send + Sync>
+    });
+    let chat_link_fn: Option<Arc<dyn Fn(&str, Option<&str>, &str) -> Option<String> + Send + Sync>> = s.map(|_| {
+        Arc::new(|project: &str, provider: Option<&str>, session_id: &str| {
+            let path = crate::notifications::format::notification_path(
+                project,
+                session_id,
+                Some(provider.unwrap_or("claude")),
+                None,
+            );
+            Some(format!("http://localhost:{}{path}", crate::notifications::port()))
+        }) as Arc<dyn Fn(&str, Option<&str>, &str) -> Option<String> + Send + Sync>
+    });
+    // Late-bound restore hook so CardsDesk can restore open manager cards after restart.
+    let restore_slot: Arc<Mutex<Option<Arc<Relay>>>> = Arc::default();
+    let desk_store: Arc<dyn DeskStore> = match s {
+        Some(s) => Arc::new(ConfigDeskStore::new(s.clone(), client.bot_id().to_owned())),
+        None => Arc::new(MemoryDeskStore::default()),
+    };
+    let desk_enabled: Arc<dyn Fn() -> bool + Send + Sync> = match s {
+        Some(s) => {
+            let s = s.clone();
+            Arc::new(move || card_desk_enabled(&s))
+        }
+        None => Arc::new(|| false),
+    };
+    let desk_restore: Option<Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>> = s.map(|_| {
+        let slot = restore_slot.clone();
+        Arc::new(move |chat: String| {
+            let relay = slot.lock().unwrap().clone();
+            Box::pin(async move {
+                if let Some(relay) = relay {
+                    relay.restore_desk(&chat);
+                }
+            }) as super::ports::BoxFut<()>
+        }) as Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>
+    });
+    let desk = CardsDesk::new(CardsDeskDeps {
+        queue: queue.clone(),
+        codes: codes.clone(),
+        store: desk_store,
+        enabled: desk_enabled,
+        clock: Arc::new(SystemClock),
+        restore: desk_restore,
+        timing: DESK_TIMING,
+        scrubber: s.map(|s| s.vault.scrubber.clone()),
+    });
+    let approvals = ApprovalCards::for_backend_with(
+        queue.clone(),
+        codes.clone(),
+        store.clone(),
+        backend.clone(),
+        Arc::new(|| jiff::Timestamp::now().as_millisecond()),
+        in_ppm_flag.clone(),
+        Some(desk.clone()),
+        chat_link_fn.clone(),
+    );
     let tasks_bridge = s.map(|s| {
         let tasks = TelegramTasks::new(s.clone(), queue.clone(), codes.clone());
         let created = TelegramTaskCreated::new(s.clone(), queue.clone(), codes.clone(), backend.clone());
@@ -170,6 +247,7 @@ fn start_with(parts: Parts, s: Option<&Server>) {
     });
     let inbound = Inbound::new(Deps {
         approvals: approvals.clone(),
+        desk: Some(desk.clone()),
         tasks: tasks_bridge.clone(),
         client: client.clone(),
         token: token.clone(),
@@ -232,26 +310,20 @@ fn start_with(parts: Parts, s: Option<&Server>) {
     let mirror = ports::get().map(|p| {
         let m = Mirror::new(backend.clone(), p.control.clone(), queue.clone(), store.clone(), Arc::new(|| jiff::Timestamp::now().as_millisecond()));
         m.set_approvals(approvals.clone());
+        m.set_desk(desk.clone());
         let handle = m.spawn(p.lifecycle.subscribe());
         (m, handle)
-    });
-    // Whether the user is actively at PPM and "quiet while at PPM" is on.
-    let in_ppm_flag = s.map(|s| {
-        let s = s.clone();
-        Arc::new(move || {
-            if !s.presence.telegram_in_ppm() {
-                return false;
-            }
-            crate::storage::open_known(&s.home, Some(s.db_id))
-                .map(|db| super::quiet_while_in_ppm(&db))
-                .unwrap_or(false)
-        }) as Arc<dyn Fn() -> bool + Send + Sync>
     });
     // The cards the Assistant files go to every connected chat once the gate lets them through (quiet hours hold them).
     let (outbound, relay_ref) = match s {
         Some(s) => {
             let reachable = backend.clone();
+            let zone_backend = backend.clone();
             let (detail_server, store_server, link_server) = (s.clone(), s.clone(), s.clone());
+            let (live_server, title_server, prov_server, open_server, open_list_server) =
+                (s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
+            let approvals_relay = approvals.clone();
+            let approvals_showing = approvals.clone();
             let relay_concrete = Arc::new(Relay {
                 queue: queue.clone(),
                 codes: codes.clone(),
@@ -281,6 +353,61 @@ fn start_with(parts: Parts, s: Option<&Server>) {
                     out
                 })),
                 threaded: Arc::default(),
+                relay_card: Some(Arc::new(move |chat, card| approvals_relay.relayed(chat, card))),
+                is_showing: Some(Arc::new(move |chat, req| approvals_showing.is_showing(chat, req))),
+                live_card: Some(Arc::new(move |sid, req| {
+                    let live = live_server.chats.live_card(sid)?;
+                    (live["requestId"].as_str() == Some(req)).then_some(live)
+                })),
+                session_title: Some(Arc::new(move |sid| {
+                    crate::storage::open_known(&title_server.home, Some(title_server.db_id))
+                        .ok()
+                        .and_then(|db| binding::session_title(&db, sid).ok().flatten())
+                })),
+                session_provider: Some(Arc::new(move |sid| {
+                    let db = crate::storage::open_known(&prov_server.home, Some(prov_server.db_id)).ok()?;
+                    let from_mgr: Option<String> = db
+                        .query_row("SELECT provider_id FROM manager_chats WHERE session_id=?", [sid], |r| r.get(0))
+                        .optional()
+                        .ok()
+                        .flatten();
+                    if from_mgr.is_some() {
+                        return from_mgr;
+                    }
+                    let is_codex: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
+                            [sid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    Some(if is_codex { "codex".into() } else { "claude".into() })
+                })),
+                desk: Some(desk.clone()),
+                is_open: Some(Arc::new(move |id| {
+                    crate::storage::open_known(&open_server.home, Some(open_server.db_id))
+                        .ok()
+                        .and_then(|db| crate::assistant::card_store::read(&db, id).ok().flatten())
+                        .is_some_and(|c| c["status"] == "open")
+                })),
+                open_cards: Some(Arc::new(move || {
+                    let Ok(db) = crate::storage::open_known(&open_list_server.home, Some(open_list_server.db_id)) else {
+                        return vec![];
+                    };
+                    let Ok(mut stmt) = db.prepare(
+                        "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+                          WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget')
+                          ORDER BY c.created_at, c.rowid",
+                    ) else {
+                        return vec![];
+                    };
+                    stmt.query_map([], crate::assistant::cards::render)
+                        .ok()
+                        .map(|rows| rows.filter_map(Result::ok).collect())
+                        .unwrap_or_default()
+                })),
+                scrubber: Some(s.vault.scrubber.clone()),
+                zone: Some(Arc::new(move || zone_backend.assistant_zone())),
                 rewrite_card: {
                     let rs = s.clone();
                     Some(Arc::new(move |card: &Value| {
@@ -305,6 +432,7 @@ fn start_with(parts: Parts, s: Option<&Server>) {
                     }))
                 },
             });
+            *restore_slot.lock().unwrap() = Some(relay_concrete.clone());
             let relay: Arc<dyn Sink> = relay_concrete.clone();
             let gate = CardOutbound::new(Arc::new(LiveDeps { s: s.clone(), clock: Arc::new(SystemClock) }));
             gate.attach(relay.clone());
@@ -313,6 +441,66 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         }
         None => (None, None),
     };
+    let watch_relay = s.map(|s| {
+        let approvals_watch = approvals.clone();
+        let (b_bound, b_conn, b_can) = (backend.clone(), backend.clone(), backend.clone());
+        let (prov_s, quiet_s, wait_s) = (s.clone(), s.clone(), s.clone());
+        let wr = WatchRelay::new(WatchRelayDeps {
+            queue: queue.clone(),
+            relay_card: Arc::new(move |chat, card| approvals_watch.relayed(chat, card)),
+            chat_link: chat_link_fn.clone().unwrap(),
+            bound_chats: Arc::new(move |sid| b_bound.chats_for(sid)),
+            connected_chats: Arc::new(move || b_conn.reachable_chat_ids()),
+            can_send: Arc::new(move |chat| b_can.can_send(chat)),
+            provider_of: Arc::new(move |sid| {
+                let db = crate::storage::open_known(&prov_s.home, Some(prov_s.db_id)).ok()?;
+                let is_codex: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                Some(if is_codex { "codex".into() } else { "claude".into() })
+            }),
+            silent: in_ppm_flag.clone().unwrap(),
+            clock: Arc::new(SystemClock),
+            quiet_end: Arc::new(move || {
+                let db = crate::storage::open_known(&quiet_s.home, Some(quiet_s.db_id)).ok()?;
+                let settings = notifications::read(&db, "assistant").unwrap_or(Value::Null);
+                window_end(
+                    jiff::Timestamp::now().as_millisecond(),
+                    &Quiet::from_settings(&settings),
+                    settings["timezone"].as_str(),
+                )
+            }),
+            still_waiting: Arc::new(move |sid, req| {
+                wait_s
+                    .chats
+                    .live_card(sid)
+                    .is_some_and(|c| c["requestId"].as_str() == Some(req))
+            }),
+        });
+        let wr_task = wr.clone();
+        let mut rx = crate::assistant::watch::watch_events().subscribe();
+        let handle = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok((kind, payload)) => wr_task.handle(&kind, &payload),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                }
+            }
+        });
+        (wr, handle)
+    });
+    {
+        let desk_start = desk.clone();
+        let desk_chats = backend.reachable_chat_ids();
+        tokio::spawn(async move {
+            desk_start.start(desk_chats).await;
+        });
+    }
     // The manager's answer to a reply on a card goes back under that card's message. Replies are followed from here on,
     // whether or not the main process started the tracker itself.
     let followups = s.map(|s| {
@@ -367,7 +555,25 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         }
         _ => None,
     };
-    *RUN.lock().unwrap() = Some(Running { token, poller, queue, inbound, state: store, codes, client, loop_handle, mirror, server: s.cloned(), outbound, followups, task_followups });
+    *RUN.lock().unwrap() = Some(Running {
+        token,
+        poller,
+        queue,
+        inbound,
+        backend,
+        approvals,
+        desk,
+        watch_relay,
+        state: store,
+        codes,
+        client,
+        loop_handle,
+        mirror,
+        server: s.cloned(),
+        outbound,
+        followups,
+        task_followups,
+    });
 }
 
 pub async fn stop() {
@@ -375,7 +581,12 @@ pub async fn stop() {
     if let Some((gate, sink)) = &run.outbound {
         gate.detach(Some(sink));
     }
+    if let Some((wr, handle)) = &run.watch_relay {
+        handle.abort();
+        wr.stop();
+    }
     card_followup::detach_sink(run.followups.as_ref());
+    run.desk.stop();
     task_words_followup::detach_sink(run.task_followups.as_ref());
     run.inbound.stop();
     run.poller.stop();
@@ -441,7 +652,15 @@ fn saver(s: Server) -> Arc<dyn Fn(Value) + Send + Sync> {
     })
 }
 
-pub fn refresh_card_desk(_s: &Server) {}
+/// The pinned card desk's switch moved (Settings, or the feature's question): applied now.
+pub fn refresh_card_desk(_s: &Server) {
+    let desk = RUN.lock().unwrap().as_ref().map(|r| r.desk.clone());
+    if let Some(desk) = desk {
+        tokio::spawn(async move {
+            desk.refresh().await;
+        });
+    }
+}
 
 /// The chat was disconnected: unbound, and nothing more is sent to it — not even what was queued.
 pub async fn forget_chat(s: &Server, chat_id: &str) {
@@ -453,6 +672,8 @@ pub async fn forget_chat(s: &Server, chat_id: &str) {
     let run = RUN.lock().unwrap();
     if let Some(r) = run.as_ref() {
         r.queue.forget(chat_id, "chat disconnected");
+        r.approvals.forget_chat(chat_id);
+        r.desk.forget_chat(chat_id);
         r.codes.drop_chat(chat_id);
         r.inbound.forget_chat(chat_id);
         r.state.forget_chat(chat_id);
@@ -462,18 +683,102 @@ pub async fn forget_chat(s: &Server, chat_id: &str) {
     }
 }
 
-/// A chat was bound or unbound: the mirror asks which chats a session has again.
+/// A chat was bound or unbound: the mirror asks which chats a session has again, and held cards catch up.
 pub fn chats_changed() {
-    if let Some((m, _)) = RUN.lock().unwrap().as_ref().and_then(|r| r.mirror.as_ref()) {
-        m.invalidate();
+    let gate = {
+        let run = RUN.lock().unwrap();
+        if let Some((m, _)) = run.as_ref().and_then(|r| r.mirror.as_ref()) {
+            m.invalidate();
+        }
+        run.as_ref().and_then(|r| r.outbound.as_ref().map(|(g, _)| g.clone()))
+    };
+    if let Some(gate) = gate {
+        gate.catch_up();
     }
 }
 
-/// Whether Telegram is currently mirroring this session's turn (so a separate push/Telegram alert would duplicate it).
-pub fn suppresses_notification(session_id: &str) -> bool {
-    RUN.lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|r| r.mirror.as_ref())
-        .is_some_and(|(m, _)| m.telling(session_id))
+/// A push for a bound session says nothing the phone was not just told (`recentlyTold` in TS).
+pub(crate) fn recently_told(queue: &SendQueue, backend: &dyn Backend, session_id: &str, now: Instant) -> bool {
+    let window = Duration::from_millis(SUPPRESS_WINDOW_MS);
+    backend.chats_for(session_id).into_iter().any(|chat_id| {
+        backend.can_send(&chat_id)
+            && queue
+                .last_sent_at(&chat_id)
+                .is_some_and(|at| now.saturating_duration_since(at) < window)
+    })
+}
+
+fn manager_card_reaches_phone(s: &Server, session_id: &str, sink: &dyn Sink, backend: &dyn Backend) -> bool {
+    if !sink.ready() || backend.in_quiet_hours() {
+        return false;
+    }
+    let Ok(db) = crate::storage::open_known(&s.home, Some(s.db_id)) else {
+        return false;
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1 OR session_id=(SELECT thread_id FROM codex_sessions WHERE id=?1))",
+        [session_id],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Whether Telegram is already telling the phone about this session (mirror active, sent within
+/// `SUPPRESS_WINDOW_MS`, or a manager chat's approval card reaching the phone directly).
+pub fn suppresses_notification(session_id: &str, kind: &str) -> bool {
+    let run = RUN.lock().unwrap();
+    let Some(r) = run.as_ref() else {
+        return false;
+    };
+    if r.mirror.as_ref().is_some_and(|(m, _)| m.telling(session_id)) {
+        return true;
+    }
+    if recently_told(&r.queue, r.backend.as_ref(), session_id, Instant::now()) {
+        return true;
+    }
+    if kind == "approval" {
+        if let (Some(s), Some((_, sink))) = (r.server.as_ref(), r.outbound.as_ref()) {
+            if manager_card_reaches_phone(s, session_id, sink.as_ref(), r.backend.as_ref()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::telegram::{
+        client::fake::{client, Fake},
+        inbound::tests::FakeBackend,
+        send_queue::Options,
+    };
+
+    #[test]
+    fn recently_told_uses_last_sent_at_within_suppress_window() {
+        let fake = Fake::new();
+        let queue = SendQueue::new(
+            Arc::new(client(&fake)),
+            Options { can_send: Arc::new(|_| true), scale: |_| Duration::ZERO },
+        );
+        let backend = FakeBackend::default();
+        *backend.allowed_user.lock().unwrap() = Some(5);
+        *backend.chats.lock().unwrap() = vec!["5".into()];
+
+        let now = Instant::now();
+        assert!(!recently_told(&queue, &backend, "s1", now), "nothing sent yet");
+
+        queue.note_sent("5");
+        let after_send = Instant::now();
+        assert!(recently_told(&queue, &backend, "s1", after_send), "suppressed right after send");
+        assert!(
+            recently_told(&queue, &backend, "s1", after_send + Duration::from_millis(SUPPRESS_WINDOW_MS - 50)),
+            "suppressed inside window"
+        );
+        assert!(
+            !recently_told(&queue, &backend, "s1", after_send + Duration::from_millis(SUPPRESS_WINDOW_MS + 50)),
+            "not suppressed once window elapsed"
+        );
+    }
 }

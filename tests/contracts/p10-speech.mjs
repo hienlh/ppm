@@ -371,6 +371,58 @@ await compareRaw(
   normMs,
   200,
 );
+// Passing sessionId + providerId feeds the session's recent messages (and CLAUDE.md digest) into Haiku cleanup context.
+const ctxSid = "11111111-1111-4111-8111-111111111111";
+for (const side of ["ts", "rs"]) {
+  const projDir = `/scratch/speech-proj-${side}`;
+  writeFileSync(join(projDir, "CLAUDE.md"), "# Architecture\nUses `NimbusQueue` for jobs.\n");
+  const slug = projDir.replace(/[^A-Za-z0-9]/g, "-");
+  const claudeDir = join("/scratch/home/.claude/projects", slug);
+  mkdirSync(claudeDir, { recursive: true });
+  writeFileSync(
+    join(claudeDir, `${ctxSid}.jsonl`),
+    [
+      JSON.stringify({
+        type: "user",
+        uuid: "u11111111",
+        promptId: "p11111111",
+        timestamp: "2026-12-01T10:00:00.000Z",
+        message: { role: "user", content: "Check the ZephyrGateway handler." },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "a11111111",
+        timestamp: "2026-12-01T10:00:01.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Looking at ZephyrGateway now." }] },
+      }),
+    ].join("\n") + "\n",
+  );
+}
+const [ctxTs, ctxRs] = await compareRaw(
+  "POST /api/speech/voice-message forwards sessionId/providerId recent messages + CLAUDE.md into Haiku context TS==Rust",
+  "/api/speech/voice-message",
+  "POST",
+  () => {
+    const fd = new FormData();
+    fd.append("audio", new Blob([makeWav("HAIKU_TIDY")], { type: "audio/wav" }), "ctx.wav");
+    fd.append("project", "voicedemo");
+    fd.append("sessionId", ctxSid);
+    fd.append("providerId", "claude");
+    return fd;
+  },
+  {},
+  normMs,
+  200,
+);
+check(
+  "Haiku cleanup received both session recent messages (ZephyrGateway) and CLAUDE.md digest (NimbusQueue) on both sides",
+  ctxTs.body?.data?.text === "Fix Hono router [managed] [ctx:ZephyrGateway] [doc:NimbusQueue]."
+    && ctxRs.body?.data?.text === "Fix Hono router [managed] [ctx:ZephyrGateway] [doc:NimbusQueue].",
+  { ts: ctxTs.body?.data?.text, rs: ctxRs.body?.data?.text },
+);
+for (const side of ["ts", "rs"]) {
+  rmSync(join(`/scratch/speech-proj-${side}`, "CLAUDE.md"), { force: true });
+}
 await compareRaw(
   "POST /api/speech/voice-message haiku rewrite guard refuses rewrite",
   "/api/speech/voice-message",

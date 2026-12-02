@@ -84,6 +84,27 @@ async fn snapshot(s: Server, project: String) -> Result<Arc<Snapshot>, Failure> 
     .await
 }
 
+/// Unique non-ignored file basenames from a project's file index, in walk order (for voice cleanup context).
+pub(crate) async fn file_names(s: Server, project: String, max: usize) -> Vec<String> {
+    let Ok(build) = snapshot(s, project).await else {
+        return vec![];
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in &build.entries {
+        if e.dir || e.ignored || e.name.is_empty() {
+            continue;
+        }
+        if seen.insert(e.name.as_str()) {
+            out.push(e.name.clone());
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub(super) async fn list(
     State(s): State<Server>,
     Path(project): Path<String>,

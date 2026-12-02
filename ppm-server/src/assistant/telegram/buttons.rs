@@ -83,6 +83,18 @@ impl<T: Clone> Codes<T> {
         all.extend(mine);
     }
 
+    /// Gives a group's codes a fresh day and moves them to the newest end (cards listed on the pinned desk).
+    pub fn renew_group(&self, group: &str) {
+        let expires_at = (self.now)() + CODE_TTL_MS;
+        let mut all = self.codes.lock().unwrap();
+        let (mut mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|h| h.group == group);
+        for h in &mut mine {
+            h.expires_at = expires_at;
+        }
+        all.extend(others);
+        all.extend(mine);
+    }
+
     pub fn drop_group(&self, group: &str) {
         self.codes.lock().unwrap().retain(|h| h.group != group);
     }

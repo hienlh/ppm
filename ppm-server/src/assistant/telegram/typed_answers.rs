@@ -29,6 +29,7 @@ pub enum WaitEnded {
     Expired,
     Moved,
     Replaced,
+    /// The chat's next message is going somewhere else now.
     Elsewhere,
     Ended,
 }

@@ -33,8 +33,8 @@ pub(super) async fn get_draft(
     Query(q): Query<Params>,
 ) -> Reply {
     let path = repo(s.clone(), name, &q).await?;
-    let key = path.canonicalize().unwrap_or(path);
-    api::db(s, move |db| read(db, &key.to_string_lossy()))
+    let key = repo_key(&path);
+    api::db(s, move |db| read(db, &key))
         .await
         .map(api::ok)
 }
@@ -50,10 +50,10 @@ pub(super) async fn put_draft(
         .as_str()
         .ok_or_else(|| bad("Missing: message"))?
         .to_owned();
-    let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let key = repo_key(&path);
     let draft = api::db(s.clone(), move |db| {
         let tx = db.transaction()?;
-        let v = write(&tx, &key.to_string_lossy(), &message)?;
+        let v = write(&tx, &key, &message)?;
         tx.commit()?;
         Ok(v)
     })
@@ -61,7 +61,7 @@ pub(super) async fn put_draft(
     notify(
         &s,
         &name,
-        &path.to_string_lossy(),
+        &repo_display(&path).to_string_lossy(),
         &draft,
         body["clientId"].as_str(),
     );
@@ -85,11 +85,7 @@ pub(super) async fn commit(
         if !amend && message.is_empty() {
             return Err(bad("Missing: message"));
         }
-        let key = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.clone())
-            .to_string_lossy()
-            .into_owned();
+        let key = repo_key(&path);
         let copy = key.clone();
         let before = api::db(s.clone(), move |db| read(db, &copy)).await?;
         let mut args = vec!["commit"];
@@ -122,14 +118,14 @@ pub(super) async fn commit(
         })
         .await?;
         if let Some(draft) = cleared {
-            notify(&s, &name, &path.to_string_lossy(), &draft, None)
+            notify(&s, &name, &repo_display(&path).to_string_lossy(), &draft, None)
         }
         Ok(api::ok(json!({"hash":hash.trim()})))
     }
     .await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":repo_display(&path)}).to_string());
     result
 }
 
@@ -195,11 +191,7 @@ pub(super) async fn undo(
         )
         .await
         .map_err(|e| refuse(e.1.trim()))?;
-        let key = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.clone())
-            .to_string_lossy()
-            .into_owned();
+        let key = repo_key(&path);
         let text = msg.clone();
         let (draft, changed) = api::db(s.clone(), move |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -215,13 +207,13 @@ pub(super) async fn undo(
         })
         .await?;
         if changed {
-            notify(&s, &name, &path.to_string_lossy(), &draft, None)
+            notify(&s, &name, &repo_display(&path).to_string_lossy(), &draft, None)
         }
         Ok(api::ok(json!({"hash":head,"message":msg,"draft":draft})))
     }
     .await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":repo_display(&path)}).to_string());
     result
 }
