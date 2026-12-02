@@ -110,15 +110,6 @@ fn claude_root() -> Option<PathBuf> {
         .map(|d| d.join("projects"))
 }
 
-/// The folder Claude keeps a project's transcripts in.
-pub(crate) fn claude_project_dir(project_path: &str) -> Option<PathBuf> {
-    if project_path.is_empty() {
-        return None;
-    }
-    let encoded: String = project_path.chars().map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
-    Some(claude_root()?.join(encoded))
-}
-
 pub(crate) struct Transcript {
     pub(crate) file: Option<PathBuf>,
     dir: String,

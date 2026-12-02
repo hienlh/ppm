@@ -461,10 +461,49 @@ fn iso(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms).map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default()
 }
 
+/// Most bytes of a transcript's head read to find its opening prompt.
+const TITLE_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+struct Titled {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    title: String,
+}
+
+/// Titles read from transcripts, by path and the size and mtime they were read under: a search of the chat list asks for every
+/// chat's title before it asks whether the chat changed, so a title is read again only when its file did.
+static TITLES: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, Titled>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Titles read from disk, for the test that a second search reads none.
+static TITLE_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn titled(path: &std::path::Path, codex: bool) -> String {
+    let stamp = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    if let Some((size, modified)) = stamp {
+        if let Some(t) = TITLES.lock().unwrap_or_else(|e| e.into_inner()).get(path).filter(|t| t.size == size && t.modified == modified) {
+            return t.title.clone();
+        }
+    }
+    TITLE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let title = if codex { crate::tab_tools::codex_turns::rollout_title(path).unwrap_or_else(|| "Codex session".into()) } else { first_prompt(path) };
+    if let Some((size, modified)) = stamp {
+        let mut cache = TITLES.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 50_000 {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), Titled { size, modified, title: title.clone() });
+    }
+    title
+}
+
+
 /// What the reference lists a chat under when nothing named it: its first prompt on one line, or "Chat".
 fn first_prompt(path: &std::path::Path) -> String {
-    let Ok(bytes) = std::fs::read(path) else { return "Chat".into() };
-    for line in bytes.split(|&b| b == b'\n') {
+    use std::io::{BufRead, Read};
+    let Ok(file) = std::fs::File::open(path) else { return "Chat".into() };
+    // Only the head of the file is read: a prompt past it is not looked for, and a line cut by the limit does not parse.
+    for line in std::io::BufReader::new(file.take(TITLE_READ_BYTES)).split(b'\n') {
+        let Ok(line) = line else { break };
+        let line = line.as_slice();
         let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
         if record["type"] != "user" || !super::turns::real_prompt(&record) {
             continue;
@@ -530,7 +569,7 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
         seen.extend(thread);
         // A name kept beside the conversation (a rename, or the title the first message was sent under), else its opening prompt.
         let stored: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&id], |r| r.get(0)).optional()?;
-        let title = Some(stored.unwrap_or_else(|| if codex { crate::tab_tools::codex_turns::rollout_title(path).unwrap_or_else(|| "Codex session".into()) } else { first_prompt(path) }));
+        let title = Some(stored.unwrap_or_else(|| titled(path, codex)));
         let updated = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
         out.push(SessionInfo { history_id: id.clone(), id, provider: if codex { "codex" } else { "claude" }.into(), title, created, updated, path: file });
     }
@@ -547,7 +586,7 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
     }
     // Claude's transcripts and Codex's rollouts of the project that no chat row of ours names (`listSessionsByDir`).
     let stored_title = |id: &str| c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [id], |r| r.get::<_, String>(0)).optional().ok().flatten();
-    if let Some(dir) = project_path.as_deref().and_then(crate::basic::chat_misc::claude_project_dir) {
+    if let Some(dir) = project_path.as_deref().and_then(|p| crate::chat::history::project_transcript_dir(p).ok()) {
         let mut files: Vec<(String, std::path::PathBuf, i64)> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
@@ -563,7 +602,7 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
         files.sort_by(|a, b| a.0.cmp(&b.0));
         for (id, path, modified) in files {
             if seen.insert(id.clone()) {
-                let title = stored_title(&id).unwrap_or_else(|| first_prompt(&path));
+                let title = stored_title(&id).unwrap_or_else(|| titled(&path, false));
                 out.push(SessionInfo { history_id: id.clone(), id, provider: "claude".into(), title: Some(title), created: iso(modified), updated: Some(iso(modified)), path: Some(path) });
             }
         }
@@ -571,7 +610,7 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
     if let Some(path) = project_path.as_deref() {
         for r in crate::tab_tools::codex_turns::project_rollouts(home, crate::tab_tools::codex_turns::default_sessions_root(), path) {
             if seen.insert(r.id.clone()) {
-                let title = stored_title(&r.id).unwrap_or_else(|| crate::tab_tools::codex_turns::rollout_title(&r.path).unwrap_or_else(|| "Codex session".into()));
+                let title = stored_title(&r.id).unwrap_or_else(|| titled(&r.path, true));
                 out.push(SessionInfo { history_id: r.id.clone(), id: r.id, provider: "codex".into(), title: Some(title), created: r.created.unwrap_or_else(|| iso(r.modified_ms)), updated: Some(iso(r.modified_ms)), path: Some(r.path) });
             }
         }
@@ -708,6 +747,56 @@ async fn search(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw)
 #[cfg(test)]
 mod ai_search_tests {
     use super::*;
+
+    fn claude_prompt_line(text: &str) -> String {
+        json!({"type":"user","uuid":"aaaaaaaa-0000-4000-8000-000000000001","promptId":"pppppppp-0000-4000-8000-000000000001","message":{"role":"user","content":text}}).to_string() + "\n"
+    }
+
+    #[test]
+    fn a_title_is_read_from_its_file_once_and_again_only_when_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("tt-titles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (claude, codex) = (dir.join("c.jsonl"), dir.join("rollout.jsonl"));
+        std::fs::write(&claude, claude_prompt_line("Plan the harbour")).unwrap();
+        std::fs::write(&codex, json!({"type":"session_meta","payload":{"id":"x","cwd":"/p"}}).to_string() + "\n" + &json!({"type":"event_msg","payload":{"type":"user_message","message":"Feed the gulls"}}).to_string() + "\n").unwrap();
+        let reads = || TITLE_READS.load(std::sync::atomic::Ordering::Relaxed);
+        let start = reads();
+        assert_eq!(titled(&claude, false), "Plan the harbour");
+        assert_eq!(titled(&codex, true), "Feed the gulls");
+        assert_eq!(reads() - start, 2);
+        // A second search of the chat list: the same answers, no file opened (the files could not even be read).
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&claude, &codex] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        assert_eq!(titled(&claude, false), "Plan the harbour");
+        assert_eq!(titled(&codex, true), "Feed the gulls");
+        assert_eq!(reads() - start, 2, "a title whose file did not change is not read again");
+        for f in [&claude, &codex] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // The file grew: it is read again.
+        let mut grown = std::fs::read_to_string(&claude).unwrap();
+        grown.push_str(&claude_prompt_line("Another"));
+        std::fs::write(&claude, grown).unwrap();
+        assert_eq!(titled(&claude, false), "Plan the harbour");
+        assert_eq!(reads() - start, 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_the_head_of_a_transcript_is_read_for_its_title() {
+        let dir = std::env::temp_dir().join(format!("tt-titles-head-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.jsonl");
+        // One line of junk longer than the head that is read, then a prompt that is never reached.
+        let mut text = "x".repeat(TITLE_READ_BYTES as usize + 1024);
+        text.push('\n');
+        text.push_str(&claude_prompt_line("Too late"));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(first_prompt(&path), "Chat");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn index() -> Connection {
         let c = Connection::open_in_memory().unwrap();

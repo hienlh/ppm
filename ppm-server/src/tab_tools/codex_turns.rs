@@ -347,8 +347,12 @@ fn js_space(c: char) -> bool {
 /// A session-list label from a rollout's first user prompt (`readRolloutHeader` with a title): the first user message among the first
 /// 2,000 event records after `session_meta`, its shared context and blocks removed, white space collapsed, cut to 80 UTF-16 units.
 /// `None` when there is none — the caller names the chat then.
+/// Most bytes of a rollout's head read to find its first prompt.
+const TITLE_READ_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(crate) fn rollout_title(path: &Path) -> Option<String> {
-    let mut reader = BufReader::new(File::open(path).ok()?);
+    // Only the head of the file is read (a line cut by the limit ends the search).
+    let mut reader = BufReader::new(std::io::Read::take(File::open(path).ok()?, TITLE_READ_BYTES));
     let mut line = String::new();
     let (mut seen_meta, mut scanned) = (false, 0usize);
     loop {

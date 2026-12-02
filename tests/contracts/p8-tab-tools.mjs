@@ -390,7 +390,7 @@ await runPaired("AI tab tools",async kit=>{
   // queries only as JSON escapes, and every answer is compared whole: ids mapped to the chats' names, every line in the order given,
   // no filtering, sorting or de-duplication.
   assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{open_file:true,open_preview:true,memory_search:true,memory_read:true,memory_write:true,memory_forget:true,list_session_turns:true,read_session_turns:true,search_sessions:true}}))[0],200);
-  const findDir=root+"/find-"+label;   // both servers read one HOME: each side keeps its own folder, so neither lists the other's transcripts
+  const findDir=root+"/find.v2-"+label;   // both servers read one HOME: each side keeps its own folder, so neither lists the other's transcripts
   mkdirSync(findDir,{recursive:true});
   assert.equal((await call("POST","/api/projects",{path:findDir,name:"find"}))[0],201);
   const fslug=findDir.replace(/[^a-zA-Z0-9]/g,"-");
