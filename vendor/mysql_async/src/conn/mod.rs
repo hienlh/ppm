@@ -1057,6 +1057,32 @@ impl Conn {
         .boxed()
     }
 
+    /// PPM-PATCH: connects over an already-connected caller-owned stream (such as an SSH channel)
+    /// without opening any local listening socket. Treated as remote transport (not a local socket),
+    /// negotiating TLS over the stream when configured and never reconnecting via a local socket.
+    pub fn new_with_stream<T, S>(opts: T, io: S) -> crate::BoxFuture<'static, Conn>
+    where
+        T: Into<Opts>,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        let opts = opts.into();
+        async move {
+            let mut conn = Conn::empty(opts);
+            conn.inner.stream = Some(Stream::from_custom(io));
+            conn.setup_stream()?;
+            conn.handle_handshake().await?;
+            conn.switch_to_ssl_if_needed().await?;
+            conn.do_handshake_response().await?;
+            conn.continue_auth().await?;
+            conn.switch_to_compression()?;
+            conn.read_settings().await?;
+            conn.run_init_commands().await?;
+            conn.run_setup_commands().await?;
+            Ok(conn)
+        }
+        .boxed()
+    }
+
     /// Returns a future that resolves to [`Conn`].
     pub async fn from_url<T: AsRef<str>>(url: T) -> Result<Conn> {
         Conn::new(Opts::from_str(url.as_ref())?).await

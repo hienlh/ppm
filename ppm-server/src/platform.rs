@@ -38,6 +38,7 @@ pub(crate) enum DirEntryKind {
     Dir,
     File,
     Symlink,
+    #[allow(dead_code)]
     Other,
 }
 
@@ -718,7 +719,7 @@ pub(crate) fn atomic_replace_file_at(
             } else if let Some(mode) = unix_mode {
                 set_file_mode(&tmp, mode)?;
             }
-            windows_rename_relative(&tmp, parent, name)
+            windows_rename_relative(&tmp, parent, name, true)
         })();
         if res.is_err() {
             let _ = windows_delete_open_handle(&tmp);
@@ -910,6 +911,7 @@ impl ProcessId {
         self.0
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn as_i32(self) -> i32 {
         self.0.get()
     }
@@ -1526,6 +1528,394 @@ pub(crate) fn current_uid() -> Option<u32> {
     }
 }
 
+/// Returns true if the current process runs as root (Unix UID 0; always false on Windows).
+pub(crate) fn is_root_user() -> bool {
+    #[cfg(unix)]
+    {
+        rustix::process::getuid().is_root()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Returns the parent process ID, when available.
+pub(crate) fn parent_pid() -> Option<i64> {
+    #[cfg(unix)]
+    {
+        rustix::process::getppid().map(|p| p.as_raw_nonzero().get() as i64)
+    }
+    #[cfg(windows)]
+    {
+        windows_parent_pid()
+    }
+}
+
+/// Returns `(total_mb, free_available_mb)` for the filesystem holding `path`.
+pub(crate) fn disk_space_mb(path: &str) -> Option<(i64, i64)> {
+    const MB_F64: f64 = 1024.0 * 1024.0;
+    #[cfg(unix)]
+    {
+        let s = rustix::fs::statvfs(path).ok()?;
+        let bsize = if s.f_frsize > 0 { s.f_frsize } else { s.f_bsize };
+        let total_mb = ((s.f_blocks as f64 * bsize as f64) / MB_F64).round() as i64;
+        let free_mb = ((s.f_bavail as f64 * bsize as f64) / MB_F64).round() as i64;
+        Some((total_mb, free_mb))
+    }
+    #[cfg(windows)]
+    {
+        let (total_bytes, free_bytes) = windows_disk_space_bytes(path)?;
+        let total_mb = (total_bytes as f64 / MB_F64).round() as i64;
+        let free_mb = (free_bytes as f64 / MB_F64).round() as i64;
+        Some((total_mb, free_mb))
+    }
+}
+
+/// Returns true if `path` is owned by the current user (Unix `uid == geteuid()`;
+/// Windows `GetNamedSecurityInfoW` owner SID matches the current process token user SID).
+pub(crate) fn is_path_owned_by_current_user(path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(path)?.uid() == rustix::process::geteuid().as_raw())
+    }
+    #[cfg(windows)]
+    {
+        windows_path_owned_by_current_user(path)
+    }
+}
+
+/// Principal classification of a Windows DACL ACE for handle privacy checks.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsAcePrincipal {
+    CurrentUser,
+    LocalSystem,
+    Other,
+}
+
+/// ACE type classification for Windows handle privacy checks.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsAceKind {
+    AccessAllowed,
+    AccessDenied,
+    Other,
+}
+
+/// Decoded ACE entry evaluated by [`evaluate_windows_dacl_privacy`].
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsDaclAce {
+    pub(crate) kind: WindowsAceKind,
+    pub(crate) principal: WindowsAcePrincipal,
+}
+
+/// Result of checking a Windows file or directory handle's owner SID and DACL.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsPrivacyCheck {
+    Private,
+    NotOwnedByCurrentUser,
+    ReadableByOthers,
+}
+
+/// Evaluates whether a Windows security descriptor is private to the current user (and
+/// `LOCAL_SYSTEM`):
+/// - Owner SID must match the current user.
+/// - A non-NULL DACL must be present (`SE_DACL_PRESENT` with non-null `PACL`; a NULL or absent
+///   DACL grants full access to everyone and is refused).
+/// - Every ACE must be `ACCESS_DENIED_ACE_TYPE`, or `ACCESS_ALLOWED_ACE_TYPE` granted solely to
+///   `CurrentUser` or `LocalSystem`. Any allow ACE for another principal (e.g. Everyone, Users,
+///   Authenticated Users, Administrators, another user) or any unrecognized/object/callback ACE
+///   type fails closed as [`WindowsPrivacyCheck::ReadableByOthers`].
+#[cfg(any(windows, test))]
+pub(crate) fn evaluate_windows_dacl_privacy(
+    owner_matches_current_user: bool,
+    dacl_present: bool,
+    dacl_is_null: bool,
+    aces: &[WindowsDaclAce],
+) -> WindowsPrivacyCheck {
+    if !owner_matches_current_user {
+        return WindowsPrivacyCheck::NotOwnedByCurrentUser;
+    }
+    if !dacl_present || dacl_is_null {
+        return WindowsPrivacyCheck::ReadableByOthers;
+    }
+    for ace in aces {
+        match ace.kind {
+            WindowsAceKind::AccessDenied => {}
+            WindowsAceKind::AccessAllowed => {
+                if !matches!(
+                    ace.principal,
+                    WindowsAcePrincipal::CurrentUser | WindowsAcePrincipal::LocalSystem
+                ) {
+                    return WindowsPrivacyCheck::ReadableByOthers;
+                }
+            }
+            WindowsAceKind::Other => return WindowsPrivacyCheck::ReadableByOthers,
+        }
+    }
+    WindowsPrivacyCheck::Private
+}
+
+/// Inspects an already-opened `file` (or directory) handle's owner SID and DACL without any
+/// pathname TOCTOU, refusing non-owner handles, NULL/missing DACLs, and any allow ACE for a
+/// principal other than the current user or `LOCAL_SYSTEM`.
+#[cfg(windows)]
+pub(crate) fn check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck> {
+    windows_check_file_privacy(file)
+}
+
+/// Sends a named POSIX signal (`TERM`, `KILL`, `STOP`, `CONT`, `HUP`, `INT`, `USR1`, `USR2`).
+/// On Windows, `TERM` and `KILL` terminate the target process and POSIX-only signals return `Unsupported`.
+pub(crate) fn send_named_signal(pid: ProcessId, sig_name: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let raw = rustix::process::Pid::from_raw(pid.as_i32())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid PID"))?;
+        let sig = match sig_name {
+            "TERM" => rustix::process::Signal::TERM,
+            "KILL" => rustix::process::Signal::KILL,
+            "STOP" => rustix::process::Signal::STOP,
+            "CONT" => rustix::process::Signal::CONT,
+            "HUP" => rustix::process::Signal::HUP,
+            "INT" => rustix::process::Signal::INT,
+            "USR1" => rustix::process::Signal::USR1,
+            "USR2" => rustix::process::Signal::USR2,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported signal {sig_name}"),
+                ));
+            }
+        };
+        rustix::process::kill_process(raw, sig).map_err(io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        match sig_name {
+            "TERM" | "KILL" => windows_terminate_pid(pid.as_u32()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("POSIX signal SIG{sig_name} is not supported on Windows"),
+            )),
+        }
+    }
+}
+
+/// Sends `SIGUSR1` on Unix.
+#[cfg(unix)]
+pub(crate) fn signal_usr1(pid: ProcessId) -> io::Result<()> {
+    send_named_signal(pid, "USR1")
+}
+
+/// Sends `SIGUSR2` on Unix.
+#[cfg(unix)]
+pub(crate) fn signal_usr2(pid: ProcessId) -> io::Result<()> {
+    send_named_signal(pid, "USR2")
+}
+
+/// Opens `path` for append, creating it with owner-only permissions (`0600` on Unix;
+/// protected owner-only DACL at creation time on Windows).
+pub(crate) fn open_append_create_private_0600(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        windows_open_append_create_private(path)
+    }
+}
+
+/// Atomically publishes `bytes` into `target_name` directly beneath the already-opened directory
+/// handle `dir_handle` with owner-only privacy (`0600` / protected owner+SYSTEM DACL) ONLY if
+/// `target_name` does not already exist (first winner wins).
+///
+/// - **Linux:** fd-relative `openat(O_CREAT | O_EXCL | O_NOFOLLOW, 0600)` + `sync_all` +
+///   `renameat2(RENAME_NOREPLACE)` relative to `dir_handle` + `dir_handle.sync_all()`.
+/// - **Other Unix:** fd-relative `openat(O_CREAT | O_EXCL | O_NOFOLLOW, 0600)` + `sync_all` +
+///   `linkat` + `unlinkat` relative to `dir_handle` + `dir_handle.sync_all()`.
+/// - **Windows:** handle-relative `NtCreateFile(RootDirectory = dir_handle, FILE_CREATE, private_sd)`
+///   + `sync_all` + `NtSetInformationFile(FileRenameInformation, ReplaceIfExists=0, RootDirectory)`,
+///   deleting the temp via its open handle on race or failure.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn map_posix_publish_noreplace_errno(e: rustix::io::Errno) -> io::Result<()> {
+    use rustix::io::Errno;
+    match e {
+        Errno::EXIST => Ok(()),
+        Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This filesystem cannot publish the database key atomically (rename without replacing)",
+        )),
+        // On Darwin ENOTSUP (45) is distinct from EOPNOTSUPP (102) and is what
+        // renameatx_np(2) returns when the filesystem lacks RENAME_EXCL support.
+        #[cfg(target_os = "macos")]
+        Errno::NOTSUP => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This filesystem cannot publish the database key atomically (rename without replacing)",
+        )),
+        other => Err(other.into()),
+    }
+}
+
+pub(crate) fn publish_noreplace_in_dir(
+    dir_handle: &File,
+    target_name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if !is_single_normal_component(target_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid target file name",
+        ));
+    }
+    let tmp_name = format!(".db-key-{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
+        let fd = openat(
+            dir_handle,
+            &tmp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(io::Error::from)?;
+        let mut file = File::from(fd);
+        let written = file.write_all(bytes).and_then(|_| file.sync_all());
+        drop(file);
+        let published = written.and_then(|_| {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                use rustix::fs::{renameat_with, RenameFlags};
+                match renameat_with(
+                    dir_handle,
+                    &tmp_name,
+                    dir_handle,
+                    target_name,
+                    RenameFlags::NOREPLACE,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(e) => map_posix_publish_noreplace_errno(e),
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                use rustix::fs::linkat;
+                match linkat(
+                    dir_handle,
+                    &tmp_name,
+                    dir_handle,
+                    target_name,
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e == rustix::io::Errno::EXIST => Ok(()),
+                    Err(e) => Err(e.into()),
+                }
+            }
+        });
+        let _ = unlinkat(dir_handle, &tmp_name, AtFlags::empty());
+        published?;
+        dir_handle.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        let sd = windows_private_security_descriptor(false)?;
+        let mut tmp = windows_nt_create_relative(
+            dir_handle,
+            &tmp_name,
+            NT_FILE_WRITE_DATA
+                | NT_FILE_APPEND_DATA
+                | NT_FILE_WRITE_ATTRIBUTES
+                | NT_FILE_WRITE_EA
+                | NT_FILE_READ_ATTRIBUTES
+                | NT_DELETE
+                | NT_READ_CONTROL
+                | NT_SYNCHRONIZE,
+            FILE_ATTRIBUTE_NORMAL,
+            NT_FILE_CREATE,
+            NT_FILE_NON_DIRECTORY_FILE
+                | NT_FILE_OPEN_REPARSE_POINT
+                | NT_FILE_SYNCHRONOUS_IO_NONALERT,
+            sd.0,
+        )?;
+        let written = tmp.write_all(bytes).and_then(|_| tmp.sync_all());
+        let published = written.and_then(|_| {
+            match windows_rename_relative(&tmp, dir_handle, target_name, false) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e),
+            }
+        });
+        match published {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                // Lost a race to another initializer: remove our unused temp file via its open handle.
+                let _ = windows_delete_open_handle(&tmp);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = windows_delete_open_handle(&tmp);
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn publish_noreplace_at(dir: &Path, target_name: &str, bytes: &[u8]) -> io::Result<()> {
+    let dir_handle = open_dir_nofollow(dir)?;
+    publish_noreplace_in_dir(&dir_handle, target_name, bytes)
+}
+
+/// Applies a Unix mode (`0o755`, etc.) to `path`; on Windows clears readonly so staged files remain writable.
+pub(crate) fn set_path_mode_unix_or_writable(path: &Path, unix_mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(unix_mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = unix_mode;
+        let mut perms = fs::metadata(path)?.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+        Ok(())
+    }
+}
+
+/// Copies permissions from `src_meta` onto `dst` ensuring at least `min_unix_bits` on Unix;
+/// on Windows clears readonly so staged web files/dirs remain writable during swaps and rollbacks.
+pub(crate) fn stage_path_mode_with_min(
+    src_meta: &fs::Metadata,
+    dst: &Path,
+    min_unix_bits: u32,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = (src_meta.permissions().mode() & 0o777) | min_unix_bits;
+        fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src_meta, min_unix_bits);
+        set_path_mode_unix_or_writable(dst, 0)
+    }
+}
+
 /// Creates a single-instance, local-only, owner-private Windows Named Pipe server.
 #[cfg(windows)]
 pub(crate) fn create_private_named_pipe(
@@ -1870,7 +2260,12 @@ fn windows_delete_open_handle(file: &File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn windows_rename_relative(file: &File, parent: &File, target_name: &str) -> io::Result<()> {
+fn windows_rename_relative(
+    file: &File,
+    parent: &File,
+    target_name: &str,
+    replace_if_exists: bool,
+) -> io::Result<()> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
 
@@ -1922,10 +2317,12 @@ fn windows_rename_relative(file: &File, parent: &File, target_name: &str) -> io:
         status_or_pointer: 0,
         information: 0,
     };
-    write_header(
-        NT_FILE_RENAME_REPLACE_IF_EXISTS | NT_FILE_RENAME_POSIX_SEMANTICS,
-        base,
-    );
+    let ex_flags = if replace_if_exists {
+        NT_FILE_RENAME_REPLACE_IF_EXISTS | NT_FILE_RENAME_POSIX_SEMANTICS
+    } else {
+        NT_FILE_RENAME_POSIX_SEMANTICS
+    };
+    write_header(ex_flags, base);
     let mut status = unsafe {
         NtSetInformationFile(
             file.as_raw_handle(),
@@ -1939,7 +2336,7 @@ fn windows_rename_relative(file: &File, parent: &File, target_name: &str) -> io:
         status,
         NT_STATUS_INVALID_INFO_CLASS | NT_STATUS_NOT_SUPPORTED | NT_STATUS_INVALID_PARAMETER
     ) {
-        write_header(1, base);
+        write_header(u32::from(replace_if_exists), base);
         status = unsafe {
             NtSetInformationFile(
                 file.as_raw_handle(),
@@ -2117,12 +2514,24 @@ fn windows_final_path_from_handle(file: &File) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuard> {
+struct WindowsCurrentUserSid {
+    buf: Vec<usize>,
+    sid_offset: usize,
+}
+
+#[cfg(windows)]
+impl WindowsCurrentUserSid {
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        unsafe { (self.buf.as_ptr() as *const u8).add(self.sid_offset) as *mut std::ffi::c_void }
+    }
+}
+
+#[cfg(windows)]
+fn windows_current_user_sid() -> io::Result<WindowsCurrentUserSid> {
     use std::ffi::c_void;
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
-    const SDDL_REVISION_1: u32 = 1;
 
     #[repr(C)]
     struct SidAndAttributes {
@@ -2137,7 +2546,6 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(hObject: *mut c_void) -> i32;
     }
     #[link(name = "advapi32")]
     extern "system" {
@@ -2153,24 +2561,6 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
             TokenInformationLength: u32,
             ReturnLength: *mut u32,
         ) -> i32;
-        fn ConvertSidToStringSidW(Sid: *mut c_void, StringSid: *mut *mut u16) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            StringSecurityDescriptor: *const u16,
-            StringSDRevision: u32,
-            SecurityDescriptor: *mut *mut c_void,
-            SecurityDescriptorSize: *mut u32,
-        ) -> i32;
-    }
-
-    struct HandleGuard(*mut c_void);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
     }
 
     let mut token: *mut c_void = std::ptr::null_mut();
@@ -2179,7 +2569,7 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
     {
         return Err(io::Error::last_os_error());
     }
-    let _token_guard = HandleGuard(token);
+    let _token_guard = WindowsOwnedHandle(token);
 
     let mut needed: u32 = 0;
     unsafe {
@@ -2190,6 +2580,7 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
     }
     let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
     let mut buf = vec![0usize; words];
+    let buf_bytes = words * std::mem::size_of::<usize>();
     let mut returned: u32 = 0;
     if unsafe {
         GetTokenInformation(
@@ -2208,9 +2599,29 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
     if user_sid.is_null() {
         return Err(io::Error::other("missing process user SID"));
     }
+    let base = buf.as_ptr() as usize;
+    let sid_addr = user_sid as usize;
+    let sid_offset = sid_addr
+        .checked_sub(base)
+        .filter(|&off| off < buf_bytes)
+        .ok_or_else(|| io::Error::other("user SID out of token buffer bounds"))?;
+    Ok(WindowsCurrentUserSid { buf, sid_offset })
+}
 
+#[cfg(windows)]
+fn windows_current_user_sid_string() -> io::Result<String> {
+    use std::ffi::c_void;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertSidToStringSidW(Sid: *mut c_void, StringSid: *mut *mut u16) -> i32;
+    }
+
+    let current_sid = windows_current_user_sid()?;
     let mut sid_ptr: *mut u16 = std::ptr::null_mut();
-    if unsafe { ConvertSidToStringSidW(user_sid, &mut sid_ptr) } == 0 || sid_ptr.is_null() {
+    if unsafe { ConvertSidToStringSidW(current_sid.as_ptr(), &mut sid_ptr) } == 0
+        || sid_ptr.is_null()
+    {
         return Err(io::Error::last_os_error());
     }
     let _sid_guard = LocalMemGuard(sid_ptr as *mut c_void);
@@ -2226,7 +2637,26 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
     if sid_str.is_empty() || !sid_str.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(io::Error::other("unexpected SID format"));
     }
+    Ok(sid_str)
+}
 
+#[cfg(windows)]
+fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuard> {
+    use std::ffi::c_void;
+
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: *const u16,
+            StringSDRevision: u32,
+            SecurityDescriptor: *mut *mut c_void,
+            SecurityDescriptorSize: *mut u32,
+        ) -> i32;
+    }
+
+    let sid_str = windows_current_user_sid_string()?;
     let inherit = if for_dir { "OICI" } else { "" };
     let sddl = format!("D:P(A;{inherit};FA;;;{sid_str})(A;{inherit};FA;;;SY)\0");
     let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
@@ -2244,6 +2674,467 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
         return Err(io::Error::last_os_error());
     }
     Ok(LocalMemGuard(sd))
+}
+
+#[cfg(windows)]
+fn windows_path_owned_by_current_user(path: &Path) -> io::Result<bool> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            pObjectName: *const u16,
+            ObjectType: u32,
+            SecurityInfo: u32,
+            ppsidOwner: *mut *mut c_void,
+            ppsidGroup: *mut *mut c_void,
+            ppDacl: *mut *mut c_void,
+            ppSacl: *mut *mut c_void,
+            ppSecurityDescriptor: *mut *mut c_void,
+        ) -> u32;
+        fn EqualSid(pSid1: *mut c_void, pSid2: *mut c_void) -> i32;
+    }
+
+    let current = windows_current_user_sid()?;
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut owner_sid: *mut c_void = std::ptr::null_mut();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let _sd_guard = LocalMemGuard(sd);
+    if owner_sid.is_null() {
+        return Ok(false);
+    }
+    Ok(unsafe { EqualSid(owner_sid, current.as_ptr()) != 0 })
+}
+
+#[cfg(windows)]
+fn windows_check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        _ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    struct AccessAllowedAce {
+        _header: AceHeader,
+        _mask: u32,
+        sid_start: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            ObjectType: u32,
+            SecurityInfo: u32,
+            ppsidOwner: *mut *mut c_void,
+            ppsidGroup: *mut *mut c_void,
+            ppDacl: *mut *mut c_void,
+            ppSacl: *mut *mut c_void,
+            ppSecurityDescriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetSecurityDescriptorControl(
+            pSecurityDescriptor: *mut c_void,
+            pControl: *mut u16,
+            lpdwRevision: *mut u32,
+        ) -> i32;
+        fn GetAclInformation(
+            pAcl: *mut c_void,
+            pAclInformation: *mut c_void,
+            nAclInformationLength: u32,
+            dwAclInformationClass: u32,
+        ) -> i32;
+        fn GetAce(pAcl: *mut c_void, dwAceIndex: u32, pAce: *mut *mut c_void) -> i32;
+        fn ConvertStringSidToSidW(StringSid: *const u16, Sid: *mut *mut c_void) -> i32;
+        fn IsValidSid(pSid: *mut c_void) -> i32;
+        fn EqualSid(pSid1: *mut c_void, pSid2: *mut c_void) -> i32;
+    }
+
+    let current = windows_current_user_sid()?;
+    let system_sid_w: Vec<u16> = "S-1-5-18\0".encode_utf16().collect();
+    let mut system_sid: *mut c_void = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(system_sid_w.as_ptr(), &mut system_sid) } == 0
+        || system_sid.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _system_guard = LocalMemGuard(system_sid);
+
+    let mut owner_sid: *mut c_void = std::ptr::null_mut();
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let _sd_guard = LocalMemGuard(sd);
+
+    let owner_matches = !owner_sid.is_null()
+        && unsafe { IsValidSid(owner_sid) != 0 && EqualSid(owner_sid, current.as_ptr()) != 0 };
+
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dacl_present = (control & SE_DACL_PRESENT) != 0;
+    let dacl_is_null = dacl.is_null();
+
+    let mut aces = Vec::new();
+    if dacl_present && !dacl_is_null {
+        let mut size_info = AclSizeInformation::default();
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                &mut size_info as *mut AclSizeInformation as *mut c_void,
+                std::mem::size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        aces.reserve(size_info.ace_count as usize);
+        for idx in 0..size_info.ace_count {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let hdr = unsafe { &*(ace_ptr as *const AceHeader) };
+            let entry = match hdr.ace_type {
+                ACCESS_DENIED_ACE_TYPE => WindowsDaclAce {
+                    kind: WindowsAceKind::AccessDenied,
+                    principal: WindowsAcePrincipal::Other,
+                },
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if (hdr.ace_size as usize) < std::mem::size_of::<AccessAllowedAce>() {
+                        WindowsDaclAce {
+                            kind: WindowsAceKind::Other,
+                            principal: WindowsAcePrincipal::Other,
+                        }
+                    } else {
+                        let ace = unsafe { &*(ace_ptr as *const AccessAllowedAce) };
+                        let ace_sid = (&ace.sid_start as *const u32) as *mut c_void;
+                        if unsafe { IsValidSid(ace_sid) == 0 } {
+                            WindowsDaclAce {
+                                kind: WindowsAceKind::Other,
+                                principal: WindowsAcePrincipal::Other,
+                            }
+                        } else {
+                            let principal = if unsafe { EqualSid(ace_sid, current.as_ptr()) != 0 } {
+                                WindowsAcePrincipal::CurrentUser
+                            } else if unsafe { EqualSid(ace_sid, system_sid) != 0 } {
+                                WindowsAcePrincipal::LocalSystem
+                            } else {
+                                WindowsAcePrincipal::Other
+                            };
+                            WindowsDaclAce {
+                                kind: WindowsAceKind::AccessAllowed,
+                                principal,
+                            }
+                        }
+                    }
+                }
+                _ => WindowsDaclAce {
+                    kind: WindowsAceKind::Other,
+                    principal: WindowsAcePrincipal::Other,
+                },
+            };
+            aces.push(entry);
+        }
+    }
+
+    Ok(evaluate_windows_dacl_privacy(
+        owner_matches,
+        dacl_present,
+        dacl_is_null,
+        &aces,
+    ))
+}
+
+/// Test helper: sets a protected owner+SYSTEM DACL plus optional `extra_aces` SDDL fragment
+/// (e.g. `"(A;;FR;;;WD)"`) on `path`.
+#[cfg(all(windows, test))]
+pub(crate) fn test_set_path_dacl_sddl(
+    path: &Path,
+    for_dir: bool,
+    extra_aces: &str,
+) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: *const u16,
+            StringSDRevision: u32,
+            SecurityDescriptor: *mut *mut c_void,
+            SecurityDescriptorSize: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            pSecurityDescriptor: *mut c_void,
+            lpbDaclPresent: *mut i32,
+            pDacl: *mut *mut c_void,
+            lpbDaclDefaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            pObjectName: *mut u16,
+            ObjectType: u32,
+            SecurityInfo: u32,
+            psidOwner: *mut c_void,
+            psidGroup: *mut c_void,
+            pDacl: *mut c_void,
+            pSacl: *mut c_void,
+        ) -> u32;
+    }
+
+    let sid_str = windows_current_user_sid_string()?;
+    let inherit = if for_dir { "OICI" } else { "" };
+    let sddl = format!("D:P(A;{inherit};FA;;;{sid_str})(A;{inherit};FA;;;SY){extra_aces}\0");
+    let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _sd_guard = LocalMemGuard(sd);
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    if unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+    } == 0
+        || dacl_present == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_parent_pid() -> Option<i64> {
+    use std::ffi::c_void;
+
+    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut info: ProcessBasicInformation = unsafe { std::mem::zeroed() };
+    let mut returned: u32 = 0;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            GetCurrentProcess(),
+            PROCESS_BASIC_INFORMATION_CLASS,
+            &mut info as *mut ProcessBasicInformation as *mut c_void,
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 || info.inherited_from_unique_process_id == 0 {
+        return None;
+    }
+    i64::try_from(info.inherited_from_unique_process_id).ok()
+}
+
+#[cfg(windows)]
+fn windows_disk_space_bytes(path: &str) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+
+    let path_w: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            path_w.as_ptr(),
+            &mut free_avail,
+            &mut total_bytes,
+            &mut total_free,
+        )
+    };
+    (ok != 0).then_some((total_bytes, free_avail))
+}
+
+#[cfg(windows)]
+fn windows_open_append_create_private(path: &Path) -> io::Result<File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const OPEN_ALWAYS: u32 = 4;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const SecurityAttributes,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut c_void,
+        ) -> *mut c_void;
+    }
+
+    let sd = windows_private_security_descriptor(false)?;
+    let sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: sd.0,
+        b_inherit_handle: 0,
+    };
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            FILE_APPEND_DATA | NT_SYNCHRONIZE,
+            FILE_SHARE_ALL,
+            &sa,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 #[cfg(windows)]
@@ -2564,16 +3455,133 @@ mod tests {
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         assert!(pinned.cmdline_args().is_none());
 
+        assert!(parent_pid().is_some_and(|p| p > 0));
         let tmp = tempfile::tempdir().unwrap();
+        assert!(disk_space_mb(tmp.path().to_str().unwrap()).is_some_and(|(t, _)| t > 0));
+        assert!(is_path_owned_by_current_user(tmp.path()).unwrap());
         let priv_dir = tmp.path().join("a/b/private");
         create_dir_all_private_0700(&priv_dir).unwrap();
         create_dir_all_private_0700(&priv_dir).unwrap();
         assert!(priv_dir.is_dir());
         let fpath = priv_dir.join("id.txt");
-        fs::write(&fpath, b"x").unwrap();
+        {
+            let mut f = open_append_create_private_0600(&fpath).unwrap();
+            f.write_all(b"x").unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let rf = open_regular_nofollow(&fpath).unwrap();
+            assert_eq!(check_file_privacy(&rf).unwrap(), WindowsPrivacyCheck::Private);
+        }
         assert_eq!(
             file_identity_from_path(&fpath).unwrap(),
             path_identity_nofollow(&fpath).unwrap()
+        );
+        publish_noreplace_at(&priv_dir, "secret.key", b"first-winner").unwrap();
+        publish_noreplace_at(&priv_dir, "secret.key", b"second-loser").unwrap();
+        assert_eq!(fs::read(priv_dir.join("secret.key")).unwrap(), b"first-winner");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn posix_publish_noreplace_errno_mapping_matches_semantics() {
+        use rustix::io::Errno;
+        assert!(map_posix_publish_noreplace_errno(Errno::EXIST).is_ok());
+        for err in [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP] {
+            assert_eq!(
+                map_posix_publish_noreplace_errno(err).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::NOTSUP).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::ACCESS).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::NOENT).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn windows_dacl_privacy_policy_enforces_owner_and_system_only() {
+        let owner_and_system = [
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::CurrentUser,
+            },
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::LocalSystem,
+            },
+        ];
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &owner_and_system),
+            WindowsPrivacyCheck::Private
+        );
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &owner_and_system[..1]),
+            WindowsPrivacyCheck::Private
+        );
+
+        // Extra readable principal (e.g. Everyone, Users, Authenticated Users, another user) must fail.
+        let with_extra_reader = [
+            owner_and_system[0],
+            owner_and_system[1],
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessAllowed,
+                principal: WindowsAcePrincipal::Other,
+            },
+        ];
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &with_extra_reader),
+            WindowsPrivacyCheck::ReadableByOthers
+        );
+
+        // Deny ACEs do not grant read access, while any non-(owner|SYSTEM) allow or unknown ACE fails closed.
+        let with_deny = [
+            owner_and_system[0],
+            owner_and_system[1],
+            WindowsDaclAce {
+                kind: WindowsAceKind::AccessDenied,
+                principal: WindowsAcePrincipal::Other,
+            },
+        ];
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &with_deny),
+            WindowsPrivacyCheck::Private
+        );
+        let with_unknown_ace = [
+            owner_and_system[0],
+            WindowsDaclAce {
+                kind: WindowsAceKind::Other,
+                principal: WindowsAcePrincipal::CurrentUser,
+            },
+        ];
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, false, &with_unknown_ace),
+            WindowsPrivacyCheck::ReadableByOthers
+        );
+
+        // Absent or NULL DACL grants everyone full access and must be refused.
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, false, false, &owner_and_system),
+            WindowsPrivacyCheck::ReadableByOthers
+        );
+        assert_eq!(
+            evaluate_windows_dacl_privacy(true, true, true, &[]),
+            WindowsPrivacyCheck::ReadableByOthers
+        );
+
+        // Wrong owner fails even if the DACL looks private.
+        assert_eq!(
+            evaluate_windows_dacl_privacy(false, true, false, &owner_and_system),
+            WindowsPrivacyCheck::NotOwnedByCurrentUser
         );
     }
 

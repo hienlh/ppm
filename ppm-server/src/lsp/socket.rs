@@ -5,7 +5,7 @@ use super::{
 use crate::{api, Server};
 use axum::{
     extract::{
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
         Path, Query, State, WebSocketUpgrade,
     },
     http::StatusCode,
@@ -93,16 +93,25 @@ fn document_path(root: &FsPath, path: &str) -> io::Result<PathBuf> {
 pub async fn upgrade(
     State(s): State<Server>,
     Path(name): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !s.token.is(q.get("token").map(String::as_str)) {
+    if !api::ws_authorized(&s, raw.as_deref()).await {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     ws.on_upgrade(move |ws| async move {
         let root = api::db(s.clone(), move |db| api::project_path(db, &name)).await;
-        if let Ok(root) = root {
-            let _ = serve(ws, PathBuf::from(root), s.home.as_path(),s.languages.clone()).await;
+        match root {
+            Ok(root) => {
+                let _ = serve(ws, PathBuf::from(root), s.home.as_path(),s.languages.clone()).await;
+            }
+            // The reference closes 1008 with the refusal's message rather than dropping the socket.
+            Err(refused) => {
+                let mut ws = ws;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame { code: 1008, reason: refused.1.into() })))
+                    .await;
+            }
         }
     })
 }

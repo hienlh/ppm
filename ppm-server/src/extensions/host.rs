@@ -191,6 +191,18 @@ impl Host {
     pub fn stopped(&self) -> bool {
         self.tx.is_closed()
     }
+    /// A host that answers every request with `reply(method)`, for tests of what a route does with a host's answers.
+    #[cfg(test)]
+    pub(crate) fn answering(reply: impl Fn(&str) -> io::Result<Value> + Send + 'static) -> Self {
+        let (tx, mut requests) = mpsc::channel::<Request>(8);
+        let (events, _) = broadcast::channel(8);
+        tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                let _ = request.answer.send(reply(&request.method));
+            }
+        });
+        Self { tx, events }
+    }
 }
 
 async fn write_frame(input: &mut tokio::process::ChildStdin, message: &Value) -> io::Result<()> {

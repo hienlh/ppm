@@ -345,15 +345,38 @@ pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
     .await
 }
 
+/// The token a socket offered: the first `token` in the query, as `URLSearchParams.get` takes it.
+pub fn first_token(query: Option<&str>) -> Option<String> {
+    query.and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "token").map(|(_, v)| v.into_owned()))
+}
+
+/// `auth.enabled` in the settings; a missing or unreadable value means on.
+pub async fn auth_enabled(s: &Server) -> bool {
+    db(s.clone(), |db| Ok(crate::bootstrap::choices::read(db, "auth")?["enabled"].as_bool().unwrap_or(true)))
+        .await
+        .unwrap_or(true)
+}
+
+/// The one decision on who may upgrade a socket (the reference's `isWsUpgradeAuthorized`): the first
+/// offered token is the right one, or authentication is switched off. `ws_guard` and every upgrade
+/// handler ask this, so a handler never reads the query a second way (a map keeps the last token).
+pub async fn ws_authorized(s: &Server, query: Option<&str>) -> bool {
+    s.token.is(first_token(query).as_deref()) || !auth_enabled(s).await
+}
+
+/// Same decision for a handler that has already read `auth.enabled` for its own checks.
+pub fn ws_token_ok(s: &Server, query: Option<&str>, auth_enabled: bool) -> bool {
+    !auth_enabled || s.token.is(first_token(query).as_deref())
+}
+
 pub async fn socket(
     State(s): State<Server>,
-
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     ws: axum::extract::WebSocketUpgrade,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     use axum::extract::ws::Message;
 
-    if !s.token.is(q.get("token").map(String::as_str)) {
+    if !ws_authorized(&s, raw.as_deref()).await {
         return Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     ws.on_upgrade(move|mut ws|async move{
@@ -368,7 +391,7 @@ pub async fn socket(
             event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
             _=tail_tick.tick(), if tail.is_some() => {
                 // `/ws/global` checks its token at upgrade only: check again before every push.
-                if !s.token.is(q.get("token").map(String::as_str)) { tail=None; continue; }
+                if !s.token.is(first_token(raw.as_deref()).as_deref()) { tail=None; continue; }
                 let line=match tail.as_mut(){Some(t)=>t.poll(&s).await,None=>None};
                 if let Some(text)=line { if ws.send(Message::Text(text.into())).await.is_err(){break;} }
             },
@@ -386,7 +409,7 @@ pub async fn socket(
                                 }
                             }
                         },
-                        Some("logs:subscribe") => if !s.minimal_mode && tail.is_none() && s.token.is(q.get("token").map(String::as_str)) {
+                        Some("logs:subscribe") => if !s.minimal_mode && tail.is_none() && s.token.is(first_token(raw.as_deref()).as_deref()) {
                             // The first look only takes the current ends, so the first push is what comes after.
                             let mut t=crate::logs::live::Tail::new();
                             t.poll(&s).await;

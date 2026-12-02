@@ -363,14 +363,14 @@ async fn post_relay_uninstall(State(s): State<Server>, headers: HeaderMap) -> Re
 
 pub async fn ws_upgrade(
     State(s): State<Server>,
-    Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Response {
     let auth_enabled = match load_auth_enabled(&s).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    if auth_enabled && !s.token.is(q.get("token").map(String::as_str)) {
+    if !api::ws_token_ok(&s, raw.as_deref(), auth_enabled) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
     if !host::is_remote_desktop_enabled() {
@@ -1272,6 +1272,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "build_capabilities checks compile-time node_platform() == \"linux\""
+    )]
     async fn capabilities_reflect_backend_wayland_and_x11_implementations() {
         let tmp = tempfile::tempdir().unwrap();
         let argv_log = tmp.path().join("gst.log");
