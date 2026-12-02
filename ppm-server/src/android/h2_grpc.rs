@@ -1204,9 +1204,8 @@ fn pb_read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, u32, PbVal<
             if *pos + 8 > buf.len() {
                 return None;
             }
-            let s = &buf[*pos..*pos + 8];
             *pos += 8;
-            PbVal::Fixed64(u64::from_le_bytes(s.try_into().ok()?))
+            PbVal::Fixed64
         }
         2 => {
             let len = pb_read_varint(buf, pos)? as usize;
@@ -1221,9 +1220,8 @@ fn pb_read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, u32, PbVal<
             if *pos + 4 > buf.len() {
                 return None;
             }
-            let s = &buf[*pos..*pos + 4];
             *pos += 4;
-            PbVal::Fixed32(u32::from_le_bytes(s.try_into().ok()?))
+            PbVal::Fixed32
         }
         _ => return None,
     };
@@ -1232,9 +1230,9 @@ fn pb_read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, u32, PbVal<
 
 enum PbVal<'a> {
     Varint(u64),
-    Fixed64(u64),
+    Fixed64,
     Bytes(&'a [u8]),
-    Fixed32(u32),
+    Fixed32,
 }
 
 #[derive(Debug, Clone)]

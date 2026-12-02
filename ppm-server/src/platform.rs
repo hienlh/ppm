@@ -340,7 +340,7 @@ pub(crate) fn entry_kind_at(parent: &File, name: &str) -> io::Result<DirEntryKin
             NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&f)?.dw_file_attributes;
+        let attrs = windows_file_info(&f)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             Ok(DirEntryKind::Symlink)
         } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
@@ -384,7 +384,7 @@ pub(crate) fn openat_dir_nofollow(parent: &File, name: &str) -> io::Result<File>
             NT_FILE_DIRECTORY_FILE | NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&dir)?.dw_file_attributes;
+        let attrs = windows_file_info(&dir)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -433,7 +433,7 @@ pub(crate) fn openat_file_nofollow(parent: &File, name: &str) -> io::Result<File
                 | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&file)?.dw_file_attributes;
+        let attrs = windows_file_info(&file)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -550,7 +550,7 @@ pub(crate) fn unlinkat_file(parent: &File, name: &str) -> io::Result<()> {
             NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&entry)?.dw_file_attributes;
+        let attrs = windows_file_info(&entry)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
@@ -582,7 +582,7 @@ pub(crate) fn unlinkat_dir(parent: &File, name: &str) -> io::Result<()> {
             NT_FILE_DIRECTORY_FILE | NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&entry)?.dw_file_attributes;
+        let attrs = windows_file_info(&entry)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
@@ -799,7 +799,7 @@ pub(crate) fn file_nlink(file: &File) -> io::Result<u64> {
     }
     #[cfg(windows)]
     {
-        Ok(windows_file_info(file)?.n_number_of_links as u64)
+        Ok(windows_file_info(file)?.number_of_links as u64)
     }
 }
 
@@ -814,8 +814,8 @@ pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     #[cfg(windows)]
     {
         let info = windows_file_info(file)?;
-        let index = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
-        Ok((info.dw_volume_serial_number as u64, index))
+        let index = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        Ok((info.volume_serial_number as u64, index))
     }
 }
 
@@ -1746,6 +1746,26 @@ pub(crate) fn open_append_create_private_0600(path: &Path) -> io::Result<File> {
 /// - **Windows:** handle-relative `NtCreateFile(RootDirectory = dir_handle, FILE_CREATE, private_sd)`
 ///   + `sync_all` + `NtSetInformationFile(FileRenameInformation, ReplaceIfExists=0, RootDirectory)`,
 ///   deleting the temp via its open handle on race or failure.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn map_posix_publish_noreplace_errno(e: rustix::io::Errno) -> io::Result<()> {
+    use rustix::io::Errno;
+    match e {
+        Errno::EXIST => Ok(()),
+        Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This filesystem cannot publish the database key atomically (rename without replacing)",
+        )),
+        // On Darwin ENOTSUP (45) is distinct from EOPNOTSUPP (102) and is what
+        // renameatx_np(2) returns when the filesystem lacks RENAME_EXCL support.
+        #[cfg(target_os = "macos")]
+        Errno::NOTSUP => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This filesystem cannot publish the database key atomically (rename without replacing)",
+        )),
+        other => Err(other.into()),
+    }
+}
+
 pub(crate) fn publish_noreplace_in_dir(
     dir_handle: &File,
     target_name: &str,
@@ -1773,7 +1793,7 @@ pub(crate) fn publish_noreplace_in_dir(
         let written = file.write_all(bytes).and_then(|_| file.sync_all());
         drop(file);
         let published = written.and_then(|_| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 use rustix::fs::{renameat_with, RenameFlags};
                 match renameat_with(
@@ -1784,21 +1804,10 @@ pub(crate) fn publish_noreplace_in_dir(
                     RenameFlags::NOREPLACE,
                 ) {
                     Ok(()) => Ok(()),
-                    Err(e) if e == rustix::io::Errno::EXIST => Ok(()),
-                    Err(e)
-                        if e == rustix::io::Errno::INVAL
-                            || e == rustix::io::Errno::NOSYS
-                            || e == rustix::io::Errno::OPNOTSUPP =>
-                    {
-                        Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "This filesystem cannot publish the database key atomically (rename without replacing)",
-                        ))
-                    }
-                    Err(e) => Err(e.into()),
+                    Err(e) => map_posix_publish_noreplace_errno(e),
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 use rustix::fs::linkat;
                 match linkat(
@@ -2060,21 +2069,6 @@ struct FileFullDirInfo {
     file_name_length: u32,
     ea_size: u32,
     file_name: [u16; 1],
-}
-
-#[cfg(windows)]
-#[repr(C)]
-struct ByHandleFileInformation {
-    dw_file_attributes: u32,
-    ft_creation_time: [u32; 2],
-    ft_last_access_time: [u32; 2],
-    ft_last_write_time: [u32; 2],
-    dw_volume_serial_number: u32,
-    n_file_size_high: u32,
-    n_file_size_low: u32,
-    n_number_of_links: u32,
-    n_file_index_high: u32,
-    n_file_index_low: u32,
 }
 
 #[cfg(windows)]
@@ -2434,34 +2428,10 @@ fn windows_read_dir_entries_handle(dir: &File) -> io::Result<Vec<(String, DirEnt
 }
 
 #[cfg(windows)]
-fn windows_file_info(file: &File) -> io::Result<ByHandleFileInformation> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandle(
-            hFile: *mut c_void,
-            lpFileInformation: *mut ByHandleFileInformation,
-        ) -> i32;
-    }
-
-    let mut info = ByHandleFileInformation {
-        dw_file_attributes: 0,
-        ft_creation_time: [0; 2],
-        ft_last_access_time: [0; 2],
-        ft_last_write_time: [0; 2],
-        dw_volume_serial_number: 0,
-        n_file_size_high: 0,
-        n_file_size_low: 0,
-        n_number_of_links: 0,
-        n_file_index_high: 0,
-        n_file_index_low: 0,
-    };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info)
+fn windows_file_info(
+    file: &File,
+) -> io::Result<crate::storage::platform_win::ByHandleFileInformation> {
+    crate::storage::platform_win::file_info_by_handle(file)
 }
 
 #[cfg(windows)]
@@ -3471,6 +3441,32 @@ mod tests {
         publish_noreplace_at(&priv_dir, "secret.key", b"first-winner").unwrap();
         publish_noreplace_at(&priv_dir, "secret.key", b"second-loser").unwrap();
         assert_eq!(fs::read(priv_dir.join("secret.key")).unwrap(), b"first-winner");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn posix_publish_noreplace_errno_mapping_matches_semantics() {
+        use rustix::io::Errno;
+        assert!(map_posix_publish_noreplace_errno(Errno::EXIST).is_ok());
+        for err in [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP] {
+            assert_eq!(
+                map_posix_publish_noreplace_errno(err).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::NOTSUP).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::ACCESS).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::NOENT).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

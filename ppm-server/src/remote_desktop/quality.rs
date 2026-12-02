@@ -7,7 +7,6 @@ use crate::media_h264;
 use serde::Serialize;
 
 pub const DEFAULT_FPS: u32 = 30;
-pub const DEFAULT_PRESET_ID: &str = "balanced";
 
 pub const CUSTOM_QUALITY_MIN_PERCENT: u32 = 10;
 pub const CUSTOM_QUALITY_DEFAULT_PERCENT: u32 = 50;
@@ -239,9 +238,13 @@ pub enum CaptureInput {
         display: String,
         rect: Option<CaptureRect>,
     },
+    #[cfg(target_os = "windows")]
+    #[allow(dead_code)] // TS remote-desktop-capture-input.ts; pending Windows capture wiring in session.rs.
     GdiGrab {
         rect: Option<CaptureRect>,
     },
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)] // TS remote-desktop-capture-input.ts; pending macOS capture wiring in session.rs.
     AvFoundation {
         screen: String,
     },
@@ -272,6 +275,7 @@ pub fn capture_input_args(
     let fps = preset.fps.to_string();
     let mouse = if draw_mouse { "1" } else { "0" };
     match input {
+        #[cfg(target_os = "windows")]
         CaptureInput::GdiGrab { rect } => {
             let mut v = vec![
                 "-f".into(),
@@ -294,6 +298,7 @@ pub fn capture_input_args(
             v.extend(["-i".into(), "desktop".into()]);
             v
         }
+        #[cfg(target_os = "macos")]
         CaptureInput::AvFoundation { screen } => vec![
             "-use_wallclock_as_timestamps".into(),
             "1".into(),
@@ -327,10 +332,13 @@ pub fn capture_input_args(
 }
 
 pub fn capture_video_filter(input: &CaptureInput, encoder: &str, preset: &QualityPreset) -> String {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    #[cfg(target_os = "macos")]
     if matches!(input, CaptureInput::AvFoundation { .. }) {
         parts.push(format!("fps={}", preset.fps));
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (input, preset);
     if encoder == "h264_vaapi" {
         parts.push("format=nv12,hwupload".into());
     }

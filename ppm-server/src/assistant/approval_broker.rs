@@ -139,6 +139,7 @@ impl Broker {
         let ids: Vec<String> = inner.pending.iter().filter(|(_, p)| p.session == session).map(|(id, _)| id.clone()).collect();
         ids.iter().filter_map(|id| inner.pending.remove(id)).filter_map(|p| p.end.send(End::Withdrawn(message.into())).ok()).count()
     }
+    #[cfg(test)]
     pub(crate) fn pending_for(&self, session: &str) -> usize {
         self.0.lock().unwrap().pending.values().filter(|p| p.session == session).count()
     }

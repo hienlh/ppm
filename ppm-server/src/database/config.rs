@@ -28,16 +28,6 @@ impl J {
     pub(crate) fn as_str(&self) -> Option<&str> {
         if let J::Str(s) = self { Some(s) } else { None }
     }
-    pub(crate) fn from_value(v: &Value) -> J {
-        match v {
-            Value::Null => J::Null,
-            Value::Bool(b) => J::Bool(*b),
-            Value::Number(n) => J::Num(n.clone()),
-            Value::String(s) => J::Str(s.clone()),
-            Value::Array(a) => J::Arr(a.iter().map(J::from_value).collect()),
-            Value::Object(o) => J::Obj(o.iter().map(|(k, v)| (k.clone(), J::from_value(v))).collect()),
-        }
-    }
     pub(crate) fn to_value(&self) -> Value {
         match self {
             J::Null => Value::Null,
@@ -156,6 +146,7 @@ impl Cfg {
     pub(crate) fn json(&self) -> String {
         serde_json::to_string(&J::Obj(self.0.clone())).expect("a config is JSON")
     }
+    #[cfg(test)]
     pub(crate) fn parse(text: &str) -> Result<Cfg, serde_json::Error> {
         match serde_json::from_str::<J>(text)? {
             J::Obj(o) => Ok(Cfg(o)),

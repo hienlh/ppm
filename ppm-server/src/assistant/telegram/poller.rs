@@ -67,6 +67,7 @@ impl Poller {
     pub fn token_refused(&self) -> bool {
         *self.stopped_by_token.lock().unwrap()
     }
+    #[cfg(test)]
     pub fn offset(&self) -> i64 {
         self.book.lock().unwrap().next_offset
     }

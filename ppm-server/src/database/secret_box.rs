@@ -201,6 +201,7 @@ pub(crate) fn seal(key: &[u8; 32], plain: &str) -> io::Result<String> {
     Ok(format!("{PREFIX}{}", STANDARD.encode(out)))
 }
 
+#[cfg(test)]
 pub(crate) fn is_sealed(text: &str) -> bool {
     text.starts_with(PREFIX)
 }

@@ -401,6 +401,7 @@ fn copy_dir_exclusive_with_hook(
 enum RenameError {
     AlreadyExists,
     Exdev,
+    #[cfg(any(not(windows), test))]
     Unsupported,
     Other(String),
 }
@@ -475,6 +476,7 @@ fn publish_via_dest_volume_copy_with(
         Err(RenameError::AlreadyExists) => {
             Err(format!("Destination already exists: {}", to.display()))
         }
+        #[cfg(any(not(windows), test))]
         Err(RenameError::Unsupported) => Err(format!(
             "This filesystem cannot publish {} atomically without replacing existing files",
             to.display()
@@ -502,6 +504,7 @@ fn publish_dir_noreplace_with(
         Err(RenameError::Exdev) => {
             publish_via_dest_volume_copy_with(from, to, &mut |_| Ok(()), rename_fn)
         }
+        #[cfg(any(not(windows), test))]
         Err(RenameError::Unsupported) => Err(format!(
             "This filesystem cannot publish {} atomically without replacing existing files",
             to.display()

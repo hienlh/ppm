@@ -4,7 +4,7 @@
 //!
 //! The functions take a `Connection`, so a test runs them on an in-memory database and the routes on the server's.
 use super::{cards::render, managers, waiting_counts};
-use crate::{api::Failure, Server};
+use crate::Server;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -153,10 +153,6 @@ pub async fn announce_screens(s: &Server, card: &Value, waiting_moved: bool) {
             let _ = events.send(json!({"type":"assistant:managers_changed","managers":list}).to_string());
         }
     }
-}
-
-pub(crate) fn failure(e: rusqlite::Error) -> Failure {
-    e.into()
 }
 
 const EXPIRED_REASON: &str = "expired";

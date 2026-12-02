@@ -232,6 +232,7 @@ impl Notifier {
     }
 
     /// Links with something waiting.
+    #[cfg(test)]
     pub fn pending(&self) -> usize {
         self.links.lock().unwrap().values().filter(|s| s.count > 0).count()
     }

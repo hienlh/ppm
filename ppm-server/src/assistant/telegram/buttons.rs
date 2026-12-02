@@ -89,6 +89,7 @@ impl<T: Clone> Codes<T> {
     pub fn drop_chat(&self, chat_id: &str) {
         self.codes.lock().unwrap().retain(|h| h.chat_id != chat_id);
     }
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.codes.lock().unwrap().len()
     }

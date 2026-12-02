@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub struct CardFollowupDelivery {
     pub result: FollowupResult,
     pub card: Value,
+    #[cfg(test)]
     pub stored: Value,
 }
 
@@ -57,8 +58,17 @@ pub fn deliver_card_followup(deps: &dyn CardDeps, input: FollowupResult) {
         if result.origin.channel() != "telegram" || card["status"] == "open" {
             return;
         }
+        #[cfg(test)]
         let stored = json!({"text": "", "truncated": false, "at": deps.now()});
-        hand_on(deps, CardFollowupDelivery { result, card, stored });
+        hand_on(
+            deps,
+            CardFollowupDelivery {
+                result,
+                card,
+                #[cfg(test)]
+                stored,
+            },
+        );
         return;
     }
     // The manager's answer is the AI's own text: scrubbed before the card keeps it and before the cut, so the cut cannot
@@ -86,7 +96,15 @@ pub fn deliver_card_followup(deps: &dyn CardDeps, input: FollowupResult) {
         eprintln!("[assistant] card {id}: the manager answered the user's {} reply ({} chars{})", result.origin.channel(), text.chars().count(), if truncated { ", cut" } else { "" });
     }
     let card = deps.get(&id).unwrap_or(card);
-    hand_on(deps, CardFollowupDelivery { result: FollowupResult { text, new_cards, ..result }, card, stored });
+    hand_on(
+        deps,
+        CardFollowupDelivery {
+            result: FollowupResult { text, new_cards, ..result },
+            card,
+            #[cfg(test)]
+            stored,
+        },
+    );
 }
 
 fn hand_on(deps: &dyn CardDeps, delivery: CardFollowupDelivery) {

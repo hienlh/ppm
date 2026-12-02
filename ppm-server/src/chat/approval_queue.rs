@@ -169,6 +169,7 @@ impl Cards {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn has(&self, state: &Value, id: &str) -> bool {
         state["pendingApproval"]["requestId"] == id
             || self.provider.iter().any(|c| c["requestId"] == id)
