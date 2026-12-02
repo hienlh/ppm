@@ -17,8 +17,8 @@ use super::{
     inbound::Action,
     ports::BoxFut,
     send_queue::{
-        edit_message_task, outcome_of, send_message_task, Message, Outcome, SendQueue,
-        SendTaskOptions, Task, MAYBE_SENT_RESEND,
+        edit_message_task, outcome_of, send_built_message_task, send_message_task, Message,
+        Outcome, SendQueue, SendTaskOptions, Task, MAYBE_SENT_RESEND,
     },
 };
 use crate::{
@@ -189,7 +189,15 @@ pub struct Relay {
     pub rewrite_card: Option<Arc<dyn Fn(&Value) -> Value + Send + Sync>>,
     /// Extra `Open chat` links and `Undo` buttons PPM Tasks adds under a card (`task_card_extras::task_card_extras`).
     pub task_extras: Option<Arc<dyn Fn(&Value) -> Option<super::task_card_extras::TaskCardExtras> + Send + Sync>>,
+    /// Checks absolute paths in card titles and bodies before formatting so they become `/files?path=` links.
+    pub prime_paths: Option<Arc<dyn Fn(String) -> BoxFut<()> + Send + Sync>>,
 }
+
+type BatchPrime = (
+    Arc<tokio::sync::OnceCell<()>>,
+    Arc<dyn Fn(String) -> BoxFut<()> + Send + Sync>,
+    Arc<Vec<String>>,
+);
 
 fn group_of(card_id: &str, chat: &str) -> String {
     format!("mcard:{card_id}:{chat}")
@@ -299,6 +307,18 @@ impl Relay {
         file_link_base: Option<&str>,
         extras: Option<&super::task_card_extras::TaskCardExtras>,
     ) -> (String, Vec<Value>, Option<String>) {
+        Self::build_message(&self.codes, chat, card, detail, url, file_link_base, extras)
+    }
+
+    fn build_message(
+        codes: &Codes<Action>,
+        chat: &str,
+        card: &Value,
+        detail: Detail,
+        url: Option<&str>,
+        file_link_base: Option<&str>,
+        extras: Option<&super::task_card_extras::TaskCardExtras>,
+    ) -> (String, Vec<Value>, Option<String>) {
         let formatted = format_manager_card(Self::view(card, file_link_base), detail);
         let id = card["id"].as_str().unwrap_or_default();
         let group = group_of(id, chat);
@@ -343,7 +363,7 @@ impl Relay {
                     }
                 }
             };
-            let key = json!({"text": b.text, "callback_data": self.codes.mint(chat, &group, Action::Card(press))});
+            let key = json!({"text": b.text, "callback_data": codes.mint(chat, &group, Action::Card(press))});
             if b.op == Op::Choose { choices.push(json!([key])) } else { others.push(key) }
         }
         // One choice per row, so a long label is read whole; any other buttons share a row.
@@ -354,7 +374,7 @@ impl Relay {
         let mut html = formatted.html;
         if let Some(extras) = extras {
             let (extra_rows, inline) =
-                super::task_card_extras::task_card_rows(extras, id, chat, &html, &self.codes);
+                super::task_card_extras::task_card_rows(extras, id, chat, &html, codes);
             if !inline.is_empty() {
                 html = format!("{html}\n\n{}", inline.join("\n"));
             }
@@ -525,7 +545,7 @@ impl Relay {
         self.queue.enqueue(chat, send_message_task(&self.queue, chat, message, opts));
     }
 
-    fn send_one(&self, chat: &str, card: &Value, reply_thread: Option<(i64, bool)>) {
+    fn send_one(&self, chat: &str, card: &Value, reply_thread: Option<(i64, bool)>, batch_prime: Option<&BatchPrime>) {
         let id = card["id"].as_str().unwrap_or_default().to_owned();
         let kind = card["kind"].as_str().unwrap_or_default().to_owned();
         let detail = (self.detail_of)(card);
@@ -599,13 +619,12 @@ impl Relay {
         }
         let base = self.base_for(card);
         let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
-        let shown = rewritten.as_ref().unwrap_or(card);
+        let shown = rewritten.unwrap_or_else(|| card.clone());
         let extras = self.task_extras.as_ref().and_then(|f| f(card));
-        let (html, rows, fallback_html) =
-            self.message(chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
         let thread = reply_thread.or_else(|| self.superseded_thread(card, chat));
         let loud_thread = thread.is_some_and(|(_, loud)| loud);
         let card_msg_id: Arc<Mutex<Option<i64>>> = Arc::default();
+        let desk_rendered: Arc<Mutex<Option<(String, Vec<Value>)>>> = Arc::default();
         let (store, chat_s, silent) = (self.store.clone(), chat.to_owned(), self.silent.clone());
         let (codes, group, store_f, id_f) = (self.codes.clone(), group_of(&id, chat), self.store.clone(), id.clone());
         let mut opts = SendTaskOptions::new(&format!("{kind} card"));
@@ -620,8 +639,7 @@ impl Relay {
         let scrubber_sent = self.scrubber.clone();
         let card_sent = card.clone();
         let url_sent = url.clone();
-        let html_desk = html.clone();
-        let rows_desk = rows.clone();
+        let rendered_for_desk = desk_rendered.clone();
         let group_desk = group.clone();
         opts.on_sent = Some(Arc::new(move |message_id, was_silent| {
             *msg_slot.lock().unwrap() = Some(message_id);
@@ -647,7 +665,11 @@ impl Relay {
                         .flatten()
                         .filter_map(|o| o["label"].as_str().map(str::to_owned))
                         .collect();
-                    let (vh, vr) = (html_desk.clone(), rows_desk.clone());
+                    let (vh, vr) = rendered_for_desk
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_default();
                     desk.put(
                         &chat_s,
                         DeskEntry {
@@ -697,18 +719,80 @@ impl Relay {
         // Refused (a 400 is never retried), past its deadline or its chat gone: on record, not assumed sent.
         let threaded_drop = self.threaded.clone();
         let chat_drop = chat.to_owned();
+        let codes_drop = codes.clone();
         opts.on_dropped = Some(Arc::new(move |why| {
-            codes.drop_group(&group);
+            codes_drop.drop_group(&group);
             threaded_drop.lock().unwrap().remove(&format!("{id_f}\n{chat_drop}"));
             store_f.failed(&id_f, why);
         }));
-        let message = Message {
-            html,
-            markup: (!rows.is_empty()).then(|| json!({"inline_keyboard": rows})),
-            fallback_html,
-            reply_to: thread.map(|(m, _)| m),
-        };
-        self.queue.enqueue(chat, send_message_task(&self.queue, chat, message, opts));
+        let reply_to = thread.map(|(m, _)| m);
+        if let Some((primed, prime_fn, batch_texts)) = batch_prime {
+            let primed = primed.clone();
+            let prime_fn = prime_fn.clone();
+            let batch_texts = batch_texts.clone();
+            let codes_b = codes.clone();
+            let chat_b = chat.to_owned();
+            let shown_b = shown.clone();
+            let url_b = url.clone();
+            let base_b = base.clone();
+            let extras_b = extras.clone();
+            let desk_slot = desk_rendered.clone();
+            let task = send_built_message_task(
+                &self.queue,
+                chat,
+                Arc::new(move || {
+                    let (primed, prime_fn, batch_texts, codes_b, chat_b, shown_b, url_b, base_b, extras_b, desk_slot) = (
+                        primed.clone(),
+                        prime_fn.clone(),
+                        batch_texts.clone(),
+                        codes_b.clone(),
+                        chat_b.clone(),
+                        shown_b.clone(),
+                        url_b.clone(),
+                        base_b.clone(),
+                        extras_b.clone(),
+                        desk_slot.clone(),
+                    );
+                    Box::pin(async move {
+                        let _ = primed
+                            .get_or_init(|| async move {
+                                let futs = batch_texts.iter().map(|t| prime_fn(t.clone()));
+                                futures_util::future::join_all(futs).await;
+                            })
+                            .await;
+                        let (html, rows, fallback_html) = Self::build_message(
+                            &codes_b,
+                            &chat_b,
+                            &shown_b,
+                            detail,
+                            url_b.as_deref(),
+                            base_b.as_deref(),
+                            extras_b.as_ref(),
+                        );
+                        *desk_slot.lock().unwrap() = Some((html.clone(), rows.clone()));
+                        Arc::new(Message {
+                            html,
+                            markup: (!rows.is_empty()).then(|| json!({"inline_keyboard": rows})),
+                            fallback_html,
+                            reply_to,
+                        })
+                    })
+                }),
+                opts,
+            );
+            self.queue.enqueue(chat, task);
+        } else {
+            let (html, rows, fallback_html) =
+                Self::build_message(&codes, chat, &shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
+            *desk_rendered.lock().unwrap() = Some((html.clone(), rows.clone()));
+            let message = Message {
+                html,
+                markup: (!rows.is_empty()).then(|| json!({"inline_keyboard": rows})),
+                fallback_html,
+                reply_to,
+            };
+            self.queue.enqueue(chat, send_message_task(&self.queue, chat, message, opts));
+        }
 
         // Files follow the card silently, replying to its message, only at Full detail.
         if detail == Detail::Full {
@@ -831,6 +915,21 @@ impl Sink for Relay {
                 map.clear();
             }
         }
+        let batch_prime: Option<BatchPrime> = self.prime_paths.as_ref().map(|prime| {
+            let texts: Vec<String> = cards
+                .iter()
+                .map(|c| {
+                    let rewritten = self.rewrite_card.as_ref().map(|f| f(c));
+                    let shown = rewritten.as_ref().unwrap_or(c);
+                    format!(
+                        "{}\n{}",
+                        shown["title"].as_str().unwrap_or(""),
+                        shown["body"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            (Arc::new(tokio::sync::OnceCell::new()), prime.clone(), Arc::new(texts))
+        });
         for chat in &chats {
             if let Some(header) = header {
                 let mut opts = SendTaskOptions::new("away header");
@@ -840,7 +939,7 @@ impl Sink for Relay {
                 self.queue.enqueue(chat, send_message_task(&self.queue, chat, message, opts));
             }
             for (card, tmap) in cards.iter().zip(&threads) {
-                self.send_one(chat, card, tmap.get(chat).copied());
+                self.send_one(chat, card, tmap.get(chat).copied(), batch_prime.as_ref());
             }
         }
     }
@@ -1177,6 +1276,7 @@ mod tests {
             zone: None,
             rewrite_card: None,
             task_extras: None,
+            prime_paths: None,
         };
         Rig { relay, fake, store, codes, silent }
     }
@@ -1497,5 +1597,38 @@ mod tests {
             super::super::buttons::Take::Ok { action: Action::Card(p), .. }
                 if p.op == "approve" && p.rules_hash.as_deref() == Some("ef567890") && p.rules_scope == Some(("department".into(), "eng".into()))
         ));
+    }
+
+    #[tokio::test]
+    async fn card_relay_primes_path_links_once_per_batch_before_formatting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "hi").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let path_for_prime = path.clone();
+        let primed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = primed_count.clone();
+        let mut r = rig(vec!["5", "6"], Detail::Full);
+        r.relay.prime_paths = Some(Arc::new(move |_md| {
+            let p = path_for_prime.clone();
+            let c = count_ref.clone();
+            Box::pin(async move {
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let href = super::super::path_links::file_browser_link("http://localhost:8303", &p);
+                super::super::path_links::cache_set(p, Some(href), crate::notifications::now_ms());
+            })
+        }));
+        let mut card = decision("c-path");
+        card["body"] = json!(format!("Check `{path}` and {path}."));
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+        assert_eq!(primed_count.load(std::sync::atomic::Ordering::Relaxed), 1, "primed once across both chats");
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent.len(), 2);
+        let expected_href = super::super::path_links::file_browser_link("http://localhost:8303", &path);
+        for msg in sent {
+            let html = msg["text"].as_str().unwrap();
+            assert!(html.contains(&format!("<a href=\"{expected_href}\">{path}</a>")), "{html}");
+        }
     }
 }

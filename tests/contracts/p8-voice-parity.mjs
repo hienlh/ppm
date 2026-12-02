@@ -210,9 +210,10 @@ async function runSide(side) {
           durationSec: goodReply.body.data.card.answer.voice.durationSec,
         }
       : null,
-    promptHasVoiceMarker: /\[Voice message: .*voice-note\.webm, duration 125s\]/.test(promptA.content),
+    promptHasVoiceMarker: /\[Voice message \(2:05\), transcribed below; the audio needs no opening: .*voice-note\.webm\]/.test(promptA.content),
     promptHasTranscript: promptA.content.includes("spoken web reply"),
   };
+  assert.equal(scenarioA.promptHasVoiceMarker, true, `${side} missing real voice marker in prompt: ${promptA.content}`);
 
   // ---- Scenario B: Telegram LiveVoice::enable() parity + Whisper + Haiku cleanup + review edit learning + Send ----
   stageFakeWhisper(side);
@@ -378,9 +379,10 @@ async function runSide(side) {
     editedCardHtml: normCardHtml(editedCard.body?.text),
     sentCardHtml: normCardHtml(sentCard.body?.text),
     learnedWords,
-    promptHasTgVoiceMarker: /\[Voice message: .*telegram-voice\.ogg, duration 4s\]/.test(promptB.content),
+    promptHasTgVoiceMarker: /\[Voice message \(0:04\), transcribed below; the audio needs no opening: .*telegram-voice\.ogg\]/.test(promptB.content),
     promptHasEditedText: promptB.content.includes("Please check the Hono router in our ZephyrGate service now."),
   };
+  assert.equal(scenarioB.promptHasTgVoiceMarker, true, `${side} missing real tg voice marker in prompt: ${promptB.content}`);
 
   return { scenarioA, scenarioB };
 }
