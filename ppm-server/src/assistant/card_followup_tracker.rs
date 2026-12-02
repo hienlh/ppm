@@ -447,6 +447,8 @@ enum Effect {
 struct Inner {
     deps: Arc<dyn Deps>,
     config: Config,
+    /// Outermost in the crate's lock order (`chat::socket`): `deps` reads the chats while this is held, so it must never be
+    /// taken under a chat's state, the wake queue or the chats map.
     state: Mutex<State>,
 }
 

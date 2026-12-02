@@ -1,6 +1,9 @@
 //! Live chats: one `Handle` per open chat, its turn loop, and the sockets attached to it.
 //!
 //! Lock order, the same for the whole crate, outermost first:
+//! 0. the card follow-up trackers: `assistant::card_followup_tracker`'s state, then `task_words_followup`'s followed list.
+//!    They are only entered from lifecycle listener tasks and from async sends, never under a lock below, so they may read
+//!    the chats (canonical id, turn id, idle) while held;
 //! 1. a chat handle's `state`, then its `preview` or `cards` (never those two together);
 //! 2. the Assistant wake queue's state (`assistant::wake`);
 //! 3. the chats map (`Chats.0`), then the `TurnDeleteGate`'s inner lock.
