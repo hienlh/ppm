@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { insideKeyboardOwner } from "@/lib/keyboard-owner";
 import { api, projectUrl } from "@/lib/api-client";
 import { openSessionInItsTab } from "@/lib/design/open-design-tab";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
@@ -246,6 +247,8 @@ export function useSessionHistory({
     if (!enableKeyboardShortcuts) return;
     const handler = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      // A digit typed into a remote desktop viewer is the machine's, not a tag.
+      if (insideKeyboardOwner(e.target)) return;
       const num = parseInt(e.key);
       if (num >= 1 && num <= projectTags.length && sessionId) {
         const tag = projectTags[num - 1];
