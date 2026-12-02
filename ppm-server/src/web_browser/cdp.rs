@@ -138,20 +138,55 @@ pub async fn kill_orphan_chrome(home: &Path) {
         parse_positive_pid(&record["pid"]),
         record["profileDir"].as_str(),
     ) {
-        if crate::platform::process_cmdline(pid).is_some_and(|cmd| cmd.contains(profile)) {
-            let _ = crate::platform::terminate_pid(pid);
-            for _ in 0..20 {
-                if !crate::platform::pid_is_alive(pid) {
-                    break;
+        let expected_birth = match record.get("birth") {
+            Some(v) => match v.as_str().and_then(crate::platform::ProcessBirth::decode) {
+                Some(b) => Some(b),
+                None => {
+                    let _ = fs::remove_file(&path);
+                    return;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if crate::platform::pid_is_alive(pid) {
-                let _ = crate::platform::kill_pid(pid);
-            }
+            },
+            None => None,
+        };
+        if let Some(proc_handle) = crate::platform::PinnedProcess::open(pid) {
+            terminate_orphan_pinned(&proc_handle, profile, expected_birth, Duration::from_secs(1))
+                .await;
         }
     }
     let _ = fs::remove_file(&path);
+}
+
+async fn terminate_orphan_pinned(
+    proc_handle: &crate::platform::PinnedProcess,
+    profile: &str,
+    expected_birth: Option<crate::platform::ProcessBirth>,
+    term_wait: Duration,
+) {
+    if let Some(expected) = expected_birth {
+        if proc_handle.birth() != expected {
+            return;
+        }
+    }
+    if !proc_handle.cmdline().is_some_and(|cmd| cmd.contains(profile)) {
+        return;
+    }
+    if proc_handle.terminate().is_err() {
+        return;
+    }
+    escalate_kill_pinned(proc_handle, term_wait).await;
+}
+
+async fn escalate_kill_pinned(proc_handle: &crate::platform::PinnedProcess, term_wait: Duration) {
+    let deadline = Instant::now() + term_wait;
+    while Instant::now() < deadline {
+        if !proc_handle.is_alive() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if proc_handle.is_alive() {
+        let _ = proc_handle.kill();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -479,36 +514,145 @@ async fn read_ws_frame(
     Ok((fin, op, payload))
 }
 
+#[derive(Clone, Copy)]
+enum StopSignal {
+    Terminate,
+    Kill,
+}
+
 pub struct RunningChrome {
     pub pid: u32,
     pub cdp: Arc<CdpConnection>,
     pub devtools_port: Option<u16>,
     pub exited_rx: watch::Receiver<Option<Option<i32>>>,
+    stop_tx: mpsc::UnboundedSender<StopSignal>,
     home: PathBuf,
 }
 
+async fn wait_for_exit(
+    exited_rx: &mut watch::Receiver<Option<Option<i32>>>,
+    timeout: Duration,
+) -> bool {
+    if exited_rx.borrow().is_some() {
+        return true;
+    }
+    match tokio::time::timeout(timeout, exited_rx.wait_for(|v| v.is_some()))
+        .await
+        .map(|r| r.is_ok())
+    {
+        Ok(_) => true,
+        Err(_) => exited_rx.borrow().is_some(),
+    }
+}
+
+fn signal_unreaped_child(
+    child: &mut Child,
+    pinned: Option<&crate::platform::PinnedProcess>,
+    sig: StopSignal,
+) {
+    #[cfg(windows)]
+    {
+        // Both Terminate and Kill operate strictly on `child`'s owned Win32 HANDLE
+        // (never reopening by raw PID via `OpenProcess`).
+        let _ = (pinned, sig);
+        let _ = child.start_kill();
+    }
+    #[cfg(not(windows))]
+    {
+        // `child` is guaranteed unreaped here (`child.try_wait()` just returned `Ok(None)`),
+        // so its PID cannot be reused by the OS. When pinned, also enforce birth-identity
+        // (and Linux `pidfd_send_signal`) before signaling.
+        if let Some(proc_handle) = pinned {
+            match sig {
+                StopSignal::Terminate => {
+                    let _ = proc_handle.terminate();
+                }
+                StopSignal::Kill => {
+                    let _ = proc_handle.kill();
+                }
+            }
+        } else {
+            match sig {
+                StopSignal::Terminate => {
+                    if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
+                        let _ = crate::platform::terminate_pid(pid);
+                    }
+                }
+                StopSignal::Kill => {
+                    let _ = child.start_kill();
+                }
+            }
+        }
+    }
+}
+
 impl RunningChrome {
+    fn spawn_monitor(
+        child: Child,
+        pid: u32,
+        cdp: Arc<CdpConnection>,
+        devtools_port: Option<u16>,
+        home: PathBuf,
+        pinned: Option<crate::platform::PinnedProcess>,
+    ) -> Self {
+        #[cfg(windows)]
+        let pinned: Option<crate::platform::PinnedProcess> = {
+            drop(pinned);
+            None
+        };
+
+        let (exit_tx, exited_rx) = watch::channel(None);
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<StopSignal>();
+        let cdp_c = cdp.clone();
+        let home_c = home.clone();
+        tokio::spawn(async move {
+            let mut child: Child = child;
+            let code = loop {
+                tokio::select! {
+                    biased;
+                    res = child.wait() => {
+                        break res.ok().and_then(|s| s.code());
+                    }
+                    cmd = stop_rx.recv() => {
+                        let Some(sig) = cmd else {
+                            break child.wait().await.ok().and_then(|s| s.code());
+                        };
+                        if let Ok(Some(status)) = child.try_wait() {
+                            break status.code();
+                        }
+                        signal_unreaped_child(&mut child, pinned.as_ref(), sig);
+                    }
+                }
+            };
+            drop(pinned);
+            cdp_c.close();
+            let _ = fs::remove_file(pid_file(&home_c));
+            let _ = exit_tx.send(Some(code));
+        });
+
+        Self {
+            pid,
+            cdp,
+            devtools_port,
+            exited_rx,
+            stop_tx,
+            home,
+        }
+    }
+
     pub async fn stop(self) {
+        self.stop_with_timeouts(Duration::from_secs(1), Duration::from_secs(1))
+            .await;
+    }
+
+    async fn stop_with_timeouts(mut self, graceful_wait: Duration, term_wait: Duration) {
         let _ = self.cdp.send("Browser.close", json!({}), None).await;
         self.cdp.close();
-        if let Some(pid) = crate::platform::ProcessId::from_u32(self.pid) {
-            for _ in 0..20 {
-                if self.exited_rx.borrow().is_some() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if self.exited_rx.borrow().is_none() {
-                let _ = crate::platform::terminate_pid(pid);
-                for _ in 0..20 {
-                    if self.exited_rx.borrow().is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-            if self.exited_rx.borrow().is_none() {
-                let _ = crate::platform::kill_pid(pid);
+        if !wait_for_exit(&mut self.exited_rx, graceful_wait).await {
+            let _ = self.stop_tx.send(StopSignal::Terminate);
+            if !wait_for_exit(&mut self.exited_rx, term_wait).await {
+                let _ = self.stop_tx.send(StopSignal::Kill);
+                let _ = wait_for_exit(&mut self.exited_rx, Duration::from_millis(500)).await;
             }
         }
         let _ = fs::remove_file(pid_file(&self.home));
@@ -652,30 +796,23 @@ pub async fn start_chrome(
     let pid = child
         .id()
         .ok_or_else(|| "browser exited immediately".to_string())?;
+    let pinned = crate::platform::ProcessId::from_u32(pid)
+        .and_then(crate::platform::PinnedProcess::open);
     let _ = fs::create_dir_all(data_dir(home));
-    let _ = fs::write(
-        pid_file(home),
-        json!({ "pid": pid, "profileDir": profile.to_string_lossy() }).to_string(),
-    );
+    let mut record = json!({ "pid": pid, "profileDir": profile.to_string_lossy() });
+    if let Some(ref p) = pinned {
+        record["birth"] = json!(p.birth().encode());
+    }
+    let _ = fs::write(pid_file(home), record.to_string());
 
-    let (exit_tx, exited_rx) = watch::channel(None);
-    let cdp_c = cdp.clone();
-    let home_c = home.to_path_buf();
-    tokio::spawn(async move {
-        let mut child: Child = child;
-        let code = child.wait().await.ok().and_then(|s| s.code());
-        cdp_c.close();
-        let _ = fs::remove_file(pid_file(&home_c));
-        let _ = exit_tx.send(Some(code));
-    });
-
-    Ok(RunningChrome {
+    Ok(RunningChrome::spawn_monitor(
+        child,
         pid,
         cdp,
         devtools_port,
-        exited_rx,
-        home: home.to_path_buf(),
-    })
+        home.to_path_buf(),
+        pinned,
+    ))
 }
 
 pub fn chrome_memory_mb(pid: u32) -> Option<u64> {
@@ -750,5 +887,239 @@ pub fn chrome_memory_mb(pid: u32) -> Option<u64> {
             CloseHandle(handle);
         }
         (ok != 0).then_some((counters.working_set_size as u64) / (1024 * 1024))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    fn dummy_cdp() -> Arc<CdpConnection> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (conn, _, _, _) = CdpConnection::new(tx);
+        conn.close();
+        conn
+    }
+
+    async fn wait_ready(stdout: tokio::process::ChildStdout) {
+        let mut line = String::new();
+        let mut reader = BufReader::new(stdout);
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("child READY timed out")
+            .expect("child READY read failed");
+        assert!(line.contains("READY"), "unexpected handshake: {line:?}");
+    }
+
+    #[tokio::test]
+    async fn kill_orphan_chrome_changed_identity_and_escalation_never_signal_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let profile = profile_dir(home);
+        fs::create_dir_all(&profile).unwrap();
+        let marker = tmp.path().join("orphan-hit.marker");
+        let profile_arg = format!("--user-data-dir={}", profile.display());
+
+        #[cfg(unix)]
+        let mut replacement = Command::new("sh")
+            .args([
+                "-c",
+                r#"trap 'kill $! 2>/dev/null; echo HIT > "$1"; exit 42' TERM; sleep 30 & echo READY; wait"#,
+                "_",
+                marker.to_str().unwrap(),
+                &profile_arg,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut replacement = Command::new("cmd")
+            .args([
+                "/C",
+                &format!("echo READY & ping -n 30 127.0.0.1 >NUL & rem {profile_arg}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        wait_ready(replacement.stdout.take().unwrap()).await;
+
+        let pid_u32 = replacement.id().unwrap();
+        let pid = crate::platform::ProcessId::from_u32(pid_u32).unwrap();
+        let mut mismatched = crate::platform::PinnedProcess::open(pid).unwrap();
+        let real_birth = mismatched.birth();
+        mismatched.alter_birth_for_test();
+        let wrong_birth = mismatched.birth();
+
+        // (a) Changed birth in chrome.pid.json must not signal replacement, even with matching cmdline.
+        fs::write(
+            pid_file(home),
+            json!({
+                "pid": pid_u32,
+                "profileDir": profile.to_string_lossy(),
+                "birth": wrong_birth.encode(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        kill_orphan_chrome(home).await;
+        assert!(!pid_file(home).exists());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!marker.exists(), "changed birth in pid file must not signal replacement");
+        assert!(replacement.try_wait().unwrap().is_none());
+
+        // (b) Changed identity during escalation must never send SIGKILL / TerminateProcess.
+        escalate_kill_pinned(&mismatched, Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!marker.exists(), "changed identity during escalation must not signal replacement");
+        assert!(replacement.try_wait().unwrap().is_none());
+
+        // (c) Positive control: matching pid + profile + birth terminates the orphan cleanly.
+        fs::write(
+            pid_file(home),
+            json!({
+                "pid": pid_u32,
+                "profileDir": profile.to_string_lossy(),
+                "birth": real_birth.encode(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        kill_orphan_chrome(home).await;
+        assert!(!pid_file(home).exists());
+        let status = tokio::time::timeout(Duration::from_secs(5), replacement.wait())
+            .await
+            .expect("orphan did not exit")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(status.code(), Some(42));
+            assert!(marker.exists(), "matching orphan must receive SIGTERM");
+        }
+        #[cfg(windows)]
+        {
+            let _ = status;
+        }
+    }
+
+    #[tokio::test]
+    async fn running_chrome_stop_never_signals_changed_identity_and_escalates_owned_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(data_dir(home)).unwrap();
+
+        // (a) Already-exited child completes stop cleanly without hanging or signaling.
+        #[cfg(unix)]
+        let exited_child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let exited_child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let exited_pid = exited_child.id().unwrap_or(1);
+        let mut exited_chrome = RunningChrome::spawn_monitor(
+            exited_child,
+            exited_pid,
+            dummy_cdp(),
+            None,
+            home.to_path_buf(),
+            None,
+        );
+        assert!(wait_for_exit(&mut exited_chrome.exited_rx, Duration::from_secs(5)).await);
+        exited_chrome
+            .stop_with_timeouts(Duration::from_millis(20), Duration::from_millis(20))
+            .await;
+
+        // (b) Changed birth identity on Unix stops RunningChrome::stop from sending any signal.
+        #[cfg(unix)]
+        {
+            let marker = tmp.path().join("stop-hit.marker");
+            let mut child = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"trap 'kill $! 2>/dev/null; echo HIT > "$1"; exit 42' TERM; sleep 30 & echo READY; wait"#,
+                    "_",
+                    marker.to_str().unwrap(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            wait_ready(child.stdout.take().unwrap()).await;
+            let pid_u32 = child.id().unwrap();
+            let pid = crate::platform::ProcessId::from_u32(pid_u32).unwrap();
+            let real = crate::platform::PinnedProcess::open(pid).unwrap();
+            let mut mismatched = crate::platform::PinnedProcess::open(pid).unwrap();
+            mismatched.alter_birth_for_test();
+
+            let chrome = RunningChrome::spawn_monitor(
+                child,
+                pid_u32,
+                dummy_cdp(),
+                None,
+                home.to_path_buf(),
+                Some(mismatched),
+            );
+            let mut exited_rx = chrome.exited_rx.clone();
+            chrome
+                .stop_with_timeouts(Duration::from_millis(20), Duration::from_millis(60))
+                .await;
+            assert!(!marker.exists(), "RunningChrome::stop must not signal changed identity");
+            assert!(real.is_alive(), "replacement must stay alive after changed-identity stop");
+            real.kill().unwrap();
+            assert!(wait_for_exit(&mut exited_rx, Duration::from_secs(5)).await);
+        }
+
+        // (c) Positive control: owned child ignoring SIGTERM is terminated via escalation.
+        #[cfg(unix)]
+        let mut stubborn = Command::new("sh")
+            .args(["-c", r#"trap '' TERM; echo READY; exec sleep 30"#])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut stubborn = Command::new("cmd")
+            .args(["/C", "echo READY & ping -n 30 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_ready(stubborn.stdout.take().unwrap()).await;
+        let stubborn_pid = stubborn.id().unwrap();
+        let pinned = crate::platform::ProcessId::from_u32(stubborn_pid)
+            .and_then(crate::platform::PinnedProcess::open);
+        fs::write(pid_file(home), json!({ "pid": stubborn_pid }).to_string()).unwrap();
+        let chrome = RunningChrome::spawn_monitor(
+            stubborn,
+            stubborn_pid,
+            dummy_cdp(),
+            None,
+            home.to_path_buf(),
+            pinned,
+        );
+        let mut exited_rx = chrome.exited_rx.clone();
+        chrome
+            .stop_with_timeouts(Duration::from_millis(20), Duration::from_millis(80))
+            .await;
+        assert!(wait_for_exit(&mut exited_rx, Duration::from_secs(5)).await);
+        assert!(!pid_file(home).exists());
     }
 }
