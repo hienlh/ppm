@@ -1375,7 +1375,7 @@ mod tests {
         r.settle().await;
         assert!(r.fake.texts()[0].contains("Pick a label?"), "{}", r.fake.texts()[0]);
         assert!(r.cards.wants_words("5", Some(1)));
-        let reply = r.cards.typed("5", TypedMessage { text: "custom".into(), reply_to: Some(1), not_the_users: false, has_photo: false });
+        let reply = r.cards.typed("5", &TypedMessage { text: "custom".into(), reply_to_message_id: Some(1), not_the_users: false, has_photo: false });
         assert!(reply.as_deref().is_some_and(|s| s.contains("Answer sent")), "{reply:?}");
         assert_eq!(r.answered()[0].2, json!({"approved": true, "answersById": {"q1": ["custom"]}}));
     }
