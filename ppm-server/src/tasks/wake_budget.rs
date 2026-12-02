@@ -187,6 +187,100 @@ pub(super) fn release(db: &mut Connection, held: &Reservation, now: i64) -> Resu
     tx.commit()
 }
 
+/// Resolves a chat's current provider id (`resolveMigratedSession`) while propagating SQLite errors.
+fn resolve_live_id(c: &Connection, id: &str) -> rusqlite::Result<String> {
+    for (table, column) in crate::basic::sessions::PROVIDER_ID_MAPS {
+        if let Some(mapped) = c
+            .query_row(
+                &format!("SELECT {column} FROM {table} WHERE id=?1 AND {column} IS NOT NULL"),
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(mapped);
+        }
+    }
+    Ok(id.to_owned())
+}
+
+/// The user wrote in one of `session_ids`: when any of them names a project's manager chat
+/// (directly or via a migrated provider id), restarts that project's pair count and lifts its
+/// wake-budget pause inside one `BEGIN IMMEDIATE` transaction.
+pub(crate) fn user_wrote_to_manager(
+    db: &mut Connection,
+    session_ids: &[&str],
+    now: i64,
+) -> rusqlite::Result<bool> {
+    if !session_ids.iter().any(|s| !s.is_empty()) {
+        return Ok(false);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut candidate_ids: Vec<String> = Vec::new();
+    for &sid in session_ids {
+        if sid.is_empty() {
+            continue;
+        }
+        if !candidate_ids.iter().any(|x| x == sid) {
+            candidate_ids.push(sid.to_owned());
+        }
+        let live = resolve_live_id(&tx, sid)?;
+        if !candidate_ids.iter().any(|x| x == &live) {
+            candidate_ids.push(live);
+        }
+    }
+    let managers: Vec<(String, String)> = {
+        let mut st = tx.prepare("SELECT project_key, session_id FROM manager_chats")?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut matched: Vec<(String, String, String)> = Vec::new();
+    for (project_key, manager_sid) in managers {
+        let manager_live = resolve_live_id(&tx, &manager_sid)?;
+        if candidate_ids.iter().any(|x| x == &manager_sid || x == &manager_live) {
+            matched.push((project_key, manager_sid, manager_live));
+        }
+    }
+    if matched.is_empty() {
+        return Ok(false);
+    }
+    let mut state = State::load(&tx)?;
+    for (project_key, manager_sid, manager_live) in &matched {
+        state.user_wrote(manager_sid);
+        if manager_live != manager_sid {
+            state.user_wrote(manager_live);
+        }
+        for id in &candidate_ids {
+            state.user_wrote(id);
+        }
+        state.user_wrote(&sender(project_key));
+    }
+    let changed = state.dirty;
+    if changed {
+        state.save(&tx, now)?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// Synchronous server hook matching TS `userWroteToManager`: called when the user sends a
+/// WS/Telegram message in a manager chat or replies to a card forwarded to a manager chat.
+pub(crate) fn on_user_wrote(s: &crate::Server, session_ids: &[&str]) {
+    let mut db = match crate::storage::open_known(&s.home, Some(s.db_id)) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("[tasks] wake budget open DB failed: {err}");
+            return;
+        }
+    };
+    let now = jiff::Timestamp::now().as_millisecond();
+    if let Err(err) = user_wrote_to_manager(&mut db, session_ids, now) {
+        eprintln!("[tasks] wake budget user_wrote_to_manager failed: {err}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +360,74 @@ mod tests {
         assert_eq!(pair_limit(&json!({"session_collab":{"maxAutoMessagesPerPair":2.5}})), 3);
         assert_eq!(pair_limit(&json!({"session_collab":{"maxAutoMessagesPerPair":900}})), 200);
         assert_eq!(pair_limit(&json!({"session_collab":{"maxAutoMessagesPerPair":"5"}})), 20);
+    }
+
+    #[test]
+    fn user_wrote_to_manager_lifts_pause_and_pairs_for_direct_and_migrated_manager_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open(dir.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('p','/p',0),('q','/q',1)", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+             VALUES('/p','/p','m-direct','claude','user',1),('/q','/q','orig-codex','codex','user',1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('orig-codex','q','Codex Mgr','2026-12-02T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('orig-codex','thread-codex')", [])
+            .unwrap();
+
+        let t0 = 9_000_000_000_000;
+        for i in 0..2 {
+            reserve(&mut db, "/p", "m-direct", false, 2, t0 + i).unwrap().unwrap();
+            reserve(&mut db, "/q", "thread-codex", false, 2, t0 + i).unwrap().unwrap();
+        }
+        assert!(reserve(&mut db, "/p", "m-direct", false, 2, t0 + 10).unwrap().is_err());
+        assert!(reserve(&mut db, "/q", "thread-codex", false, 2, t0 + 11).unwrap().is_err());
+        assert_eq!(stored(&db)["paused"], json!(["ppm-tasks:/p", "ppm-tasks:/q"]));
+
+        // Non-manager chat leaves both pauses intact.
+        assert!(!user_wrote_to_manager(&mut db, &["ordinary-chat"], t0 + 12).unwrap());
+        assert_eq!(stored(&db)["paused"], json!(["ppm-tasks:/p", "ppm-tasks:/q"]));
+
+        // Writing in direct manager lifts only /p and clears its pair count.
+        assert!(user_wrote_to_manager(&mut db, &["m-direct"], t0 + 13).unwrap());
+        let after_p = stored(&db);
+        assert_eq!(after_p["paused"], json!(["ppm-tasks:/q"]));
+        assert!(after_p["pairs"].get("ppm-tasks:/p m-direct").is_none());
+        assert_eq!(after_p["pairs"]["ppm-tasks:/q thread-codex"], 2);
+        // Unattended wake for /p now succeeds again (hourly count still 2 < 6).
+        assert!(reserve(&mut db, "/p", "m-direct", false, 2, t0 + 14).unwrap().is_ok());
+
+        // Writing by migrated Codex thread id resolves manager_chats row stored under orig-codex.
+        assert!(user_wrote_to_manager(&mut db, &["thread-codex"], t0 + 15).unwrap());
+        let after_q = stored(&db);
+        assert_eq!(after_q["paused"], json!([]));
+        assert!(after_q["pairs"].get("ppm-tasks:/q thread-codex").is_none());
+        assert!(reserve(&mut db, "/q", "thread-codex", false, 2, t0 + 16).unwrap().is_ok());
+
+        // Writing again clears the new pair count from t0 + 14; a subsequent write with nothing to clear is a no-op.
+        assert!(user_wrote_to_manager(&mut db, &["m-direct"], t0 + 17).unwrap());
+        assert!(!user_wrote_to_manager(&mut db, &["m-direct"], t0 + 18).unwrap());
+    }
+
+    #[test]
+    fn user_wrote_to_manager_propagates_db_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open(dir.path()).unwrap();
+        db.execute_batch("DROP TABLE manager_chats;").unwrap();
+        let err = user_wrote_to_manager(&mut db, &["m1"], 100).unwrap_err();
+        assert!(err.to_string().contains("manager_chats"), "unexpected error: {err}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut db2 = crate::storage::open(dir2.path()).unwrap();
+        db2.execute_batch("DROP TABLE codex_sessions;").unwrap();
+        let err2 = user_wrote_to_manager(&mut db2, &["m1"], 100).unwrap_err();
+        assert!(err2.to_string().contains("codex_sessions"), "unexpected error: {err2}");
     }
 }

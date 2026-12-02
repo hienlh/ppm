@@ -35,6 +35,7 @@ export interface BashScriptApi {
   url: string;
   stop: () => void;
   requests: ScriptedRequest[];
+  prompts: string[];
 }
 
 const enc = new TextEncoder();
@@ -130,6 +131,7 @@ const resultText = (content: unknown): string =>
 
 export function startBashScriptApi(): BashScriptApi {
   const requests: ScriptedRequest[] = [];
+  const prompts: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -140,6 +142,9 @@ export function startBashScriptApi(): BashScriptApi {
       if (path !== "/v1/messages" || req.method !== "POST") return Response.json({});
       const body: any = await req.json();
       const messages: any[] = body.messages ?? [];
+      const lastUser = [...messages].reverse().find((m) => m?.role === "user");
+      const lastText = textOf(lastUser?.content);
+      if (lastText) prompts.push(lastText);
       const system = typeof body.system === "string"
         ? body.system
         : Array.isArray(body.system)
@@ -181,5 +186,5 @@ export function startBashScriptApi(): BashScriptApi {
       return reply({ type: "text", text: followup ? "FOLLOW-UP RECEIVED" : "DONE" });
     },
   });
-  return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests };
+  return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests, prompts };
 }
