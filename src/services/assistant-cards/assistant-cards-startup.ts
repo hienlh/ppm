@@ -26,6 +26,7 @@ import { sweepGoneRequestCards } from "./assistant-card-actions.ts";
 import { startCardDelivery } from "./card-delivery.ts";
 import { startCardReplyFollowups } from "./card-reply-followup.ts";
 import { startTaskWordsFollowups } from "./task-words-followup.ts";
+import { startCardAnswerNotes } from "./card-answer-notes-listener.ts";
 import { repliesBeingAnswered } from "./replies-being-answered.ts";
 import { createManagerSignals, type ManagerSignals } from "./manager-signals.ts";
 import { setManagerAskedHook } from "./manager-reply-expectations.ts";
@@ -148,6 +149,8 @@ export function startAssistantCards(): void {
   stops.push(startCardReplyFollowups());
   // So does the answer to words the user sent a task's chat from Telegram.
   stops.push(startTaskWordsFollowups());
+  // Allow or Deny on a tool card, and a dismissal: news for the Assistant's next turn.
+  stops.push(startCardAnswerNotes(assistantCards, mainSessionId));
   try {
     const pruned = pruneOldCardRows(assistantClock.now() - CARD_RETENTION_MS);
     if (pruned > 0) log.info(`${pruned} card(s) older than 90 days and no longer waiting removed`);

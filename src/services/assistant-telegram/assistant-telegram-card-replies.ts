@@ -23,6 +23,7 @@ import type { CardActor, SpokenWords } from "../assistant-cards/forward-verbatim
 import { decideManagerRules } from "../assistant-managers/manager-rules.service.ts";
 import type { OrgRuleScope } from "../../shared/org-rules.ts";
 import { escapeTelegramHtml } from "../notification-format.ts";
+import { escapeHiddenCharacters } from "../../shared/reveal-hidden-characters.ts";
 import type { InlineKeyboardMarkup } from "../telegram/telegram-types.ts";
 import type { BridgeAction, ManagerCardPress } from "./assistant-telegram-actions.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
@@ -177,7 +178,7 @@ export class AssistantTelegramCardReplies {
       // A forward that failed opened the card again, with a note that sends it out once more with
       // fresh buttons; these codes are spent with the card's old copy either way.
       if (result.ok || result.status !== 502) this.deps.codes.dropGroup(group);
-      if (result.ok) return result.to === "manager" ? `Sent to the ${result.projectName ?? "project"} manager.` : "Sent.";
+      if (result.ok) return pressedToast(result.card, result.to === "manager" ? `Sent to the ${result.projectName ?? "project"} manager.` : "Sent.");
       return (result.question ?? result.error).slice(0, 180);
     }
     this.deps.codes.dropGroup(group);
@@ -211,6 +212,23 @@ export class AssistantTelegramCardReplies {
       return ((e as Error).message || "Could not decide the change.").slice(0, 180);
     }
   }
+}
+
+/** Telegram cuts a button's toast at 200 characters. */
+const TOAST_MAX = 200;
+
+/**
+ * The toast a pressed OK or choice shows at once: what was pressed, then where it went, so a
+ * mis-tap is caught before the card's message is rewritten. Plain text (a toast takes no HTML).
+ */
+export function pressedToast(card: AssistantCard, sent: string): string {
+  const choice = card.answer?.choice;
+  const label = choice ? escapeHiddenCharacters(choice.label.replace(/\s+/g, " ").trim()) : "";
+  const what = Array.from(choice ? `You chose "${label}".` : card.answer?.ok ? "You gave your OK." : "");
+  const room = TOAST_MAX - Array.from(sent).length - 1;
+  // A cut label keeps its closing quote: `…".` is three characters. Counted in whole characters.
+  const head = what.length > room ? `${what.slice(0, Math.max(0, room - 3)).join("")}…".` : what.join("");
+  return Array.from(head ? `${head} ${sent}` : sent).slice(0, TOAST_MAX).join("");
 }
 
 /**

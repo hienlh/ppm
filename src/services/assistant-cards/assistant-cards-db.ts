@@ -322,6 +322,29 @@ export function listOpenCardsForTasks(taskIds: readonly string[]): CardRow[] {
     .all(...taskIds) as Raw[]).map(toRow);
 }
 
+/** Cards in any state whose id starts with `prefix` (hex digits and dashes only), newest first. */
+export function listCardsWithIdPrefix(prefix: string, limit: number): CardRow[] {
+  if (!/^[0-9a-f-]+$/.test(prefix)) return [];
+  return (getDb().query(`SELECT ${COLUMNS} FROM assistant_cards WHERE id LIKE ? ORDER BY created_at DESC LIMIT ?`)
+    .all(`${prefix}%`, limit) as Raw[]).map(toRow);
+}
+
+/**
+ * Cards the user answered or dismissed themselves, the latest answer first. `resolved` is in: Allow
+ * or Deny pressed on Telegram ends a tool card that way.
+ */
+export function listUserAnsweredCardRows(limit: number): CardRow[] {
+  return (getDb().query(`SELECT ${COLUMNS} FROM assistant_cards
+    WHERE status IN ('answered', 'dismissed', 'resolved') AND json_extract(answer_json, '$.by') = 'user'
+    ORDER BY json_extract(answer_json, '$.at') DESC, rowid DESC LIMIT ?`).all(limit) as Raw[]).map(toRow);
+}
+
+/** Cards one chat filed after `after` (ms), oldest first: what it did once a card was answered. */
+export function listSessionCardsAfter(sessionId: string, after: number, limit: number): CardRow[] {
+  return (getDb().query(`SELECT ${COLUMNS} FROM assistant_cards WHERE session_id = ? AND created_at > ? ORDER BY created_at LIMIT ?`)
+    .all(sessionId, after, limit) as Raw[]).map(toRow);
+}
+
 /** Open cards whose id starts with `prefix` (hex digits and dashes only; checked by the caller). */
 export function listOpenCardsWithIdPrefix(prefix: string): CardRow[] {
   if (!/^[0-9a-f-]+$/.test(prefix)) return [];

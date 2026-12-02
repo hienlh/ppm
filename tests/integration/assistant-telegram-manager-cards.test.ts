@@ -191,7 +191,9 @@ describe("OK on a card", () => {
     const card = assistantCards.get(cardId)!;
     expect(sent.content).toBe("OK");
     expect(sent.userWords).toMatchObject({ cardId, channel: "telegram", ok: true, draftSha256: card.payload.draft!.sha256 });
-    await until(() => fake.sent(PHONE).find((m) => m.message_id === shown.message_id)?.text.includes("OK given on Telegram"));
+    // The card's message says at once what the press did, so a mis-tap shows.
+    await until(() => fake.sent(PHONE).find((m) => m.message_id === shown.message_id)?.text.includes("✅ You gave your OK: send this draft to #culi-devs → @Top"));
+    expect(fake.sent(PHONE).find((m) => m.message_id === shown.message_id)!.text).toMatch(/on Telegram · \d\d:\d\d/);
     expect(fake.buttons(PHONE, shown.message_id).flat().some((b) => b.text === "OK, send")).toBe(false);
 
     const again = await app.request(`/api/assistant/cards/${cardId}/ok`, {

@@ -282,7 +282,7 @@ try {
   const answersBefore = (await tg.answers()).length;
   const pressed = await tg.pressLabel(OWNER, shipCopy, "2. Test on staging first");
   const toast = await tg.answerAfter(answersBefore);
-  assert.match(JSON.stringify(toast), /Sent to the Nxsys manager/);
+  assert.match(JSON.stringify(toast), /You chose \\"Test on staging first\\"\. Sent to the Nxsys manager/);
   const got = await until("the manager got the choice", async () =>
     (await k.turnsIn(manager)).find((t) => t.blocks.userWords?.choice?.id === "staging-first"), 30000);
   assert.equal(got.blocks.content, "I choose: Test on staging first");
@@ -295,7 +295,9 @@ try {
   const answered = (await k.cards()).find((c) => c.id === ship.id);
   assert.equal(answered.answer.note, 'Chose "Test on staging first" on Telegram');
   const ended = await tg.waitFor(OWNER, "the card lost its buttons", (m) => m.message_id === shipCopy.message_id && !labelsOf(m).some((l) => /^\d\. /.test(l)));
-  assert.ok(ended.text.includes('Chose "Test on staging first" on Telegram'), "the copy says which choice");
+  assert.ok(ended.text.includes("✅ You chose: 2. Test on staging first"), "the copy says which choice");
+  assert.ok(ended.text.includes("✅ 2. Test on staging first"), "the list marks the choice pressed");
+  assert.match(ended.text, /on Telegram · \d\d:\d\d/);
   // The same button again (a second press, or a copy on another phone): no longer valid.
   const again = (await tg.answers()).length;
   await tg.press(OWNER, shipCopy.message_id, pressed, { stale: true });

@@ -26,6 +26,7 @@ import type { DeliverUserWordsInput, DeliverUserWordsResult } from "../../server
 import type { FollowupHandle, FollowupOrigin } from "./card-reply-followup-tracker.ts";
 import { writeReplyImages, type ReplyImage, type ValidReplyImage } from "./card-reply-images.ts";
 import { encodeVoicePart } from "../../shared/voice-message.ts";
+import type { CardAnswerNote, NotedCardAnswer } from "./card-answer-notes.ts";
 import { unlinkSync } from "node:fs";
 
 export interface ForwardTarget {
@@ -79,7 +80,8 @@ export interface ForwardEnv {
   /** The user wrote to this chat: its pair counts start again. */
   userWrote(sessionId: string): void;
   mainSession(): string | null;
-  note(assistantSessionId: string, line: string): void;
+  /** What the user just answered, for the main Assistant session's next turn (`card-answer-notes.ts`). */
+  note(assistantSessionId: string, note: CardAnswerNote): void;
   trace(sessionId: string, providerId: string, payload: Record<string, unknown>): void;
   /** Starts following the turn that will answer words sent under `clientMessageId`. */
   expectFollowup?(input: { cardId: string; clientMessageId: string; origin: FollowupOrigin; sessionId: string; reply?: string }): FollowupHandle;
@@ -115,7 +117,6 @@ const KIND_NAMES: Record<AssistantCard["kind"], string> = {
 };
 
 export const kindName = (card: Pick<AssistantCard, "kind">): string => KIND_NAMES[card.kind];
-const where = (channel: CardActor["channel"]): string => (channel === "telegram" ? "on Telegram" : "in PPM");
 
 /**
  * The card's own block for words forwarded on it, or null: only a card PPM raised itself, which no
@@ -202,9 +203,15 @@ export async function forwardUserWords(card: AssistantCard, text: string, how: F
   });
   const main = env.mainSession();
   if (main) {
-    const what = how.ok ? "gave their OK on" : how.choice ? `picked the choice with id "${how.choice.id}" on` : how.voice ? "answered by voice message" : "answered";
-    env.note(main, `The user ${what} the ${kindName(card)} card ${card.id} for ${target.projectName} ${where(actor.channel)}; `
-      + `PPM forwarded it word for word to ${card.payload.chat ? "the chat it came from" : "that project's manager chat"}.`);
+    const answer: NotedCardAnswer = how.ok
+      ? { type: "ok", ...(how.draftSha256 ? { draftTo: how.draftTo ?? card.payload.draft?.to ?? "" } : {}) }
+      : how.choice
+        ? { type: "choice", id: how.choice.id, label: how.choice.label }
+        : { type: "reply", text, ...(how.voice ? { voice: true } : {}), ...(written.length ? { images: written.length } : {}) };
+    env.note(main, {
+      kind: "card", cardId: card.id, at: env.now(), channel: actor.channel, answer,
+      projectName: target.projectName, to: card.payload.chat ? "chat" : "manager",
+    });
   }
   return {
     ok: true, to: "manager", projectName: target.projectName, sessionId: delivered.sessionId,
@@ -278,8 +285,10 @@ export async function forwardUserWordsAboutTask(input: TaskWordsInput, env: Forw
   });
   const main = env.mainSession();
   if (main) {
-    env.note(main, `The user ${input.voice ? "sent a voice message" : "wrote"} about task ${taskRef.ref} (${taskRef.taskId}) ${where(actor.channel)}; `
-      + `PPM forwarded it word for word to ${input.chatKind === "manager" ? `the ${target.projectName} manager chat` : `the chat working on it in ${target.projectName}`}.`);
+    env.note(main, {
+      kind: "task", at: env.now(), channel: actor.channel, taskRef: taskRef.ref, taskId: taskRef.taskId,
+      projectName: target.projectName, voice: !!input.voice, to: input.chatKind === "manager" ? "manager" : "child",
+    });
   }
   return { ok: true, sessionId: delivered.sessionId, delivered: delivered.delivered };
 }
