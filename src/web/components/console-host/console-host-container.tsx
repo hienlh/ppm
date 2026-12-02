@@ -20,6 +20,7 @@ import type { PathChoiceReason } from "./console-host-path-choice";
 import { ConsoleHostRelayView } from "./console-host-relay-view";
 import { ConsoleHostBar } from "./console-host-bar";
 import { parseFrameFileMessage, sendFilesToMachine } from "./console-host-file-actions";
+import { useConsoleHostFrameMark } from "./console-host-frame-presence";
 
 const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
   "relay-off":
@@ -38,6 +39,8 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
   const showFrame = choice?.path === "direct";
   const origin = state.status?.directOrigin;
   const [filesOpen, setFilesOpen] = useState(false);
+  // Nothing of PPM's may paint over the frame while it is on screen.
+  useConsoleHostFrameMark(showFrame);
 
   // Files the framed page hands up (dropped, picked, or "fetch copied files"): PPM moves them
   // with the user's rights. Only from the frame PPM made, at the service's origin.

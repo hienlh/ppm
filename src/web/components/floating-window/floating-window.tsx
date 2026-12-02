@@ -28,7 +28,7 @@ import { useWindowStore, type WindowRuntimeState } from "./window-store";
 import { useWindowDrag } from "./use-window-drag";
 import { useWindowKeyboard } from "./use-window-keyboard";
 import { useWindowResize } from "./use-window-resize";
-import { WindowResizeHandles } from "./window-resize-handles";
+import { OUTSIDE_GRAB_KINDS, WindowResizeHandles } from "./window-resize-handles";
 
 export interface FloatingWindowProps {
   win: WindowRuntimeState;
@@ -171,6 +171,7 @@ export function FloatingWindow({
       aria-label={title}
       // The window in front; windows stay in open order in the DOM, so this is how to find it.
       data-front={focused ? "" : undefined}
+      data-window-kind={win.kind}
       style={{ zIndex: windowZIndex(win.rank) }}
       className={cn(
         "@container/window absolute left-0 top-0 flex flex-col pointer-events-auto",
@@ -220,6 +221,7 @@ export function FloatingWindow({
         <WindowResizeHandles
           bind={(handle) => bindResize(handle) as Record<string, unknown>}
           onExpand={expandEdge}
+          outside={OUTSIDE_GRAB_KINDS.has(win.kind)}
         />
       )}
 

@@ -89,6 +89,24 @@ describe("relay address", () => {
   });
 });
 
+describe("the page's mark while a frame is on screen", () => {
+  it("is set while any box shows the frame, and cleared when the last one stops", async () => {
+    const { useConsoleHostFrameMark, CONSOLE_HOST_FRAME_ATTR } = await import("../../../src/web/components/console-host/console-host-frame-presence");
+    function Shown({ on }: { on: boolean }) { useConsoleHostFrameMark(on); return null; }
+    const marked = () => document.documentElement.hasAttribute(CONSOLE_HOST_FRAME_ATTR);
+    const hidden = await mount(<Shown on={false} />);
+    expect(marked()).toBe(false);
+    const a = await mount(<Shown on />);
+    const b = await mount(<Shown on />);
+    expect(marked()).toBe(true);
+    await a.unmount();
+    expect(marked()).toBe(true);
+    await b.unmount();
+    expect(marked()).toBe(false);
+    await hidden.unmount();
+  });
+});
+
 describe("Remote Desktop box", () => {
   it("no service installed: the old viewer, counted as a fallback", async () => {
     statusBody = { supported: true, service: "absent", paths: PATHS };
