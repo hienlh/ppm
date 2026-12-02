@@ -9,6 +9,11 @@
 //! counts attempts and gives up its own way; one the user stopped closes the news without a retry.
 //! Everything outside is injected (`WakeDeps`): the chat engine's `ChatControl`, the lifecycle bus, the clock, quiet
 //! hours, the turn log, so the unit tests below run it with a fake clock and fake control.
+//!
+//! Lock order (the same for the whole crate, see `chat::socket`): a chat's `state`, then its `preview` or `cards`, then this
+//! queue's state, then the chats map. A chat holding its state may ask `reporting`, so while this queue holds its state it
+//! calls nothing outside it: no source, no `canon` (which reads the chats), no control, no quiet-hours read. Look those up
+//! before taking the state or after dropping it. Only the clock and the turn log (a settings row) are read under it.
 use super::telegram::ports::{ChatControl, Lifecycle, Outcome, WakeError, WakeSend};
 use serde_json::Value;
 use std::{
@@ -111,6 +116,9 @@ struct End {
 }
 
 struct Turn {
+    /// Which dispatch this is, so `pump` finds its own turn again after the send even if a migration moved it to another
+    /// key meanwhile, and never takes a turn some other dispatch put under the same key for its own.
+    dispatch: u64,
     batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)>,
     started_at: i64,
     sent: bool,
@@ -125,6 +133,7 @@ struct State {
     retry_at: HashMap<String, i64>,
     handles: Vec<tokio::task::JoinHandle<()>>,
     running: bool,
+    next_dispatch: u64,
 }
 
 struct Inner {
@@ -266,14 +275,23 @@ impl WakeQueue {
     pub async fn pump(&self, session_id: &str) {
         let d = &self.0.deps;
         let id = (d.canon)(session_id);
-        let (batch, now) = {
-            let mut st = self.0.st.lock().unwrap();
+        let sources = {
+            let st = self.0.st.lock().unwrap();
             if !st.running || st.turns.contains_key(&id) {
                 return;
             }
-            let mut batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)> =
-                st.sources.iter().map(|s| (s.clone(), s.pending(&id))).filter(|(_, i)| !i.is_empty()).collect();
-            if batch.is_empty() {
+            st.sources.clone()
+        };
+        // Sources and quiet hours are asked with the queue's state released (see the lock order at the top).
+        let mut batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)> =
+            sources.iter().map(|s| (s.clone(), s.pending(&id))).filter(|(_, i)| !i.is_empty()).collect();
+        if batch.is_empty() {
+            return;
+        }
+        let quiet = (d.quiet)().unwrap_or(true);
+        let (batch, now) = {
+            let mut st = self.0.st.lock().unwrap();
+            if !st.running || st.turns.contains_key(&id) {
                 return;
             }
             let now = (d.now)();
@@ -299,7 +317,7 @@ impl WakeQueue {
                 }
             }
             let urgent = batch.iter().any(|(_, i)| i.iter().any(|x| x.urgent));
-            if !urgent && (d.quiet)().unwrap_or(true) {
+            if !urgent && quiet {
                 return;
             }
             (batch, now)
@@ -325,42 +343,52 @@ impl WakeQueue {
             NEWS_OPENER
         };
         let provider_id = (d.provider)(&id).or(live.and_then(|l| l.provider_id)).unwrap_or_else(|| "claude".into());
-        {
+        let dispatch = {
             let mut st = self.0.st.lock().unwrap();
             if st.turns.contains_key(&id) {
                 return;
             }
-            st.turns.insert(id.clone(), Turn { batch: batch.clone(), started_at: now, sent: false, early_end: None });
-        }
-        let result = d.control.send_wake(WakeSend { session_id: id.clone(), opener, provider_id, watch_events, wake_news }).await;
+            st.next_dispatch += 1;
+            let dispatch = st.next_dispatch;
+            st.turns.insert(id.clone(), Turn { dispatch, batch: batch.clone(), started_at: now, sent: false, early_end: None });
+            dispatch
+        };
+        // The renamed id is looked up before the queue's state is taken again: `canon` reads the chats.
+        let result = d
+            .control
+            .send_wake(WakeSend { session_id: id.clone(), opener, provider_id, watch_events, wake_news })
+            .await
+            .map(|current| (d.canon)(&current));
         let mut st = self.0.st.lock().unwrap();
-        if !st.turns.contains_key(&id) {
+        // This dispatch's turn, wherever it is now: a `Migrated` during the send or the `canon` above moved it to the new id.
+        let Some(key) = st.turns.iter().find(|(_, t)| t.dispatch == dispatch).map(|(k, _)| k.clone()) else {
             return; // stopped meanwhile
-        }
+        };
         match result {
             Err(WakeError::Busy) => {
                 // The turn or card in the way ends with an event that brings this back.
-                st.turns.remove(&id);
+                st.turns.remove(&key);
             }
             Err(WakeError::Other(e)) => {
-                st.turns.remove(&id);
+                st.turns.remove(&key);
                 drop(st);
-                self.record_failure(&id, &batch, &format!("the wake turn could not start: {e}"));
+                self.record_failure(&key, &batch, &format!("the wake turn could not start: {e}"));
             }
             Ok(current) => {
-                let current = (d.canon)(&current);
-                let mut turn = st.turns.remove(&id).unwrap();
+                let mut turn = st.turns.remove(&key).unwrap();
                 turn.sent = true;
-                st.times.as_mut().unwrap().entry(id.clone()).or_default().push(now);
+                // A migration seen while the lock was released is newer than what the send answered.
+                let target = if key != id { key.clone() } else { current };
+                if target != key {
+                    Self::move_keys(&mut st, &key, &target);
+                }
+                st.times.as_mut().unwrap().entry(target.clone()).or_default().push(now);
                 self.save_times(&mut st);
                 let early = turn.early_end.take();
-                st.turns.insert(current.clone(), turn);
-                if current != id {
-                    Self::move_keys(&mut st, &id, &current);
-                }
+                st.turns.insert(target.clone(), turn);
                 if let Some(end) = early {
                     drop(st);
-                    self.finish(&current, end);
+                    self.finish(&target, end);
                 }
             }
         }
@@ -615,6 +643,117 @@ pub mod tests {
         r.source.items.lock().unwrap().push(FakeSource::item("w2", true, false));
         r.queue.pump("a1").await;
         assert_eq!(r.control.sent.lock().unwrap()[0].2, 2, "the held news goes with the urgent one");
+    }
+
+    /// A chat holding its state asks `reporting` (lock order at the top of the file), so `pump` calls nothing while it holds
+    /// the queue's state: not a source, not quiet hours, not `canon` (which reads the chats), including the `canon` of a start
+    /// the provider renamed. Each of them notes whether the queue's state is held at the moment it is called.
+    #[tokio::test]
+    async fn pump_calls_out_only_with_the_queue_state_released() {
+        type Note = Arc<dyn Fn(&'static str) + Send + Sync>;
+        let cell: Arc<std::sync::OnceLock<WeakWakeQueue>> = Default::default();
+        let held: Arc<Mutex<Vec<&'static str>>> = Default::default();
+        let note: Note = {
+            let (cell, held) = (cell.clone(), held.clone());
+            Arc::new(move |who| {
+                let queue = cell.get().and_then(WeakWakeQueue::upgrade).expect("the queue is set");
+                if queue.0.st.try_lock().is_err() {
+                    held.lock().unwrap().push(who);
+                }
+            })
+        };
+        struct Asks(Note);
+        impl WakeSource for Asks {
+            fn name(&self) -> &'static str {
+                "asks"
+            }
+            fn sessions(&self) -> Vec<String> {
+                vec![]
+            }
+            fn pending(&self, _: &str) -> Vec<WakeItem> {
+                (self.0)("pending");
+                vec![FakeSource::item("w1", false, false)]
+            }
+            fn delivered(&self, _: &str, _: &[WakeItem], _: &str) {}
+            fn failed(&self, _: &str, _: &[WakeItem], _: &str) -> bool {
+                false
+            }
+            fn ended(&self, _: &str, _: &[WakeItem], _: &str) {}
+        }
+        let control = Arc::new(FakeControl::default());
+        *control.next.lock().unwrap() = Some(Ok("a2".into()));
+        let mut deps = WakeDeps::new(control.clone(), Arc::new(|| 1_000_000));
+        let n = note.clone();
+        deps.canon = Arc::new(move |id| {
+            n("canon");
+            id.to_owned()
+        });
+        let n = note.clone();
+        deps.quiet = Arc::new(move || {
+            n("quiet");
+            Ok(false)
+        });
+        let queue = WakeQueue::new(deps);
+        let _ = cell.set(queue.downgrade());
+        queue.add_source(Arc::new(Asks(note)));
+        let (_tx, rx) = broadcast::channel(8);
+        queue.start(rx);
+        queue.pump("a1").await;
+        assert_eq!(control.sent.lock().unwrap().len(), 1, "the turn started");
+        assert!(queue.reporting("a2") && !queue.reporting("a1"), "the turn is kept under the id the provider gave it");
+        assert!(held.lock().unwrap().is_empty(), "called under the queue's state: {:?}", held.lock().unwrap());
+    }
+
+    /// The post-send `canon` runs with the queue's state released, so a `Migrated` can move the unsent turn meanwhile. `pump`
+    /// must find its own dispatch at the new key and mark it sent there: not take it for stopped, which left an unsent turn
+    /// at the new id that nothing ever ended (`reporting` false, `tick` expiring only sent turns, every later pump refused).
+    #[tokio::test]
+    async fn a_migration_during_the_post_send_canon_keeps_the_turn_it_moved() {
+        use std::sync::mpsc;
+        let control = Arc::new(FakeControl::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (reached_tx, reached) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let (reached_tx, release_rx) = (Mutex::new(reached_tx), Mutex::new(release_rx));
+        let mut deps = WakeDeps::new(control.clone(), Arc::new(|| 1_000_000));
+        let c = calls.clone();
+        deps.canon = Arc::new(move |id| {
+            // The second call is `pump`'s own after the send answered "a1": it waits there until the test lets it go.
+            if c.fetch_add(1, Ordering::SeqCst) == 1 {
+                reached_tx.lock().unwrap().send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+            if id == "a1" && c.load(Ordering::SeqCst) > 1 { "a2".into() } else { id.to_owned() }
+        });
+        let queue = WakeQueue::new(deps);
+        let source = Arc::new(FakeSource::default());
+        queue.add_source(source.clone());
+        let (_tx, rx) = broadcast::channel(8);
+        queue.start(rx);
+        source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        let q = queue.clone();
+        let pumping = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(q.pump("a1"));
+        });
+        reached.recv_timeout(Duration::from_secs(10)).expect("pump reached its post-send canon");
+        queue.on_event(Lifecycle::Migrated { old_session_id: "a1".into(), new_session_id: "a2".into() });
+        release.send(()).unwrap();
+        pumping.join().unwrap();
+        assert_eq!(control.sent.lock().unwrap().len(), 1, "the turn started");
+        assert!(queue.reporting("a2"), "the moved turn is the one that was sent");
+        assert_eq!(queue.carried_items("a2", "fake").len(), 1);
+        let ended = |id: &str| Lifecycle::TurnEnded {
+            session_id: id.into(), outcome: Outcome::Done, final_text: Some("Noted.".into()), error: None, cancelled_by: None,
+            turn_still_running: false, origin: Some("watch".into()), stop: None,
+        };
+        queue.on_event(ended("a2"));
+        settle().await;
+        assert_eq!(*source.delivered.lock().unwrap(), [("a2".to_owned(), "Noted.".to_owned())], "its answer delivers the news");
+        assert!(!queue.reporting("a2"), "and ends it");
+        source.items.lock().unwrap().push(FakeSource::item("w2", false, false));
+        queue.pump("a2").await;
+        assert_eq!(control.sent.lock().unwrap().len(), 2, "the next news starts a turn: nothing is left in the way");
+        assert!(queue.reporting("a2"));
     }
 
     #[tokio::test]

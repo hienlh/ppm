@@ -713,7 +713,9 @@ async fn run_approval_shown_inner(
     .await
 }
 
-fn done_suppressed(session_id: &str) -> bool {
+/// Whether the chat's own "Chat completed" is held back now. It reads the wake queue and the chats, so a caller holding a
+/// chat's `state` samples it before taking that lock (`chat::socket`'s lock order) and passes it to `on_chat_done_sampled`.
+pub(crate) fn done_suppressed(session_id: &str) -> bool {
     crate::assistant::telegram::bridge::suppresses_notification(session_id, "done")
         || crate::assistant::startup::suppresses_done_notification(session_id)
 }
@@ -731,10 +733,26 @@ pub fn on_chat_done(
     is_extension: bool,
     notify_on_done: bool,
 ) {
-    let ticket = s.unread_order.reserve();
     // Evaluate suppressors synchronously before `Lifecycle::TurnEnded` clears active wake/mirror state
     // (matching TS `ws/chat.ts:2212`).
     let suppressed = done_suppressed(&session_id);
+    on_chat_done_sampled(s, project, session_id, provider_id, final_text, turn_stop, is_extension, notify_on_done, suppressed);
+}
+
+/// `on_chat_done` with the suppressors already sampled (`done_suppressed`), for a caller that holds a chat's `state`.
+#[allow(clippy::too_many_arguments)]
+pub fn on_chat_done_sampled(
+    s: Server,
+    project: String,
+    session_id: String,
+    provider_id: String,
+    final_text: Option<String>,
+    turn_stop: Option<Value>,
+    is_extension: bool,
+    notify_on_done: bool,
+    suppressed: bool,
+) {
+    let ticket = s.unread_order.reserve();
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
         return;
     };
