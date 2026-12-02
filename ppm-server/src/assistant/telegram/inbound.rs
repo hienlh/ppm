@@ -344,7 +344,7 @@ impl Inbound {
                 not_the_users: false,
                 has_photo: false,
             },
-        ) {
+        ).await {
             if !voice.path.is_empty() {
                 let _ = std::fs::remove_file(&voice.path);
             }
