@@ -364,7 +364,7 @@ async fn post_relay_uninstall(State(s): State<Server>, headers: HeaderMap) -> Re
 pub async fn ws_upgrade(
     State(s): State<Server>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: WebSocketUpgrade,
+    ws: api::MaybeUpgrade,
 ) -> Response {
     let auth_enabled = match load_auth_enabled(&s).await {
         Ok(v) => v,
@@ -383,6 +383,7 @@ pub async fn ws_upgrade(
         )
             .into_response();
     }
+    let ws = match api::upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
 
     ws.on_upgrade(move |mut socket| async move {
         s.remote_desktop.hub.on_socket_open();

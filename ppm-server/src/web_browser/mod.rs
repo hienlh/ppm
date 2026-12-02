@@ -481,7 +481,7 @@ pub async fn ws_upgrade(
     State(s): State<Server>,
     headers: HeaderMap,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: WebSocketUpgrade,
+    ws: api::MaybeUpgrade,
 ) -> Response {
     let ctx = match load_access_context(&s).await {
         Ok(c) => c,
@@ -503,6 +503,7 @@ pub async fn ws_upgrade(
     }
     let is_public = settings::is_public_tunnel_request(&headers, host, &ctx.public_hosts);
     let initial_settings = ctx.settings;
+    let ws = match api::upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
     ws.on_upgrade(move |mut socket| async move {
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<host::OutboundControl>();
         let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(host::MAX_QUEUED_FRAMES);

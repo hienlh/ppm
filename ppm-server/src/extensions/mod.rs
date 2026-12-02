@@ -95,11 +95,12 @@ pub(crate) async fn ready(s: &Server) -> io::Result<host::Host> {
 pub async fn upgrade(
     State(s): State<Server>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: WebSocketUpgrade,
+    ws: api::MaybeUpgrade,
 ) -> Response {
     if !api::ws_authorized(&s, raw.as_deref()).await {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
+    let ws = match api::upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
     ws.on_upgrade(move |socket| serve(s, socket))
 }
 

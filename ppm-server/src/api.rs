@@ -369,16 +369,26 @@ pub fn ws_token_ok(s: &Server, query: Option<&str>, auth_enabled: bool) -> bool 
     !auth_enabled || s.token.is(first_token(query).as_deref())
 }
 
+/// A socket path asked without a real upgrade. Taking `Result<WebSocketUpgrade, _>` keeps axum's own
+/// 400 ("Connection header did not include 'upgrade'") from running ahead of the handler's checks.
+pub type MaybeUpgrade = Result<axum::extract::WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>;
+
+/// The reference's `upgradeFailed`: a plain 400 once the handler's own refusals have had their say.
+pub fn upgrade_of(ws: MaybeUpgrade) -> Result<axum::extract::WebSocketUpgrade, Response> {
+    ws.map_err(|_| (StatusCode::BAD_REQUEST, "WebSocket upgrade failed").into_response())
+}
+
 pub async fn socket(
     State(s): State<Server>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: axum::extract::WebSocketUpgrade,
+    ws: MaybeUpgrade,
 ) -> Response {
     use axum::extract::ws::Message;
 
     if !ws_authorized(&s, raw.as_deref()).await {
         return Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
+    let ws = match upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
     ws.on_upgrade(move|mut ws|async move{
         let mut events=s.events.subscribe();
         let mut watch:Option<(String,std::sync::Arc<crate::files::watch::Subscription>)>=None;

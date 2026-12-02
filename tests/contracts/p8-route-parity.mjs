@@ -123,6 +123,10 @@ for (const [label, build] of [["good then wrong", (tk) => "/ws/nope?token=" + tk
 await httpCase("DELETE /files/delete unknown project, 3 MiB body", "DELETE", "/api/project/no-such-project/files/delete", { body: { type: "application/json", text: "x".repeat(3 * 1024 * 1024) } });
 await same("GET /ws/health without upgrade is not refused as unauthorized", async (who) => { const r = await http(who, "GET", "/ws/health", { auth: false }); return { status: r.status, text: r.text.slice(0, 40) }; });
 
+// A socket path asked with a valid token and no upgrade: the handler's own refusals first, then the reference's "WebSocket upgrade failed".
+for (const path of ["/ws/global", "/ws/extensions", "/ws/project/" + PROJECT + "/terminal/1", "/ws/project/" + PROJECT + "/lsp", "/ws/project/" + PROJECT + "/group/1", "/ws/remote-desktop", "/ws/web-browser", "/ws/android"])
+  await same("GET " + path + " with a token and no upgrade", async (who) => { const r = await http(who, "GET", path + "?token=" + encodeURIComponent(tokens[who]), { auth: false }); return { status: r.status, ct: r.ct, text: r.text }; });
+
 // The same rule at the real upgrade, not only at the guard: the handler must read the first token too.
 for (const [label, base] of [["terminal", "/ws/project/no-such-project/terminal/9371"], ["lsp", "/ws/project/no-such-project/lsp"], ["group", "/ws/project/no-such-project/group/9371"], ["extensions", "/ws/extensions"]])
   for (const [order, build] of [["good then wrong", (tk) => base + "?token=" + tk + "&token=wrong"], ["wrong then good", (tk) => base + "?token=wrong&token=" + tk], ["no token", () => base], ["good only", (tk) => base + "?token=" + tk]])
