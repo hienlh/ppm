@@ -79,6 +79,7 @@ pub(crate) mod telegram;
 pub mod digest;
 pub mod startup;
 pub mod restart_news;
+pub mod restart_scan;
 pub mod wake;
 pub mod watch;
 use crate::{

@@ -39,6 +39,29 @@ fn is_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
 }
 
+/// The tables that map a chat's row id to the id its provider gave it later (Codex thread, Antigravity ACP session,
+/// Cursor CLI session): the Rust form of the reference's `migrated_to`, the provider's id being the one the chat goes by.
+pub(crate) const PROVIDER_ID_MAPS: [(&str, &str); 3] = [("codex_sessions", "thread_id"), ("antigravity_sessions", "acp_id"), ("cursor_sessions", "cli_id")];
+
+/// SQL for every id the chat `?1` went by: `?1` itself and the row whose provider id it is (`sessionIdAliases`).
+pub(crate) const ALIASES_OF_P1: &str = "(?1,(SELECT id FROM codex_sessions WHERE thread_id=?1),(SELECT id FROM antigravity_sessions WHERE acp_id=?1),(SELECT id FROM cursor_sessions WHERE cli_id=?1))";
+
+/// The id a chat goes by now (`resolveMigratedSession`): the id its provider gave it, else the id given.
+pub(crate) fn live_id(c: &Connection, id: &str) -> String {
+    for (table, column) in PROVIDER_ID_MAPS {
+        let mapped = c.query_row(&format!("SELECT {column} FROM {table} WHERE id=?1 AND {column} IS NOT NULL"), [id], |r| r.get::<_, String>(0));
+        if let Ok(mapped) = mapped {
+            return mapped;
+        }
+    }
+    id.to_owned()
+}
+
+/// The row id behind a provider's id, when `id` is one.
+pub(crate) fn row_of_provider_id(c: &Connection, id: &str) -> Option<String> {
+    PROVIDER_ID_MAPS.iter().find_map(|(table, column)| c.query_row(&format!("SELECT id FROM {table} WHERE {column}=?1"), [id], |r| r.get(0)).ok())
+}
+
 /// The row id a session is known by here: its own, or the one whose Codex/Antigravity/Cursor provider id it names.
 fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, String)>> {
     if let Some(found) = c
@@ -345,12 +368,8 @@ pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, pr
     let row = row_id(c, id)?;
     let mut rows: Vec<String> = row.iter().map(|(r, _, _)| r.clone()).chain(std::iter::once(id.to_owned())).collect();
     if let Some((r, _, _)) = &row {
-        for sql in [
-            "SELECT thread_id FROM codex_sessions WHERE id=?1",
-            "SELECT acp_id FROM antigravity_sessions WHERE id=?1",
-            "SELECT cli_id FROM cursor_sessions WHERE id=?1",
-        ] {
-            if let Ok(Some(mapped)) = c.query_row(sql, [r], |x| x.get::<_, Option<String>>(0)).optional() {
+        for (table, column) in PROVIDER_ID_MAPS {
+            if let Ok(Some(mapped)) = c.query_row(&format!("SELECT {column} FROM {table} WHERE id=?1"), [r], |x| x.get::<_, Option<String>>(0)).optional() {
                 if let Some(m) = mapped {
                     if !rows.contains(&m) {
                         rows.push(m);

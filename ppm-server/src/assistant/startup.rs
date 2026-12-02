@@ -11,7 +11,8 @@ use super::{
     card_store,
     digest::{self, AskOut, Cancel, Deps as DigestDeps, Digest, DigestSettings, Manager, RowState},
     digest_cards, digest_sections, forward_blocks,
-    restart_news::{self, RowStore, Scan, Scans, SourceDeps},
+    restart_news::{self, RowStore, Scans, SourceDeps},
+    restart_scan,
     sessions,
     telegram::ports::{self, ChatControl, Lifecycle, Ports},
     wake::{TurnLog, WakeDeps, WakeItem, WakeQueue, WakeSource},
@@ -516,6 +517,26 @@ fn digest_deps(s: &Server, wake_queue: WakeQueue) -> DigestDeps {
     }
 }
 
+/// Both restart scans for `start` (`scanLive`): the chats cut off mid-turn, then the chats between turns whose
+/// background work stopped.
+fn scan_restart(s: &Server, start: &restart_news::ServerStart) -> Result<Scans, String> {
+    let db = open(s)?;
+    let trace = crate::session_trace::open(&s.home).map_err(|e| e.to_string())?;
+    let probe = restart_scan::TaskOutputProbe::new(restart_scan::claude_task_bases());
+    let deps = restart_scan::LiveDeps::new(&db, Box::new(|id| provider_of(s, id)), Some(probe));
+    let previous = start.previous.as_ref();
+    let (cut_off, background) = restart_scan::scan(&trace, &deps, previous.map_or(0, |p| p.started_at), start.run.started_at, previous.and_then(|p| p.stopped_at))
+        .map_err(|e| e.to_string())?;
+    eprintln!("[restart-news] {} chat(s) cut off, {} chat(s) with background work stopped", cut_off.chats.len() as u64 + cut_off.more, background.chats.len() as u64 + background.more);
+    Ok(Scans { cut_off, background })
+}
+
+/// Whether a listed chat still waits when the news goes out; a database that cannot be read leaves it listed.
+fn still_cut_off(s: &Server, chat: &Value) -> bool {
+    let (Ok(db), Ok(trace)) = (open(s), crate::session_trace::open(&s.home)) else { return true };
+    restart_scan::still_cut_off(&db, &trace, chat["sessionId"].as_str().unwrap_or(""), chat["restartAt"].as_i64().unwrap_or(0))
+}
+
 /// Everything started, so `stop` can end it in reverse order.
 pub struct Started {
     pub queue: WakeQueue,
@@ -562,19 +583,22 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     let start = restart_news::record_server_start(&log, now, std::process::id() as i64, VERSION, given.as_ref(), |previous| {
         restart_news::take_ordered_stop(&home, previous.pid, previous.started_at, now)
     });
-    // The cut-off scans need the session trace (none yet): the news names the restart, not the chats it cut off.
-    restart_news::queue_start(&start, &*news_row, &enabled, |_| Ok(Scans { cut_off: Scan::default(), background: Scan::default() }));
+    // The previous run's start bounds both scans: older unfinished work is not this restart's doing.
+    restart_news::queue_start(&start, &*news_row, &enabled, |st| scan_restart(&s, st));
 
     // Order of the reference: watch, restart news, wake queue, digest.
     watch.start(lifecycle.subscribe());
-    let (mn, cn, ms) = (s.clone(), s.clone(), s.clone());
+    let (mn, cn, ms, sc) = (s.clone(), s.clone(), s.clone(), s.clone());
     queue.add_source(restart_news::create_source(SourceDeps {
         store: news_row,
         main_session: Arc::new(move || main_session(&mn)),
         canonical: Arc::new(move |id| cn.chats.canonical_of(id)),
         managers: Arc::new(move || Ok(digest_managers(&ms).into_iter().map(|m| (m.project_name, m.session_id)).collect())),
-        still_cut_off: None,
-        task_output_probe: None,
+        still_cut_off: Some(Arc::new(move |c| still_cut_off(&sc, c))),
+        task_output_probe: Some(Arc::new(|| {
+            let probe = restart_scan::TaskOutputProbe::new(restart_scan::claude_task_bases());
+            Arc::new(move |session: &str, task: &str, since: i64| probe.written_since(session, task, since)) as restart_news::TaskOutputProbe
+        })),
         now: Arc::new(now_ms),
         enabled: Some(Arc::new(enabled)),
     }));

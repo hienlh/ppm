@@ -1,0 +1,731 @@
+{
+ "cases": [
+  {
+   "name": "mid-turn chats, ended turns and the chats left out",
+   "cutOff": {
+    "chats": [
+     {
+      "sessionId": "thread-9",
+      "providerId": "codex",
+      "projectName": "shop",
+      "title": "Codex thread",
+      "prompt": "Codex thread",
+      "activity": "running tool shell",
+      "lastAt": 1799999101000,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-queued",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "First",
+      "prompt": "Second, queued",
+      "activity": "running tool Read",
+      "lastAt": 1799998204000,
+      "parentSessionId": "a-tool",
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-approval",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Write it",
+      "prompt": "Write it",
+      "activity": "just answered an approval",
+      "lastAt": 1799998203000,
+      "pendingApproval": "Write",
+      "openCards": 2,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-resolved",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Go",
+      "prompt": "Go",
+      "activity": "writing its answer",
+      "lastAt": 1799998203000,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-tool",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Fix the build with token [REDACTED]",
+      "prompt": "Fix the build with token [REDACTED]",
+      "activity": "running tool Bash",
+      "lastAt": 1799998202000,
+      "manager": true,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-continued",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Run it",
+      "activity": "writing its answer",
+      "lastAt": 1799998202000,
+      "continued": true,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-error-mid",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Try",
+      "prompt": "Try",
+      "activity": "writing its answer",
+      "lastAt": 1799998202000,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-browser",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "b",
+      "prompt": "b",
+      "activity": "writing its answer",
+      "lastAt": 1799998201000,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-many-lines",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…",
+      "prompt": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…",
+      "activity": "starting the turn",
+      "lastAt": 1799998201000,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-renamed",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Renamed chat",
+      "prompt": "Typed prompt",
+      "activity": "between steps",
+      "lastAt": 1799998201000,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-untitled",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session a-untitl",
+      "activity": "writing its answer",
+      "lastAt": 1799998201000,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "a-just-opened",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Only asked",
+      "prompt": "Only asked",
+      "activity": "starting the turn",
+      "lastAt": 1799998200000,
+      "restartAt": 1800000000000
+     }
+    ],
+    "more": 0
+   },
+   "background": {
+    "chats": [],
+    "more": 0
+   }
+  },
+  {
+   "name": "more chats than the list holds",
+   "cutOff": {
+    "chats": [
+     {
+      "sessionId": "m-32",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 32",
+      "prompt": "chat 32",
+      "activity": "writing its answer",
+      "lastAt": 1799998201320,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-31",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 31",
+      "prompt": "chat 31",
+      "activity": "writing its answer",
+      "lastAt": 1799998201310,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-30",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 30",
+      "prompt": "chat 30",
+      "activity": "writing its answer",
+      "lastAt": 1799998201300,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-29",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 29",
+      "prompt": "chat 29",
+      "activity": "writing its answer",
+      "lastAt": 1799998201290,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-28",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 28",
+      "prompt": "chat 28",
+      "activity": "writing its answer",
+      "lastAt": 1799998201280,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-27",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 27",
+      "prompt": "chat 27",
+      "activity": "writing its answer",
+      "lastAt": 1799998201270,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-26",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 26",
+      "prompt": "chat 26",
+      "activity": "writing its answer",
+      "lastAt": 1799998201260,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-25",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 25",
+      "prompt": "chat 25",
+      "activity": "writing its answer",
+      "lastAt": 1799998201250,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-24",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 24",
+      "prompt": "chat 24",
+      "activity": "writing its answer",
+      "lastAt": 1799998201240,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-23",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 23",
+      "prompt": "chat 23",
+      "activity": "writing its answer",
+      "lastAt": 1799998201230,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-22",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 22",
+      "prompt": "chat 22",
+      "activity": "writing its answer",
+      "lastAt": 1799998201220,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-21",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 21",
+      "prompt": "chat 21",
+      "activity": "writing its answer",
+      "lastAt": 1799998201210,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-20",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 20",
+      "prompt": "chat 20",
+      "activity": "writing its answer",
+      "lastAt": 1799998201200,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-19",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 19",
+      "prompt": "chat 19",
+      "activity": "writing its answer",
+      "lastAt": 1799998201190,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-18",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 18",
+      "prompt": "chat 18",
+      "activity": "writing its answer",
+      "lastAt": 1799998201180,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-17",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 17",
+      "prompt": "chat 17",
+      "activity": "writing its answer",
+      "lastAt": 1799998201170,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-16",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 16",
+      "prompt": "chat 16",
+      "activity": "writing its answer",
+      "lastAt": 1799998201160,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-15",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 15",
+      "prompt": "chat 15",
+      "activity": "writing its answer",
+      "lastAt": 1799998201150,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-14",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 14",
+      "prompt": "chat 14",
+      "activity": "writing its answer",
+      "lastAt": 1799998201140,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-13",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 13",
+      "prompt": "chat 13",
+      "activity": "writing its answer",
+      "lastAt": 1799998201130,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-12",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 12",
+      "prompt": "chat 12",
+      "activity": "writing its answer",
+      "lastAt": 1799998201120,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-11",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 11",
+      "prompt": "chat 11",
+      "activity": "writing its answer",
+      "lastAt": 1799998201110,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-10",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 10",
+      "prompt": "chat 10",
+      "activity": "writing its answer",
+      "lastAt": 1799998201100,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-09",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 9",
+      "prompt": "chat 9",
+      "activity": "writing its answer",
+      "lastAt": 1799998201090,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-08",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 8",
+      "prompt": "chat 8",
+      "activity": "writing its answer",
+      "lastAt": 1799998201080,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-07",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 7",
+      "prompt": "chat 7",
+      "activity": "writing its answer",
+      "lastAt": 1799998201070,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-06",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 6",
+      "prompt": "chat 6",
+      "activity": "writing its answer",
+      "lastAt": 1799998201060,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-05",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 5",
+      "prompt": "chat 5",
+      "activity": "writing its answer",
+      "lastAt": 1799998201050,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-04",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 4",
+      "prompt": "chat 4",
+      "activity": "writing its answer",
+      "lastAt": 1799998201040,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "m-03",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "chat 3",
+      "prompt": "chat 3",
+      "activity": "writing its answer",
+      "lastAt": 1799998201030,
+      "restartAt": 1800000000000
+     }
+    ],
+    "more": 3
+   },
+   "background": {
+    "chats": [],
+    "more": 0
+   }
+  },
+  {
+   "name": "background work between turns, and the shutdown's kills",
+   "cutOff": {
+    "chats": [
+     {
+      "sessionId": "b-cut",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Mid-turn",
+      "prompt": "Mid-turn",
+      "activity": "running tool Read",
+      "lastAt": 1799999996000,
+      "restartAt": 1800000000000,
+      "killedTasks": [
+       {
+        "taskId": "task13",
+        "tool": "Bash",
+        "startedAt": 1799998202000,
+        "state": "unknown",
+        "command": "curl -u me:[REDACTED] https://x"
+       }
+      ]
+     },
+     {
+      "sessionId": "b-killed-quiet",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session b-killed",
+      "activity": "between steps",
+      "lastAt": 1799999980000,
+      "restartAt": 1800000000000,
+      "killedTasks": [
+       {
+        "taskId": "task10",
+        "tool": "Bash",
+        "startedAt": 1799998201000,
+        "state": "unknown",
+        "command": "sshpass -p [REDACTED] ssh host"
+       }
+      ]
+     },
+     {
+      "sessionId": "b-killed-early",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session b-killed",
+      "activity": "between steps",
+      "lastAt": 1799999800000,
+      "restartAt": 1800000000000
+     }
+    ],
+    "more": 0
+   },
+   "background": {
+    "chats": [
+     {
+      "sessionId": "b-many",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session b-many",
+      "lastAt": 1799998207000,
+      "tasks": [
+       {
+        "taskId": "k6",
+        "tool": "unknown tool",
+        "startedAt": 1799998206000,
+        "state": "unknown"
+       },
+       {
+        "taskId": "k5",
+        "tool": "unknown tool",
+        "startedAt": 1799998205000,
+        "state": "unknown"
+       },
+       {
+        "taskId": "k4",
+        "tool": "unknown tool",
+        "startedAt": 1799998204000,
+        "state": "unknown"
+       },
+       {
+        "taskId": "k3",
+        "tool": "unknown tool",
+        "startedAt": 1799998203000,
+        "state": "unknown"
+       },
+       {
+        "taskId": "k2",
+        "tool": "unknown tool",
+        "startedAt": 1799998202000,
+        "state": "unknown"
+       }
+      ],
+      "moreTasks": 2,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "b-agent",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Agent chat",
+      "lastAt": 1799998204000,
+      "tasks": [
+       {
+        "taskId": "task04",
+        "tool": "SendMessage",
+        "startedAt": 1799998203000,
+        "state": "stopped",
+        "description": "message to agent reviewer"
+       },
+       {
+        "taskId": "task03",
+        "tool": "Agent",
+        "startedAt": 1799998201000,
+        "state": "stopped",
+        "description": "Review the diff"
+       }
+      ],
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "b-restarted",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session b-restar",
+      "lastAt": 1799998203000,
+      "tasks": [
+       {
+        "taskId": "task08",
+        "tool": "unknown tool",
+        "startedAt": 1799998202000,
+        "state": "unknown"
+       }
+      ],
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "b-shell",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Serve it",
+      "lastAt": 1799998203000,
+      "tasks": [
+       {
+        "taskId": "task01",
+        "tool": "Bash",
+        "startedAt": 1799998202000,
+        "state": "unknown",
+        "command": "PGPASSWORD=[REDACTED] npm run dev"
+       }
+      ],
+      "openCards": 1,
+      "parentSessionId": "b-agent",
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "b-alive",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session b-alive",
+      "lastAt": 1799998202000,
+      "tasks": [
+       {
+        "taskId": "task05",
+        "tool": "Bash",
+        "startedAt": 1799998201000,
+        "state": "alive",
+        "command": "tail -f log"
+       }
+      ],
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "b-described",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session b-descri",
+      "lastAt": 1799998202000,
+      "tasks": [
+       {
+        "taskId": "task02",
+        "tool": "Bash",
+        "startedAt": 1799998201000,
+        "state": "unknown",
+        "description": "Start the stack with token=[REDACTED]"
+       }
+      ],
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "b-odd-id",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session b-odd-id",
+      "lastAt": 1799998202000,
+      "tasks": [
+       {
+        "taskId": "ok_id.1-x",
+        "tool": "unknown tool",
+        "startedAt": 1799998201000,
+        "state": "unknown"
+       }
+      ],
+      "restartAt": 1800000000000
+     }
+    ],
+    "more": 0
+   }
+  },
+  {
+   "name": "background work with no stop written: the run's end is its last row, cli rows aside",
+   "cutOff": {
+    "chats": [
+     {
+      "sessionId": "c-last",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session c-last",
+      "activity": "writing its answer",
+      "lastAt": 1799999950000,
+      "restartAt": 1800000000000
+     },
+     {
+      "sessionId": "c-killed",
+      "providerId": "claude",
+      "projectName": "shop",
+      "title": "Session c-killed",
+      "activity": "between steps",
+      "lastAt": 1799999900000,
+      "restartAt": 1800000000000,
+      "killedTasks": [
+       {
+        "taskId": "task01",
+        "tool": "Bash",
+        "startedAt": 1799998201000,
+        "state": "unknown",
+        "command": "make"
+       }
+      ]
+     }
+    ],
+    "more": 0
+   },
+   "background": {
+    "chats": [],
+    "more": 0
+   }
+  }
+ ],
+ "commands": [
+  "mysql -uroot -p[REDACTED] shop",
+  "mysql -p shop",
+  "mysqldump --password=[REDACTED] db",
+  "psql postgres://me:[REDACTED]@host/db",
+  "curl -u me:[REDACTED] https://x",
+  "curl --user me:[REDACTED] https://x",
+  "tool --token [REDACTED] --other 1",
+  "tool --api-key=[REDACTED]",
+  "x -Token [REDACTED]",
+  "sshpass -p [REDACTED] ssh host",
+  "docker login -u me -p [REDACTED] registry",
+  "FOO_TOKEN=[REDACTED] ./run",
+  "$env:API_KEY = [REDACTED]; run",
+  "curl -H 'Authorization: [REDACTED]'",
+  "export PASSWORD=[REDACTED]",
+  "ls -p /tmp",
+  "git push",
+  "echo [REDACTED]",
+  "mariadb -p[REDACTED] -p[REDACTED]",
+  "KEY=v cmd --key: value"
+ ],
+ "lines": [
+  null,
+  "a",
+  "xxxxxxxxx…",
+  "ééééééééé…",
+  "😀😀😀😀😀😀😀😀😀…",
+  "line",
+  "nbsp",
+  "bom"
+ ]
+}

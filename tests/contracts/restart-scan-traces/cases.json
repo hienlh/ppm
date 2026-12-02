@@ -1,0 +1,2860 @@
+{
+ "restartAt": 1800000000000,
+ "cases": [
+  {
+   "name": "mid-turn chats, ended turns and the chats left out",
+   "since": -3600000,
+   "runEnd": null,
+   "rows": [
+    [
+     "a-tool",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "\n  Fix the build with token sk-abcdefghijklmnopqrstuvwxyz0123  \nsecond"
+     }
+    ],
+    [
+     "a-tool",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "thinking",
+     {
+      "type": "thinking",
+      "content": "hm"
+     }
+    ],
+    [
+     "a-tool",
+     "t1",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1"
+     }
+    ],
+    [
+     "a-tool",
+     "t1",
+     -1797000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_result",
+     {
+      "type": "tool_result",
+      "toolUseId": "u1",
+      "output": "x"
+     }
+    ],
+    [
+     "a-approval",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Write it"
+     }
+    ],
+    [
+     "a-approval",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "approval_request",
+     {
+      "type": "approval_request",
+      "tool": "Write",
+      "requestId": "r1"
+     }
+    ],
+    [
+     "a-approval",
+     "t1",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "approval_request",
+     {
+      "type": "approval_request",
+      "tool": "Edit",
+      "requestId": "r2"
+     }
+    ],
+    [
+     "a-approval",
+     "t1",
+     -1797000,
+     "server",
+     "ws",
+     "claude",
+     "approval_resolved",
+     {
+      "type": "approval_resolved",
+      "requestId": "r2",
+      "approved": true
+     }
+    ],
+    [
+     "a-resolved",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Go"
+     }
+    ],
+    [
+     "a-resolved",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "approval_request",
+     {
+      "type": "approval_request",
+      "tool": "Write",
+      "requestId": "r1"
+     }
+    ],
+    [
+     "a-resolved",
+     "t1",
+     -1798000,
+     "server",
+     "ws",
+     "claude",
+     "approval_resolved",
+     {
+      "type": "approval_resolved",
+      "requestId": "r1"
+     }
+    ],
+    [
+     "a-resolved",
+     "t1",
+     -1797000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "ok"
+     }
+    ],
+    [
+     "a-queued",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "First"
+     }
+    ],
+    [
+     "a-queued",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "a"
+     }
+    ],
+    [
+     "a-queued",
+     "t2",
+     -1798000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Second, queued"
+     }
+    ],
+    [
+     "a-queued",
+     "t1",
+     -1797000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "a-queued",
+     "t2",
+     -1796000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Read"
+     }
+    ],
+    [
+     "a-continued",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Run it"
+     }
+    ],
+    [
+     "a-continued",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "a-continued",
+     null,
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "the job ended"
+     }
+    ],
+    [
+     "a-error-mid",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Try"
+     }
+    ],
+    [
+     "a-error-mid",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "error",
+     {
+      "type": "error",
+      "message": "retrying"
+     }
+    ],
+    [
+     "a-error-mid",
+     "t1",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "again"
+     }
+    ],
+    [
+     "a-error-last",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Try"
+     }
+    ],
+    [
+     "a-error-last",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-error-last",
+     "t1",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "error",
+     {
+      "type": "error",
+      "message": "dead"
+     }
+    ],
+    [
+     "a-just-opened",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Only asked"
+     }
+    ],
+    [
+     "a-ended",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Done"
+     }
+    ],
+    [
+     "a-ended",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "ok"
+     }
+    ],
+    [
+     "a-ended",
+     "t1",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "a-closed",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Closed"
+     }
+    ],
+    [
+     "a-closed",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "ok"
+     }
+    ],
+    [
+     "a-closed",
+     "t1",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "run_closed",
+     {
+      "type": "run_closed"
+     }
+    ],
+    [
+     "a-cli",
+     "t1",
+     -1800000,
+     "server",
+     "cli",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "cli"
+     }
+    ],
+    [
+     "a-cli",
+     "t1",
+     -1799000,
+     "agent",
+     "cli",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-extension",
+     "t1",
+     -1800000,
+     "server",
+     "extension",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "ext"
+     }
+    ],
+    [
+     "a-extension",
+     "t1",
+     -1799000,
+     "agent",
+     "extension",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-subagent",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Parent turn"
+     }
+    ],
+    [
+     "a-subagent",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "a-subagent",
+     "t1",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "sub",
+      "parentToolUseId": "p1"
+     }
+    ],
+    [
+     "a-taken-up",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Taken up"
+     }
+    ],
+    [
+     "a-taken-up",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-taken-up",
+     "t2",
+     5000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "after"
+     }
+    ],
+    [
+     "a-design",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Draw"
+     }
+    ],
+    [
+     "a-design",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-assistant",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Assist"
+     }
+    ],
+    [
+     "a-assistant",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-stranger",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Not ours"
+     }
+    ],
+    [
+     "a-stranger",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-unregistered",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Elsewhere"
+     }
+    ],
+    [
+     "a-unregistered",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-old",
+     "t1",
+     -7200000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Before the window"
+     }
+    ],
+    [
+     "a-old",
+     "t1",
+     -7199000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-draft",
+     "t1",
+     -1200000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Codex draft"
+     }
+    ],
+    [
+     "a-draft",
+     "t1",
+     -1199000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-thread",
+     "t2",
+     -900000,
+     "server",
+     "ws",
+     "codex",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Codex thread"
+     }
+    ],
+    [
+     "a-thread",
+     "t2",
+     -899000,
+     "agent",
+     "ws",
+     "codex",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "shell"
+     }
+    ],
+    [
+     "a-browser",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "b"
+     }
+    ],
+    [
+     "a-browser",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "a-browser",
+     null,
+     -1798000,
+     "browser",
+     "browser",
+     "claude",
+     "render_error",
+     {
+      "type": "render_error"
+     }
+    ],
+    [
+     "a-many-lines",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "\r\n\r\néééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+     }
+    ],
+    [
+     "a-many-lines",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "context_added",
+     {
+      "type": "context_added",
+      "via": "provider"
+     }
+    ],
+    [
+     "a-renamed",
+     "t1",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Typed prompt"
+     }
+    ],
+    [
+     "a-renamed",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "status"
+     }
+    ],
+    [
+     "a-untitled",
+     "t1",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "context_added",
+     {
+      "type": "context_added",
+      "via": "provider"
+     }
+    ],
+    [
+     "a-untitled",
+     "t1",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ]
+   ],
+   "facts": {
+    "paths": {
+     "a-tool": "/work/shop",
+     "a-approval": "/work/shop",
+     "a-resolved": "/work/shop",
+     "a-queued": "/work/shop",
+     "a-continued": "/work/shop",
+     "a-error-mid": "/work/shop",
+     "a-error-last": "/work/shop",
+     "a-just-opened": "/work/shop",
+     "a-ended": "/work/shop",
+     "a-closed": "/work/shop",
+     "a-cli": "/work/shop",
+     "a-extension": "/work/shop",
+     "a-subagent": "/work/shop",
+     "a-taken-up": "/work/shop",
+     "a-design": "/work/shop",
+     "a-assistant": "/work/shop",
+     "a-old": "/work/shop",
+     "thread-9": "/work/shop",
+     "a-browser": "/work/shop",
+     "a-many-lines": "/work/shop",
+     "a-renamed": "/work/shop",
+     "a-untitled": "/work/shop",
+     "a-unregistered": "/elsewhere"
+    },
+    "projects": {
+     "/work/shop": "shop"
+    },
+    "sessions": {
+     "a-draft": "thread-9",
+     "a-thread": "thread-9"
+    },
+    "providers": {
+     "thread-9": "codex",
+     "a-approval": "claude"
+    },
+    "titles": {
+     "a-renamed": "  Renamed chat\nignored",
+     "a-resolved": ""
+    },
+    "designs": [
+     "a-design"
+    ],
+    "assistants": [
+     "a-assistant"
+    ],
+    "managers": {
+     "/work/shop": "a-tool"
+    },
+    "parents": {
+     "a-queued": "a-tool"
+    },
+    "cards": {
+     "a-approval": 2
+    }
+   }
+  },
+  {
+   "name": "more chats than the list holds",
+   "since": -3600000,
+   "runEnd": null,
+   "rows": [
+    [
+     "m-00",
+     "t",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 0"
+     }
+    ],
+    [
+     "m-00",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-01",
+     "t",
+     -1799990,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 1"
+     }
+    ],
+    [
+     "m-01",
+     "t",
+     -1798990,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-02",
+     "t",
+     -1799980,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 2"
+     }
+    ],
+    [
+     "m-02",
+     "t",
+     -1798980,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-03",
+     "t",
+     -1799970,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 3"
+     }
+    ],
+    [
+     "m-03",
+     "t",
+     -1798970,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-04",
+     "t",
+     -1799960,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 4"
+     }
+    ],
+    [
+     "m-04",
+     "t",
+     -1798960,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-05",
+     "t",
+     -1799950,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 5"
+     }
+    ],
+    [
+     "m-05",
+     "t",
+     -1798950,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-06",
+     "t",
+     -1799940,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 6"
+     }
+    ],
+    [
+     "m-06",
+     "t",
+     -1798940,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-07",
+     "t",
+     -1799930,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 7"
+     }
+    ],
+    [
+     "m-07",
+     "t",
+     -1798930,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-08",
+     "t",
+     -1799920,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 8"
+     }
+    ],
+    [
+     "m-08",
+     "t",
+     -1798920,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-09",
+     "t",
+     -1799910,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 9"
+     }
+    ],
+    [
+     "m-09",
+     "t",
+     -1798910,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-10",
+     "t",
+     -1799900,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 10"
+     }
+    ],
+    [
+     "m-10",
+     "t",
+     -1798900,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-11",
+     "t",
+     -1799890,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 11"
+     }
+    ],
+    [
+     "m-11",
+     "t",
+     -1798890,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-12",
+     "t",
+     -1799880,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 12"
+     }
+    ],
+    [
+     "m-12",
+     "t",
+     -1798880,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-13",
+     "t",
+     -1799870,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 13"
+     }
+    ],
+    [
+     "m-13",
+     "t",
+     -1798870,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-14",
+     "t",
+     -1799860,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 14"
+     }
+    ],
+    [
+     "m-14",
+     "t",
+     -1798860,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-15",
+     "t",
+     -1799850,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 15"
+     }
+    ],
+    [
+     "m-15",
+     "t",
+     -1798850,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-16",
+     "t",
+     -1799840,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 16"
+     }
+    ],
+    [
+     "m-16",
+     "t",
+     -1798840,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-17",
+     "t",
+     -1799830,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 17"
+     }
+    ],
+    [
+     "m-17",
+     "t",
+     -1798830,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-18",
+     "t",
+     -1799820,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 18"
+     }
+    ],
+    [
+     "m-18",
+     "t",
+     -1798820,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-19",
+     "t",
+     -1799810,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 19"
+     }
+    ],
+    [
+     "m-19",
+     "t",
+     -1798810,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-20",
+     "t",
+     -1799800,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 20"
+     }
+    ],
+    [
+     "m-20",
+     "t",
+     -1798800,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-21",
+     "t",
+     -1799790,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 21"
+     }
+    ],
+    [
+     "m-21",
+     "t",
+     -1798790,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-22",
+     "t",
+     -1799780,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 22"
+     }
+    ],
+    [
+     "m-22",
+     "t",
+     -1798780,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-23",
+     "t",
+     -1799770,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 23"
+     }
+    ],
+    [
+     "m-23",
+     "t",
+     -1798770,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-24",
+     "t",
+     -1799760,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 24"
+     }
+    ],
+    [
+     "m-24",
+     "t",
+     -1798760,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-25",
+     "t",
+     -1799750,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 25"
+     }
+    ],
+    [
+     "m-25",
+     "t",
+     -1798750,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-26",
+     "t",
+     -1799740,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 26"
+     }
+    ],
+    [
+     "m-26",
+     "t",
+     -1798740,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-27",
+     "t",
+     -1799730,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 27"
+     }
+    ],
+    [
+     "m-27",
+     "t",
+     -1798730,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-28",
+     "t",
+     -1799720,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 28"
+     }
+    ],
+    [
+     "m-28",
+     "t",
+     -1798720,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-29",
+     "t",
+     -1799710,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 29"
+     }
+    ],
+    [
+     "m-29",
+     "t",
+     -1798710,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-30",
+     "t",
+     -1799700,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 30"
+     }
+    ],
+    [
+     "m-30",
+     "t",
+     -1798700,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-31",
+     "t",
+     -1799690,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 31"
+     }
+    ],
+    [
+     "m-31",
+     "t",
+     -1798690,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ],
+    [
+     "m-32",
+     "t",
+     -1799680,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "chat 32"
+     }
+    ],
+    [
+     "m-32",
+     "t",
+     -1798680,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "x"
+     }
+    ]
+   ],
+   "facts": {
+    "paths": {
+     "m-00": "/work/shop",
+     "m-01": "/work/shop",
+     "m-02": "/work/shop",
+     "m-03": "/work/shop",
+     "m-04": "/work/shop",
+     "m-05": "/work/shop",
+     "m-06": "/work/shop",
+     "m-07": "/work/shop",
+     "m-08": "/work/shop",
+     "m-09": "/work/shop",
+     "m-10": "/work/shop",
+     "m-11": "/work/shop",
+     "m-12": "/work/shop",
+     "m-13": "/work/shop",
+     "m-14": "/work/shop",
+     "m-15": "/work/shop",
+     "m-16": "/work/shop",
+     "m-17": "/work/shop",
+     "m-18": "/work/shop",
+     "m-19": "/work/shop",
+     "m-20": "/work/shop",
+     "m-21": "/work/shop",
+     "m-22": "/work/shop",
+     "m-23": "/work/shop",
+     "m-24": "/work/shop",
+     "m-25": "/work/shop",
+     "m-26": "/work/shop",
+     "m-27": "/work/shop",
+     "m-28": "/work/shop",
+     "m-29": "/work/shop",
+     "m-30": "/work/shop",
+     "m-31": "/work/shop",
+     "m-32": "/work/shop"
+    },
+    "projects": {
+     "/work/shop": "shop"
+    }
+   }
+  },
+  {
+   "name": "background work between turns, and the shutdown's kills",
+   "since": -3600000,
+   "runEnd": -10000,
+   "rows": [
+    [
+     "b-shell",
+     "t",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Serve it"
+     }
+    ],
+    [
+     "b-shell",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "PGPASSWORD=hunter2 npm run dev\nnext line"
+      }
+     }
+    ],
+    [
+     "b-shell",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task01",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-shell",
+     "t",
+     -1797000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-described",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "docker compose up",
+       "description": "Start the stack with token=abc123secret"
+      }
+     }
+    ],
+    [
+     "b-described",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task02",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-described",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-agent",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Agent",
+      "toolUseId": "u1",
+      "input": {
+       "description": "Review the diff"
+      }
+     }
+    ],
+    [
+     "b-agent",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task03",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-agent",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "SendMessage",
+      "toolUseId": "u2",
+      "input": {
+       "to": "reviewer"
+      }
+     }
+    ],
+    [
+     "b-agent",
+     "t",
+     -1797000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task04",
+      "taskToolUseId": "u2"
+     }
+    ],
+    [
+     "b-agent",
+     "t",
+     -1796000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-alive",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "tail -f log"
+      }
+     }
+    ],
+    [
+     "b-alive",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task05",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-alive",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-ended",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "make"
+      }
+     }
+    ],
+    [
+     "b-ended",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task06",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-ended",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_updated",
+      "taskId": "task06",
+      "taskStatus": "completed"
+     }
+    ],
+    [
+     "b-ended",
+     "t",
+     -1797000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-closed",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "make"
+      }
+     }
+    ],
+    [
+     "b-closed",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task07",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-closed",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "run_closed",
+     {
+      "type": "run_closed"
+     }
+    ],
+    [
+     "b-restarted",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task08"
+     }
+    ],
+    [
+     "b-restarted",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_updated",
+      "taskId": "task08",
+      "taskStatus": "completed"
+     }
+    ],
+    [
+     "b-restarted",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task08"
+     }
+    ],
+    [
+     "b-restarted",
+     "t",
+     -1797000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-odd-id",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "../etc"
+     }
+    ],
+    [
+     "b-odd-id",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "ok_id.1-x"
+     }
+    ],
+    [
+     "b-odd-id",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-killed",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "mysql -uroot -pSecret shop"
+      }
+     }
+    ],
+    [
+     "b-killed",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task09",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-killed",
+     "t",
+     -30000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_updated",
+      "taskId": "task09",
+      "taskStatus": "killed"
+     }
+    ],
+    [
+     "b-killed",
+     "t",
+     -29000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-killed-quiet",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "sshpass -p pw ssh host"
+      }
+     }
+    ],
+    [
+     "b-killed-quiet",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task10",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-killed-quiet",
+     "t",
+     -20000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_updated",
+      "taskId": "task10",
+      "taskStatus": "failed"
+     }
+    ],
+    [
+     "b-killed-early",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "sleep"
+      }
+     }
+    ],
+    [
+     "b-killed-early",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task11",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-killed-early",
+     "t",
+     -200000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_updated",
+      "taskId": "task11",
+      "taskStatus": "killed"
+     }
+    ],
+    [
+     "b-many",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "k0"
+     }
+    ],
+    [
+     "b-many",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "k1"
+     }
+    ],
+    [
+     "b-many",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "k2"
+     }
+    ],
+    [
+     "b-many",
+     "t",
+     -1797000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "k3"
+     }
+    ],
+    [
+     "b-many",
+     "t",
+     -1796000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "k4"
+     }
+    ],
+    [
+     "b-many",
+     "t",
+     -1795000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "k5"
+     }
+    ],
+    [
+     "b-many",
+     "t",
+     -1794000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "k6"
+     }
+    ],
+    [
+     "b-many",
+     "t",
+     -1793000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-cli",
+     "t",
+     -1800000,
+     "agent",
+     "cli",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task12"
+     }
+    ],
+    [
+     "b-cli",
+     "t",
+     -1799000,
+     "agent",
+     "cli",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-cut",
+     "t",
+     -1800000,
+     "server",
+     "ws",
+     "claude",
+     "user_message",
+     {
+      "type": "user_message",
+      "text": "Mid-turn"
+     }
+    ],
+    [
+     "b-cut",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "curl -u me:pw https://x"
+      }
+     }
+    ],
+    [
+     "b-cut",
+     "t",
+     -1798000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task13",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "b-cut",
+     "t",
+     -5000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_updated",
+      "taskId": "task13",
+      "taskStatus": "killed"
+     }
+    ],
+    [
+     "b-cut",
+     "t",
+     -1796000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task14"
+     }
+    ],
+    [
+     "b-cut",
+     "t",
+     -4000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Read"
+     }
+    ],
+    [
+     "b-design",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task15"
+     }
+    ],
+    [
+     "b-design",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "done",
+     {
+      "type": "done"
+     }
+    ],
+    [
+     "b-cli-late",
+     "t",
+     -1000,
+     "agent",
+     "cli",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "late cli"
+     }
+    ]
+   ],
+   "facts": {
+    "paths": {
+     "b-shell": "/work/shop",
+     "b-described": "/work/shop",
+     "b-agent": "/work/shop",
+     "b-alive": "/work/shop",
+     "b-ended": "/work/shop",
+     "b-closed": "/work/shop",
+     "b-restarted": "/work/shop",
+     "b-odd-id": "/work/shop",
+     "b-killed": "/work/shop",
+     "b-killed-quiet": "/work/shop",
+     "b-killed-early": "/work/shop",
+     "b-many": "/work/shop",
+     "b-cli": "/work/shop",
+     "b-cut": "/work/shop",
+     "b-design": "/work/shop"
+    },
+    "projects": {
+     "/work/shop": "shop"
+    },
+    "designs": [
+     "b-design"
+    ],
+    "outputs": [
+     [
+      "b-alive",
+      "task05"
+     ]
+    ],
+    "titles": {
+     "b-agent": "Agent chat"
+    },
+    "parents": {
+     "b-shell": "b-agent"
+    },
+    "cards": {
+     "b-shell": 1
+    }
+   }
+  },
+  {
+   "name": "background work with no stop written: the run's end is its last row, cli rows aside",
+   "since": -3600000,
+   "runEnd": null,
+   "rows": [
+    [
+     "c-killed",
+     "t",
+     -1800000,
+     "agent",
+     "ws",
+     "claude",
+     "tool_use",
+     {
+      "type": "tool_use",
+      "tool": "Bash",
+      "toolUseId": "u1",
+      "input": {
+       "command": "make"
+      }
+     }
+    ],
+    [
+     "c-killed",
+     "t",
+     -1799000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_started",
+      "taskId": "task01",
+      "taskToolUseId": "u1"
+     }
+    ],
+    [
+     "c-killed",
+     "t",
+     -100000,
+     "agent",
+     "ws",
+     "claude",
+     "system",
+     {
+      "type": "system",
+      "subtype": "task_updated",
+      "taskId": "task01",
+      "taskStatus": "killed"
+     }
+    ],
+    [
+     "c-last",
+     "t",
+     -50000,
+     "agent",
+     "ws",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "last word"
+     }
+    ],
+    [
+     "c-cli",
+     "t",
+     -1000,
+     "agent",
+     "cli",
+     "claude",
+     "text",
+     {
+      "type": "text",
+      "content": "cli keeps writing"
+     }
+    ]
+   ],
+   "facts": {
+    "paths": {
+     "c-killed": "/work/shop",
+     "c-last": "/work/shop"
+    },
+    "projects": {
+     "/work/shop": "shop"
+    }
+   }
+  }
+ ],
+ "commands": [
+  "mysql -uroot -pSecret shop",
+  "mysql -p shop",
+  "mysqldump --password=hunter2 db",
+  "psql postgres://me:pw@host/db",
+  "curl -u me:secret https://x",
+  "curl --user me:secret https://x",
+  "tool --token abc --other 1",
+  "tool --api-key=xyz",
+  "x -Token 'quoted value'",
+  "sshpass -p pw ssh host",
+  "docker login -u me -p s3cret registry",
+  "FOO_TOKEN=abc ./run",
+  "$env:API_KEY = 'x'; run",
+  "curl -H 'Authorization: Bearer abc.def'",
+  "export PASSWORD=\"a b\"",
+  "ls -p /tmp",
+  "git push",
+  "echo sk-abcdefghijklmnopqrstuvwxyz",
+  "mariadb -pAlready[REDACTED] -pNext",
+  "KEY=v cmd --key: value"
+ ],
+ "lines": [
+  [
+   "",
+   10
+  ],
+  [
+   "\n\n  a  \n b",
+   10
+  ],
+  [
+   "xxxxxxxxxxxx",
+   10
+  ],
+  [
+   "ééééééééééé",
+   10
+  ],
+  [
+   "😀😀😀😀😀😀😀😀😀😀😀",
+   10
+  ],
+  [
+   "\r\n\tline\r\nnext",
+   160
+  ],
+  [
+   "  nbsp  ",
+   5
+  ],
+  [
+   "﻿bom",
+   10
+  ]
+ ]
+}
