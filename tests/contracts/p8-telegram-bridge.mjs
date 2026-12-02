@@ -146,7 +146,7 @@ async function scenario(label,port,token,peer,home,file){
   writeFileSync(home+"/card-files/"+fid+".bin","hello-card-file");
   writeFileSync(home+"/card-files/"+fid+".json",JSON.stringify({id:fid,name:"report.txt",mime:"text/plain",kind:"text",size:15,sha256:"0".repeat(64),createdAt:"2026-12-01",projectPath:demoPath}));
   const cardId=n=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
-  const c1=cardId(101),c2=cardId(102),c3=cardId(103),c4=cardId(104);
+  const c1=cardId(101),c2=cardId(102),c3=cardId(103),c4=cardId(104),c5=cardId(105),c6=cardId(106);
   const withdrawn=JSON.stringify({by:"manager",withdrawn:{reason:"recheck"},at:100});
   const seed=new Database(home+"/"+file);
   seed.query("INSERT INTO manager_project_settings(project_key,telegram_detail) VALUES(?,'full'),(?, 'title')").run(demoPath,secretPath);
@@ -155,6 +155,8 @@ async function scenario(label,port,token,peer,home,file){
   ins.run(c2,"urgent",demoPath,"Production alert","Disk almost full.",JSON.stringify({projectName:"demo"}),withdrawn,102,102);
   ins.run(c3,"needs_decision",demoPath,"Ship beta build?","All checks passed.",JSON.stringify({projectName:"demo"}),withdrawn,103,103);
   ins.run(c4,"needs_decision",secretPath,"Private review","Secret body text.",JSON.stringify({projectName:"secretproj",files:[{id:fid,name:"report.txt",mime:"text/plain",kind:"text",size:15,sha256:"0".repeat(64)}]}),withdrawn,104,104);
+  ins.run(c5,"urgent",demoPath,"Desk urgent alert","Check production CPU.",JSON.stringify({projectName:"demo"}),withdrawn,105,105);
+  ins.run(c6,"needs_decision",demoPath,"Desk decision card","Approve rollout window.",JSON.stringify({projectName:"demo"}),withdrawn,106,106);
   seed.close();
 
   // Confirm quiet_while_in_ppm is on, signal user presence in PPM, and restore c1 (ordinary + attachment) and c2 (urgent).
@@ -219,9 +221,9 @@ async function scenario(label,port,token,peer,home,file){
   // Pinned card desk: turning card_desk on via Settings triggers refresh_card_desk, pins a single
   // desk listing open waiting cards with card_icon, supports tab switching, jump, /cards resend,
   // automatic update on dismiss, and unpinning + OFF_DESK_HTML when turned back off.
-  assert.equal((await call("POST","/api/assistant/cards/"+c2+"/restore"))[0],200);
-  assert.equal((await call("POST","/api/assistant/cards/"+c3+"/restore"))[0],200);
-  const beforeDesk=await next(2,"c2 and c3 restored before card_desk on");
+  assert.equal((await call("POST","/api/assistant/cards/"+c5+"/restore"))[0],200);
+  assert.equal((await call("POST","/api/assistant/cards/"+c6+"/restore"))[0],200);
+  const beforeDesk=await next(2,"c5 and c6 restored before card_desk on");
   rec("cards restored before card_desk",beforeDesk);
 
   assert.equal((await call("PUT","/api/settings/clawbot",{card_desk:true}))[0],200);
@@ -259,10 +261,10 @@ async function scenario(label,port,token,peer,home,file){
   rec("card desk /cards resend",deskResend);
 
   // Dismissing both cards updates the desk down to 1 card and then to the empty desk state.
-  assert.equal((await call("POST","/api/assistant/cards/"+c2+"/dismiss"))[0],200);
-  rec("card desk after c2 dismissed",await next(2,"c2 dismissed + desk updated to 1"));
-  assert.equal((await call("POST","/api/assistant/cards/"+c3+"/dismiss"))[0],200);
-  rec("card desk after c3 dismissed",await next(2,"c3 dismissed + desk empty"));
+  assert.equal((await call("POST","/api/assistant/cards/"+c5+"/dismiss"))[0],200);
+  rec("card desk after c5 dismissed",await next(2,"c5 dismissed + desk updated to 1"));
+  assert.equal((await call("POST","/api/assistant/cards/"+c6+"/dismiss"))[0],200);
+  rec("card desk after c6 dismissed",await next(2,"c6 dismissed + desk empty"));
 
   // /cards when nothing is waiting says so plainly.
   await push({chat:privateChat,from:owner,text:"/cards"});

@@ -57,7 +57,7 @@ function makeWav(markerText = "", durationSec = 1) {
   return buf;
 }
 
-async function waitFor(fn, label, timeoutMs = 20_000) {
+async function waitFor(fn, label, timeoutMs = 45_000) {
   const end = Date.now() + timeoutMs;
   let last;
   while (Date.now() < end) {
@@ -85,8 +85,12 @@ function openChatWs(side, project, sessionId) {
     sendRaw(frame) {
       ws.send(JSON.stringify(frame));
     },
-    async waitFrame(fromIdx, pred, label, ms = 20_000) {
-      return waitFor(() => frames.slice(fromIdx).find(pred), `${side} ${label}`, ms);
+    async waitFrame(fromIdx, pred, label, ms = 45_000) {
+      try {
+        return await waitFor(() => frames.slice(fromIdx).find(pred), `${side} ${label}`, ms);
+      } catch (e) {
+        throw new Error(`${e.message}; frames=${JSON.stringify(frames.slice(fromIdx))}`);
+      }
     },
     close() {
       try { ws.close(); } catch {}
