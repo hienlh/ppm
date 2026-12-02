@@ -6,6 +6,9 @@
 // At 1440 and at a 390 phone: enrol with a relay code, H.264 decoded and moving, the stats box,
 // Control, a desktop click reaching the console, the administrator prompt refused with needs-direct
 // and explained in the viewer's panel, whose way out is the service's own page over Tailscale.
+// Waiting at "Enrol this device" longer than the service keeps an unanswered challenge (60 s): the
+// gate stays, and the code still enrols. With focus in the viewer (controlling on desktop, the
+// keyboard field on a phone), Ctrl+N goes to the machine and not to PPM's own shortcuts.
 //
 //   $env:PPM_PLAYWRIGHT_MODULE = "<playwright-core>/index.mjs"; $env:PPM_PLAYWRIGHT_CHANNEL = "chrome"
 //   $env:PPM_CONSOLE_HOST_EXE = "<core worktree>\native\ppm-console-host\target\dist-<commit>\ppm-console-host.exe"
@@ -93,7 +96,7 @@ try {
   check("PPM is up", !!(await until(async () => (await fetch(`http://127.0.0.1:${apiPort}/api/health`)).ok, 30_000)));
   browser = await chromium.launch({ channel: process.env.PPM_PLAYWRIGHT_CHANNEL || "chrome", headless: true });
 
-  async function run({ width, height, mobile, code }) {
+  async function run({ width, height, mobile, code, idleAtGateMs = 0 }) {
     const label = `${width}px`;
     const context = await browser.newContext({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile });
     await context.addInitScript(`try { localStorage.setItem("ppm-auth-token", ${JSON.stringify(token)}); } catch {}`);
@@ -110,6 +113,19 @@ try {
       await page.goto(`http://localhost:${apiPort}/relay/`);
       check(`${label} relay through PPM: asked for a relay code`,
         !!(await until(() => page.locator('[data-testid="console-host-gate"][data-gate-state="needs-enroll"]').count(), 15_000)));
+      if (idleAtGateMs) {
+        // Stand at the enrol screen past the service's 60 s challenge, reading the gate each second.
+        const closedBefore = relayLog.filter((l) => l.includes("the service closed the pipe")).length;
+        const seen = new Set();
+        for (let waited = 0; waited < idleAtGateMs; waited += 1000) {
+          seen.add(await page.locator('[data-testid="console-host-gate"]').getAttribute("data-gate-state").catch(() => "gone"));
+          await sleep(1000);
+        }
+        const dropped = relayLog.filter((l) => l.includes("the service closed the pipe")).length - closedBefore;
+        check(`${label} the service dropped the idle handshake while the person waited`, dropped >= 1, `${dropped} drop(s) in ${idleAtGateMs / 1000} s`);
+        check(`${label} the enrol screen stayed as it was the whole time`, seen.size === 1 && seen.has("needs-enroll"), [...seen].join(", "));
+        await page.screenshot({ path: join(SHOTS, `relay-through-ppm-enrol-after-idle-${width}.png`) });
+      }
       await page.locator('[data-testid="console-host-enroll-code"]').fill(code);
       await page.locator('[data-testid="console-host-enroll-submit"]').click();
       check(`${label} enrolment with the relay code opens a session through PPM's relay`,
@@ -135,6 +151,17 @@ try {
         const desktopBefore = inputs("desktop");
         await canvas().click();
         check(`${label} a desktop click goes through PPM to the console`, !!(await until(() => inputs("desktop") > desktopBefore)));
+        // Ctrl+N while controlling: four key events reach the machine, PPM's "new file" does not run.
+        const keysBefore = inputs("desktop", "key");
+        await canvas().focus();
+        await page.keyboard.press("Control+KeyN");
+        check(`${label} Ctrl+N while controlling reaches the machine`, !!(await until(() => inputs("desktop", "key") >= keysBefore + 4)), `${inputs("desktop", "key") - keysBefore} key events`);
+        await sleep(300);
+        check(`${label} ... and does not run PPM's own shortcut`, (await page.evaluate(() => window.__ppmNewFileCalls)) === 0);
+        // Control: the same keys with focus outside the viewer are PPM's.
+        await page.evaluate(() => { document.activeElement?.blur?.(); });
+        await page.keyboard.press("Control+KeyN");
+        check(`${label} control: outside the viewer Ctrl+N is PPM's "new file"`, (await until(() => page.evaluate(() => window.__ppmNewFileCalls === 1), 3_000)) === true);
         surface("uac");
         await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
         const uacBefore = inputs("uac");
@@ -147,13 +174,23 @@ try {
         await sleep(800);
         check(`${label} no press reached the administrator prompt`, inputs("uac") - uacBefore <= 1, `${inputs("uac") - uacBefore} button events`);
         surface("desktop");
+      } else {
+        // The phone's keyboard field is where a typed key starts there: inside the viewer, so it is the machine's.
+        const field = page.locator('[data-testid="remote-desktop-virtual-keyboard-input"]');
+        await field.focus();
+        await page.keyboard.press("Control+KeyN");
+        await sleep(300);
+        check(`${label} Ctrl+N with focus in the phone viewer does not run PPM's own shortcut`, (await page.evaluate(() => window.__ppmNewFileCalls)) === 0);
+        await page.evaluate(() => { document.activeElement?.blur?.(); });
+        await page.keyboard.press("Control+KeyN");
+        check(`${label} control: outside the viewer Ctrl+N is PPM's "new file"`, (await until(() => page.evaluate(() => window.__ppmNewFileCalls === 1), 3_000)) === true);
       }
     } finally {
       await context.close();
     }
   }
 
-  await run({ width: 1440, height: 900, mobile: false, code: ready.relayCode });
+  await run({ width: 1440, height: 900, mobile: false, code: ready.relayCode, idleAtGateMs: 75_000 });
   const phoneCode = await newRelayCode();
   check("a second relay code for the phone", !!phoneCode);
   await run({ width: 390, height: 844, mobile: true, code: phoneCode });
