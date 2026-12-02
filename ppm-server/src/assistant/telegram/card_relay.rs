@@ -979,6 +979,17 @@ impl Sink for Relay {
             self.queue.enqueue(&chat, edit_message_task(&chat, message_id, html.clone(), None, opts, true));
         }
     }
+
+    fn overdue(&self, card: &Value) {
+        let chats = (self.recipients)();
+        if chats.is_empty() {
+            return;
+        }
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        for chat in &chats {
+            self.send_notice(chat, card, url.as_deref(), "overdue", true);
+        }
+    }
 }
 
 // ---- the server's own pieces -------------------------------------------------------------------------------------
@@ -1630,5 +1641,58 @@ mod tests {
             let html = msg["text"].as_str().unwrap();
             assert!(html.contains(&format!("<a href=\"{expected_href}\">{path}</a>")), "{html}");
         }
+    }
+
+    #[tokio::test]
+    async fn overdue_sends_loud_waiting_notice_without_recording_ref_or_desk() {
+        use crate::assistant::telegram::cards_desk::{
+            CardsDesk, CardsDeskDeps, DeskTiming, MemoryDeskStore,
+        };
+        let mut r = rig(vec!["5", "6"], Detail::Full);
+        *r.silent.lock().unwrap() = true;
+        r.relay.zone = Some(Arc::new(|| Some("UTC".into())));
+        r.relay.chat_link = Some(Arc::new(|_| Some("https://ppm.example/chat/mgr-1".into())));
+        let desk = CardsDesk::new(CardsDeskDeps {
+            queue: r.relay.queue.clone(),
+            codes: r.codes.clone(),
+            store: Arc::new(MemoryDeskStore::default()),
+            enabled: Arc::new(|| true),
+            clock: Arc::new(SystemClock),
+            restore: None,
+            timing: DeskTiming { debounce_ms: 0, max_wait_ms: 0, remove_delay_ms: 0, min_gap_ms: 0 },
+            scrubber: None,
+        });
+        r.relay.desk = Some(desk.clone());
+
+        let card = json!({
+            "id": "card-od1",
+            "kind": "approval",
+            "projectName": "ppm",
+            "sessionId": "mgr-1",
+            "title": "Run deploy script",
+            "body": "",
+            "payload": {"waitingSince": 3_900_000, "scheduledTurn": true},
+            "status": "open",
+            "createdAt": 1_000
+        });
+        r.relay.overdue(&card);
+        r.relay.queue.when_idle().await;
+
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent.len(), 2, "every reachable chat gets the overdue notice");
+        for msg in &sent {
+            let text = msg["text"].as_str().unwrap();
+            assert_eq!(
+                text,
+                "⏰ <b>Still waiting for you since 01:05</b>\nThe ppm manager chat (a scheduled run) has done nothing since: <b>Run deploy script</b>"
+            );
+            assert_ne!(msg["disable_notification"], true, "overdue always rings even while at PPM");
+            assert_eq!(
+                msg["reply_markup"]["inline_keyboard"][0][0]["url"],
+                "https://ppm.example/chat/mgr-1"
+            );
+        }
+        assert!(r.store.refs("card-od1").is_empty(), "overdue notice is not recorded as a card ref");
+        assert!(desk.waiting("5").is_empty(), "overdue notice is not added to the desk");
     }
 }
