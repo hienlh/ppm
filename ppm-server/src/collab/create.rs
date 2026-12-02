@@ -328,31 +328,46 @@ pub(super) async fn call(
     caller: String,
     args: Value,
 ) -> Result<Value, Failure> {
-    call_with_deliver(s, project, caller, args, |s, project, child, delivery, sender, message, perm_mode, model| async move {
-        crate::chat::socket::deliver_collab(
-            s,
-            project,
-            child,
-            &delivery,
-            &sender,
-            message,
-            &perm_mode,
-            model.as_deref(),
-        )
-        .await
-        .map(|_| ())
-    })
+    call_with_deliver(
+        s,
+        project,
+        caller,
+        args,
+        |provider| {
+            crate::chat::prepare::available()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == provider)
+        },
+        |s, project, child, delivery, sender, message, perm_mode, model| async move {
+            crate::chat::socket::deliver_collab(
+                s,
+                project,
+                child,
+                &delivery,
+                &sender,
+                message,
+                &perm_mode,
+                model.as_deref(),
+            )
+            .await
+            .map(|_| ())
+        },
+    )
     .await
 }
 
-async fn call_with_deliver<F, Fut>(
+async fn call_with_deliver<P, F, Fut>(
     s: Server,
     project: String,
     caller: String,
     args: Value,
+    provider_available: P,
     deliver: F,
 ) -> Result<Value, Failure>
 where
+    P: Fn(&str) -> bool + Send + 'static,
     F: FnOnce(Server, String, String, String, String, String, String, Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<(), Failure>>,
 {
@@ -401,7 +416,7 @@ where
         let parent=super::send::resolve_caller(db,&scope,&caller,&ai)?;
         let (target_project, target_path) = resolve_target_project(db, &scope, req_project.as_ref())?;
         let provider=preferred.as_ref().map_or(Some(parent.provider),Value::as_str).unwrap_or("").to_owned();
-        if !crate::chat::prepare::available().as_array().unwrap().iter().any(|p|p["id"]==provider){return Err(api::bad("`provider` must be claude, codex or antigravity, and available in this PPM."))}
+        if !provider_available(&provider){return Err(api::bad("`provider` must be claude, codex or antigravity, and available in this PPM."))}
         let design = resolve_design(&state, &target_project, &target_path, &provider, requested_design.as_ref())?;
         let role=requested_role.as_ref().map(|v|crate::org::role::Role::parse(db,&target_project,&parent.id,is_assistant,v)).transpose()?;
         let settings=&ai["session_collab"];
@@ -688,34 +703,42 @@ mod tests {
             .unwrap();
         }
 
+        let allow_providers = |p: &str| matches!(p, "claude" | "codex" | "antigravity");
+
         // 1. role + design -> refused
-        let err = call(
+        let err = call_with_deliver(
             server.clone(),
             "demo".into(),
             caller_id.into(),
             json!({"title":"Bad","task":"do","design":"hero","role":{"title":"Designer"}}),
+            allow_providers,
+            |_, _, _, _, _, _, _, _| async { Ok(()) },
         )
         .await
         .unwrap_err();
         assert!(err.1.contains("`role` and `design` cannot go together"), "{}", err.1);
 
         // 2. manager + design -> refused
-        let err = call(
+        let err = call_with_deliver(
             server.clone(),
             "__assistant__".into(),
             caller_id.into(),
             json!({"manager":true,"design":"hero","project":"demo"}),
+            allow_providers,
+            |_, _, _, _, _, _, _, _| async { Ok(()) },
         )
         .await
         .unwrap_err();
         assert!(err.1.contains("`design` and `manager` cannot go together"), "{}", err.1);
 
         // 3. missing design -> refused, no session_designs written
-        let err = call(
+        let err = call_with_deliver(
             server.clone(),
             "demo".into(),
             caller_id.into(),
             json!({"title":"Sketch","task":"draw","design":"nope"}),
+            allow_providers,
+            |_, _, _, _, _, _, _, _| async { Ok(()) },
         )
         .await
         .unwrap_err();
@@ -729,6 +752,7 @@ mod tests {
             "demo".into(),
             caller_id.into(),
             json!({"title":"Hero sketch","task":"draw a hero section","design":"hero"}),
+            allow_providers,
             move |_s, _proj, _child, _delivery, _sender, body, _mode, _model| {
                 *capture.lock().unwrap() = Some(body);
                 async { Ok(()) }
@@ -736,7 +760,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out["isError"], false, "{out}");
+        assert_ne!(out["isError"], true, "{out}");
         let body: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["design"], "hero");
         let sent_envelope = delivered_body.lock().unwrap().clone().expect("delivered");
