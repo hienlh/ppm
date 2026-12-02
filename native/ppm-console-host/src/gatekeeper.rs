@@ -604,6 +604,12 @@ fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[
 pub const SHORT_ID: usize = 8;
 
 fn short(id: &str) -> &str {
+    short_id(id)
+}
+
+/// The short form of a passkey id the log, the admin list and the `session` message show.
+pub fn short_id(id: &str) -> &str {
+    // Ids are base64url (ASCII), so slicing by bytes stays on a character boundary.
     &id[..id.len().min(SHORT_ID)]
 }
 

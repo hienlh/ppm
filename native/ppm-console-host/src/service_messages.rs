@@ -141,7 +141,12 @@ pub enum ServiceMsg {
     Session {
         session_id: String,
         path: Path,
-        /// True on the relay: the service refuses input above the user's own privileges.
+        /// The first 8 characters of the id of the passkey that opened the session, as the log and
+        /// the admin passkey list show it, so the viewer can tell the user which passkey this device
+        /// uses. Not a secret.
+        passkey_id: String,
+        /// True when the service refuses input above the signed-in user's own privileges (the
+        /// tunnel door unless an administrator gave it full rights).
         capped: bool,
         control: bool,
         displays: Vec<Display>,

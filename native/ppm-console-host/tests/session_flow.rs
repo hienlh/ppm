@@ -306,6 +306,26 @@ fn a_removed_passkey_loses_its_session_and_never_signs_in_again() {
     assert_eq!(svc2.join().unwrap(), None);
 }
 
+/// The session message names the passkey that opened it by the same short id the admin list and
+/// the log show, on enrollment and on a later sign-in.
+#[test]
+fn the_session_names_its_passkey_by_its_short_id() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(48);
+    let (link, _v, session, svc) = enroll(&w, Path::Relay, None, 48, &auth);
+    let short = w.gate.passkeys()[0].id.clone();
+    assert_eq!(short.len(), 8);
+    assert_eq!(session["passkeyId"].as_str(), Some(short.as_str()));
+    drop(link);
+    svc.join().unwrap();
+    let (mut l, theirs) = memory_pair();
+    let _svc = w.serve(theirs, Path::Relay, None);
+    let mut v = Viewer::new(Path::Relay, 49);
+    handshake(&mut l, &mut v);
+    l.send(&v.seal(&auth.assert(&v.th(), RELAY_RP, RELAY_ORIGIN))).unwrap();
+    assert_eq!(next(&mut l, &mut v, "session")["passkeyId"].as_str(), Some(short.as_str()));
+}
+
 /// `status` counts the passkeys enrolled on each door.
 #[test]
 fn the_overview_counts_passkeys_per_door() {

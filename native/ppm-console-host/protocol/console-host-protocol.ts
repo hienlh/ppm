@@ -153,6 +153,8 @@ export interface SessionMsg {
   t: "session";
   sessionId: B64u;
   path: Path;
+  /** The first 8 characters of the id of the passkey that opened this session, as the service's log and its admin passkey list show it. Not a secret; for telling the user which passkey this device uses. */
+  passkeyId: string;
   /** True when this session acts with the signed-in user's rights only: the tunnel door unless an administrator gave it full rights. False on the direct path and the relay, which reach every surface (PROTOCOL.md section 3). */
   capped: boolean;
   control: boolean;

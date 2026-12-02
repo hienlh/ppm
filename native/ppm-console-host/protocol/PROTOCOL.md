@@ -229,7 +229,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 
 | Message | Meaning |
 |---|---|
-| `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `capped`: `true` when the session acts with the signed-in user's rights only (the tunnel door unless an administrator gave it full rights), `false` on the direct path and the relay (section 3). `expiresAt` = Unix ms of the 8-hour cap |
+| `session{sessionId, path, passkeyId, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `passkeyId`: the first 8 characters of the id of the passkey that opened it, as the log and `list-passkeys` show it (not a secret). `capped`: `true` when the session acts with the signed-in user's rights only (the tunnel door unless an administrator gave it full rights), `false` on the direct path and the relay (section 3). `expiresAt` = Unix ms of the 8-hour cap |
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
 | `blocked{reason, surface}` | `reason` ∈ needs-direct (a capped session, i.e. the tunnel door by default, on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |

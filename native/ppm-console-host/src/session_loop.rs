@@ -226,6 +226,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     let session = ServiceMsg::Session {
         session_id: g.session_id.clone(),
         path,
+        passkey_id: crate::gatekeeper::short_id(&g.ticket.credential_id).to_string(),
         capped: g.capped,
         control: gate.control(g),
         displays: displays(&view),
