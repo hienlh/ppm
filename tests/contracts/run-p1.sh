@@ -130,7 +130,7 @@ if [ "$suite" = p10-settings ]; then
     set -- "$@" --ro-bind "$scratch/settings-hosts" /etc/hosts
 fi
 if [ "$suite" = basic-settings-appearance ]; then
-    printf '127.0.0.1 localhost blocked-host.example.test\n198.51.100.10 themes.example.test themes-cdn.example.test\n' > "$scratch/theme-hosts"
+    printf '127.0.0.1 localhost blocked-host.example.test\n198.51.100.10 themes.example.test wrong-cert.example.test\n198.51.100.20 themes-cdn.example.test\n' > "$scratch/theme-hosts"
     printf 'passwd: files\ngroup: files\nhosts: files\n' > "$scratch/theme-nsswitch.conf"
     set -- "$@" --ro-bind "$scratch/theme-hosts" /etc/hosts --ro-bind "$scratch/theme-nsswitch.conf" /etc/nsswitch.conf
 fi

@@ -11,6 +11,9 @@ assert.equal(process.env.HOME, "/scratch/home");
 const ALLOWED = new Set([
   "themes.example.test:443",
   "themes-cdn.example.test:443",
+  "wrong-cert.example.test:443",
+  "198.51.100.10:443",
+  "198.51.100.20:443",
 ]);
 
 const CRC_TABLE = new Uint32Array(256);
@@ -225,6 +228,7 @@ proxy.on("connect", (req, socket, head) => {
     socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     return;
   }
+  appendFileSync("/scratch/theme-peer-connects.log", `${req.url}\n`);
   const upstream = net.connect(18483, "127.0.0.1", () => {
     socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length) upstream.write(head);

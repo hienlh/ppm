@@ -125,7 +125,7 @@ async fn assert_host_allowed(url: &Url, deadline: Instant) -> Result<ResolvedHos
                 .map_err(|_| "getaddrinfo ENOTFOUND".to_string())?;
             let mut ips: Vec<IpAddr> = Vec::new();
             for addr in addrs {
-                let ip = addr.ip();
+                let ip = normalize_ip(addr.ip());
                 if !ips.contains(&ip) {
                     ips.push(ip);
                 }
@@ -167,10 +167,25 @@ fn quote_curl_config(text: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn has_https_proxy_env() -> bool {
-    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+fn connect_to_spec(host: &str, port: u16, ip: IpAddr) -> Result<String, String> {
+    if host.is_empty() || host.contains([':', '\r', '\n', '\0', ' ']) {
+        return Err("Invalid URL".into());
+    }
+    let ip_fmt = match normalize_ip(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    Ok(format!("{host}:{port}:{ip_fmt}:{port}"))
 }
 
 struct ParsedHeaders {
@@ -253,80 +268,135 @@ async fn kill_and_reap(child: &mut tokio::process::Child) {
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
 
+enum AttemptError {
+    /// TCP connection failed before receiving any HTTP response (curl exit 7); safe to try
+    /// another already-validated IP from the same hop's DNS answer.
+    ConnectFailed(String),
+    Terminal(String),
+}
+
 async fn fetch_one_hop(
     url: &Url,
     resolved: &ResolvedHost,
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<HopOutcome, String> {
+    fetch_one_hop_with_env(url, resolved, max_bytes, deadline, &[]).await
+}
+
+async fn fetch_one_hop_with_env(
+    url: &Url,
+    resolved: &ResolvedHost,
+    max_bytes: usize,
+    deadline: Instant,
+    env_overrides: &[(&str, Option<&str>)],
+) -> Result<HopOutcome, String> {
+    match resolved {
+        ResolvedHost::Literal => fetch_one_attempt(url, None, max_bytes, deadline, env_overrides)
+            .await
+            .map_err(|e| match e {
+                AttemptError::ConnectFailed(msg) | AttemptError::Terminal(msg) => msg,
+            }),
+        ResolvedHost::Domain { host, port, ips } => {
+            if ips.is_empty() {
+                return Err("DNS resolution failed".into());
+            }
+            let mut last_err: Option<String> = None;
+            for &ip in ips.iter().take(4) {
+                // Always bind destination to the validated IP via `connect-to`:
+                // - Direct connections and NO_PROXY bypasses connect strictly to `ip:port` without DNS re-lookup.
+                // - HTTP/HTTPS/SOCKS proxies receive the validated IP literal (`CONNECT <ip>:<port>` / SOCKS IP),
+                //   never the hostname, while curl preserves the origin hostname for TLS SNI, cert verification, and Host.
+                let spec = connect_to_spec(host, *port, ip)?;
+                match fetch_one_attempt(url, Some(&spec), max_bytes, deadline, env_overrides).await
+                {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(AttemptError::Terminal(msg)) => return Err(msg),
+                    Err(AttemptError::ConnectFailed(msg)) => {
+                        last_err = Some(msg);
+                        if Instant::now() >= deadline {
+                            return Err("Fetch timed out".into());
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| "Fetch failed".into()))
+        }
+    }
+}
+
+async fn fetch_one_attempt(
+    url: &Url,
+    connect_to: Option<&str>,
+    max_bytes: usize,
+    deadline: Instant,
+    env_overrides: &[(&str, Option<&str>)],
+) -> Result<HopOutcome, AttemptError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err("Fetch timed out".into());
+        return Err(AttemptError::Terminal("Fetch timed out".into()));
     }
     let timeout_secs = remaining.as_secs().saturating_add(1).max(1);
 
     let mut config = format!(
         "request = \"GET\"\nurl = {}\nheader = \"User-Agent: PPM-ThemeImport/1\"\n",
-        quote_curl_config(url.as_str())?
+        quote_curl_config(url.as_str()).map_err(AttemptError::Terminal)?
     );
-    // Pin DNS directly to the validated public IP when connecting without an env HTTPS proxy,
-    // preventing DNS-rebinding TOCTOU between our check and curl's connection.
-    if !has_https_proxy_env() {
-        if let ResolvedHost::Domain { host, port, ips } = resolved {
-            if !host.contains([':', '\r', '\n', '\0', ' ']) && !ips.is_empty() {
-                let addrs = ips
-                    .iter()
-                    .map(|ip| match ip {
-                        IpAddr::V4(v4) => v4.to_string(),
-                        IpAddr::V6(v6) => format!("[{v6}]"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                config.push_str(&format!(
-                    "resolve = {}\n",
-                    quote_curl_config(&format!("{host}:{port}:{addrs}"))?
-                ));
+    if let Some(spec) = connect_to {
+        config.push_str(&format!(
+            "connect-to = {}\n",
+            quote_curl_config(spec).map_err(AttemptError::Terminal)?
+        ));
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q",
+        "--silent",
+        "--show-error",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "0",
+        "--suppress-connect-headers",
+        "--include",
+        "--no-buffer",
+        "--max-time",
+        &timeout_secs.to_string(),
+        "--config",
+        "-",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    for (k, v) in env_overrides {
+        match v {
+            Some(val) => {
+                cmd.env(k, val);
+            }
+            None => {
+                cmd.env_remove(k);
             }
         }
     }
-
-    let mut child = Command::new("curl")
-        .args([
-            "-q",
-            "--silent",
-            "--show-error",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "0",
-            "--suppress-connect-headers",
-            "--include",
-            "--no-buffer",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
+    let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Fetch failed: {e}"))?;
+        .map_err(|e| AttemptError::Terminal(format!("Fetch failed: {e}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         match tokio::time::timeout_at(deadline, stdin.write_all(config.as_bytes())).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 kill_and_reap(&mut child).await;
-                return Err(format!("Fetch failed: {e}"));
+                return Err(AttemptError::Terminal(format!("Fetch failed: {e}")));
             }
             Err(_) => {
                 kill_and_reap(&mut child).await;
-                return Err("Fetch timed out".into());
+                return Err(AttemptError::Terminal("Fetch timed out".into()));
             }
         }
     }
@@ -344,7 +414,9 @@ async fn fetch_one_hop(
                 Some(p) => p,
                 None => {
                     kill_and_reap(&mut child).await;
-                    return Err("Fetch failed: malformed HTTP response headers".into());
+                    return Err(AttemptError::Terminal(
+                        "Fetch failed: malformed HTTP response headers".into(),
+                    ));
                 }
             };
             pending.drain(..body_start);
@@ -355,18 +427,20 @@ async fn fetch_one_hop(
         }
         if pending.len() > MAX_HEADER_BYTES {
             kill_and_reap(&mut child).await;
-            return Err("Fetch failed: response headers too large".into());
+            return Err(AttemptError::Terminal(
+                "Fetch failed: response headers too large".into(),
+            ));
         }
         let read_res = tokio::time::timeout_at(deadline, stdout.read(&mut buf)).await;
         let n = match read_res {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 kill_and_reap(&mut child).await;
-                return Err(format!("Fetch failed: {e}"));
+                return Err(AttemptError::Terminal(format!("Fetch failed: {e}")));
             }
             Err(_) => {
                 kill_and_reap(&mut child).await;
-                return Err("Fetch timed out".into());
+                return Err(AttemptError::Terminal("Fetch timed out".into()));
             }
         };
         if n == 0 {
@@ -374,16 +448,21 @@ async fn fetch_one_hop(
                 .await
                 .ok()
                 .and_then(|r| r.ok());
-            if exit.and_then(|s| s.code()) == Some(28) {
-                return Err("Fetch timed out".into());
+            let code = exit.and_then(|s| s.code());
+            if code == Some(28) {
+                return Err(AttemptError::Terminal("Fetch timed out".into()));
             }
             let stderr_text = stderr_task.await.unwrap_or_default();
             let detail = if !stderr_text.is_empty() {
                 stderr_text.trim_start_matches("curl: ").to_owned()
             } else {
-                format!("exit {}", exit.and_then(|s| s.code()).unwrap_or(-1))
+                format!("exit {}", code.unwrap_or(-1))
             };
-            return Err(format!("Fetch failed: {detail}"));
+            let msg = format!("Fetch failed: {detail}");
+            if code == Some(7) {
+                return Err(AttemptError::ConnectFailed(msg));
+            }
+            return Err(AttemptError::Terminal(msg));
         }
         pending.extend_from_slice(&buf[..n]);
     };
@@ -397,7 +476,10 @@ async fn fetch_one_hop(
 
     if !(200..300).contains(&headers.status) {
         kill_and_reap(&mut child).await;
-        return Err(format!("Fetch failed: HTTP {}", headers.status));
+        return Err(AttemptError::Terminal(format!(
+            "Fetch failed: HTTP {}",
+            headers.status
+        )));
     }
 
     if headers
@@ -406,7 +488,7 @@ async fn fetch_one_hop(
         || initial_body.len() > max_bytes
     {
         kill_and_reap(&mut child).await;
-        return Err("Response exceeds size limit".into());
+        return Err(AttemptError::Terminal("Response exceeds size limit".into()));
     }
 
     let mut body = initial_body;
@@ -416,11 +498,11 @@ async fn fetch_one_hop(
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 kill_and_reap(&mut child).await;
-                return Err(format!("Fetch failed: {e}"));
+                return Err(AttemptError::Terminal(format!("Fetch failed: {e}")));
             }
             Err(_) => {
                 kill_and_reap(&mut child).await;
-                return Err("Fetch timed out".into());
+                return Err(AttemptError::Terminal("Fetch timed out".into()));
             }
         };
         if n == 0 {
@@ -428,22 +510,22 @@ async fn fetch_one_hop(
         }
         if body.len().saturating_add(n) > max_bytes {
             kill_and_reap(&mut child).await;
-            return Err("Response exceeds size limit".into());
+            return Err(AttemptError::Terminal("Response exceeds size limit".into()));
         }
         body.extend_from_slice(&buf[..n]);
     }
 
     let exit = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(Ok(status)) => status,
-        Ok(Err(e)) => return Err(format!("Fetch failed: {e}")),
+        Ok(Err(e)) => return Err(AttemptError::Terminal(format!("Fetch failed: {e}"))),
         Err(_) => {
             kill_and_reap(&mut child).await;
-            return Err("Fetch timed out".into());
+            return Err(AttemptError::Terminal("Fetch timed out".into()));
         }
     };
     if !exit.success() {
         if exit.code() == Some(28) {
-            return Err("Fetch timed out".into());
+            return Err(AttemptError::Terminal("Fetch timed out".into()));
         }
         let stderr_text = stderr_task.await.unwrap_or_default();
         let detail = if !stderr_text.is_empty() {
@@ -451,7 +533,7 @@ async fn fetch_one_hop(
         } else {
             format!("exit {}", exit.code().unwrap_or(-1))
         };
-        return Err(format!("Fetch failed: {detail}"));
+        return Err(AttemptError::Terminal(format!("Fetch failed: {detail}")));
     }
 
     Ok(HopOutcome::Ok {
@@ -949,5 +1031,562 @@ mod tests {
             extract_vsix_themes(&repeated_bomb).unwrap_err(),
             "Archive too large when decompressed"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_to_spec_formats_addresses_and_fails_closed() {
+        assert_eq!(
+            connect_to_spec("themes.example.test", 443, "198.51.100.10".parse().unwrap()).unwrap(),
+            "themes.example.test:443:198.51.100.10:443"
+        );
+        assert_eq!(
+            connect_to_spec("themes.example.test", 8443, "2001:db8::1".parse().unwrap()).unwrap(),
+            "themes.example.test:8443:[2001:db8::1]:8443"
+        );
+        assert_eq!(
+            connect_to_spec(
+                "themes.example.test",
+                443,
+                "::ffff:198.51.100.10".parse().unwrap()
+            )
+            .unwrap(),
+            "themes.example.test:443:198.51.100.10:443"
+        );
+        for bad_host in ["", "a:b", "a b", "a\nb", "a\0b"] {
+            assert_eq!(
+                connect_to_spec(bad_host, 443, "198.51.100.10".parse().unwrap()).unwrap_err(),
+                "Invalid URL"
+            );
+        }
+
+        let url = Url::parse("https://themes.example.test/a.json").unwrap();
+        let empty = ResolvedHost::Domain {
+            host: "themes.example.test".into(),
+            port: 443,
+            ips: Vec::new(),
+        };
+        let err = fetch_one_hop_with_env(&url, &empty, 1024, Instant::now() + Duration::from_secs(5), &[])
+            .await
+            .err()
+            .expect("empty validated IP list must fail closed");
+        assert_eq!(err, "DNS resolution failed");
+    }
+
+    #[cfg(unix)]
+    mod curl_binding_tests {
+        use super::*;
+        use std::{
+            io::{BufReader, Read, Write},
+            net::{SocketAddr, TcpListener, TcpStream},
+            path::{Path, PathBuf},
+            sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Arc, Mutex,
+            },
+        };
+
+        struct RecordedRequest {
+            sni: Option<String>,
+            host: Option<String>,
+        }
+
+        struct LocalTlsServer {
+            addr: SocketAddr,
+            hits: Arc<AtomicUsize>,
+            requests: Arc<Mutex<Vec<RecordedRequest>>>,
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for LocalTlsServer {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                let _ = TcpStream::connect(self.addr);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        struct LocalConnectProxy {
+            addr: SocketAddr,
+            connects: Arc<Mutex<Vec<String>>>,
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for LocalConnectProxy {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                let _ = TcpStream::connect(self.addr);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        fn generate_self_signed_cert(dir: &Path, san_dns: &str) -> (PathBuf, PathBuf) {
+            let key_path = dir.join("key.pem");
+            let cert_path = dir.join("cert.pem");
+            let status = std::process::Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    &format!("/CN={san_dns}"),
+                    "-addext",
+                    &format!("subjectAltName=DNS:{san_dns}"),
+                    "-keyout",
+                    key_path.to_str().unwrap(),
+                    "-out",
+                    cert_path.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("openssl must be available for TLS test fixture");
+            assert!(status.success(), "openssl failed generating test cert");
+            (cert_path, key_path)
+        }
+
+        fn load_server_config(cert_path: &Path, key_path: &Path) -> Arc<rustls::ServerConfig> {
+            let mut cert_reader = BufReader::new(std::fs::File::open(cert_path).unwrap());
+            let cert_chain = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let mut key_reader = BufReader::new(std::fs::File::open(key_path).unwrap());
+            let key = rustls_pemfile::private_key(&mut key_reader)
+                .unwrap()
+                .expect("private key");
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            Arc::new(
+                rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(cert_chain, key)
+                    .unwrap(),
+            )
+        }
+
+        fn spawn_tls_server(bind: SocketAddr, tls_cfg: Arc<rustls::ServerConfig>) -> LocalTlsServer {
+            let listener = TcpListener::bind(bind).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_c = Arc::clone(&hits);
+            let reqs_c = Arc::clone(&requests);
+            let stop_c = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while let Ok((stream, _)) = listener.accept() {
+                    if stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                    let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&tls_cfg)) else {
+                        continue;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, stream);
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let mut got_headers = false;
+                    loop {
+                        match tls.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 8192
+                                {
+                                    got_headers = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !got_headers {
+                        continue;
+                    }
+                    let sni = tls.conn.server_name().map(str::to_owned);
+                    let host = String::from_utf8_lossy(&req_buf)
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("host")
+                                .then(|| v.trim().to_owned())
+                        });
+                    reqs_c.lock().unwrap().push(RecordedRequest { sni, host });
+                    let body = br#"{"type":"dark"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.write_all(body);
+                    let _ = tls.flush();
+                }
+            });
+            LocalTlsServer {
+                addr,
+                hits,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn spawn_connect_proxy(
+            allowed_target: Option<String>,
+            upstream: Option<SocketAddr>,
+        ) -> LocalConnectProxy {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connects = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let connects_c = Arc::clone(&connects);
+            let stop_c = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while let Ok((mut client, _)) = listener.accept() {
+                    if stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let connects_i = Arc::clone(&connects_c);
+                    let allowed_i = allowed_target.clone();
+                    std::thread::spawn(move || {
+                        let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(3)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        let header_end = loop {
+                            match client.read(&mut tmp) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break pos + 4;
+                                    }
+                                    if buf.len() > 8192 {
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        let head_str = String::from_utf8_lossy(&buf[..header_end]);
+                        let first = head_str.lines().next().unwrap_or("");
+                        let mut parts = first.split_ascii_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let target = parts.next().unwrap_or("").to_owned();
+                        if method != "CONNECT" {
+                            let _ = client.write_all(
+                                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            return;
+                        }
+                        connects_i.lock().unwrap().push(target.clone());
+                        if allowed_i.as_deref() != Some(target.as_str()) {
+                            let _ = client.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            return;
+                        }
+                        let Some(up_addr) = upstream else {
+                            let _ = client.write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            return;
+                        };
+                        let Ok(mut up) = TcpStream::connect(up_addr) else {
+                            let _ = client.write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            return;
+                        };
+                        if client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if header_end < buf.len() && up.write_all(&buf[header_end..]).is_err() {
+                            return;
+                        }
+                        let (Ok(mut c_read), Ok(mut u_write)) = (client.try_clone(), up.try_clone())
+                        else {
+                            return;
+                        };
+                        let t1 = std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut c_read, &mut u_write);
+                            let _ = u_write.shutdown(std::net::Shutdown::Write);
+                        });
+                        let _ = std::io::copy(&mut up, &mut client);
+                        let _ = client.shutdown(std::net::Shutdown::Write);
+                        let _ = t1.join();
+                    });
+                }
+            });
+            LocalConnectProxy {
+                addr,
+                connects,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        #[tokio::test]
+        async fn fetch_one_hop_binds_validated_ip_on_no_proxy_bypass_and_ignores_decoy() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (cert_path, key_path) = generate_self_signed_cert(tmp.path(), "localhost");
+            let tls_cfg = load_server_config(&cert_path, &key_path);
+
+            // Bind a decoy on 127.0.0.1:<port> (what `localhost` resolves to in /etc/hosts) and
+            // the pinned server on 127.0.0.2:<port>. If curl discards the validated IP on a direct
+            // or NO_PROXY-bypassed request, it will hit the decoy on 127.0.0.1 instead of 127.0.0.2.
+            let decoy = spawn_tls_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&tls_cfg));
+            let port = decoy.addr.port();
+            let pinned = spawn_tls_server(
+                SocketAddr::new("127.0.0.2".parse().unwrap(), port),
+                Arc::clone(&tls_cfg),
+            );
+            let proxy = spawn_connect_proxy(None, None);
+
+            let url = Url::parse(&format!("https://localhost:{port}/theme.json")).unwrap();
+            let resolved = ResolvedHost::Domain {
+                host: "localhost".into(),
+                port,
+                ips: vec!["127.0.0.2".parse().unwrap()],
+            };
+            let ca = cert_path.to_str().unwrap();
+            let proxy_url = format!("http://{}", proxy.addr);
+
+            // 1. Direct mode (no proxy env): must hit pinned 127.0.0.2, never decoy 127.0.0.1.
+            let direct_env: [(&str, Option<&str>); 7] = [
+                ("CURL_CA_BUNDLE", Some(ca)),
+                ("HTTPS_PROXY", None),
+                ("https_proxy", None),
+                ("ALL_PROXY", None),
+                ("all_proxy", None),
+                ("NO_PROXY", None),
+                ("no_proxy", None),
+            ];
+            let res1 = fetch_one_hop_with_env(
+                &url,
+                &resolved,
+                MAX_JSON_BYTES,
+                Instant::now() + Duration::from_secs(10),
+                &direct_env,
+            )
+            .await
+            .expect("direct pinned fetch must succeed");
+            match res1 {
+                HopOutcome::Ok { bytes, .. } => assert_eq!(bytes, br#"{"type":"dark"}"#),
+                HopOutcome::Redirect { .. } => panic!("expected 200 OK"),
+            }
+
+            // 2. Proxy bypass (HTTPS_PROXY + ALL_PROXY set, NO_PROXY=localhost): must bypass proxy
+            //    AND still connect strictly to pinned 127.0.0.2 (never re-resolving to 127.0.0.1).
+            let bypass_env: [(&str, Option<&str>); 7] = [
+                ("CURL_CA_BUNDLE", Some(ca)),
+                ("HTTPS_PROXY", Some(&proxy_url)),
+                ("https_proxy", Some(&proxy_url)),
+                ("ALL_PROXY", Some(&proxy_url)),
+                ("all_proxy", Some(&proxy_url)),
+                ("NO_PROXY", Some("localhost")),
+                ("no_proxy", Some("localhost")),
+            ];
+            let res2 = fetch_one_hop_with_env(
+                &url,
+                &resolved,
+                MAX_JSON_BYTES,
+                Instant::now() + Duration::from_secs(10),
+                &bypass_env,
+            )
+            .await
+            .expect("NO_PROXY bypassed pinned fetch must succeed");
+            match res2 {
+                HopOutcome::Ok { bytes, .. } => assert_eq!(bytes, br#"{"type":"dark"}"#),
+                HopOutcome::Redirect { .. } => panic!("expected 200 OK"),
+            }
+
+            assert_eq!(decoy.hits.load(Ordering::SeqCst), 0, "decoy 127.0.0.1 must never be hit");
+            assert!(proxy.connects.lock().unwrap().is_empty(), "NO_PROXY must bypass proxy");
+            assert_eq!(pinned.hits.load(Ordering::SeqCst), 2);
+            let reqs = pinned.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            for r in reqs.iter() {
+                assert_eq!(r.sni.as_deref(), Some("localhost"));
+                assert_eq!(r.host.as_deref(), Some(format!("localhost:{port}").as_str()));
+            }
+            drop(reqs);
+
+            // 3. Origin TLS verification is preserved on bypass: wrong hostname fails cert check.
+            let wrong_url =
+                Url::parse(&format!("https://wrong.example.test:{port}/theme.json")).unwrap();
+            let wrong_resolved = ResolvedHost::Domain {
+                host: "wrong.example.test".into(),
+                port,
+                ips: vec!["127.0.0.2".parse().unwrap()],
+            };
+            let wrong_env: [(&str, Option<&str>); 7] = [
+                ("CURL_CA_BUNDLE", Some(ca)),
+                ("HTTPS_PROXY", Some(&proxy_url)),
+                ("https_proxy", Some(&proxy_url)),
+                ("ALL_PROXY", None),
+                ("all_proxy", None),
+                ("NO_PROXY", Some("wrong.example.test")),
+                ("no_proxy", Some("wrong.example.test")),
+            ];
+            let err = fetch_one_hop_with_env(
+                &wrong_url,
+                &wrong_resolved,
+                MAX_JSON_BYTES,
+                Instant::now() + Duration::from_secs(10),
+                &wrong_env,
+            )
+            .await
+            .err()
+            .expect("mismatched TLS hostname must fail closed");
+            assert!(err.starts_with("Fetch failed:"), "unexpected error: {err}");
+        }
+
+        #[tokio::test]
+        async fn fetch_one_hop_binds_validated_ip_through_https_proxy_and_verifies_origin_tls() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (cert_path, key_path) = generate_self_signed_cert(tmp.path(), "good.example.test");
+            let tls_cfg = load_server_config(&cert_path, &key_path);
+
+            let upstream = spawn_tls_server("127.0.0.1:0".parse().unwrap(), tls_cfg);
+            // Proxy accepts ONLY the exact validated IP literal target `198.51.100.42:443`.
+            // If curl ever sends the hostname `good.example.test:443`, the proxy refuses with 403.
+            let proxy = spawn_connect_proxy(
+                Some("198.51.100.42:443".into()),
+                Some(upstream.addr),
+            );
+
+            let ca = cert_path.to_str().unwrap();
+            let proxy_url = format!("http://{}", proxy.addr);
+            let proxy_env: [(&str, Option<&str>); 7] = [
+                ("CURL_CA_BUNDLE", Some(ca)),
+                ("HTTPS_PROXY", Some(&proxy_url)),
+                ("https_proxy", Some(&proxy_url)),
+                ("ALL_PROXY", None),
+                ("all_proxy", None),
+                ("NO_PROXY", None),
+                ("no_proxy", None),
+            ];
+
+            let good_url = Url::parse("https://good.example.test/theme.json").unwrap();
+            let good_resolved = ResolvedHost::Domain {
+                host: "good.example.test".into(),
+                port: 443,
+                ips: vec!["198.51.100.42".parse().unwrap()],
+            };
+            let res = fetch_one_hop_with_env(
+                &good_url,
+                &good_resolved,
+                MAX_JSON_BYTES,
+                Instant::now() + Duration::from_secs(10),
+                &proxy_env,
+            )
+            .await
+            .expect("proxied fetch with validated IP binding must succeed");
+            match res {
+                HopOutcome::Ok { bytes, .. } => assert_eq!(bytes, br#"{"type":"dark"}"#),
+                HopOutcome::Redirect { .. } => panic!("expected 200 OK"),
+            }
+
+            {
+                let connects = proxy.connects.lock().unwrap();
+                assert_eq!(connects.as_slice(), &["198.51.100.42:443"]);
+            }
+            {
+                let reqs = upstream.requests.lock().unwrap();
+                assert_eq!(reqs.len(), 1);
+                assert_eq!(reqs[0].sni.as_deref(), Some("good.example.test"));
+                assert_eq!(reqs[0].host.as_deref(), Some("good.example.test"));
+            }
+
+            // Proxied request to a different origin hostname bound to the same validated IP must
+            // still send the IP literal in CONNECT and reject the mismatched TLS certificate.
+            let wrong_url = Url::parse("https://wrong.example.test/theme.json").unwrap();
+            let wrong_resolved = ResolvedHost::Domain {
+                host: "wrong.example.test".into(),
+                port: 443,
+                ips: vec!["198.51.100.42".parse().unwrap()],
+            };
+            let err = fetch_one_hop_with_env(
+                &wrong_url,
+                &wrong_resolved,
+                MAX_JSON_BYTES,
+                Instant::now() + Duration::from_secs(10),
+                &proxy_env,
+            )
+            .await
+            .err()
+            .expect("proxied fetch must verify TLS certificate against origin hostname");
+            assert!(err.starts_with("Fetch failed:"), "unexpected error: {err}");
+            assert_eq!(
+                proxy.connects.lock().unwrap().as_slice(),
+                &["198.51.100.42:443", "198.51.100.42:443"]
+            );
+        }
+
+        #[tokio::test]
+        async fn fetch_one_hop_falls_back_across_validated_ips_on_connect_error() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (cert_path, key_path) = generate_self_signed_cert(tmp.path(), "dual.example.test");
+            let tls_cfg = load_server_config(&cert_path, &key_path);
+
+            // Reserve a port on 127.0.0.3 (guaranteed closed) and serve TLS on 127.0.0.2:<port>.
+            let closed = TcpListener::bind("127.0.0.3:0").unwrap();
+            let port = closed.local_addr().unwrap().port();
+            drop(closed);
+            let live = spawn_tls_server(
+                SocketAddr::new("127.0.0.2".parse().unwrap(), port),
+                tls_cfg,
+            );
+
+            let url = Url::parse(&format!("https://dual.example.test:{port}/theme.json")).unwrap();
+            let resolved = ResolvedHost::Domain {
+                host: "dual.example.test".into(),
+                port,
+                ips: vec!["127.0.0.3".parse().unwrap(), "127.0.0.2".parse().unwrap()],
+            };
+            let ca = cert_path.to_str().unwrap();
+            let env: [(&str, Option<&str>); 7] = [
+                ("CURL_CA_BUNDLE", Some(ca)),
+                ("HTTPS_PROXY", None),
+                ("https_proxy", None),
+                ("ALL_PROXY", None),
+                ("all_proxy", None),
+                ("NO_PROXY", None),
+                ("no_proxy", None),
+            ];
+            let res = fetch_one_hop_with_env(
+                &url,
+                &resolved,
+                MAX_JSON_BYTES,
+                Instant::now() + Duration::from_secs(10),
+                &env,
+            )
+            .await
+            .expect("second validated IP should succeed after connect error on first");
+            match res {
+                HopOutcome::Ok { bytes, .. } => assert_eq!(bytes, br#"{"type":"dark"}"#),
+                HopOutcome::Redirect { .. } => panic!("expected 200 OK"),
+            }
+            assert_eq!(live.hits.load(Ordering::SeqCst), 1);
+            let reqs = live.requests.lock().unwrap();
+            assert_eq!(reqs[0].sni.as_deref(), Some("dual.example.test"));
+        }
     }
 }

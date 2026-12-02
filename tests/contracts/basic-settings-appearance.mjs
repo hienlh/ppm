@@ -205,11 +205,21 @@ for (const ipv6 of ["https://[::1]/x", "https://[::ffff:127.0.0.1]/x", "https://
   const rs6 = await call("rs", "/api/settings/themes", "POST", { source: "url", value: ipv6 });
   check("rust refuses blocked ipv6 literal " + ipv6, rs6.status === 400 && rs6.body?.error === "Blocked IP address", rs6);
 }
+const wrongCert = await Promise.all(["ts", "rs"].map((side) => call(side, "/api/settings/themes", "POST", { source: "url", value: "https://wrong-cert.example.test/midnight.json" })));
+check("both servers reject mismatched TLS cert on origin hostname", wrongCert[0].status === 400 && wrongCert[1].status === 400 && wrongCert[0].body?.ok === false && wrongCert[1].body?.ok === false, { ts: wrongCert[0], rs: wrongCert[1] });
 const forbiddenConnects = existsSync("/scratch/theme-peer-forbidden")
   ? readFileSync("/scratch/theme-peer-forbidden", "utf8").split("\n").map((s) => s.trim()).filter(Boolean)
   : [];
 const ssrfConnects = forbiddenConnects.filter((h) => !/^(registry\.npmjs\.org|github\.com|api\.github\.com):443$/i.test(h));
 check("proxy saw zero SSRF or unexpected CONNECT attempts", ssrfConnects.length === 0, { forbiddenConnects, ssrfConnects });
+const seenConnects = existsSync("/scratch/theme-peer-connects.log")
+  ? readFileSync("/scratch/theme-peer-connects.log", "utf8").split("\n").map((s) => s.trim()).filter(Boolean)
+  : [];
+check(
+  "rust bound proxied CONNECT destinations to validated IPs on both origin and redirected hops",
+  seenConnects.includes("198.51.100.10:443") && seenConnects.includes("198.51.100.20:443"),
+  { seenConnects },
+);
 await post("needs login", { source: "json", value: "{}" }, { login: false });
 await compare("the list, oldest first", "/api/settings/themes", "GET", undefined, { normalize: ids });
 const kinds = (r) => r.body.data.themes?.[0]?.id;
