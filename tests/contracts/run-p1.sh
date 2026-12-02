@@ -175,6 +175,10 @@ if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] 
     if [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ] || [ "$suite" = p8-tab-tools ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
     set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
 fi
+if [ "$suite" = p8-tab-tools ]; then
+    # Both servers register Cursor only when `cursor-agent` is on PATH (a stand-in that exits 0), and Antigravity when a brain dir exists.
+    set -- "$@" --ro-bind /usr/bin/true /tools/cursor-agent
+fi
 if [ "$suite" = p1-ui-new ] || [ "$suite" = p7-extensions ]; then
     set -- "$@" --ro-bind "${PLAYWRIGHT_DIR:?}" /playwright --ro-bind "${CHROMIUM_DIR:?}" /chrome --setenv PLAYWRIGHT_MODULE /playwright/index.mjs --setenv CHROME /chrome/chrome
 fi
@@ -194,6 +198,7 @@ fi
   --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
   --setenv PPM_RS_PORT "$rust_port" --setenv PPM_REF_PORT "$ts_port" --setenv PPM_TS_PORT "$ts_port" --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   "$@" /bin/sh -ec '
+    if [ "$PPM_CONTRACT" = p8-tab-tools ]; then mkdir -p "$HOME/.gemini/antigravity/brain"; fi
     if [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p1-ui-new ]; then
       python3 /contracts/p6-app-server.py --serve &
       codex_fake=$!

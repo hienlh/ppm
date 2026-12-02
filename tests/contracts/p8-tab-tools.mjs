@@ -9,7 +9,8 @@
 //    itself is not obtainable over HTTP, so that half is the unit tests' — here the deleted chat's calls are not asked of
 //    the first chat's device).
 import assert from "node:assert/strict";
-import {mkdirSync,writeFileSync,appendFileSync,statSync,utimesSync,openSync,writeSync,closeSync,existsSync,readdirSync} from "node:fs";
+import {mkdirSync,writeFileSync,appendFileSync,statSync,utimesSync,openSync,writeSync,closeSync,existsSync,readdirSync,rmSync} from "node:fs";
+import {createHash} from "node:crypto";
 import {Database} from "bun:sqlite";
 import {runPaired,toolText} from "./p8-assistant-tools-lib.mjs";
 
@@ -395,7 +396,7 @@ await runPaired("AI tab tools",async kit=>{
   const fslug=findDir.replace(/[^a-zA-Z0-9]/g,"-");
   mkdirSync(H+"/.claude/projects/"+fslug,{recursive:true});
   const names=new Map();
-  const lab=t=>String(t).replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g,m=>names.get(m)??"UNKNOWN-ID");
+  const lab=t=>{let out=String(t).replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g,m=>names.get(m)??"UNKNOWN-ID");for(const [k,v] of names)if(!/^[0-9a-f]{8}-/.test(k))out=out.replaceAll(k,v);return out;};
   const fsession=async()=>{const id=(await call("POST","/api/project/find/chat/sessions",{providerId:"claude",title:"Search chat"}))[1].data.id;names.set(id,"searcher");return id;};
   // A Claude record names the session it belongs to, so each is a function of the chat's id.
   const crec=o=>sid=>JSON.stringify({isSidechain:false,sessionId:sid,version:"2.1.0",cwd:findDir,...o})+"\n";
@@ -472,6 +473,54 @@ await runPaired("AI tab tools",async kit=>{
   assert.equal((await call("DELETE","/api/project/find/chat/sessions/"+pelican))[0],200);
   await settleIndex("pelican");
   await sessShape("after a chat was deleted",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}]]);
+
+  // ---- Cursor and Antigravity chats found by their content, with no chat row: both providers' sessions are files in the shared HOME, so
+  // each side writes its own (an id per side, mapped to one name) and removes them when done. Antigravity is listed per project in both.
+  // Cursor is listed per project only in ppm-rs: the pinned build has no `listSessionsByDir` for Cursor, so every Cursor chat on disk
+  // is indexed under whichever project's chat list is searched (deviation, proven below by a chat of another project).
+  const elsewhere=root+"/elsewhere";
+  const agyBrain=H+"/.gemini/antigravity/brain";
+  const putAgy=(id,project,user,reply)=>{
+    const logs=agyBrain+"/"+id+"/.system_generated/logs";mkdirSync(logs,{recursive:true});
+    writeFileSync(logs+"/transcript.jsonl",
+      JSON.stringify({step_index:0,type:"USER_INPUT",created_at:"2026-12-01T13:00:00.000Z",content:"Command Working Directory: "+project+"\n<USER_REQUEST>\n"+user+"\n</USER_REQUEST>"})+"\n"+
+      JSON.stringify({step_index:1,type:"PLANNER_RESPONSE",created_at:"2026-12-01T13:00:05.000Z",content:reply})+"\n");
+  };
+  const cursorDir=id=>project=>H+"/.cursor/chats/"+createHash("md5").update(project).digest("hex")+"/"+id;
+  const putCursor=(id,project,name,user,reply)=>{
+    const dir=cursorDir(id)(project);mkdirSync(dir,{recursive:true});
+    const cdb=new Database(dir+"/store.db");
+    cdb.run("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");cdb.run("CREATE TABLE blobs (id TEXT, data BLOB)");
+    cdb.run("INSERT INTO meta VALUES ('0', ?)",[Buffer.from(JSON.stringify({name,createdAt:Date.parse("2026-12-01T14:00:00.000Z")})).toString("hex")]);
+    cdb.run("INSERT INTO blobs VALUES ('b1', ?)",[Buffer.from(JSON.stringify({role:"user",content:"<user_query>\n"+user+"\n</user_query>"}))]);
+    cdb.run("INSERT INTO blobs VALUES ('b2', ?)",[Buffer.from(JSON.stringify({role:"assistant",content:reply}))]);
+    cdb.close();
+  };
+  const agyHere=("agyhere"+label+"0000").slice(0,16),agyAway=("agyaway"+label+"0000").slice(0,16);
+  const curHere="cur-here-"+label,curAway="cur-away-"+label;
+  names.set(agyHere,"agy-here");names.set(agyAway,"agy-away");names.set(curHere,"cursor-here");names.set(curAway,"cursor-away");
+  putAgy(agyHere,findDir,"Count the pond creatures","We found one axolotl in the pond");
+  putAgy(agyAway,elsewhere,"Count the jungle creatures","We found one ocelot in the jungle");
+  putCursor(curHere,findDir,"Cursor birds","Watch the sky","The kestrel hovers over the field");
+  putCursor(curAway,elsewhere,"Cursor hills","Watch the hills","The ibex climbs the ridge");
+  try{
+    await settleIndex("axolotl");
+    await sessShape("an Antigravity and a Cursor chat of the project, found by what they say",[
+      ["search_sessions",{query:"axolotl"}],["search_sessions",{query:"pond creatures"}],["search_sessions",{query:"kestrel"}],["search_sessions",{query:"Cursor birds"}],
+      ["search_sessions",{query:"ocelot"}],["search_sessions",{query:"jungle"}],
+    ]);
+    // The Cursor chat of another project: the pinned build lists it under this project, ppm-rs does not.
+    escapeQueries=true;
+    const prober=await fsession();
+    const probe=await turn(prober,[["search_sessions",{query:"ibex"}],["search_sessions",{query:"Cursor hills"}]],()=>({opened:true}),"","find");
+    escapeQueries=false;
+    const seen=lab(probe.results.join("\n"));
+    if(label==="rust")assert.ok(!/cursor-away/.test(seen),"ppm-rs does not list another project's Cursor chat: "+seen);
+    else assert.ok(/cursor-away[^\n]*ibex/.test(seen)&&/Title matches[^`]*cursor-away/.test(seen),"the pinned build finds another project's Cursor chat by its text and its title: "+seen);
+  }finally{
+    for(const id of [agyHere,agyAway])rmSync(agyBrain+"/"+id,{recursive:true,force:true});
+    for(const id of [curHere,curAway])for(const proj of [findDir,elsewhere])rmSync(cursorDir(id)(proj),{recursive:true,force:true});
+  }
 
   // ---- a transcript that moves under the reader. Hand-written Claude transcripts in the shared HOME (both servers read the same file):
   // a same-size rewrite, one that keeps the mtime, one that shifts every later record, and an append — each read must answer the file
