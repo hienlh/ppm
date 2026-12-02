@@ -885,6 +885,219 @@ pub(crate) fn create_symlink(target: &str, link: &Path) -> io::Result<()> {
     }
 }
 
+/// Checked positive OS process ID (`1..=i32::MAX`), safe across Unix and Windows without wrapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProcessId(std::num::NonZeroI32);
+
+impl ProcessId {
+    pub(crate) fn from_raw(raw: i32) -> Option<Self> {
+        if raw <= 0 {
+            None
+        } else {
+            std::num::NonZeroI32::new(raw).map(Self)
+        }
+    }
+
+    pub(crate) fn from_u32(raw: u32) -> Option<Self> {
+        i32::try_from(raw).ok().and_then(Self::from_raw)
+    }
+
+    pub(crate) fn from_i64(raw: i64) -> Option<Self> {
+        i32::try_from(raw).ok().and_then(Self::from_raw)
+    }
+
+    pub(crate) fn as_raw_nonzero(self) -> std::num::NonZeroI32 {
+        self.0
+    }
+
+    pub(crate) fn as_i32(self) -> i32 {
+        self.0.get()
+    }
+
+    pub(crate) fn as_u32(self) -> u32 {
+        self.0.get() as u32
+    }
+}
+
+/// Returns true if `pid` is currently running and owned/queryable by this user (Unix `kill(pid, 0) == 0`;
+/// Windows `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess == STILL_ACTIVE`).
+pub(crate) fn pid_is_alive(pid: ProcessId) -> bool {
+    #[cfg(unix)]
+    {
+        rustix::process::Pid::from_raw(pid.as_i32())
+            .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+    }
+    #[cfg(windows)]
+    {
+        windows_pid_status(pid.as_u32()) == WindowsPidStatus::Alive
+    }
+}
+
+/// Returns true if `pid` exists (even if owned by another user: Unix `EPERM`, Windows `ERROR_ACCESS_DENIED`).
+pub(crate) fn pid_exists(pid: ProcessId) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(p) = rustix::process::Pid::from_raw(pid.as_i32()) else {
+            return false;
+        };
+        match rustix::process::test_kill_process(p) {
+            Ok(()) => true,
+            Err(e) => e != rustix::io::Errno::SRCH,
+        }
+    }
+    #[cfg(windows)]
+    {
+        matches!(
+            windows_pid_status(pid.as_u32()),
+            WindowsPidStatus::Alive | WindowsPidStatus::AccessDenied
+        )
+    }
+}
+
+/// Requests graceful termination of `pid` (Unix `SIGTERM`; Windows `TerminateProcess`).
+pub(crate) fn terminate_pid(pid: ProcessId) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let p = rustix::process::Pid::from_raw(pid.as_i32())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid PID"))?;
+        rustix::process::kill_process(p, rustix::process::Signal::TERM).map_err(io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        windows_terminate_pid(pid.as_u32())
+    }
+}
+
+/// Force-kills `pid` (Unix `SIGKILL`; Windows `TerminateProcess`).
+pub(crate) fn kill_pid(pid: ProcessId) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let p = rustix::process::Pid::from_raw(pid.as_i32())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid PID"))?;
+        rustix::process::kill_process(p, rustix::process::Signal::KILL).map_err(io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        windows_terminate_pid(pid.as_u32())
+    }
+}
+
+/// Returns the command line of `pid`, when readable (Linux `/proc/<pid>/cmdline`, macOS `ps`,
+/// Windows `NtQueryInformationProcess(ProcessCommandLineInformation)`).
+pub(crate) fn process_cmdline(pid: ProcessId) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = fs::read(format!("/proc/{}/cmdline", pid.as_u32())).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(
+            bytes
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.as_u32().to_string(), "-o", "command="])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    }
+    #[cfg(windows)]
+    {
+        windows_process_cmdline(pid.as_u32())
+    }
+}
+
+/// Creates `path` and any missing parent directories with owner-only privacy (`0700` on Unix;
+/// protected owner-only DACL at creation time on Windows).
+pub(crate) fn create_dir_all_private_0700(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).recursive(true).create(path)
+    }
+    #[cfg(windows)]
+    {
+        windows_create_dir_all_private(path)
+    }
+}
+
+/// Reads the `(device_or_volume, inode_or_file_index)` identity of `path` (following symlinks,
+/// matching `std::fs::metadata` semantics on Unix and opening with `FILE_SHARE_ALL` on Windows).
+pub(crate) fn file_identity_from_path(path: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(path)?;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        file_identity(&f)
+    }
+}
+
+/// Returns the current Unix UID, or `None` on Windows.
+pub(crate) fn current_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(rustix::process::getuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Creates a single-instance, local-only, owner-private Windows Named Pipe server.
+#[cfg(windows)]
+pub(crate) fn create_private_named_pipe(
+    name: &str,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    let sd = windows_private_security_descriptor(false)?;
+    let mut sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: sd.0,
+        b_inherit_handle: 0,
+    };
+    unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(
+                name,
+                &mut sa as *mut SecurityAttributes as *mut c_void,
+            )
+    }
+}
+
 // ---- Windows Win32 / NT FFI helpers ----
 
 #[cfg(windows)]
@@ -1572,9 +1785,270 @@ fn windows_private_security_descriptor(for_dir: bool) -> io::Result<LocalMemGuar
     Ok(LocalMemGuard(sd))
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowsPidStatus {
+    Alive,
+    AccessDenied,
+    Gone,
+}
+
+#[cfg(windows)]
+fn windows_pid_status(pid: u32) -> WindowsPidStatus {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+        fn GetExitCodeProcess(hProcess: *mut c_void, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+            WindowsPidStatus::AccessDenied
+        } else {
+            WindowsPidStatus::Gone
+        };
+    }
+    let mut code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok != 0 && code == STILL_ACTIVE {
+        WindowsPidStatus::Alive
+    } else {
+        WindowsPidStatus::Gone
+    }
+}
+
+#[cfg(windows)]
+fn windows_terminate_pid(pid: u32) -> io::Result<()> {
+    use std::ffi::c_void;
+
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+        fn TerminateProcess(hProcess: *mut c_void, uExitCode: u32) -> i32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            Err(io::Error::new(io::ErrorKind::NotFound, "process not found"))
+        } else {
+            Err(err)
+        };
+    }
+    let ok = unsafe { TerminateProcess(handle, 1) };
+    let err = if ok == 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+    match err {
+        None => Ok(()),
+        Some(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_cmdline(pid: u32) -> Option<String> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let _guard = HandleGuard(handle);
+
+    let mut needed: u32 = 1024;
+    for _ in 0..3 {
+        let len = (needed as usize).max(std::mem::size_of::<UnicodeString>());
+        if len > 1024 * 1024 {
+            return None;
+        }
+        let words = len.div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let buf_bytes = words * std::mem::size_of::<usize>();
+        let mut returned: u32 = 0;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf_bytes as u32,
+                &mut returned,
+            )
+        };
+        if matches!(
+            status,
+            STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_OVERFLOW | STATUS_BUFFER_TOO_SMALL
+        ) {
+            if returned <= needed {
+                return None;
+            }
+            needed = returned;
+            continue;
+        }
+        if status < 0 {
+            return None;
+        }
+        let uname = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
+        let byte_len = uname.length as usize;
+        if byte_len == 0 || byte_len % 2 != 0 || uname.buffer.is_null() {
+            return None;
+        }
+        let start = buf.as_ptr() as usize;
+        let end = start + buf_bytes;
+        let ptr = uname.buffer as usize;
+        let ptr_end = ptr.checked_add(byte_len)?;
+        if ptr < start || ptr_end > end {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(uname.buffer, byte_len / 2) };
+        let cmd = OsString::from_wide(slice).to_string_lossy().into_owned();
+        return (!cmd.is_empty()).then_some(cmd);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_create_dir_all_private(path: &Path) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateDirectoryW(
+            lpPathName: *const u16,
+            lpSecurityAttributes: *const SecurityAttributes,
+        ) -> i32;
+    }
+
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !is_symlink_or_reparse(&meta) && meta.is_dir() {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "path exists and is not a directory",
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let sd = windows_private_security_descriptor(true)?;
+    let sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: sd.0,
+        b_inherit_handle: 0,
+    };
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    if unsafe { CreateDirectoryW(path_w.as_ptr(), &sa) } == 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            let meta = fs::symlink_metadata(path)?;
+            if !is_symlink_or_reparse(&meta) && meta.is_dir() {
+                return Ok(());
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_id_and_liveness_work_cross_platform() {
+        assert!(ProcessId::from_raw(0).is_none());
+        assert!(ProcessId::from_raw(-1).is_none());
+        assert!(ProcessId::from_i64(i64::from(i32::MAX) + 1).is_none());
+        let me = ProcessId::from_u32(std::process::id()).unwrap();
+        assert_eq!(me.as_u32(), std::process::id());
+        assert!(pid_is_alive(me));
+        assert!(pid_exists(me));
+        assert!(process_cmdline(me).is_some_and(|c| !c.is_empty()));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let priv_dir = tmp.path().join("a/b/private");
+        create_dir_all_private_0700(&priv_dir).unwrap();
+        create_dir_all_private_0700(&priv_dir).unwrap();
+        assert!(priv_dir.is_dir());
+        let fpath = priv_dir.join("id.txt");
+        fs::write(&fpath, b"x").unwrap();
+        assert_eq!(
+            file_identity_from_path(&fpath).unwrap(),
+            path_identity_nofollow(&fpath).unwrap()
+        );
+    }
 
     #[test]
     fn windows_path_prefix_and_component_checks_block_escapes() {

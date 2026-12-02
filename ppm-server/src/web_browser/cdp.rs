@@ -4,10 +4,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Write},
     net::{Ipv4Addr, TcpListener},
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -15,6 +12,12 @@ use std::{
         Arc, Mutex,
     },
     time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
+    io::{Read, Write},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    os::unix::process::CommandExt,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -33,9 +36,16 @@ pub enum CdpTransportKind {
 }
 
 pub fn preferred_transport() -> CdpTransportKind {
-    match std::env::var("PPM_WEB_BROWSER_CDP").ok().as_deref() {
-        Some("port") => CdpTransportKind::Port,
-        _ => CdpTransportKind::Pipe,
+    #[cfg(unix)]
+    {
+        match std::env::var("PPM_WEB_BROWSER_CDP").ok().as_deref() {
+            Some("port") => CdpTransportKind::Port,
+            _ => CdpTransportKind::Pipe,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        CdpTransportKind::Port
     }
 }
 
@@ -111,24 +121,8 @@ pub fn free_loopback_port() -> Result<u16, String> {
     Ok(port)
 }
 
-fn process_cmdline(pid: i32) -> Option<String> {
-    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(
-        bytes
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
-}
-
-pub(crate) fn parse_positive_pid(v: &Value) -> Option<rustix::process::Pid> {
-    let raw = v.as_i64().and_then(|n| i32::try_from(n).ok()).filter(|&p| p > 0)?;
-    rustix::process::Pid::from_raw(raw)
+pub(crate) fn parse_positive_pid(v: &Value) -> Option<crate::platform::ProcessId> {
+    v.as_i64().and_then(crate::platform::ProcessId::from_i64)
 }
 
 pub async fn kill_orphan_chrome(home: &Path) {
@@ -144,17 +138,16 @@ pub async fn kill_orphan_chrome(home: &Path) {
         parse_positive_pid(&record["pid"]),
         record["profileDir"].as_str(),
     ) {
-        let raw_pid = pid.as_raw_nonzero().get();
-        if process_cmdline(raw_pid).is_some_and(|cmd| cmd.contains(profile)) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        if crate::platform::process_cmdline(pid).is_some_and(|cmd| cmd.contains(profile)) {
+            let _ = crate::platform::terminate_pid(pid);
             for _ in 0..20 {
-                if rustix::process::test_kill_process(pid).is_err() {
+                if !crate::platform::pid_is_alive(pid) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            if rustix::process::test_kill_process(pid).is_ok() {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            if crate::platform::pid_is_alive(pid) {
+                let _ = crate::platform::kill_pid(pid);
             }
         }
     }
@@ -498,11 +491,7 @@ impl RunningChrome {
     pub async fn stop(self) {
         let _ = self.cdp.send("Browser.close", json!({}), None).await;
         self.cdp.close();
-        if let Some(pid) = i32::try_from(self.pid)
-            .ok()
-            .filter(|&p| p > 0)
-            .and_then(rustix::process::Pid::from_raw)
-        {
+        if let Some(pid) = crate::platform::ProcessId::from_u32(self.pid) {
             for _ in 0..20 {
                 if self.exited_rx.borrow().is_some() {
                     break;
@@ -510,7 +499,7 @@ impl RunningChrome {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             if self.exited_rx.borrow().is_none() {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+                let _ = crate::platform::terminate_pid(pid);
                 for _ in 0..20 {
                     if self.exited_rx.borrow().is_some() {
                         break;
@@ -519,7 +508,7 @@ impl RunningChrome {
                 }
             }
             if self.exited_rx.borrow().is_none() {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                let _ = crate::platform::kill_pid(pid);
             }
         }
         let _ = fs::remove_file(pid_file(&self.home));
@@ -546,85 +535,95 @@ pub async fn start_chrome(
 
     let (child, cdp) = match transport {
         CdpTransportKind::Pipe => {
-            let (to_r, mut to_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
-            let (mut from_r, from_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
-            let to_r_fd = to_r.as_raw_fd();
-            let from_w_fd = from_w.as_raw_fd();
-            // SAFETY: runs in forked child before exec, uses only async-signal-safe fcntl/dup2.
-            unsafe {
-                cmd.as_std_mut().pre_exec(move || {
-                    let tmp_r = rustix::io::fcntl_dupfd_cloexec(
-                        BorrowedFd::borrow_raw(to_r_fd),
-                        10,
-                    )
-                    .map_err(std::io::Error::from)?;
-                    let tmp_w = rustix::io::fcntl_dupfd_cloexec(
-                        BorrowedFd::borrow_raw(from_w_fd),
-                        10,
-                    )
-                    .map_err(std::io::Error::from)?;
-                    let mut fd3 = OwnedFd::from_raw_fd(3);
-                    rustix::io::dup2(&tmp_r, &mut fd3).map_err(std::io::Error::from)?;
-                    std::mem::forget(fd3);
-                    let mut fd4 = OwnedFd::from_raw_fd(4);
-                    rustix::io::dup2(&tmp_w, &mut fd4).map_err(std::io::Error::from)?;
-                    std::mem::forget(fd4);
-                    Ok(())
-                });
-            }
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("failed to spawn browser {executable}: {e}"))?;
-            drop(to_r);
-            drop(from_w);
-
-            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-            let (conn, pending, events, closed) = CdpConnection::new(out_tx);
-            let closed_w = closed.clone();
-            tokio::task::spawn_blocking(move || {
-                while let Some(msg) = out_rx.blocking_recv() {
-                    if to_w.write_all(msg.as_bytes()).is_err()
-                        || to_w.write_all(&[0u8]).is_err()
-                        || to_w.flush().is_err()
-                    {
-                        break;
-                    }
+            #[cfg(unix)]
+            {
+                let (to_r, mut to_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
+                let (mut from_r, from_w) = std::io::pipe().map_err(|e| format!("pipe failed: {e}"))?;
+                let to_r_fd = to_r.as_raw_fd();
+                let from_w_fd = from_w.as_raw_fd();
+                // SAFETY: runs in forked child before exec, uses only async-signal-safe fcntl/dup2.
+                unsafe {
+                    cmd.as_std_mut().pre_exec(move || {
+                        let tmp_r = rustix::io::fcntl_dupfd_cloexec(
+                            BorrowedFd::borrow_raw(to_r_fd),
+                            10,
+                        )
+                        .map_err(std::io::Error::from)?;
+                        let tmp_w = rustix::io::fcntl_dupfd_cloexec(
+                            BorrowedFd::borrow_raw(from_w_fd),
+                            10,
+                        )
+                        .map_err(std::io::Error::from)?;
+                        let mut fd3 = OwnedFd::from_raw_fd(3);
+                        rustix::io::dup2(&tmp_r, &mut fd3).map_err(std::io::Error::from)?;
+                        std::mem::forget(fd3);
+                        let mut fd4 = OwnedFd::from_raw_fd(4);
+                        rustix::io::dup2(&tmp_w, &mut fd4).map_err(std::io::Error::from)?;
+                        std::mem::forget(fd4);
+                        Ok(())
+                    });
                 }
-                closed_w.store(true, Ordering::SeqCst);
-            });
-            tokio::task::spawn_blocking(move || {
-                const MAX_PIPE_MSG: usize = 64 * 1024 * 1024;
-                let mut buf = [0u8; 16384];
-                let mut acc = Vec::new();
-                'read: loop {
-                    match from_r.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let slice = &buf[..n];
-                            let mut start = 0usize;
-                            while let Some(pos) = slice[start..].iter().position(|&b| b == 0) {
-                                if acc.len().saturating_add(pos) > MAX_PIPE_MSG {
-                                    break 'read;
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("failed to spawn browser {executable}: {e}"))?;
+                drop(to_r);
+                drop(from_w);
+
+                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+                let (conn, pending, events, closed) = CdpConnection::new(out_tx);
+                let closed_w = closed.clone();
+                tokio::task::spawn_blocking(move || {
+                    while let Some(msg) = out_rx.blocking_recv() {
+                        if to_w.write_all(msg.as_bytes()).is_err()
+                            || to_w.write_all(&[0u8]).is_err()
+                            || to_w.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    closed_w.store(true, Ordering::SeqCst);
+                });
+                tokio::task::spawn_blocking(move || {
+                    const MAX_PIPE_MSG: usize = 64 * 1024 * 1024;
+                    let mut buf = [0u8; 16384];
+                    let mut acc = Vec::new();
+                    'read: loop {
+                        match from_r.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let slice = &buf[..n];
+                                let mut start = 0usize;
+                                while let Some(pos) = slice[start..].iter().position(|&b| b == 0) {
+                                    if acc.len().saturating_add(pos) > MAX_PIPE_MSG {
+                                        break 'read;
+                                    }
+                                    acc.extend_from_slice(&slice[start..start + pos]);
+                                    let raw = String::from_utf8_lossy(&acc).into_owned();
+                                    acc.clear();
+                                    dispatch_raw(&raw, &pending, &events);
+                                    start += pos + 1;
                                 }
-                                acc.extend_from_slice(&slice[start..start + pos]);
-                                let raw = String::from_utf8_lossy(&acc).into_owned();
-                                acc.clear();
-                                dispatch_raw(&raw, &pending, &events);
-                                start += pos + 1;
-                            }
-                            if start < slice.len() {
-                                if acc.len().saturating_add(slice.len() - start) > MAX_PIPE_MSG {
-                                    break 'read;
+                                if start < slice.len() {
+                                    if acc.len().saturating_add(slice.len() - start) > MAX_PIPE_MSG {
+                                        break 'read;
+                                    }
+                                    acc.extend_from_slice(&slice[start..]);
                                 }
-                                acc.extend_from_slice(&slice[start..]);
                             }
                         }
                     }
-                }
-                closed.store(true, Ordering::SeqCst);
-                fail_all_pending(&pending, "connection closed");
-            });
-            (child, conn)
+                    closed.store(true, Ordering::SeqCst);
+                    fail_all_pending(&pending, "connection closed");
+                });
+                (child, conn)
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(
+                    "Pipe CDP transport is only supported on Unix; use Port transport on Windows"
+                        .to_string(),
+                );
+            }
         }
         CdpTransportKind::Port => {
             let port = devtools_port.ok_or("missing DevTools port")?;
@@ -680,12 +679,76 @@ pub async fn start_chrome(
 }
 
 pub fn chrome_memory_mb(pid: u32) -> Option<u64> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024);
+            }
         }
+        None
     }
-    None
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let kb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(kb / 1024)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+            fn CloseHandle(hObject: *mut c_void) -> i32;
+            fn K32GetProcessMemoryInfo(
+                process: *mut c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        (ok != 0).then_some((counters.working_set_size as u64) / (1024 * 1024))
+    }
 }

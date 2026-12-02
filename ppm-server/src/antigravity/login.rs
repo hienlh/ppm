@@ -12,7 +12,7 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use rustix::process::{kill_process, Pid, Signal};
+use crate::platform::{terminate_pid, ProcessId};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -93,11 +93,8 @@ fn flow(s: &Server, id: &str) -> Option<Flow> {
 }
 
 fn kill_pid(pid: Option<u32>) {
-    if let Some(p) = pid
-        .and_then(|v| i32::try_from(v).ok())
-        .and_then(Pid::from_raw)
-    {
-        let _ = kill_process(p, Signal::TERM);
+    if let Some(p) = pid.and_then(ProcessId::from_u32) {
+        let _ = terminate_pid(p);
     }
 }
 
@@ -255,11 +252,7 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
         api::bad("Antigravity CLI (agy) not found. Install Antigravity CLI first.")
     })?;
 
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&home)
+    crate::platform::create_dir_all_private_0700(&home)
         .map_err(|e| api::bad(e.to_string()))?;
 
     let spawn_res = cmd

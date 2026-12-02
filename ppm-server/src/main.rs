@@ -198,16 +198,15 @@ async fn run() -> storage::Result<()> {
     let _ = proxy::cleanup_old_requests(&db, 30);
     let _ = jira::db::reset_zombie_results(&db);
     let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
-    let user_home=std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?);
+    let user_home=platform::user_home_dir().ok_or("HOME required")?;
     let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
     let refreshed=protected.clone();
     std::thread::Builder::new().name("credential-inodes".into()).spawn(move||loop{
         std::thread::sleep(std::time::Duration::from_secs(1));
         if let Err(e)=refreshed.refresh(){eprintln!("Credential metadata refresh failed: {e}");}
     })?;
-    use std::os::unix::fs::MetadataExt;
     let minimal_mode = std::env::args().any(|a| a == "--minimal");
-    let m=std::fs::metadata(home.join("ppm-rs.db"))?;
+    let db_id=platform::file_identity_from_path(&home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         network:network::NetworkState::with_port(port),
         schedules:Default::default(),
@@ -253,7 +252,7 @@ async fn run() -> storage::Result<()> {
         unread_order:Default::default(),
         protected,
         discards:Default::default(),
-        db_id:(m.dev(),m.ino()),
+        db_id,
         _db_anchor: db_anchor,
         terminals:Default::default(),
         chats:Default::default(),
@@ -523,11 +522,10 @@ async fn minimal_mode_guard(
 
 #[cfg(test)]
 pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
-    use std::os::unix::fs::MetadataExt;
     let home = home.as_ref().to_path_buf();
     let db = storage::open(&home).expect("open test db");
     let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
-    let m = std::fs::metadata(home.join("ppm-rs.db")).expect("stat test db");
+    let db_id = platform::file_identity_from_path(&home.join("ppm-rs.db")).expect("stat test db");
     let protected = std::sync::Arc::new(protected::Protected::new(&home, &home).expect("protected"));
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         network: network::NetworkState::with_port(0),
@@ -576,7 +574,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         unread_order: Default::default(),
         protected,
         discards: Default::default(),
-        db_id: (m.dev(), m.ino()),
+        db_id,
         _db_anchor: db_anchor,
         terminals: Default::default(),
         chats: Default::default(),

@@ -553,11 +553,7 @@ pub async fn stop_emulator(
     ch.close();
     shutdown_res?;
 
-    if let Some(pid) = i32::try_from(emu.pid)
-        .ok()
-        .filter(|&p| p > 0)
-        .and_then(rustix::process::Pid::from_raw)
-    {
+    if let Some(pid) = crate::platform::ProcessId::from_u32(emu.pid) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if !pid_is_alive(pid) {

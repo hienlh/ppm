@@ -82,7 +82,6 @@ pub async fn skills(cwd: &FsPath, s: &Server) -> Vec<Value> {
 fn icon(path: &FsPath, s: &Server) -> Option<String> {
     use base64::Engine;
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "svg" => "image/svg+xml",
         "png" => "image/png",
@@ -90,11 +89,7 @@ fn icon(path: &FsPath, s: &Server) -> Option<String> {
         "jpg" | "jpeg" => "image/jpeg",
         _ => return None,
     };
-    let file = std::fs::File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-        .ok()?;
+    let file = crate::platform::open_regular_nofollow(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > 32768 || s.protected.refuses(&meta).unwrap_or(true) {
         return None;
