@@ -228,6 +228,11 @@ async fn create_manager(
                 if let Some(w) = wait {
                     reply = Some(w.outcome(Duration::from_secs(minutes.saturating_mul(60))).await);
                 }
+                // The manager's answer to its task, when nothing waited for it, comes back as wake news.
+                let claimed = reply.as_ref().is_some_and(|r: &Value| r["replied"] == true || r["reason"] == "turn_ended_without_reply");
+                if assign_error.is_none() && !claimed {
+                    crate::assistant::manager_signals::note_manager_asked(&parent.original, &child, false);
+                }
             }
             Err(e) => {
                 task_note = Some(format!("Its task was not delivered: {} Send it again with send_to_session.", e.1));

@@ -28,11 +28,14 @@ export interface ScriptedRequest {
   results: ScriptedToolResult[];
   /** The call this request was answered with, if any. */
   answeredWith?: { name: string; input: Record<string, unknown> };
+  /** The text of the request's last message, when the user sent it (what a turn PPM starts carries). */
+  prompt?: string;
 }
 export interface BashScriptApi {
   url: string;
   stop: () => void;
   requests: ScriptedRequest[];
+  prompts: string[];
 }
 
 const enc = new TextEncoder();
@@ -128,6 +131,7 @@ const resultText = (content: unknown): string =>
 
 export function startBashScriptApi(): BashScriptApi {
   const requests: ScriptedRequest[] = [];
+  const prompts: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -138,6 +142,9 @@ export function startBashScriptApi(): BashScriptApi {
       if (path !== "/v1/messages" || req.method !== "POST") return Response.json({});
       const body: any = await req.json();
       const messages: any[] = body.messages ?? [];
+      const lastUser = [...messages].reverse().find((m) => m?.role === "user");
+      const lastText = textOf(lastUser?.content);
+      if (lastText) prompts.push(lastText);
       const system = typeof body.system === "string"
         ? body.system
         : Array.isArray(body.system)
@@ -153,6 +160,7 @@ export function startBashScriptApi(): BashScriptApi {
           .filter((b: any) => b?.type === "tool_result")
           .map((b: any) => ({ toolUseId: String(b.tool_use_id ?? ""), isError: b.is_error === true, text: resultText(b.content) })),
       };
+      if (messages.at(-1)?.role === "user") record.prompt = textOf(messages.at(-1)?.content);
       requests.push(record);
       if (textOf(messages.at(-1)?.content).includes("wait for extension cancel fixture")) {
         await Bun.sleep(8000);
@@ -178,5 +186,5 @@ export function startBashScriptApi(): BashScriptApi {
       return reply({ type: "text", text: followup ? "FOLLOW-UP RECEIVED" : "DONE" });
     },
   });
-  return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests };
+  return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests, prompts };
 }

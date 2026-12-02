@@ -1824,8 +1824,12 @@ impl Turn {
             let p=&mut *preview;
             TurnOrigin::claim_on_arrive(&mut p.origin,&mut p.next_origin,running,origin,priority);
         }
-        if origin.is_user() && self.project=="__assistant__"{
-            self.server.collab_send_guards.user_wrote(&self.server,&[&self.id,&canonical]);
+        if origin.is_user() && msg["_providerContinue"] != true {
+            if self.project == "__assistant__" {
+                self.server.collab_send_guards.user_wrote(&self.server, &[&self.id, &canonical]);
+            } else {
+                crate::tasks::wake_budget::on_user_wrote(&self.server, &[&self.id, &canonical]);
+            }
         }
         let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
         let trace_origin=msg["_traceOrigin"].as_str().map(str::to_owned);

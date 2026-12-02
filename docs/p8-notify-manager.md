@@ -32,7 +32,7 @@ Body `{ project }` (a registered PPM project's exact name). Answers are `200 { o
 
 ## Deviations and gaps
 
-- **Not ported**: the handed-off work checker's wakes (`unattended`, `overBudgetOnce`, `extraLines`, header `PPM Tasks — handed-off work in …`), and the user-typed-in-manager-chat hook (`userWroteToManager`, which lifts a pause from `chatLifecycle`). Neither has a caller in this build; `wake_budget::reserve` already takes `by_user`.
+- **Not ported**: the handed-off work checker's wakes (`unattended`, `overBudgetOnce`, `extraLines`, header `PPM Tasks — handed-off work in …`). `wake_budget::reserve` already takes `by_user`, and `wake_budget::user_wrote_to_manager` (`on_user_wrote`) is wired synchronously on user WS/Telegram messages (`chat/socket.rs::publish_user_message`) and forwarded Assistant card replies (`assistant/chat_control.rs::user_wrote`), verified by unit tests in `wake_budget.rs` and paired `p8-gate-e2e`.
 - A chat that cannot take the turn answers `reason:"error"` in both servers, but the error text is each server's own.
 - `short` never splits a character, where JavaScript's `slice` can cut a surrogate pair in half.
 - The reference's news formatter is registered when `ppm-task-manager-news.ts` loads; its wording is used unconditionally here (the contract shows the reference's server loads it).

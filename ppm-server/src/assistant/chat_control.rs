@@ -128,6 +128,7 @@ impl ChatControl for Control {
     fn user_wrote(&self, session_id: &str) {
         let canonical = self.0.chats.canonical_of(session_id);
         self.0.collab_send_guards.user_wrote(&self.0, &[session_id, &canonical]);
+        crate::tasks::wake_budget::on_user_wrote(&self.0, &[session_id, &canonical]);
     }
     fn answer_approval(
         &self,

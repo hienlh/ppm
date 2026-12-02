@@ -6,7 +6,7 @@ mod input;
 mod lifecycle;
 mod list;
 mod wake;
-mod wake_budget;
+pub(crate) mod wake_budget;
 mod write;
 use crate::{api, Server};
 use axum::{

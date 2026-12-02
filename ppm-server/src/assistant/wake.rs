@@ -13,7 +13,7 @@ use super::telegram::ports::{ChatControl, Lifecycle, Outcome, WakeError, WakeSen
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::sync::broadcast;
@@ -135,6 +135,16 @@ struct Inner {
 #[derive(Clone)]
 pub struct WakeQueue(Arc<Inner>);
 
+/// A queue reference that does not keep the queue alive: what a source the queue holds may keep of it.
+#[derive(Clone)]
+pub struct WeakWakeQueue(Weak<Inner>);
+
+impl WeakWakeQueue {
+    pub fn upgrade(&self) -> Option<WakeQueue> {
+        self.0.upgrade().map(WakeQueue)
+    }
+}
+
 fn first_line(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     if line.chars().count() > max {
@@ -147,6 +157,10 @@ fn first_line(text: &str, max: usize) -> String {
 impl WakeQueue {
     pub fn new(deps: WakeDeps) -> Self {
         Self(Arc::new(Inner { deps, st: Mutex::default() }))
+    }
+
+    pub fn downgrade(&self) -> WeakWakeQueue {
+        WeakWakeQueue(Arc::downgrade(&self.0))
     }
 
     pub fn running(&self) -> bool {

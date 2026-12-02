@@ -46,9 +46,10 @@ export function makeKit(label,port,token,ppmDir,extraNorm=v=>v,scrub=s=>s){
   // `onCard(frame)` answers true / false, or "cancel" to stop the turn instead of answering.
   // `onFrame(frame, ws)` sees every frame the sending socket gets (the Assistant's screen requests arrive here, to be answered).
   // `opts`: `clientId` names the sending tab, `viewer: false` makes it a socket that belongs to no screen, `onChat(id)` runs
-  // once the chat exists and before the sending socket opens (to attach another device to it).
+  // once the chat exists and before the sending socket opens (to attach another device to it), `chatId` runs the turn in that
+  // Assistant chat instead of a new one.
   async function turn(line,onCard=()=>true,onFrame=()=>{},opts={}){
-    const id=await chat();
+    const id=opts.chatId??await chat();
     await opts.onChat?.(id);
     const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/__assistant__/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token)
       +(opts.clientId?"&clientId="+opts.clientId:"")+(opts.viewer===false?"&viewer=0":""));
