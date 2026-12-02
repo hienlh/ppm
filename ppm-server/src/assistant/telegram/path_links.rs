@@ -377,9 +377,7 @@ struct CheckScope {
 }
 
 impl CheckScope {
-    fn new(s: &Server, project_roots: Vec<PathBuf>) -> Self {
-        let user_home = crate::platform::user_home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let places = Places::live(&s.home);
+    fn with_home(s: &Server, project_roots: Vec<PathBuf>, user_home: PathBuf, places: Places) -> Self {
         let tab_rules = TabRules::new(&s.home, &user_home, Some(s.protected.clone()));
         let mut dot_ppm = vec![user_home.join(".ppm")];
         if let Ok(real) = std::fs::canonicalize(&dot_ppm[0]) {
@@ -481,7 +479,19 @@ impl CheckScope {
     }
 }
 
-async fn check_paths(s: Server, md: String) {
+async fn load_project_roots(s: Server) -> Result<Vec<PathBuf>, String> {
+    api::db(s, |db| {
+        let mut st = db.prepare("SELECT path FROM projects WHERE name!='__assistant__'")?;
+        let rows = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().map(PathBuf::from).collect())
+    })
+    .await
+    .map_err(|e| e.1)
+}
+
+async fn check_paths_with(s: Server, md: String, user_home: PathBuf, places: Places) {
     let now = notifications::now_ms();
     let paths: Vec<String> = telegram_path_candidates(&md)
         .into_iter()
@@ -493,16 +503,12 @@ async fn check_paths(s: Server, md: String) {
     let Some(base) = link_base(&s).await else {
         return;
     };
-    let project_roots: Vec<PathBuf> = api::db(s.clone(), |db| {
-        let mut st = db.prepare("SELECT path FROM projects WHERE name!='__assistant__'")?;
-        let rows = st
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows.into_iter().map(PathBuf::from).collect())
-    })
-    .await
-    .unwrap_or_default();
-    let scope = Arc::new(CheckScope::new(&s, project_roots));
+    let Ok(project_roots) = load_project_roots(s.clone()).await else {
+        // Fail closed before priming or caching anything: an empty project list would drop
+        // home-application-state protection when `$HOME` is registered as a project.
+        return;
+    };
+    let scope = Arc::new(CheckScope::with_home(&s, project_roots, user_home, places));
     for path in paths {
         let sc = scope.clone();
         let candidate = path.clone();
@@ -517,6 +523,12 @@ async fn check_paths(s: Server, md: String) {
         let link = ok.then(|| file_browser_link(&base, &path));
         cache_set(path, link, now);
     }
+}
+
+async fn check_paths(s: Server, md: String) {
+    let user_home = crate::platform::user_home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let places = Places::live(&s.home);
+    check_paths_with(s, md, user_home, places).await;
 }
 
 /// Checks every absolute path in `md` and caches which ones may become `/files?path=` links.
@@ -641,5 +653,92 @@ mod tests {
             assert_eq!(telegram_path_link(&link_to_ppm_s), None, "symlink into PPM_HOME must not be linked");
         }
         assert_eq!(telegram_path_link("/net/host/x"), None);
+    }
+
+    #[tokio::test]
+    async fn project_lookup_error_fails_closed_without_caching_and_recovers_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let ppm_home = dir.path().join("ppm-home");
+        let fake_home = dir.path().join("user-home");
+        let dot_dir = fake_home.join(".appstate");
+        let docs_dir = fake_home.join("docs");
+        std::fs::create_dir_all(&ppm_home).unwrap();
+        std::fs::create_dir_all(&dot_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        let dot_file = dot_dir.join("session-token.txt");
+        let normal_file = docs_dir.join("readme.md");
+        std::fs::write(&dot_file, "app-state-secret").unwrap();
+        std::fs::write(&normal_file, "hello").unwrap();
+
+        let s = crate::test_server(&ppm_home);
+        let fake_home_s = fake_home.to_string_lossy().into_owned();
+        let dot_s = dot_file.to_string_lossy().into_owned();
+        let normal_s = normal_file.to_string_lossy().into_owned();
+        let md = format!("Check `{dot_s}` and `{normal_s}`.");
+        let places = Places {
+            home: fake_home.clone(),
+            ppm_dir: ppm_home.clone(),
+            backups: vec![fake_home.join(".ppm-backups")],
+            env: Default::default(),
+        };
+
+        // Register fake_home as a project so fake_home/.appstate/* is protected home application state.
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute(
+                "INSERT INTO projects(name, path, sort_order) VALUES ('home-proj', ?1, 0)",
+                [&fake_home_s],
+            )
+            .unwrap();
+        }
+
+        // 1. Query failure (`projects` table unavailable) with a cold cache: fail closed, cache nothing.
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute_batch("ALTER TABLE projects RENAME TO projects_bak").unwrap();
+        }
+        let now = notifications::now_ms();
+        assert!(!cache_is_fresh(&dot_s, now));
+        assert!(!cache_is_fresh(&normal_s, now));
+        check_paths_with(s.clone(), md.clone(), fake_home.clone(), places.clone()).await;
+        let after_query_err = notifications::now_ms();
+        assert_eq!(telegram_path_link(&dot_s), None, "query error must not link home application state");
+        assert_eq!(telegram_path_link(&normal_s), None, "query error must not prime links");
+        assert!(!cache_is_fresh(&dot_s, after_query_err), "query error must leave cache cold");
+        assert!(!cache_is_fresh(&normal_s, after_query_err), "query error must leave cache cold");
+
+        // 2. Row decode failure (non-TEXT blob in `projects.path`) with a cold cache: fail closed, cache nothing.
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute_batch(
+                "ALTER TABLE projects_bak RENAME TO projects; \
+                 INSERT INTO projects(name, path, sort_order) VALUES ('corrupt', X'deadbeef', 1);",
+            )
+            .unwrap();
+        }
+        check_paths_with(s.clone(), md.clone(), fake_home.clone(), places.clone()).await;
+        let after_decode_err = notifications::now_ms();
+        assert_eq!(telegram_path_link(&dot_s), None, "decode error must not link home application state");
+        assert_eq!(telegram_path_link(&normal_s), None, "decode error must not prime links");
+        assert!(!cache_is_fresh(&dot_s, after_decode_err), "decode error must leave cache cold");
+        assert!(!cache_is_fresh(&normal_s, after_decode_err), "decode error must leave cache cold");
+
+        // 3. Recovery once the lookup succeeds: normal file links right away; home app state stays refused.
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute("DELETE FROM projects WHERE name='corrupt'", []).unwrap();
+        }
+        check_paths_with(s.clone(), md, fake_home, places).await;
+        let base = link_base(&s).await.unwrap();
+        assert_eq!(
+            telegram_path_link(&dot_s),
+            None,
+            "home application state stays refused when home is a registered project"
+        );
+        assert_eq!(
+            telegram_path_link(&normal_s),
+            Some(file_browser_link(&base, &normal_s)),
+            "valid file recovers and links immediately after project lookup succeeds"
+        );
     }
 }
