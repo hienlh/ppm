@@ -233,7 +233,15 @@ fn start_with(parts: Parts, s: Option<&Server>) {
             }
         })
     };
-    // Whether the user is actively at PPM and "quiet while at PPM" is on.
+    // Whether the "quiet while at PPM" switch is on, and whether the user is actively at PPM.
+    let quiet_enabled_flag = s.map(|s| {
+        let s = s.clone();
+        Arc::new(move || {
+            crate::storage::open_known(&s.home, Some(s.db_id))
+                .map(|db| super::quiet_while_in_ppm(&db))
+                .unwrap_or(false)
+        }) as Arc<dyn Fn() -> bool + Send + Sync>
+    });
     let in_ppm_flag = s.map(|s| {
         let s = s.clone();
         Arc::new(move || {
@@ -415,6 +423,9 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         let m = Mirror::new(backend.clone(), p.control.clone(), queue.clone(), store.clone(), Arc::new(|| jiff::Timestamp::now().as_millisecond()));
         m.set_approvals(approvals.clone());
         m.set_desk(desk.clone());
+        if let (Some(enabled), Some(in_ppm)) = (quiet_enabled_flag.clone(), in_ppm_flag.clone()) {
+            m.set_silence(super::mirror::Silence { enabled, in_ppm });
+        }
         let handle = m.spawn(p.lifecycle.subscribe());
         (m, handle)
     });
