@@ -352,6 +352,11 @@ impl Gatekeeper {
         st.tickets.retain(|t| t.session_id != session_id);
         st.tickets.push(ticket.clone());
         self.save(&st, log);
+        if o.enrolled {
+            // A passkey nobody recognises later is the sign of a viewer that read a code (D18.4).
+            let name = st.credentials.find(&o.credential_id, path).and_then(|c| c.name.clone());
+            log(&format!("{path:?} passkey enrolled: {} ({})", short(&o.credential_id), name.as_deref().map(clip).unwrap_or_else(|| "no device name".into())));
+        }
         log(&format!("{path:?} session {} for passkey {}", if resumed { "resumed" } else { "opened" }, short(&o.credential_id)));
         // Read back from the session itself; one that is somehow not ours any more stays capped.
         let capped = st.current.as_ref().filter(|c| c.id == session_id).is_none_or(|c| c.policy.capped());

@@ -93,7 +93,7 @@ mod tests {
     use super::*;
 
     fn cred(id: &str, path: Path) -> Credential {
-        Credential { id: id.into(), path, rp_id: "r".into(), origin: "https://r".into(), alg: -7, public_key: "AA".into(), sign_count: 0, enrolled_at: 0 }
+        Credential { id: id.into(), path, rp_id: "r".into(), origin: "https://r".into(), alg: -7, public_key: "AA".into(), sign_count: 0, enrolled_at: 0, name: None }
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

@@ -161,13 +161,15 @@ struct World {
     screen: Arc<FakeScreen>,
     stop: Arc<AtomicBool>,
     started: Instant,
+    /// Every line the service logged, in order.
+    logs: Arc<Mutex<Vec<String>>>,
 }
 
 impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false, tunnel: Some(tunnel_door(false)) };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_calls: Mutex::new(vec![]), privacy_calls: Mutex::new(vec![]), streaming_calls: Mutex::new(vec![]), audio: Mutex::new(Default::default()) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_calls: Mutex::new(vec![]), privacy_calls: Mutex::new(vec![]), streaming_calls: Mutex::new(vec![]), audio: Mutex::new(Default::default()) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now(), logs: Arc::new(Mutex::new(vec![])) }
     }
 
     fn now(&self) -> u64 {
@@ -176,10 +178,10 @@ impl World {
 
     /// The service's half of one connection, on its own thread: handshake, then the session loop.
     fn serve(&self, mut link: MemoryLink, path: Path, node: Option<&str>) -> JoinHandle<Option<ByeReason>> {
-        let (gate, screen, stop, started, node) = (self.gate.clone(), self.screen.clone(), self.stop.clone(), self.started, node.map(str::to_string));
+        let (gate, screen, stop, started, node, logs) = (self.gate.clone(), self.screen.clone(), self.stop.clone(), self.started, node.map(str::to_string), self.logs.clone());
         std::thread::spawn(move || {
             let clock = move || started.elapsed().as_millis() as u64 + 1_000;
-            let log = |_: &str| {};
+            let log = |l: &str| logs.lock().unwrap().push(l.to_string());
             let grant = gate.admit(&mut link, path, node.as_deref(), &clock, &log)?;
             let stopping = || stop.load(Ordering::SeqCst);
             Some(session_loop::run(&mut link, grant, &gate, &*screen, &clock, &stopping, &log))
@@ -238,6 +240,37 @@ fn enroll(w: &World, path: Path, node: Option<&str>, seed: u8, auth: &Authentica
 
 fn press() -> Value {
     json!({"t":"input","e":{"k":"pointer","x":0.5,"y":0.5,"button":"left","down":true}})
+}
+
+/// Enrolling a passkey writes a line of its own, with the device name the viewer gave: a passkey
+/// nobody recognises is how a viewer that read a code shows itself.
+#[test]
+fn enrolling_a_passkey_is_logged_with_its_device_name() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(40);
+    let code = w.gate.issue_code(Path::Relay, w.now());
+    let (mut mine, theirs) = memory_pair();
+    let _svc = w.serve(theirs, Path::Relay, None);
+    let mut v = Viewer::new(Path::Relay, 40);
+    handshake(&mut mine, &mut v);
+    let th = v.th();
+    mine.send(&v.seal(&json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code.code, &th), &th)),"rpId":RELAY_RP,"origin":RELAY_ORIGIN}))).unwrap();
+    next(&mut mine, &mut v, "enroll-options");
+    let mut reg = auth.register(&th, RELAY_RP, RELAY_ORIGIN);
+    reg["name"] = json!("Test phone");
+    mine.send(&v.seal(&reg)).unwrap();
+    next(&mut mine, &mut v, "enrolled");
+    next(&mut mine, &mut v, "session");
+    let logs = w.logs.lock().unwrap().clone();
+    assert!(logs.iter().any(|l| l.starts_with("Relay passkey enrolled: ") && l.ends_with("(Test phone)")), "{logs:?}");
+    // Signing in again with it is not a new enrollment.
+    let (mut l2, theirs) = memory_pair();
+    let _svc2 = w.serve(theirs, Path::Relay, None);
+    let mut v2 = Viewer::new(Path::Relay, 41);
+    handshake(&mut l2, &mut v2);
+    l2.send(&v2.seal(&auth.assert(&v2.th(), RELAY_RP, RELAY_ORIGIN))).unwrap();
+    next(&mut l2, &mut v2, "session");
+    assert_eq!(w.logs.lock().unwrap().iter().filter(|l| l.contains("passkey enrolled")).count(), 1);
 }
 
 #[test]
