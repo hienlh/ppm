@@ -302,21 +302,49 @@ impl SendTaskOptions {
 
 /// A task that sends one new message.
 pub fn send_message_task(queue: &SendQueue, chat_id: &str, message: Message, opts: SendTaskOptions) -> Task {
+    let message = Arc::new(message);
+    send_built_message_task(
+        queue,
+        chat_id,
+        Arc::new(move || {
+            let m = message.clone();
+            Box::pin(async move { m })
+        }),
+        opts,
+    )
+}
+
+/// A task that builds its message asynchronously once (e.g. after priming path links) and sends it.
+pub fn send_built_message_task(
+    queue: &SendQueue,
+    chat_id: &str,
+    build: Arc<dyn Fn() -> super::ports::BoxFut<Arc<Message>> + Send + Sync>,
+    opts: SendTaskOptions,
+) -> Task {
     struct State {
         attempts: u32,
         silent: Option<bool>,
         maybe_delivered: bool,
+        built: Option<Arc<Message>>,
     }
-    let state = Arc::new(Mutex::new(State { attempts: 0, silent: None, maybe_delivered: false }));
-    let message = Arc::new(message);
+    let state = Arc::new(Mutex::new(State { attempts: 0, silent: None, maybe_delivered: false, built: None }));
     let queue = queue.clone();
     let chat = chat_id.to_owned();
     let label = opts.label.clone();
     let (silent_fn, resend_once, on_sent) = (opts.silent.clone(), opts.resend_once, opts.on_sent.clone());
     let run: Run = Arc::new(move |client: Arc<Client>| {
-        let (state, message, queue, chat, label, silent_fn, on_sent) =
-            (state.clone(), message.clone(), queue.clone(), chat.clone(), label.clone(), silent_fn.clone(), on_sent.clone());
+        let (state, build, queue, chat, label, silent_fn, on_sent) =
+            (state.clone(), build.clone(), queue.clone(), chat.clone(), label.clone(), silent_fn.clone(), on_sent.clone());
         Box::pin(async move {
+            let existing = state.lock().unwrap().built.clone();
+            let message = match existing {
+                Some(m) => m,
+                None => {
+                    let built = build().await;
+                    state.lock().unwrap().built = Some(built.clone());
+                    built
+                }
+            };
             let (attempts, silent) = {
                 let mut st = state.lock().unwrap();
                 st.attempts += 1;

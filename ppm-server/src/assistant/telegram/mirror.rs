@@ -39,6 +39,8 @@ struct Inner {
     approvals: Mutex<Option<ApprovalCards>>,
     /// The pinned card desk; database approval notices leave it when their approval resolves.
     desk: Mutex<Option<Arc<CardsDesk>>>,
+    /// Primes absolute paths in final answers so `markdown_to_telegram_html` turns them into `/files?path=` links.
+    prime_paths: Mutex<Option<Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>>>,
 }
 
 impl Mirror {
@@ -59,6 +61,7 @@ impl Mirror {
             turns: Mutex::default(),
             approvals: Mutex::default(),
             desk: Mutex::default(),
+            prime_paths: Mutex::default(),
         }))
     }
 
@@ -70,6 +73,11 @@ impl Mirror {
     /// The pinned card desk, so database notices (`db:<requestId>`) leave when their approval resolves.
     pub fn set_desk(&self, desk: Arc<CardsDesk>) {
         *self.0.desk.lock().unwrap() = Some(desk);
+    }
+
+    /// Path-link primer called before formatting each final answer.
+    pub fn set_prime_paths(&self, prime: Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>) {
+        *self.0.prime_paths.lock().unwrap() = Some(prime);
     }
 
     /// Reads the bus until it closes or the task is aborted.
@@ -231,6 +239,7 @@ impl Inner {
             show_tool_calls: Arc::new(move || backend.show_tool_calls()),
             on_delivered: None,
             now_ms: self.now_ms.clone(),
+            prime_paths: self.prime_paths.lock().unwrap().clone(),
         })
     }
 

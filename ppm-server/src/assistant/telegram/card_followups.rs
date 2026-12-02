@@ -12,14 +12,14 @@
 //! - **The manager answered with a new card**: the card is the answer and the turn's text is never sent. A card that did
 //!   not go under the user's message (held, refused, a relayed approval) is only named, in one line.
 //!
-//! Every send goes through the bridge's lane for that chat and its access check, like a card. Not in this build: the card
-//! threading of `AssistantTelegramManagerCards` (`threaded_in` answers false until it exists, so a new card is always named
-//! in a pointer line) and the path links of `primeTelegramPathLinks`.
+//! Every send goes through the bridge's lane for that chat and its access check, like a card. Absolute paths in the
+//! manager's answer are primed via `prime_paths` before formatting so they link into PPM's file browser.
 use super::{
     card_format::Detail,
     card_relay::{LiveStore, RelayStore},
     followup_format::{format_card_followup, format_new_card_pointer, FollowupFormatInput},
-    send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
+    ports::BoxFut,
+    send_queue::{send_built_message_task, send_message_task, Message, SendQueue, SendTaskOptions},
 };
 use crate::{
     assistant::{
@@ -81,6 +81,8 @@ pub struct Deps {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Whether this card went to this chat threaded under the user's reply.
     pub threaded_in: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+    /// Checks absolute paths in the follow-up text before formatting so they become `/files?path=` links.
+    pub prime_paths: Option<Arc<dyn Fn(String) -> BoxFut<()> + Send + Sync>>,
 }
 
 /// Who gets the answer, under which message, and whether without a sound.
@@ -164,28 +166,75 @@ impl CardFollowups {
                 return;
             }
         }
-        let project = d.card["projectName"].as_str().filter(|p| !p.is_empty());
-        let url = project.and_then(|_| (self.deps.chat_link)(&d.card, &d.result.session_id));
+        let project = d.card["projectName"].as_str().filter(|p| !p.is_empty()).map(str::to_owned);
+        let url = project.as_ref().and_then(|_| (self.deps.chat_link)(&d.card, &d.result.session_id));
         let detail = (self.deps.detail_of)(&d.card);
-        let mut input = FollowupFormatInput::new(&d.result.text, detail);
-        input.overflow = d.result.overflow;
-        input.project_name = project;
-        input.url = url.as_deref();
-        input.stopped = d.result.stopped;
-        let answer = format_card_followup(&input);
+        let prime = self.deps.prime_paths.clone();
+        let primed = Arc::new(tokio::sync::OnceCell::<()>::new());
+        let build_answer = {
+            let text = d.result.text.clone();
+            let overflow = d.result.overflow;
+            let stopped = d.result.stopped;
+            let project = project.clone();
+            let url = url.clone();
+            Arc::new(move || {
+                let mut input = FollowupFormatInput::new(&text, detail);
+                input.overflow = overflow;
+                input.project_name = project.as_deref();
+                input.url = url.as_deref();
+                input.stopped = stopped;
+                format_card_followup(&input)
+            })
+        };
+        let sync_answer = prime.is_none().then(|| build_answer());
         for t in targets {
-            let formatted = match pointers.get(&t.chat_id) {
-                Some(left) => format_new_card_pointer(project, left, url.as_deref()),
-                None => answer.clone(),
-            };
-            let message = Message { html: formatted.html, markup: formatted.markup, fallback_html: formatted.fallback_html, reply_to: t.reply_to };
             let mut opts = SendTaskOptions::new("card follow-up");
             opts.silent = Some(t.silent.clone());
             // The answer reads like a conversation, so the natural reply is to it: that reply has to reach the same manager,
             // as a reply to the card does, not the Assistant.
             let (refs, card, chat) = (self.deps.refs.clone(), card_id.clone(), t.chat_id.clone());
             opts.on_sent = Some(Arc::new(move |message_id, _silent| refs.record(&card, &chat, message_id)));
-            self.deps.queue.enqueue(&t.chat_id, send_message_task(&self.deps.queue, &t.chat_id, message, opts));
+            if let Some(left) = pointers.get(&t.chat_id) {
+                let formatted = format_new_card_pointer(project.as_deref(), left, url.as_deref());
+                let message = Message { html: formatted.html, markup: formatted.markup, fallback_html: formatted.fallback_html, reply_to: t.reply_to };
+                self.deps.queue.enqueue(&t.chat_id, send_message_task(&self.deps.queue, &t.chat_id, message, opts));
+                continue;
+            }
+            if let Some(ref prime_fn) = prime {
+                let prime_fn = prime_fn.clone();
+                let primed = primed.clone();
+                let raw_text = d.result.text.clone();
+                let build_answer = build_answer.clone();
+                let reply_to = t.reply_to;
+                let task = send_built_message_task(
+                    &self.deps.queue,
+                    &t.chat_id,
+                    Arc::new(move || {
+                        let (prime_fn, primed, raw_text, build_answer) =
+                            (prime_fn.clone(), primed.clone(), raw_text.clone(), build_answer.clone());
+                        Box::pin(async move {
+                            let _ = primed
+                                .get_or_init(|| async move {
+                                    prime_fn(raw_text).await;
+                                })
+                                .await;
+                            let formatted = build_answer();
+                            Arc::new(Message {
+                                html: formatted.html,
+                                markup: formatted.markup,
+                                fallback_html: formatted.fallback_html,
+                                reply_to,
+                            })
+                        })
+                    }),
+                    opts,
+                );
+                self.deps.queue.enqueue(&t.chat_id, task);
+            } else {
+                let formatted = sync_answer.clone().unwrap();
+                let message = Message { html: formatted.html, markup: formatted.markup, fallback_html: formatted.fallback_html, reply_to: t.reply_to };
+                self.deps.queue.enqueue(&t.chat_id, send_message_task(&self.deps.queue, &t.chat_id, message, opts));
+            }
         }
     }
 }
@@ -255,6 +304,7 @@ mod tests {
             can_send: Arc::new(|c| c != "banned"),
             now: Arc::new(move || *n.lock().unwrap()),
             threaded_in: Arc::new(move |card, chat| t.lock().unwrap().contains(&(card.to_owned(), chat.to_owned()))),
+            prime_paths: None,
         });
         Rig { sink, fake, refs, now, in_ppm, quiet, threaded }
     }
@@ -409,6 +459,37 @@ mod tests {
         r.sink.sink_queue().when_idle().await;
         let text = r.fake.sent("sendMessage")[0]["text"].as_str().unwrap().to_owned();
         assert!(!text.contains("private details") && text.contains("details stay in PPM"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn followup_primes_path_links_before_formatting_once_across_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("followup.log");
+        std::fs::write(&file, "done").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let path_for_prime = path.clone();
+        let primed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = primed_count.clone();
+        let mut r = rig(vec![("5", 70), ("6", 71)], Detail::Full, LINK);
+        r.sink.deps.prime_paths = Some(Arc::new(move |_md| {
+            let p = path_for_prime.clone();
+            let c = count_ref.clone();
+            Box::pin(async move {
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let href = super::super::path_links::file_browser_link("http://localhost:8303", &p);
+                super::super::path_links::cache_set(p, Some(href), crate::notifications::now_ms());
+            })
+        }));
+        r.sink.send(delivery(Origin::Ppm, &format!("Saved to `{path}`.")));
+        r.sink.sink_queue().when_idle().await;
+        assert_eq!(primed_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent.len(), 2);
+        let expected_href = super::super::path_links::file_browser_link("http://localhost:8303", &path);
+        for msg in sent {
+            let html = msg["text"].as_str().unwrap();
+            assert!(html.contains(&format!("<a href=\"{expected_href}\">{path}</a>")), "{html}");
+        }
     }
 
     impl CardFollowups {

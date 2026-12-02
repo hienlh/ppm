@@ -36,6 +36,8 @@ pub struct Deps {
     /// The final answer reached the chat.
     pub on_delivered: Option<Arc<dyn Fn() + Send + Sync>>,
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// Checks absolute paths in the final answer before formatting so they become `/files?path=` links.
+    pub prime_paths: Option<Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>>,
 }
 
 /// `mcp__ppm-assistant__chat_search` and `ppm_assistant:chat_search` are both `chat_search`.
@@ -218,6 +220,12 @@ impl Inner {
 
     async fn write_final(&self, client: &Client) -> Outcome {
         let attempts = self.attempt();
+        // The final answer's folder and file paths become links into PPM's file browser once
+        // checked; drafts go out without them rather than wait on the disk mid-stream.
+        if let Some(prime) = &self.deps.prime_paths {
+            let md = self.st.lock().unwrap().md.clone();
+            prime(md).await;
+        }
         let pages = self.pages(true);
         let as_new = self.deps.origin == "watch" || (self.deps.now_ms)() - self.started_ms > LONG_TURN_MS;
         let ids_len = self.st.lock().unwrap().ids.len();
@@ -334,6 +342,7 @@ mod tests {
                 show_tool_calls: Arc::new(|| true),
                 on_delivered: Some(Arc::new(move || *delivered.lock().unwrap() += 1)),
                 now_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
+                prime_paths: None,
             })
         }
     }
@@ -414,5 +423,49 @@ mod tests {
         r.queue.when_idle().await;
         assert!(r.fake.texts().len() >= 2, "{:?}", r.fake.texts().len());
         assert!(short_tool_name("ppm_assistant:chat_search") == "chat_search" && short_tool_name("Bash") == "Bash");
+    }
+
+    #[tokio::test]
+    async fn final_answer_primes_path_links_while_draft_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("answer.txt");
+        std::fs::write(&file, "ok").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let path_for_prime = path.clone();
+        let primed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = primed_count.clone();
+        let r = rig();
+        let t = Renderer::new(Deps {
+            queue: r.queue.clone(),
+            state: r.store.clone(),
+            chat_id: "5".into(),
+            origin: "telegram".into(),
+            show_tool_calls: Arc::new(|| true),
+            on_delivered: None,
+            now_ms: Arc::new(|| 0),
+            prime_paths: Some(Arc::new(move |_md| {
+                let p = path_for_prime.clone();
+                let c = count_ref.clone();
+                Box::pin(async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    let href = super::super::path_links::file_browser_link("http://localhost:8303", &p);
+                    super::super::path_links::cache_set(p, Some(href), crate::notifications::now_ms());
+                })
+            })),
+        });
+        t.start();
+        t.text(&format!("See `{path}`"));
+        r.queue.when_idle().await;
+        assert_eq!(primed_count.load(Ordering::Relaxed), 0, "drafts never wait on disk priming");
+        t.finish("");
+        r.queue.when_idle().await;
+        assert_eq!(primed_count.load(Ordering::Relaxed), 1, "final answer primes path links once");
+        let edits: Vec<String> = r.fake.sent("editMessageText").iter().map(|b| b["text"].as_str().unwrap().to_owned()).collect();
+        let expected_href = super::super::path_links::file_browser_link("http://localhost:8303", &path);
+        assert!(
+            edits.last().unwrap().contains(&format!("<a href=\"{expected_href}\">{path}</a>")),
+            "final answer must render primed path link: {:?}",
+            edits
+        );
     }
 }
