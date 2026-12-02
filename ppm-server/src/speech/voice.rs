@@ -1192,6 +1192,19 @@ struct CodexDiscoveryStats {
     exhausted: bool,
 }
 
+impl CodexDiscoveryStats {
+    fn exhausted() -> Self {
+        #[cfg(test)]
+        {
+            Self { exhausted: true, ..Self::default() }
+        }
+        #[cfg(not(test))]
+        {
+            Self::default()
+        }
+    }
+}
+
 fn open_codex_transcript_with_hooks(
     home: &Path,
     default_root: Option<PathBuf>,
@@ -2107,12 +2120,7 @@ fn read_recent_messages_with_hooks(
     on_after_verify: &mut dyn FnMut(&Path),
 ) -> (Vec<String>, CodexDiscoveryStats) {
     if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        let mut stats = CodexDiscoveryStats::default();
-        #[cfg(test)]
-        {
-            stats.exhausted = true;
-        }
-        return (vec![], stats);
+        return (vec![], CodexDiscoveryStats::exhausted());
     }
     let (mut file, stats) = if provider_id == "claude" {
         let Some(ch) = claude_home else {
