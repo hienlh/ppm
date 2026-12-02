@@ -51,16 +51,24 @@ impl Rules {
     }
 
     fn inside(path: &Path, roots: &[PathBuf]) -> bool {
-        roots.iter().any(|r| path.starts_with(r))
+        roots
+            .iter()
+            .any(|r| crate::storage::platform_win::path_starts_with(path, r))
     }
 
     /// `<codex home>/<account>/generated_images/<at least one more segment>`
     fn generated_image(&self, path: &Path) -> bool {
         self.codex_homes.iter().any(|root| {
-            path.strip_prefix(root).is_ok_and(|rel| {
-                let parts: Vec<_> = rel.components().collect();
-                parts.len() >= 3 && parts[1].as_os_str() == "generated_images"
-            })
+            crate::storage::platform_win::path_strip_prefix_components(path, root).is_some_and(
+                |parts| {
+                    parts.len() >= 3
+                        && if cfg!(windows) {
+                            parts[1].eq_ignore_ascii_case("generated_images")
+                        } else {
+                            parts[1] == "generated_images"
+                        }
+                },
+            )
         })
     }
 
@@ -103,7 +111,14 @@ fn resolve_path(raw: &str, user_home: &Path) -> PathBuf {
 }
 
 fn relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root).unwrap_or(path).components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+    crate::storage::platform_win::path_strip_prefix_components(path, root)
+        .map(|parts| parts.join("/"))
+        .unwrap_or_else(|| {
+            path.components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
 }
 
 /// The file the tab opens: its path (relative to the project when inside it) and the project that owns it. `Err` is worded
@@ -138,7 +153,7 @@ pub(crate) fn resolve_target(rules: &Rules, user_home: &Path, project: Option<&L
         return Err("`path` is not a valid file path.".into());
     }
     let raw = crate::database::js_trim(text);
-    let absolute = if raw.starts_with('/') || raw.starts_with('~') {
+    let absolute = if Path::new(raw).is_absolute() || raw.starts_with('/') || raw.starts_with('~') {
         resolve_path(raw, user_home)
     } else if let Some(project) = project {
         normalise(Path::new(&project.path), raw)
@@ -172,20 +187,28 @@ pub(crate) fn resolve_target(rules: &Rules, user_home: &Path, project: Option<&L
             return Err(format!("{} is where logins or keys are kept; PPM does not open it from here. Open it yourself if you need it.", absolute.display()));
         }
         let display = match &root {
-            Some(root) if absolute.starts_with(root) && absolute != *root => relative(root, &absolute),
+            Some(root)
+                if crate::storage::platform_win::path_starts_with(&absolute, root)
+                    && absolute != *root =>
+            {
+                relative(root, &absolute)
+            }
             _ => absolute.to_string_lossy().into_owned(),
         };
         return Ok(Target { file_path: absolute.to_string_lossy().into_owned(), project_name: None, display, html: false, folder: true });
     }
     // A hard link to the credential database has an ordinary path; its identity is what gives it away.
-    if rules.guard.as_ref().is_some_and(|g| g.refuses(&meta).unwrap_or(true)) {
+    if rules.guard.as_ref().is_some_and(|g| g.refuses_path(&real).unwrap_or(true)) {
         return Err(format!("PPM does not open {}: it is in a folder PPM keeps private.", absolute.display()));
     }
     let lowered = absolute.to_string_lossy().to_lowercase();
     let html = lowered.ends_with(".html") || lowered.ends_with(".htm");
     if let (Some(project), Some(root)) = (project, &root) {
         let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        if absolute.starts_with(root) && real.starts_with(&real_root) && absolute != *root {
+        if crate::storage::platform_win::path_starts_with(&absolute, root)
+            && crate::storage::platform_win::path_starts_with(&real, &real_root)
+            && absolute != *root
+        {
             let file_path = relative(root, &absolute);
             return Ok(Target { display: file_path.clone(), file_path, project_name: Some(project.name.clone()), html, folder: false });
         }
@@ -247,6 +270,7 @@ mod tests {
         assert_eq!(resolve(&r, json!("../../elsewhere/b.txt")).unwrap(), (outside.to_string_lossy().into_owned(), None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_out_of_the_project_is_named_by_its_absolute_path() {
         let r = rig();
@@ -285,14 +309,20 @@ mod tests {
         }
         // Also when the agent reaches them through `~` or a link inside the project.
         assert!(resolve(&r, json!("~/.ppm/ppm.db")).is_err());
-        let link = Path::new(&r.project.path).join("sneaky.db");
-        std::os::unix::fs::symlink(&db, &link).unwrap();
-        assert_eq!(resolve(&r, json!("sneaky.db")).unwrap_err(), format!("PPM does not open {}: it is in a folder PPM keeps private.", link.display()));
+        #[cfg(unix)]
+        {
+            let link = Path::new(&r.project.path).join("sneaky.db");
+            std::os::unix::fs::symlink(&db, &link).unwrap();
+            assert_eq!(resolve(&r, json!("sneaky.db")).unwrap_err(), format!("PPM does not open {}: it is in a folder PPM keeps private.", link.display()));
+        }
         assert_eq!(resolve(&r, json!(upload.to_string_lossy())).unwrap(), (upload.to_string_lossy().into_owned(), None));
         // The exception does not reach what a link inside `uploads` points at.
-        let smuggled = r.ppm.join("uploads/smuggled");
-        std::os::unix::fs::symlink(&db, &smuggled).unwrap();
-        assert!(resolve(&r, json!(smuggled.to_string_lossy())).is_err());
+        #[cfg(unix)]
+        {
+            let smuggled = r.ppm.join("uploads/smuggled");
+            std::os::unix::fs::symlink(&db, &smuggled).unwrap();
+            assert!(resolve(&r, json!(smuggled.to_string_lossy())).is_err());
+        }
     }
 
     #[test]

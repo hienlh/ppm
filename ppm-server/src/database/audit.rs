@@ -4,7 +4,7 @@ use axum::{
     response::Response,
 };
 use rusqlite::params;
-use std::{fs, os::unix::fs::MetadataExt, time::Duration};
+use std::time::Duration;
 
 /// Who the entry is about: a saved connection (id, name, engine) or a database file (its path, "sqlite").
 pub(super) struct Subject<'a> {
@@ -49,8 +49,9 @@ pub(super) struct Entry<'a> {
 }
 pub(super) fn open(home: &Path) -> Result<Connection, Failure> {
     for suffix in ["", "-shm", "-wal", "-journal"] {
-        match fs::symlink_metadata(home.join(format!("query-audit.db{suffix}"))) {
-            Ok(m) if !m.is_file() || m.nlink() != 1 => {
+        let candidate = home.join(format!("query-audit.db{suffix}"));
+        match crate::storage::platform_win::file_stat_nofollow(&candidate) {
+            Ok(st) if !st.is_file || st.is_reparse || st.nlink != 1 => {
                 return Err(bad("Unsafe audit database path"))
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(bad(e.to_string())),

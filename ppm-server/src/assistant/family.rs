@@ -168,10 +168,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         std::fs::create_dir_all(base.join("app/sub")).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("app"), base.join("link")).unwrap();
         let list = vec![Listed { name: "app".into(), path: base.join("app").to_string_lossy().into_owned() }];
         assert!(project_of_folder(&base.join("app").to_string_lossy(), &list).is_some());
         assert!(project_of_folder(&format!("{}/app/", base.display()), &list).is_some());
+        #[cfg(unix)]
         assert!(project_of_folder(&base.join("link").to_string_lossy(), &list).is_some(), "two names of one folder");
         assert!(project_of_folder(&base.join("app/sub").to_string_lossy(), &list).is_none());
         assert!(project_of_folder(&base.to_string_lossy(), &list).is_none());

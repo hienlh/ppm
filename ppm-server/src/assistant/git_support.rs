@@ -264,7 +264,9 @@ pub(crate) fn predict_not_kept(repo: &Path, paths: &[String]) -> Result<Vec<(Str
             // A directory that is gone: nothing there to copy.
             _ => continue,
         };
-        if !parent_real.starts_with(&root) || parent_real.starts_with(root.join(".git")) {
+        if !crate::storage::platform_win::path_starts_with(&parent_real, &root)
+            || crate::storage::platform_win::path_starts_with(&parent_real, &root.join(".git"))
+        {
             return Err(format!("\"{path}\" is outside the repository."));
         }
         let meta = match std::fs::symlink_metadata(&abs) {
@@ -275,7 +277,7 @@ pub(crate) fn predict_not_kept(repo: &Path, paths: &[String]) -> Result<Vec<(Str
                 continue;
             }
         };
-        if meta.file_type().is_symlink() {
+        if crate::storage::platform_win::is_symlink_or_reparse(&meta) {
             continue;
         }
         match not_kept_reason(meta.is_file(), meta.len(), total) {
@@ -314,10 +316,16 @@ mod tests {
         std::fs::create_dir_all(root.join("d")).unwrap();
         std::fs::write(root.join("a.txt"), "x").unwrap();
         std::fs::write(root.join("d/b.txt"), vec![0u8; 30]).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
         let big = std::fs::File::create(root.join("big.bin")).unwrap();
         big.set_len(MAX_FILE_BYTES + 1).unwrap();
-        let paths: Vec<String> = ["a.txt", "gone.txt", "gone/dir.txt", "big.bin", "d", "link", "d/b.txt"].map(str::to_owned).to_vec();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut paths: Vec<String> = ["a.txt", "gone.txt", "gone/dir.txt", "big.bin", "d", "d/b.txt"]
+            .map(str::to_owned)
+            .to_vec();
+        #[cfg(unix)]
+        paths.push("link".into());
         let got = predict_not_kept(&root, &paths).unwrap();
         assert_eq!(got, vec![("big.bin".into(), NotKept::TooLarge), ("d".into(), NotKept::NotAFile)]);
         // The total cap counts what earlier files would take.
@@ -326,9 +334,12 @@ mod tests {
         for bad in ["../x", "a/../../x", "/etc/passwd", ".git/config", ""] {
             assert!(predict_not_kept(&root, &[bad.into()]).is_err(), "{bad}");
         }
-        std::fs::create_dir_all(root.join("real")).unwrap();
-        std::os::unix::fs::symlink("/etc", root.join("real/escape")).unwrap();
-        assert!(predict_not_kept(&root, &["real/escape/passwd".into()]).unwrap_err().contains("outside the repository"));
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(root.join("real")).unwrap();
+            std::os::unix::fs::symlink("/etc", root.join("real/escape")).unwrap();
+            assert!(predict_not_kept(&root, &["real/escape/passwd".into()]).unwrap_err().contains("outside the repository"));
+        }
     }
 
     #[test]

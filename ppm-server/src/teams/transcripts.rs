@@ -283,9 +283,10 @@ struct Scan {
 }
 impl OutboundCache {
     fn read(&self, team: &str, name: &str, file: &mut File) -> Result<Vec<Value>, api::Failure> {
-        use std::os::unix::fs::MetadataExt;
         let meta = file.metadata().map_err(io_error)?;
-        let identity = (meta.dev(), meta.ino());
+        let (dev, ino, _) =
+            crate::storage::platform_win::file_identity_handle(file).map_err(io_error)?;
+        let identity = (dev, ino);
         let mut cache = self.0.lock().unwrap();
         let scan = cache.entry((team.into(), name.into())).or_default();
         if scan.identity != identity || scan.offset > meta.len() {

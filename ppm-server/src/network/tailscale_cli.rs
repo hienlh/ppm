@@ -1,9 +1,7 @@
 use regex::Regex;
 use serde_json::Value;
 use std::{
-    env,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Stdio,
     sync::OnceLock,
     time::Duration,
@@ -19,21 +17,32 @@ pub struct RunResult {
 }
 
 pub fn tailscale_binary() -> Option<PathBuf> {
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join("tailscale");
-            if is_executable(&candidate) {
-                return Some(candidate);
+    if let Some(found) = crate::storage::platform_win::which_in_path("tailscale", None) {
+        return Some(found);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in [
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ] {
+            let p = PathBuf::from(candidate);
+            if crate::storage::platform_win::is_executable(&p) {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for candidate in ["C:\\Program Files\\Tailscale\\tailscale.exe"] {
+            let p = PathBuf::from(candidate);
+            if crate::storage::platform_win::is_executable(&p) {
+                return Some(p);
             }
         }
     }
     None
-}
-
-fn is_executable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
 }
 
 pub async fn run_command_timeout(argv: &[String], timeout_ms: u64) -> RunResult {

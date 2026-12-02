@@ -1,15 +1,19 @@
 //! Browser discovery on the host (`chrome-locate.ts`).
 //! Only real executables proved with `--version` are returned; cached for 60s.
 use serde::Serialize;
+#[cfg(not(target_os = "macos"))]
+use std::path::PathBuf;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
-    process::Stdio,
+    path::Path,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
+#[cfg(not(windows))]
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -27,46 +31,87 @@ struct Cache {
 
 static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
 
+#[cfg(all(unix, not(target_os = "macos")))]
 fn which(cmd: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let full = dir.join(cmd);
-        if full.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if std::fs::metadata(&full)
-                    .map(|m| m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
-                {
-                    return Some(full);
-                }
-            }
-            #[cfg(not(unix))]
-            return Some(full);
-        }
-    }
-    None
+    crate::storage::platform_win::which_in_path(cmd, None)
 }
 
 fn candidate_paths() -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for cmd in [
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-        "microsoft-edge",
-    ] {
-        if let Some(p) = which(cmd) {
-            out.push((p.to_string_lossy().into_owned(), cmd.to_string()));
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        for key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            let Some(root) = std::env::var_os(key).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let root = PathBuf::from(root);
+            out.push((
+                root.join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                "Google Chrome".into(),
+            ));
+            out.push((
+                root.join("Microsoft")
+                    .join("Edge")
+                    .join("Application")
+                    .join("msedge.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                "Microsoft Edge".into(),
+            ));
+            out.push((
+                root.join("Chromium")
+                    .join("Application")
+                    .join("chrome.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                "Chromium".into(),
+            ));
         }
+        out
     }
-    out.push(("/usr/bin/google-chrome".into(), "Google Chrome".into()));
-    out.push(("/snap/bin/chromium".into(), "Chromium".into()));
-    out
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            (
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+                "Google Chrome".into(),
+            ),
+            (
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge".into(),
+                "Microsoft Edge".into(),
+            ),
+            (
+                "/Applications/Chromium.app/Contents/MacOS/Chromium".into(),
+                "Chromium".into(),
+            ),
+        ]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut out = Vec::new();
+        for cmd in [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+        ] {
+            if let Some(p) = which(cmd) {
+                out.push((p.to_string_lossy().into_owned(), cmd.to_string()));
+            }
+        }
+        out.push(("/usr/bin/google-chrome".into(), "Google Chrome".into()));
+        out.push(("/snap/bin/chromium".into(), "Chromium".into()));
+        out
+    }
 }
 
+#[cfg(not(windows))]
 fn extract_version(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -90,21 +135,49 @@ fn extract_version(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
+fn is_dotted_quad(s: &str) -> bool {
+    let mut parts = 0usize;
+    for p in s.split('.') {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        parts += 1;
+    }
+    parts == 4
+}
+
 async fn version_of(path: &str) -> Option<String> {
-    let child = tokio::process::Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let out = match tokio::time::timeout(VERSION_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(o)) if o.status.success() => o,
-        _ => return None,
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    extract_version(&text)
+    #[cfg(windows)]
+    {
+        // chrome.exe --version prints nothing on Windows; the sibling folder is named after the version.
+        let dir = Path::new(path).parent()?;
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_dotted_quad(&name) {
+                return Some(name);
+            }
+        }
+        Some("unknown".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let child = tokio::process::Command::new(path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let out = match tokio::time::timeout(VERSION_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(o)) if o.status.success() => o,
+            _ => return None,
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        extract_version(&text)
+    }
 }
 
 pub async fn find_browsers() -> Vec<FoundBrowser> {
@@ -152,5 +225,16 @@ pub async fn pick_browser(configured: Option<&str>) -> Option<FoundBrowser> {
 }
 
 pub fn install_hint() -> &'static str {
-    "Install Chromium or Google Chrome (for example: sudo apt install chromium)."
+    #[cfg(windows)]
+    {
+        "Install Google Chrome or Microsoft Edge."
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "Install Google Chrome (brew install --cask google-chrome)."
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "Install Chromium or Google Chrome (for example: sudo apt install chromium)."
+    }
 }

@@ -2,7 +2,6 @@
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read},
-    os::unix::fs::FileExt,
 };
 
 pub(super) struct Positioned<'a> {
@@ -11,7 +10,7 @@ pub(super) struct Positioned<'a> {
 }
 impl Read for Positioned<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read_at(buf, self.offset)?;
+        let n = crate::storage::platform_win::read_at(self.file, buf, self.offset)?;
         self.offset += n as u64;
         Ok(n)
     }
