@@ -303,6 +303,8 @@ fn consume_idle_restart(
     }
     preview.warm = false;
     preview.teardown_reason = Some(reason.clone());
+    // The provider session goes: its trace run ends with it, so the next message opens a fresh run.
+    preview.trace_run_ended = true;
     let trace_id = preview
         .canonical
         .clone()
@@ -335,6 +337,8 @@ struct Preview {
     binding_restart_pending: bool,
     /// Why a pending restart was requested (e.g. `"assistant_permissions"`).
     restart_why: Option<String>,
+    /// A restart tore the provider session down while idle; the trace run ends before the next message.
+    trace_run_ended: bool,
     /// Why the session was last torn down; reported once as `coldReason` on the next turn's usage.
     teardown_reason: Option<String>,
     /// SDK background task ids currently running in the live CLI subprocess (mirrors TS `runningTaskIds`).
@@ -967,8 +971,35 @@ struct Turn {
     /// read their answer, but the reference leaves them shown, past the turn's end, until the user
     /// answers one or sends a message (which refuses them).
     held_cards: Vec<String>,
+    /// What this chat's runs write into `session-trace.db`.
+    trace: Mutex<crate::session_trace::Recorder>,
+}
+/// Which door a message came through, as the trace names it (`TraceOrigin`).
+fn trace_origin(msg: &Value) -> &'static str {
+    if msg["_extension"].is_string() {
+        return "extension";
+    }
+    if msg["_providerContinue"] == true {
+        return "provider";
+    }
+    match crate::assistant::full_mode::TurnOrigin::of_message(msg).channel() {
+        "ws" => "ws",
+        "telegram" => "telegram",
+        "watch" => "watch",
+        "ppm" => "ppm_ui",
+        _ => "session",
+    }
 }
 impl Turn {
+    /// The trace's view of a message reaching the provider; true when it opened a run.
+    fn trace_message(&self, msg: &Value) -> bool {
+        let restarted = std::mem::take(&mut self.preview.lock().unwrap().trace_run_ended);
+        let mut trace = self.trace.lock().unwrap();
+        if restarted {
+            trace.end(false);
+        }
+        trace.user_message(msg, trace_origin(msg))
+    }
     fn publish_end(&self,subtype:&str){
         use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
         if let Some(ports)=ports::get(){
@@ -1076,6 +1107,16 @@ impl Turn {
     }
     fn emit(&self, mut event: Value) {
         use crate::assistant::telegram::ports::{self,Lifecycle};
+        // The provider's events go into the trace as the reference's provider yields them: not the browser-only
+        // signals, not the answer to a card (a server row of its own), and Claude's `turn_started` only where the
+        // reference learns it, from the CLI (`execute`).
+        let browser_only=matches!(event["type"].as_str(),Some("phase_changed"|"queue_state"|"session_state"|"message_accepted"|"user_message"|"turn_stop"|"mcp_status"|"approval_resolved"))
+            || (self.provider==Provider::Claude && event["type"]=="turn_started");
+        if !browser_only {
+            let mut traced=event.clone();
+            if traced["type"]=="approval_request" {if let Some(o)=traced.as_object_mut(){o.shift_remove("origin");}}
+            self.trace.lock().unwrap().observe(&traced);
+        }
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
             Some("turn_started") => self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned),
@@ -1243,6 +1284,7 @@ impl Turn {
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
         let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
         self.state.lock().unwrap()["turnStop"]=Value::Null;
+        let opened_run=self.trace_message(&msg);
         self.preview.lock().unwrap().model=Some(effective_model.clone());
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
         if !msg["content"].as_str().unwrap_or("").trim_start().starts_with('/') {
@@ -1330,6 +1372,16 @@ impl Turn {
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
+        if let Some((account_id,_))=account.as_ref().filter(|_|opened_run){
+            // A new stream picks its account as the reference's does, and its trace says so: routing, the token check, the account.
+            let lookup=account_id.clone();
+            let record=api::db(self.server.clone(),move|db|crate::accounts::store::account(db,"claude",&lookup)).await.ok().flatten().unwrap_or(Value::Null);
+            let label=record["label"].as_str().or(record["email"].as_str()).unwrap_or("Unknown").to_owned();
+            let mut trace=self.trace.lock().unwrap();
+            trace.observe(&json!({"type":"status_update","phase":"routing","message":"Selecting account..."}));
+            trace.observe(&json!({"type":"status_update","phase":"refreshing","message":format!("Checking token for {label}..."),"accountLabel":label}));
+            trace.observe(&json!({"type":"account_info","accountId":account_id,"accountLabel":label}));
+        }
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let mut conn = Connection::spawn_with_options(cli.as_ref(), &self.cwd, &login, &args, restricted)?;
@@ -1373,6 +1425,10 @@ impl Turn {
         let mut rate_limited=Vec::<String>::new();
         let mut retry_at=None::<tokio::time::Instant>;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+        // The reference learns a turn's id from the CLI's prompt hook, which runs once the CLI has started the turn
+        // (when its `init` arrives); the trace writes it there.
+        let mut trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":client}));
+        let mut last_assistant_uuid=None::<String>;
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
         let mut ppm_mcp_calls=std::collections::HashSet::new();
@@ -1410,6 +1466,7 @@ impl Turn {
                             self.store_mode(&next).await?;
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
+                            trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
                         }
                     }
                 }
@@ -1420,6 +1477,7 @@ impl Turn {
                 }
                 input=rx.recv(false)=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
+                        {let mut trace=self.trace.lock().unwrap();trace.server(json!({"type":"turn_aborted","reason":"ws_cancel"}));trace.claude_stopped(&self.id);}
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
                         self.cancel_origin=Some("user".into());
                         self.publish_end("stopped");
@@ -1433,6 +1491,7 @@ impl Turn {
                     Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if self.answer_held_card(id,v["approved"]==true){continue;} if let Some((hook,input))=pending.remove(id){
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
+                        self.trace.lock().unwrap().approval(id,v["approved"]==true,v.get("data"));
                         let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));
                         self.finish_provider_card(id,resolved);
                     }}}
@@ -1463,6 +1522,7 @@ impl Turn {
                             last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
                             let mut frame=last_frame.clone();frame["priority"]=json!("next");
                             conn.send(&frame).await?;
+                            self.trace_message(&next);
                         }
                         if expedite && steered.is_empty() {
                             // Switching grants needs a new process. Interrupt before opening it
@@ -1480,6 +1540,7 @@ impl Turn {
                     },_=>{}
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
+                    if !matches!(f["type"].as_str(),Some("control_request"|"control_response")){self.trace.lock().unwrap().heard();}
                     if let Some((id,_))=account.clone(){
                         {
                             use crate::accounts::retry::{self,Failure};
@@ -1558,6 +1619,7 @@ impl Turn {
                                 self.store_mode(&msg).await?;
                                 turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;
                                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
+                                self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":msg["clientMessageId"]}));
                             }
                         }
                     }
@@ -1585,6 +1647,15 @@ impl Turn {
                             .filter(|entry|entry["status"]=="needs-auth")
                             .filter_map(|entry|entry["name"].as_str()).collect();
                         self.emit(json!({"type":"mcp_status","needsAuth":needs_auth}));
+                        {
+                            // The reference's SDK answers the CLI's prompt hook as soon as it reads it, ahead of the
+                            // `init` message still queued for the stream's reader: the turn's id is written first.
+                            let mut trace=self.trace.lock().unwrap();
+                            if let Some(started)=trace_turn_started.take(){trace.observe(&started);}
+                            let mut init=json!({"type":"system","subtype":"init"});
+                            if f["mcp_servers"].is_array(){init["mcpServers"]=f["mcp_servers"].clone();}
+                            trace.observe(&init);
+                        }
                         if self.started {continue;}
 
                         let id=self.id.clone();
@@ -1644,6 +1715,7 @@ impl Turn {
                     }
                     Some(kind@("assistant"|"user"))=>{
                         if kind=="assistant" && f["parent_tool_use_id"].is_null() && f["error"].is_null(){progressed=true;}
+                        if kind=="assistant" && f["parent_tool_use_id"].is_null(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__") || n.starts_with("mcp__ppm-sessions__") || n=="mcp__ppm-design__design_check"{if let Some(id)=block["id"].as_str(){ppm_mcp_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if ppm_mcp_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
@@ -1684,16 +1756,19 @@ impl Turn {
                             self.record_provider_stop(&message,Some(subtype)).await?;
                         }
                         if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                        let mut done_ev = json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]});
+                        let mut done=json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]});
                         if let Some(usage) = turn_usage {
-                            done_ev["usage"] = usage;
+                            done["usage"] = usage;
                         }
-                        self.claude_done(done_ev);
+                        // The last top-level assistant message of the turn, as the reference's done names it.
+                        if let Some(uuid)=last_assistant_uuid.take(){done["lastMessageUuid"]=json!(uuid);}
+                        self.claude_done(done);
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
                             self.store_mode(&next).await?;
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
+                            self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
                             continue;
                         }
                         ended=true;
@@ -1724,6 +1799,7 @@ async fn run(
     preview:Arc<Mutex<Preview>>,
     cards:Arc<Mutex<Cards>>,
 ) {
+    let (trace_home,trace_session,names_home,names_db,trace_scrubber)=((*server.home).clone(),id.clone(),server.home.clone(),server.db_id,server.vault.scrubber.clone());
     let mut turn = Turn {
         provider,
         acp: None,
@@ -1741,6 +1817,13 @@ async fn run(
         queue: Default::default(),
         queue_paused:false,
         held_cards:Vec::new(),
+        trace:Mutex::new(crate::session_trace::Recorder::new(trace_home,trace_session,provider.as_str(),trace_scrubber,Box::new(move||{
+            crate::storage::open_known(&names_home,Some(names_db)).ok().and_then(|db|{
+                let mut q=db.prepare("SELECT name FROM vault_items").ok()?;
+                let names=q.query_map([],|r|r.get::<_,String>(0)).ok()?.filter_map(Result::ok).collect();
+                Some(names)
+            }).unwrap_or_default()
+        }))),
     };
     loop {
         let queued=if turn.queue_paused {None} else {turn.take_queued()};
@@ -1798,6 +1881,7 @@ async fn run(
                 }
             }
             if let Err(e) = result {
+                turn.trace.lock().unwrap().fail(&e.to_string());
                 turn.last_error=Some(e.to_string());
                 turn.emit(json!({"type":"error","message":e.to_string()}));
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
@@ -1968,7 +2052,8 @@ impl Turn {
                 thread,
                 design,
                 extension,
-                crate::collab::any_enabled(&ai),
+                // The session tools also carry the vault's, as a Claude chat's do.
+                crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project=="__assistant__", extension),
                 crate::tab_tools::any_on(&ai),
                 assistant_cfg,
             ))
@@ -1997,6 +2082,7 @@ impl Turn {
         };
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
+        self.trace_message(&msg);
         self.preview.lock().unwrap().teardown_reason = None;
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let spec_access = if self.project == "__assistant__" {
@@ -2128,7 +2214,7 @@ impl Turn {
             }
             tokio::select!{
                 command=rx.recv(false)=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
-                    Some("cancel")=>{self.queue_paused=!self.queue.is_empty();self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");self.cancel_origin=Some("user".into());rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
+                    Some("cancel")=>{self.queue_paused=!self.queue.is_empty();self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");self.cancel_origin=Some("user".into());rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
                     Some("message"|"queue_send_now")=>{
                         if cmd["type"]=="message" {
                         if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), design, self.project=="__assistant__") {
@@ -2146,6 +2232,7 @@ impl Turn {
                                 break;
                             }
                             let next=self.take_queued().expect("queue front exists");
+                            self.trace_message(&next);
                             let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
                             steer_calls.insert(call,(next,false));
                         }}
@@ -2153,6 +2240,7 @@ impl Turn {
                         let approved=cmd["approved"]==true;
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
                         rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
+                        self.trace.lock().unwrap().approval(cmd["requestId"].as_str().unwrap_or(""),approved,cmd.get("data"));
                         let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":cmd["requestId"].as_str().unwrap(),"approved":approved,"answers":null}));
                         self.finish_provider_card(cmd["requestId"].as_str().unwrap(),resolved);
                     },_=>{}
@@ -2244,6 +2332,7 @@ impl Turn {
         if !accepted && !self.accept(&msg).await? {
             return Ok(());
         }
+        self.trace_message(&msg);
         self.emit(json!({"type": "phase_changed", "phase": "initializing"}));
 
         let id = self.id.clone();
@@ -3149,6 +3238,7 @@ impl Turn {
         if !accepted && !self.accept(&msg).await? {
             return Ok(());
         }
+        self.trace_message(&msg);
         self.emit(json!({"type": "phase_changed", "phase": "initializing"}));
 
         let id = self.id.clone();

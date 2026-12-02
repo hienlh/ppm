@@ -5,6 +5,7 @@ import os
 import pathlib
 import sys
 import threading
+import urllib.request
 import uuid
 import time
 from urllib.parse import urlencode
@@ -38,6 +39,10 @@ for line in sys.stdin:
             send({"id":request["id"],"error":{"code":-1,"message":"No rollout in chosen account home"}})
             continue
         rollout.write_text(json.dumps({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":thread,"cwd":cwd,"timestamp":"2026-01-01T00:00:00Z"}})+"\n")
+        # Where the thread's PPM session tools answer, for a fixture that calls them as the model would.
+        sessions=(params.get("config") or {}).get("mcp_servers.ppm_sessions")
+        if sessions:
+            pathlib.Path("/scratch/codex-sessions-"+thread+".json").write_text(json.dumps({"url":sessions["url"],"token":os.environ.get(sessions.get("bearer_token_env_var",""),"")}))
         result={"thread":{"id":thread,"turns":[],"cwd":cwd,"path":str(rollout)},"model":"fixture","reasoningEffort":"low"}
     elif method=="turn/start":
         if "pause-account-turn" in json.dumps(params):
@@ -65,9 +70,27 @@ for line in sys.stdin:
         if "fixture-codex-auth" in prompt or "fixture-codex-limit" in prompt or (switch and label!="next"):
             auth_error="fixture-codex-auth" in prompt or switch=="auth"
             error={"message":"Reconnecting...","additionalDetails":"401 Unauthorized"} if auth_error else {"message":"You have hit your usage limit. Try again in 3 minutes"}
+            # The trace scenarios get the turn/started the real app-server sends before refusing the turn.
+            if "trace" in prompt:
+                send({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress","items":[]}}})
             send({"method":"error","params":{"threadId":thread,"turnId":turn,"willRetry":auth_error,"error":error}})
             send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":error,"items":[]}}})
             continue
+        # The model reading a vault item through the thread's session tools, as it would call vault_read mid-turn; the call
+        # waits for the user's card. What it was handed is kept for the echo below.
+        ask=pathlib.Path("/scratch/vault-request-"+thread+".json")
+        if "trace-codex-vault" in prompt and ask.is_file():
+            ask=json.loads(ask.read_text())
+            tools=json.loads(pathlib.Path("/scratch/codex-sessions-"+thread+".json").read_text())
+            body=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vault_read","arguments":{"items":[ask["item"]],"purpose":"trace fixture"}}}).encode()
+            call=urllib.request.Request(tools["url"],data=body,method="POST",headers={"Content-Type":"application/json","Accept":"application/json, text/event-stream","Authorization":"Bearer "+tools["token"]})
+            answer=json.loads(urllib.request.urlopen(call,timeout=60).read())["result"]["content"][0]["text"]
+            value=answer.rsplit(": ",1)[1].strip()
+            pathlib.Path("/scratch/vault-echo-"+thread).write_text("the key is "+value+" and the tag is "+ask["tag"])
+        # The model repeating what a tool gave it earlier in the thread.
+        echo=pathlib.Path("/scratch/vault-echo-"+thread)
+        if "trace-codex-echo" in prompt and echo.is_file():
+            label=echo.read_text()
         for event,fields in [("turn/started",{"turn":{"id":turn,"status":"inProgress","items":[]}}),("item/agentMessage/delta",{"delta":label,"itemId":"answer","turnId":turn}),("turn/completed",{"turn":{"id":turn,"status":"completed","items":[],"error":None}})]:
             send({"method":event,"params":{"threadId":thread,**fields}})
         continue
