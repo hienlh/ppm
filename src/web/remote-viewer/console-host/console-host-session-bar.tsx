@@ -4,7 +4,7 @@
  * input the service refused and the one-tap confirmation the click guard asks for.
  */
 import { useEffect, useState } from "react";
-import { Eye, Hand, Keyboard, Maximize, Minimize, ShieldAlert, ShieldCheck } from "@/lib/icons";
+import { Eye, Hand, Keyboard, Maximize, Minimize, ShieldAlert, ShieldCheck, Lock } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
@@ -72,6 +72,8 @@ export interface ConsoleHostSessionBarProps {
   surface: SurfaceKind;
   controlEnabled: boolean;
   onSetControl: (on: boolean) => void;
+  /** Lock the machine; absent when the service does not offer it. */
+  onLock?: () => void;
   /** Absent when the service offers no Ctrl+Alt+Del. */
   onSas?: () => void;
   blocked: ConsoleBlocked | null;
@@ -89,7 +91,7 @@ export interface ConsoleHostSessionBarProps {
 }
 
 export function ConsoleHostSessionBar({
-  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction, controlHint, onControlBlocked,
+  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction, controlHint, onControlBlocked, onLock,
 }: ConsoleHostSessionBarProps) {
   const [showBlocked, setShowBlocked] = useState<ConsoleBlocked | null>(null);
   useEffect(() => {
@@ -153,6 +155,13 @@ export function ConsoleHostSessionBar({
         {onApproveAction && (
           <Button className={TEXT_BUTTON} onClick={onApproveAction} data-testid="console-host-approve-action">
             <ShieldCheck className="size-3.5" /> Approve with fingerprint
+          </Button>
+        )}
+        {/* Win+L cannot be sent: Windows ignores it from injected input, so locking is its own
+            command. On the phone too, where there is no key bar entry for it. */}
+        {onLock && (
+          <Button variant="secondary" className={TEXT_BUTTON} onClick={onLock} data-testid="console-host-lock">
+            <Lock className="size-3.5" /> Lock
           </Button>
         )}
         {onSas && !compact && (

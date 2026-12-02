@@ -28,6 +28,9 @@ const BYE_TEXT: Record<string, string> = {
   timeout: "The connection took too long to sign in.",
   "relay-disabled": "Remote Desktop through PPM is turned off on this machine. Use Tailscale.",
   "wrong-user": "This PPM runs as a different user than the one signed in at the machine.",
+  // The signed-in user's session is not on the machine's screen (disconnected, e.g. taken by an
+  // RDP connection): nobody else is signed in, so "different user" would be wrong.
+  "no-console-user": "Nobody is signed in at the machine's screen (a Remote Desktop/RDP connection may have taken the session). Sign in at the machine or over Tailscale.",
 };
 
 export function byeText(reason: string | null): string {

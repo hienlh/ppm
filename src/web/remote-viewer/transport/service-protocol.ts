@@ -275,7 +275,7 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
     case "confirm":
       return onlyKeys(o, ["n", "credId", "authenticatorData", "clientDataJSON", "signature"]) && int(o.n) && (o.n as number) >= 1
         && b64u(o.credId) && b64u(o.authenticatorData) && b64u(o.clientDataJSON) && b64u(o.signature);
-    case "sas": case "clipboard-pull": case "keyframe": case "enroll-code-request": case "confirm-begin":
+    case "sas": case "lock": case "clipboard-pull": case "keyframe": case "enroll-code-request": case "confirm-begin":
       return onlyKeys(o, []);
     case "control":
       return onlyKeys(o, ["enabled"]) && bool(o.enabled);

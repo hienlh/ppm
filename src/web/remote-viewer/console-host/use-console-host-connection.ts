@@ -38,6 +38,20 @@ export interface ConsoleServiceStats {
   height: number;
 }
 
+/** Characters of a passkey id the machine's passkey list and log show. */
+const PASSKEY_SHORT_ID = 8;
+
+/**
+ * This device's passkey as the machine names it: the service's own field when it sends one,
+ * else the first characters of the credential id this connection used, which is how the
+ * service shortens it. Null after a resume with no passkey in this page.
+ */
+export function passkeyShortId(session: object, credId: string | null): string | null {
+  const sent = (session as { passkeyId?: unknown }).passkeyId;
+  const id = typeof sent === "string" && sent ? sent : credId;
+  return id ? id.slice(0, PASSKEY_SHORT_ID) : null;
+}
+
 export interface ConsoleBlocked { reason: string; surface: SurfaceKind; at: number }
 
 /** The last kind of action sent, so a confirmation can say what it approves. */
@@ -73,6 +87,10 @@ export interface ConsoleHostState {
   stats: ConsoleServiceStats | null;
   /** The latest ping round trip, ms. */
   rttMs: number | null;
+  /** The 8-character id of this device's passkey, as the machine's passkey list shows it. */
+  passkeyId: string | null;
+  /** Lock the machine (like Win+L), when the service offers it. */
+  lock: () => void;
   /** A relay enrolment code asked for from this (direct) session. */
   relayCode: RelayCodeState;
   requestRelayCode: () => void;
@@ -116,6 +134,7 @@ export function useConsoleHostConnection(
   const videoCodecRef = useRef<string | null>(null);
   const [serviceStats, setServiceStats] = useState<ConsoleServiceStats | null>(null);
   const [rttMs, setRttMs] = useState<number | null>(null);
+  const [passkeyId, setPasskeyId] = useState<string | null>(null);
   const [relayCode, setRelayCode] = useState<RelayCodeState>({ status: "idle" });
   const relayCodeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null, challenge: null });
@@ -252,6 +271,7 @@ export function useConsoleHostConnection(
         onState: (s, d) => { setTransportState(s); setDetail(d ?? null); },
         onSession: (s) => {
           setSession(s);
+          setPasskeyId(passkeyShortId(s, t.sessionCredential));
           setCursorOn(true);
           // Audio and privacy are off at the start of every session, a resume included.
           setAudioOnState(false);
@@ -430,6 +450,8 @@ export function useConsoleHostConnection(
     video: videoInfo,
     stats: serviceStats,
     rttMs,
+    passkeyId,
+    lock: () => send({ t: "lock" } as never),
     relayCode,
     requestRelayCode: () => {
       if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);

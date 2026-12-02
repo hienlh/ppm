@@ -238,6 +238,7 @@ export function RemoteViewerMobile({
             onSetShowCursor={setShowCursor}
             cursorToggle={host.cursorToggle !== false}
             // An action opens something of its own (a dialog), which the panel would sit under.
+            menuNote={host.menuNote}
             onPrivacyUnavailable={host.onPrivacyUnavailable && (() => { setSettingsOpen(false); host.onPrivacyUnavailable!(); })}
             menuActions={host.menuActions?.map((a) => ({ ...a, onSelect: () => { setSettingsOpen(false); a.onSelect(); } }))}
             cursorSize={cursorSize}
