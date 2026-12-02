@@ -1018,7 +1018,17 @@ mod tests {
 
     #[tokio::test]
     async fn answer_card_distinguishes_busy_and_failed_from_definitive_stale() {
-        let rig = Rig::new();
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState {
+                available: true,
+                outcomes: VecDeque::new(),
+                calls: Vec::new(),
+            })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
         let cid = "00000000-0000-4000-8000-000000007777";
         rig.db.lock().unwrap().execute(
             "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
@@ -1031,7 +1041,9 @@ mod tests {
 
         // Busy (another answer is in flight): 409 approval_in_progress, DB card stays open.
         rig.chats.lock().unwrap().outcomes = VecDeque::from(["busy".into()]);
-        let busy_err = answer_card(cid, &json!({"decision":"deny"}), &rig, &rig, &rig).await.unwrap_err();
+        let Err(busy_err) = answer_card(cid, &json!({"decision":"deny"}), &rig, &rig, &rig).await else {
+            panic!("busy must return Err");
+        };
         assert_eq!(busy_err.status, 409);
         assert_eq!(busy_err.error, "approval_in_progress");
         assert_eq!(busy_err.card.as_ref().unwrap()["status"], "open");
@@ -1039,13 +1051,17 @@ mod tests {
 
         // Delivery failure: 502, DB card stays open.
         rig.chats.lock().unwrap().outcomes = VecDeque::from(["failed".into()]);
-        let fail_err = answer_card(cid, &json!({"decision":"allow"}), &rig, &rig, &rig).await.unwrap_err();
+        let Err(fail_err) = answer_card(cid, &json!({"decision":"allow"}), &rig, &rig, &rig).await else {
+            panic!("failed must return Err");
+        };
         assert_eq!(fail_err.status, 502);
         assert_eq!(read(&rig.db.lock().unwrap(), cid).unwrap().unwrap()["status"], "open");
 
         // Definitive stale: 200 stale:true, DB card moves to resolved "No longer waiting".
         rig.chats.lock().unwrap().outcomes = VecDeque::from(["stale".into()]);
-        let stale_ok = answer_card(cid, &json!({"decision":"allow"}), &rig, &rig, &rig).await.unwrap();
+        let Ok(stale_ok) = answer_card(cid, &json!({"decision":"allow"}), &rig, &rig, &rig).await else {
+            panic!("definitive stale must return Ok");
+        };
         assert!(stale_ok.stale);
         assert_eq!(stale_ok.card["status"], "resolved");
         assert_eq!(stale_ok.card["answer"]["note"], "No longer waiting");

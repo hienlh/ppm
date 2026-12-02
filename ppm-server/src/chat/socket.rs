@@ -422,22 +422,22 @@ impl Chats {
         }
         let (card, token, session_ids) = {
             let state = handle.state.lock().unwrap();
-            match handle.cards.lock().unwrap().claim(&state, request_id) {
-                ClaimOutcome::Claimed { card, token } => {
-                    let mut sids = Vec::new();
-                    if let Some(sid) = state["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                        sids.push(sid.to_owned());
-                    }
-                    if let Some(canon) = handle.preview.lock().unwrap().canonical.clone().filter(|c| !c.is_empty()) {
-                        if !sids.contains(&canon) {
-                            sids.push(canon);
-                        }
-                    }
-                    (card, token, sids)
-                }
+            let (card, token) = match handle.cards.lock().unwrap().claim(&state, request_id) {
+                ClaimOutcome::Claimed { card, token } => (card, token),
                 ClaimOutcome::Busy => return ("busy".into(), None),
                 ClaimOutcome::Missing => return ("stale".into(), None),
+            };
+            // Drop `cards` lock before taking `preview` (lock order: state -> preview or cards, never both).
+            let mut sids = Vec::new();
+            if let Some(sid) = state["sessionId"].as_str().filter(|s| !s.is_empty()) {
+                sids.push(sid.to_owned());
             }
+            if let Some(canon) = handle.preview.lock().unwrap().canonical.clone().filter(|c| !c.is_empty()) {
+                if !sids.contains(&canon) {
+                    sids.push(canon);
+                }
+            }
+            (card, token, sids)
         };
         let card_tool = card["tool"].as_str().unwrap_or("");
         let approved = answer["approved"] == true;
@@ -5238,7 +5238,8 @@ async fn answer_provider_approval_matches_canonical_id_and_answers_once() {
         let dispatched = commands_rx.recv().await.unwrap();
         let tok = dispatched["_claimToken"].as_u64().unwrap();
         assert!(cards_actor.lock().unwrap().begin_dispatch("req-1", tok));
-        cards_actor.lock().unwrap().finish(&mut state_actor.lock().unwrap(), &events_actor, "req-1", None);
+        let mut st = state_actor.lock().unwrap();
+        cards_actor.lock().unwrap().finish(&mut st, &events_actor, "req-1", None);
         let _ = send_ack(take_ack_from(&acks_actor, &dispatched), ApprovalAck::Answered);
         (dispatched, commands_rx)
     });
@@ -5305,7 +5306,8 @@ async fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command(
             let delivered = commands_rx.recv().await.expect("winner must enqueue exactly one decision");
             let tok = delivered["_claimToken"].as_u64().unwrap();
             assert!(cards_actor.lock().unwrap().begin_dispatch("req-race", tok));
-            cards_actor.lock().unwrap().finish(&mut state_actor.lock().unwrap(), &events_actor, "req-race", None);
+            let mut st = state_actor.lock().unwrap();
+            cards_actor.lock().unwrap().finish(&mut st, &events_actor, "req-race", None);
             let _ = send_ack(take_ack_from(&acks_actor, &delivered), ApprovalAck::Answered);
             (delivered, commands_rx)
         });
@@ -5973,12 +5975,15 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
                 .await
                 .unwrap();
             assert!(matches!(ok, AcpDispatch::Sent(_)));
-            cards_actor.lock().unwrap().finish(
-                &mut state_actor.lock().unwrap(),
-                &chat_events,
-                "req-http-ok",
-                Some(ResolvedCard::answered(true, Some("assistant_card".into()), None)),
-            );
+            {
+                let mut st = state_actor.lock().unwrap();
+                cards_actor.lock().unwrap().finish(
+                    &mut st,
+                    &chat_events,
+                    "req-http-ok",
+                    Some(ResolvedCard::answered(true, Some("assistant_card".into()), None)),
+                );
+            }
             let _ = send_ack(ack, ApprovalAck::Answered);
             live_rpc.close_stdin().await;
             live_child.wait_with_output().await.unwrap()
@@ -6131,12 +6136,15 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 let approved = cmd["approved"] == true;
                 match dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-delay-pre", tok, approved).await.unwrap() {
                     AcpDispatch::Sent(_) => {
-                        cards_actor.lock().unwrap().finish(
-                            &mut state_actor.lock().unwrap(),
-                            &chat_events,
-                            "req-delay-pre",
-                            Some(ResolvedCard::answered(approved, Some("assistant_card".into()), None)),
-                        );
+                        {
+                            let mut st = state_actor.lock().unwrap();
+                            cards_actor.lock().unwrap().finish(
+                                &mut st,
+                                &chat_events,
+                                "req-delay-pre",
+                                Some(ResolvedCard::answered(approved, Some("assistant_card".into()), None)),
+                            );
+                        }
                         let _ = send_ack(ack, ApprovalAck::Answered);
                         outcomes.push(("sent", approved));
                     }
@@ -6272,12 +6280,15 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 approved,
             )
             .await;
-            cards_actor.lock().unwrap().finish(
-                &mut state_actor.lock().unwrap(),
-                &chat_events,
-                "req-delay-mid",
-                Some(ResolvedCard::answered(approved, Some("assistant_card".into()), None)),
-            );
+            {
+                let mut st = state_actor.lock().unwrap();
+                cards_actor.lock().unwrap().finish(
+                    &mut st,
+                    &chat_events,
+                    "req-delay-mid",
+                    Some(ResolvedCard::answered(approved, Some("assistant_card".into()), None)),
+                );
+            }
             live_rpc.close_stdin().await;
             live_child.wait_with_output().await.unwrap()
         });
@@ -6524,12 +6535,15 @@ async fn http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open()
             let approved2 = cmd2["approved"] == true;
             let ok = dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-loser-fail", tok2, approved2).await.unwrap();
             assert!(matches!(ok, AcpDispatch::Sent(_)));
-            cards_actor.lock().unwrap().finish(
-                &mut state_actor.lock().unwrap(),
-                &chat_events,
-                "req-loser-fail",
-                Some(ResolvedCard::answered(approved2, Some("assistant_card".into()), None)),
-            );
+            {
+                let mut st = state_actor.lock().unwrap();
+                cards_actor.lock().unwrap().finish(
+                    &mut st,
+                    &chat_events,
+                    "req-loser-fail",
+                    Some(ResolvedCard::answered(approved2, Some("assistant_card".into()), None)),
+                );
+            }
             let _ = send_ack(ack2, ApprovalAck::Answered);
             live_rpc.close_stdin().await;
             live_child.wait_with_output().await.unwrap()
@@ -6719,7 +6733,10 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
             let req = cmd["requestId"].as_str().unwrap().to_owned();
             let tok = cmd["_claimToken"].as_u64().unwrap();
             assert!(cards_actor.lock().unwrap().begin_dispatch(&req, tok));
-            cards_actor.lock().unwrap().finish(&mut state_actor.lock().unwrap(), &events_actor, &req, None);
+            {
+                let mut st = state_actor.lock().unwrap();
+                cards_actor.lock().unwrap().finish(&mut st, &events_actor, &req, None);
+            }
             let _ = send_ack(take_ack_from(&acks_actor, &cmd), ApprovalAck::Answered);
             received.push(cmd);
         }

@@ -308,7 +308,7 @@ pub(crate) fn answer_open_request_card_in_db(
     if request_id.is_empty() || session_ids.is_empty() {
         return Ok(None);
     }
-    let aliases = expand_session_aliases(db, session_ids);
+    let aliases = session_aliases(db, session_ids)?;
     if aliases.is_empty() {
         return Ok(None);
     }
