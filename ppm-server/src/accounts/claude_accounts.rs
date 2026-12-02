@@ -195,7 +195,7 @@ pub(super) async fn verify_saved(State(s): State<Server>, Path(id): Path<String>
 
 pub(super) async fn add(
     State(s): State<Server>,
-    Json(body): Json<Value>,
+    crate::body::Body(body, _): crate::body::Body<Value, crate::body::Uncaught500>,
 ) -> Result<(StatusCode, Json<Value>), api::Failure> {
     let key = body["apiKey"]
         .as_str()
@@ -249,7 +249,7 @@ pub(super) async fn delete(State(s): State<Server>, Path(id): Path<String>) -> a
 pub(super) async fn patch(
     State(s): State<Server>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
+    crate::body::Body(body, _): crate::body::Body<Value, crate::body::Uncaught500>,
 ) -> api::Reply {
     api::db(s, move |db| {
         let mut record = store::account(db, "claude", &id)?;

@@ -11,8 +11,8 @@ use crate::{api, bootstrap::choices, Server};
 use axum::{
     body::Body,
     extract::{
-        ws::{CloseFrame, Message, WebSocketUpgrade},
-        Path as UrlPath, Query, State,
+        ws::{CloseFrame, Message},
+        Path as UrlPath, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -22,7 +22,6 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -364,7 +363,7 @@ async fn post_relay_uninstall(State(s): State<Server>, headers: HeaderMap) -> Re
 pub async fn ws_upgrade(
     State(s): State<Server>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: WebSocketUpgrade,
+    ws: api::MaybeUpgrade,
 ) -> Response {
     let auth_enabled = match load_auth_enabled(&s).await {
         Ok(v) => v,
@@ -383,6 +382,7 @@ pub async fn ws_upgrade(
         )
             .into_response();
     }
+    let ws = match api::upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
 
     ws.on_upgrade(move |mut socket| async move {
         s.remote_desktop.hub.on_socket_open();
@@ -560,6 +560,7 @@ pub async fn ws_upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

@@ -216,7 +216,7 @@ async fn get_bot(State(s): State<Server>) -> api::Reply {
 /// Save the notification bot's token. Telegram is asked whether the token is real before it is kept; an empty
 /// token removes the bot.
 async fn put_bot(State(s): State<Server>, raw: Bytes) -> api::Reply {
-    let b = serde_json::from_slice::<Value>(&raw).map_err(|e| fail(400, e.to_string()))?;
+    let b = crate::body::parse_or_failure(&raw, StatusCode::BAD_REQUEST)?;
     let current = api::db(s.clone(), |db| Ok(telegram::token(db))).await?;
     let requested = match b["bot_token"].as_str() {
         Some(t) => t.trim().to_owned(),

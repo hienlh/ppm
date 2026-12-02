@@ -181,7 +181,7 @@ pub fn routes() -> Router<Server> {
     .fold(claude, |router, name| {
         router.route(
             &format!("/{name}"),
-            axum::routing::patch(move |s: State<Server>, body: axum::Json<Value>| {
+            axum::routing::patch(move |s: State<Server>, body: crate::body::Body<Value, crate::body::Uncaught500>| {
                 claude_accounts::patch(s, axum::extract::Path(name.to_owned()), body)
             }),
         )
