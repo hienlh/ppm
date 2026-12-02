@@ -263,12 +263,23 @@ async function runSide(side) {
   assert.equal(out.scenarioB.needsDecisionDelivery, "pending", `${side} needs_decision reply behind pending approval should record delivery=pending`);
 
   // ---- Scenario C: /status lists live waiting ordinary chat & relays its approval card ----
+  // Hold automatic cardOutbound delivery via quiet_hours spanning now so /status itself is what relays the card.
+  const nowUtcH = new Date().getUTCHours();
+  const pad2 = (n) => String(((n % 24) + 24) % 24).padStart(2, "0");
+  assert.equal(
+    (await call(side, "/api/assistant/settings", "PUT", {
+      timezone: "UTC",
+      quiet_hours: { enabled: true, start: `${pad2(nowUtcH - 1)}:00`, end: `${pad2(nowUtcH + 2)}:00` },
+    })).status,
+    200,
+  );
   const workerRes = await call(side, "/api/project/demo/chat/sessions", "POST", { providerId: "claude", title: "WorkerChat" });
   assert.equal(workerRes.status, 201);
   const workerId = workerRes.body.data.id;
   const workerWs = openChatWs(side, "demo", workerId);
   await workerWs.ready();
   const ntfyBeforeWorker = ntfy[side].received.length;
+  const tgBeforeWorker = (await tg.outgoing()).length;
   const fBeforeStatus = workerWs.frames.length;
   workerWs.send("RUN: printf st >> status_ok.txt", { permissionMode: "default" });
   await workerWs.waitFrame(fBeforeStatus, (f) => f.type === "approval_request", "worker status approval");
@@ -276,6 +287,10 @@ async function runSide(side) {
     () => ntfy[side].received.slice(ntfyBeforeWorker).find((n) => JSON.stringify(n).includes(workerId)),
     `${side} unbound worker ntfy approval`,
   );
+  await Bun.sleep(250);
+  const heldDuringQuiet = (await tg.outgoing())
+    .slice(tgBeforeWorker)
+    .filter((c) => c.method === "sendMessage" && typeof c.body?.text === "string" && c.body.text.includes("status_ok.txt")).length;
 
   const tgBeforeStatus = (await tg.outgoing()).length;
   await tg.push({ chat: privateChat, from: owner, text: "/status" });
@@ -293,8 +308,13 @@ async function runSide(side) {
   assert.ok(statusAllow, `${side} missing Allow on /status relayed card`);
   await tg.press({ from: owner, data: statusAllow.callback_data, message: { message_id: 902, chat: privateChat } });
   await workerWs.waitFrame(fBeforeStatus, (f) => f.type === "done", "worker done after /status Allow");
+  assert.equal(
+    (await call(side, "/api/assistant/settings", "PUT", { quiet_hours: { enabled: false } })).status,
+    200,
+  );
 
   out.scenarioC = {
+    heldDuringQuiet: heldDuringQuiet === 0,
     unboundNotifiedNtfy: Boolean(workerNtfy),
     statusMentionsWorker: statusSummary.body.text.includes("WorkerChat") && statusSummary.body.text.includes("waiting for your decision"),
     statusRelayedCard: Boolean(statusAllow),
@@ -362,7 +382,7 @@ async function runSide(side) {
   );
   const qReq = await asstWs.waitFrame(
     fBeforeQ,
-    (f) => f.type === "approval_request" && Array.isArray(f.questions) && f.questions.length > 0,
+    (f) => f.type === "approval_request" && f.tool === "AskUserQuestion",
     "asst question card",
   );
   const fAfterQReq = asstWs.frames.length;
@@ -395,7 +415,7 @@ async function runSide(side) {
   await tg.push({
     chat: privateChat,
     from: owner,
-    reply_to_message: { message_id: qMsgId },
+    reply_to_message: { message_id: qMsgId, date: Math.floor(Date.now() / 1000) },
     voice: { duration: 2, file_id: "v_q1", mime_type: "audio/wav", file_size: wavBytes.byteLength },
   });
   const transcriptEdit = await tg.waitCall(
@@ -418,9 +438,10 @@ async function runSide(side) {
     transcriptHeaderIsAnswers: transcriptEdit.body.text.startsWith("🎙 <b>Transcript</b>"),
     answerReplyText: answerReply.body.text,
     resolvedApproved: qResolved.approved,
-    resolvedAnswers: Object.values(qResolved.answersById ?? {}),
+    resolvedAnswers: Object.values(qResolved.answers ?? {}),
     boundSessionSuppressedNtfy: asstNtfyCount === 0,
   };
+  assert.deepEqual(out.scenarioE.resolvedAnswers, ["hello real speech"], `${side} AskUserQuestion voice answer mismatch`);
 
   assert.equal((await call(side, "/api/settings/clawbot", "PUT", { enabled: false })).status, 200);
   return out;

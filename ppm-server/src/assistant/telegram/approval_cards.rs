@@ -105,12 +105,24 @@ pub fn desk_key(request_id: &str) -> String {
     format!("card:{request_id}")
 }
 
+fn card_question_parts(card: &Value) -> (bool, Vec<Value>) {
+    let is_question = super::super::card_store::truthy(&card["isQuestion"])
+        || card["tool"] == "AskUserQuestion";
+    if !is_question {
+        return (false, vec![]);
+    }
+    let questions = q::from_wire(&card["questions"])
+        .unwrap_or_else(|| q::normalize_claude(&card["input"]));
+    (true, questions)
+}
+
 fn desk_title(card: &Value, title_only: Option<&str>, chat_title: Option<&str>) -> String {
     if let Some(t) = title_only {
         return t.to_owned();
     }
-    let what = if super::super::card_store::truthy(&card["isQuestion"]) {
-        let q0 = card["questions"].as_array().and_then(|a| a.first());
+    let (is_question, questions) = card_question_parts(card);
+    let what = if is_question {
+        let q0 = questions.first();
         q0.and_then(|q| q["header"].as_str().filter(|s| !s.trim().is_empty()).or_else(|| q["question"].as_str()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -311,8 +323,7 @@ impl ApprovalCards {
             return;
         }
         let group = format!("card:{key}");
-        let is_question = super::super::card_store::truthy(&card["isQuestion"]);
-        let questions: Vec<Value> = if is_question { card["questions"].as_array().cloned().unwrap_or_default() } else { vec![] };
+        let (is_question, questions) = card_question_parts(card);
         let headline = if is_question { how.question_headline.clone() } else { how.approval_headline.clone() };
         let mint = |press: Press| inner.deps.codes.mint(chat, &group, Action::Approval(ApprovalPress { session_id: session_id.to_owned(), request_id: request_id.clone(), press }));
         let mut shown = Shown {
@@ -1344,5 +1355,28 @@ mod tests {
         r.cards.forget_chat("5");
         assert!(!r.cards.is_showing("5", "r1"));
         assert!(!r.cards.wants_words("5", None));
+    }
+
+    #[tokio::test]
+    async fn raw_claude_ask_user_question_card_normalizes_and_accepts_typed_words() {
+        let r = rig();
+        r.cards.shown("5", "s1", &json!({
+            "requestId": "rq1",
+            "tool": "AskUserQuestion",
+            "input": {
+                "questions": [{
+                    "question": "Pick a label?",
+                    "header": "Label",
+                    "options": [{"label": "OptA", "description": "First"}, {"label": "OptB", "description": "Second"}],
+                    "multiSelect": false
+                }]
+            }
+        }));
+        r.settle().await;
+        assert!(r.fake.texts()[0].contains("Pick a label?"), "{}", r.fake.texts()[0]);
+        assert!(r.cards.wants_words("5", Some(1)));
+        let reply = r.cards.typed("5", TypedMessage { text: "custom".into(), reply_to: Some(1), not_the_users: false, has_photo: false });
+        assert!(reply.as_deref().is_some_and(|s| s.contains("Answer sent")), "{reply:?}");
+        assert_eq!(r.answered()[0].2, json!({"approved": true, "answersById": {"q1": ["custom"]}}));
     }
 }

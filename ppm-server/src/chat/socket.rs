@@ -2752,7 +2752,35 @@ impl Turn {
                         if self.answer_held_card(id,v["approved"]==true,by.clone()){continue;}
                         if let Some(mut entry)=pending.remove(id){
                             let approved = v["approved"] == true;
-                            let answers = v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned();
+                            let answers = v
+                                .get("answers")
+                                .or_else(|| v.get("data"))
+                                .filter(|a| !a.is_null())
+                                .cloned()
+                                .or_else(|| {
+                                    if entry.tool != "AskUserQuestion" {
+                                        return None;
+                                    }
+                                    let by_id = v.get("answersById")?.as_object()?;
+                                    let qs = crate::assistant::telegram::questions::normalize_claude(&entry.input);
+                                    let mut out = serde_json::Map::new();
+                                    for q in &qs {
+                                        let id = q["id"].as_str()?;
+                                        let text = q["question"].as_str()?;
+                                        let list: Vec<&str> = by_id
+                                            .get(id)
+                                            .and_then(Value::as_array)
+                                            .into_iter()
+                                            .flatten()
+                                            .filter_map(Value::as_str)
+                                            .filter(|s| !s.trim().is_empty())
+                                            .collect();
+                                        if !list.is_empty() {
+                                            out.insert(text.to_owned(), json!(list.join(", ")));
+                                        }
+                                    }
+                                    (!out.is_empty()).then_some(Value::Object(out))
+                                });
                             let choice = super::approval_rules::approval_choice_from(answers.as_ref().unwrap_or(&Value::Null));
                             let answer = if entry.hook {
                                 if approved {
