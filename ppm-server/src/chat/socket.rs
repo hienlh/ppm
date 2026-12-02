@@ -1337,19 +1337,17 @@ fn session_ids_of(server: &Server, preview: &Mutex<Preview>, chat: &str) -> Vec<
     ids
 }
 
-/// A forced decline (Codex's superseded cards, Hold 12): the provider write, `write_all` and `flush`, and once it is
-/// flushed `then` (the card's end), in one spawned task. Codex's write was `write_all` alone, which returned at once;
-/// its flush is what can be pending after the frame is delivered (on Windows), and an actor dropped there would leave
-/// a card the provider was told to decline shown. On a failed write nothing is ended, as before; the actor gets the
-/// error back.
-/// The Codex supersede arm's forced declines, written one after another. Each runs its flush and its card's end in one
-/// task the actor cannot cancel, owned meanwhile by a `DeclineGuard`, so a delete leaves the card to the decline
-/// (`Cards::close`). A decline whose chat was closed before it began is not written: the close ended its card (Hold 14).
-async fn decline_superseded<Fut>(
-    declines: Vec<(String, Value)>,
-    send: impl Fn(&Value) -> Fut,
-    trace: &Arc<Mutex<crate::session_trace::Recorder>>,
+/// Forced declines, written one after another: the cards a superseding message refuses (Claude, Codex) and the
+/// permission requests a cancel answers `cancelled` (Antigravity). Each runs its write, its flush and its card's end
+/// (`reason`, plus the trace's refusal when there is a `trace`) in one task the actor cannot cancel, owned meanwhile by
+/// a `DeclineGuard`, so a delete leaves the card to the decline (`Cards::close`). A decline whose chat was closed before
+/// it began is not written: the close ended its card (Hold 14). The first failed write stops the rest and comes back.
+async fn decline_owned<T, Fut>(
+    declines: Vec<(String, T)>,
+    send: impl Fn(T) -> Fut,
+    trace: Option<&Arc<Mutex<crate::session_trace::Recorder>>>,
     card: &LiveCard,
+    reason: &'static str,
 ) -> io::Result<()>
 where
     Fut: std::future::Future<Output = io::Result<()>> + Send + 'static,
@@ -1358,17 +1356,23 @@ where
         let Some(owner) = DeclineGuard::begin(&card.cards, &id) else {
             continue;
         };
-        let (trace, card) = (trace.clone(), card.clone());
-        let declined = write_then(send(&frame), move || {
+        let (trace, card) = (trace.cloned(), card.clone());
+        let declined = write_then(send(frame), move || {
             let _owner = owner;
-            trace.lock().unwrap().approval(&id, false, None);
-            card.finish(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
+            if let Some(trace) = trace {
+                trace.lock().unwrap().approval(&id, false, None);
+            }
+            card.finish(&id, Some(ResolvedCard::ended(false, reason, true)));
         });
         declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")))?;
     }
     Ok(())
 }
 
+/// A forced decline's write (Hold 12): the provider write, `write_all` and `flush`, and once it is flushed `then` (the
+/// card's end), in one spawned task. Codex's write was `write_all` alone, which returned at once; its flush is what can
+/// be pending after the frame is delivered (on Windows), and an actor dropped there would leave a card the provider was
+/// told to decline shown. On a failed write nothing is ended, as before; the actor gets the error back.
 fn write_then<E: Send + 'static>(
     write: impl std::future::Future<Output = Result<(), E>> + Send + 'static,
     then: impl FnOnce() + Send + 'static,
@@ -4061,16 +4065,17 @@ impl Turn {
                             }
                             if supersede {
                                 self.cancel_ppm_approvals(PPM_APPROVAL_SUPERSEDED);
-                                for (id, entry) in pending.drain() {
+                                // FORCED-DECLINE: Claude's superseded cards.
+                                let declines = pending.drain().map(|(id, entry)| {
                                     let answer = if entry.hook {
                                         json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":SUPERSEDED_PROVIDER_REASON}})
                                     } else {
                                         json!({"behavior":"deny","message":SUPERSEDED_PROVIDER_REASON})
                                     };
-                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
-                                    self.trace.lock().unwrap().approval(&id, false, None);
-                                    self.finish_provider_card(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
-                                }
+                                    let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}});
+                                    (id, frame)
+                                }).collect::<Vec<_>>();
+                                decline_owned(declines, |frame| conn.send_owned(&frame), Some(&self.trace), &self.live_card(), "superseded_by_message").await?;
                                 let mut state = self.state.lock().unwrap();
                                 self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
                             }
@@ -5107,11 +5112,12 @@ impl Turn {
                             if supersede {
                                 self.cancel_ppm_approvals(PPM_APPROVAL_SUPERSEDED);
                                 self.release_held_cards();
+                                // FORCED-DECLINE: Codex's superseded cards.
                                 let declines = pending.drain().map(|(id, entry)| {
                                     let decision = if entry.legacy { "denied" } else { "decline" };
                                     (id, json!({"id":entry.rpc_id,"result":{"decision":decision}}))
                                 }).collect::<Vec<_>>();
-                                decline_superseded(declines, |frame| rpc.send_owned(frame), &self.trace, &self.live_card()).await?;
+                                decline_owned(declines, |frame| rpc.send_owned(&frame), Some(&self.trace), &self.live_card(), "superseded_by_message").await?;
                                 let mut state = self.state.lock().unwrap();
                                 self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
                             }
@@ -6271,13 +6277,22 @@ impl Turn {
                             self.queue_paused = !self.queue.is_empty();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
-                            for (_, entry) in pending_perms.drain() {
-                                let _ = live
-                                    .client
-                                    .rpc
-                                    .respond(entry.rpc_id, json!({"outcome": {"outcome": "cancelled"}}))
-                                    .await;
-                            }
+                            // FORCED-DECLINE: Antigravity's requests a cancel answers.
+                            // Each request's `cancelled` answer and its card's end are owned like any forced decline; a write
+                            // that fails leaves the rest to the `clear_all` below, as before.
+                            let declines = pending_perms.drain().map(|(id, entry)| (id, entry.rpc_id)).collect::<Vec<_>>();
+                            let rpc = live.client.rpc.clone();
+                            let _ = decline_owned(
+                                declines,
+                                |rpc_id| {
+                                    let answered = rpc.respond_owned(rpc_id, json!({"outcome": {"outcome": "cancelled"}}));
+                                    async move { answered.await.map_err(io::Error::other) }
+                                },
+                                None,
+                                &self.live_card(),
+                                "cancelled",
+                            )
+                            .await;
                             live.client
                                 .rpc
                                 .notify("session/cancel", json!({"sessionId": acp_session_id}))
@@ -9322,9 +9337,79 @@ async fn a_forced_decline_ends_its_card_once_flushed_whoever_waits() {
     }
 }
 
-/// Hold 13 (1): a forced decline owns its card while it is written (`DeclineGuard`), so a chat deleted while the
-/// decline's flush is held leaves the card to it: the card ends exactly once, as `superseded_by_message` once flushed,
-/// or as the delete ends cards (`cancelled`) when the flush fails, whether or not the actor waits on it.
+/// Every forced decline the actors write: Claude's and Codex's superseded cards, Antigravity's requests a cancel answers
+/// `cancelled`. Each is handed to `decline_owned` as its arm builds it, through the same writer (`ProviderInput`, which
+/// Claude's `Connection` and Codex's `Rpc` write through, or Antigravity's `AcpRpc`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DeclineKind {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+#[cfg(test)]
+impl DeclineKind {
+    const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Antigravity];
+
+    fn provider(self) -> Provider {
+        match self {
+            Self::Claude => Provider::Claude,
+            Self::Codex => Provider::Codex,
+            Self::Antigravity => Provider::Antigravity,
+        }
+    }
+
+    /// What the arm hands `decline_owned` for request `n` (a frame, or Antigravity's rpc id) and the reason its card ends.
+    fn decline(self, n: i64) -> (Value, &'static str) {
+        match self {
+            Self::Claude => (
+                json!({"type":"control_response","response":{"subtype":"success","request_id":format!("r{n}"),"response":{"behavior":"deny","message":SUPERSEDED_PROVIDER_REASON}}}),
+                "superseded_by_message",
+            ),
+            Self::Codex => (json!({"id":n,"result":{"decision":"decline"}}), "superseded_by_message"),
+            Self::Antigravity => (json!(n), "cancelled"),
+        }
+    }
+
+    /// Which request a frame the provider received answers.
+    fn answered(self, frame: &Value) -> Value {
+        match self {
+            Self::Claude => json!(frame["response"]["request_id"].as_str().unwrap().trim_start_matches('r').parse::<i64>().unwrap()),
+            Self::Codex | Self::Antigravity => frame["id"].clone(),
+        }
+    }
+
+    /// The arm's writer over `input`.
+    fn sender(self, input: crate::provider_input::ProviderInput) -> impl Fn(Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>> {
+        let rpc = crate::antigravity::acp::AcpRpc::from_writer_for_test(input.clone(), false);
+        move |frame| match self {
+            Self::Antigravity => {
+                let answered = rpc.respond_owned(frame, json!({"outcome": {"outcome": "cancelled"}}));
+                Box::pin(async move { answered.await.map_err(io::Error::other) })
+            }
+            Self::Claude | Self::Codex => Box::pin(input.send_owned(&frame)),
+        }
+    }
+
+    /// Claude's and Codex's arms record the refusal in the session trace; Antigravity's cancel does not.
+    fn trace(self, server: &Server, sid: &str) -> Option<Arc<Mutex<crate::session_trace::Recorder>>> {
+        (self != Self::Antigravity).then(|| {
+            Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+                (*server.home).clone(),
+                sid.to_owned(),
+                self.provider().as_str(),
+                server.vault.scrubber.clone(),
+                Box::new(Vec::new),
+            )))
+        })
+    }
+}
+
+/// Hold 13 (1), for every forced decline (follow-up to Hold 12 (3)): `decline_owned` owns the card while the decline is
+/// written (`DeclineGuard`), so a chat deleted while the decline's flush is held leaves the card to it: the card ends
+/// exactly once, as the decline ends it once flushed, or as the delete ends cards (`cancelled`) when the flush fails,
+/// whether or not the actor waits on it. Claude, Codex and Antigravity alike.
 #[cfg(test)]
 #[tokio::test]
 async fn deleting_a_chat_during_a_forced_decline_ends_its_card_once() {
@@ -9333,83 +9418,105 @@ async fn deleting_a_chat_during_a_forced_decline_ends_its_card_once() {
     let server = crate::test_server(tmp.path().to_path_buf());
     let log = |id: &str| RESOLVED_LOG.lock().unwrap().get(id).cloned().unwrap_or_default();
     let mut case = 0;
-    for flushed in [true, false] {
-        for drop_actor in [true, false] {
-            case += 1;
-            let what = format!("flushed {flushed}, actor dropped {drop_actor}");
-            let (sid, rid, other) = (format!("sess-h13d-{case}"), format!("req-h13d-{case}"), format!("req-h13d-{case}-other"));
-            let events = broadcast::channel(32).0;
-            let cards: Arc<Mutex<Cards>> = Default::default();
-            let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
-            for request in [&rid, &other] {
-                cards.lock().unwrap().offer(
-                    &mut state.lock().unwrap(),
-                    &events,
-                    json!({"type":"approval_request","requestId":request,"tool":"Bash","input":{"command":"printf ok"}}),
-                );
-            }
-            let (delivered, flushing, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
-            let writer = crate::provider_input::ProviderInput::new(GatedWriter {
-                delivered: delivered.clone(),
-                flushing: flushing.clone(),
-                gate: gate.clone(),
-                wait: None,
-                outcome: if flushed { GatedOutcome::Flushed } else { GatedOutcome::FlushFails },
-            });
-            let card = LiveCard {
-                server: server.clone(),
-                project: "proj".into(),
-                chat: sid.clone(),
-                provider: Provider::Codex,
-                state: state.clone(),
-                cards: cards.clone(),
-                events: events.clone(),
-                preview: Default::default(),
-            };
-            let id = rid.clone();
-            // The Codex supersede arm, from the decline on (the other card is the one the arm's clear_all would end).
-            let owner = DeclineGuard::begin(&cards, &id).expect("the chat is open");
-            let mut actor = Box::pin(async move {
-                let declined = write_then(writer.send_owned(&json!({"id":7,"result":{"decision":"decline"}})), move || {
-                    let _owner = owner;
-                    card.finish(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
-                });
-                declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")))
-            });
-            tokio::select! {
-                r = actor.as_mut() => panic!("{what}: ended with the flush held: {r:?}"),
-                _ = flushing.notified() => {}
-            }
-            assert!(!delivered.lock().unwrap().is_empty(), "{what}: the decline is delivered");
-            // The delete, as `delete_session` closes the cards.
-            {
-                let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
-                let mut st = state.lock().unwrap();
-                cards.lock().unwrap().close(&mut st, &events, closing);
-            }
-            assert_eq!(log(&rid), vec![], "{what}: the declining card is left to its decline");
-            assert_eq!(log(&other), vec![("cancelled", false)], "{what}");
-            let result = if drop_actor {
-                drop(actor);
-                gate.add_permits(1);
-                None
-            } else {
-                gate.add_permits(1);
-                Some(actor.await)
-            };
-            for _ in 0..200 {
-                if !log(&rid).is_empty() {
-                    break;
+    for kind in DeclineKind::ALL {
+        for flushed in [true, false] {
+            for drop_actor in [true, false] {
+                case += 1;
+                let what = format!("{kind:?}, flushed {flushed}, actor dropped {drop_actor}");
+                let (sid, rid, other) = (format!("sess-h13d-{case}"), format!("req-h13d-{case}"), format!("req-h13d-{case}-other"));
+                let events = broadcast::channel(32).0;
+                let cards: Arc<Mutex<Cards>> = Default::default();
+                let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
+                for request in [&rid, &other] {
+                    cards.lock().unwrap().offer(
+                        &mut state.lock().unwrap(),
+                        &events,
+                        json!({"type":"approval_request","requestId":request,"tool":"Bash","input":{"command":"printf ok"}}),
+                    );
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                let (delivered, flushing, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+                let input = crate::provider_input::ProviderInput::new(GatedWriter {
+                    delivered: delivered.clone(),
+                    flushing: flushing.clone(),
+                    gate: gate.clone(),
+                    wait: None,
+                    outcome: if flushed { GatedOutcome::Flushed } else { GatedOutcome::FlushFails },
+                });
+                let card = LiveCard {
+                    server: server.clone(),
+                    project: "proj".into(),
+                    chat: sid.clone(),
+                    provider: kind.provider(),
+                    state: state.clone(),
+                    cards: cards.clone(),
+                    events: events.clone(),
+                    preview: Default::default(),
+                };
+                let (frame, reason) = kind.decline(7);
+                let (send, trace) = (kind.sender(input), kind.trace(&server, &sid));
+                // The arm, from the decline on (the other card is the one the arm's clear_all would end).
+                let declines = vec![(rid.clone(), frame)];
+                let mut actor = Box::pin(async move { decline_owned(declines, send, trace.as_ref(), &card, reason).await });
+                tokio::select! {
+                    r = actor.as_mut() => panic!("{what}: ended with the flush held: {r:?}"),
+                    _ = flushing.notified() => {}
+                }
+                assert!(!delivered.lock().unwrap().is_empty(), "{what}: the decline is delivered");
+                // The delete, as `delete_session` closes the cards.
+                {
+                    let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
+                    let mut st = state.lock().unwrap();
+                    cards.lock().unwrap().close(&mut st, &events, closing);
+                }
+                assert_eq!(log(&rid), vec![], "{what}: the declining card is left to its decline");
+                assert_eq!(log(&other), vec![("cancelled", false)], "{what}");
+                let result = if drop_actor {
+                    drop(actor);
+                    gate.add_permits(1);
+                    None
+                } else {
+                    gate.add_permits(1);
+                    Some(actor.await)
+                };
+                for _ in 0..200 {
+                    if !log(&rid).is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let expected = if flushed { (reason, false) } else { ("cancelled", false) };
+                assert_eq!(log(&rid), vec![expected], "{what}: one terminal reason");
+                assert!(state.lock().unwrap()["pendingApproval"].is_null(), "{what}: nothing is shown in the closed chat");
+                if let Some(r) = result {
+                    assert_eq!(r.is_ok(), flushed, "{what}: {r:?}");
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            let expected = if flushed { ("superseded_by_message", false) } else { ("cancelled", false) };
-            assert_eq!(log(&rid), vec![expected], "{what}: one terminal reason");
-            assert!(state.lock().unwrap()["pendingApproval"].is_null(), "{what}: nothing is shown in the closed chat");
-            if let Some(r) = result {
-                assert_eq!(r.is_ok(), flushed, "{what}: {r:?}");
-            }
+        }
+    }
+}
+
+/// Hold 12 (3) follow-up: every arm that forces a decline (Claude's and Codex's supersede, Antigravity's cancel) hands
+/// it to `decline_owned`, built with no await and no provider write before that call. This reads the source; the
+/// behaviour is pinned by `deleting_a_chat_during_a_forced_decline_ends_its_card_once` and
+/// `a_decline_whose_chat_was_closed_first_is_never_written`, both over all three providers.
+#[cfg(test)]
+#[test]
+fn every_forced_decline_is_written_by_decline_owned() {
+    let src = include_str!("socket.rs");
+    let marker = concat!("// FORCED", "-DECLINE:");
+    let arms = ["Claude's superseded cards.", "Codex's superseded cards.", "Antigravity's requests a cancel answers."];
+    let missing: Vec<&str> = arms.iter().copied().filter(|arm| !src.contains(&format!("{marker} {arm}"))).collect();
+    assert!(missing.is_empty(), "arms whose forced declines are not marked as written by decline_owned: {missing:?}");
+    let sites: Vec<usize> = src.match_indices(marker).map(|(at, _)| at).collect();
+    assert_eq!(sites.len(), arms.len(), "one marker per arm");
+    for at in sites {
+        let rest = &src[at..];
+        let end = rest.find("decline_owned(").expect("each marked arm writes through decline_owned");
+        let span = &rest[..end];
+        assert!(span.len() < 1500, "the marked arm is far from its decline_owned call:\n{span}");
+        for write in [".await", ".send(", ".respond("] {
+            assert!(!span.contains(write), "`{write}` between the marker and decline_owned:\n{span}");
         }
     }
 }
@@ -10623,10 +10730,10 @@ fn a_card_given_back_on_a_closed_chat_ends_before_any_cleanup_sees_it_unowned() 
     }
 }
 
-/// Hold 14 (2): with two superseded Codex cards, the decline loop writes the first; a delete while that flush is held
-/// closes the chat and ends the second card (`cancelled`). The second decline is then never written: the close won, so
-/// `DeclineGuard::begin` refuses it in the same critical section that would have taken it. The first card ends once,
-/// as its decline did.
+/// Hold 14 (2), for every forced decline: with two declines due, the loop writes the first; a delete while that flush
+/// is held closes the chat and ends the second card (`cancelled`). The second decline is then never written: the close
+/// won, so `DeclineGuard::begin` refuses it in the same critical section that would have taken it. The first card ends
+/// once, as its decline did. Claude, Codex and Antigravity alike.
 #[cfg(test)]
 #[tokio::test]
 async fn a_decline_whose_chat_was_closed_first_is_never_written() {
@@ -10634,62 +10741,57 @@ async fn a_decline_whose_chat_was_closed_first_is_never_written() {
     let tmp = tempfile::tempdir().unwrap();
     let server = crate::test_server(tmp.path().to_path_buf());
     let log = |id: &str| RESOLVED_LOG.lock().unwrap().get(id).cloned().unwrap_or_default();
-    let (sid, first, second) = ("sess-h14d".to_owned(), "req-h14d-1".to_owned(), "req-h14d-2".to_owned());
-    let events = broadcast::channel(32).0;
-    let cards: Arc<Mutex<Cards>> = Default::default();
-    let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
-    for request in [&first, &second] {
-        cards.lock().unwrap().offer(
-            &mut state.lock().unwrap(),
-            &events,
-            json!({"type":"approval_request","requestId":request,"tool":"Bash","input":{"command":"printf ok"}}),
-        );
+    for kind in DeclineKind::ALL {
+        let what = format!("{kind:?}");
+        let (sid, first, second) = (format!("sess-h14d-{what}"), format!("req-h14d-{what}-1"), format!("req-h14d-{what}-2"));
+        let events = broadcast::channel(32).0;
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
+        for request in [&first, &second] {
+            cards.lock().unwrap().offer(
+                &mut state.lock().unwrap(),
+                &events,
+                json!({"type":"approval_request","requestId":request,"tool":"Bash","input":{"command":"printf ok"}}),
+            );
+        }
+        let (delivered, flushing, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+        let input = crate::provider_input::ProviderInput::new(GatedWriter {
+            delivered: delivered.clone(),
+            flushing: flushing.clone(),
+            gate: gate.clone(),
+            wait: None,
+            outcome: GatedOutcome::Flushed,
+        });
+        let card = LiveCard {
+            server: server.clone(),
+            project: "proj".into(),
+            chat: sid.clone(),
+            provider: kind.provider(),
+            state: state.clone(),
+            cards: cards.clone(),
+            events: events.clone(),
+            preview: Default::default(),
+        };
+        let ((one, reason), (two, _)) = (kind.decline(7), kind.decline(8));
+        let (send, trace) = (kind.sender(input), kind.trace(&server, &sid));
+        let declines = vec![(first.clone(), one), (second.clone(), two)];
+        let looping = tokio::spawn(async move { decline_owned(declines, send, trace.as_ref(), &card, reason).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), flushing.notified()).await.expect("the first decline is flushing");
+        {
+            let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
+            let mut st = state.lock().unwrap();
+            cards.lock().unwrap().close(&mut st, &events, closing);
+        }
+        assert_eq!(log(&second), vec![("cancelled", false)], "{what}: the delete ends the card not yet declined");
+        assert_eq!(log(&first), vec![], "{what}: the declining card is left to its decline");
+        // Enough permits for a second flush too, so a second write would not hang the loop but show up.
+        gate.add_permits(2);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), looping).await.expect("the loop ends").unwrap();
+        assert!(result.is_ok(), "{what}: {result:?}");
+        let sent = String::from_utf8(delivered.lock().unwrap().clone()).unwrap();
+        let answered: Vec<Value> = sent.lines().map(|l| kind.answered(&serde_json::from_str(l).unwrap())).collect();
+        assert_eq!(answered, vec![json!(7)], "{what}: only the first decline is written");
+        assert_eq!(log(&first), vec![(reason, false)], "{what}: one terminal reason");
+        assert_eq!(log(&second), vec![("cancelled", false)], "{what}: one terminal reason");
     }
-    let (delivered, flushing, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
-    let writer = crate::provider_input::ProviderInput::new(GatedWriter {
-        delivered: delivered.clone(),
-        flushing: flushing.clone(),
-        gate: gate.clone(),
-        wait: None,
-        outcome: GatedOutcome::Flushed,
-    });
-    let card = LiveCard {
-        server: server.clone(),
-        project: "proj".into(),
-        chat: sid.clone(),
-        provider: Provider::Codex,
-        state: state.clone(),
-        cards: cards.clone(),
-        events: events.clone(),
-        preview: Default::default(),
-    };
-    let trace = Arc::new(Mutex::new(crate::session_trace::Recorder::new(
-        (*server.home).clone(),
-        sid.clone(),
-        "codex",
-        server.vault.scrubber.clone(),
-        Box::new(Vec::new),
-    )));
-    let declines = vec![
-        (first.clone(), json!({"id":7,"result":{"decision":"decline"}})),
-        (second.clone(), json!({"id":8,"result":{"decision":"decline"}})),
-    ];
-    let looping = tokio::spawn(async move { decline_superseded(declines, |frame| writer.send_owned(frame), &trace, &card).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), flushing.notified()).await.expect("the first decline is flushing");
-    {
-        let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
-        let mut st = state.lock().unwrap();
-        cards.lock().unwrap().close(&mut st, &events, closing);
-    }
-    assert_eq!(log(&second), vec![("cancelled", false)], "the delete ends the card not yet declined");
-    assert_eq!(log(&first), vec![], "the declining card is left to its decline");
-    // Enough permits for a second flush too, so a second write would not hang the loop but show up.
-    gate.add_permits(2);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), looping).await.expect("the loop ends").unwrap();
-    assert!(result.is_ok(), "{result:?}");
-    let sent = String::from_utf8(delivered.lock().unwrap().clone()).unwrap();
-    let frames: Vec<Value> = sent.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(frames, vec![json!({"id":7,"result":{"decision":"decline"}})], "only the first decline is written");
-    assert_eq!(log(&first), vec![("superseded_by_message", false)], "one terminal reason");
-    assert_eq!(log(&second), vec![("cancelled", false)], "one terminal reason");
 }
