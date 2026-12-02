@@ -61,6 +61,38 @@ pub(super) fn compose(layers: &[Value]) -> String {
     text
 }
 
+pub(in crate::org) fn text_for_session(db: &Connection, id: &str) -> Result<Option<String>, Failure> {
+    let all = subjects::agents(db)?;
+    let assistant = crate::assistant::sessions::main_id(db)?;
+    let id = members::canonical(db, id)?;
+    let mut current = id.clone();
+    let mut found = None;
+    for depth in 0..=8 {
+        if let Some(agent) = all.iter().find(|a| a.id == current) {
+            found = Some((agent, depth > 0));
+            break;
+        }
+        let parent = db
+            .query_row(
+                "SELECT coalesce(c.thread_id,p.parent) FROM chat_spawns p LEFT JOIN codex_sessions c ON c.id=p.parent WHERE p.child=coalesce((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)",
+                [&current],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(parent) = parent else { break };
+        current = parent;
+    }
+    let Some((agent, child)) = found else {
+        return Ok(None);
+    };
+    let scopes = subjects::scopes(agent, &all, assistant.as_deref(), child);
+    let layers = scopes
+        .iter()
+        .map(|(kind, scope_id)| layer::view(db, kind, scope_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(compose(&layers)))
+}
+
 pub(crate) fn count_rule_lines_in_db(db: &Connection, session_id: &str) -> u64 {
     let Ok(true) = enabled(db) else { return 0 };
     let Ok(all) = subjects::agents(db) else { return 0 };

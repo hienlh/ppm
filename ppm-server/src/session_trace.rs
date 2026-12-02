@@ -1122,6 +1122,9 @@ struct Run {
     origin: String,
     /// The turn the next provider event belongs to; `None` between turns.
     turn: Option<String>,
+    /// The turn id most recently recorded by `user_message` (including a queued follow-up),
+    /// so `context_added` attaches to the exact user message it rode on.
+    last_user_turn: Option<String>,
     /// Follow-ups sent while a turn ran, each waiting for the one before it to end.
     pending: std::collections::VecDeque<String>,
     open: Option<Block>,
@@ -1203,6 +1206,7 @@ impl Recorder {
                 trace_id: self.session.clone(),
                 origin: origin.to_owned(),
                 turn: Some(turn.clone()),
+                last_user_turn: Some(turn.clone()),
                 pending: Default::default(),
                 open: None,
                 heard: false,
@@ -1211,6 +1215,7 @@ impl Recorder {
         } else {
             self.close_block();
             let run = self.run.as_mut().expect("live run");
+            run.last_user_turn = Some(turn.clone());
             if run.turn.is_none() {
                 run.turn = Some(turn.clone());
                 // Queued ids still here at an idle point were merged into the turn that just ended.
@@ -1225,6 +1230,25 @@ impl Recorder {
         let trace_id = self.run.as_ref().expect("live run").trace_id.clone();
         self.row(&trace_id, origin, Some(turn), "server", now_ms(), payload);
         opened
+    }
+
+    /// Context PPM added to the message just recorded (`TraceRun.contextAdded` / `traceFollowUp`).
+    pub(crate) fn context_added(&mut self, text: &str, via: &str, origin: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(run) = self.run.as_ref() else { return };
+        let trace_id = run.trace_id.clone();
+        let turn = run.last_user_turn.clone().or_else(|| run.turn.clone());
+        let chars = text.encode_utf16().count();
+        self.row(
+            &trace_id,
+            origin,
+            turn,
+            "server",
+            now_ms(),
+            json!({"type": "context_added", "via": via, "chars": chars, "text": text}),
+        );
     }
 
     /// The provider has sent something in this run.

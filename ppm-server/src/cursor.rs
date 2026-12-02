@@ -231,13 +231,7 @@ fn is_safe_id(id: &str) -> bool {
 }
 
 fn md5_hex(input: &str) -> Option<String> {
-    let digest = openssl::hash::hash(openssl::hash::MessageDigest::md5(), input.as_bytes()).ok()?;
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest.iter() {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Some(out)
+    Some(format!("{:x}", md5::compute(input.as_bytes())))
 }
 
 fn decode_hex_utf8(hex: &str) -> Option<String> {

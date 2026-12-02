@@ -133,7 +133,7 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn reconcile(root: &Path) -> Result<()> {
+pub(crate) fn reconcile(root: &Path) -> Result<()> {
     fs::create_dir_all(root)?;
     let mut index = Connection::open(root.join("index.db"))?;
     index.busy_timeout(Duration::from_secs(5))?;

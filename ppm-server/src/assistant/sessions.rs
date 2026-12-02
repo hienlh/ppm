@@ -201,6 +201,7 @@ pub(crate) async fn remove(s: Server, id: String, raw: Option<String>) -> Reply 
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
         events.devices.drop_session(&events.chats.assistant_canonical(sid));
         super::device_broker::forget_session(sid);
+        events.shared_context.forget_session_all_providers(sid);
     }
     crate::basic::announce_list(&events, PROJECT, None);
     Ok(api::ok(json!({"deleted":requested})))

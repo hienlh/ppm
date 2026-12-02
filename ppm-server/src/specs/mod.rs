@@ -1,5 +1,5 @@
 pub(crate) mod mcp;
-mod read;
+pub(crate) mod read;
 mod tasks;
 pub(crate) mod testing;
 mod submit;

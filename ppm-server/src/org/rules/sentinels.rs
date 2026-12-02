@@ -1,5 +1,5 @@
 // Message block delimiters from the pinned chat-message-blocks protocol.
-pub(super) const MARKERS: &[&str] = &[
+pub(in crate::org) const MARKERS: &[&str] = &[
     "\n\n<ppm-assistant-provenance-v1>\n",
     "\n</ppm-assistant-provenance-v1>",
     "\n\n<ppm-user-words-v1>\n",

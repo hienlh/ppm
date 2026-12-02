@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::path::Path;
 
-pub(super) fn all(db: &Connection, provider: &str) -> Result<Vec<Value>, api::Failure> {
+pub(crate) fn all(db: &Connection, provider: &str) -> Result<Vec<Value>, api::Failure> {
     let mut statement =
         db.prepare("SELECT metadata FROM managed_accounts WHERE provider=? ORDER BY rowid")?;
     let rows = statement.query_map([provider], |r| r.get::<_, String>(0))?;
