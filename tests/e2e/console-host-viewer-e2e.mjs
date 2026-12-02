@@ -15,6 +15,13 @@
 //                  on an administrator prompt with a notice pointing to Tailscale;
 //   stats box    — the toolbar's quality monitor shows the machine's fps, send queue and the
 //                  measured round trip, and goes away when switched off;
+//   capped       — on a surface a capped session can only watch, Control is dimmed with what
+//                  to do instead: the relay (which reports capped:false, as the service does
+//                  today) and the tunnel door (which reports capped:true);
+//   relay code   — a direct session's menu ("Code for PPM (relay)") asks the machine for a relay
+//                  code, shows it with Copy and when it stops working, and that code enrols the
+//                  relay page; neither the relay's menu nor its enrolment screen offers what does
+//                  not apply there (no relay code, no scan without a relay passkey);
 //   button sizes — 28px with text on desktop, 26px on a phone.
 // Screenshots go to $PPM_CONSOLE_HOST_SHOTS (default plans/reports/console-host-B-261201).
 //
@@ -174,6 +181,17 @@ try {
     await page.locator('[data-testid="console-host-sas"]').click();
     check("direct: Ctrl+Alt+Del is sent as a real one", !!(await until(async () => (await count("direct", "sas")) >= 1)));
 
+    // ---- the relay code item ----
+    await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+    check("direct: the settings menu offers Code for PPM (relay)",
+      (await page.locator('[data-testid="remote-desktop-action-relay-code"]').innerText().catch(() => "")).includes("Code for PPM (relay)"));
+    await page.locator('[data-testid="remote-desktop-action-relay-code"]').dispatchEvent("click");
+    const desktopCode = await until(() => page.locator('[data-testid="console-host-relay-code-value"]').innerText(), 8000);
+    check("direct: choosing it shows the relay code", desktopCode === CODES.relay, desktopCode ?? "");
+    await shot(page, "desktop-1440-direct-relay-code");
+    await page.locator('[data-testid="console-host-relay-code"]').getByRole("button", { name: "Done" }).click();
+    await page.keyboard.press("Escape").catch(() => {});
+
     // ---- the stats box ----
     const statsButton = page.getByRole("button", { name: "Toggle stats overlay" });
     await statsButton.click();
@@ -261,12 +279,18 @@ try {
     // ---- relay ----
     await page.goto(`${ORIGIN}/relay/`);
     check("relay: a new device is asked for a relay code", !!(await gateState(page, "needs-enroll")));
+    check("relay: no scan is offered to a device with no relay passkey",
+      (await page.locator('[data-testid="console-host-scan-enrolled"]').count()) === 0 && (await page.locator('[data-testid="console-host-scan"]').count()) === 0);
     check("relay: enrolment with the relay code opens the session", !!(await enrol(page, CODES.relay)));
     await picture(page, "relay H.264 (WebCodecs)");
     await page.locator('[data-testid="console-host-control-toggle"]').click();
     await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
     await surface("relay", "uac");
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+    check("relay (service reports capped:false): Control is dimmed on the administrator prompt",
+      !!(await until(() => page.locator('[data-testid="console-host-control-toggle"]').isDisabled(), 3000)));
+    check("relay: beside it, close the admin window or use Tailscale",
+      (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Close the admin window, or use Tailscale");
     const relayInputs = await presses("relay");
     await page.locator('[data-testid="remote-desktop-canvas"]').click();
     const refused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000);
@@ -280,6 +304,8 @@ try {
     await sleep(500);
     check("relay: Ctrl+Alt+Del on the administrator prompt is refused too", (await count("relay", "sas")) === 0);
     await surface("relay", "desktop");
+    check("relay: back on the desktop, Control can be used again",
+      !!(await until(async () => !(await page.locator('[data-testid="console-host-control-toggle"]').isDisabled()) && (await page.locator('[data-testid="console-host-control-hint"]').count()) === 0, 3000)));
 
     // ---- tunnel door ----
     await page.goto(TUNNEL);
@@ -293,6 +319,9 @@ try {
     await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
     await surface("tunnel", "uac");
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+    check("tunnel (service reports capped:true): Control is dimmed with the same note",
+      !!(await until(() => page.locator('[data-testid="console-host-control-toggle"]').isDisabled(), 3000))
+        && (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Close the admin window, or use Tailscale");
     const tunnelInputs = await presses("tunnel");
     await page.locator('[data-testid="remote-desktop-canvas"]').click();
     const tunnelRefused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000);
@@ -308,6 +337,7 @@ try {
   log("\n=== phone 390x844 (touch)");
   {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: ORIGIN });
     const page = await context.newPage();
     await authenticatorFor(context, page);
     await page.goto(`${ORIGIN}/`);
@@ -330,14 +360,49 @@ try {
     await page.locator('[data-testid="remote-desktop-mobile-key-bar"] button', { hasText: "Ctrl+Alt+Del" }).click();
     check("phone: the key bar's Ctrl+Alt+Del sends a real one", !!(await until(async () => (await count("direct", "sas")) > sasBefore)));
     await shot(page, "phone-390-direct-key-bar");
+    await page.getByRole("button", { name: "Keyboard" }).tap();
+
+    // ---- a relay code from the phone's direct session ----
+    await page.getByRole("button", { name: "More" }).tap();
+    const item = page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]');
+    check("phone: the More panel offers Code for PPM (relay)", !!(await until(() => item.count())) && (await item.innerText()).includes("Code for PPM (relay)"));
+    await shot(page, "phone-390-direct-more-relay-code");
+    const asked = await count("direct", "relay-code");
+    await item.tap();
+    const phoneCode = await until(() => page.locator('[data-testid="console-host-relay-code-value"]').innerText(), 8000);
+    check("phone: tapping it asks the machine once and shows the relay code", phoneCode === CODES.relay && (await count("direct", "relay-code")) === asked + 1, phoneCode ?? "");
+    check("phone: the More panel closes so nothing sits under the code", (await page.locator('[data-testid="remote-desktop-mobile-settings"]').count()) === 0);
+    const expiry = await page.locator('[data-testid="console-host-relay-code-expiry"]').innerText();
+    check("phone: the code says when it stops working", /^Works until \d{1,2}:\d{2}.* \(about 10 minutes\)$/.test(expiry.trim()), expiry);
+    await page.locator('[data-testid="console-host-relay-code-copy"]').tap();
+    check("phone: Copy puts the code on the clipboard",
+      (await until(async () => (await page.locator('[data-testid="console-host-relay-code-copy"]').getAttribute("data-copied")) === "yes", 3000))
+        && (await page.evaluate(() => navigator.clipboard.readText())) === phoneCode);
+    check("buttons with text in the relay code panel are 26px on a phone", (await height(page, "console-host-relay-code-copy")) === 26, `${await height(page, "console-host-relay-code-copy")}px`);
+    await shot(page, "phone-390-direct-relay-code");
 
     await page.goto(`${ORIGIN}/relay/`);
     await gateState(page, "needs-enroll");
-    check("phone relay: enrolment opens the session", !!(await enrol(page, CODES.relay)));
+    check("phone relay: no scan is offered to a device with no relay passkey",
+      (await page.locator('[data-testid="console-host-scan-enrolled"]').count()) === 0);
+    await shot(page, "phone-390-relay-enroll-no-scan");
+    check("phone relay: the copied code enrols the relay page", !!(await enrol(page, phoneCode ?? CODES.relay)));
+    await page.getByRole("button", { name: "More" }).tap();
+    await until(() => page.locator('[data-testid="remote-desktop-mobile-settings"]').count());
+    check("phone relay: the More panel has no relay code item", (await page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]').count()) === 0);
+    await page.getByRole("button", { name: "More" }).tap();
     await picture(page, "phone relay H.264");
     await page.locator('[data-testid="console-host-control-toggle"]').tap();
     await surface("relay", "lock");
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "lock");
+    check("phone relay: on the lock screen Control is dimmed: unlock or sign in over Tailscale",
+      !!(await until(() => page.locator('[data-testid="console-host-control-toggle"]').isDisabled(), 3000))
+        && (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Unlock or sign in over Tailscale");
+    await page.getByRole("button", { name: "More" }).tap();
+    check("phone relay: privacy mode is dimmed too",
+      !!(await until(() => page.locator('[data-testid="remote-desktop-mobile-privacy-toggle"]').isDisabled(), 3000)));
+    await shot(page, "phone-390-relay-lock-control-dimmed");
+    await page.getByRole("button", { name: "More" }).tap();
     const relayBefore = await presses("relay");
     const b2 = await page.locator('[data-testid="remote-desktop-mobile-stage-container"]').boundingBox();
     await page.touchscreen.tap(b2.x + b2.width / 2, b2.y + b2.height / 2);
