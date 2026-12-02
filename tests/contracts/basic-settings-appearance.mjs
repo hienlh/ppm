@@ -1,4 +1,5 @@
 // Paired fixture: device name, the active theme, imported themes and keybinding overrides.
+import { existsSync, readFileSync } from "node:fs";
 import { compare, compareIds, call, check, finish, globalEvents } from "/contracts/basic-lib.mjs";
 
 const raw = (text) => ({ raw: text, type: "application/json" });
@@ -151,10 +152,64 @@ await post("a string body", raw('"x"'));
 await post("a null body", raw("null"));
 for (const text of malformed.slice(0, 12)) await post("malformed " + JSON.stringify(text), raw(text));
 for (const source of ["url", "vsix"]) {
-  for (const value of ["not a url", "http://example.com/x.json", "ftp://a/b", "https://127.0.0.1/x", "https://10.1.2.3/", "https://0x7f.1/", "https://172.20.0.1/x", "https://192.168.1.1/x", "https://169.254.169.254/latest", "https://100.64.0.1/x", "https://224.0.0.1/x", "https://0.0.0.0/x", "https://localhost/x", "https://127.1/x"]) {
+  for (const value of ["not a url", "http://example.com/x.json", "ftp://a/b", "https://127.0.0.1/x", "https://10.1.2.3/", "https://0x7f.1/", "https://172.20.0.1/x", "https://192.168.1.1/x", "https://169.254.169.254/latest", "https://100.64.0.1/x", "https://224.0.0.1/x", "https://0.0.0.0/x", "https://localhost/x", "https://127.1/x", "https://blocked-host.example.test/midnight.json"]) {
     await post(source + " " + value, { source, value });
   }
 }
+
+// ---- remote URL and VSIX theme import (local synthetic HTTPS peer, no real internet)
+await settled();
+events.clear();
+await post("url json theme", { source: "url", value: "https://themes.example.test/midnight.json" });
+await sameChanges("url json import is announced", ["themes"]);
+await post("url json theme with name hint", { source: "url", value: "https://themes.example.test/midnight.json", name: "Pinned Remote" });
+await post("url json theme with utf-8 bom", { source: "url", value: "https://themes.example.test/bom.json" });
+await post("url follows up to 3 redirects across hosts", { source: "url", value: "https://themes.example.test/redirect-1" });
+await post("url refuses 4th redirect", { source: "url", value: "https://themes.example.test/redirect-too-many" });
+await post("url refuses redirect without location", { source: "url", value: "https://themes.example.test/redirect-no-loc" });
+await post("url refuses redirect to http", { source: "url", value: "https://themes.example.test/redirect-http" });
+await post("url refuses redirect to loopback ip", { source: "url", value: "https://themes.example.test/redirect-loopback" });
+await post("url refuses redirect to blocked host", { source: "url", value: "https://themes.example.test/redirect-blocked-host" });
+await post("url refuses 404", { source: "url", value: "https://themes.example.test/missing" });
+await post("url refuses invalid json body", { source: "url", value: "https://themes.example.test/bad.json" });
+await post("url refuses json over 5 MB", { source: "url", value: "https://themes.example.test/big-json.json" });
+await post("url refuses streamed body over 20 MB", { source: "url", value: "https://themes.example.test/too-large.vsix" });
+await post("vsix refuses content-length body over 20 MB", { source: "vsix", value: "https://themes.example.test/too-large-cl.vsix" });
+
+await settled();
+events.clear();
+await post("vsix imports multiple themes and skips malformed/traversal entries", { source: "vsix", value: "https://themes.example.test/pack.vsix" });
+await sameChanges("multi-theme vsix import announces themes once", ["themes"]);
+await post("vsix prefixes theme labels when name hint is given", { source: "vsix", value: "https://themes.example.test/pack.vsix", name: "Pack!" });
+await post("vsix ignores empty name hint", { source: "vsix", value: "https://themes.example.test/pack.vsix", name: "" });
+await post("url auto-detects .vsix suffix with query", { source: "url", value: "https://themes.example.test/pack.vsix?dl=1" });
+await post("url auto-detects application/zip content-type", { source: "url", value: "https://themes.example.test/zip-by-ct" });
+await post("url auto-detects vspackage url", { source: "url", value: "https://themes.example.test/vspackage" });
+await post("url auto-detects .vsix on redirect finalUrl", { source: "url", value: "https://themes.example.test/redirect-to-vsix" });
+
+await settled();
+events.clear();
+await post("vsix refuses missing package.json", { source: "vsix", value: "https://themes.example.test/no-pkg.vsix" });
+await post("vsix refuses empty contributes.themes", { source: "vsix", value: "https://themes.example.test/no-themes.vsix" });
+await post("vsix refuses path traversal entry", { source: "vsix", value: "https://themes.example.test/traversal.vsix" });
+await post("vsix refuses entry count over 500", { source: "vsix", value: "https://themes.example.test/flood.vsix" });
+await post("vsix refuses declared zip bomb over 50 MB", { source: "vsix", value: "https://themes.example.test/bomb-declared.vsix" });
+await post("vsix refuses single entry over 5 MB", { source: "vsix", value: "https://themes.example.test/oversized-pkg.vsix" });
+await post("vsix refuses archive with no readable themes", { source: "vsix", value: "https://themes.example.test/unreadable.vsix" });
+const badZip = await Promise.all(["ts", "rs"].map((side) => call(side, "/api/settings/themes", "POST", { source: "vsix", value: "https://themes.example.test/not-a-zip.vsix" })));
+check("vsix refuses non-zip payload on both servers", badZip[0].status === 400 && badZip[1].status === 400 && badZip[0].body?.ok === false && badZip[1].body?.ok === false, { ts: badZip[0], rs: badZip[1] });
+await sameChanges("refused vsix imports announce nothing", []);
+const symlinkRs = await call("rs", "/api/settings/themes", "POST", { source: "vsix", value: "https://themes.example.test/symlink.vsix" });
+check("rust refuses symlink entry in vsix", symlinkRs.status === 400 && symlinkRs.body?.error === "Unsafe symlink entry: extension/themes/link.json", symlinkRs);
+for (const ipv6 of ["https://[::1]/x", "https://[::ffff:127.0.0.1]/x", "https://[fe80::1]/x", "https://[fc00::1]/x"]) {
+  const rs6 = await call("rs", "/api/settings/themes", "POST", { source: "url", value: ipv6 });
+  check("rust refuses blocked ipv6 literal " + ipv6, rs6.status === 400 && rs6.body?.error === "Blocked IP address", rs6);
+}
+const forbiddenConnects = existsSync("/scratch/theme-peer-forbidden")
+  ? readFileSync("/scratch/theme-peer-forbidden", "utf8").split("\n").map((s) => s.trim()).filter(Boolean)
+  : [];
+const ssrfConnects = forbiddenConnects.filter((h) => !/^(registry\.npmjs\.org|github\.com|api\.github\.com):443$/i.test(h));
+check("proxy saw zero SSRF or unexpected CONNECT attempts", ssrfConnects.length === 0, { forbiddenConnects, ssrfConnects });
 await post("needs login", { source: "json", value: "{}" }, { login: false });
 await compare("the list, oldest first", "/api/settings/themes", "GET", undefined, { normalize: ids });
 const kinds = (r) => r.body.data.themes?.[0]?.id;

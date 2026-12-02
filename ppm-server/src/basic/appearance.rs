@@ -1,5 +1,5 @@
 //! Settings that shape one person's PPM: the device name, the active theme, imported themes and keybinding overrides.
-use super::{json_body, settings_store as store};
+use super::{json_body, settings_store as store, theme_import};
 use crate::api::{bad, db, ok, Failure, Reply};
 use crate::Server;
 use axum::{
@@ -284,34 +284,39 @@ fn convert(input: &Value, name_hint: &Value) -> Result<Value, String> {
     }))
 }
 
-/// The reference's address check before a fetch: https only, and no private, loopback or link-local address.
-fn check_address(value: &str) -> Result<(), String> {
-    let url = url::Url::parse(value).map_err(|_| "Invalid URL".to_string())?;
-    if url.scheme() != "https" {
-        return Err("Only https:// URLs are allowed".into());
+fn js_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
     }
-    let blocked = |ip: std::net::IpAddr| match ip {
-        std::net::IpAddr::V4(v) => {
-            let [a, b, ..] = v.octets();
-            a == 10 || a == 127 || a == 0 || (a == 169 && b == 254) || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) || (a == 100 && (64..=127).contains(&b)) || a >= 224
-        }
-        std::net::IpAddr::V6(v) => {
-            let text = v.to_string();
-            v.is_loopback() || v.is_unspecified() || text.starts_with("fe80") || text.starts_with("fc") || text.starts_with("fd")
-        }
-    };
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) if blocked(ip.into()) => Err("Blocked IP address".into()),
-        Some(url::Host::Domain(name)) => {
-            use std::net::ToSocketAddrs;
-            match (name, 443).to_socket_addrs() {
-                Ok(found) if found.clone().any(|a| blocked(a.ip())) => Err("Host resolves to a blocked IP".into()),
-                Ok(_) => Err("Fetching a theme from a URL is not available in this build".into()),
-                Err(_) => Err("getaddrinfo ENOTFOUND".into()),
-            }
-        }
-        _ => Err("Fetching a theme from a URL is not available in this build".into()),
+}
+
+fn import_from_json_str(value: &str, name_hint: &Value) -> Result<Vec<Value>, String> {
+    if utf16_len(value) > theme_import::MAX_JSON_BYTES {
+        return Err("JSON exceeds 5 MB limit".into());
     }
+    let parsed: Value = serde_json::from_str(value).map_err(|_| "Invalid JSON".to_string())?;
+    Ok(vec![convert(&parsed, name_hint)?])
+}
+
+fn import_from_vsix_bytes(bytes: &[u8], name_hint: &Value) -> Result<Vec<Value>, String> {
+    let extracted = theme_import::extract_vsix_themes(bytes)?;
+    let mut converted = Vec::with_capacity(extracted.len());
+    for item in extracted {
+        let hint = if js_truthy(name_hint) {
+            Value::String(format!("{} {}", sanitize_name(name_hint), item.label))
+        } else {
+            Value::String(item.label)
+        };
+        converted.push(convert(&item.json, &hint)?);
+    }
+    if converted.is_empty() {
+        return Err("No valid themes to import".into());
+    }
+    Ok(converted)
 }
 
 async fn import(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Reply {
@@ -322,24 +327,49 @@ async fn import(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Rep
     let source = body["source"].as_str().filter(|v| matches!(*v, "json" | "url" | "vsix" | "upload"));
     let Some(source) = source else { return Err(bad("source must be one of: json, url, vsix, upload")) };
     let Some(value) = body["value"].as_str().filter(|v| !v.is_empty()) else { return Err(bad("value is required")) };
-    let theme = if matches!(source, "json" | "upload") {
-        if utf16_len(value) > 5 * 1024 * 1024 {
-            return Err(bad("JSON exceeds 5 MB limit"));
+    let imported = match source {
+        "json" | "upload" => import_from_json_str(value, &body["name"]).map_err(bad)?,
+        "vsix" => {
+            let fetched = theme_import::safe_fetch(value, theme_import::MAX_VSIX_BYTES)
+                .await
+                .map_err(bad)?;
+            let name_hint = body["name"].clone();
+            tokio::task::spawn_blocking(move || import_from_vsix_bytes(&fetched.bytes, &name_hint))
+                .await
+                .map_err(|e| bad(format!("Theme extraction task failed: {e}")))?
+                .map_err(bad)?
         }
-        let parsed: Value = serde_json::from_str(value).map_err(|_| bad("Invalid JSON"))?;
-        convert(&parsed, &body["name"]).map_err(bad)?
-    } else {
-        return Err(bad(check_address(value).unwrap_err()));
+        "url" => {
+            let fetched = theme_import::safe_fetch(value, theme_import::MAX_VSIX_BYTES)
+                .await
+                .map_err(bad)?;
+            if theme_import::looks_like_vsix(&fetched.final_url, &fetched.content_type) {
+                let name_hint = body["name"].clone();
+                tokio::task::spawn_blocking(move || import_from_vsix_bytes(&fetched.bytes, &name_hint))
+                    .await
+                    .map_err(|e| bad(format!("Theme extraction task failed: {e}")))?
+                    .map_err(bad)?
+            } else {
+                let without_bom = fetched.bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&fetched.bytes);
+                let text = String::from_utf8_lossy(without_bom);
+                import_from_json_str(&text, &body["name"]).map_err(bad)?
+            }
+        }
+        _ => unreachable!(),
     };
-    let (kept, source) = (theme.clone(), source.to_string());
+    let (kept, source) = (imported, source.to_string());
     let events = s.clone();
     let reply = db(s, move |c| {
+        let tx = c.transaction()?;
         let now = chrono::Utc::now().timestamp_millis();
-        c.execute(
-            "INSERT INTO themes(id, name, mode, source, data_json, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
-            params![kept["id"].as_str(), kept["name"].as_str(), kept["mode"].as_str(), source, kept.to_string(), now],
-        )?;
-        Ok(ok(json!({ "themes": [kept] })))
+        for theme in &kept {
+            tx.execute(
+                "INSERT INTO themes(id, name, mode, source, data_json, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+                params![theme["id"].as_str(), theme["name"].as_str(), theme["mode"].as_str(), source, theme.to_string(), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ok(json!({ "themes": kept })))
     })
     .await?;
     store::announce(&events, &headers, "themes");
