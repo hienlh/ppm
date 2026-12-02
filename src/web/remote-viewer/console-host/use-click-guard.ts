@@ -5,6 +5,11 @@
  *
  * - Chromium: IntersectionObserver v2 reports whether the viewer is actually *visible* (not
  *   covered, not transparent, not transformed oddly). Input only goes out while it is.
+ *   Chromium decides "covered" for a cross-origin frame as a whole: anything of the embedding
+ *   page painted over any part of the frame, even a badge in a corner far from the picture,
+ *   makes every element inside it not visible. Nothing in here can narrow that, so the page
+ *   holding the viewer must keep its own chrome off the frame, and the notice says so.
+ *   Clipping by the window is not covering: a frame partly off screen stays visible.
  * - Browsers without it (WebKit): when the console shows a UAC prompt, input waits for one
  *   explicit tap on a confirmation the viewer draws itself, and the confirmation lapses when the
  *   prompt goes away.
@@ -40,8 +45,9 @@ export function useClickGuard(rootRef: React.RefObject<HTMLElement | null>, surf
       (entries) => {
         for (const e of entries) setVisible((e as IntersectionObserverEntry & { isVisible?: boolean }).isVisible === true);
       },
-      // `trackVisibility` needs a delay of at least 100 ms.
-      { threshold: [1.0], trackVisibility: true, delay: 100 } as IntersectionObserverInit,
+      // 0 as well as 1, so a frame moving partly off screen is reported rather than leaving the
+      // last state in place. `trackVisibility` needs a delay of at least 100 ms.
+      { threshold: [0, 1.0], trackVisibility: true, delay: 100 } as IntersectionObserverInit,
     );
     io.observe(el);
     return () => io.disconnect();
