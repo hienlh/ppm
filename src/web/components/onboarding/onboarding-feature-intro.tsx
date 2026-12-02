@@ -80,13 +80,12 @@ function FeatureRow({ intro, on, disabled, note, onChange }: {
 }
 
 function FeatureIntroList({ intros }: { intros: FeatureIntro[] }) {
-  const { busy, error, save, later, hide } = useFeatureIntrosStore();
+  const { busy, error, save, later, hide, draft, setDraft } = useFeatureIntrosStore();
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => { panel.current?.focus(); }, []);
-  const [switches, setSwitches] = useState<FeatureIntroAnswers>(() => switchesStartAt(intros));
-  // A feature that joins while the screen is open (another device skipped and reloaded) starts at
-  // its recommendation too, without moving a switch the user already set.
-  const current = useMemo(() => ({ ...switchesStartAt(intros), ...switches }), [intros, switches]);
+  // Every switch starts at its recommendation; the ones the user moved come from the store's draft,
+  // so they survive the screen being hidden for a moment (palette, tunnel question).
+  const current = useMemo<FeatureIntroAnswers>(() => ({ ...switchesStartAt(intros), ...draft }), [intros, draft]);
   const plan = answersToSave(intros, current);
   const touched = intros.some((intro) => current[intro.id] !== intro.recommended);
   const anyRecommendedOn = intros.some((intro) => intro.recommended === "on");
@@ -109,7 +108,7 @@ function FeatureIntroList({ intros }: { intros: FeatureIntro[] }) {
     <ul className="min-h-0 flex-1 divide-y divide-border overflow-y-auto px-4">
       {intros.map((intro) => <FeatureRow key={intro.id} intro={intro} on={current[intro.id] === "on"}
         disabled={busy || plan.blocked.has(intro.id)} note={plan.blocked.has(intro.id) ? "Needs voice messages on." : undefined}
-        onChange={(on) => setSwitches((s) => ({ ...s, [intro.id]: on ? "on" : "off" }))} />)}
+        onChange={(on) => setDraft(intro.id, on ? "on" : "off")} />)}
     </ul>
     <div className="sticky bottom-0 border-t border-border bg-background px-4 pt-3 pb-3 max-md:bg-popover">
       {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}

@@ -166,6 +166,24 @@ describe("answering on one screen", () => {
     expect(posts).toEqual([["/api/feature-intros/answers", { answers: { [INTRO.id]: INTRO.recommended, [SECOND.id]: "off" } }]]);
   });
 
+  it("keeps a moved switch when something takes the panel for a moment", async () => {
+    served.pending = [INTRO, SECOND];
+    await mountRoot();
+    await toggle(SECOND.id);
+    expect(switchOf(SECOND.id)?.getAttribute("aria-checked")).toBe("false");
+    // The tunnel question (or the palette) takes over, and the screen unmounts…
+    await act(async () => { useFirstRunPopupStore.getState().setTunnelSetupOpen(true); });
+    await flush();
+    expect(dialog()).toBeNull();
+    // …and comes back with the switch where the user left it.
+    await act(async () => { useFirstRunPopupStore.getState().setTunnelSetupOpen(false); });
+    await flush();
+    expect(switchOf(SECOND.id)?.getAttribute("aria-checked")).toBe("false");
+    await click(button("Save choices"));
+    await flush();
+    expect(posts).toEqual([["/api/feature-intros/answers", { answers: { [INTRO.id]: INTRO.recommended, [SECOND.id]: "off" } }]]);
+  });
+
   it("keeps voice self-learning off the save while voice messages are switched off on the same screen", async () => {
     served.pending = [VOICE, LEARN];
     await mountRoot();

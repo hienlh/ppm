@@ -14,7 +14,7 @@ export function NewFeaturesSettingsBlock({ features }: { features: NewFeatures["
   if (features.length === 0) return null;
   return <section className="space-y-3" data-new-features-block="">
     <SectionHeader title="New features">
-      PPM set these for you without asking. Change any of them where it lives.
+      Set when PPM was installed, or left off after you put them off three times. Change any of them where it lives.
     </SectionHeader>
     <ul className="divide-y divide-border rounded-lg border border-border">
       {features.map(({ intro, answer }) => {

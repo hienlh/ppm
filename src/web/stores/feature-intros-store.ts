@@ -19,12 +19,20 @@ interface FeatureIntrosState {
   handled: string[];
   /** The screen was closed for the rest of this app open. */
   closed: boolean;
+  /**
+   * The switches the user moved on the screen and has not saved yet. Kept here rather than in the
+   * screen, which unmounts whenever something else takes the panel for a moment (the command
+   * palette, the tunnel question), and would come back with every switch at its recommendation.
+   */
+  draft: FeatureIntroAnswers;
   busy: boolean;
   error: string | null;
 }
 
 interface FeatureIntrosActions {
   load: () => Promise<void>;
+  /** Moves one switch on the screen, before anything is saved. */
+  setDraft: (id: string, answer: FeatureIntroAnswers[string]) => void;
   /** Saves the screen's switches. The screen closes once the server has them. */
   save: (answers: FeatureIntroAnswers) => Promise<void>;
   /** "Later", the X, Escape or swiping the sheet away: one skip for every feature still on the screen. */
@@ -39,7 +47,7 @@ interface FeatureIntrosActions {
   reset: () => void;
 }
 
-const initial: FeatureIntrosState = { view: null, settled: false, handled: [], closed: false, busy: false, error: null };
+const initial: FeatureIntrosState = { view: null, settled: false, handled: [], closed: false, draft: {}, busy: false, error: null };
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** Bumped by every load; only the newest one's answer is kept, whichever order they finish in. */
@@ -69,19 +77,20 @@ export const useFeatureIntrosStore = create<FeatureIntrosState & FeatureIntrosAc
         console.warn(`Could not load the new-feature introductions: ${errorText(e)}`);
       }
     },
+    setDraft: (id, answer) => set((s) => ({ draft: { ...s.draft, [id]: answer } })),
     save: async (answers) => {
       set({ busy: true, error: null });
       try {
         await postFeatureIntroAnswers(answers);
         markHandled(Object.keys(answers));
-        set({ busy: false, closed: true });
+        set({ busy: false, closed: true, draft: {} });
       } catch (e) {
         set({ busy: false, error: `Could not save your choices: ${errorText(e)}` });
       }
     },
     later: async () => {
       const open = remainingFeatureIntros(get()).map((intro) => intro.id);
-      set({ closed: true, error: null });
+      set({ closed: true, error: null, draft: {} });
       markHandled(open);
       if (open.length === 0) return;
       try { await postFeatureIntroSkips(open); }
