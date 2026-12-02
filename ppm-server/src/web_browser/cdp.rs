@@ -206,15 +206,27 @@ async fn terminate_orphan_pinned(
     expected_birth: Option<crate::platform::ProcessBirth>,
     term_wait: Duration,
 ) {
+    let args = proc_handle.cmdline_args();
+    terminate_orphan_with_args(proc_handle, expected_profile, expected_birth, args, term_wait)
+        .await;
+}
+
+async fn terminate_orphan_with_args(
+    proc_handle: &crate::platform::PinnedProcess,
+    expected_profile: &Path,
+    expected_birth: Option<crate::platform::ProcessBirth>,
+    args: Option<Vec<String>>,
+    term_wait: Duration,
+) {
     if let Some(expected) = expected_birth {
         if proc_handle.birth() != expected {
             return;
         }
     }
-    if !proc_handle
-        .cmdline_args()
-        .is_some_and(|args| cmdline_matches_profile(&args, expected_profile))
-    {
+    let Some(args) = args else {
+        return;
+    };
+    if !cmdline_matches_profile(&args, expected_profile) {
         return;
     }
     if proc_handle.terminate().is_err() {
@@ -1311,6 +1323,7 @@ mod tests {
 
         // 4. Positive control: legacy record without birth and a process with exact
         //    --user-data-dir=<profile with spaces> IS terminated cleanly.
+        #[cfg(unix)]
         let orphan_marker = tmp.path().join("space-orphan-hit.marker");
         let exact_arg = format!("--user-data-dir={}", profile.display());
         #[cfg(unix)]
@@ -1360,5 +1373,80 @@ mod tests {
         {
             let _ = status;
         }
+    }
+
+    #[tokio::test]
+    async fn kill_orphan_chrome_unavailable_or_ambiguous_argv_sends_no_signal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("my ppm home");
+        let profile = profile_dir(&home);
+        fs::create_dir_all(&profile).unwrap();
+
+        let marker = tmp.path().join("ambiguous-hit.marker");
+        // Single argument embedding a space-separated `--user-data-dir=<profile>` substring:
+        // whitespace-splitting would falsely match it, whereas exact argv rejects it.
+        let embedded_arg = format!("note --user-data-dir={}", profile.display());
+
+        #[cfg(unix)]
+        let mut bystander = Command::new("sh")
+            .args([
+                "-c",
+                r#"trap 'kill $! 2>/dev/null; echo HIT > "$1"; exit 42' TERM; sleep 30 & echo READY; wait"#,
+                "_",
+                marker.to_str().unwrap(),
+                &embedded_arg,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut bystander = Command::new("cmd")
+            .args([
+                "/C",
+                &format!(r#"echo READY & ping -n 30 127.0.0.1 >NUL & rem "{embedded_arg}""#),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        wait_ready(bystander.stdout.take().unwrap()).await;
+        let pid_u32 = bystander.id().unwrap();
+        let pid = crate::platform::ProcessId::from_u32(pid_u32).unwrap();
+        let pinned = crate::platform::PinnedProcess::open(pid).unwrap();
+
+        // 1. Unavailable argv (`None`): must never terminate even when pid and birth match.
+        terminate_orphan_with_args(
+            &pinned,
+            &profile,
+            Some(pinned.birth()),
+            None,
+            Duration::from_millis(40),
+        )
+        .await;
+
+        // 2. Ambiguous single-arg containing whitespace + `--user-data-dir=<profile>`: must not match.
+        fs::write(
+            pid_file(&home),
+            json!({
+                "pid": pid_u32,
+                "profileDir": profile.to_string_lossy(),
+                "birth": pinned.birth().encode(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        kill_orphan_chrome(&home).await;
+        assert!(!pid_file(&home).exists());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!marker.exists(), "unavailable/ambiguous argv must send zero signals");
+        assert!(bystander.try_wait().unwrap().is_none());
+
+        let _ = bystander.kill().await;
+        let _ = bystander.wait().await;
     }
 }

@@ -1110,21 +1110,11 @@ impl PinnedProcess {
         }
         #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
         {
-            if !self.matches_birth_alive() {
-                return None;
-            }
-            let out = std::process::Command::new("ps")
-                .args(["-p", &self.pid.as_u32().to_string(), "-o", "command="])
-                .output()
-                .ok()?;
-            if !out.status.success() || !self.matches_birth_alive() {
-                return None;
-            }
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if s.is_empty() {
-                return None;
-            }
-            Some(s.split_whitespace().map(str::to_owned).collect())
+            // No exact NUL-separated argv source is available on other Unix targets without
+            // fabricating token boundaries from `ps -o command=`. Fail closed so callers like
+            // orphan cleanup never signal a process based on ambiguous argv.
+            let _ = self.matches_birth_alive();
+            None
         }
         #[cfg(windows)]
         {
