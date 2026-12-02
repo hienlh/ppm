@@ -392,6 +392,9 @@ try {
     check("relay: nobody at the machine's screen is said as such, not as a different user",
       !!byeText && byeText.includes("Nobody is signed in at the machine's screen") && byeText.includes("Sign in at the machine or over Tailscale")
         && !byeText.includes("different user"), (byeText || "").replace(/\s+/g, " "));
+    const iconSize = await page.locator('[data-testid="console-host-gate-status"] svg').first()
+      .evaluate((el) => { const r = el.getBoundingClientRect(); return `${Math.round(r.width)}x${Math.round(r.height)}`; }).catch(() => "none");
+    check("relay: the notice's icon keeps its size beside a long, wrapped message", iconSize === "20x20", iconSize);
     await shot(page, "desktop-1440-relay-no-console-user");
 
     // ---- tunnel door ----

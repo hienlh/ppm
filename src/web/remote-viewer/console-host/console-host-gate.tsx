@@ -169,8 +169,10 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
 
 function Status({ icon, title }: { icon: React.ReactNode; title: string }) {
   return (
-    <div className="flex items-center gap-2 font-medium">
-      {icon}
+    // A title that wraps (the longer bye reasons) must not squeeze the icon: it keeps its size and
+    // sits on the first line.
+    <div className="flex items-start gap-2 font-medium" data-testid="console-host-gate-status">
+      <span className="mt-0.5 flex shrink-0">{icon}</span>
       <span>{title}</span>
     </div>
   );
