@@ -452,11 +452,21 @@ pub fn acp_prompt_blocks(message: &str, images: Option<&[Value]>) -> Vec<Value> 
     blocks
 }
 
-pub fn acp_system_prompt_append(additional: Option<&str>) -> Option<String> {
-    additional
+pub fn acp_system_prompt_append(
+    additional: Option<&str>,
+    shared_context: Option<&str>,
+    extension_cli_hint: Option<&str>,
+) -> Option<String> {
+    let wrapped = shared_context
+        .filter(|s| !s.is_empty())
+        .map(|ctx| crate::chat::shared_context::with_shared_context("", Some(ctx)));
+    let parts: Vec<&str> = [additional, extension_cli_hint, wrapped.as_deref()]
+        .into_iter()
+        .flatten()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 pub fn is_compact_command(message: &str) -> bool {
@@ -558,6 +568,7 @@ pub struct LiveAcp {
     pub agy_models: Option<AgyModels>,
     pub mode_id: Option<String>,
     pub permission_mode: Option<String>,
+    pub context_in_system_prompt: bool,
     pub opened_at_ms: i64,
     pub out_of_turn: Vec<Value>,
     pub out_of_turn_tools: AcpToolState,

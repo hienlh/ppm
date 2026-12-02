@@ -97,18 +97,6 @@ async function traceOf(c, session) {
   } finally { db.close(); }
 }
 
-/**
- * One row waiting for a feature this server does not have yet (docs/deviations.md, "Session trace, chat runs"), checked
- * rather than ignored: the reference writes it and this server does not. Drop when its feature lands.
- * - `context_added`: the reference adds its shared provider context to a stream's first message.
- */
-function knownDeviations(ts, rs) {
-  const contexts = ts.rows.filter((r) => r[5] === "context_added");
-  for (const r of contexts) assert.equal(r[6].via, "provider", "the reference's context reaches the provider");
-  assert(!rs.rows.some((r) => r[5] === "context_added"), "this server adds no shared context");
-  ts.rows = ts.rows.filter((r) => r[5] !== "context_added");
-}
-
 const failures = [];
 async function scenario(name, provider, steps, project = "trace-test") {
   const settled = await Promise.allSettled(clients.map(async (c) => {
@@ -121,7 +109,6 @@ async function scenario(name, provider, steps, project = "trace-test") {
   try {
     const runs = settled.map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
     assert(runs[0].rows.length > 0, "the reference wrote rows");
-    knownDeviations(runs[0], runs[1]);
     assert.deepEqual(runs[1], runs[0], name);
     console.log("PASS", name);
   } catch (e) {

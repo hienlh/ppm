@@ -82,6 +82,33 @@ fn label(v: &Value, max: usize, error: &str) -> Result<String, Failure> {
 pub(crate) fn enabled(db: &Connection) -> Result<bool, Failure> {
     Ok(db.query_row("SELECT coalesce((SELECT json_extract(value,'$.enabled') FROM settings WHERE key='agent_org'),0)",[],|r|r.get(0))?)
 }
+pub(crate) fn is_enabled(db: &Connection) -> Result<bool, Failure> {
+    enabled(db)
+}
+pub(crate) fn neutralize_block_markers(text: &str) -> String {
+    let mut out = text.to_owned();
+    for &marker in rules::sentinels::MARKERS {
+        if out.contains(marker) {
+            out = out.replace(marker, &marker.replacen('<', "<\u{200b}", 1));
+        }
+    }
+    out
+}
+pub(crate) fn rules_added_since(approved: &str, accepted: &str) -> Vec<String> {
+    rules::diff::changes(approved, accepted).0
+}
+pub(crate) fn manager_template(db: &Connection) -> String {
+    rules::guard::template(db)
+}
+pub(crate) fn read_manager_rules(
+    db: &Connection,
+    project_key: &str,
+) -> Result<Option<(Option<String>, Option<String>)>, Failure> {
+    Ok(rules::guard::read_project_rules(db, project_key)?.map(|r| (r.approved, r.accepted)))
+}
+pub(crate) fn merged_rules_text(db: &Connection, session_id: &str) -> Result<Option<String>, Failure> {
+    rules::merged::text_for_session(db, session_id)
+}
 fn require(db: &Connection) -> Result<(), Failure> {
     if enabled(db)? {
         Ok(())

@@ -136,18 +136,23 @@ async fn decide_assistant_claude(
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
 
-fn with_card_notes(project: &str, session: &str, message: &Value, rendered: &Value) -> Value {
-    if project == "__assistant__" && message["_watchTurn"] == true {
-        if let Some(context) = message["_wakeContext"].as_str() {
-            return json!(format!("<ppm-shared-context>\n{context}\n</ppm-shared-context>\n\n{}", rendered.as_str().unwrap_or("")));
-        }
-    }
-    if project == "__assistant__" && message["content"].as_str().is_some_and(|s| !s.trim_start().starts_with('/')) {
-        if let Some(notes) = crate::assistant::card_live::take_card_answer_notes(session) {
-            return json!(format!("<ppm-shared-context>\n{notes}\n</ppm-shared-context>\n\n{}", rendered.as_str().unwrap_or("")));
-        }
-    }
-    rendered.clone()
+fn codex_turn_input(v: &Value, shared_context: Option<&str>) -> Value {
+    let text = super::shared_context::with_shared_context(
+        v["content"].as_str().unwrap_or(""),
+        shared_context,
+    );
+    let mut items = vec![json!({"type":"text","text":text,"text_elements":[]})];
+    items.extend(v["images"].as_array().into_iter().flatten().map(|img| {
+        json!({
+            "type": "image",
+            "url": format!(
+                "data:{};base64,{}",
+                img["mediaType"].as_str().unwrap_or(""),
+                img["data"].as_str().unwrap_or("")
+            )
+        })
+    }));
+    json!(items)
 }
 impl Chats {
     pub(crate) fn assistant_canonical(&self,id:&str)->String{
@@ -1434,6 +1439,49 @@ impl Turn {
         }
         trace.user_message(msg, trace_origin(msg))
     }
+
+    /// Builds `<ppm-shared-context>` for `msg`, records `context_added` in the trace, and commits
+    /// snapshot + manager task-news cursors (`prepareSendOptions` + `rememberSharedContext`).
+    async fn prepare_shared_context(
+        &self,
+        msg: &Value,
+        is_design: bool,
+        is_extension_bound: bool,
+    ) -> Option<String> {
+        let active_sid = self
+            .preview
+            .lock()
+            .unwrap()
+            .canonical
+            .clone()
+            .unwrap_or_else(|| self.id.clone());
+        let prepared = super::shared_context::prepare_for_turn(
+            &self.server,
+            super::shared_context::TurnInput {
+                provider_id: self.provider.as_str(),
+                session_id: &active_sid,
+                project: &self.project,
+                project_path: &self.cwd,
+                message: msg["content"].as_str().unwrap_or(""),
+                is_design,
+                is_extension_bound,
+                from_telegram: msg["_fromTelegram"] == true,
+                wake_context: (msg["_watchTurn"] == true)
+                    .then(|| msg["_wakeContext"].as_str())
+                    .flatten(),
+                ui_summary: msg.get("uiSummary"),
+            },
+        )
+        .await;
+        if let Some(ref ctx) = prepared.shared_context {
+            self.trace
+                .lock()
+                .unwrap()
+                .context_added(ctx, "provider", trace_origin(msg));
+        }
+        super::shared_context::commit_turn(&self.server, &prepared).await;
+        prepared.shared_context
+    }
     fn publish_end(&self,subtype:&str){
         use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
         let preview=self.preview.lock().unwrap();
@@ -1660,9 +1708,21 @@ impl Turn {
             if let (Some(old), Some(new)) = (event["oldSessionId"].as_str(), event["newSessionId"].as_str()) {
                 self.server.vault.scrubber.rekey(old, new);
                 self.server.vault.redactor.rekey(old, new);
+                self.server.shared_context.move_session(self.provider.as_str(), old, new);
             }
         }
         let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+        let invalidates_context = matches!(event["type"].as_str(), Some("error"))
+            || (event["type"].as_str() == Some("done")
+                && event["resultSubtype"].as_str().is_some_and(|sub| sub.starts_with("error")))
+            || (event["type"].as_str() == Some("system") && event["subtype"].as_str() == Some("compact_done"))
+            || (event["type"].as_str() == Some("compact_status") && event["status"].as_str() == Some("done"));
+        if invalidates_context {
+            self.server.shared_context.invalidate(self.provider.as_str(), &session_id);
+            if session_id != self.id {
+                self.server.shared_context.invalidate(self.provider.as_str(), &self.id);
+            }
+        }
         if self.project=="__assistant__"{
             match event["type"].as_str(){
                 Some("tool_use")=>{
@@ -1746,7 +1806,7 @@ impl Turn {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on,design,binding,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on,design,binding,ext_bound,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -1767,7 +1827,7 @@ impl Turn {
             } else {
                 Value::Null
             };
-            Ok((ai["providers"]["claude"].clone(), ai["resume_recovery"] != false, design, binding, sessions_on, crate::tab_tools::any_on(&ai), assistant_cfg))
+            Ok((ai["providers"]["claude"].clone(), ai["resume_recovery"] != false, design, binding, ext_bound, sessions_on, crate::tab_tools::any_on(&ai), assistant_cfg))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -1806,12 +1866,18 @@ impl Turn {
         let opened_run=self.trace_message(&msg);
         self.preview.lock().unwrap().model=Some(effective_model.clone());
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
-        if !msg["content"].as_str().unwrap_or("").trim_start().starts_with('/') {
-            crate::org::check_manager_rules(&self.server, &self.id).await;
+        let transcript_missing = self.started
+            && super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id)
+                .is_ok_and(|p| p.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+        if transcript_missing {
+            self.server.shared_context.invalidate("claude", &self.id);
         }
-        let mut user_content=msg["content"].clone();
-        if self.started && super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id)
-            .is_ok_and(|p|p.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound)) {
+        let shared_ctx = self.prepare_shared_context(&msg, design, ext_bound).await;
+        let mut user_content = json!(super::shared_context::with_shared_context(
+            msg["content"].as_str().unwrap_or(""),
+            shared_ctx.as_deref(),
+        ));
+        if transcript_missing {
             let id=self.id.clone();
             let handoff=api::db(self.server.clone(),move|db|{
                 let tx=db.transaction()?;
@@ -1821,7 +1887,10 @@ impl Turn {
             }).await.map_err(|e|io::Error::other(e.1))?;
             self.started=false;
             if let Some((text,event))=handoff.filter(|_|recovery_on){
-                user_content=json!(format!("<ppm-shared-context>\n{text}\n</ppm-shared-context>\n\n{}",msg["content"].as_str().unwrap_or("")));
+                user_content=json!(super::shared_context::with_added_shared_context(
+                    user_content.as_str().unwrap_or(""),
+                    &text,
+                ));
                 self.emit(event);
             }else{
                 let message=if recovery_on {"Claude Code no longer has this chat's history, and PPM kept no copy.\nYour next message starts a new session."}
@@ -1923,7 +1992,6 @@ impl Turn {
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
-        user_content=with_card_notes(&self.project,&self.id,&msg,&user_content);
         let mut steered=std::collections::VecDeque::new();
         if let Some(images)=msg["images"].as_array().filter(|v|!v.is_empty()){
             let mut blocks=vec![json!({"type":"text","text":user_content})];
@@ -2143,11 +2211,20 @@ impl Turn {
                             if requested!=selected_mode || msg["_extension"].is_string() || candidate["_extension"].is_string() {break;}
                             let next=candidate.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
-                            let content=with_card_notes(&self.project,&self.id,&next,&next["content"]);
+                            self.trace_message(&next);
+                            let steer_ctx = self.prepare_shared_context(&next, design, ext_bound).await;
+                            let mut content = json!(super::shared_context::with_shared_context(
+                                next["content"].as_str().unwrap_or(""),
+                                steer_ctx.as_deref(),
+                            ));
+                            if let Some(images) = next["images"].as_array().filter(|v| !v.is_empty()) {
+                                let mut blocks = vec![json!({"type":"text","text":content})];
+                                blocks.extend(images.iter().map(|img|json!({"type":"image","source":{"type":"base64","media_type":img["mediaType"],"data":img["data"]}})));
+                                content = json!(blocks);
+                            }
                             last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
                             let mut frame=last_frame.clone();frame["priority"]=json!("next");
                             conn.send(&frame).await?;
-                            self.trace_message(&next);
                         }
                         if expedite && steered.is_empty() {
                             // Switching grants needs a new process. Interrupt before opening it
@@ -2268,6 +2345,12 @@ impl Turn {
                             if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":status}));}
                             if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
                         }
+                    }
+                    Some("system") if f["subtype"]=="status" && f["status"]=="compacting"=>{
+                        self.emit(json!({"type":"system","subtype":"compacting"}));
+                    }
+                    Some("system") if f["subtype"]=="compact_boundary"=>{
+                        self.emit(json!({"type":"system","subtype":"compact_done"}));
                     }
                     Some("system") if f["subtype"]=="init"=>{
                         let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
@@ -2638,6 +2721,13 @@ async fn run(
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
             turn.server.full_mode.turn_ended(&turn.id);
             let failed = result.is_err();
+            if failed || turn.cancel_origin.is_some() {
+                let canonical = turn.preview.lock().unwrap().canonical.clone();
+                turn.server.shared_context.invalidate(provider.as_str(), &turn.id);
+                if let Some(ref c) = canonical {
+                    turn.server.shared_context.invalidate(provider.as_str(), c);
+                }
+            }
             // The init event can precede the first transcript write. A failed or cancelled first
             // turn then has nothing for --resume to load on the next send.
             if provider == Provider::Claude && turn.started && (failed || turn.cancel_origin.is_some()) {
@@ -2864,6 +2954,8 @@ impl Turn {
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.trace_message(&msg);
+        let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
+        let initial_input = codex_turn_input(&msg, initial_ctx.as_deref());
         self.preview.lock().unwrap().teardown_reason = None;
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let spec_access = if self.project == "__assistant__" {
@@ -2917,19 +3009,12 @@ impl Turn {
             self.emit(json!({"type":"session_migrated","oldSessionId":self.id,"newSessionId":canonical}));
         }
         self.store_mode(&msg).await?;
-        let (project,session)=(self.project.clone(),self.id.clone());
-        let input=|v:&Value|{
-            let text=with_card_notes(&project,&session,&v,&v["content"]);
-            let mut items=vec![json!({"type":"text","text":text,"text_elements":[]})];
-            items.extend(v["images"].as_array().into_iter().flatten().map(|img|json!({"type":"image","url":format!("data:{};base64,{}",img["mediaType"].as_str().unwrap_or(""),img["data"].as_str().unwrap_or(""))})));
-            json!(items)
-        };
         // A refusal to act on before reading on: an `error` notification's params, or turn/start's own
         // error (then `true`), which the reference treats the same way.
         let codex_turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut refusal=None::<(Value,bool)>;
         let mut turn=String::new();
-        let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
+        let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});
         if let Some(ref model) = effective_codex_model { turn_params["model"] = json!(model); }
         if let Some(ref effort) = effective_codex_effort {
             turn_params["effort"] = json!(effort);
@@ -2964,9 +3049,9 @@ impl Turn {
         let mut auto_approved_items = std::collections::HashSet::<String>::new();
         let mut usage=None;
         // Follow-ups steered into this turn, which a replay on another account is steered again, and
-        // the turn/steer calls still waiting for an answer (the message, and whether it is a replay).
-        let mut steered_inputs=Vec::<Value>::new();
-        let mut steer_calls=HashMap::<u64,(Value,bool)>::new();
+        // the turn/steer calls still waiting for an answer (the message, prepared input, and whether it is a replay).
+        let mut steered_inputs=Vec::<(Value,Value)>::new();
+        let mut steer_calls=HashMap::<u64,(Value,Value,bool)>::new();
         loop {
             if let Some((p,from_start))=refusal.take(){
                 if let Some((id,_))=account.clone() {
@@ -2984,7 +3069,7 @@ impl Turn {
                             pending.clear();steer_calls.clear();
                             params["threadId"]=json!(canonical);
                             rpc.request("thread/resume",params.clone()).await?;
-                            let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
+                            let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});
                             if let Some(ref model) = effective_codex_model {
                                 turn_params["model"] = json!(model);
                             }
@@ -3006,9 +3091,9 @@ impl Turn {
                                     turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
                                     self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
                                     // What was steered into the refused turn is steered into its replay.
-                                    for next in std::mem::take(&mut steered_inputs){
-                                        let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
-                                        steer_calls.insert(call,(next,true));
+                                    for (next, next_input) in std::mem::take(&mut steered_inputs){
+                                        let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":next_input.clone()})).await?;
+                                        steer_calls.insert(call,(next,next_input,true));
                                     }
                                 }
                                 Err(e)=>refusal=Some((json!({"error":{"message":e.to_string()}}),true)),
@@ -3065,8 +3150,10 @@ impl Turn {
                             let next=self.take_queued().expect("queue front exists");
                             self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&next));
                             self.trace_message(&next);
-                            let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
-                            steer_calls.insert(call,(next,false));
+                            let steer_ctx = self.prepare_shared_context(&next, design, extension).await;
+                            let steer_input = codex_turn_input(&next, steer_ctx.as_deref());
+                            let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":steer_input.clone()})).await?;
+                            steer_calls.insert(call,(next,steer_input,false));
                         }}
                     Some("approval_response")=>if let Some(entry)=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
                         let approved=cmd["approved"]==true;
@@ -3195,6 +3282,7 @@ impl Turn {
 
                     match method{
                         "thread/tokenUsage/updated"=>{usage=super::codex_usage::turn(p,msg["model"].as_str().or(response["model"].as_str()).unwrap_or(""));}
+                        "thread/compacted"=>{self.emit(json!({"type":"system","subtype":"compact_done"}));}
                         "item/started"|"item/completed"=>if let Some(mut ev)=super::codex_events::item_event(method,&p["item"]){
                             if ev["type"]=="tool_result" && ev["toolUseId"].as_str().is_some_and(|uid| auto_approved_items.remove(uid)) {
                                 ev["autoApproved"] = json!("readonly");
@@ -3222,11 +3310,11 @@ impl Turn {
                         // A steered message joins the running turn once Codex takes it: the turn is named
                         // for it, as for a message of its own. A replay's steer names nothing.
                         "" if f["id"].as_u64().is_some_and(|id|steer_calls.contains_key(&id))=>{
-                            let (next,replay)=steer_calls.remove(&f["id"].as_u64().unwrap()).unwrap();
+                            let (next,next_input,replay)=steer_calls.remove(&f["id"].as_u64().unwrap()).unwrap();
                             if let Some(error)=f.get("error"){self.emit(json!({"type":"error","message":error["message"]}));}
                             else{
                                 if !replay{self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));}
-                                steered_inputs.push(next);
+                                steered_inputs.push((next,next_input));
                             }
                         }
                         "" if f.get("error").is_some()=>self.emit(json!({"type":"error","message":f["error"]["message"]})),_=>{}
@@ -3326,6 +3414,8 @@ impl Turn {
         })
         .await
         .map_err(|e| io::Error::other(e.1))?;
+
+        let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
 
         self.state.lock().unwrap()["turnStop"] = Value::Null;
         self.store_mode(&msg).await?;
@@ -3553,7 +3643,11 @@ impl Turn {
                     "cwd": cwd_str,
                     "mcpServers": mcp_servers,
                 });
-                if let Some(append) = acp_system_prompt_append(cfg["system_prompt"].as_str()) {
+                if let Some(append) = acp_system_prompt_append(
+                    cfg["system_prompt"].as_str(),
+                    initial_ctx.as_deref(),
+                    None,
+                ) {
                     params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": append}}});
                 }
                 let rpc = client.rpc.clone();
@@ -3710,6 +3804,7 @@ impl Turn {
                 agy_models,
                 mode_id,
                 permission_mode: None,
+                context_in_system_prompt: existing.is_none() && initial_ctx.is_some(),
                 opened_at_ms,
                 out_of_turn: Vec::new(),
                 out_of_turn_tools: AcpToolState::default(),
@@ -3819,10 +3914,20 @@ impl Turn {
             });
         };
 
+        let prompt_ctx = {
+            let live = self.acp.as_mut().unwrap();
+            if live.context_in_system_prompt {
+                live.context_in_system_prompt = false;
+                None
+            } else {
+                initial_ctx.as_deref()
+            }
+        };
+        let prompt_text = super::shared_context::with_shared_context(content, prompt_ctx);
         spawn_prompt(
             rpc.clone(),
             acp_session_id.clone(),
-            content.to_owned(),
+            prompt_text,
             msg["images"].as_array().cloned(),
             compacting,
             prompt_tx.clone(),
@@ -4205,15 +4310,21 @@ impl Turn {
                             }
                             if self.queue.front().is_some_and(|(m, _)| MessagePriority::of_message(m) != Some(MessagePriority::Later)) {
                                 if let Some(next) = self.take_queued() {
+                                    self.trace_message(&next);
+                                    let next_ctx = self.prepare_shared_context(&next, design, extension).await;
                                     let next_text = next["content"].as_str().unwrap_or("").to_owned();
                                     let next_cmp = is_compact_command(&next_text);
                                     if next_cmp {
                                         self.emit(json!({"type": "compact_status", "status": "compacting"}));
                                     }
+                                    let next_prompt = super::shared_context::with_shared_context(
+                                        &next_text,
+                                        next_ctx.as_deref(),
+                                    );
                                     spawn_prompt(
                                         live.client.rpc.clone(),
                                         acp_session_id.clone(),
-                                        next_text,
+                                        next_prompt,
                                         next["images"].as_array().cloned(),
                                         next_cmp,
                                         prompt_tx.clone(),
@@ -4348,10 +4459,12 @@ impl Turn {
             .or(cfg["permission_mode"].as_str())
             .or(Some("bypassPermissions"));
         let model = cfg["model"].as_str().filter(|s| !s.is_empty());
+        let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
         let content = msg["content"].as_str().unwrap_or("");
+        let wrapped_content = super::shared_context::with_shared_context(content, initial_ctx.as_deref());
         let args = build_args(
             is_resume.then_some(target_id.as_str()),
-            content,
+            &wrapped_content,
             model,
             perm,
             is_resume,

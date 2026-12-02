@@ -1,6 +1,7 @@
 mod approval_queue;
 pub(crate) mod approval_rules;
 pub(crate) mod remembered_approvals;
+pub(crate) mod shared_context;
 pub mod headless;
 pub mod prepare;
 pub(crate) mod codex_usage;
