@@ -406,6 +406,23 @@ impl JiraDebugManager {
                     "done",
                     Some(&final_session_id),
                 );
+                let srv = s.clone();
+                let payload = crate::notifications::Payload {
+                    title: format!("Jira: {}", result.issue_key),
+                    body: summary.chars().take(200).collect(),
+                    project: proj_name.clone(),
+                    session_id: final_session_id,
+                    ..Default::default()
+                };
+                tokio::spawn(async move {
+                    let _ = crate::notifications::broadcast(
+                        &srv,
+                        "jira",
+                        payload,
+                        crate::notifications::Options::default(),
+                    )
+                    .await;
+                });
             }
             Err(err_msg) => {
                 let summary: String = err_msg.chars().take(300).collect();

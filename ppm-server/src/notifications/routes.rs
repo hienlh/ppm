@@ -84,10 +84,12 @@ async fn list_feed(State(s): State<Server>, Query(q): Query<HashMap<String, Stri
         }
         None => None,
     };
+    s.unread_order.flush().await;
     api::db(s, move |db| Ok(api::ok(feed::list(db, limit, before)?))).await
 }
 
 async fn read_all(State(s): State<Server>) -> api::Reply {
+    let _unread_guard = s.unread_order.enter().await;
     let events = s.events.clone();
     api::db(s, |db| Ok(feed::read_all(db)?)).await?;
     let _ = events.send(json!({"type":feed::CHANGED_EVENT}).to_string());
@@ -100,6 +102,7 @@ async fn set_read(State(s): State<Server>, Path(id): Path<String>, read: bool) -
         return Err(api::bad("Invalid notification id"));
     }
     let id = number as i64;
+    let _unread_guard = s.unread_order.enter().await;
     let events = s.events.clone();
     let row = api::db(s, move |db| Ok(feed::set_read(db, id, read)?)).await?;
     let row = row.ok_or_else(|| fail(404, format!("Notification {id} not found")))?;
@@ -151,9 +154,10 @@ async fn delete_ntfy(State(s): State<Server>) -> api::Reply {
 }
 
 async fn test_ntfy(State(s): State<Server>) -> api::Reply {
-    let (config, device) = api::db(s, |db| Ok((ntfy::saved(db), super::device_name(db)))).await?;
+    let (config, device) = api::db(s.clone(), |db| Ok((ntfy::saved(db), super::device_name(db)))).await?;
     let config = config.ok_or_else(|| api::bad("Set up ntfy first"))?;
-    ntfy::send_test(&config, &device).await.map_err(|e| fail(e.status, e.message))?;
+    let base_url = super::public_base_url(&s).await;
+    ntfy::send_test(&config, &device, base_url.as_deref()).await.map_err(|e| fail(e.status, e.message))?;
     Ok(api::ok(json!({"sent":true})))
 }
 
@@ -166,8 +170,13 @@ fn masked(bot: &Value) -> Value {
 }
 
 async fn get_telegram(State(s): State<Server>) -> api::Reply {
-    let (bot, chats) = api::db(s.clone(), |db| Ok((telegram::bot(db), telegram::chats(db)))).await?;
-    let configured = bot["bot_token"].as_str().is_some_and(|t| !t.is_empty());
+    let (bot, chats, assistant_token) = api::db(s.clone(), |db| {
+        Ok((telegram::bot(db), telegram::chats(db), crate::assistant::telegram::bots::token(db)))
+    })
+    .await?;
+    let token = bot["bot_token"].as_str().unwrap_or("");
+    let configured = !token.is_empty();
+    let shared_with_ppm_bot = configured && crate::assistant::telegram::bots::same_bot(token, &assistant_token);
     // Tokens saved before PPM stored the bot's name get it now, the first time it is needed.
     let username = if !configured {
         Value::Null
@@ -179,7 +188,7 @@ async fn get_telegram(State(s): State<Server>) -> api::Reply {
     Ok(api::ok(json!({
         "configured": configured,
         "botUsername": username,
-        "sharedWithPPMBot": false,
+        "sharedWithPPMBot": shared_with_ppm_bot,
         "chats": chats.iter().map(|c| json!({"chatId":c["chatId"],"name":c["name"]})).collect::<Vec<_>>(),
         "connect": connect::status(),
     })))

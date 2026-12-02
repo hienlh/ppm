@@ -50,6 +50,9 @@ pub(crate) async fn send_rest(s: Server, project: String, id: String, codex: boo
     let handle = socket::open(s.clone(), project, id.clone(), codex).await?;
     msg["type"] = json!("message");
     msg["_extension"] = json!(OWNER);
+    if msg["notifyOnDone"] == true {
+        msg["_notifyOnDone"] = json!(true);
+    }
     msg["clientMessageId"] = json!(uuid::Uuid::new_v4().to_string());
     // The reference counts a REST turn only until it is delivered, so messages queued behind a running turn do not use up the place.
     if let Err(e) = s.headless.reserve_up_to(OWNER, &id, 50) {
@@ -131,6 +134,9 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
         .await
         .map_err(|e| e.1)?;
     let mut msg = json!({"type":"message","content":text,"_extension":owner,"clientMessageId":uuid::Uuid::new_v4().to_string()});
+    if p["notifyOnDone"] == true {
+        msg["_notifyOnDone"] = json!(true);
+    }
     for key in [
         "model",
         "effort",

@@ -192,6 +192,7 @@ fn clear_unread(c: &Connection, id: &str) -> rusqlite::Result<()> {
 }
 
 async fn unread_list(State(s): State<Server>, Path(name): Path<String>) -> Reply {
+    s.unread_order.flush().await;
     let home = s.home.clone();
     db(s, move |c| {
         chat_project_path(c, &home, &name)?;
@@ -214,20 +215,35 @@ async fn unread_list(State(s): State<Server>, Path(name): Path<String>) -> Reply
     .await
 }
 
-async fn read(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+pub(crate) async fn mark_session_read_ordered(s: Server, name: String, id: String) -> Reply {
+    let _unread_guard = s.unread_order.enter().await;
     let events = s.clone();
     let home = s.home.clone();
+    let canonical = s.chats.canonical_of(&id);
     let reply = db(s, move |c| {
         chat_project_path(c, &home, &name)?;
         clear_unread(c, &id)?;
-        Ok((ok(json!({"id":id,"unreadCount":0})), id))
+        let mut feed_changed = crate::notifications::feed::mark_session_read(c, &id)?;
+        if canonical != id {
+            clear_unread(c, &canonical)?;
+            feed_changed |= crate::notifications::feed::mark_session_read(c, &canonical)?;
+        }
+        Ok((ok(json!({"id":id,"unreadCount":0})), id, feed_changed))
     })
     .await?;
+    if reply.2 {
+        broadcast(&events, json!({"type": crate::notifications::feed::CHANGED_EVENT}));
+    }
     broadcast(&events, json!({"type":"session:unread_changed","sessionId":reply.1,"unreadCount":0,"unreadType":Value::Null,"projectName":""}));
     Ok(reply.0)
 }
 
+async fn read(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    mark_session_read_ordered(s, name, id).await
+}
+
 async fn mark_unread(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let _unread_guard = s.unread_order.enter().await;
     let events = s.clone();
     let home = s.home.clone();
     let (reply, project, title) = db(s, move |c| {
@@ -248,6 +264,7 @@ async fn mark_unread(State(s): State<Server>, Path((name, id)): Path<(String, St
 }
 
 async fn read_many(State(s): State<Server>, body: Bytes) -> Reply {
+    let _unread_guard = s.unread_order.enter().await;
     let events = s.clone();
     let ids = db(s, move |c| {
         let body = json_body(&body).map_err(server_error)?;
@@ -422,6 +439,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             return Err(Failure(StatusCode::CONFLICT, "The turn did not stop, so the chat was not deleted".into()));
         }
     }
+    let _unread_guard = s.unread_order.enter().await;
     let tabs = s.tab_tokens.clone();
     let home = s.home.clone();
     let (reply, deleted_ids, manager_projects, org_projects) = db(s, move |c| {
@@ -470,6 +488,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
     let events = s.clone();
     let project = name.clone();
     let running: Vec<String> = s.chats.running(Some(&name)).into_iter().filter_map(|v| v["sessionId"].as_str().map(str::to_owned)).collect();
+    let _unread_guard = s.unread_order.enter().await;
     let tabs = s.tab_tokens.clone();
     let home = s.home.clone();
     let (reply, deleted_ids) = db(s, move |c| {

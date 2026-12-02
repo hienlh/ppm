@@ -31,7 +31,7 @@ pub(super) struct Cards {
 fn is_ppm(card: &Value) -> bool {
     matches!(
         card["tool"].as_str(),
-        Some("ppm:session_collab" | "ppm:db_execute")
+        Some("ppm:session_collab" | "ppm:db_execute" | "ppm:vault")
     )
 }
 
@@ -84,21 +84,22 @@ impl Cards {
         state: &mut Value,
         events: &broadcast::Sender<Value>,
         card: Value,
-    ) {
+    ) -> Option<Value> {
         let current = &mut state["pendingApproval"];
         if current.is_null() {
             *current = card.clone();
         } else if is_ppm(&card) {
             self.ppm.push_back(card);
-            return;
+            return None;
         } else if is_ppm(current) {
             self.ppm
                 .push_front(std::mem::replace(current, card.clone()));
         } else {
             self.provider.push_back(card);
-            return;
+            return None;
         }
-        Self::publish_shown(state, events, card);
+        Self::publish_shown(state, events, card.clone());
+        Some(card)
     }
 
     pub(super) fn finish(
@@ -107,7 +108,7 @@ impl Cards {
         events: &broadcast::Sender<Value>,
         id: &str,
         resolved: Option<ResolvedCard>,
-    ) {
+    ) -> Option<Value> {
         if state["pendingApproval"]["requestId"] != id {
             let before = self.ppm.len() + self.provider.len();
             self.ppm.retain(|card| card["requestId"] != id);
@@ -120,16 +121,17 @@ impl Cards {
                     Self::publish_resolved(state, events, id, r);
                 }
             }
-            return;
+            return None;
         }
         if let Some(r) = resolved {
             Self::publish_resolved(state, events, id, r);
         }
         let next = self.provider.pop_front().or_else(|| self.ppm.pop_front());
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
-        if let Some(card) = next {
-            Self::publish_shown(state, events, card);
+        if let Some(card) = &next {
+            Self::publish_shown(state, events, card.clone());
         }
+        next
     }
 
     /// Clears the visible card and every queued card, emitting `Lifecycle::ApprovalResolved` for each.

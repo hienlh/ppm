@@ -216,17 +216,17 @@ pub async fn check_server(config: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-pub async fn send(config: &Config, payload: &Payload, device: &str, urgent: bool) -> Result<(), Error> {
+pub async fn send(config: &Config, payload: &Payload, device: &str, urgent: bool, base_url: Option<&str>) -> Result<(), Error> {
     let (title, message) = format::push(payload, device);
-    let mut body = json!({"title":title,"message":message,"click":format::link(payload)});
+    let mut body = json!({"title":title,"message":message,"click":format::link_with_base(payload, base_url)});
     if urgent {
         body["priority"] = json!(URGENT_PRIORITY);
     }
     publish(config, body).await
 }
 
-pub async fn send_test(config: &Config, device: &str) -> Result<(), Error> {
-    let link = format::link(&Payload::default());
+pub async fn send_test(config: &Config, device: &str, base_url: Option<&str>) -> Result<(), Error> {
+    let link = format::link_with_base(&Payload::default(), base_url);
     publish(config, json!({"title":format!("Test · {device}"),"message":"ntfy notifications from PPM are working.","click":link})).await
 }
 

@@ -111,6 +111,7 @@ async fn status(State(s): State<Server>, RawQuery(raw): RawQuery) -> Reply {
         return Err(bad(format!("sinceHours must be a whole number from 1 to {}", MAX_HOURS as i64)));
     }
     let project = q.get("project").filter(|p| !p.is_empty()).cloned();
+    s.unread_order.flush().await;
     let rows: Vec<Row> = db(s.clone(), move |c| {
         let mut out = Vec::new();
         let mut stmt = c.prepare(

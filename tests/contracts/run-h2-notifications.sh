@@ -18,7 +18,9 @@ record="$(dirname "$binary")/ppm-server.build"
 tree=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
 [ "$tree" = "$(sed -n 's/^tree_sha256=//p' "$record")" ] || { echo "binary was built from a different source tree than the one on disk" >&2; exit 1; }
 [ "$(sed -n 's/^head=//p' "$record")" = "$(git -C "$repo" rev-parse HEAD)" ] || echo "note: build record names another HEAD (the source tree matches)" >&2
-for port in 8343 8345; do
+port_rust=${PORT_RUST:-8343}
+port_reference=${PORT_REFERENCE:-8345}
+for port in "$port_rust" "$port_reference"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 scratch=$(mktemp -d)
@@ -39,14 +41,14 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --ro-bind "$scratch/web" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$reference/node_modules" /app/node_modules \
     --chdir /oracle \
     --setenv SHELL /bin/bash --setenv PPM_CONTRACT p8-notifications --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
-    --setenv PPM_RS_PORT 8343 --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
+    --setenv PPM_RS_PORT "$port_rust" --setenv PPM_TS_PORT "$port_reference" --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
     /bin/sh -ec '
     bun /fixtures/fixtures/notification-peers.ts &
     peers=$!
     for i in $(seq 1 100); do [ -s /scratch/peers.json ] && break; sleep .05; done
     port() { python3 -c "import json,sys;print(json.load(open(\"/scratch/peers.json\"))[sys.argv[1]][sys.argv[2]])" "$1" "$2"; }
     PPM_TELEGRAM_API_BASE=http://127.0.0.1:$(port ts telegram) PPM_FCM_OAUTH_BASE=http://127.0.0.1:$(port ts fcm) PPM_FCM_API_BASE=http://127.0.0.1:$(port ts fcm) \
-        NODE_EXTRA_CA_CERTS=/scratch/push-cert.pem bun src/server/index.ts __serve__ 8345 127.0.0.1 >/scratch/reference.log 2>&1 &
+        NODE_EXTRA_CA_CERTS=/scratch/push-cert.pem bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
     cd /app
     PPM_TELEGRAM_API_BASE=http://127.0.0.1:$(port rust telegram) PPM_FCM_OAUTH_BASE=http://127.0.0.1:$(port rust fcm) PPM_FCM_API_BASE=http://127.0.0.1:$(port rust fcm) \
@@ -54,7 +56,7 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     new=$!
     trap "kill $old $new $peers 2>/dev/null || true" EXIT
     for i in $(seq 1 100); do
-      if curl -fs http://127.0.0.1:8345/api/health >/dev/null && curl -fs http://127.0.0.1:8343/api/health >/dev/null; then break; fi
+      if curl -fs "http://127.0.0.1:$PPM_TS_PORT/api/health" >/dev/null && curl -fs "http://127.0.0.1:$PPM_RS_PORT/api/health" >/dev/null; then break; fi
       sleep 0.1
     done
     NODE_EXTRA_CA_CERTS=/scratch/push-cert.pem bun /contracts/p8-notifications.mjs

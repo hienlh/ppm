@@ -90,9 +90,18 @@ pub(super) fn payload_path(p: &Payload) -> String {
     notification_path(&p.project, &p.session_id, p.provider_id.as_deref(), p.path.as_deref())
 }
 
-/// The link back into PPM: localhost until a public base exists.
+/// The link back into PPM: public tunnel or Tailscale Service URL when active, else localhost.
+pub fn link_with_base(p: &Payload, base_url: Option<&str>) -> String {
+    let base = match base_url.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => b.trim_end_matches('/').to_owned(),
+        None => format!("http://localhost:{}", super::port()),
+    };
+    format!("{base}{}", payload_path(p))
+}
+
+#[allow(dead_code)]
 pub fn link(p: &Payload) -> String {
-    format!("http://localhost:{}{}", super::port(), payload_path(p))
+    link_with_base(p, None)
 }
 
 
@@ -198,5 +207,16 @@ mod tests {
         assert_eq!(extension_deep_link(Some("p q"), &json!({"command":"show","args":["a",1]})), "/project/p%20q?extCommand=show&extArgs=WyJhIiwxXQ");
         assert_eq!(extension_deep_link(None, &json!({"view":"v.w"})), "/?extView=v.w");
         assert_eq!(extension_deep_link(None, &json!({"command":"c","args":[]})), "/?extCommand=c");
+    }
+    #[test]
+    fn link_uses_public_base_when_available() {
+        let mut p = payload();
+        p.session_id = "s1".into();
+        p.provider_id = Some("claude".into());
+        assert_eq!(
+            link_with_base(&p, Some("https://box.tail.ts.net/")),
+            "https://box.tail.ts.net/project/proj?openChat=claude%2Fs1"
+        );
+        assert!(link_with_base(&p, None).starts_with("http://localhost:"));
     }
 }

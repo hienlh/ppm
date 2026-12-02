@@ -1,8 +1,9 @@
 //! Notifications: settings, the in-app feed, ntfy, Telegram alerts, Web Push, Firebase push for the Android
 //! app, and the dispatcher that fans an event out to them.
+pub(crate) mod chat_notify;
 mod connect;
 mod dispatcher;
-mod feed;
+pub(crate) mod feed;
 pub(crate) mod format;
 pub(crate) mod http;
 mod ntfy;
@@ -44,12 +45,20 @@ pub(crate) fn device_name(db: &Connection) -> String {
         .unwrap_or_else(|| "PPM".into())
 }
 
-/// The port this server listens on, for the link back into PPM (localhost until P10 supplies a public base).
+/// The port this server listens on, for the localhost fallback link back into PPM.
 pub(crate) fn port() -> u16 {
     std::env::var("PPM_RS_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8303)
+}
+
+/// The best public base URL back into PPM: active tunnel URL, else active Tailscale Service URL, else `None` (caller falls back to localhost).
+pub(crate) async fn public_base_url(s: &crate::Server) -> Option<String> {
+    if let Some(url) = s.network.tunnel_service.get_tunnel_url(&s.home) {
+        return Some(url);
+    }
+    crate::network::tailscale::active_service_url(s).await
 }
 
 pub(crate) fn now_ms() -> i64 {

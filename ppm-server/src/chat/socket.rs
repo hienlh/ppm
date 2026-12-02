@@ -203,17 +203,27 @@ impl Chats {
         out
     }
     pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
-        let map=self.0.lock().unwrap();
-        let Some(h)=map.get(&format!("{p}/{id}")) else {return false};
-        let mut state=h.state.lock().unwrap();
-        if h.events.receiver_count()==0{return false;}
-        h.cards.lock().unwrap().offer(&mut state,&h.events,e);
+        let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return false};
+        let ticket = h.reserve_unread();
+        let shown = {
+            let mut state=h.state.lock().unwrap();
+            if h.events.receiver_count()==0{return false;}
+            h.cards.lock().unwrap().offer(&mut state,&h.events,e)
+        };
+        if let Some(card) = shown {
+            h.notify_approval(card, ticket);
+        }
         true
     }
     pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,approved:bool){
-        if let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")){
+        let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return};
+        let ticket = h.reserve_unread();
+        let promoted = {
             let mut state=h.state.lock().unwrap();
-            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(ResolvedCard::answered(approved,Some("ws".into()),None)));
+            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(ResolvedCard::answered(approved,Some("ws".into()),None)))
+        };
+        if let Some(card) = promoted {
+            h.notify_approval(card, ticket);
         }
     }
     pub(crate) fn open_query_tab(&self,p:&str,id:&str,e:Value)->Option<broadcast::Receiver<Value>>{
@@ -265,16 +275,28 @@ impl Chats {
     }
     pub(crate) fn offer_card(&self,project:&str,id:&str,event:Value)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return false};
-        let mut state=h.state.lock().unwrap();
-        h.cards.lock().unwrap().offer(&mut state,&h.events,event);
+        let ticket = h.reserve_unread();
+        let shown = {
+            let mut state=h.state.lock().unwrap();
+            h.cards.lock().unwrap().offer(&mut state,&h.events,event)
+        };
+        if let Some(card) = shown {
+            h.notify_approval(card, ticket);
+        }
         true
     }
     /// Like `offer_card`, but says why a card was not shown: no such chat open, or another card holds the slot.
     pub(crate) fn try_offer_card(&self,project:&str,id:&str,event:Value)->Offer{
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return Offer::NoChat};
-        let mut state=h.state.lock().unwrap();
-        if !state["pendingApproval"].is_null() {return Offer::Busy}
-        h.cards.lock().unwrap().offer(&mut state,&h.events,event);
+        let ticket = h.reserve_unread();
+        let shown = {
+            let mut state=h.state.lock().unwrap();
+            if !state["pendingApproval"].is_null() {return Offer::Busy}
+            h.cards.lock().unwrap().offer(&mut state,&h.events,event)
+        };
+        if let Some(card) = shown {
+            h.notify_approval(card, ticket);
+        }
         Offer::Shown
     }
     /// Who opened the chat's running turn, as the server saw its first message; `None` when no turn runs.
@@ -348,12 +370,18 @@ impl Chats {
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
-        let mut state=h.state.lock().unwrap();
-        let resolved = match answer {
-            Some(a) => ResolvedCard::answered(a != "deny", Some("ws".into()), Some(json!({"answer": a}))),
-            None => ResolvedCard::ended(false, "request_ended", true),
+        let ticket = h.reserve_unread();
+        let promoted = {
+            let mut state=h.state.lock().unwrap();
+            let resolved = match answer {
+                Some(a) => ResolvedCard::answered(a != "deny", Some("ws".into()), Some(json!({"answer": a}))),
+                None => ResolvedCard::ended(false, "request_ended", true),
+            };
+            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(resolved))
         };
-        h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(resolved));
+        if let Some(card) = promoted {
+            h.notify_approval(card, ticket);
+        }
     }
     pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
@@ -520,6 +548,9 @@ struct Preview {
     space: bool,
     /// Who opened the running turn, as the server saw its first message (`None` between turns).
     origin: Option<crate::assistant::full_mode::TurnOrigin>,
+    /// Extension / headless turn notification controls.
+    is_extension: bool,
+    notify_on_done: bool,
     /// Who will own the next turn opened from the queue behind the running turn (`nextTurnOrigin`).
     next_origin: Option<crate::assistant::full_mode::TurnOrigin>,
     /// Whether this session has completed a turn and holds warm state (mirrors TS `hasStreamingSession`).
@@ -783,6 +814,8 @@ impl Provider {
 }
 #[derive(Clone)]
 pub(super) struct Handle {
+    server: std::sync::Weak<Server>,
+    project: String,
     provider: Provider,
     cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
@@ -798,6 +831,24 @@ impl Handle {
         let queued=self.state.lock().unwrap()["phase"]!="idle" || self.commands.capacity()<self.commands.max_capacity();
         self.commands.try_send(msg)?;
         Ok(queued)
+    }
+    fn reserve_unread(&self) -> Option<crate::notifications::chat_notify::UnreadTicket> {
+        self.server.upgrade().map(|s| s.unread_order.reserve())
+    }
+    fn notify_approval(&self, card: Value, ticket: Option<crate::notifications::chat_notify::UnreadTicket>) {
+        let (Some(server), Some(ticket)) = (self.server.upgrade(), ticket) else { return };
+        let base_id = self.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
+        let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or(base_id);
+        if session_id.is_empty() { return; }
+        crate::notifications::chat_notify::on_approval_shown_with_ticket(
+            (*server).clone(),
+            self.project.clone(),
+            session_id,
+            self.provider.as_str().to_owned(),
+            card,
+            self.state.clone(),
+            ticket,
+        );
     }
 }
 pub async fn upgrade(
@@ -980,7 +1031,7 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     let (path,title,started,stop,id,provider,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let rx=CommandInbox{commands:commands_rx,wakes:wakes_rx};let(events,_)=broadcast::channel(512);
-        let h=Handle{provider,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        let h=Handle{server:s.weak.clone(),project:project_name.clone(),provider,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
         tokio::spawn(run(s.clone(),project_name,started,provider,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
     }).clone();
     Ok(handle)
@@ -1087,7 +1138,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
@@ -1241,9 +1292,22 @@ impl Turn {
         }
     }
     fn finish_provider_card(&self,id:&str,resolved:Option<ResolvedCard>){
-        {
+        let ticket = self.server.unread_order.reserve();
+        let promoted = {
             let mut state=self.state.lock().unwrap();
-            self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+            self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved)
+        };
+        if let Some(card) = promoted {
+            let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+            crate::notifications::chat_notify::on_approval_shown_with_ticket(
+                self.server.clone(),
+                self.project.clone(),
+                session_id,
+                self.provider.as_str().to_owned(),
+                card,
+                self.state.clone(),
+                ticket,
+            );
         }
         self.server.chats.restart_if_idle(&self.server,&self.project,&self.id);
     }
@@ -1330,14 +1394,47 @@ impl Turn {
             Some("queue_state") => s["queue"] = event["queue"].clone(),
             Some("approval_request") => {
                 provider_card(&self.server,&self.id,&event);
-                self.cards.lock().unwrap().offer(&mut s,&self.events,event);
+                let ticket = self.server.unread_order.reserve();
+                let shown = self.cards.lock().unwrap().offer(&mut s,&self.events,event);
+                drop(s);
+                if let Some(card) = shown {
+                    let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+                    crate::notifications::chat_notify::on_approval_shown_with_ticket(
+                        self.server.clone(),
+                        self.project.clone(),
+                        session_id,
+                        self.provider.as_str().to_owned(),
+                        card,
+                        self.state.clone(),
+                        ticket,
+                    );
+                }
                 return;
             }
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("tool_use") if event["parentToolUseId"].is_null() => self.preview.lock().unwrap().reset_answer(),
             Some("done") => {
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default());
-                self.preview.lock().unwrap().finish();
+                let (canonical_id, final_text, is_extension, notify_on_done) = {
+                    let mut preview = self.preview.lock().unwrap();
+                    let sid = preview.canonical.clone().unwrap_or_else(|| self.id.clone());
+                    let text = (!preview.final_text.is_empty()).then(|| preview.final_text.clone());
+                    let ext = preview.is_extension;
+                    let nod = preview.notify_on_done;
+                    preview.finish();
+                    (sid, text, ext, nod)
+                };
+                let turn_stop = s.get("turnStop").filter(|v| !v.is_null()).cloned();
+                crate::notifications::chat_notify::on_chat_done(
+                    self.server.clone(),
+                    self.project.clone(),
+                    canonical_id,
+                    self.provider.as_str().to_owned(),
+                    final_text,
+                    turn_stop,
+                    is_extension,
+                    notify_on_done,
+                );
                 s["phase"] = json!("idle");
                 if !self.held_cards.iter().any(|id|s["pendingApproval"]["requestId"]==id.as_str()) {
                     self.cards.lock().unwrap().clear_all(&mut s,&self.events,"turn_ended",false);
@@ -1687,6 +1784,27 @@ impl Turn {
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
                         let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                         self.cancel_origin=Some(by.to_owned());
+                        {
+                            let (canonical_id, final_text, is_extension, notify_on_done) = {
+                                let p = self.preview.lock().unwrap();
+                                (
+                                    p.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                                    (!p.final_text.is_empty()).then(|| p.final_text.clone()),
+                                    p.is_extension,
+                                    p.notify_on_done,
+                                )
+                            };
+                            crate::notifications::chat_notify::on_chat_done(
+                                self.server.clone(),
+                                self.project.clone(),
+                                canonical_id,
+                                self.provider.as_str().to_owned(),
+                                final_text,
+                                None,
+                                is_extension,
+                                notify_on_done,
+                            );
+                        }
                         self.publish_end("stopped");
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
@@ -2126,6 +2244,8 @@ async fn run(
             {
                 let mut preview=turn.preview.lock().unwrap();
                 preview.origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
+                preview.is_extension=msg["_extension"].is_string();
+                preview.notify_on_done=msg["_notifyOnDone"]==true;
                 preview.next_origin=None;
                 preview.reset_answer();
             }
@@ -2171,6 +2291,8 @@ async fn run(
             {
                 let mut preview = turn.preview.lock().unwrap();
                 let p = &mut *preview;
+                p.is_extension = false;
+                p.notify_on_done = false;
                 if turn.queue_paused || turn.queue.is_empty() {
                     p.origin = None;
                     p.next_origin = None;
@@ -3518,7 +3640,28 @@ impl Turn {
                                 prompt_rx.recv(),
                             )
                             .await;
-                            self.publish_end("stopped");
+                            {
+                            let (canonical_id, final_text, is_extension, notify_on_done) = {
+                                let p = self.preview.lock().unwrap();
+                                (
+                                    p.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                                    (!p.final_text.is_empty()).then(|| p.final_text.clone()),
+                                    p.is_extension,
+                                    p.notify_on_done,
+                                )
+                            };
+                            crate::notifications::chat_notify::on_chat_done(
+                                self.server.clone(),
+                                self.project.clone(),
+                                canonical_id,
+                                self.provider.as_str().to_owned(),
+                                final_text,
+                                None,
+                                is_extension,
+                                notify_on_done,
+                            );
+                        }
+                        self.publish_end("stopped");
                             {
                                 let id_c = self.id.clone();
                                 let _ = api::db(self.server.clone(), move |db| {
@@ -3855,7 +3998,28 @@ impl Turn {
                                 let _ = child.kill().await;
                                 let _ = child.wait().await;
                             }
-                            self.publish_end("stopped");
+                            {
+                            let (canonical_id, final_text, is_extension, notify_on_done) = {
+                                let p = self.preview.lock().unwrap();
+                                (
+                                    p.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                                    (!p.final_text.is_empty()).then(|| p.final_text.clone()),
+                                    p.is_extension,
+                                    p.notify_on_done,
+                                )
+                            };
+                            crate::notifications::chat_notify::on_chat_done(
+                                self.server.clone(),
+                                self.project.clone(),
+                                canonical_id,
+                                self.provider.as_str().to_owned(),
+                                final_text,
+                                None,
+                                is_extension,
+                                notify_on_done,
+                            );
+                        }
+                        self.publish_end("stopped");
                             {
                                 let id_c = self.id.clone();
                                 let _ = api::db(self.server.clone(), move |db| {
@@ -3922,7 +4086,7 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     let (wakes, _wakes_rx) = mpsc::channel(1);
     let preview:Arc<Mutex<Preview>>=Default::default();
     preview.lock().unwrap().canonical=Some("thread".into());
-    let handle=Handle{provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+    let handle=Handle{server:std::sync::Weak::new(),project:"app".into(),provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
         state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
     let chats=Chats::default();
     chats.0.lock().unwrap().insert("app/start".into(),handle);
@@ -3957,6 +4121,8 @@ fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids(
     cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1","tool":"Bash"}));
     cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-2","tool":"Read"}));
     let handle = Handle {
+        server: std::sync::Weak::new(),
+        project: "alpha".into(),
         provider: Provider::Codex,
         wakes,
         cards,
