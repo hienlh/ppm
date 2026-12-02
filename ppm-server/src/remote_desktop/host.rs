@@ -778,7 +778,21 @@ pub struct ClipboardTool {
 }
 
 pub fn clipboard_tool(session: Option<&LinuxSession>) -> Option<ClipboardTool> {
-    if node_platform() != "linux" {
+    clipboard_tool_for_platform(node_platform(), session)
+}
+
+fn clipboard_tool_for_platform(plat: &str, session: Option<&LinuxSession>) -> Option<ClipboardTool> {
+    if plat == "darwin" {
+        if find_on_path("pbpaste").is_some() && find_on_path("pbcopy").is_some() {
+            return Some(ClipboardTool {
+                read: vec!["pbpaste".into()],
+                write: vec!["pbcopy".into()],
+                install: None,
+            });
+        }
+        return None;
+    }
+    if plat != "linux" {
         return None;
     }
     let session = session?;
@@ -827,8 +841,8 @@ pub fn clipboard_tool(session: Option<&LinuxSession>) -> Option<ClipboardTool> {
     }
 }
 
-pub fn clipboard_support(session: Option<&LinuxSession>) -> Value {
-    let tool = clipboard_tool(session);
+fn clipboard_support_for_platform(plat: &str, session: Option<&LinuxSession>) -> Value {
+    let tool = clipboard_tool_for_platform(plat, session);
     if tool
         .as_ref()
         .is_some_and(|t| !t.read.is_empty() && !t.write.is_empty())
@@ -909,10 +923,81 @@ pub async fn write_host_clipboard(text: &str) -> bool {
 // Capabilities JSON (`GET /api/remote-desktop/capabilities`)
 // -----------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_permission_status() -> (bool, bool) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    const RTLD_LAZY: i32 = 0x1;
+    extern "C" {
+        fn dlopen(filename: *const i8, flag: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+    }
+    type BoolFn = extern "C" fn() -> bool;
+    static FUNCS: OnceLock<(Option<BoolFn>, Option<BoolFn>)> = OnceLock::new();
+    let (cg_preflight, ax_trusted) = *FUNCS.get_or_init(|| unsafe {
+        let cg = dlopen(
+            b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0"
+                .as_ptr()
+                .cast(),
+            RTLD_LAZY,
+        );
+        let screen_fn = if cg.is_null() {
+            None
+        } else {
+            let sym = dlsym(cg, b"CGPreflightScreenCaptureAccess\0".as_ptr().cast());
+            (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, BoolFn>(sym))
+        };
+        let ax = dlopen(
+            b"/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices\0"
+                .as_ptr()
+                .cast(),
+            RTLD_LAZY,
+        );
+        let access_fn = if ax.is_null() {
+            None
+        } else {
+            let sym = dlsym(ax, b"AXIsProcessTrusted\0".as_ptr().cast());
+            (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, BoolFn>(sym))
+        };
+        (screen_fn, access_fn)
+    });
+    (
+        cg_preflight.is_some_and(|f| f()),
+        ax_trusted.is_some_and(|f| f()),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn mac_permission_status() -> (bool, bool) {
+    (true, true)
+}
+
 pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -> Value {
     let plat = node_platform();
-    let session = backend.detect_session();
-    let platform_supported = plat == "linux" && session.is_some();
+    let mac_perms = if plat == "darwin" {
+        mac_permission_status()
+    } else {
+        (true, true)
+    };
+    build_capabilities_for_platform(plat, auth_enabled, backend, mac_perms).await
+}
+
+async fn build_capabilities_for_platform(
+    plat: &str,
+    auth_enabled: bool,
+    backend: &dyn HostBackend,
+    mac_perms: (bool, bool),
+) -> Value {
+    let session = if plat == "linux" {
+        backend.detect_session()
+    } else {
+        None
+    };
+    let platform_supported = match plat {
+        "linux" => session.is_some(),
+        "darwin" => true,
+        _ => false,
+    };
 
     let (caps, encoders, audio) = tokio::join!(
         media_h264::get_ffmpeg_capabilities(),
@@ -931,6 +1016,12 @@ pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -
             if let Some(a) = linux_install_action("ffmpeg") {
                 ff_actions.push(a);
             }
+        } else if plat == "darwin" {
+            ff_actions.push(json!({
+                "kind": "terminal",
+                "label": "Install with Homebrew",
+                "command": "brew install ffmpeg",
+            }));
         }
         ff_actions.push(json!({
             "kind": "link",
@@ -945,6 +1036,31 @@ pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -
             "detail": "Captures and encodes the screen. PPM checks again automatically after installation.",
             "actions": ff_actions,
         }));
+
+        if plat == "darwin" {
+            let (screen_ok, accessibility_ok) = mac_perms;
+            requirements.push(json!({
+                "id": "screen-recording",
+                "ok": screen_ok,
+                "gates": "video",
+                "title": "Screen Recording permission",
+                "detail": "Without it macOS hands PPM a black screen. Allow the PPM process (bun) under Screen & System Audio Recording.",
+                "actions": [
+                    { "kind": "host", "label": "Ask macOS now", "action": "request" },
+                    { "kind": "host", "label": "Open System Settings on the host", "action": "open-settings" },
+                ],
+            }));
+            requirements.push(json!({
+                "id": "accessibility",
+                "ok": accessibility_ok,
+                "gates": "input",
+                "title": "Accessibility permission",
+                "detail": "Needed to move the mouse and type. Add the PPM process (bun) under Accessibility; until then the view is read-only.",
+                "actions": [
+                    { "kind": "host", "label": "Open System Settings on the host", "action": "open-settings" },
+                ],
+            }));
+        }
 
         if let Some(ref s) = session {
             match s {
@@ -1027,39 +1143,59 @@ pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -
             .iter()
             .filter(|r| r["gates"].as_str() == Some("video"))
             .all(|r| r["ok"].as_bool() == Some(true));
-    let input_supported = backend.input_available();
+    let input_supported = if plat == "darwin" {
+        true
+    } else {
+        backend.input_available()
+    };
     let input_ready = input_supported
         && requirements
             .iter()
             .filter(|r| r["gates"].as_str() == Some("input"))
             .all(|r| r["ok"].as_bool() == Some(true));
 
-    let clipboard = clipboard_support(session.as_ref());
+    let clipboard = clipboard_support_for_platform(plat, session.as_ref());
 
-    let privacy = match (&session, &x11_probe) {
-        (Some(LinuxSession::X11 { .. }), Some(p)) if !p.connected => json!({
+    let privacy = if plat != "linux" {
+        json!({
             "available": false,
-            "reason": "Cannot reach the host's X server.",
+            "reason": "Only implemented on Linux (X11) so far.",
             "canBlank": false,
-        }),
-        (Some(LinuxSession::X11 { .. }), Some(p)) if !p.has_xtest => json!({
-            "available": false,
-            "reason": "The host's X server has no XTEST extension, so a grab would block remote input too.",
-            "canBlank": false,
-        }),
-        (Some(LinuxSession::X11 { .. }), Some(p)) => json!({
-            "available": true,
-            "reason": Value::Null,
-            "canBlank": p.has_dpms,
-        }),
-        _ => json!({
-            "available": false,
-            "reason": "Needs an X11 session.",
-            "canBlank": false,
-        }),
+        })
+    } else {
+        match (&session, &x11_probe) {
+            (Some(LinuxSession::X11 { .. }), Some(p)) if !p.connected => json!({
+                "available": false,
+                "reason": "Cannot reach the host's X server.",
+                "canBlank": false,
+            }),
+            (Some(LinuxSession::X11 { .. }), Some(p)) if !p.has_xtest => json!({
+                "available": false,
+                "reason": "The host's X server has no XTEST extension, so a grab would block remote input too.",
+                "canBlank": false,
+            }),
+            (Some(LinuxSession::X11 { .. }), Some(p)) => json!({
+                "available": true,
+                "reason": Value::Null,
+                "canBlank": p.has_dpms,
+            }),
+            _ => json!({
+                "available": false,
+                "reason": "Needs an X11 session.",
+                "canBlank": false,
+            }),
+        }
     };
 
-    let resolutions = json!(backend.list_resolutions());
+    let resolutions = if plat != "linux" {
+        json!({
+            "output": Value::Null,
+            "modes": [],
+            "reason": "Only implemented on Linux (X11) so far.",
+        })
+    } else {
+        json!(backend.list_resolutions())
+    };
 
     json!({
         "displays": displays,
@@ -1235,3 +1371,53 @@ impl HeadlessHelperState {
 // Keep unused imports clean across targets
 #[allow(dead_code)]
 fn _keep_c_types(_: c_uchar, _: c_uint) {}
+
+#[cfg(test)]
+mod darwin_caps_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn darwin_capabilities_match_ts_shape_requirements_privacy_and_resolutions() {
+        let backend = super::super::backend::SystemHostBackend;
+        let caps = build_capabilities_for_platform("darwin", true, &backend, (false, false)).await;
+        assert_eq!(caps["platform"], "darwin");
+        assert_eq!(caps["platformSupported"], true);
+        assert_eq!(caps["videoReady"], false);
+        assert_eq!(caps["videoAvailable"], false);
+        assert_eq!(caps["inputReady"], false);
+        assert_eq!(caps["inputAvailable"], false);
+        assert_eq!(
+            caps["privacy"],
+            json!({
+                "available": false,
+                "reason": "Only implemented on Linux (X11) so far.",
+                "canBlank": false,
+            })
+        );
+        assert_eq!(
+            caps["resolutions"],
+            json!({
+                "output": null,
+                "modes": [],
+                "reason": "Only implemented on Linux (X11) so far.",
+            })
+        );
+        let reqs = caps["requirements"].as_array().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0]["id"], "ffmpeg");
+        assert_eq!(reqs[0]["actions"][0]["command"], "brew install ffmpeg");
+        assert_eq!(reqs[1]["id"], "screen-recording");
+        assert_eq!(reqs[1]["ok"], false);
+        assert_eq!(reqs[1]["gates"], "video");
+        assert_eq!(reqs[2]["id"], "accessibility");
+        assert_eq!(reqs[2]["ok"], false);
+        assert_eq!(reqs[2]["gates"], "input");
+
+        // When TCC grants are present, inputReady becomes true and screen-recording is ok.
+        let granted = build_capabilities_for_platform("darwin", true, &backend, (true, true)).await;
+        assert_eq!(granted["inputReady"], true);
+        assert_eq!(granted["inputAvailable"], true);
+        assert_eq!(granted["requirements"][1]["ok"], true);
+        assert_eq!(granted["requirements"][2]["ok"], true);
+    }
+}
