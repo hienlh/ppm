@@ -3,7 +3,8 @@
 //! the registry or its own service configuration while running, never starts another program
 //! besides its own worker, and never logs off or shuts down the machine. It locks the console only
 //! when a viewer asks (`lock`), from one function: the owner's decision of 02/12 (security design
-//! D8), held by `the_lock_exception_is_one_call_in_one_function`.
+//! D8), held by `the_lock_exception_is_one_call_in_one_function` and
+//! `the_console_is_locked_only_when_a_viewer_sends_lock`.
 //!
 //! The scripts get the same treatment: registry writes only of `SoftwareSASGeneration`, only in the scripts that set or restore it
 //! set or restored, start-mode changes only in the installers and `set-start-mode.ps1`, and service recovery
@@ -77,31 +78,178 @@ fn runtime_code_never_touches_sessions_displays_registry_or_other_programs() {
     assert!(hits.is_empty(), "forbidden calls:\n{}", hits.join("\n"));
 }
 
+/// `text` with every comment, string literal and character literal blanked to spaces, byte for byte
+/// (line breaks kept), so that a search finds code only and offsets still point into `text`.
+/// Handles `//` and nested `/* */` comments, `"..."` with escapes, raw strings `r#"..."#` (and their
+/// `b` forms), and tells a character literal (`'a'`, `'\''`, `'\u{1F600}'`) from a lifetime (`'a`).
+fn code_only(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for c in &mut out[from..to.min(b.len())] {
+            if *c != b'\n' {
+                *c = b' ';
+            }
+        }
+    };
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        let next = b.get(i + 1).copied();
+        match b[i] {
+            b'/' if next == Some(b'/') => {
+                let end = text[i..].find('\n').map_or(b.len(), |n| i + n);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            b'/' if next == Some(b'*') => {
+                let (mut depth, mut j) = (1, i + 2);
+                while j < b.len() && depth > 0 {
+                    if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
+                        depth += 1;
+                        j += 2;
+                    } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                blank(&mut out, i, j);
+                i = j;
+            }
+            // A raw string: optional `b`, then `r`, any number of `#`, then `"`.
+            b'r' | b'b' if i == 0 || !ident(b[i - 1]) => {
+                let mut j = i + usize::from(b[i] == b'b');
+                if b.get(j) != Some(&b'r') {
+                    i += 1;
+                    continue;
+                }
+                j += 1;
+                let hashes = b[j..].iter().take_while(|&&c| c == b'#').count();
+                j += hashes;
+                if b.get(j) != Some(&b'"') {
+                    i += 1;
+                    continue;
+                }
+                let close = format!("\"{}", "#".repeat(hashes));
+                let end = text[j + 1..].find(&close).map_or(b.len(), |n| j + 1 + n + close.len());
+                blank(&mut out, i, end);
+                i = end;
+            }
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() {
+                    match b[j] {
+                        b'\\' => j += 2,
+                        b'"' => {
+                            j += 1;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                blank(&mut out, i, j);
+                i = j;
+            }
+            b'\'' if next == Some(b'\\') => {
+                // An escaped character literal: skip the escaped character, then up to the quote.
+                let end = text[i + 3..].find('\'').map_or(b.len(), |n| i + 3 + n + 1);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            b'\'' => {
+                // One character then a quote is a literal; anything else is a lifetime or label.
+                let width = text[i + 1..].chars().next().map_or(0, char::len_utf8);
+                if width > 0 && b.get(i + 1 + width) == Some(&b'\'') {
+                    blank(&mut out, i, i + 2 + width);
+                    i += 2 + width;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// Where `word` appears in `code` as a whole identifier path (not as part of a longer name).
+fn word_positions(code: &str, word: &str) -> Vec<usize> {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = code.as_bytes();
+    code.match_indices(word)
+        .map(|(i, _)| i)
+        .filter(|&i| (i == 0 || !ident(b[i - 1])) && b.get(i + word.len()).map_or(true, |&c| !ident(c)))
+        .collect()
+}
+
+/// Whether the identifier at `at` is the name in a definition (`fn <name>`).
+fn is_definition(code: &str, at: usize) -> bool {
+    let before = code[..at].trim_end();
+    code[..at].ends_with(' ') && before.ends_with("fn") && !before[..before.len() - 2].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The `{ ... }` block that starts at the first `{` after `from` in code-only `code`, found by
+/// counting braces (comments and literals are already blanked, so none of theirs count).
+fn block_after(code: &str, from: usize) -> Result<std::ops::Range<usize>, String> {
+    let open = code[from..].find('{').map(|n| from + n).ok_or("no block")?;
+    let mut depth = 0usize;
+    for (k, c) in code[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(open..open + k + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("an unclosed block".into())
+}
+
+/// The body of the one function named `name` in code-only `code`.
+fn fn_body(code: &str, name: &str) -> Result<std::ops::Range<usize>, String> {
+    let defs: Vec<usize> = word_positions(code, name).into_iter().filter(|&i| is_definition(code, i)).collect();
+    match defs.as_slice() {
+        [at] => block_after(code, *at),
+        _ => Err(format!("{} definitions of {name}", defs.len())),
+    }
+}
+
 /// `LockWorkStation` stays forbidden everywhere but `src/windows/desktop.rs`, where it is declared
-/// once and called exactly once, inside `pub fn lock_workstation` (the owner allowed the viewer's
-/// Lock button on 02/12; security design D8). The name appears nowhere else, not even in comments.
+/// once and called exactly once, inside `lock_workstation` (the owner allowed the viewer's Lock
+/// button on 02/12; security design D8). The name appears nowhere else, not even in comments.
 fn lock_exception_holds(file: &Path, text: &str) -> Result<(), String> {
-    const NAME: &str = "lockworkstation";
-    let lower = text.to_ascii_lowercase();
-    let mentions = lower.matches(NAME).count();
+    let mentions = text.to_ascii_lowercase().matches("lockworkstation").count();
     let is_desktop = file.ends_with("src/windows/desktop.rs") || file.ends_with("src\\windows\\desktop.rs");
     if !is_desktop {
         return if mentions == 0 { Ok(()) } else { Err(format!("{} mentions LockWorkStation (only desktop.rs may)", file.display())) };
     }
-    let declared = text.matches("fn LockWorkStation() -> i32;").count();
-    let calls = text.matches("LockWorkStation()").count() - declared;
-    if mentions != 2 || declared != 1 || calls != 1 {
-        return Err(format!("{}: LockWorkStation must be declared once and called once (mentions {mentions}, declared {declared}, called {calls})", file.display()));
+    let code = code_only(text);
+    let (declared, calls): (Vec<usize>, Vec<usize>) = word_positions(&code, "LockWorkStation").into_iter().partition(|&i| is_definition(&code, i));
+    let declaration_ok = declared.len() == 1 && code[declared[0]..].starts_with("LockWorkStation() -> i32;");
+    if mentions != 2 || !declaration_ok || calls.len() != 1 {
+        return Err(format!("{}: LockWorkStation must be declared once and called once, and named nowhere else (mentions {mentions}, declared {}, called {})", file.display(), declared.len(), calls.len()));
     }
-    // The one call sits inside `lock_workstation`, before the next function starts.
-    let start = text.find("pub fn lock_workstation(").ok_or_else(|| format!("{}: no lock_workstation", file.display()))?;
-    let body = &text[start..];
-    let end = body[1..].find("\nfn ").into_iter().chain(body[1..].find("\npub fn ")).chain(body[1..].find("\n#[")).min().map(|i| i + 1).unwrap_or(body.len());
-    let call_at = text.rfind("LockWorkStation()").unwrap();
-    if call_at < start || call_at >= start + end {
+    let body = fn_body(&code, "lock_workstation").map_err(|e| format!("{}: lock_workstation: {e}", file.display()))?;
+    if !body.contains(&calls[0]) {
         return Err(format!("{}: LockWorkStation is called outside lock_workstation", file.display()));
     }
     Ok(())
+}
+
+#[test]
+fn code_only_blanks_comments_and_literals_and_keeps_code() {
+    let src = "let a = \"x { // y\"; // z {\n/* a /* nested */ { */ let c = '{'; let d = '\\''; fn f<'a>(x: &'a str) {}\nlet r = r#\"raw \" { \"#; let e = b'}';";
+    let code = code_only(src);
+    assert_eq!(code.len(), src.len(), "offsets are kept");
+    assert_eq!(code.matches('{').count(), 1, "only the code's own brace is left: {code}");
+    assert_eq!(code.matches('}').count(), 1, "{code}");
+    assert!(code.contains("fn f<'a>(x: &'a str)"), "lifetimes are code: {code}");
+    assert_eq!(code.lines().count(), src.lines().count(), "line breaks are kept");
 }
 
 #[test]
@@ -114,6 +262,17 @@ fn the_lock_exception_is_one_call_in_one_function() {
     // Called from another function of desktop.rs: refused.
     let elsewhere = format!("{decl}pub fn lock_workstation() -> Result<(), String> {{\n    Ok(())\n}}\nfn sneaky() {{\n    unsafe {{ LockWorkStation() }};\n}}\n");
     assert!(lock_exception_holds(&desktop, &elsewhere).is_err(), "a call outside lock_workstation");
+    // Moved into a helper whose header a line-based search would not see as a new function: refused.
+    for header in ["unsafe fn raw_lock()", "pub(crate) fn raw_lock()", "const fn raw_lock()", "impl Locker { fn raw_lock()"] {
+        let close = if header.starts_with("impl") { "}\n}\n" } else { "}\n" };
+        let helper = format!("{decl}pub fn lock_workstation() -> Result<(), String> {{\n    if unsafe {{ raw_lock() }} != 0 {{ Ok(()) }} else {{ Err(String::new()) }}\n}}\n{header} -> i32 {{\n    unsafe {{ LockWorkStation() }}\n{close}");
+        assert!(lock_exception_holds(&desktop, &helper).is_err(), "{header}");
+    }
+    // A brace inside a string or a character literal does not end lock_workstation early or late.
+    let braces = format!("{decl}pub fn lock_workstation() -> Result<(), String> {{\n    let _ = (\"}}\", '}}');\n    if unsafe {{ LockWorkStation() }} != 0 {{ Ok(()) }} else {{ Err(String::new()) }}\n}}\n");
+    assert_eq!(lock_exception_holds(&desktop, &braces), Ok(()));
+    let early = format!("{decl}pub fn lock_workstation() -> Result<(), String> {{\n    let _ = \"{{\";\n    Ok(())\n}}\nfn sneaky() {{\n    unsafe {{ LockWorkStation() }};\n}}\n");
+    assert!(lock_exception_holds(&desktop, &early).is_err(), "an unmatched brace in a string");
     // Called twice: refused.
     let twice = good.replace("Err(String::new())", "{ unsafe { LockWorkStation() }; Err(String::new()) }");
     assert!(lock_exception_holds(&desktop, &twice).is_err(), "a second call");
@@ -121,6 +280,77 @@ fn the_lock_exception_is_one_call_in_one_function() {
     let other = crate_dir().join("src").join("windows").join("worker.rs");
     assert!(lock_exception_holds(&other, "// calls LockWorkStation\n").is_err(), "another file");
     assert_eq!(lock_exception_holds(&other, "fn nothing() {}\n"), Ok(()));
+}
+
+/// Where each name in the chain from the viewer's `lock` to the console may appear in code (security
+/// design D8: the console is locked only when a viewer asks): `ViewerMsg::Lock` → `lock_console()`
+/// → `WorkerCommand::Lock` → `lock_workstation()`. Each step happens in one place only, inside the
+/// step before it. Files are given as (path under `src`, code-only text).
+fn lock_chain_holds(files: &[(String, String)]) -> Result<(), String> {
+    // (name, the one file that may use it outside a definition, what the use must sit inside)
+    // The block right after a match arm's `=>`.
+    fn arm(code: &str, pattern: &str) -> Result<std::ops::Range<usize>, String> {
+        let at = code.find(pattern).ok_or(format!("no `{pattern}` arm"))?;
+        block_after(code, at + pattern.len())
+    }
+    let steps: [(&str, &str, &dyn Fn(&str) -> Result<std::ops::Range<usize>, String>); 3] = [
+        ("lock_console", "session_loop.rs", &|code| arm(code, "ViewerMsg::Lock {} =>")),
+        ("WorkerCommand::Lock", "windows/hub_screen.rs", &|code| fn_body(code, "lock_console")),
+        ("lock_workstation", "windows/worker.rs", &|code| arm(code, "WorkerCommand::Lock =>")),
+    ];
+    for (name, home, inside) in steps {
+        let mut uses = Vec::new();
+        for (path, code) in files {
+            for at in word_positions(code, name) {
+                if is_definition(code, at) {
+                    continue;
+                }
+                // The worker's own match arm names the command; that is where it is handled, not sent.
+                if name == "WorkerCommand::Lock" && path == "windows/worker.rs" && code[at..].starts_with("WorkerCommand::Lock =>") {
+                    continue;
+                }
+                uses.push((path.clone(), at));
+            }
+        }
+        let [(path, at)] = uses.as_slice() else {
+            return Err(format!("{name} is used {} times outside its definitions ({:?}); only once, in {home}", uses.len(), uses.iter().map(|(p, _)| p).collect::<Vec<_>>()));
+        };
+        if path != home {
+            return Err(format!("{name} is used in {path}, not {home}"));
+        }
+        let code = &files.iter().find(|(p, _)| p == home).unwrap().1;
+        let range = inside(code).map_err(|e| format!("{home}: {e}"))?;
+        if !range.contains(at) {
+            return Err(format!("{home}: {name} is used outside the step that leads to it"));
+        }
+    }
+    Ok(())
+}
+
+fn src_code() -> Vec<(String, String)> {
+    let root = crate_dir().join("src");
+    let mut files = Vec::new();
+    files_under(&root, &["rs"], &mut files);
+    files.iter().map(|f| (f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), code_only(&fs::read_to_string(f).unwrap()))).collect()
+}
+
+#[test]
+fn the_console_is_locked_only_when_a_viewer_sends_lock() {
+    let files = src_code();
+    assert_eq!(lock_chain_holds(&files), Ok(()), "the real crate");
+    let with = |path: &str, extra: &str| {
+        let mut f = files.clone();
+        f.iter_mut().find(|(p, _)| p == path).unwrap().1.push_str(extra);
+        f
+    };
+    // The worker locking on its own, say when a session ends: refused.
+    assert!(lock_chain_holds(&with("windows/worker.rs", "\nfn on_session_end() { let _ = super::desktop::lock_workstation(); }\n")).is_err());
+    // Any other file calling it: refused.
+    assert!(lock_chain_holds(&with("windows/service.rs", "\nfn expire() { let _ = crate::windows::desktop::lock_workstation(); }\n")).is_err());
+    // The command sent from somewhere other than lock_console: refused.
+    assert!(lock_chain_holds(&with("windows/hub_screen.rs", "\nfn idle(h: &Hub) { h.send(&WorkerCommand::Lock); }\n")).is_err());
+    // lock_console called outside the viewer's lock message: refused.
+    assert!(lock_chain_holds(&with("session_loop.rs", "\nfn on_timeout(s: &dyn Screen) { s.lock_console(); }\n")).is_err());
 }
 
 #[test]

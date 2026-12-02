@@ -28,7 +28,8 @@ pub const RESUME_WINDOW_MS: u64 = 60 * 1000;
 /// How long one confirmation lets the relay act on the surface it was given for.
 pub const CONFIRM_WINDOW_MS: u64 = 10 * 1000;
 /// Whether a passkey confirmation can open sensitive surfaces to a capped session. Off: a capped
-/// session (the tunnel door with the signed-in user's rights) stays at those rights.
+/// session (the tunnel door with the signed-in user's rights) stays at those rights. On or off, a
+/// capped session never sends Ctrl+Alt+Del or locks the console.
 pub const RELAY_CONFIRMATIONS: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,8 +165,9 @@ impl SessionPolicy {
         if self.needs_confirm(surface) && !confirmations {
             return Decision::Drop(Some(BlockedReason::NeedsDirect));
         }
-        // Ctrl+Alt+Del is a full-rights session's on every surface, the desktop included.
-        if is_sas && self.capped && !confirmations {
+        // Ctrl+Alt+Del is a full-rights session's on every surface, the desktop included, whatever
+        // confirmation a capped session holds (confirmations open surfaces, not this).
+        if is_sas && self.capped {
             return Decision::Drop(Some(BlockedReason::NeedsDirect));
         }
         if self.needs_confirm(surface) && self.covering(surface, instance, now_ms).is_none() {
@@ -383,7 +385,9 @@ mod tests {
         relay.control = true;
         for surface in [SurfaceKind::Login, SurfaceKind::Lock, SurfaceKind::Uac, SurfaceKind::Secure, SurfaceKind::Elevated] {
             for m in PRESSES {
-                assert_eq!(relay.decide_with(&msg(m), surface, 0, 0, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "{surface:?} {m}");
+                // Ctrl+Alt+Del is never a capped session's, confirmed or not.
+                let want = if m.contains("\"sas\"") { BlockedReason::NeedsDirect } else { BlockedReason::NeedsConfirm };
+                assert_eq!(relay.decide_with(&msg(m), surface, 0, 0, true), Decision::Drop(Some(want)), "{surface:?} {m}");
             }
             for m in RELEASES {
                 assert_eq!(relay.decide_with(&msg(m), surface, 0, 0, true), Decision::Pass, "letting go never waits for a fingerprint");
@@ -408,11 +412,33 @@ mod tests {
         relay.note_surface(SurfaceKind::None, 0);
         relay.note_surface(SurfaceKind::Lock, 5);
         assert_eq!(relay.decide_with(&msg(PRESSES[1]), SurfaceKind::Lock, 5, 2_000, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "leaving the surface ends it");
-        assert_eq!(relay.decide_with(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 5, 2_000, true), Decision::Drop(Some(BlockedReason::NeedsConfirm)));
+        assert_eq!(relay.decide_with(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 5, 2_000, true), Decision::Drop(Some(BlockedReason::NeedsDirect)), "Ctrl+Alt+Del never, confirmed or not");
         relay.grant_confirm(SurfaceKind::Elevated, 77, 60_000);
         assert_eq!(relay.approval(SurfaceKind::None, 0, 3_000), Some(Approval { kind: SurfaceKind::Elevated, instance: 77, confirmed: true }));
         relay.resumed();
         assert_eq!(relay.approval(SurfaceKind::None, 0, 3_000), Some(Approval { kind: SurfaceKind::None, instance: 0, confirmed: false }), "a resume drops the confirmation");
+    }
+
+    /// Ctrl+Alt+Del and Lock belong to full-rights sessions only (PROTOCOL), so turning
+    /// confirmations on later cannot open either to a capped session, on any surface and whatever
+    /// confirmation it holds. `lock_decision` takes no confirmation at all.
+    #[test]
+    fn a_capped_session_never_sends_ctrl_alt_del_or_locks_even_with_confirmations_on() {
+        let sas = msg(r#"{"t":"sas"}"#);
+        let mut tunnel = SessionPolicy::open(Path::Tunnel, "cred", None, 0);
+        assert!(tunnel.capped());
+        tunnel.control = true;
+        for (n, surface) in ALL_SURFACES.iter().enumerate() {
+            tunnel.grant_confirm(*surface, n as u64, u64::MAX);
+            for confirmations in [false, true] {
+                assert_eq!(tunnel.decide_with(&sas, *surface, n as u64, 0, confirmations), Decision::Drop(Some(BlockedReason::NeedsDirect)), "{surface:?}, confirmations {confirmations}");
+            }
+            assert_eq!(lock_decision(true, true, tunnel.capped(), *surface), Err(BlockedReason::NeedsDirect), "{surface:?}");
+        }
+        let mut full = SessionPolicy::open(Path::Tunnel, "cred", None, 0).with_full_rights();
+        full.control = true;
+        assert_eq!(full.decide_with(&sas, SurfaceKind::None, 0, 0, true), Decision::Pass, "a door given full rights may");
+        assert_eq!(lock_decision(true, true, full.capped(), SurfaceKind::None), Ok(()));
     }
 
     #[test]
