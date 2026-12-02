@@ -302,8 +302,6 @@ fn backup_live_file(live: &Path, backup: &Path) -> Result<bool, String> {
 }
 
 fn stage_executable(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
     let meta = fs::symlink_metadata(src)
         .map_err(|e| format!("payload {label} unavailable: {e}"))?;
     if !meta.is_file() {
@@ -313,14 +311,12 @@ fn stage_executable(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
         return Err(format!("payload {label} is empty"));
     }
     fs::copy(src, dst).map_err(|e| format!("failed to stage {label}: {e}"))?;
-    fs::set_permissions(dst, fs::Permissions::from_mode(0o755))
+    crate::platform::set_path_mode_unix_or_writable(dst, 0o755)
         .map_err(|e| format!("failed to stage {label} permissions: {e}"))?;
     Ok(())
 }
 
 fn copy_dir_staged(src: &Path, dst: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
     let meta = fs::symlink_metadata(src)
         .map_err(|e| format!("payload web directory unavailable: {e}"))?;
     if !meta.is_dir() {
@@ -347,13 +343,14 @@ fn copy_dir_staged(src: &Path, dst: &Path) -> Result<(), String> {
         } else if ft.is_file() {
             fs::copy(&child_src, &child_dst)
                 .map_err(|e| format!("failed to stage web file {}: {e}", child_src.display()))?;
-            let mode = (child_meta.permissions().mode() & 0o777) | 0o600;
-            fs::set_permissions(&child_dst, fs::Permissions::from_mode(mode)).map_err(|e| {
-                format!(
-                    "failed to stage web file permissions {}: {e}",
-                    child_dst.display()
-                )
-            })?;
+            crate::platform::stage_path_mode_with_min(&child_meta, &child_dst, 0o600).map_err(
+                |e| {
+                    format!(
+                        "failed to stage web file permissions {}: {e}",
+                        child_dst.display()
+                    )
+                },
+            )?;
         } else {
             return Err(format!(
                 "payload web entry has unsupported file type: {}",
@@ -361,8 +358,7 @@ fn copy_dir_staged(src: &Path, dst: &Path) -> Result<(), String> {
             ));
         }
     }
-    let dir_mode = (meta.permissions().mode() & 0o777) | 0o700;
-    fs::set_permissions(dst, fs::Permissions::from_mode(dir_mode))
+    crate::platform::stage_path_mode_with_min(&meta, dst, 0o700)
         .map_err(|e| format!("failed to stage web dir permissions {}: {e}", dst.display()))?;
     Ok(())
 }
@@ -723,22 +719,17 @@ async fn apply_binary_upgrade(home: &Path) -> Result<String, String> {
     Ok(new_version)
 }
 
-pub(crate) fn parse_supervisor_pid(data: &Value) -> Result<rustix::process::Pid, String> {
+pub(crate) fn parse_supervisor_pid(data: &Value) -> Result<crate::platform::ProcessId, String> {
     match data.get("supervisorPid") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Err("No supervisor PID".into()),
         Some(Value::String(s)) if s.is_empty() => Err("No supervisor PID".into()),
         Some(Value::Number(n)) if n.as_i64() == Some(0) || n.as_u64() == Some(0) => {
             Err("No supervisor PID".into())
         }
-        Some(Value::Number(n)) => {
-            let pid_i32 = n
-                .as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .filter(|&p| p > 0)
-                .ok_or_else(|| "Invalid supervisor PID".to_string())?;
-            rustix::process::Pid::from_raw(pid_i32)
-                .ok_or_else(|| "Invalid supervisor PID".to_string())
-        }
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .and_then(crate::platform::ProcessId::from_i64)
+            .ok_or_else(|| "Invalid supervisor PID".to_string()),
         _ => Err("Invalid supervisor PID".into()),
     }
 }
@@ -747,8 +738,20 @@ pub(crate) fn signal_supervisor_upgrade(home: &Path) -> Result<(), String> {
     let raw = fs::read_to_string(home.join("status.json")).map_err(|e| e.to_string())?;
     let data: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let pid = parse_supervisor_pid(&data)?;
-    rustix::process::test_kill_process(pid).map_err(|e| e.to_string())?;
-    rustix::process::kill_process(pid, rustix::process::Signal::USR1).map_err(|e| e.to_string())?;
+    if !crate::platform::pid_is_alive(pid) {
+        return Err("No such process".into());
+    }
+    #[cfg(unix)]
+    {
+        crate::platform::signal_usr1(pid).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows supervisor polls `.supervisor-cmd` every 1 s (matching TS `upgrade.service.ts`).
+        if !crate::network::supervisor_state::write_cmd(home, "upgrade") {
+            return Err("Supervisor is busy with another command".into());
+        }
+    }
     Ok(())
 }
 
@@ -826,10 +829,35 @@ mod tests {
             .contains("checksum mismatch"));
     }
 
+    fn set_test_mode(path: &Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = (path, mode);
+    }
+
+    fn assert_test_mode(path: &Path, expected: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                expected
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = (path, expected);
+    }
+
+    fn file_id(path: &Path) -> (u64, u64) {
+        crate::platform::file_identity_from_path(path).unwrap()
+    }
+
     #[test]
     fn atomic_swap_replaces_binary_web_and_optional_walk() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let live_bin = dir.path().join("ppm-server");
         let live_web = dir.path().join("web");
@@ -845,20 +873,10 @@ mod tests {
 
         swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
         assert_eq!(fs::read(&live_bin).unwrap(), b"new-bin");
-        assert_eq!(
-            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        assert_test_mode(&live_bin, 0o755);
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"new-web");
         assert_eq!(fs::read(dir.path().join("ppm-walk")).unwrap(), b"new-walk");
-        assert_eq!(
-            fs::metadata(dir.path().join("ppm-walk"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
+        assert_test_mode(&dir.path().join("ppm-walk"), 0o755);
         assert!(!dir.path().join("web.old").exists());
         assert!(!dir.path().join("ppm-server.old").exists());
         assert!(!dir.path().join("ppm-walk.old").exists());
@@ -866,8 +884,6 @@ mod tests {
 
     #[test]
     fn swap_rolls_back_on_injected_late_failures_preserving_bytes_permissions_and_retries() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let live_bin = dir.path().join("ppm-server");
         let live_walk = dir.path().join("ppm-walk");
@@ -875,26 +891,22 @@ mod tests {
         let live_assets = live_web.join("assets");
 
         fs::write(&live_bin, b"orig-bin-v1").unwrap();
-        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o750)).unwrap();
+        set_test_mode(&live_bin, 0o750);
         fs::write(&live_walk, b"orig-walk-v1").unwrap();
-        fs::set_permissions(&live_walk, fs::Permissions::from_mode(0o751)).unwrap();
+        set_test_mode(&live_walk, 0o751);
         fs::create_dir_all(&live_assets).unwrap();
         fs::write(live_web.join("index.html"), b"<html>orig-v1</html>").unwrap();
-        fs::set_permissions(
-            live_web.join("index.html"),
-            fs::Permissions::from_mode(0o640),
-        )
-        .unwrap();
+        set_test_mode(&live_web.join("index.html"), 0o640);
         fs::write(live_assets.join("app.js"), b"console.log(1)").unwrap();
-        fs::set_permissions(live_assets.join("app.js"), fs::Permissions::from_mode(0o644)).unwrap();
-        fs::set_permissions(&live_web, fs::Permissions::from_mode(0o750)).unwrap();
+        set_test_mode(&live_assets.join("app.js"), 0o644);
+        set_test_mode(&live_web, 0o750);
 
         let payload = dir.path().join("payload");
         fs::create_dir_all(payload.join("web/assets")).unwrap();
         fs::write(payload.join("ppm"), b"new-bin-v2").unwrap();
-        fs::set_permissions(payload.join("ppm"), fs::Permissions::from_mode(0o644)).unwrap();
+        set_test_mode(&payload.join("ppm"), 0o644);
         fs::write(payload.join("ppm-walk"), b"new-walk-v2").unwrap();
-        fs::set_permissions(payload.join("ppm-walk"), fs::Permissions::from_mode(0o600)).unwrap();
+        set_test_mode(&payload.join("ppm-walk"), 0o600);
         fs::write(payload.join("web/index.html"), b"<html>new-v2</html>").unwrap();
         fs::write(payload.join("web/assets/app.js"), b"console.log(2)").unwrap();
 
@@ -923,58 +935,29 @@ mod tests {
             );
 
             assert_eq!(fs::read(&live_bin).unwrap(), b"orig-bin-v1");
-            assert_eq!(
-                fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-                0o750
-            );
+            assert_test_mode(&live_bin, 0o750);
             assert_eq!(fs::read(&live_walk).unwrap(), b"orig-walk-v1");
-            assert_eq!(
-                fs::metadata(&live_walk).unwrap().permissions().mode() & 0o777,
-                0o751
-            );
-            assert_eq!(
-                fs::metadata(&live_web).unwrap().permissions().mode() & 0o777,
-                0o750
-            );
+            assert_test_mode(&live_walk, 0o751);
+            assert_test_mode(&live_web, 0o750);
             assert_eq!(
                 fs::read(live_web.join("index.html")).unwrap(),
                 b"<html>orig-v1</html>"
             );
-            assert_eq!(
-                fs::metadata(live_web.join("index.html"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o640
-            );
+            assert_test_mode(&live_web.join("index.html"), 0o640);
             assert_eq!(
                 fs::read(live_assets.join("app.js")).unwrap(),
                 b"console.log(1)"
             );
-            assert_eq!(
-                fs::metadata(live_assets.join("app.js"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o644
-            );
+            assert_test_mode(&live_assets.join("app.js"), 0o644);
             assert_no_leftovers();
         }
 
         // Retry with the exact same payload succeeds cleanly after rollbacks.
         swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
         assert_eq!(fs::read(&live_bin).unwrap(), b"new-bin-v2");
-        assert_eq!(
-            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        assert_test_mode(&live_bin, 0o755);
         assert_eq!(fs::read(&live_walk).unwrap(), b"new-walk-v2");
-        assert_eq!(
-            fs::metadata(&live_walk).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        assert_test_mode(&live_walk, 0o755);
         assert_eq!(
             fs::read(live_web.join("index.html")).unwrap(),
             b"<html>new-v2</html>"
@@ -988,21 +971,15 @@ mod tests {
 
     #[test]
     fn swap_rolls_back_cleanly_when_live_walk_was_initially_absent() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let live_bin = dir.path().join("ppm-server");
         let live_walk = dir.path().join("ppm-walk");
         let live_web = dir.path().join("web");
         fs::write(&live_bin, b"orig-bin").unwrap();
-        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o750)).unwrap();
+        set_test_mode(&live_bin, 0o750);
         fs::create_dir_all(&live_web).unwrap();
         fs::write(live_web.join("index.html"), b"orig-web").unwrap();
-        fs::set_permissions(
-            live_web.join("index.html"),
-            fs::Permissions::from_mode(0o640),
-        )
-        .unwrap();
+        set_test_mode(&live_web.join("index.html"), 0o640);
 
         let payload = dir.path().join("payload");
         fs::create_dir_all(payload.join("web")).unwrap();
@@ -1021,19 +998,9 @@ mod tests {
         assert!(err.contains("injected binary failure"));
         assert!(!live_walk.exists());
         assert_eq!(fs::read(&live_bin).unwrap(), b"orig-bin");
-        assert_eq!(
-            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-            0o750
-        );
+        assert_test_mode(&live_bin, 0o750);
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"orig-web");
-        assert_eq!(
-            fs::metadata(live_web.join("index.html"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o640
-        );
+        assert_test_mode(&live_web.join("index.html"), 0o640);
 
         swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
         assert_eq!(fs::read(&live_bin).unwrap(), b"new-bin");
@@ -1043,8 +1010,6 @@ mod tests {
 
     #[test]
     fn swap_preserves_live_executable_across_interruption_at_binary_boundary_and_retries() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
         let dir = tempfile::tempdir().unwrap();
         let live_bin = dir.path().join("ppm-server");
         let live_walk = dir.path().join("ppm-walk");
@@ -1052,19 +1017,15 @@ mod tests {
         let old_bin = PathBuf::from(format!("{}{OLD_SUFFIX}", live_bin.display()));
 
         fs::write(&live_bin, b"#!/bin/sh\necho orig-bin-v1\n").unwrap();
-        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o750)).unwrap();
-        let orig_bin_ino = fs::metadata(&live_bin).unwrap().ino();
+        set_test_mode(&live_bin, 0o750);
+        let orig_bin_id = file_id(&live_bin);
 
         fs::write(&live_walk, b"orig-walk-v1").unwrap();
-        fs::set_permissions(&live_walk, fs::Permissions::from_mode(0o751)).unwrap();
+        set_test_mode(&live_walk, 0o751);
 
         fs::create_dir_all(&live_web).unwrap();
         fs::write(live_web.join("index.html"), b"<html>orig-v1</html>").unwrap();
-        fs::set_permissions(
-            live_web.join("index.html"),
-            fs::Permissions::from_mode(0o640),
-        )
-        .unwrap();
+        set_test_mode(&live_web.join("index.html"), 0o640);
 
         let payload = dir.path().join("payload");
         fs::create_dir_all(payload.join("web")).unwrap();
@@ -1077,16 +1038,13 @@ mod tests {
         let crashed_before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = swap_binary_and_web_with(&payload, &live_bin, &live_web, |step| {
                 if step == "binary" {
-                    // Existing executable must remain live at its startup path and share inode with backup hardlink.
+                    // Existing executable must remain live at its startup path and share identity with backup hardlink.
                     assert!(live_bin.exists());
                     assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho orig-bin-v1\n");
-                    assert_eq!(fs::metadata(&live_bin).unwrap().ino(), orig_bin_ino);
-                    assert_eq!(
-                        fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-                        0o750
-                    );
+                    assert_eq!(file_id(&live_bin), orig_bin_id);
+                    assert_test_mode(&live_bin, 0o750);
                     assert!(old_bin.exists());
-                    assert_eq!(fs::metadata(&old_bin).unwrap().ino(), orig_bin_ino);
+                    assert_eq!(file_id(&old_bin), orig_bin_id);
                     panic!("simulated process death at binary boundary");
                 }
                 Ok(())
@@ -1096,11 +1054,8 @@ mod tests {
 
         // Even with zero in-process rollback, the live executable is intact at the supervisor path.
         assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho orig-bin-v1\n");
-        assert_eq!(fs::metadata(&live_bin).unwrap().ino(), orig_bin_ino);
-        assert_eq!(
-            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-            0o750
-        );
+        assert_eq!(file_id(&live_bin), orig_bin_id);
+        assert_test_mode(&live_bin, 0o750);
 
         // A stale leftover stage dir from a hard crash (SIGKILL) is also cleaned on retry.
         let stale_stage = dir.path().join(".ppm-upgrade-stage-deadbeef");
@@ -1110,15 +1065,9 @@ mod tests {
         // Retry after interruption completes cleanly and cleans all backups + stale stage dirs.
         swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
         assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v2\n");
-        assert_eq!(
-            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        assert_test_mode(&live_bin, 0o755);
         assert_eq!(fs::read(&live_walk).unwrap(), b"new-walk-v2");
-        assert_eq!(
-            fs::metadata(&live_walk).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        assert_test_mode(&live_walk, 0o755);
         assert_eq!(
             fs::read(live_web.join("index.html")).unwrap(),
             b"<html>new-v2</html>"
@@ -1139,16 +1088,13 @@ mod tests {
         fs::write(payload_v3.join("ppm-walk"), b"new-walk-v3").unwrap();
         fs::write(payload_v3.join("web/index.html"), b"<html>new-v3</html>").unwrap();
 
-        let v2_ino = fs::metadata(&live_bin).unwrap().ino();
+        let v2_id = file_id(&live_bin);
         let crashed_after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = swap_binary_and_web_with(&payload_v3, &live_bin, &live_web, |step| {
                 if step == "commit" {
                     assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v3\n");
-                    assert_eq!(
-                        fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-                        0o755
-                    );
-                    assert_eq!(fs::metadata(&old_bin).unwrap().ino(), v2_ino);
+                    assert_test_mode(&live_bin, 0o755);
+                    assert_eq!(file_id(&old_bin), v2_id);
                     panic!("simulated process death after atomic rename");
                 }
                 Ok(())
@@ -1156,27 +1102,22 @@ mod tests {
         }));
         assert!(crashed_after.is_err());
         assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v3\n");
-        assert_eq!(
-            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        assert_test_mode(&live_bin, 0o755);
         swap_binary_and_web(&payload_v3, &live_bin, &live_web).unwrap();
         assert!(!old_bin.exists());
     }
 
     #[test]
     fn swap_rejects_invalid_payload_before_touching_live_files() {
-        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-
         let dir = tempfile::tempdir().unwrap();
         let live_bin = dir.path().join("ppm-server");
         let live_web = dir.path().join("web");
         fs::write(&live_bin, b"orig-bin").unwrap();
-        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o750)).unwrap();
-        let orig_bin_ino = fs::metadata(&live_bin).unwrap().ino();
+        set_test_mode(&live_bin, 0o750);
+        let orig_bin_id = file_id(&live_bin);
         fs::create_dir_all(&live_web).unwrap();
         fs::write(live_web.join("index.html"), b"orig-web").unwrap();
-        let orig_web_ino = fs::metadata(&live_web).unwrap().ino();
+        let orig_web_id = file_id(&live_web);
 
         // 1. ppm-walk is a directory instead of regular file.
         let bad_walk_dir = dir.path().join("p-walk-dir");
@@ -1189,24 +1130,30 @@ mod tests {
             .contains("ppm-walk must be a regular file"));
 
         // 2. ppm-walk is a symlink.
-        let bad_walk_link = dir.path().join("p-walk-link");
-        fs::create_dir_all(bad_walk_link.join("web")).unwrap();
-        fs::write(bad_walk_link.join("web/index.html"), b"<html>ok</html>").unwrap();
-        fs::write(bad_walk_link.join("ppm"), b"new-bin").unwrap();
-        symlink(&live_bin, bad_walk_link.join("ppm-walk")).unwrap();
-        assert!(swap_binary_and_web(&bad_walk_link, &live_bin, &live_web)
-            .unwrap_err()
-            .contains("ppm-walk must be a regular file"));
+        #[cfg(unix)]
+        {
+            let bad_walk_link = dir.path().join("p-walk-link");
+            fs::create_dir_all(bad_walk_link.join("web")).unwrap();
+            fs::write(bad_walk_link.join("web/index.html"), b"<html>ok</html>").unwrap();
+            fs::write(bad_walk_link.join("ppm"), b"new-bin").unwrap();
+            std::os::unix::fs::symlink(&live_bin, bad_walk_link.join("ppm-walk")).unwrap();
+            assert!(swap_binary_and_web(&bad_walk_link, &live_bin, &live_web)
+                .unwrap_err()
+                .contains("ppm-walk must be a regular file"));
+        }
 
         // 3. web contains a symlink.
-        let bad_web_link = dir.path().join("p-web-link");
-        fs::create_dir_all(bad_web_link.join("web")).unwrap();
-        fs::write(bad_web_link.join("web/index.html"), b"<html>ok</html>").unwrap();
-        fs::write(bad_web_link.join("ppm"), b"new-bin").unwrap();
-        symlink(&live_bin, bad_web_link.join("web/leak")).unwrap();
-        assert!(swap_binary_and_web(&bad_web_link, &live_bin, &live_web)
-            .unwrap_err()
-            .contains("must not contain symlinks"));
+        #[cfg(unix)]
+        {
+            let bad_web_link = dir.path().join("p-web-link");
+            fs::create_dir_all(bad_web_link.join("web")).unwrap();
+            fs::write(bad_web_link.join("web/index.html"), b"<html>ok</html>").unwrap();
+            fs::write(bad_web_link.join("ppm"), b"new-bin").unwrap();
+            std::os::unix::fs::symlink(&live_bin, bad_web_link.join("web/leak")).unwrap();
+            assert!(swap_binary_and_web(&bad_web_link, &live_bin, &live_web)
+                .unwrap_err()
+                .contains("must not contain symlinks"));
+        }
 
         // 4. empty binary.
         let bad_empty = dir.path().join("p-empty-bin");
@@ -1243,22 +1190,22 @@ mod tests {
             .contains("web/index.html is empty"));
 
         // 8. web/index.html is a symlink.
-        let bad_index_link = dir.path().join("p-index-link");
-        fs::create_dir_all(bad_index_link.join("web")).unwrap();
-        fs::write(bad_index_link.join("ppm"), b"new-bin").unwrap();
-        symlink(&live_bin, bad_index_link.join("web/index.html")).unwrap();
-        assert!(swap_binary_and_web(&bad_index_link, &live_bin, &live_web)
-            .unwrap_err()
-            .contains("must not contain symlinks"));
+        #[cfg(unix)]
+        {
+            let bad_index_link = dir.path().join("p-index-link");
+            fs::create_dir_all(bad_index_link.join("web")).unwrap();
+            fs::write(bad_index_link.join("ppm"), b"new-bin").unwrap();
+            std::os::unix::fs::symlink(&live_bin, bad_index_link.join("web/index.html")).unwrap();
+            assert!(swap_binary_and_web(&bad_index_link, &live_bin, &live_web)
+                .unwrap_err()
+                .contains("must not contain symlinks"));
+        }
 
         assert_eq!(fs::read(&live_bin).unwrap(), b"orig-bin");
-        assert_eq!(fs::metadata(&live_bin).unwrap().ino(), orig_bin_ino);
-        assert_eq!(
-            fs::metadata(&live_bin).unwrap().permissions().mode() & 0o777,
-            0o750
-        );
+        assert_eq!(file_id(&live_bin), orig_bin_id);
+        assert_test_mode(&live_bin, 0o750);
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"orig-web");
-        assert_eq!(fs::metadata(&live_web).unwrap().ino(), orig_web_ino);
+        assert_eq!(file_id(&live_web), orig_web_id);
     }
 
     #[test]
