@@ -82,10 +82,12 @@ export interface ConsoleHostSessionBarProps {
   onApproveAction?: () => void;
   /** Set when this session can only watch the surface in front: Control is dimmed and this says why. */
   controlHint?: string | null;
+  /** A tap on the dimmed Control: shows where it can be done instead. */
+  onControlBlocked?: () => void;
 }
 
 export function ConsoleHostSessionBar({
-  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction, controlHint,
+  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction, controlHint, onControlBlocked,
 }: ConsoleHostSessionBarProps) {
   const [showBlocked, setShowBlocked] = useState<ConsoleBlocked | null>(null);
   useEffect(() => {
@@ -121,10 +123,12 @@ export function ConsoleHostSessionBar({
         </span>
         <Button
           variant={controlEnabled ? "default" : "secondary"}
-          className={TEXT_BUTTON}
-          onClick={() => onSetControl(!controlEnabled)}
+          className={cn(TEXT_BUTTON, controlHint && "opacity-50")}
+          // Dimmed rather than disabled: a tap still answers, with where it can be done instead.
+          onClick={() => (controlHint ? onControlBlocked?.() : onSetControl(!controlEnabled))}
           aria-pressed={controlEnabled}
-          disabled={!!controlHint}
+          aria-disabled={controlHint ? true : undefined}
+          data-dimmed={controlHint ? "true" : undefined}
           aria-describedby={controlHint ? "console-host-control-hint" : undefined}
           data-testid="console-host-control-toggle"
         >
@@ -134,7 +138,11 @@ export function ConsoleHostSessionBar({
         {controlHint && (
           <span
             id="console-host-control-hint"
-            className="inline-flex h-7 items-center rounded-full bg-black/70 px-2.5 text-[11.5px] text-white max-md:h-[26px] max-md:px-[5px]"
+            className={cn(
+              "inline-flex items-center bg-black/70 text-[11.5px] text-white",
+              // On a phone the file buttons sit at the right of this row: wrap rather than run under them.
+              compact ? "max-w-[11.5rem] rounded-lg px-[5px] py-1 leading-tight" : "h-7 rounded-full px-2.5",
+            )}
             data-testid="console-host-control-hint"
           >
             {controlHint}

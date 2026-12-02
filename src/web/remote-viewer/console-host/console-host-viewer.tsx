@@ -16,6 +16,7 @@ import { localStoragePinStore, type ServicePinStore } from "../transport/service
 import { useConsoleHostConnection } from "./use-console-host-connection";
 import { consoleStatsExtra } from "./console-host-stats";
 import { ConsoleHostRelayCode } from "./console-host-relay-code";
+import { ConsoleHostEscape, escapeReasonFor, type ConsoleHostEscapeRoutes, type EscapeReason } from "./console-host-escape";
 import { KeyRound } from "@/lib/icons";
 import { ConsoleHostGate } from "./console-host-gate";
 import { ConsoleHostSessionBar, cappedControlHint, isCappedSession } from "./console-host-session-bar";
@@ -45,6 +46,9 @@ export interface ConsoleHostViewerProps {
   files?: ConsoleHostFileHandlers;
   /** Extra controls over the picture. */
   overlays?: ReactNode;
+  /** Where a capped session can send someone for what it may not do (PPM's status of the
+   *  console host). Absent: only getting Tailscale is offered. */
+  escapeRoutes?: ConsoleHostEscapeRoutes;
 }
 
 const PHONE_QUERY = "(max-width: 767px)";
@@ -62,7 +66,7 @@ function usePhoneWidth(): boolean {
 }
 
 export function ConsoleHostViewer({
-  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays,
+  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes,
 }: ConsoleHostViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -79,8 +83,21 @@ export function ConsoleHostViewer({
 
   // Remember a chosen rung where the caller keeps one; the console host itself starts each
   // session on its own default, so the choice is re-sent when the session opens.
+  // A refusal of what only the machine's full rights can do opens a panel with the way there.
+  // The service names the surface, not the action, so the last Ctrl+Alt+Del or privacy request
+  // (within a few seconds) says which one it was.
+  const [escape, setEscape] = useState<EscapeReason | null>(null);
+  const lastAction = useRef<{ kind: "sas" | "privacy"; at: number } | null>(null);
+  const blocked = ch.lastBlocked;
+  useEffect(() => {
+    if (!blocked || blocked.reason !== "needs-direct") return;
+    const recent = lastAction.current && blocked.at - lastAction.current.at < 3_000 ? lastAction.current.kind : null;
+    setEscape({ kind: escapeReasonFor(blocked.surface, recent), at: blocked.at });
+  }, [blocked]);
+
   const conn: RemoteViewerConnection = {
     ...connection,
+    setPrivacyOn: (on) => { if (on) lastAction.current = { kind: "privacy", at: Date.now() }; connection.setPrivacyOn(on); },
     setQuality: (choice) => { settings.setQualityChoice?.(choice); connection.setQuality(choice); },
     setCustomQuality: (percent, fps) => { settings.setCustomQuality?.(percent, fps); connection.setCustomQuality(percent, fps); },
   };
@@ -96,6 +113,8 @@ export function ConsoleHostViewer({
     privacyReason: caps && !caps.privacy ? "The black screen is not available on this machine."
       : capped ? "Privacy mode needs the machine's full rights. Open Remote Desktop over Tailscale." : null,
     privacyCanBlank: caps?.privacy ?? false,
+    // The machine can do it, this session may not: a tap says where it can be done.
+    onPrivacyUnavailable: caps?.privacy && capped ? () => setEscape({ kind: "privacy", at: Date.now() }) : undefined,
     cursorToggle: (caps as { cursor?: boolean } | undefined)?.cursor === true,
     clipboardFix: null,
     statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
@@ -128,7 +147,7 @@ export function ConsoleHostViewer({
   const confirmOffered = (caps as { confirm?: boolean } | undefined)?.confirm === true;
   const actionConfirmOffered = confirmOffered
     && needsActionConfirm(path, ch.surface) && !confirmOpen && !ch.confirm.needed;
-  const sas = caps?.sas ? ch.sas : undefined;
+  const sas = caps?.sas ? () => { lastAction.current = { kind: "sas", at: Date.now() }; ch.sas(); } : undefined;
   const bar = (
     <ConsoleHostSessionBar
       path={path}
@@ -136,13 +155,15 @@ export function ConsoleHostViewer({
       controlEnabled={ch.controlEnabled}
       onSetControl={ch.setControlEnabled}
       onSas={sas}
-      blocked={ch.lastBlocked}
+      // needs-direct gets the panel with a way out instead of the short notice.
+      blocked={blocked && blocked.reason !== "needs-direct" ? blocked : null}
       needsConfirm={guard.needsConfirm}
       onConfirm={guard.confirm}
       obscured={guard.obscured}
       compact={mobile}
       onApproveAction={actionConfirmOffered ? () => ch.requestConfirm("click") : undefined}
       controlHint={cappedControlHint(capped, ch.surface)}
+      onControlBlocked={() => setEscape({ kind: escapeReasonFor(ch.surface), at: Date.now() })}
     />
   );
 
@@ -161,6 +182,7 @@ export function ConsoleHostViewer({
       )}
       {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
       <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
+      {escape && <ConsoleHostEscape reason={escape} path={path} routes={escapeRoutes} onClose={() => setEscape(null)} compact={mobile} />}
       {overlays}
     </>
   );

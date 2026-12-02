@@ -113,6 +113,8 @@ export interface RemoteDesktopToolbarProps {
   onToggleStats: () => void;
   /** The host's own items, after the screenshot and recording ones. */
   menuActions?: RemoteViewerMenuAction[];
+  /** See `RemoteViewerHost.onPrivacyUnavailable`. */
+  onPrivacyUnavailable?: () => void;
 }
 
 const BUTTON = "flex size-7 shrink-0 items-center justify-center rounded bg-black/40 text-white/70 "
@@ -129,7 +131,7 @@ export function RemoteDesktopToolbar({
   privacyOn, privacyReason, privacyCanBlank, onSetPrivacyOn,
   recording, recordingElapsedSec, recordingSupported, onToggleRecording, onScreenshot,
   clipboardEnabled, onSetClipboardEnabled,
-  statsVisible, onToggleStats, menuActions,
+  statsVisible, onToggleStats, menuActions, onPrivacyUnavailable,
 }: RemoteDesktopToolbarProps) {
   // The server treats "no displayId" as the primary, so the radio group has to resolve the same
   // way or the menu shows nothing selected on a session that never picked explicitly.
@@ -348,8 +350,10 @@ export function RemoteDesktopToolbar({
               the host away from whoever is sitting at it. */}
           <DropdownMenuCheckboxItem
             checked={privacyOn}
-            disabled={privacyReason !== null && !privacyOn}
-            onCheckedChange={onSetPrivacyOn}
+            disabled={privacyReason !== null && !privacyOn && !onPrivacyUnavailable}
+            aria-disabled={privacyReason !== null && !privacyOn ? true : undefined}
+            className={cn(privacyReason !== null && !privacyOn && onPrivacyUnavailable && "opacity-50")}
+            onCheckedChange={(on) => (privacyReason !== null && !privacyOn && onPrivacyUnavailable ? onPrivacyUnavailable() : onSetPrivacyOn(on))}
             data-testid="remote-desktop-privacy-toggle"
           >
             <span className="flex min-w-0 flex-col">
