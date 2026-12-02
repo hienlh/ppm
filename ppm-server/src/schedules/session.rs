@@ -185,7 +185,19 @@ pub fn resolve_target(db: &Connection, session: &str) -> Result<Target, String> 
         return Err("The chat runs on a provider schedules cannot reach.".into());
     }
     let codex: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)", [&id], |r| r.get(0)).map_err(|e| e.to_string())?;
-    Ok(Target { session_id: id, project_name: project, project_path: path, provider: if codex { "codex" } else { "claude" }.into() })
+    let current_id: String = if codex {
+        db.query_row(
+            "SELECT thread_id FROM codex_sessions WHERE id=? AND thread_id IS NOT NULL AND thread_id <> ''",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| id.clone())
+    } else {
+        id
+    };
+    Ok(Target { session_id: current_id, project_name: project, project_path: path, provider: if codex { "codex" } else { "claude" }.into() })
 }
 
 fn count_for(db: &Connection, session: &str) -> rusqlite::Result<i64> {

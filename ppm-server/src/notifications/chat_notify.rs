@@ -713,6 +713,11 @@ async fn run_approval_shown_inner(
     .await
 }
 
+fn done_suppressed(session_id: &str) -> bool {
+    crate::assistant::telegram::bridge::suppresses_notification(session_id, "done")
+        || crate::assistant::startup::suppresses_done_notification(session_id)
+}
+
 /// Called when a chat turn finishes (`done` or cancel), synchronously reserving an unread-order
 /// ticket before the terminal event reaches clients, then marking it unread and broadcasting `done`.
 #[allow(clippy::too_many_arguments)]
@@ -727,6 +732,9 @@ pub fn on_chat_done(
     notify_on_done: bool,
 ) {
     let ticket = s.unread_order.reserve();
+    // Evaluate suppressors synchronously before `Lifecycle::TurnEnded` clears active wake/mirror state
+    // (matching TS `ws/chat.ts:2212`).
+    let suppressed = done_suppressed(&session_id);
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -740,6 +748,7 @@ pub fn on_chat_done(
             turn_stop,
             is_extension,
             notify_on_done,
+            suppressed,
             ticket,
         )
         .await;
@@ -756,6 +765,7 @@ async fn run_chat_done(
     turn_stop: Option<Value>,
     is_extension: bool,
     notify_on_done: bool,
+    suppressed: bool,
     ticket: UnreadTicket,
 ) -> Outcome {
     run_chat_done_inner(
@@ -767,6 +777,7 @@ async fn run_chat_done(
         turn_stop,
         is_extension,
         notify_on_done,
+        suppressed,
         ticket,
         #[cfg(test)]
         ProducerTestBarriers::default(),
@@ -784,6 +795,7 @@ async fn run_chat_done_inner(
     turn_stop: Option<Value>,
     is_extension: bool,
     notify_on_done: bool,
+    suppressed: bool,
     ticket: UnreadTicket,
     #[cfg(test)] mut barriers: ProducerTestBarriers,
 ) -> Outcome {
@@ -836,7 +848,7 @@ async fn run_chat_done_inner(
     if is_extension && !notify_on_done {
         return Outcome::Off;
     }
-    if crate::assistant::telegram::bridge::suppresses_notification(&session_id, "done") {
+    if suppressed || done_suppressed(&session_id) {
         return Outcome::Off;
     }
     let payload = done_payload(
@@ -1097,6 +1109,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
                 ticket,
                 ProducerTestBarriers {
                     before_increment: Some((entered_tx, release_rx)),
@@ -1159,6 +1172,7 @@ mod tests {
                 "claude".into(),
                 Some("Delayed done".into()),
                 None,
+                false,
                 false,
                 false,
                 ticket,
@@ -1309,6 +1323,7 @@ mod tests {
             None,
             false,
             false,
+            false,
             done_ticket,
             ProducerTestBarriers::default(),
         )
@@ -1411,6 +1426,7 @@ mod tests {
                         None,
                         false,
                         false,
+                        false,
                         ticket,
                         barriers,
                     )
@@ -1462,5 +1478,34 @@ mod tests {
             assert_eq!(rows[0]["read"], json!(true));
             assert_eq!(rows.iter().filter(|r| r["read"] != json!(true)).count(), 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn suppressed_done_keeps_unread_but_holds_back_notification_broadcast() {
+        let (_dir, server) = setup_ordered_server(0, "sess-suppressed");
+        let mut rx = server.events.subscribe();
+        let ticket = server.unread_order.reserve();
+        let out = run_chat_done_inner(
+            server.clone(),
+            "__assistant__".into(),
+            "sess-suppressed".into(),
+            "claude".into(),
+            Some("Watch report".into()),
+            None,
+            false,
+            false,
+            true,
+            ticket,
+            ProducerTestBarriers::default(),
+        )
+        .await;
+        assert_eq!(out, Outcome::Off);
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        assert_eq!(unread_count(&db, "sess-suppressed"), 1);
+        let ev: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["type"], "session:unread_changed");
+        assert_eq!(ev["sessionId"], "sess-suppressed");
+        let feed = crate::notifications::feed::list(&db, Some(20.0), None).unwrap();
+        assert_eq!(feed["rows"].as_array().unwrap().len(), 0);
     }
 }

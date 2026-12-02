@@ -111,7 +111,28 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
         titles
             .entry(id.to_owned())
             .or_insert_with(|| {
-                db.query_row("SELECT title FROM session_titles WHERE session_id=?", [id], |r| r.get(0)).optional().ok().flatten()
+                let direct: Option<String> = db
+                    .query_row("SELECT title FROM session_titles WHERE session_id=?", [id], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten();
+                if direct.is_some() {
+                    return direct;
+                }
+                for alias in chat_ids(db, id).unwrap_or_default() {
+                    if alias == id {
+                        continue;
+                    }
+                    if let Some(found) = db
+                        .query_row("SELECT title FROM session_titles WHERE session_id=?", [&alias], |r| r.get(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                    {
+                        return Some(found);
+                    }
+                }
+                None
             })
             .clone()
     };

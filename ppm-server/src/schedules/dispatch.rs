@@ -112,6 +112,9 @@ impl Dispatcher {
     }
     /// The provider renamed the chat: everything kept under the old id follows it.
     pub fn rename(&self, old: &str, new: &str) {
+        if old == new || old.is_empty() || new.is_empty() {
+            return;
+        }
         let mut d = self.0.lock().unwrap();
         if let Some(ids) = d.waiting.remove(old) {
             d.waiting.entry(new.to_owned()).or_default().extend(ids);
@@ -122,9 +125,27 @@ impl Dispatcher {
         if d.held.remove(old) {
             d.held.insert(new.to_owned());
         }
-        if let Some(f) = d.flights.remove(old) {
+        if let Some(mut f) = d.flights.remove(old) {
+            f.chat.session_id = new.to_owned();
             d.flights.insert(new.to_owned(), f);
         }
+        if d.watchers.remove(old) {
+            d.watchers.insert(new.to_owned());
+        }
+    }
+}
+
+/// Follows a chat a provider renamed (`session-schedule-lifecycle.ts::followRenamedChats` +
+/// `session-schedule-dispatcher.ts::onMigrated`): moves in-memory delivery state and retargets
+/// stored session schedules to the chat's new id.
+pub async fn on_migrated(s: &Server, old: &str, new: &str) {
+    if old == new || old.is_empty() || new.is_empty() {
+        return;
+    }
+    s.schedules.dispatch().rename(old, new);
+    let (old_id, new_id) = (old.to_owned(), new.to_owned());
+    if q(s, move |db| session::retarget(db, &old_id, &new_id)).await.unwrap_or(0) > 0 {
+        announce(s);
     }
 }
 
@@ -153,7 +174,15 @@ fn announce(s: &Server) {
 
 fn canonical(db: &Connection, id: &str) -> String {
     use rusqlite::OptionalExtension;
-    db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?", [id], |r| r.get(0)).optional().ok().flatten().unwrap_or_else(|| id.to_owned())
+    db.query_row(
+        "SELECT thread_id FROM codex_sessions WHERE id=? AND thread_id IS NOT NULL AND thread_id <> ''",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| id.to_owned())
 }
 
 /// The target as delivery may use it. A Claude chat whose conversation is gone from disk is refused:
@@ -321,7 +350,7 @@ fn ensure_watcher(s: &Server, session: &str, chat: &DeliveryChat) {
     if !d.0.lock().unwrap().watchers.insert(session.to_owned()) {
         return;
     }
-    let (s, session, mut events) = (s.clone(), session.to_owned(), chat.events());
+    let (s, mut session, mut events) = (s.clone(), session.to_owned(), chat.events());
     tokio::spawn(async move {
         let mut turn = End::default();
         let mut saw_done = false;
@@ -332,6 +361,14 @@ fn ensure_watcher(s: &Server, session: &str, chat: &DeliveryChat) {
                 Err(_) => break,
             };
             match event["type"].as_str() {
+                Some("session_migrated") => {
+                    if let (Some(old), Some(new)) = (event["oldSessionId"].as_str(), event["newSessionId"].as_str()) {
+                        if old == session && !new.is_empty() && new != old {
+                            on_migrated(&s, old, new).await;
+                            session = new.to_owned();
+                        }
+                    }
+                }
                 Some("turn_started") => on_turn_started(&s, &session, event["clientMessageId"].as_str()).await,
                 Some("text") | Some("tool_use") => {
                     let shows = event["type"] == "tool_use" || event["content"].as_str().is_some_and(|c| !c.trim().is_empty());
@@ -467,7 +504,9 @@ fn watch(s: &Server, session: &str, after: Duration) {
 }
 
 /// A flight checked against the chat's live state, so nothing PPM failed to hear holds the chat forever.
-async fn look(s: &Server, session: &str) {
+async fn look(s: &Server, asked: &str) {
+    let session = q(s, { let a = asked.to_owned(); move |db| Ok(canonical(db, &a)) }).await.unwrap_or_else(|| asked.to_owned());
+    let session = session.as_str();
     let (phase, project) = {
         let mut g = s.schedules.dispatch().0.lock().unwrap();
         let Some(f) = g.flights.get_mut(session) else { return };
@@ -725,6 +764,7 @@ async fn failed(s: &Server, session: &str, schedule: Value, chat: Chat, reason: 
             let (server, key) = (s.clone(), session.to_owned());
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
+                let key = q(&server, { let k = key.clone(); move |db| Ok(canonical(db, &k)) }).await.unwrap_or(key);
                 if let Some(b) = server.schedules.dispatch().0.lock().unwrap().backoff.get_mut(&key) {
                     b.timer = None;
                     b.until_ms = None;
@@ -839,5 +879,102 @@ pub async fn hand_over_pending(s: &Server) {
     let pending = q(s, |db| store::query(db, "SELECT * FROM schedules WHERE kind='session' AND enabled=1 AND paused_reason IS NULL AND pending_since IS NOT NULL ORDER BY pending_since, id", [])).await.unwrap_or_default();
     for p in pending {
         due(s, p["id"].as_i64().unwrap_or(0)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rename_moves_waiting_held_backoff_flights_and_watchers_to_new_id() {
+        let d = Dispatcher::default();
+        let dummy = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await }).abort_handle();
+        {
+            let mut g = d.0.lock().unwrap();
+            g.waiting.entry("orig-1".into()).or_default().insert(42);
+            g.held.insert("orig-1".into());
+            g.backoff.insert(
+                "orig-1".into(),
+                Backoff { failures: 2, until_ms: Some(9_999), timer: Some(dummy.clone()) },
+            );
+            g.flights.insert(
+                "orig-1".into(),
+                Flight {
+                    schedule: json!({"id": 42}),
+                    chat: Chat { session_id: "orig-1".into(), project: "demo".into(), provider: "codex".into() },
+                    client: "schedule-1".into(),
+                    phase: Phase::Started,
+                    run_id: Some(7),
+                    opened: true,
+                    worked: false,
+                    early_end: None,
+                    check: None,
+                    idle_checks: 0,
+                },
+            );
+            g.watchers.insert("orig-1".into());
+        }
+
+        d.rename("orig-1", "thread-1");
+        assert_eq!(d.retry_at("orig-1"), None);
+        assert_eq!(d.retry_at("thread-1"), Some(9_999));
+        assert!(!d.held_sessions().contains("orig-1"));
+        assert!(d.held_sessions().contains("thread-1"));
+        {
+            let g = d.0.lock().unwrap();
+            assert!(!g.waiting.contains_key("orig-1"));
+            assert!(g.waiting.get("thread-1").is_some_and(|ids| ids.contains(&42)));
+            assert!(!g.flights.contains_key("orig-1"));
+            assert_eq!(g.flights.get("thread-1").unwrap().chat.session_id, "thread-1");
+            assert!(!g.watchers.contains("orig-1"));
+            assert!(g.watchers.contains("thread-1"));
+        }
+        dummy.abort();
+    }
+
+    #[tokio::test]
+    async fn on_migrated_retargets_session_schedules_moves_dispatcher_state_and_canonicalizes_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let proj = dir.path().to_string_lossy().into_owned();
+        let orig = "00000000-0000-4000-8000-000000001111";
+        let thread = "00000000-0000-4000-8000-000000002222";
+        {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj]).unwrap();
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Codex chat','2026-12-02T00:00:00.000Z')",
+                [orig],
+            )
+            .unwrap();
+            db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES(?1,?2)", rusqlite::params![orig, thread])
+                .unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled)
+                 VALUES('Follow rename','0 0 1 1 *','codex',?1,'ping','session',?2,1)",
+                rusqlite::params![proj, orig],
+            )
+            .unwrap();
+        }
+
+        server.schedules.dispatch().0.lock().unwrap().held.insert(orig.into());
+        let mut rx = server.events.subscribe();
+        on_migrated(&server, orig, thread).await;
+
+        assert!(!server.schedules.dispatch().held_sessions().contains(orig));
+        assert!(server.schedules.dispatch().held_sessions().contains(thread));
+        let ev: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["type"], "schedules:changed");
+
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let target: String = db
+            .query_row("SELECT target_session_id FROM schedules WHERE name='Follow rename'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(target, thread);
+        assert_eq!(canonical(&db, orig), thread);
+        assert_eq!(canonical(&db, thread), thread);
+        assert_eq!(session::resolve_target(&db, orig).unwrap().session_id, thread);
+        assert_eq!(session::resolve_target(&db, thread).unwrap().session_id, thread);
     }
 }

@@ -11,9 +11,10 @@ use super::{
         AUDIO_SAMPLE_RATE, MAX_CLIPBOARD_CHARS,
     },
     quality::{
-        build_capture_args, clamp_custom_fps, clamp_custom_quality_percent, custom_bitrate_arg,
-        explain_capture_failure, ratio_bitrate_arg, AdaptiveState, CaptureInput, CaptureRect,
-        CustomQuality, QualityPreset, QualityPresetId, DEFAULT_FPS,
+        build_capture_args, clamp_custom_fps, clamp_custom_quality_percent, congestion_state,
+        custom_bitrate_arg, explain_capture_failure, ratio_bitrate_arg, AdaptiveState,
+        CaptureInput, CaptureRect, CustomQuality, QualityPreset, QualityPresetId,
+        BACKPRESSURE_THRESHOLD_BYTES, DEFAULT_FPS,
     },
     relay::{start_relay, RelayHandle, WhepTicketRegistry},
 };
@@ -94,6 +95,7 @@ pub enum OutboundControl {
 pub struct RemoteDesktopSocketHandle {
     pub ctrl_tx: mpsc::UnboundedSender<OutboundControl>,
     pub frame_tx: mpsc::Sender<Vec<u8>>,
+    pub queued_bytes: Arc<AtomicUsize>,
     pub closed: Arc<AtomicBool>,
 }
 
@@ -104,11 +106,41 @@ impl RemoteDesktopSocketHandle {
         }
     }
 
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::SeqCst)
+    }
+
+    /// Effective userspace queue pressure for `congestion_state`: tracked queued bytes, or
+    /// `BACKPRESSURE_THRESHOLD_BYTES + 1` whenever the bounded frame channel has zero free slots
+    /// so a continuously full queue of small frames still accumulates sustain time.
+    pub fn effective_buffered_bytes(&self) -> usize {
+        let bytes = self.queued_bytes();
+        if self.frame_tx.capacity() == 0 {
+            bytes.max(BACKPRESSURE_THRESHOLD_BYTES + 1)
+        } else {
+            bytes
+        }
+    }
+
+    pub fn note_dequeued(queued_bytes: &AtomicUsize, len: usize) {
+        let _ = queued_bytes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.saturating_sub(len))
+        });
+    }
+
     pub fn try_send_binary(&self, bytes: Vec<u8>) -> bool {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
-        self.frame_tx.try_send(bytes).is_ok()
+        let len = bytes.len();
+        match self.frame_tx.try_reserve() {
+            Ok(permit) => {
+                self.queued_bytes.fetch_add(len, Ordering::SeqCst);
+                permit.send(bytes);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub fn close(&self, code: u16, reason: &str) {
@@ -178,6 +210,7 @@ struct SessionState {
     custom: Option<CustomQuality>,
     ratio_scale: f64,
     adaptive: AdaptiveState,
+    backpressure_since: Option<u64>,
     sent_config: bool,
     dropping_until_key: bool,
     capture_generation: u64,
@@ -382,6 +415,7 @@ impl RemoteDesktopSession {
             st.capture_generation += 1;
             st.sent_config = false;
             st.dropping_until_key = false;
+            st.backpressure_since = None;
             (st.capture_generation, Self::effective_preset(&st), st.draw_mouse)
         };
 
@@ -695,6 +729,7 @@ impl RemoteDesktopSession {
             st.capture_generation += 1;
             st.sent_config = false;
             st.dropping_until_key = false;
+            st.backpressure_since = None;
             let enc = st
                 .encoder
                 .clone()
@@ -863,8 +898,47 @@ impl RemoteDesktopSession {
         Ok(())
     }
 
+    fn consider_ratio_scale(self: &Arc<Self>) {
+        self.consider_ratio_scale_at(now_ms());
+    }
+
+    fn consider_ratio_scale_at(self: &Arc<Self>, now: u64) {
+        let next_scale = {
+            let st = self.state.lock().unwrap();
+            if st.closed || st.switching_capture || st.custom.is_some() {
+                None
+            } else {
+                st.adaptive.next_ratio_scale(st.ratio_scale, now)
+            }
+        };
+        if let Some(scale) = next_scale {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let _ = me
+                    .restart_capture(move |st| {
+                        st.ratio_scale = scale;
+                        st.adaptive = AdaptiveState::initial(now_ms());
+                    })
+                    .await;
+                me.send_quality();
+            });
+        }
+    }
+
     fn handle_access_unit(self: &Arc<Self>, bytes: Vec<u8>, is_key: bool, codec: Option<String>, gen: u64) {
-        let config_msg: Option<Value> = {
+        self.handle_access_unit_at(bytes, is_key, codec, gen, now_ms());
+    }
+
+    pub(super) fn handle_access_unit_at(
+        self: &Arc<Self>,
+        bytes: Vec<u8>,
+        is_key: bool,
+        codec: Option<String>,
+        gen: u64,
+        now: u64,
+    ) {
+        let buffered = self.ws.effective_buffered_bytes();
+        let (config_msg, drop_frame, check_ratio) = {
             let mut st = self.state.lock().unwrap();
             if st.closed || st.capture_generation != gen {
                 return;
@@ -882,17 +956,30 @@ impl RemoteDesktopSession {
                     "encoder": st.encoder,
                 }));
             }
-            if st.dropping_until_key && !is_key {
-                return;
+            let (since, congested) = congestion_state(st.backpressure_since, buffered, now);
+            st.backpressure_since = since;
+            if congested && !is_key {
+                st.dropping_until_key = true;
+                st.adaptive.note_backpressure(now);
+                (cfg, true, true)
+            } else if st.dropping_until_key && !is_key {
+                (cfg, true, false)
+            } else {
+                if is_key {
+                    st.dropping_until_key = false;
+                }
+                (cfg, false, false)
             }
-            if is_key {
-                st.dropping_until_key = false;
-            }
-            cfg
         };
 
         if let Some(msg) = config_msg {
             self.ws.send_json(&msg);
+        }
+        if check_ratio {
+            self.consider_ratio_scale_at(now);
+        }
+        if drop_frame {
+            return;
         }
 
         let mut framed = Vec::with_capacity(1 + bytes.len());
@@ -904,31 +991,21 @@ impl RemoteDesktopSession {
         framed.extend_from_slice(&bytes);
 
         if !self.ws.try_send_binary(framed) {
-            // Viewer channel saturated: drop deltas until next keyframe and note adaptive backpressure.
-            let next_scale = {
+            // Bounded viewer channel saturated: drop deltas until next keyframe, and only feed
+            // adaptive degradation once backpressure is sustained for `BACKPRESSURE_SUSTAIN_MS`.
+            let should_consider = {
                 let mut st = self.state.lock().unwrap();
-                if !is_key {
-                    st.dropping_until_key = true;
+                st.dropping_until_key = true;
+                let (since, congested) =
+                    congestion_state(st.backpressure_since, BACKPRESSURE_THRESHOLD_BYTES + 1, now);
+                st.backpressure_since = since;
+                if congested {
+                    st.adaptive.note_backpressure(now);
                 }
-                let now = now_ms();
-                st.adaptive.note_backpressure(now);
-                if st.custom.is_none() && !st.switching_capture {
-                    st.adaptive.next_ratio_scale(st.ratio_scale, now)
-                } else {
-                    None
-                }
+                congested
             };
-            if let Some(scale) = next_scale {
-                let me = self.clone();
-                tokio::spawn(async move {
-                    let _ = me
-                        .restart_capture(move |st| {
-                            st.ratio_scale = scale;
-                            st.adaptive = AdaptiveState::initial(now_ms());
-                        })
-                        .await;
-                    me.send_quality();
-                });
+            if should_consider {
+                self.consider_ratio_scale_at(now);
             }
         }
     }
@@ -1592,6 +1669,7 @@ impl RemoteDesktopSessionHub {
                 custom: None,
                 ratio_scale: 1.0,
                 adaptive: AdaptiveState::initial(now_ms()),
+                backpressure_since: None,
                 sent_config: false,
                 dropping_until_key: false,
                 capture_generation: 0,
@@ -1631,6 +1709,7 @@ impl RemoteDesktopSessionHub {
                     hb_sess.close("heartbeat-timeout");
                     break;
                 }
+                hb_sess.consider_ratio_scale();
             }
         });
 
@@ -1643,5 +1722,213 @@ impl RemoteDesktopSessionHub {
         if g.as_ref().is_some_and(|s| s.id == id) {
             *g = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session(
+        ws: RemoteDesktopSocketHandle,
+        initial_now: u64,
+    ) -> Arc<RemoteDesktopSession> {
+        Arc::new(RemoteDesktopSession {
+            id: "test-rd".into(),
+            home: PathBuf::new(),
+            requested_display_id: None,
+            ws,
+            whep: Arc::new(WhepTicketRegistry::default()),
+            active_relays: Arc::new(AtomicUsize::new(0)),
+            backend: Arc::new(backend::SystemHostBackend),
+            last_ping_ms: AtomicU64::new(initial_now),
+            state: Mutex::new(SessionState {
+                display: None,
+                draw_mouse: true,
+                encoder: Some("libx264".into()),
+                prefer_webrtc: false,
+                preset: QualityPresetId::Balanced,
+                custom: None,
+                ratio_scale: 1.0,
+                adaptive: AdaptiveState::initial(initial_now),
+                backpressure_since: None,
+                sent_config: true,
+                dropping_until_key: false,
+                capture_generation: 1,
+                switching_capture: false,
+                switching_resolution: false,
+                capture: None,
+                audio: None,
+                relay: None,
+                whep_ticket: None,
+                privacy: None,
+                original_mode_id: None,
+                held_keys: HashSet::new(),
+                last_clipboard_text: None,
+                closed: false,
+            }),
+            exited: Arc::new(Notify::new()),
+            has_exited: AtomicBool::new(false),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socket_handle_concurrent_immediate_drain_and_rejected_sends_leave_zero_phantom_bytes() {
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, mut frame_rx) = mpsc::channel(2);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let ws = RemoteDesktopSocketHandle {
+            ctrl_tx,
+            frame_tx,
+            queued_bytes: queued.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Receiver drains each frame immediately on another worker thread to race try_send_binary.
+        let q_rx = queued.clone();
+        let receiver = tokio::spawn(async move {
+            let mut count = 0usize;
+            let mut bytes = 0usize;
+            while let Some(frame) = frame_rx.recv().await {
+                count += 1;
+                bytes += frame.len();
+                RemoteDesktopSocketHandle::note_dequeued(&q_rx, frame.len());
+            }
+            (count, bytes)
+        });
+
+        let mut accepted_count = 0usize;
+        let mut accepted_bytes = 0usize;
+        for i in 0..4_000usize {
+            let len = 17 + (i % 1024);
+            if ws.try_send_binary(vec![0u8; len]) {
+                accepted_count += 1;
+                accepted_bytes += len;
+            }
+            if i % 16 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        // Closed handle rejects sends without inflating queued_bytes.
+        ws.close(1000, "done");
+        assert!(!ws.try_send_binary(vec![1u8; 512]));
+        drop(ws);
+
+        let (recv_count, recv_bytes) = receiver.await.unwrap();
+        assert_eq!(recv_count, accepted_count);
+        assert_eq!(recv_bytes, accepted_bytes);
+        assert!(accepted_count > 0);
+        assert_eq!(
+            queued.load(Ordering::SeqCst),
+            0,
+            "immediate concurrent drain must never leave phantom queued_bytes"
+        );
+
+        // Full channel (no receiver polling) rejects sends cleanly without altering queued_bytes.
+        let (ctrl_tx2, _ctrl_rx2) = mpsc::unbounded_channel();
+        let (frame_tx2, mut frame_rx2) = mpsc::channel(1);
+        let queued2 = Arc::new(AtomicUsize::new(0));
+        let ws2 = RemoteDesktopSocketHandle {
+            ctrl_tx: ctrl_tx2,
+            frame_tx: frame_tx2,
+            queued_bytes: queued2.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(ws2.try_send_binary(vec![0u8; 128]));
+        assert_eq!(ws2.queued_bytes(), 128);
+        assert!(!ws2.try_send_binary(vec![0u8; 256]));
+        assert_eq!(ws2.queued_bytes(), 128);
+        let f = frame_rx2.try_recv().unwrap();
+        RemoteDesktopSocketHandle::note_dequeued(&queued2, f.len());
+        assert_eq!(ws2.queued_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn full_queue_of_small_frames_sustains_backpressure_past_250ms_and_recovers_after_drain() {
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, mut frame_rx) = mpsc::channel(MAX_QUEUED_VIDEO_FRAMES);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let ws = RemoteDesktopSocketHandle {
+            ctrl_tx,
+            frame_tx,
+            queued_bytes: queued.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let sess = test_session(ws.clone(), 1_000);
+
+        // Fill all 8 slots with tiny frames (total << 512 KiB).
+        for i in 0..MAX_QUEUED_VIDEO_FRAMES {
+            sess.handle_access_unit_at(vec![0u8; 64], i == 0, None, 1, 1_000);
+        }
+        assert_eq!(ws.queued_bytes(), MAX_QUEUED_VIDEO_FRAMES * 65);
+        assert!(ws.queued_bytes() < BACKPRESSURE_THRESHOLD_BYTES);
+        assert_eq!(ws.frame_tx.capacity(), 0);
+        assert!(ws.effective_buffered_bytes() > BACKPRESSURE_THRESHOLD_BYTES);
+
+        // First blocked delta at t=1000 starts the sustain timer without degrading yet.
+        sess.handle_access_unit_at(vec![0u8; 64], false, None, 1, 1_000);
+        {
+            let st = sess.state.lock().unwrap();
+            assert_eq!(st.backpressure_since, Some(1_000));
+            assert!(st.dropping_until_key);
+            assert!(st.adaptive.backpressure_events.is_empty());
+        }
+
+        // Skipped deltas at t=1100 and t=1249 must NOT reset backpressure_since while full.
+        sess.handle_access_unit_at(vec![0u8; 64], false, None, 1, 1_100);
+        sess.handle_access_unit_at(vec![0u8; 64], false, None, 1, 1_249);
+        {
+            let st = sess.state.lock().unwrap();
+            assert_eq!(st.backpressure_since, Some(1_000));
+            assert!(st.dropping_until_key);
+            assert!(st.adaptive.backpressure_events.is_empty());
+        }
+
+        // At t=1250 (>= 250ms sustained saturation), congestion fires and records backpressure.
+        sess.handle_access_unit_at(vec![0u8; 64], false, None, 1, 1_250);
+        sess.handle_access_unit_at(vec![0u8; 64], false, None, 1, 1_300);
+        sess.handle_access_unit_at(vec![0u8; 64], false, None, 1, 1_350);
+        {
+            let st = sess.state.lock().unwrap();
+            assert_eq!(st.backpressure_since, Some(1_000));
+            assert_eq!(st.adaptive.backpressure_events, vec![1_250, 1_300, 1_350]);
+        }
+
+        // Keyframe while still full keeps backpressure_since and records another event.
+        sess.handle_access_unit_at(vec![0u8; 64], true, None, 1, 1_400);
+        {
+            let st = sess.state.lock().unwrap();
+            assert_eq!(st.backpressure_since, Some(1_000));
+            assert_eq!(st.adaptive.backpressure_events, vec![1_250, 1_300, 1_350, 1_400]);
+        }
+
+        // Drain the channel: effective pressure clears and the next keyframe resumes delivery.
+        let mut drained = 0;
+        while let Ok(frame) = frame_rx.try_recv() {
+            RemoteDesktopSocketHandle::note_dequeued(&queued, frame.len());
+            drained += 1;
+        }
+        assert_eq!(drained, MAX_QUEUED_VIDEO_FRAMES);
+        assert_eq!(ws.queued_bytes(), 0);
+        assert_eq!(ws.effective_buffered_bytes(), 0);
+
+        sess.handle_access_unit_at(vec![9u8; 32], true, None, 1, 1_500);
+        {
+            let st = sess.state.lock().unwrap();
+            assert_eq!(st.backpressure_since, None);
+            assert!(!st.dropping_until_key);
+            // After UPGRADE_QUIET_MS with no further backpressure, adaptive policy recovers scale.
+            let recovered = st
+                .adaptive
+                .next_ratio_scale(0.6, 1_500 + super::super::quality::UPGRADE_QUIET_MS)
+                .expect("quiet stretch after drain must restore ratio_scale");
+            assert!((recovered - 1.0).abs() < 1e-6);
+        }
+        let resumed = frame_rx.try_recv().expect("keyframe after drain must be sent");
+        assert_eq!(resumed[0], FRAME_VIDEO_KEY);
+        assert_eq!(resumed.len(), 33);
+        RemoteDesktopSocketHandle::note_dequeued(&queued, resumed.len());
+        assert_eq!(ws.queued_bytes(), 0);
     }
 }

@@ -32,7 +32,7 @@ use axum::{
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
-pub(crate) use scheduler::{serve, State as Scheduler};
+pub(crate) use scheduler::{serve, stop, State as Scheduler};
 
 type Out = (StatusCode, Json<Value>);
 type Reply = Result<Out, api::Failure>;
