@@ -1,7 +1,7 @@
 //! What the bridge's routing needs from PPM's own state, behind one trait so a unit test runs the whole inbound path
 //! with no server: who may talk, which session a chat talks to, the session list, the quiet switch. The production
 //! implementation reads the same database the routes do.
-use super::{access, binding, connect, ports::BoxFut, redact::redact_for_telegram, settings};
+use super::{access, approval_cards::Relayed, binding, connect, ports::BoxFut, redact::redact_for_telegram, settings};
 use crate::{assistant::sessions, notifications, Server};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -17,6 +17,11 @@ pub struct SessionRow {
     pub id: String,
     pub title: String,
     pub provider_id: String,
+}
+
+pub struct StatusReply {
+    pub html: String,
+    pub cards: Vec<Relayed>,
 }
 
 pub trait Backend: Send + Sync {
@@ -56,6 +61,10 @@ pub trait Backend: Send + Sync {
     fn org_enabled(&self) -> bool;
     fn reminder_sentence(&self) -> String;
     fn status_html(&self) -> BoxFut<String>;
+    fn status_reply(&self) -> BoxFut<StatusReply> {
+        let fut = self.status_html();
+        Box::pin(async move { StatusReply { html: fut.await, cards: vec![] } })
+    }
 }
 
 /// `via` is the bridge's own client: a connect link answered while the bridge reads the bot is answered through it.
@@ -225,26 +234,94 @@ impl Backend for ServerBackend {
         }
     }
     fn status_html(&self) -> BoxFut<String> {
+        let fut = self.status_reply();
+        Box::pin(async move { fut.await.html })
+    }
+    fn status_reply(&self) -> BoxFut<StatusReply> {
         let s = self.0.clone();
         Box::pin(async move {
+            const STATUS_MAX_ITEMS: usize = 10;
             const STATUS_MAX_CARDS: usize = 5;
             const TITLE_MAX: usize = 60;
-            let open_cards = crate::api::db(s, |db| {
-                let mut stmt = db.prepare(
-                    "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
-                      WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget')
-                      ORDER BY c.created_at, c.rowid",
-                )?;
-                let rows = stmt
-                    .query_map([], crate::assistant::cards::render)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            })
-            .await
-            .unwrap_or_default();
-            if open_cards.is_empty() {
-                return "Nothing needs you today: no card is open, and no chat is waiting, running or finished since midnight.".into();
+            const ERROR_MAX: usize = 120;
+            let attention = crate::assistant::hub_tools::call_attention(&s, &json!({"since": "today"}))
+                .await
+                .unwrap_or_else(|_| json!({}));
+
+            let chat_name = |c: &Value| -> String {
+                let raw = c["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
+                let fallback = format!(
+                    "Session {}",
+                    c["sessionId"].as_str().unwrap_or("").chars().take(8).collect::<String>()
+                );
+                crate::notifications::format::truncate_text(
+                    &redact_for_telegram(raw.unwrap_or(&fallback)),
+                    TITLE_MAX,
+                )
+            };
+            let first_line = |text: &str| -> String {
+                let first = text.split('\n').map(str::trim).find(|l| !l.is_empty()).unwrap_or("an error");
+                crate::notifications::format::truncate_text(first, ERROR_MAX)
+            };
+
+            struct Line {
+                icon: &'static str,
+                chat: Value,
+                text: String,
+                card: Option<Value>,
             }
+            let mut lines: Vec<Line> = Vec::new();
+            for c in attention["needsDecision"].as_array().into_iter().flatten() {
+                let sid = c["sessionId"].as_str().unwrap_or_default();
+                let card = s.chats.live_card(sid);
+                let queued = c["queuedCards"].as_u64().unwrap_or(0);
+                let suffix = if queued > 0 { format!(" (+{queued} more)") } else { String::new() };
+                lines.push(Line {
+                    icon: "🔐",
+                    chat: c.clone(),
+                    text: format!("waiting for your decision{suffix}"),
+                    card,
+                });
+            }
+            for c in attention["running"].as_array().into_iter().flatten() {
+                lines.push(Line { icon: "⏳", chat: c.clone(), text: "running".into(), card: None });
+            }
+            for c in attention["lostCards"].as_array().into_iter().flatten() {
+                let kind = c["kind"].as_str().unwrap_or("approval");
+                lines.push(Line {
+                    icon: "⚠️",
+                    chat: c.clone(),
+                    text: format!("its {kind} card was lost when PPM restarted — open it in PPM"),
+                    card: None,
+                });
+            }
+            for c in attention["stopped"].as_array().into_iter().flatten() {
+                let err = first_line(c["error"].as_str().unwrap_or(""));
+                lines.push(Line {
+                    icon: "⛔",
+                    chat: c.clone(),
+                    text: format!("stopped: {err}"),
+                    card: None,
+                });
+            }
+            for c in attention["finishedUnread"].as_array().into_iter().flatten() {
+                lines.push(Line { icon: "✅", chat: c.clone(), text: "finished, not read yet".into(), card: None });
+            }
+            for c in attention["finishedRead"].as_array().into_iter().flatten() {
+                lines.push(Line { icon: "☑️", chat: c.clone(), text: "finished".into(), card: None });
+            }
+
+            let shown_len = lines.len().min(STATUS_MAX_ITEMS);
+            let more_obj = attention["more"].as_object();
+            let more_cards = more_obj.and_then(|m| m.get("assistantCards")).and_then(Value::as_u64).unwrap_or(0) as usize;
+            let more_chats: usize = more_obj
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| k.as_str() != "assistantCards")
+                .map(|(_, v)| v.as_u64().unwrap_or(0) as usize)
+                .sum();
+            let more = lines.len().saturating_sub(shown_len) + more_chats;
+
             let kind_text = |kind: &str| match kind {
                 "needs_decision" => "needs your decision",
                 "urgent" => "urgent",
@@ -254,37 +331,101 @@ impl Backend for ServerBackend {
                 "budget" => "the Assistant paused",
                 _ => "waiting for you",
             };
-            let mut lines = vec!["<b>Waiting on you in the PPM Assistant</b>".to_owned(), String::new()];
-            for card in open_cards.iter().take(STATUS_MAX_CARDS) {
-                let title = crate::notifications::format::truncate_text(
-                    &redact_for_telegram(card["title"].as_str().unwrap_or("")),
-                    TITLE_MAX,
-                );
-                let project = card["projectName"]
+            let open_cards = attention["assistantCards"].as_array().cloned().unwrap_or_default();
+            let mut card_lines: Vec<String> = open_cards
+                .iter()
+                .take(STATUS_MAX_CARDS)
+                .map(|c| {
+                    let title = crate::notifications::format::truncate_text(
+                        &redact_for_telegram(c["title"].as_str().unwrap_or("")),
+                        TITLE_MAX,
+                    );
+                    let project = c["project"]
+                        .as_str()
+                        .filter(|p| !p.is_empty())
+                        .map(|p| format!(" · {}", crate::notifications::escape_html(&redact_for_telegram(p))))
+                        .unwrap_or_default();
+                    let kind = kind_text(c["kind"].as_str().unwrap_or(""));
+                    format!("📌 <b>{}</b>{project} — {kind}", crate::notifications::escape_html(&title))
+                })
+                .collect();
+            let cards_held = more_cards + open_cards.len().saturating_sub(STATUS_MAX_CARDS);
+            if cards_held > 0 {
+                card_lines.push(format!("<i>{cards_held} more cards in the PPM Assistant.</i>"));
+            }
+            let card_section: Vec<String> = if card_lines.is_empty() {
+                vec![]
+            } else {
+                let mut v = vec!["<b>Waiting on you in the PPM Assistant</b>".to_owned(), String::new()];
+                v.extend(card_lines);
+                v.push(String::new());
+                v
+            };
+
+            if shown_len == 0 && card_section.is_empty() {
+                return StatusReply {
+                    html: "Nothing needs you today: no card is open, and no chat is waiting, running or finished since midnight.".into(),
+                    cards: vec![],
+                };
+            }
+            let home = format!("http://localhost:{}/", crate::notifications::port());
+            if shown_len == 0 {
+                let mut parts = card_section;
+                parts.push(format!(
+                    "{}: {}",
+                    crate::notifications::escape_html(super::followup_format::OPEN_IN_PPM),
+                    crate::notifications::escape_html(&home)
+                ));
+                return StatusReply { html: parts.join("\n").trim().to_owned(), cards: vec![] };
+            }
+
+            let shown = &lines[..shown_len];
+            let mut rendered = Vec::with_capacity(shown.len());
+            for line in shown {
+                let name = crate::notifications::escape_html(&chat_name(&line.chat));
+                let project = line.chat["project"]
                     .as_str()
                     .filter(|p| !p.is_empty())
                     .map(|p| format!(" · {}", crate::notifications::escape_html(&redact_for_telegram(p))))
                     .unwrap_or_default();
-                let kind = kind_text(card["kind"].as_str().unwrap_or(""));
-                lines.push(format!(
-                    "📌 <b>{}</b>{project} — {kind}",
-                    crate::notifications::escape_html(&title)
-                ));
+                let text = crate::notifications::escape_html(&redact_for_telegram(&line.text));
+                rendered.push(format!("{} <b>{name}</b>{project} — {text}", line.icon));
             }
-            if open_cards.len() > STATUS_MAX_CARDS {
-                lines.push(format!(
-                    "<i>{} more cards in the PPM Assistant.</i>",
-                    open_cards.len() - STATUS_MAX_CARDS
-                ));
+            let mut parts = card_section;
+            parts.push("<b>Your chats today</b>".into());
+            parts.push(String::new());
+            parts.extend(rendered);
+            if more > 0 {
+                parts.push(String::new());
+                parts.push(format!("<i>{more} more in PPM.</i>"));
             }
-            lines.push(String::new());
-            let home = format!("http://localhost:{}/", crate::notifications::port());
-            lines.push(format!(
+            parts.push(String::new());
+            parts.push(format!(
                 "{}: {}",
                 crate::notifications::escape_html(super::followup_format::OPEN_IN_PPM),
                 crate::notifications::escape_html(&home)
             ));
-            lines.join("\n").trim().to_owned()
+
+            let cards: Vec<Relayed> = shown
+                .iter()
+                .filter_map(|line| {
+                    let card = line.card.as_ref()?.clone();
+                    let project = line.chat["project"].as_str().filter(|p| !p.is_empty())?.to_owned();
+                    let session_id = line.chat["sessionId"].as_str()?.to_owned();
+                    Some(Relayed {
+                        target_session_id: session_id,
+                        target_project: project,
+                        target_provider: Some(line.chat["providerId"].as_str().unwrap_or("claude").to_owned()),
+                        target_title: chat_name(&line.chat),
+                        card,
+                        title_only: None,
+                        on_sent: None,
+                        manager: false,
+                        asked_on_phone: true,
+                    })
+                })
+                .collect();
+            StatusReply { html: parts.join("\n"), cards }
         })
     }
 }

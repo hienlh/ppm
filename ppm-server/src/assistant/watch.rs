@@ -19,9 +19,16 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 use tokio::sync::broadcast;
+
+/// Process-wide channel for `watch_decision` / `watch_reported` events consumed by the Telegram relay.
+static WATCH_EVENTS: LazyLock<broadcast::Sender<(String, Value)>> = LazyLock::new(|| broadcast::channel(64).0);
+
+pub fn watch_events() -> &'static broadcast::Sender<(String, Value)> {
+    &WATCH_EVENTS
+}
 
 pub const MAX_ACTIVE_WATCHES: usize = 20;
 pub const WATCH_TTL_MS: i64 = 24 * 3_600_000;

@@ -17,6 +17,9 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 use super::approval_queue::{Cards, ResolvedCard};
 
+const PPM_APPROVAL_SUPERSEDED: &str = "The user sent a message instead of approving, so nothing ran.";
+const SUPERSEDED_PROVIDER_REASON: &str = "The user sent another message instead of answering; not run.";
+
 async fn load_assistant_policy_inputs(
     server: &Server,
 ) -> io::Result<(crate::assistant::shell_decision::PolicySwitches, Vec<PathBuf>)> {
@@ -1395,6 +1398,27 @@ impl DeliveryChat {
     pub(crate) fn submit(&self, msg: Value) -> crate::storage::Result<bool> {
         self.0.submit(msg)
     }
+    /// Delivers user words forwarded from a card (`deliverUserWords`), reporting whether a turn
+    /// `started`, the words were `inserted`, or they `queued` behind a waiting approval/compaction.
+    pub(crate) fn submit_user_words(&self, msg: Value, supersede: bool) -> crate::storage::Result<&'static str> {
+        if self.0.is_deleted() {
+            return Err("Session was deleted".into());
+        }
+        let delivery = {
+            let state = self.0.state.lock().unwrap();
+            let idle = state["phase"].as_str().unwrap_or("idle") == "idle"
+                && self.0.commands.capacity() == self.0.commands.max_capacity();
+            if idle {
+                "started"
+            } else if !supersede && (!state["pendingApproval"].is_null() || state["compactStatus"] == "compacting") {
+                "queued"
+            } else {
+                "inserted"
+            }
+        };
+        self.0.commands.try_send(msg)?;
+        Ok(delivery)
+    }
     #[cfg(test)]
     pub(crate) fn raw_commands_sender(&self) -> mpsc::Sender<Value> {
         self.0.commands.clone()
@@ -1908,7 +1932,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_supersedeApproval");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
@@ -2172,7 +2196,23 @@ impl Turn {
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
         for id in std::mem::take(&mut self.held_cards){
-            self.finish_provider_card(&id,Some(ResolvedCard::ended(false,"superseded",true)));
+            self.finish_provider_card(&id,Some(ResolvedCard::ended(false,"superseded_by_message",true)));
+        }
+    }
+    /// Settles every pending PPM/broker approval for this session before a superseding user message runs.
+    fn cancel_ppm_approvals(&self, reason: &str) {
+        let canonical = self.preview.lock().unwrap().canonical.clone();
+        let mut ids = vec![self.id.as_str()];
+        if let Some(ref c) = canonical {
+            if c != &self.id {
+                ids.push(c.as_str());
+            }
+        }
+        for id in ids {
+            self.server.assistant_approvals.withdraw_session(id, reason);
+            self.server.collab_approvals.cancel(id);
+            self.server.db_approvals.cancel_session(id);
+            self.server.vault.broker.cancel_session(id, reason);
         }
     }
     /// An answer to a held card only takes it away: the CLI that asked is gone.
@@ -2738,7 +2778,35 @@ impl Turn {
                         if self.answer_held_card(id,v["approved"]==true,by.clone()){continue;}
                         if let Some(mut entry)=pending.remove(id){
                             let approved = v["approved"] == true;
-                            let answers = v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned();
+                            let answers = v
+                                .get("answers")
+                                .or_else(|| v.get("data"))
+                                .filter(|a| !a.is_null())
+                                .cloned()
+                                .or_else(|| {
+                                    if entry.tool != "AskUserQuestion" {
+                                        return None;
+                                    }
+                                    let by_id = v.get("answersById")?.as_object()?;
+                                    let qs = crate::assistant::telegram::questions::normalize_claude(&entry.input);
+                                    let mut out = serde_json::Map::new();
+                                    for q in &qs {
+                                        let id = q["id"].as_str()?;
+                                        let text = q["question"].as_str()?;
+                                        let list: Vec<&str> = by_id
+                                            .get(id)
+                                            .and_then(Value::as_array)
+                                            .into_iter()
+                                            .flatten()
+                                            .filter_map(Value::as_str)
+                                            .filter(|s| !s.trim().is_empty())
+                                            .collect();
+                                        if !list.is_empty() {
+                                            out.insert(text.to_owned(), json!(list.join(", ")));
+                                        }
+                                    }
+                                    (!out.is_empty()).then_some(Value::Object(out))
+                                });
                             let choice = super::approval_rules::approval_choice_from(answers.as_ref().unwrap_or(&Value::Null));
                             let answer = if entry.hook {
                                 if approved {
@@ -2811,8 +2879,24 @@ impl Turn {
                         let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
                         if v["type"]=="message" {
                             if !self.accept(&v).await? {continue;}
-                            if TurnOrigin::of_message(&v).is_user() {
+                            let supersede = v["_supersedeApproval"] == true;
+                            if TurnOrigin::of_message(&v).is_user() || supersede {
                                 self.release_held_cards();
+                            }
+                            if supersede {
+                                self.cancel_ppm_approvals(PPM_APPROVAL_SUPERSEDED);
+                                for (id, entry) in pending.drain() {
+                                    let answer = if entry.hook {
+                                        json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":SUPERSEDED_PROVIDER_REASON}})
+                                    } else {
+                                        json!({"behavior":"deny","message":SUPERSEDED_PROVIDER_REASON})
+                                    };
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
+                                    self.trace.lock().unwrap().approval(&id, false, None);
+                                    self.finish_provider_card(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
+                                }
+                                let mut state = self.state.lock().unwrap();
+                                self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
                             }
                             let requested=v.get("permissionMode").map(|v|v.as_str().unwrap_or(""))
                                 .unwrap_or(selected_mode);
@@ -2821,7 +2905,7 @@ impl Turn {
                                 continue;
                             }
                             self.enqueue(v);
-                            if retry_at.is_some() || (!ended && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
+                            if retry_at.is_some() || !pending.is_empty() || (!ended && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
                         }
                         let expedite = !self.queue.is_empty() && !ended && prio == Some(MessagePriority::Now);
                         while let Some(steer_id)=self.queue.get(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
@@ -3352,8 +3436,14 @@ async fn run(
                 turn.emit(json!({"type":"error","message":"Session was deleted"}));
                 break;
             };
-            if crate::assistant::full_mode::TurnOrigin::of_message(&msg).is_user() {
+            let supersede = msg["_supersedeApproval"] == true;
+            if crate::assistant::full_mode::TurnOrigin::of_message(&msg).is_user() || supersede {
                 turn.release_held_cards();
+            }
+            if supersede {
+                turn.cancel_ppm_approvals(PPM_APPROVAL_SUPERSEDED);
+                let mut state = turn.state.lock().unwrap();
+                turn.cards.lock().unwrap().clear_all(&mut state, &turn.events, "superseded_by_message", true);
             }
             turn.cancel_origin=None;
             turn.last_error=None;
@@ -3800,8 +3890,21 @@ impl Turn {
                                 continue;
                             }
                             if !self.accept(&cmd).await? { continue; }
+                            let supersede = cmd["_supersedeApproval"] == true;
+                            if supersede {
+                                self.cancel_ppm_approvals(PPM_APPROVAL_SUPERSEDED);
+                                self.release_held_cards();
+                                for (id, entry) in pending.drain() {
+                                    let decision = if entry.legacy { "denied" } else { "decline" };
+                                    rpc.send(&json!({"id":entry.rpc_id,"result":{"decision":decision}})).await?;
+                                    self.trace.lock().unwrap().approval(&id, false, None);
+                                    self.finish_provider_card(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
+                                }
+                                let mut state = self.state.lock().unwrap();
+                                self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
+                            }
                             self.enqueue(cmd);
-                            if !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next)) { continue; }
+                            if !pending.is_empty() || !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next)) { continue; }
                             if explicit_now {
                                 rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
                                 continue;
@@ -5756,4 +5859,47 @@ async fn a_delete_between_opening_the_chat_and_attaching_revokes_the_new_socket(
     })
     .await
     .expect("the handover test hung");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn submit_user_words_respects_supersede_when_approval_is_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    let (tx, mut rx) = mpsc::channel(8);
+    let (events, _) = broadcast::channel(8);
+    let scope = server.chats.begin_scope();
+    let handle = Handle {
+        server: server.weak.clone(),
+        project: "demo".into(),
+        project_path: tmp.path().to_path_buf(),
+        provider: Provider::Claude,
+        wakes: mpsc::channel(1).0,
+        cards: Arc::default(),
+        tab_results: broadcast::channel(4).0,
+        preview: Arc::default(),
+        commands: tx,
+        events,
+        state: Arc::new(Mutex::new(json!({
+            "sessionId": "s-sup",
+            "phase": "thinking",
+            "pendingApproval": {"requestId": "req-1", "tool": "Bash"}
+        }))),
+        deleted: Arc::default(),
+        delete_scope: scope,
+    };
+    let chat = DeliveryChat(handle);
+    // Without supersede, a message delivered while pendingApproval is active reports "queued".
+    let d1 = chat
+        .submit_user_words(json!({"type": "message", "content": "wait", "_supersedeApproval": false}), false)
+        .unwrap();
+    assert_eq!(d1, "queued");
+    assert_eq!(rx.try_recv().unwrap()["_supersedeApproval"], false);
+
+    // With supersede, it reports "inserted" so the active turn supersedes the pending approval.
+    let d2 = chat
+        .submit_user_words(json!({"type": "message", "content": "override", "_supersedeApproval": true}), true)
+        .unwrap();
+    assert_eq!(d2, "inserted");
+    assert_eq!(rx.try_recv().unwrap()["_supersedeApproval"], true);
 }

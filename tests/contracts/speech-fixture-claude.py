@@ -50,7 +50,9 @@ for line in sys.stdin:
         elif "BPMY" in text_in:
             reply = json.dumps({"text": "token sk-123456789012345678901234 PPMY"})
         elif "fix hồ nô router" in text_in:
-            reply = json.dumps({"text": f"Fix Hono router{managed_tag}."})
+            ctx_tag = " [ctx:ZephyrGateway]" if ("The last messages of the chat, oldest first" in text_in and "ZephyrGateway" in text_in) else ""
+            doc_tag = " [doc:NimbusQueue]" if ("The project's CLAUDE.md headings and terms" in text_in and "NimbusQueue" in text_in) else ""
+            reply = json.dumps({"text": f"Fix Hono router{managed_tag}{ctx_tag}{doc_tag}."})
         else:
             reply = json.dumps({"text": "Cleaned fallback."})
 

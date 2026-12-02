@@ -95,7 +95,7 @@ impl VoiceDeps for NoVoice {
 }
 
 /// A voice message aimed at a card or a task rather than the Assistant.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VoiceWordsAim {
     pub message_id: i64,
     pub reply_to_message_id: Option<i64>,
@@ -458,8 +458,17 @@ impl Voice {
             let st = job.st.lock().unwrap();
             (st.transcript.clone(), st.proposed.clone(), st.fixes.clone(), st.timing, st.learned.clone(), st.path.clone())
         };
+        let answers = job.bundle.lock().unwrap().words.is_some();
         let extras = |learned: &[Learned]| {
-            voice_sent_html(&transcript, &SentExtras { learned, fixes: (no_card && !fixes.is_empty()).then_some(&fixes[..]), timing: if no_card { timing } else { None } })
+            voice_sent_html(
+                &transcript,
+                &SentExtras {
+                    learned,
+                    fixes: (no_card && !fixes.is_empty()).then_some(&fixes[..]),
+                    timing: if no_card { timing } else { None },
+                    answers,
+                },
+            )
         };
         self.show(host, job, extras(&learned), None);
         job.bundle.lock().unwrap().voice = None;
@@ -474,7 +483,15 @@ impl Voice {
             match me.deps.learn(crate::assistant::sessions::PROJECT, &proposed, &transcript).await {
                 Ok(words) if !words.is_empty() => {
                     let all: Vec<Learned> = learned.iter().cloned().chain(words).collect();
-                    let html = voice_sent_html(&transcript, &SentExtras { learned: &all, fixes: (no_card && !fixes.is_empty()).then_some(&fixes[..]), timing: if no_card { timing } else { None } });
+                    let html = voice_sent_html(
+                        &transcript,
+                        &SentExtras {
+                            learned: &all,
+                            fixes: (no_card && !fixes.is_empty()).then_some(&fixes[..]),
+                            timing: if no_card { timing } else { None },
+                            answers,
+                        },
+                    );
                     me.show(&host, &job, html, None);
                 }
                 Ok(_) => {}
