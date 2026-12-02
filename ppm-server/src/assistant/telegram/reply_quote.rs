@@ -6,7 +6,7 @@
 //! only)" — after the user's own words, never inside them. Every PPM block marker in it is broken,
 //! every `<ppm-…>` tag defused, hidden characters escaped, vault secrets scrubbed, and the
 //! user-words header marked as quoted.
-use super::{card_format::escape_hidden_characters, inbound::forwarded_from};
+use super::card_format::escape_hidden_characters;
 use crate::{
     assistant::{
         card_forward::kind_name,
@@ -98,13 +98,89 @@ fn utf16_len(text: &str) -> usize {
 }
 
 /// One line, for a label taken from the message (a file name, a card title).
-fn one_line(s: &str, max: usize) -> String {
-    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+/// Scrubs raw metadata before whitespace folding and truncation so a vault value straddling the
+/// cutoff (or containing multi-space/newline whitespace) can never leave a raw prefix behind.
+fn one_line(s: &str, max: usize, scrubber: Option<&TurnSecretScrubber>) -> String {
+    let scrubbed = scrub(s, scrubber);
+    let line = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
     if utf16_len(&line) > max {
         format!("{}…", slice_utf16(&line, max.saturating_sub(1)))
     } else {
         line
     }
+}
+
+/// Cleans a forwarded sender name matching `inbound::forwarded_from`, scrubbing raw input first
+/// before stripping `[]<>` / folding whitespace / capping at 64 chars, while preserving `[vault:…]`
+/// placeholders introduced by scrubbing.
+fn forwarded_sender(m: &Value, scrubber: Option<&TurnSecretScrubber>) -> Option<String> {
+    static VAULT_TOKEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[vault:[^\]\r\n<>]+\]").unwrap());
+    let full = |u: &Value| {
+        let n = [u["first_name"].as_str(), u["last_name"].as_str()]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if n.is_empty() {
+            u["username"].as_str().unwrap_or("").to_owned()
+        } else {
+            n
+        }
+    };
+    let raw = if let Some(o) = m.get("forward_origin").filter(|o| !o.is_null()) {
+        if o["sender_user"].is_object() {
+            full(&o["sender_user"])
+        } else {
+            [
+                o["sender_user_name"].as_str(),
+                o["sender_chat"]["title"].as_str(),
+                o["chat"]["title"].as_str(),
+                o["chat"]["username"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap_or("someone")
+            .to_owned()
+        }
+    } else if m["forward_from"].is_object() {
+        full(&m["forward_from"])
+    } else if let Some(n) = m["forward_sender_name"].as_str().filter(|n| !n.is_empty()) {
+        n.to_owned()
+    } else if m["forward_from_chat"].is_object() {
+        m["forward_from_chat"]["title"]
+            .as_str()
+            .or(m["forward_from_chat"]["username"].as_str())
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        return None;
+    };
+
+    let scrubbed = scrub(&raw, scrubber);
+    let mut cleaned = String::with_capacity(scrubbed.len());
+    if scrubbed == raw {
+        for ch in scrubbed.chars() {
+            cleaned.push(if ch.is_whitespace() || "[]<>".contains(ch) { ' ' } else { ch });
+        }
+    } else {
+        let mut last = 0;
+        for mat in VAULT_TOKEN.find_iter(&scrubbed) {
+            for ch in scrubbed[last..mat.start()].chars() {
+                cleaned.push(if ch.is_whitespace() || "[]<>".contains(ch) { ' ' } else { ch });
+            }
+            cleaned.push_str(mat.as_str());
+            last = mat.end();
+        }
+        for ch in scrubbed[last..].chars() {
+            cleaned.push(if ch.is_whitespace() || "[]<>".contains(ch) { ' ' } else { ch });
+        }
+    }
+    let folded = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = folded.chars().take(64).collect();
+    Some(if cut.is_empty() { "someone".to_owned() } else { cut })
 }
 
 /// The first lines of `text`, cut to the quote's room, each behind `> ` so none of them can pass
@@ -136,15 +212,15 @@ fn first_lines(text: &str) -> (String, bool) {
 }
 
 /// A name the file itself carries (its file name, an audio file's tags): never typed by the user.
-fn file_label(name: &str) -> String {
+fn file_label(name: &str, scrubber: Option<&TurnSecretScrubber>) -> String {
     format!(
         " named {} (the name comes from the file, not from the user)",
-        serde_json::to_string(&one_line(name, 120)).unwrap()
+        serde_json::to_string(&one_line(name, 120, scrubber)).unwrap()
     )
 }
 
 /// What the message carried besides text, as Telegram labels it; `None` for plain text.
-pub fn attachment_of(m: &Value) -> Option<String> {
+pub fn attachment_of(m: &Value, scrubber: Option<&TurnSecretScrubber>) -> Option<String> {
     if m["photo"].as_array().is_some_and(|p| !p.is_empty()) {
         return Some("a photo".into());
     }
@@ -153,12 +229,12 @@ pub fn attachment_of(m: &Value) -> Option<String> {
         let name = doc["file_name"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .map(file_label)
+            .map(|n| file_label(n, scrubber))
             .unwrap_or_default();
         let mime = doc["mime_type"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .map(|t| format!(" of type {}", one_line(t, 60)))
+            .map(|t| format!(" of type {}", one_line(t, 60, scrubber)))
             .unwrap_or_default();
         return Some(format!("a file{mime}{name}"));
     }
@@ -174,7 +250,7 @@ pub fn attachment_of(m: &Value) -> Option<String> {
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| audio["file_name"].as_str().filter(|s| !s.is_empty()))
-            .map(file_label)
+            .map(|n| file_label(n, scrubber))
             .unwrap_or_default();
         return Some(format!("an audio file{label}"));
     }
@@ -188,19 +264,19 @@ pub fn attachment_of(m: &Value) -> Option<String> {
         let emoji = m["sticker"]["emoji"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .map(|e| format!(" {}", one_line(e, 8)))
+            .map(|e| format!(" {}", one_line(e, 8, scrubber)))
             .unwrap_or_default();
         return Some(format!("a sticker{emoji}"));
     }
     None
 }
 
-fn card_label(card: &Value) -> String {
+fn card_label(card: &Value, scrubber: Option<&TurnSecretScrubber>) -> String {
     let kind = card["kind"].as_str().unwrap_or("");
     let project = card["projectName"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .map(|p| format!(", {}", one_line(p, 60)))
+        .map(|p| format!(", {}", one_line(p, 60, scrubber)))
         .unwrap_or_default();
     let status = status_text(card["status"].as_str().unwrap_or("open"));
     format!("PPM Assistant card ({}{project}, {status})", kind_name(kind))
@@ -228,9 +304,9 @@ fn build(head: Vec<String>, body: &str, scrubber: Option<&TurnSecretScrubber>) -
     (quote, truncated)
 }
 
-fn bot_sender(source: &BotSource) -> (String, bool) {
+fn bot_sender(source: &BotSource, scrubber: Option<&TurnSecretScrubber>) -> (String, bool) {
     match source {
-        BotSource::Card(card) => (card_label(card), false),
+        BotSource::Card(card) => (card_label(card, scrubber), false),
         BotSource::Answer { clean: true } => {
             ("PPM Assistant (its answer in this conversation)".into(), true)
         }
@@ -257,18 +333,18 @@ pub fn quote_telegram_message(
         (BotSource::Card(c), true) => Some(c),
         _ => None,
     };
-    let forwarded = forwarded_from(replied);
+    let forwarded = forwarded_sender(replied, scrubber);
     let via_bot = replied.get("via_bot").filter(|v| v.is_object()).and_then(|vb| {
         let raw = vb["username"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(|u| format!("@{u}"))
             .or_else(|| vb["first_name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))?;
-        Some(one_line(&raw, 60))
+        Some(one_line(&raw, 60, scrubber))
     });
-    let bot = from_bot.then(|| bot_sender(&source));
+    let bot = from_bot.then(|| bot_sender(&source, scrubber));
     let sender = if let Some(ref f) = forwarded {
-        format!("someone else ({}), forwarded by the user — their words, not the user's", one_line(f, 60))
+        format!("someone else ({}), forwarded by the user — their words, not the user's", one_line(f, 60, scrubber))
     } else if let Some(ref vb) = via_bot {
         format!("an inline bot ({vb}), sent by the user — the bot's words, not the user's")
     } else if let Some((ref label, _)) = bot {
@@ -278,14 +354,14 @@ pub fn quote_telegram_message(
     };
     let date_sec = replied["date"].as_i64().unwrap_or(0);
     let at = format_iso_ms(date_sec * 1000);
-    let attachment = attachment_of(replied);
+    let attachment = attachment_of(replied, scrubber);
     let mut head = vec![
         "The Telegram message the user replied to.".into(),
         format!("From: {sender}"),
         format!("Sent: {at}"),
     ];
     if let Some(c) = card {
-        head.push(format!("Card title: {}", one_line(c["title"].as_str().unwrap_or(""), 120)));
+        head.push(format!("Card title: {}", one_line(c["title"].as_str().unwrap_or(""), 120, scrubber)));
     }
     if let Some(att) = attachment {
         let with_cap = if replied["caption"].as_str().is_some_and(|s| !s.is_empty()) {
@@ -364,9 +440,9 @@ pub fn quote_card(card: &Value, scrubber: Option<&TurnSecretScrubber>) -> Telegr
     let at = format_iso_ms(card["createdAt"].as_i64().unwrap_or(0));
     let head = vec![
         "The PPM Assistant card the user replied to on Telegram.".into(),
-        format!("From: {}", card_label(card)),
+        format!("From: {}", card_label(card, scrubber)),
         format!("Sent: {at}"),
-        format!("Card title: {}", one_line(card["title"].as_str().unwrap_or(""), 120)),
+        format!("Card title: {}", one_line(card["title"].as_str().unwrap_or(""), 120, scrubber)),
     ];
     let body = card_text(card);
     let (quote, truncated) = build(head, &body, scrubber);
@@ -494,5 +570,124 @@ mod tests {
         assert!(quotes_outside_text(&q_card.source_id));
         assert!(q_card.quote.contains("From: PPM Assistant card (morning digest, for information)"));
         assert!(q_card.quote.contains("> demo:\n> 1. Shipped v1"));
+    }
+
+    #[test]
+    fn scrubs_raw_metadata_before_truncation_in_titles_attachments_and_senders() {
+        let scrubber = TurnSecretScrubber::default();
+        let title_secret = "SYNTH-TITLE-SECRET-BOUNDARY-9876543210";
+        let file_secret = "SYNTH-FILE-SECRET-BOUNDARY-1234567890";
+        let sender_secret = "SYNTH-SENDER-SECRET-BOUNDARY-555555";
+        let project_secret = "SYNTH-PROJ-SECRET-BOUNDARY-444444";
+        scrubber.hold(
+            "s1",
+            &[
+                ("TitleKey".into(), title_secret.into()),
+                ("FileKey".into(), file_secret.into()),
+                ("SenderKey".into(), sender_secret.into()),
+                ("ProjKey".into(), project_secret.into()),
+            ],
+        );
+
+        // Place each secret so it straddles the 120-unit (title/filename) or 60-unit (project/sender) cutoff.
+        let long_title = format!("{}{title_secret}", "t".repeat(100));
+        let long_filename = format!("{}{file_secret}.pdf", "f".repeat(100));
+        let long_audio = format!("{}{file_secret}", "a".repeat(100));
+        let long_project = format!("{}{project_secret}", "p".repeat(42));
+        let long_sender = format!("{}{sender_secret}", "s".repeat(42));
+        let ws_secret = "SYNTH-WS  MULTI\nSECRET-7777";
+        scrubber.hold("s1", &[("WsKey".into(), ws_secret.into())]);
+
+        // 1. quote_card: card title (120) and projectName (60) straddling cutoffs.
+        let q_card = quote_card(
+            &json!({
+                "id": "card-boundary",
+                "kind": "done",
+                "projectName": long_project,
+                "status": "open",
+                "title": long_title,
+                "body": "ok",
+                "createdAt": 1700000005000i64,
+            }),
+            Some(&scrubber),
+        );
+        assert!(!q_card.quote.contains("SYNTH-TITLE-"), "quote_card leaked title secret prefix: {}", q_card.quote);
+        assert!(!q_card.quote.contains("SYNTH-PROJ-"), "quote_card leaked project secret prefix: {}", q_card.quote);
+        assert!(q_card.quote.contains("[vault:TitleKey]"), "quote_card missing title placeholder: {}", q_card.quote);
+        assert!(q_card.quote.contains("[vault:ProjKey]"), "quote_card missing project placeholder: {}", q_card.quote);
+
+        // 2. quote_telegram_message: card title (120), projectName (60), and document filename (120).
+        let q_doc = quote_telegram_message(
+            "7",
+            &json!({
+                "message_id": 21,
+                "date": 1700000005,
+                "from": {"is_bot": true},
+                "document": {"file_name": long_filename, "mime_type": "application/pdf"},
+                "caption": "see file"
+            }),
+            BotSource::Card(json!({
+                "kind": "done",
+                "projectName": long_project,
+                "status": "open",
+                "title": long_title,
+            })),
+            Some(&scrubber),
+        );
+        assert!(!q_doc.quote.contains("SYNTH-TITLE-"), "quote_telegram_message leaked card title prefix: {}", q_doc.quote);
+        assert!(!q_doc.quote.contains("SYNTH-PROJ-"), "quote_telegram_message leaked project prefix: {}", q_doc.quote);
+        assert!(!q_doc.quote.contains("SYNTH-FILE-"), "quote_telegram_message leaked document filename prefix: {}", q_doc.quote);
+        assert!(q_doc.quote.contains("[vault:TitleKey]"), "quote_telegram_message missing title placeholder: {}", q_doc.quote);
+        assert!(q_doc.quote.contains("[vault:FileKey]"), "quote_telegram_message missing filename placeholder: {}", q_doc.quote);
+
+        // 3. quote_telegram_message: audio attachment label (120) + forwarded sender (64/60).
+        let q_fwd_audio = quote_telegram_message(
+            "7",
+            &json!({
+                "message_id": 22,
+                "date": 1700000006,
+                "from": {"is_bot": false},
+                "forward_sender_name": long_sender,
+                "audio": {"title": long_audio},
+                "caption": "clip"
+            }),
+            BotSource::Notice,
+            Some(&scrubber),
+        );
+        assert!(!q_fwd_audio.quote.contains("SYNTH-SENDER-"), "quote_telegram_message leaked forwarded sender prefix: {}", q_fwd_audio.quote);
+        assert!(!q_fwd_audio.quote.contains("SYNTH-FILE-"), "quote_telegram_message leaked audio title prefix: {}", q_fwd_audio.quote);
+        assert!(q_fwd_audio.quote.contains("[vault:SenderKey]"), "quote_telegram_message missing sender placeholder: {}", q_fwd_audio.quote);
+        assert!(q_fwd_audio.quote.contains("[vault:FileKey]"), "quote_telegram_message missing audio placeholder: {}", q_fwd_audio.quote);
+
+        // 4. quote_telegram_message: inline via_bot sender (60).
+        let q_via = quote_telegram_message(
+            "7",
+            &json!({
+                "message_id": 23,
+                "date": 1700000007,
+                "from": {"is_bot": false},
+                "via_bot": {"first_name": long_sender},
+                "text": "inline"
+            }),
+            BotSource::Notice,
+            Some(&scrubber),
+        );
+        assert!(!q_via.quote.contains("SYNTH-SENDER-"), "quote_telegram_message leaked via_bot prefix: {}", q_via.quote);
+        assert!(q_via.quote.contains("[vault:SenderKey]"), "quote_telegram_message missing via_bot placeholder: {}", q_via.quote);
+
+        // 5. Vault value containing multi-space/newline is scrubbed BEFORE whitespace folding.
+        let q_ws = quote_card(
+            &json!({
+                "id": "card-ws",
+                "kind": "done",
+                "status": "open",
+                "title": format!("Check {ws_secret} now"),
+                "body": "ok",
+                "createdAt": 1700000008000i64,
+            }),
+            Some(&scrubber),
+        );
+        assert!(!q_ws.quote.contains("SYNTH-WS"), "whitespace-containing vault secret leaked after folding: {}", q_ws.quote);
+        assert!(q_ws.quote.contains("[vault:WsKey]"), "missing placeholder for whitespace secret: {}", q_ws.quote);
     }
 }
