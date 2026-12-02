@@ -53,7 +53,7 @@ pub struct ProcessInput {
 
 #[derive(Clone)]
 pub struct ProcessResult {
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub raw: String,
     pub text: String,
     pub cleaned: bool,
@@ -571,7 +571,18 @@ mod tests {
         }
     }
     fn cleaned(text: &str) -> ProcessResult {
-        ProcessResult { raw: text.to_lowercase(), text: text.into(), cleaned: true, cleanup_error: None, cleanup_skipped: false, transcribe_ms: 5, cleanup_ms: 5, fixes: vec![], learned: vec![] }
+        ProcessResult {
+            #[cfg(all(unix, test))]
+            raw: text.to_lowercase(),
+            text: text.into(),
+            cleaned: true,
+            cleanup_error: None,
+            cleanup_skipped: false,
+            transcribe_ms: 5,
+            cleanup_ms: 5,
+            fixes: vec![],
+            learned: vec![],
+        }
     }
     impl VoiceDeps for FakeVoice {
         fn enabled(&self) -> bool {
@@ -1206,6 +1217,7 @@ mod tests {
                         let fixes = r["fixes"].as_array().map(|a| a.iter().map(|f| Fix { from: f["from"].as_str().unwrap().into(), to: f["to"].as_str().unwrap().into() }).collect()).unwrap_or_default();
                         let learned = r["learned"].as_array().map(|a| a.iter().map(|l| Learned { word: l["word"].as_str().unwrap().into(), from: l["from"].as_str().unwrap().into() }).collect()).unwrap_or_default();
                         *t.v.result.lock().unwrap() = ProcessResult {
+                            #[cfg(all(unix, test))]
                             raw: text.to_lowercase(),
                             text: text.into(),
                             cleaned: r["cleaned"].as_bool().unwrap_or(true),

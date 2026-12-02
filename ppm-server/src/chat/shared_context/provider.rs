@@ -1203,7 +1203,7 @@ pub(super) struct VerifiedSqliteDb {
     temp_dir: confine::PrivateTempDir,
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 impl VerifiedSqliteDb {
     pub(in crate::chat::shared_context) fn temp_dir_path(&self) -> &Path {
         self.temp_dir.path()

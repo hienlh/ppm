@@ -406,11 +406,11 @@ impl Speech {
         let raw = if !heard.is_empty() && looks_like_prompt_echo(&heard, &hint) { String::new() } else { heard };
         let silent = raw.is_empty();
         Ok(ProcessResult {
-            #[cfg(test)]
+            #[cfg(all(unix, test))]
             text: raw.clone(),
-            #[cfg(not(test))]
+            #[cfg(not(all(unix, test)))]
             text: raw,
-            #[cfg(test)]
+            #[cfg(all(unix, test))]
             raw,
             cleaned: false,
             cleanup_error: None,

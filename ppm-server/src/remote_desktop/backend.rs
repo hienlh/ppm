@@ -7,8 +7,10 @@ use super::{
     host::{detect_linux_session, probe_x11, HostResolutions, LinuxSession, RemoteDisplay, X11Probe},
     quality::{QualityPreset, DEFAULT_FPS},
 };
+#[cfg(any(target_os = "linux", all(unix, test)))]
+use std::fs;
 #[cfg(any(target_os = "linux", test))]
-use std::{fs, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use std::{
     env,
     future::Future,
@@ -346,7 +348,7 @@ pub struct PortalHandle {
 }
 
 impl PortalHandle {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", all(unix, test)))]
     pub fn new(node_id: u32, stop_fn: impl FnOnce() + Send + 'static) -> Self {
         Self {
             node_id,
@@ -404,7 +406,7 @@ impl Drop for PrivacyGuard {
 /// Atomically publishes a private token file (e.g., Wayland portal restore token) with mode 0600
 /// from creation via a sibling temp file, fsync, and rename. Never leaves a world-readable window
 /// or partially overwritten existing file, and propagates every I/O or permission error.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     #[cfg(unix)]

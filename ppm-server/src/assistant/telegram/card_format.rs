@@ -81,6 +81,7 @@ fn look(kind: &str) -> (&'static str, &'static str) {
 }
 
 /// The icon a card of this kind leads with, as its line on the pinned card desk shows it too.
+#[allow(dead_code)] // Used by TS pinned card desk (assistant-telegram-manager-cards.ts); pending Telegram wiring.
 pub fn card_icon(kind: &str) -> &'static str {
     look(kind).0
 }

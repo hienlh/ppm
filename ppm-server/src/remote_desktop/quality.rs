@@ -239,10 +239,12 @@ pub enum CaptureInput {
         rect: Option<CaptureRect>,
     },
     #[cfg(target_os = "windows")]
+    #[allow(dead_code)] // TS remote-desktop-capture-input.ts; pending Windows capture wiring in session.rs.
     GdiGrab {
         rect: Option<CaptureRect>,
     },
     #[cfg(target_os = "macos")]
+    #[allow(dead_code)] // TS remote-desktop-capture-input.ts; pending macOS capture wiring in session.rs.
     AvFoundation {
         screen: String,
     },
