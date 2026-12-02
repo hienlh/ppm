@@ -185,6 +185,10 @@ pub struct Relay {
     pub scrubber: Option<TurnSecretScrubber>,
     /// User's timezone for notice timestamps.
     pub zone: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Rewrites a task-changes card's body per project detail (`task_card_extras::card_for_telegram`).
+    pub rewrite_card: Option<Arc<dyn Fn(&Value) -> Value + Send + Sync>>,
+    /// Extra `Open chat` links and `Undo` buttons PPM Tasks adds under a card (`task_card_extras::task_card_extras`).
+    pub task_extras: Option<Arc<dyn Fn(&Value) -> Option<super::task_card_extras::TaskCardExtras> + Send + Sync>>,
 }
 
 fn group_of(card_id: &str, chat: &str) -> String {
@@ -294,6 +298,7 @@ impl Relay {
         detail: Detail,
         url: Option<&str>,
         file_link_base: Option<&str>,
+        extras: Option<&super::task_card_extras::TaskCardExtras>,
     ) -> (String, Vec<Value>, Option<String>) {
         let formatted = format_manager_card(Self::view(card, file_link_base), detail);
         let id = card["id"].as_str().unwrap_or_default();
@@ -321,6 +326,14 @@ impl Relay {
             rows.push(Value::Array(others));
         }
         let mut html = formatted.html;
+        if let Some(extras) = extras {
+            let (extra_rows, inline) =
+                super::task_card_extras::task_card_rows(extras, id, chat, &html, &self.codes);
+            if !inline.is_empty() {
+                html = format!("{html}\n\n{}", inline.join("\n"));
+            }
+            rows.extend(extra_rows);
+        }
         let mut fallback_html = None;
         if let Some(url) = url.filter(|u| !u.is_empty()) {
             let link = place_link(url, OPEN_IN_PPM);
@@ -403,7 +416,10 @@ impl Relay {
             let detail = (self.detail_of)(&card);
             let base = self.base_for(&card);
             let url = self.chat_link.as_ref().and_then(|f| f(&card));
-            let (html, rows, _) = self.message(chat, &card, detail, url.as_deref(), base.as_deref());
+            let rewritten = self.rewrite_card.as_ref().map(|f| f(&card));
+            let shown = rewritten.as_ref().unwrap_or(&card);
+            let extras = self.task_extras.as_ref().and_then(|f| f(&card));
+            let (html, rows, _) = self.message(chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
             self.put_on_desk(chat, &card, message_id, html, rows, Some(group_of(id, chat)));
         }
     }
@@ -556,7 +572,11 @@ impl Relay {
             return;
         }
         let base = self.base_for(card);
-        let (html, rows, fallback_html) = self.message(chat, card, detail, url.as_deref(), base.as_deref());
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
+        let extras = self.task_extras.as_ref().and_then(|f| f(card));
+        let (html, rows, fallback_html) =
+            self.message(chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
         let thread = reply_thread.or_else(|| self.superseded_thread(card, chat));
         let loud_thread = thread.is_some_and(|(_, loud)| loud);
         let card_msg_id: Arc<Mutex<Option<i64>>> = Arc::default();
@@ -781,6 +801,8 @@ impl Sink for Relay {
             return;
         }
         let base = self.base_for(card);
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
         let body = if is_link_only_card(card) {
             let zone = self.zone.as_ref().and_then(|f| f());
             waiting_notice_html(
@@ -789,7 +811,7 @@ impl Sink for Relay {
                 zone.as_deref(),
             )
         } else {
-            format_manager_card(Self::view(card, base.as_deref()), (self.detail_of)(card)).html
+            format_manager_card(Self::view(shown, base.as_deref()), (self.detail_of)(card)).html
         };
         let html = format!("{body}\n\n{}", card_end_line(card));
         let reachable = (self.recipients)();
@@ -1081,6 +1103,8 @@ mod tests {
             open_cards: None,
             scrubber: None,
             zone: None,
+            rewrite_card: None,
+            task_extras: None,
         };
         Rig { relay, fake, store, codes, silent }
     }

@@ -17,12 +17,17 @@ use super::{
     client::Client,
     commands::bot_commands,
     connect,
-    inbound::{Deps, Inbound},
+    inbound::{Deps, Inbound, TasksBridge},
     mirror::Mirror,
     poller::Poller,
     ports,
     send_queue::{Options as QueueOptions, Outcome, SendQueue, Task},
     settings, state,
+    task_actions::TelegramTasks,
+    task_card_extras,
+    task_created::TelegramTaskCreated,
+    task_followups::{TaskFollowupDeps, TelegramTaskFollowups},
+    task_message::TelegramTaskMessages,
     watch_relay::{WatchRelay, WatchRelayDeps},
 };
 use crate::{
@@ -31,6 +36,7 @@ use crate::{
         card_followup::{self, CardFollowupSink},
         card_outbound::{CardOutbound, Sink},
         quiet_hours::{window_end, Quiet},
+        task_words_followup::{self, TaskFollowupSink},
     },
     notifications::{self, telegram as telegram_api},
     Server,
@@ -68,6 +74,8 @@ struct Running {
     outbound: Option<(Arc<CardOutbound>, Arc<dyn Sink>)>,
     /// Where the manager's answers to card replies go while the bridge runs; absent without a server.
     followups: Option<Arc<dyn CardFollowupSink>>,
+    /// Where a task chat's answers to Telegram task words go while the bridge runs; absent without a server.
+    task_followups: Option<Arc<dyn TaskFollowupSink>>,
 }
 
 static RUN: LazyLock<Mutex<Option<Running>>> = LazyLock::new(Default::default);
@@ -224,9 +232,23 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         Some(desk.clone()),
         chat_link_fn.clone(),
     );
+    let tasks_bridge = s.map(|s| {
+        let tasks = TelegramTasks::new(s.clone(), queue.clone(), codes.clone());
+        let created = TelegramTaskCreated::new(s.clone(), queue.clone(), codes.clone(), backend.clone());
+        let (t_ref, c_ref) = (tasks.clone(), created.clone());
+        let messages = TelegramTaskMessages::new(
+            s.clone(),
+            queue.clone(),
+            codes.clone(),
+            Arc::new(move |chat, msg_id| t_ref.task_at(chat, msg_id).or_else(|| c_ref.task_at(chat, msg_id))),
+        );
+        created.attach();
+        Arc::new(TasksBridge { server: s.clone(), tasks, created, messages })
+    });
     let inbound = Inbound::new(Deps {
         approvals: approvals.clone(),
         desk: Some(desk.clone()),
+        tasks: tasks_bridge.clone(),
         client: client.clone(),
         token: token.clone(),
         queue: queue.clone(),
@@ -325,7 +347,11 @@ fn start_with(parts: Parts, s: Option<&Server>) {
                     ))
                 })),
                 file_link_base: Some(Arc::new(|| Some(format!("http://localhost:{}", crate::notifications::port())))),
-                answering: Some(Arc::new(|sid| card_followup::tracker().map(|t| t.answering(sid)).unwrap_or_default())),
+                answering: Some(Arc::new(|sid| {
+                    let mut out = card_followup::tracker().map(|t| t.answering(sid)).unwrap_or_default();
+                    out.extend(task_words_followup::answering(sid));
+                    out
+                })),
                 threaded: Arc::default(),
                 relay_card: Some(Arc::new(move |chat, card| approvals_relay.relayed(chat, card))),
                 is_showing: Some(Arc::new(move |chat, req| approvals_showing.is_showing(chat, req))),
@@ -382,6 +408,29 @@ fn start_with(parts: Parts, s: Option<&Server>) {
                 })),
                 scrubber: Some(s.vault.scrubber.clone()),
                 zone: Some(Arc::new(move || zone_backend.assistant_zone())),
+                rewrite_card: {
+                    let rs = s.clone();
+                    Some(Arc::new(move |card: &Value| {
+                        if !card["payload"]["taskChanges"].as_array().is_some_and(|a| !a.is_empty()) {
+                            return card.clone();
+                        }
+                        crate::storage::open_known(&rs.home, Some(rs.db_id))
+                            .map(|db| task_card_extras::card_for_telegram(&db, card))
+                            .unwrap_or_else(|_| card.clone())
+                    }))
+                },
+                task_extras: {
+                    let ts = s.clone();
+                    Some(Arc::new(move |card: &Value| {
+                        let has_tasks = card["payload"]["tasks"].as_array().is_some_and(|a| !a.is_empty());
+                        let has_changes = card["payload"]["taskChanges"].as_array().is_some_and(|a| !a.is_empty());
+                        if !has_tasks && !has_changes {
+                            return None;
+                        }
+                        let db = crate::storage::open_known(&ts.home, Some(ts.db_id)).ok()?;
+                        task_card_extras::task_card_extras(&db, card, &task_card_extras::default_chat_link)
+                    }))
+                },
             });
             *restore_slot.lock().unwrap() = Some(relay_concrete.clone());
             let relay: Arc<dyn Sink> = relay_concrete.clone();
@@ -475,6 +524,37 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         card_followup::ensure_started(s.clone());
         sink
     });
+    let task_followups = match (s, &tasks_bridge) {
+        (Some(s), Some(tb)) => {
+            let detail_server = s.clone();
+            let (quiet, sendable) = (backend.clone(), backend.clone());
+            let threaded_relay = relay_ref.clone();
+            let messages = tb.messages.clone();
+            let sink: Arc<dyn TaskFollowupSink> = Arc::new(TelegramTaskFollowups::new(TaskFollowupDeps {
+                queue: queue.clone(),
+                chat_link: Arc::new(task_card_extras::default_chat_link),
+                in_ppm: in_ppm_flag.clone().unwrap(),
+                quiet: Arc::new(move || quiet.in_quiet_hours()),
+                can_send: Arc::new(move |chat| sendable.reachable_chat_ids().iter().any(|c| c == chat)),
+                now: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
+                detail_of: Arc::new(move |project_key| {
+                    crate::storage::open_known(&detail_server.home, Some(detail_server.db_id))
+                        .map(|db| crate::tasks::store::task_detail(&db, project_key))
+                        .unwrap_or(super::card_format::Detail::Title)
+                }),
+                threaded_in: Arc::new(move |card, chat| {
+                    threaded_relay.as_ref().is_some_and(|r| r.threaded_in(card, chat))
+                }),
+                remember: Arc::new(move |chat, msg_id, task_id, to| {
+                    messages.remember(chat, msg_id, task_id, to);
+                }),
+            }));
+            task_words_followup::attach_sink(sink.clone());
+            task_words_followup::ensure_started(s.clone());
+            Some(sink)
+        }
+        _ => None,
+    };
     *RUN.lock().unwrap() = Some(Running {
         token,
         poller,
@@ -492,6 +572,7 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         server: s.cloned(),
         outbound,
         followups,
+        task_followups,
     });
 }
 
@@ -506,6 +587,7 @@ pub async fn stop() {
     }
     card_followup::detach_sink(run.followups.as_ref());
     run.desk.stop();
+    task_words_followup::detach_sink(run.task_followups.as_ref());
     run.inbound.stop();
     run.poller.stop();
     run.queue.stop();

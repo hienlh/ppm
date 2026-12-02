@@ -21,11 +21,16 @@ use super::{
     ports::{self, BoxFut, Delivery, Image, SendRequest},
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
+    task_actions::TelegramTasks,
+    task_card_extras,
+    task_common::{TaskOp, TaskPress},
+    task_created::TelegramTaskCreated,
+    task_message::{TaskWordsMessage, TelegramTaskMessages},
     typed_answers::TypedMessage,
     voice::{Bundle, BundleData, Pending as PendingVoices, Voice, VoiceDeps, VoiceWordsAim},
     voice_card::*,
 };
-use crate::notifications::escape_html;
+use crate::{notifications::escape_html, Server};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -54,6 +59,16 @@ pub enum Action {
     Approval(ApprovalPress),
     /// A button on the pinned card desk or a held-reply disambiguation prompt.
     Desk(DeskPress),
+    /// A button on `/tasks`, a created-task card, task messaging, or a task-changes card's Undo.
+    Task(TaskPress),
+}
+
+/// The PPM Tasks pieces wired into the Telegram inbound router.
+pub struct TasksBridge {
+    pub server: Server,
+    pub tasks: Arc<TelegramTasks>,
+    pub created: Arc<TelegramTaskCreated>,
+    pub messages: Arc<TelegramTaskMessages>,
 }
 
 struct Pending {
@@ -98,6 +113,8 @@ pub struct Deps {
     pub approvals: ApprovalCards,
     /// The pinned card desk, when enabled for this bridge.
     pub desk: Option<Arc<CardsDesk>>,
+    /// PPM Tasks deck, created-task cards, task messaging, and task-changes undo.
+    pub tasks: Option<Arc<TasksBridge>>,
 }
 
 pub struct Inbound {
@@ -274,6 +291,7 @@ impl Inbound {
     }
 
     /// Sends a bundle as one message, the voice part (if any) last, and confirms its updates.
+    /// A voice that answers a card or a task goes there instead (`answer_with_voice`).
     pub(super) async fn deliver_bundle(self: &Arc<Self>, chat: &str, bundle: &Bundle, voice: Option<VoicePart>) {
         let (mut parts, images, words) = {
             let b = bundle.lock().unwrap();
@@ -294,6 +312,96 @@ impl Inbound {
             self.deliver(chat, parts.join("\n\n"), images).await;
         }
         self.confirm(bundle);
+    }
+
+    async fn voice_words_aim(&self, chat: &str, m: &Value) -> Option<VoiceWordsAim> {
+        let replied = m["reply_to_message"]["message_id"].as_i64();
+        let is_card = match replied {
+            Some(id) => self.deps.cards.is_card_message(chat, id).await,
+            None => false,
+        };
+        let aimed = is_card
+            || self.deps.approvals.wants_words(chat, replied)
+            || self
+                .deps
+                .tasks
+                .as_ref()
+                .is_some_and(|tb| tb.messages.wants(chat, replied).is_some());
+        aimed.then(|| VoiceWordsAim {
+            message_id: m["message_id"].as_i64().unwrap_or(0),
+            reply_to_message_id: replied,
+        })
+    }
+
+    async fn answer_with_voice(self: &Arc<Self>, chat: &str, aim: &VoiceWordsAim, voice: &VoicePart) {
+        let replied = aim.reply_to_message_id;
+        let text = voice.transcript.clone();
+        if let Some(said) = self.deps.approvals.typed(
+            chat,
+            &TypedMessage {
+                text: text.clone(),
+                reply_to_message_id: replied,
+                not_the_users: false,
+                has_photo: false,
+            },
+        ) {
+            if !voice.path.is_empty() {
+                let _ = std::fs::remove_file(&voice.path);
+            }
+            self.reply(chat, said, None);
+            return;
+        }
+        if let Some(replied_id) = replied {
+            if self.deps.cards.is_card_message(chat, replied_id).await {
+                let reply = CardReplyMessage {
+                    text: text.clone(),
+                    images: vec![],
+                    reply_to_message_id: replied_id,
+                    message_id: Some(aim.message_id),
+                    not_the_users: false,
+                    voice: Some(json!({"path": voice.path, "durationSec": voice.duration_sec})),
+                };
+                let me = self.clone();
+                let chat_s = chat.to_owned();
+                let ask = move |card: &str, pending: &str| {
+                    me.mint(
+                        &chat_s,
+                        &format!("anyway:{pending}"),
+                        Action::Card(CardPress {
+                            card_id: card.into(),
+                            op: "send_anyway".into(),
+                            draft_sha256: None,
+                            option_id: None,
+                            pending_id: Some(pending.into()),
+                        }),
+                    )
+                };
+                let say = |s: Say| self.reply(chat, s.html, s.markup);
+                if self.deps.cards.clone().reply(chat, reply, &ask, &say).await {
+                    return;
+                }
+            }
+        }
+        if let Some(tb) = &self.deps.tasks {
+            if let Some(task_aim) = tb.messages.wants(chat, replied) {
+                tb.messages
+                    .take(
+                        chat,
+                        TaskWordsMessage {
+                            text,
+                            message_id: aim.message_id,
+                            reply_to_message_id: replied,
+                            not_the_users: false,
+                            has_photo: false,
+                            voice: Some(json!({"path": voice.path, "durationSec": voice.duration_sec})),
+                        },
+                        task_aim,
+                    )
+                    .await;
+                return;
+            }
+        }
+        self.deliver(chat, encode_voice_part(voice), vec![]).await;
     }
 
     pub fn dispatch(self: &Arc<Self>, update: Value) {
@@ -364,6 +472,11 @@ impl Inbound {
             self.forget_chat(&c);
         }
         self.voice.stop();
+        if let Some(tb) = &self.deps.tasks {
+            tb.created.detach();
+            tb.tasks.stop();
+            tb.messages.stop();
+        }
     }
 
     /// Drops what a chat had gathered; its updates are confirmed so they are not read again.
@@ -386,6 +499,11 @@ impl Inbound {
         self.voice.forget_chat(chat);
         if let Some(ref h) = self.held_replies {
             h.forget_chat(chat);
+        }
+        if let Some(tb) = &self.deps.tasks {
+            tb.tasks.forget_chat(chat);
+            tb.created.forget_chat(chat);
+            tb.messages.forget_chat(chat);
         }
     }
 
@@ -534,11 +652,37 @@ impl Inbound {
         }
         // A reply to one of the Assistant's cards answers that card, word for word, and is never merged into a gathered
         // message. One sent while PPM was off is not: it is asked about below like any other.
-        if let Some(replied) = m["reply_to_message"]["message_id"].as_i64() {
-            let recent = (self.deps.now_ms)() - m["date"].as_i64().unwrap_or(0) * 1000 <= BACKLOG_AGE_MS;
+        let recent = (self.deps.now_ms)() - m["date"].as_i64().unwrap_or(0) * 1000 <= BACKLOG_AGE_MS;
+        let replied = m["reply_to_message"]["message_id"].as_i64();
+        if let Some(replied) = replied {
             if recent && self.deps.cards.is_card_message(chat, replied).await {
                 self.flush(chat).await;
                 if self.answer_card(chat, m, replied, from.is_some(), has_photo).await {
+                    return false;
+                }
+            }
+        }
+        // A reply to a task card, or the message after "Message about this task" (or "Ask manager"),
+        // goes to the chat working on that task (or to the manager chat) rather than to the Assistant.
+        // One sent while PPM was off is not: it is asked about below, like any other.
+        if recent {
+            if let Some(tb) = &self.deps.tasks {
+                if let Some(aim) = tb.messages.wants(chat, replied) {
+                    self.flush(chat).await;
+                    tb.messages
+                        .take(
+                            chat,
+                            TaskWordsMessage {
+                                text: text.to_owned(),
+                                message_id: m["message_id"].as_i64().unwrap_or(0),
+                                reply_to_message_id: replied,
+                                not_the_users: from.is_some() || m["via_bot"].is_object(),
+                                has_photo,
+                                voice: None,
+                            },
+                            aim,
+                        )
+                        .await;
                     return false;
                 }
             }
@@ -643,7 +787,15 @@ impl Inbound {
         let quiet = |on: bool| self.deps.codes.mint(chat, &format!("quiet:{chat}:{update_id}"), Action::Quiet { on });
         let relay_card = |card: Relayed| self.deps.approvals.relayed(chat, card);
         let cards_cb = || self.deps.desk.as_ref().and_then(|d| d.resend(chat));
-        let cards: Option<&(dyn Fn() -> Option<String> + Sync)> = self.deps.desk.as_ref().map(|_| &cards_cb as &(dyn Fn() -> Option<String> + Sync));
+        let cards: Option<&(dyn Fn() -> Option<String> + Sync)> =
+            self.deps.desk.as_ref().map(|_| &cards_cb as &(dyn Fn() -> Option<String> + Sync));
+        let show_tasks = |args: &str| {
+            if let Some(tb) = &self.deps.tasks {
+                tb.tasks.show_deck(chat, args, &|html| self.reply(chat, html, None));
+            }
+        };
+        let tasks: Option<&(dyn Fn(&str) + Sync)> =
+            self.deps.tasks.as_ref().map(|_| &show_tasks as &(dyn Fn(&str) + Sync));
         let ctx = Ctx {
             chat_id: chat,
             reply: &reply,
@@ -651,6 +803,7 @@ impl Inbound {
             quiet_code: &quiet,
             relay_card: &relay_card,
             cards,
+            tasks,
         };
         commands::run_command(cmd, &ctx, self.deps.backend.as_ref()).await;
     }
@@ -694,15 +847,13 @@ impl Inbound {
             return false;
         }
         if let Some(words) = self.voice_words_aim(chat, m).await {
-            // Like typed words to a card, it is never merged into a gathered message: what was gathered
-            // goes first, and nothing sent while it is read joins it.
+            // Like typed words to a card or task, it is never merged into a gathered message: what was
+            // gathered goes first, and nothing sent while it is read joins it.
             self.flush(chat).await;
             let bundle = Arc::new(Mutex::new(BundleData {
                 update_ids: vec![update_id],
-                parts: vec![],
-                images: vec![],
-                voice: None,
                 words: Some(words),
+                ..Default::default()
             }));
             self.voice.start(self, chat, m, bundle, audio_ext);
             return true;
@@ -724,73 +875,6 @@ impl Inbound {
         };
         self.voice.start(self, chat, m, bundle, audio_ext);
         true
-    }
-
-    async fn voice_words_aim(&self, chat: &str, m: &Value) -> Option<VoiceWordsAim> {
-        let replied_to = m["reply_to_message"]["message_id"].as_i64();
-        let is_card = match replied_to {
-            Some(id) => self.deps.cards.is_card_message(chat, id).await,
-            None => false,
-        };
-        let aimed = is_card || self.deps.approvals.wants_words(chat, replied_to);
-        aimed.then(|| VoiceWordsAim {
-            message_id: m["message_id"].as_i64(),
-            reply_to_message_id: replied_to,
-        })
-    }
-
-    async fn answer_with_voice(self: &Arc<Self>, chat: &str, aim: &VoiceWordsAim, voice: &VoicePart) {
-        let replied_to = aim.reply_to_message_id;
-        let text = voice.transcript.clone();
-        let spoken = json!({ "path": voice.path, "durationSec": voice.duration_sec });
-        let said = self.deps.approvals.typed(
-            chat,
-            &TypedMessage {
-                text: text.clone(),
-                reply_to_message_id: replied_to,
-                not_the_users: false,
-                has_photo: false,
-            },
-        );
-        if let Some(said) = said {
-            // A question's answer is its words: nothing names the audio, so it is not kept.
-            let _ = std::fs::remove_file(&voice.path);
-            self.reply(chat, said, None);
-            return;
-        }
-        if let Some(replied) = replied_to {
-            if self.deps.cards.is_card_message(chat, replied).await {
-                let reply = CardReplyMessage {
-                    text,
-                    images: vec![],
-                    reply_to_message_id: replied,
-                    message_id: aim.message_id,
-                    not_the_users: false,
-                    voice: Some(spoken),
-                };
-                let me = self.clone();
-                let chat_s = chat.to_owned();
-                let ask = move |card: &str, pending: &str| {
-                    me.mint(
-                        &chat_s,
-                        &format!("anyway:{pending}"),
-                        Action::Card(CardPress {
-                            card_id: card.into(),
-                            op: "send_anyway".into(),
-                            draft_sha256: None,
-                            option_id: None,
-                            pending_id: Some(pending.into()),
-                        }),
-                    )
-                };
-                let say = |s: Say| self.reply(chat, s.html, s.markup);
-                if self.deps.cards.clone().reply(chat, reply, &ask, &say).await {
-                    return;
-                }
-            }
-        }
-        // Nothing takes it any more (the card moved on while it was read): it goes to the Assistant.
-        self.deliver(chat, encode_voice_part(voice), vec![]).await;
     }
 
     /// A voice message while the feature is off: said plainly, with a button to turn it on when Whisper is there.
@@ -921,12 +1005,41 @@ impl Inbound {
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }
+        // PPM Tasks buttons: undo on a task-changes card, message-about-task / ask-manager,
+        // created-task cards, and `/tasks` deck cards.
+        if let Action::Task(press) = &action {
+            let toast = match &self.deps.tasks {
+                Some(tb) => match press.op {
+                    TaskOp::UndoHistory => task_card_extras::press_task_card_undo(
+                        &tb.server,
+                        &self.deps.queue,
+                        &self.deps.codes,
+                        chat,
+                        press,
+                        &group,
+                        cq,
+                        (self.deps.now_ms)(),
+                    ),
+                    TaskOp::About | TaskOp::Ask => {
+                        // The newest "your next message goes to…" wins: a task's chat takes it from a question card's Other.
+                        self.deps.approvals.stop_typed(chat);
+                        tb.messages.press(chat, press, &group)
+                    }
+                    TaskOp::AboutCancel => tb.messages.press(chat, press, &group),
+                    _ if tb.created.owns(&press.ref_id) => tb.created.press(chat, press, &group),
+                    _ => tb.tasks.press(chat, press, &group).await,
+                },
+                None => "This button is no longer valid.".into(),
+            };
+            let _ = client.answer_callback_query(id, Some(&toast)).await;
+            return;
+        }
         self.deps.codes.drop_group(&group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) => {}
+            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -1171,6 +1284,7 @@ pub mod tests {
             voice,
             cards,
             desk: None,
+            tasks: None,
         });
         Rig { inbound, fake, backend, control, delivered, now, queue }
     }
@@ -1536,6 +1650,7 @@ pub mod tests {
         let inbound = Inbound::new(Deps {
             approvals: approvals.clone(),
             desk: Some(desk.clone()),
+            tasks: None,
             client: c,
             token: "1:x".into(),
             queue: queue.clone(),

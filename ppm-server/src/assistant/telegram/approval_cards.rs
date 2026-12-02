@@ -545,8 +545,6 @@ impl ApprovalCards {
     }
 
     /// The chat's next message is meant for something else now: it stops waiting for a typed answer.
-    // wired by Telegram /tasks task-message about/ask (TS assistant-telegram.service.ts:270), tracked as ppm/14
-    #[allow(dead_code)]
     pub fn stop_typed(&self, chat: &str) {
         self.0.armed.end(chat, WaitEnded::Elsewhere);
     }

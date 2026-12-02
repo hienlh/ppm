@@ -103,6 +103,8 @@ pub struct Ctx<'a> {
     pub relay_card: &'a (dyn Fn(Relayed) + Sync),
     /// Sends the pinned card desk again at the bottom of the chat; returns a note if it is off.
     pub cards: Option<&'a (dyn Fn() -> Option<String> + Sync)>,
+    /// Shows `/tasks` (the task deck) in this chat when available.
+    pub tasks: Option<&'a (dyn Fn(&str) + Sync)>,
 }
 
 /// What "quiet while at PPM" is, said the same way by `/quiet` and its button.
@@ -129,8 +131,11 @@ pub async fn run_command(cmd: &Parsed, ctx: &Ctx<'_>, backend: &dyn Backend) {
                 (ctx.relay_card)(card);
             }
         }
-        // Gap: the task deck and team deck are not in Rust yet; these are the bridge's own fallbacks.
-        "tasks" => reply("Tasks are not available here.".into()),
+        "tasks" => match ctx.tasks {
+            Some(show) => show(&cmd.args),
+            None => reply("Tasks are not available here.".into()),
+        },
+        // Gap: the team deck is not in Rust yet; this is the bridge's own fallback.
         "team" => reply("The team view is not available here.".into()),
         "cards" => match ctx.cards {
             Some(cards) => {

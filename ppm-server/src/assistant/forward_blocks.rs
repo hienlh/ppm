@@ -11,6 +11,19 @@ pub const USER_WORDS_BLOCK_START: &str = "\n\n<ppm-user-words-v1>\n";
 pub const USER_WORDS_BLOCK_END: &str = "\n</ppm-user-words-v1>";
 pub const CARD_CONTEXT_BLOCK_START: &str = "\n\n<ppm-card-context-v1>\n";
 pub const CARD_CONTEXT_BLOCK_END: &str = "\n</ppm-card-context-v1>";
+pub const TASK_REFS_BLOCK_START: &str = "\n\n<ppm-taskref-v1>\n\
+The user's message above is about the PPM task below; PPM attached it (the user opened this chat from the task, \
+or picked the task on Telegram). Read \"this task\", \"it\" and the like in the message as this task unless the \
+user says otherwise. For more than these fields, call ppm_task_get with the task id.\n";
+pub const TASK_REFS_BLOCK_END: &str = "\n</ppm-taskref-v1>";
+const TASK_REF_DISPLAY_PREFIX: &str =
+    "Display data for the user's chip (base64; the same facts as above, nothing more to read here): ";
+pub const MAX_TASK_REFS: usize = 5;
+const TASK_REF_MAX_TITLE: usize = 300;
+const TASK_REF_MAX_NAME: usize = 200;
+const TASK_REF_MAX_STATUS: usize = 80;
+const TASK_REF_MAX_LINK: usize = 600;
+const TASK_REF_MAX_NUMBER: i64 = 10_000_000;
 pub const PROVENANCE_BLOCK_START: &str = "\n\n<ppm-assistant-provenance-v1>\n";
 pub const PROVENANCE_BLOCK_END: &str = "\n</ppm-assistant-provenance-v1>";
 pub const FROM_SESSION_BLOCK_START: &str = "\n\n<ppm-from-session-v1>\n";
@@ -278,6 +291,146 @@ pub fn encode_card_context(content: &str, ctx: Option<&CardContext>) -> Result<S
     Ok(format!("{content}{CARD_CONTEXT_BLOCK_START}{}\n{}{CARD_CONTEXT_BLOCK_END}", card_context_lines(&valid), escape_json(&card_context_json(&valid))))
 }
 
+/// A PPM task reference attached to a user message (`shared/chat-task-ref.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskReference {
+    pub task_id: String,
+    pub reference: String,
+    pub number: i64,
+    pub project_name: String,
+    pub title: String,
+    pub status: String,
+    pub urgency: String,
+    pub due: Option<String>,
+    pub link: String,
+}
+
+fn valid_ymd(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit())
+}
+
+fn valid_task_link(link: &str) -> bool {
+    let rest = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://"));
+    let Some(rest) = rest else { return false };
+    !rest.is_empty() && !rest.chars().any(|c| js_space(c) || matches!(c, '<' | '>' | '"'))
+}
+
+pub fn validate_task_ref(mut r: TaskReference) -> Option<TaskReference> {
+    if !is_uuid(&r.task_id) {
+        return None;
+    }
+    if !is_line(&r.reference, TASK_REF_MAX_NAME + 12)
+        || !is_line(&r.project_name, TASK_REF_MAX_NAME)
+        || !is_line(&r.title, TASK_REF_MAX_TITLE)
+        || !is_line(&r.status, TASK_REF_MAX_STATUS)
+    {
+        return None;
+    }
+    if !(1..=TASK_REF_MAX_NUMBER).contains(&r.number) {
+        return None;
+    }
+    if !matches!(r.urgency.as_str(), "now" | "today" | "week" | "later") {
+        return None;
+    }
+    if r.due.as_deref().is_some_and(|d| !valid_ymd(d)) {
+        return None;
+    }
+    if !is_line(&r.link, TASK_REF_MAX_LINK) || !valid_task_link(&r.link) {
+        return None;
+    }
+    r.task_id = r.task_id.to_lowercase();
+    Some(r)
+}
+
+fn task_ref_lines(r: &TaskReference) -> String {
+    let urgency_text = match r.urgency.as_str() {
+        "now" => "Now",
+        "today" => "Today",
+        "week" => "This week",
+        _ => "Later",
+    };
+    let due = r.due.as_deref().unwrap_or("none");
+    format!(
+        "Task {} (task_id {}): {}\nProject {} · status {} · urgency {} · due {}\nOpen it: {}",
+        quoted(&r.reference),
+        r.task_id,
+        quoted(&r.title),
+        quoted(&r.project_name),
+        quoted(&r.status),
+        urgency_text,
+        due,
+        r.link
+    )
+}
+
+fn task_refs_json(refs: &[TaskReference]) -> String {
+    let j = |s: &str| serde_json::to_string(s).unwrap();
+    let items: Vec<String> = refs
+        .iter()
+        .map(|r| {
+            let due = match &r.due {
+                Some(d) => j(d),
+                None => "null".to_owned(),
+            };
+            format!(
+                "{{\"version\":1,\"taskId\":{},\"ref\":{},\"number\":{},\"projectName\":{},\"title\":{},\"status\":{},\"urgency\":{},\"due\":{},\"link\":{}}}",
+                j(&r.task_id),
+                j(&r.reference),
+                r.number,
+                j(&r.project_name),
+                j(&r.title),
+                j(&r.status),
+                j(&r.urgency),
+                due,
+                j(&r.link)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// `content` followed by the `<ppm-taskref-v1>` block; unchanged when `refs` is empty.
+pub fn encode_task_refs(content: &str, refs: &[TaskReference]) -> Result<String, &'static str> {
+    if refs.is_empty() {
+        return Ok(content.to_owned());
+    }
+    if refs.len() > MAX_TASK_REFS {
+        return Err("Invalid task references");
+    }
+    let mut valid = Vec::with_capacity(refs.len());
+    for r in refs {
+        let checked = validate_task_ref(r.clone()).ok_or("Invalid task references")?;
+        if valid.iter().any(|existing: &TaskReference| existing.task_id == checked.task_id) {
+            return Err("Invalid task references");
+        }
+        valid.push(checked);
+    }
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(task_refs_json(&valid).as_bytes());
+    let readable = valid.iter().map(task_ref_lines).collect::<Vec<_>>().join("\n");
+    Ok(format!(
+        "{content}{TASK_REFS_BLOCK_START}{readable}\n{TASK_REF_DISPLAY_PREFIX}{b64}{TASK_REFS_BLOCK_END}"
+    ))
+}
+
+/// The user-words block, then either the card's block or the task references block (never both).
+pub fn encode_forwarded_with_tasks(
+    content: &str,
+    words: &UserWords,
+    card: Option<&CardContext>,
+    task_refs: &[TaskReference],
+) -> Result<String, &'static str> {
+    if card.is_some() && !task_refs.is_empty() {
+        return Err("A message cannot carry both a card context and task references");
+    }
+    let with_words = encode_forwarded(content, words, card)?;
+    encode_task_refs(&with_words, task_refs)
+}
+
 /// The user-words block, then the card's block when PPM raised the card itself.
 pub fn encode_forwarded(content: &str, words: &UserWords, card: Option<&CardContext>) -> Result<String, &'static str> {
     if card.is_some_and(|c| words.card_id.as_deref().map(str::to_lowercase) != Some(c.card_id.to_lowercase())) {
@@ -396,5 +549,55 @@ mod tests {
         assert!(p_pos < f_pos, "provenance precedes from-session");
         assert!(out.contains("\"startedBy\":\"ppm\",\"untrusted\":false,\"reason\":\"morning_digest\""));
         assert!(out.contains("\"sessionId\":\"sess-1\",\"providerId\":\"claude\",\"projectName\":\"__assistant__\",\"title\":\"PPM Assistant\",\"sentAt\":\"2026-12-01T08:00:00.000Z\",\"kind\":\"assistant\""));
+    }
+
+    #[test]
+    fn task_refs_encode_matches_ts_format_and_rejects_invalid_or_mixed_blocks() {
+        let task_ref = TaskReference {
+            task_id: "0F1E2D3C-4B5A-4968-8776-655443322110".into(),
+            reference: "alpha/12".into(),
+            number: 12,
+            project_name: "alpha".into(),
+            title: "Fix <login> & timeout".into(),
+            status: "In progress".into(),
+            urgency: "today".into(),
+            due: None,
+            link: "http://localhost:8080/project/alpha/task/0f1e2d3c-4b5a-4968-8776-655443322110".into(),
+        };
+        let words = UserWords {
+            card_id: None,
+            channel: "telegram".into(),
+            at_ms: 1_794_816_000_000,
+            ..Default::default()
+        };
+        let encoded = encode_forwarded_with_tasks("fix it now", &words, None, &[task_ref.clone()]).unwrap();
+        assert!(encoded.starts_with("fix it now\n\n<ppm-user-words-v1>\n"));
+        assert!(encoded.contains("\n\n<ppm-taskref-v1>\nThe user's message above is about the PPM task below;"));
+        assert!(encoded.contains(r#"Task "alpha/12" (task_id 0f1e2d3c-4b5a-4968-8776-655443322110): "Fix \u003clogin\u003e \u0026 timeout""#));
+        assert!(encoded.contains("Display data for the user's chip (base64; the same facts as above, nothing more to read here): "));
+        assert!(encoded.ends_with("\n</ppm-taskref-v1>"));
+        // Decode the base64 line and verify exact JSON key order.
+        let b64 = encoded
+            .split(TASK_REF_DISPLAY_PREFIX)
+            .nth(1)
+            .unwrap()
+            .strip_suffix(TASK_REFS_BLOCK_END)
+            .unwrap();
+        use base64::Engine;
+        let json_str = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+        assert_eq!(
+            json_str,
+            r#"[{"version":1,"taskId":"0f1e2d3c-4b5a-4968-8776-655443322110","ref":"alpha/12","number":12,"projectName":"alpha","title":"Fix <login> & timeout","status":"In progress","urgency":"today","due":null,"link":"http://localhost:8080/project/alpha/task/0f1e2d3c-4b5a-4968-8776-655443322110"}]"#
+        );
+        // Rejects duplicate task_id and simultaneous card context + task refs.
+        assert!(encode_task_refs("x", &[task_ref.clone(), task_ref.clone()]).is_err());
+        let card = CardContext {
+            card_id: "0f1e2d3c-4b5a-4968-8776-655443322110".into(),
+            kind: "info".into(),
+            title: "t".into(),
+            body: "b".into(),
+            tasks: Vec::new(),
+        };
+        assert!(encode_forwarded_with_tasks("x", &words, Some(&card), &[task_ref]).is_err());
     }
 }

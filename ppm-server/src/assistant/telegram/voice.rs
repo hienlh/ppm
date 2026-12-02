@@ -94,10 +94,10 @@ impl VoiceDeps for NoVoice {
     }
 }
 
-/// Aim of a voice message answering a card rather than the Assistant itself.
+/// A voice message aimed at a card or a task rather than the Assistant.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoiceWordsAim {
-    pub message_id: Option<i64>,
+    pub message_id: i64,
     pub reply_to_message_id: Option<i64>,
 }
 
