@@ -397,6 +397,7 @@ fn copy_dir_exclusive_with_hook(
     Ok(())
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum RenameError {
     AlreadyExists,
     Exdev,
@@ -404,17 +405,28 @@ enum RenameError {
     Other(String),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn map_posix_rename_errno(err: rustix::io::Errno) -> RenameError {
+    use rustix::io::Errno;
+    match err {
+        Errno::EXIST | Errno::NOTEMPTY => RenameError::AlreadyExists,
+        Errno::XDEV => RenameError::Exdev,
+        Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP => RenameError::Unsupported,
+        // On Darwin ENOTSUP (45) is distinct from EOPNOTSUPP (102) and is what
+        // renameatx_np(2) returns when the filesystem lacks RENAME_EXCL support.
+        #[cfg(target_os = "macos")]
+        Errno::NOTSUP => RenameError::Unsupported,
+        e => RenameError::Other(e.to_string()),
+    }
+}
+
+/// Atomic non-replacing rename: invokes `renameat2(..., RENAME_NOREPLACE)` on Linux and
+/// `renameatx_np(AT_FDCWD, ..., RENAME_EXCL)` on macOS (via `rustix::fs::renameat_with`,
+/// which returns `ENOSYS` if `renameatx_np` is unavailable).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_noreplace(from: &Path, to: &Path) -> Result<(), RenameError> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
-    use rustix::io::Errno;
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(()),
-        Err(Errno::EXIST | Errno::NOTEMPTY) => Err(RenameError::AlreadyExists),
-        Err(Errno::XDEV) => Err(RenameError::Exdev),
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => Err(RenameError::Unsupported),
-        Err(e) => Err(RenameError::Other(e.to_string())),
-    }
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(map_posix_rename_errno)
 }
 
 #[cfg(windows)]
@@ -438,7 +450,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> Result<(), RenameError> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn rename_noreplace(_from: &Path, _to: &Path) -> Result<(), RenameError> {
     Err(RenameError::Unsupported)
 }
@@ -474,7 +486,8 @@ fn publish_via_dest_volume_copy_with(
 
 /// Publishes `from` to `to` without replacing any existing file, symlink, empty dir, or
 /// non-empty dir. Never creates `to` before all files are staged: uses atomic
-/// `renameat2(RENAME_NOREPLACE)`, staging into a sibling tempdir on `to`'s volume on `EXDEV`,
+/// `renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS, or
+/// non-replacing move on Windows, staging into a sibling tempdir on `to`'s volume on `EXDEV`,
 /// and failing before exposing `to` if the filesystem lacks atomic non-replacing rename.
 fn publish_dir_noreplace_with(
     from: &Path,
@@ -1405,5 +1418,78 @@ mod tests {
         assert_eq!(res["companions"], json!(["alpha", "brand"]));
         assert_all_requested_files(&skills_dir);
         assert_no_staging_leftovers(&skills_dir);
+    }
+
+    #[test]
+    fn rename_noreplace_moves_absent_target_and_refuses_existing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Moving into an absent destination succeeds and preserves contents.
+        let src_ok = dir.path().join("src-ok");
+        write_file_exclusive(&src_ok.join("SKILL.md"), b"FRESH").unwrap();
+        let dst_ok = dir.path().join("dst-ok");
+        rename_noreplace(&src_ok, &dst_ok).expect("rename into absent destination must succeed");
+        assert!(!src_ok.exists());
+        assert_eq!(std::fs::read(dst_ok.join("SKILL.md")).unwrap(), b"FRESH");
+
+        // Refuses replacing an existing regular file without clobbering it.
+        let src_file = dir.path().join("src-file");
+        write_file_exclusive(&src_file.join("SKILL.md"), b"NEW").unwrap();
+        let dst_file = dir.path().join("dst-file");
+        write_file_exclusive(&dst_file, b"KEEP-FILE").unwrap();
+        assert_eq!(rename_noreplace(&src_file, &dst_file), Err(RenameError::AlreadyExists));
+        assert!(src_file.join("SKILL.md").is_file());
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"KEEP-FILE");
+
+        // Refuses replacing an existing empty directory (plain rename(2) would overwrite it).
+        let src_empty = dir.path().join("src-empty");
+        write_file_exclusive(&src_empty.join("SKILL.md"), b"NEW").unwrap();
+        let dst_empty = dir.path().join("dst-empty");
+        std::fs::create_dir(&dst_empty).unwrap();
+        assert_eq!(rename_noreplace(&src_empty, &dst_empty), Err(RenameError::AlreadyExists));
+        assert!(src_empty.join("SKILL.md").is_file());
+        assert!(dst_empty.is_dir() && !dst_empty.join("SKILL.md").exists());
+
+        // Refuses replacing an existing non-empty directory.
+        let src_nonempty = dir.path().join("src-nonempty");
+        write_file_exclusive(&src_nonempty.join("SKILL.md"), b"NEW").unwrap();
+        let dst_nonempty = dir.path().join("dst-nonempty");
+        write_file_exclusive(&dst_nonempty.join("SKILL.md"), b"KEEP-DIR").unwrap();
+        assert_eq!(rename_noreplace(&src_nonempty, &dst_nonempty), Err(RenameError::AlreadyExists));
+        assert_eq!(std::fs::read(dst_nonempty.join("SKILL.md")).unwrap(), b"KEEP-DIR");
+
+        // Refuses replacing an existing dangling symlink without following or overwriting it.
+        #[cfg(unix)]
+        {
+            let src_link = dir.path().join("src-link");
+            write_file_exclusive(&src_link.join("SKILL.md"), b"NEW").unwrap();
+            let dst_link = dir.path().join("dst-link");
+            std::os::unix::fs::symlink(dir.path().join("dangling-target"), &dst_link).unwrap();
+            assert_eq!(rename_noreplace(&src_link, &dst_link), Err(RenameError::AlreadyExists));
+            assert!(std::fs::symlink_metadata(&dst_link).unwrap().file_type().is_symlink());
+            assert!(src_link.join("SKILL.md").is_file());
+        }
+
+        // Missing source maps to Other rather than AlreadyExists or Unsupported.
+        let missing_src = dir.path().join("does-not-exist");
+        let missing_dst = dir.path().join("never-created");
+        assert!(matches!(rename_noreplace(&missing_src, &missing_dst), Err(RenameError::Other(_))));
+        assert!(std::fs::symlink_metadata(&missing_dst).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn posix_rename_errno_mapping_matches_semantics() {
+        use rustix::io::Errno;
+        assert_eq!(map_posix_rename_errno(Errno::EXIST), RenameError::AlreadyExists);
+        assert_eq!(map_posix_rename_errno(Errno::NOTEMPTY), RenameError::AlreadyExists);
+        assert_eq!(map_posix_rename_errno(Errno::XDEV), RenameError::Exdev);
+        assert_eq!(map_posix_rename_errno(Errno::INVAL), RenameError::Unsupported);
+        assert_eq!(map_posix_rename_errno(Errno::NOSYS), RenameError::Unsupported);
+        assert_eq!(map_posix_rename_errno(Errno::OPNOTSUPP), RenameError::Unsupported);
+        #[cfg(target_os = "macos")]
+        assert_eq!(map_posix_rename_errno(Errno::NOTSUP), RenameError::Unsupported);
+        assert!(matches!(map_posix_rename_errno(Errno::NOENT), RenameError::Other(_)));
+        assert!(matches!(map_posix_rename_errno(Errno::ACCESS), RenameError::Other(_)));
     }
 }
