@@ -568,15 +568,16 @@ mod tests {
 
     #[test]
     fn a_delete_takes_one_chats_grants_and_no_others() {
+        // Ids no other test uses: a delete stamps its id in the process-wide ledger, which a record of the same id in a test running beside this one would meet.
         let (c, h) = (db(), home("revocation"));
-        rec(&c, &h, "chat-reqxxxx1", &[turn("sess-bbbbbbbb", "turn-0001")]);
-        rec(&c, &h, "chat-reqyyyy1", &[turn("sess-bbbbbbbb", "turn-0001")]);
-        delete(&h, &["chat-reqxxxx1".to_owned()]);
-        assert!(find(&c, &h, "chat-reqxxxx1", None, "sess-bbbbbbbb", "turn-0001").is_none());
-        assert!(!any_for_session(&c, &h, "chat-reqxxxx1", "sess-bbbbbbbb"));
-        assert!(find(&c, &h, "chat-reqyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_some(), "the other chat's grant stays");
-        delete(&h, &["chat-reqxxxx1".to_owned(), "chat-neverhad1".to_owned()]);
-        assert!(find(&c, &h, "chat-reqyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_some(), "deleting again, or an id with no ledger, changes nothing");
+        rec(&c, &h, "chat-delxxxx1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        rec(&c, &h, "chat-delyyyy1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        delete(&h, &["chat-delxxxx1".to_owned()]);
+        assert!(find(&c, &h, "chat-delxxxx1", None, "sess-bbbbbbbb", "turn-0001").is_none());
+        assert!(!any_for_session(&c, &h, "chat-delxxxx1", "sess-bbbbbbbb"));
+        assert!(find(&c, &h, "chat-delyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_some(), "the other chat's grant stays");
+        delete(&h, &["chat-delxxxx1".to_owned(), "chat-neverhad1".to_owned()]);
+        assert!(find(&c, &h, "chat-delyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_some(), "deleting again, or an id with no ledger, changes nothing");
     }
 
     #[test]

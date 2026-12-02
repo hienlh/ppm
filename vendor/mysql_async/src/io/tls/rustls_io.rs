@@ -79,6 +79,8 @@ impl Endpoint {
         forwarded: bool,
     ) -> Result<()> {
         // PPM-PATCH: a socket of the local machine is not secured; the near end of a tunnel is, like TCP.
+        #[cfg(not(unix))]
+        let _ = forwarded;
         #[cfg(unix)]
         if self.is_socket() && !forwarded {
             // won't secure socket connection
@@ -95,6 +97,18 @@ impl Endpoint {
                 *self = Endpoint::SecureSocket(connection);
                 return Ok(());
             }
+        }
+        // PPM-PATCH: a caller-provided pre-connected stream (e.g. an SSH channel) upgrades to TLS like TCP.
+        if let Endpoint::Custom(_) = self {
+            let server_name = ServerName::try_from(domain.as_str())
+                .map_err(TlsError::InvalidDnsName)?
+                .to_owned();
+            let Endpoint::Custom(stream) = std::mem::replace(self, Endpoint::Plain(None)) else {
+                unreachable!()
+            };
+            let connection = tls_connector.connect(server_name, stream).await?;
+            *self = Endpoint::SecureCustom(connection);
+            return Ok(());
         }
 
         *self = match self {
@@ -113,6 +127,8 @@ impl Endpoint {
             Endpoint::Socket(_) => unreachable!(),
             #[cfg(unix)]
             Endpoint::SecureSocket(_) => unreachable!(),
+            // PPM-PATCH
+            Endpoint::Custom(_) | Endpoint::SecureCustom(_) => unreachable!(),
         };
 
         Ok(())

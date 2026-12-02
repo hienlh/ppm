@@ -4,18 +4,10 @@ use serde_json::{json, Value};
 use std::io::Read;
 
 fn alive(value: &Value) -> bool {
-    use rustix::process::{test_kill_process, Pid};
     value
         .as_i64()
-        .and_then(|v| i32::try_from(v).ok())
-        .filter(|v| *v > 0)
-        .and_then(Pid::from_raw)
-        .is_some_and(|pid| {
-            matches!(
-                test_kill_process(pid),
-                Ok(()) | Err(rustix::io::Errno::PERM)
-            )
-        })
+        .and_then(crate::platform::ProcessId::from_i64)
+        .is_some_and(crate::platform::pid_exists)
 }
 
 fn origin(value: &Value) -> Option<String> {

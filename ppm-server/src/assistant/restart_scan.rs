@@ -593,9 +593,12 @@ pub fn scan(db: &Connection, deps: &dyn ScanDeps, since: i64, restart_at: i64, r
 
 /// Where the Claude CLI may keep its task files on this machine.
 pub fn claude_task_bases() -> Vec<PathBuf> {
-    let uid = rustix::process::getuid().as_raw();
     let tmp = std::env::temp_dir();
-    let mut bases = vec![tmp.join("claude"), tmp.join(format!("claude-{uid}")), PathBuf::from(format!("/tmp/claude-{uid}"))];
+    let mut bases = vec![tmp.join("claude")];
+    if let Some(uid) = crate::platform::current_uid() {
+        bases.push(tmp.join(format!("claude-{uid}")));
+        bases.push(PathBuf::from(format!("/tmp/claude-{uid}")));
+    }
     let mut seen = HashSet::new();
     bases.retain(|b| seen.insert(b.clone()));
     bases
@@ -615,14 +618,12 @@ impl TaskOutputProbe {
     }
 
     fn folders(&self) -> Vec<PathBuf> {
-        use std::os::unix::fs::MetadataExt;
         let mut cached = self.folders.lock().unwrap();
         cached
             .get_or_insert_with(|| {
-                let uid = rustix::process::getuid().as_raw();
                 let mut out = vec![];
                 for base in &self.bases {
-                    if std::fs::metadata(base).map(|m| m.uid() != uid).unwrap_or(true) {
+                    if !crate::platform::is_path_owned_by_current_user(base).unwrap_or(false) {
                         continue;
                     }
                     for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {

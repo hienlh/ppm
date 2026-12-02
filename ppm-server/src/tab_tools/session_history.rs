@@ -1024,14 +1024,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_deleted_chat_and_a_removed_project_end_the_read() {
+        // Ids no other test uses: the delete below stamps its id in the process-wide grant ledger.
         let c = cross();
-        sent_by(&c, "chat-reqxxxx1", "other", "turn-0001");
-        sent_by(&c, "chat-reqyyyy1", "other", "turn-0001");
+        sent_by(&c, "chat-delxxxx2", "other", "turn-0001");
+        sent_by(&c, "chat-delyyyy2", "other", "turn-0001");
         c.db.execute("DELETE FROM projects WHERE name='other'", []).unwrap();
-        assert_eq!(outcome(&c, "chat-reqxxxx1", None, false, &["turn-0001"]).await, ("not_permitted", "Project other is no longer configured in PPM.".to_owned()));
+        assert_eq!(outcome(&c, "chat-delxxxx2", None, false, &["turn-0001"]).await, ("not_permitted", "Project other is no longer configured in PPM.".to_owned()));
         c.db.execute("INSERT INTO projects(name,path,sort_order) VALUES('other','/nonexistent/ppm-tt/other',1)", []).unwrap();
-        turn_grants::delete(&c.server.home, &["chat-reqxxxx1".to_owned()]);
-        assert_eq!(outcome(&c, "chat-reqxxxx1", None, false, &["turn-0001"]).await.0, "not_permitted", "the deleted chat's grant is gone");
-        assert_eq!(outcome(&c, "chat-reqyyyy1", None, false, &["turn-0001"]).await.0, "session_missing", "another chat's grant is not");
+        turn_grants::delete(&c.server.home, &["chat-delxxxx2".to_owned()]);
+        assert_eq!(outcome(&c, "chat-delxxxx2", None, false, &["turn-0001"]).await.0, "not_permitted", "the deleted chat's grant is gone");
+        assert_eq!(outcome(&c, "chat-delyyyy2", None, false, &["turn-0001"]).await.0, "session_missing", "another chat's grant is not");
     }
 }

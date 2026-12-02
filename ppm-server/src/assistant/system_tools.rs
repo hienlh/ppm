@@ -264,7 +264,7 @@ async fn ppm_status(s: &Server) -> Result<String, String> {
     let now = now_ms();
     let uptime_sec = crate::process_uptime_secs().round() as i64;
     let pid = std::process::id();
-    let ppid = rustix::process::getppid().map(|p| p.as_raw_nonzero().get() as i64).unwrap_or(0);
+    let ppid = crate::platform::parent_pid().unwrap_or(0);
     let home = s.home.clone();
     let inst = super::cli_reference::current_instance(s);
     let db_file = Path::new(&inst.db_file)
@@ -1363,13 +1363,7 @@ fn read_linux_processes() -> Option<Vec<ProcessRow>> {
 }
 
 async fn disk_space(path: String) -> Option<(i64, i64)> {
-    let task = tokio::task::spawn_blocking(move || {
-        let s = rustix::fs::statvfs(path.as_str()).ok()?;
-        let bsize = if s.f_frsize > 0 { s.f_frsize } else { s.f_bsize };
-        let total_mb = ((s.f_blocks as f64 * bsize as f64) / MB_F64).round() as i64;
-        let free_mb = ((s.f_bavail as f64 * bsize as f64) / MB_F64).round() as i64;
-        Some((total_mb, free_mb))
-    });
+    let task = tokio::task::spawn_blocking(move || crate::platform::disk_space_mb(&path));
     tokio::time::timeout(Duration::from_millis(DISK_TIMEOUT_MS), task)
         .await
         .ok()

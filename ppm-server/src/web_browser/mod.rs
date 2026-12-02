@@ -480,14 +480,14 @@ async fn clear_data(State(s): State<Server>, headers: HeaderMap) -> Response {
 pub async fn ws_upgrade(
     State(s): State<Server>,
     headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Response {
     let ctx = match load_access_context(&s).await {
         Ok(c) => c,
         Err(r) => return r,
     };
-    if ctx.auth_enabled && !s.token.is(q.get("token").map(String::as_str)) {
+    if !api::ws_token_ok(&s, raw.as_deref(), ctx.auth_enabled) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
     let host = request_host(&headers);

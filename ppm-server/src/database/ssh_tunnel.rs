@@ -28,6 +28,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -143,41 +144,88 @@ pub(crate) fn local_user() -> String {
             return v;
         }
     }
-    let uid = rustix::process::getuid().as_raw().to_string();
-    std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|t| t.lines().find_map(|l| {
-            let f: Vec<&str> = l.split(':').collect();
-            (f.len() > 2 && f[2] == uid).then(|| f[0].to_string())
-        }))
-        .unwrap_or_default()
+    #[cfg(windows)]
+    if let Some(v) = std::env::var("USERNAME").ok().filter(|v| !v.is_empty()) {
+        return v;
+    }
+    #[cfg(unix)]
+    {
+        let uid = crate::platform::current_uid()
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        if !uid.is_empty() {
+            return std::fs::read_to_string("/etc/passwd")
+                .ok()
+                .and_then(|t| {
+                    t.lines().find_map(|l| {
+                        let f: Vec<&str> = l.split(':').collect();
+                        (f.len() > 2 && f[2] == uid).then(|| f[0].to_string())
+                    })
+                })
+                .unwrap_or_default();
+        }
+    }
+    String::new()
 }
 
 /// Relative to the user's runtime directory: systemd's own agent unit, GNOME (gcr, then keyring), gpg-agent.
+#[cfg(unix)]
 const RUNTIME_SOCKETS: [&str; 4] = ["ssh-agent.socket", "gcr/ssh", "keyring/ssh", "gnupg/S.gpg-agent.ssh"];
 
+#[cfg(unix)]
 fn is_socket(p: &std::path::Path) -> bool {
     use std::os::unix::fs::FileTypeExt;
     std::fs::metadata(p).is_ok_and(|m| m.file_type().is_socket())
 }
 
-/// The agent socket to authenticate with, or None when the host has none. `SSH_AUTH_SOCK` is not enough: a PPM started
-/// by its service unit gets none even while the desktop beside it has an agent.
+/// The agent socket (Unix) or named pipe (Windows) to authenticate with, or None when the host has none.
+/// `SSH_AUTH_SOCK` is not enough on Linux: a PPM started by its service unit gets none even while the desktop
+/// beside it has an agent.
 pub(crate) fn find_agent() -> Option<PathBuf> {
-    if let Some(given) = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
-        if is_socket(&given) {
-            return Some(given);
+    #[cfg(unix)]
+    {
+        if let Some(given) = std::env::var_os("SSH_AUTH_SOCK")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if is_socket(&given) {
+                return Some(given);
+            }
         }
+        let mut dirs: Vec<PathBuf> = vec![];
+        if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
+            dirs.push(d.into());
+        }
+        if let Some(uid) = crate::platform::current_uid() {
+            let own = PathBuf::from(format!("/run/user/{uid}"));
+            if !dirs.contains(&own) {
+                dirs.push(own);
+            }
+        }
+        dirs.iter()
+            .flat_map(|d| RUNTIME_SOCKETS.iter().map(move |n| d.join(n)))
+            .find(|p| is_socket(p))
     }
-    let mut dirs: Vec<PathBuf> = vec![];
-    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
-        dirs.push(d.into());
+    #[cfg(windows)]
+    {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let pipe_exists = |p: &std::path::Path| -> bool {
+            match std::fs::metadata(p) {
+                Ok(_) => true,
+                Err(e) => e.raw_os_error() == Some(ERROR_PIPE_BUSY),
+            }
+        };
+        if let Some(given) = std::env::var_os("SSH_AUTH_SOCK")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if pipe_exists(&given) {
+                return Some(given);
+            }
+        }
+        let default_pipe = PathBuf::from(r"\\.\pipe\openssh-ssh-agent");
+        pipe_exists(&default_pipe).then_some(default_pipe)
     }
-    let own = PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()));
-    if !dirs.contains(&own) {
-        dirs.push(own);
-    }
-    dirs.iter().flat_map(|d| RUNTIME_SOCKETS.iter().map(move |n| d.join(n))).find(|p| is_socket(p))
 }
 
 // ---- known hosts --------------------------------------------------------------------------------------------------
@@ -226,7 +274,6 @@ fn fingerprint_of_blob(blob: &str) -> String {
 pub(crate) fn check_host_key(file: &std::path::Path, host: &str, port: u16, key: &PublicKey) -> io::Result<HostKeyCheck> {
     use base64::Engine;
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let name = known_host_name(host, port);
     let fingerprint = fingerprint_of(key);
     let blob = base64::engine::general_purpose::STANDARD.encode(key.to_bytes().map_err(|e| io::Error::other(e.to_string()))?);
@@ -254,9 +301,9 @@ pub(crate) fn check_host_key(file: &std::path::Path, host: &str, port: u16, key:
         });
     }
     if let Some(dir) = file.parent() {
-        std::fs::DirBuilder::new().mode(0o700).recursive(true).create(dir)?;
+        crate::platform::create_dir_all_private_0700(dir)?;
     }
-    let mut out = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(file)?;
+    let mut out = crate::platform::open_append_create_private_0600(file)?;
     writeln!(out, "{name} {} {blob}", key.algorithm().as_str())?;
     Ok(HostKeyCheck::Added(fingerprint))
 }
@@ -468,7 +515,14 @@ async fn login(handle: &mut Handle<HopHandler>, hop: &Hop, s: &Settings) -> Resu
                 ));
             };
             let agent_failed = |e: keys::Error| SshError::hinted(Kind::Agent, format!("The SSH agent failed: {e}"), "Check that the agent is running and holds a key (ssh-add -l).");
-            let mut agent = keys::agent::client::AgentClient::connect_uds(&socket).await.map_err(agent_failed)?;
+            #[cfg(unix)]
+            let mut agent = keys::agent::client::AgentClient::connect_uds(&socket)
+                .await
+                .map_err(agent_failed)?;
+            #[cfg(windows)]
+            let mut agent = keys::agent::client::AgentClient::connect_named_pipe(&socket)
+                .await
+                .map_err(agent_failed)?;
             let identities = agent.request_identities().await.map_err(agent_failed)?;
             let hash = handle.best_supported_rsa_hash().await.map_err(broken)?.flatten();
             for identity in identities {
@@ -843,6 +897,7 @@ pub(crate) fn open_count() -> usize {
 /// the database is plain TCP. Only the owner of this process can reach the socket (a 0700 directory, a 0600 socket) and the
 /// peer's uid is checked again on accept: a connection from anyone else is dropped and the wait goes on. The first accepted
 /// connection is the only one: the directory is removed at once and the listener closed (or after 30 s without a peer).
+#[cfg(unix)]
 pub(crate) async fn socket_bridge(settings: &Settings, target: &Target) -> Result<PathBuf, SshError> {
     // The login first, so its failure is reported as the tunnel's, not as a driver that found nothing at the socket.
     let stream = open(settings, target).await?;

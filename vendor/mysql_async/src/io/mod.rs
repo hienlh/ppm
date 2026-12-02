@@ -11,7 +11,6 @@ pub use self::{read_packet::ReadPacket, write_packet::WritePacket};
 use bytes::BytesMut;
 use futures_core::{ready, stream};
 use mysql_common::proto::codec::PacketCodec as PacketCodecInner;
-#[cfg(unix)]
 use tokio::io::AsyncWriteExt;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ErrorKind::Interrupted, ReadBuf},
@@ -115,6 +114,48 @@ impl Encoder<PooledBuf> for PacketCodec {
     }
 }
 
+/// PPM-PATCH: type-erased caller-owned async stream (e.g. an SSH channel), bound directly to a
+/// single `Conn` without opening any local listening socket.
+pub(crate) trait CustomStream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> CustomStream for T {}
+
+/// PPM-PATCH: debug-printable wrapper around a boxed [`CustomStream`].
+pub(crate) struct BoxedStream(Box<dyn CustomStream>);
+
+impl fmt::Debug for BoxedStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CustomStream")
+    }
+}
+
+impl AsyncRead for BoxedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BoxedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0).poll_shutdown(cx)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Endpoint {
     Plain(Option<TcpStream>),
@@ -127,6 +168,11 @@ pub(crate) enum Endpoint {
     /// PPM-PATCH: a forwarded socket after the TLS handshake.
     #[cfg(all(unix, feature = "rustls-tls"))]
     SecureSocket(tokio_rustls::client::TlsStream<Socket>),
+    /// PPM-PATCH: a pre-connected caller-owned stream (treated as remote transport, never a local socket).
+    Custom(BoxedStream),
+    /// PPM-PATCH: a pre-connected caller-owned stream after the TLS handshake.
+    #[cfg(feature = "rustls-tls")]
+    SecureCustom(tokio_rustls::client::TlsStream<BoxedStream>),
 }
 
 /// This future will check that TcpStream is live.
@@ -190,6 +236,16 @@ impl Endpoint {
                 let _ = stream.write(&[]).await?;
                 Ok(())
             }
+            // PPM-PATCH
+            Endpoint::Custom(stream) => {
+                let _ = stream.write(&[]).await?;
+                Ok(())
+            }
+            #[cfg(feature = "rustls-tls")]
+            Endpoint::SecureCustom(stream) => {
+                let _ = stream.write(&[]).await?;
+                Ok(())
+            }
             Endpoint::Plain(None) => unreachable!(),
         }
     }
@@ -198,6 +254,11 @@ impl Endpoint {
     pub fn is_secure(&self) -> bool {
         #[cfg(all(unix, feature = "rustls-tls"))]
         if matches!(self, Endpoint::SecureSocket(_)) {
+            return true;
+        }
+        // PPM-PATCH
+        #[cfg(feature = "rustls-tls")]
+        if matches!(self, Endpoint::SecureCustom(_)) {
             return true;
         }
         matches!(self, Endpoint::Secure(_))
@@ -220,6 +281,10 @@ impl Endpoint {
             Endpoint::Socket(_) => (/* inapplicable */),
             #[cfg(all(unix, feature = "rustls-tls"))]
             Endpoint::SecureSocket(_) => (/* inapplicable */),
+            // PPM-PATCH
+            Endpoint::Custom(_) => (/* inapplicable */),
+            #[cfg(feature = "rustls-tls")]
+            Endpoint::SecureCustom(_) => (/* inapplicable */),
         }
         Ok(())
     }
@@ -268,6 +333,10 @@ impl AsyncRead for Endpoint {
             Self::Socket(stream) => Pin::new(stream).poll_read(cx, buf),
             #[cfg(all(unix, feature = "rustls-tls"))]
             Self::SecureSocket(stream) => Pin::new(stream).poll_read(cx, buf),
+            // PPM-PATCH
+            Self::Custom(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(feature = "rustls-tls")]
+            Self::SecureCustom(stream) => Pin::new(stream).poll_read(cx, buf),
         })
     }
 }
@@ -291,6 +360,10 @@ impl AsyncWrite for Endpoint {
             Self::Socket(stream) => Pin::new(stream).poll_write(cx, buf),
             #[cfg(all(unix, feature = "rustls-tls"))]
             Self::SecureSocket(stream) => Pin::new(stream).poll_write(cx, buf),
+            // PPM-PATCH
+            Self::Custom(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(feature = "rustls-tls")]
+            Self::SecureCustom(stream) => Pin::new(stream).poll_write(cx, buf),
         })
     }
 
@@ -311,6 +384,10 @@ impl AsyncWrite for Endpoint {
             Self::Socket(stream) => Pin::new(stream).poll_flush(cx),
             #[cfg(all(unix, feature = "rustls-tls"))]
             Self::SecureSocket(stream) => Pin::new(stream).poll_flush(cx),
+            // PPM-PATCH
+            Self::Custom(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(feature = "rustls-tls")]
+            Self::SecureCustom(stream) => Pin::new(stream).poll_flush(cx),
         })
     }
 
@@ -331,6 +408,10 @@ impl AsyncWrite for Endpoint {
             Self::Socket(stream) => Pin::new(stream).poll_shutdown(cx),
             #[cfg(all(unix, feature = "rustls-tls"))]
             Self::SecureSocket(stream) => Pin::new(stream).poll_shutdown(cx),
+            // PPM-PATCH
+            Self::Custom(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(feature = "rustls-tls")]
+            Self::SecureCustom(stream) => Pin::new(stream).poll_shutdown(cx),
         })
     }
 }
@@ -356,6 +437,18 @@ impl Stream {
     fn new<T: Into<Endpoint>>(endpoint: T) -> Self {
         let endpoint = endpoint.into();
 
+        Self {
+            closed: false,
+            codec: Box::new(Framed::new(endpoint, PacketCodec::default())).into(),
+        }
+    }
+
+    /// PPM-PATCH: wraps a pre-connected caller-owned stream directly.
+    pub(crate) fn from_custom<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let endpoint = Endpoint::Custom(BoxedStream(Box::new(stream)));
         Self {
             closed: false,
             codec: Box::new(Framed::new(endpoint, PacketCodec::default())).into(),
