@@ -30,11 +30,24 @@ export function parseFrameFileMessage(
   return files.length ? { kind: "drop", files } : null;
 }
 
-/** Streams each file to `PUT /api/console-host/files`; says where each one landed. */
-export async function sendFilesToMachine(files: File[]): Promise<number> {
+export interface FileNote { text: string; tone: "info" | "error" }
+
+/**
+ * Streams each file to `PUT /api/console-host/files` and says where each one landed: through
+ * `report` (PPM's strip above the viewer) when given, since toasts are hidden while the service's
+ * page is framed on screen, otherwise as toasts.
+ */
+export async function sendFilesToMachine(files: File[], report?: (note: FileNote) => void): Promise<number> {
   let saved = 0;
+  const say = {
+    loading: (text: string) => (report ? (report({ text, tone: "info" }), undefined) : toast.loading(text)),
+    success: (id: string | number | undefined, text: string, description: string) =>
+      report ? report({ text: `${text}: ${description}`, tone: "info" }) : toast.success(text, { id, description }),
+    error: (id: string | number | undefined, text: string, description: string) =>
+      report ? report({ text: `${text}: ${description}`, tone: "error" }) : toast.error(text, { id, description }),
+  };
   for (const file of files) {
-    const id = toast.loading(`Sending ${file.name}…`);
+    const id = say.loading(`Sending ${file.name}…`);
     try {
       const token = getAuthToken();
       const res = await fetch(`/api/console-host/files?name=${encodeURIComponent(file.name)}`, {
@@ -45,10 +58,10 @@ export async function sendFilesToMachine(files: File[]): Promise<number> {
       const json = (await res.json().catch(() => null)) as { ok?: boolean; data?: { path: string }; error?: string } | null;
       if (!res.ok || !json?.ok || !json.data) throw new Error(json?.error ?? `HTTP ${res.status}`);
       const where = json.data.path;
-      toast.success(`Saved in Downloads`, { id, description: where });
+      say.success(id, "Saved in Downloads", where);
       saved++;
     } catch (e) {
-      toast.error(`Could not send ${file.name}`, { id, description: e instanceof Error ? e.message : String(e) });
+      say.error(id, `Could not send ${file.name}`, e instanceof Error ? e.message : String(e));
     }
   }
   return saved;
