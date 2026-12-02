@@ -239,6 +239,15 @@ impl Screen for DevScreen {
         Ok(())
     }
 
+    /// Developer mode never locks the PC: the request is reported, like every input.
+    fn can_lock_console(&self) -> bool {
+        true
+    }
+
+    fn lock_console(&self) {
+        (self.report)(r#"{"event":"lock"}"#);
+    }
+
     fn streaming(&self, on: bool) {
         let mut st = self.lock();
         st.streaming = on;

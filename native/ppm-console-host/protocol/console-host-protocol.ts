@@ -77,6 +77,8 @@ export type QualityTier = "best" | "balanced" | "low";
 export type ViewerSessionMsg =
   | { t: "input"; e: InputEvent }
   | { t: "sas" }
+  /** Lock the console, as Win+L (which Windows ignores when simulated). Control on, full rights, from the normal desktop; once per 5 s. */
+  | { t: "lock" }
   | { t: "control"; enabled: boolean }
   | { t: "quality"; tier: QualityTier; percent?: never; fps?: number }
   | { t: "quality"; percent: number; tier?: never; fps?: number }
@@ -129,6 +131,8 @@ export interface ConsoleCaps {
   enrollCode: boolean;
   /** Whether this service offers per-action passkey confirmations. `false` on every current service: the relay has full rights, and a capped tunnel session never acts on sensitive surfaces (`blocked{needs-direct}`). */
   confirm: boolean;
+  /** `lock` is offered. A capped session (`session.capped`) is answered `blocked{needs-direct}` all the same. */
+  lock: boolean;
 }
 
 export interface QualityState { tier?: QualityTier; percent?: number; fps: number }

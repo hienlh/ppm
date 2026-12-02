@@ -122,4 +122,13 @@ impl Screen for Hub {
     fn streaming(&self, on: bool) {
         self.send(&WorkerCommand::Stream(on));
     }
+
+    /// The worker locks the console from inside the console session (`LockWorkStation`).
+    fn can_lock_console(&self) -> bool {
+        true
+    }
+
+    fn lock_console(&self) {
+        self.send(&WorkerCommand::Lock);
+    }
 }
