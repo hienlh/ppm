@@ -112,7 +112,7 @@ pub async fn list(State(s): State<Server>) -> Reply {
 }
 pub async fn add(
     State(s): State<Server>,
-    Json(v): Json<Value>,
+    crate::body::Body(v, _): crate::body::Body<Value, crate::body::Caught400>,
 ) -> std::result::Result<(StatusCode, Json<Value>), Failure> {
     let sender = s.events.clone();
     db(s,move|c|{
@@ -162,7 +162,7 @@ pub async fn workspace(State(s): State<Server>, Path(name): Path<String>) -> Rep
 pub async fn save_workspace(
     State(s): State<Server>,
     Path(name): Path<String>,
-    Json(v): Json<Value>,
+    crate::body::Body(v, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Reply {
     db(s,move|c|{
         if !c.prepare("SELECT 1 FROM projects WHERE name=?1")?.exists([&name])?{return Err(missing(&name));}
@@ -281,7 +281,11 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
 }
 
 pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
-    let parsed: Value = serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+    let mut parsed = crate::body::parse_or_failure(&body, StatusCode::BAD_REQUEST)?;
+    // `Object.entries` of an array, a number or a string yields no preference the handler knows.
+    if !parsed.is_object() && !parsed.is_null() {
+        parsed = json!({});
+    }
     let Some(map) = parsed.as_object() else {
         return Err(bad("Body must be a JSON object"));
     };

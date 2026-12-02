@@ -1,5 +1,9 @@
 use super::{host::Host, ID};
-use crate::{api, Server};
+use crate::{
+    api,
+    body::{AsEmpty, Body},
+    Server,
+};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -152,7 +156,7 @@ async fn detail(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
 async fn toggle(
     State(s): State<Server>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
+    Body(body, _): Body<Value, AsEmpty>,
 ) -> api::Reply {
     let enabled = body["enabled"]
         .as_bool()
@@ -222,7 +226,7 @@ async fn register(s: &Server, folder: &FsPath) -> Result<Value, api::Failure> {
 }
 async fn link(
     State(s): State<Server>,
-    Json(body): Json<Value>,
+    Body(body, _): Body<Value, AsEmpty>,
 ) -> Result<(StatusCode, Json<Value>), api::Failure> {
     let path = body["path"]
         .as_str()
@@ -257,7 +261,7 @@ async fn package_manager(root: &FsPath, verb: &str, name: &str) -> Result<(), ap
 }
 async fn install(
     State(s): State<Server>,
-    Json(body): Json<Value>,
+    Body(body, _): Body<Value, AsEmpty>,
 ) -> Result<(StatusCode, Json<Value>), api::Failure> {
     let name = body["name"]
         .as_str()
@@ -330,7 +334,7 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
 /// `PATCH /api/extensions/:id` for an id that is also a route of its own: the reference's router
 /// takes `install` or `commands/execute` as an extension id.
 fn patch_as(id: &'static str) -> MethodRouter<Server> {
-    patch(move |s: State<Server>, body: Json<Value>| toggle(s, Path(id.to_owned()), body))
+    patch(move |s: State<Server>, body: Body<Value, AsEmpty>| toggle(s, Path(id.to_owned()), body))
 }
 pub fn routes() -> Router<Server> {
     Router::new()

@@ -191,7 +191,7 @@ async fn stage(
     Path(name): Path<String>,
     Query(q): Query<Params>,
     OriginalUri(uri): OriginalUri,
-    Json(body): Json<Value>,
+    crate::body::Body(body, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Reply {
     let path = repo(s.clone(), name.clone(), &q).await?;
     let result = async {
@@ -315,12 +315,28 @@ async fn worktree_action(
     Path(name): Path<String>,
     Query(q): Query<Params>,
     OriginalUri(uri): OriginalUri,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> Reply {
+    bytes: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // Prune reads no body; add and remove read it with no catch of their own, after the project.
+    let body = if uri.path().ends_with("/prune") {
+        Value::Null
+    } else {
+        if let Err(refused) = repo(s.clone(), name.clone(), &q).await {
+            return refused.into_response();
+        }
+        match crate::body::parse::<crate::body::Caught500>(&bytes) {
+            Ok(v) => v,
+            Err(refusal) => return refusal,
+        }
+    };
+    worktree_run(s, name, q, uri, body).await.into_response()
+}
+
+async fn worktree_run(s: Server, name: String, q: Params, uri: axum::http::Uri, body: Value) -> Reply {
     let path = repo(s.clone(), name.clone(), &q).await?;
-    let body = body.map(|x| x.0).unwrap_or_default();
+    let action = uri.path().rsplit('/').next().unwrap();
     let result = async {
-        let action = uri.path().rsplit('/').next().unwrap();
         if action == "prune" {
             git(&path, &["worktree", "prune"]).await?;
             return Ok(json!({"pruned":true}));

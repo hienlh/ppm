@@ -96,7 +96,7 @@ pub(super) async fn change(
     Path(name): Path<String>,
     Query(q): Query<Params>,
     OriginalUri(uri): OriginalUri,
-    Json(b): Json<Value>,
+    crate::body::Body(b, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Reply {
     let path = repo(s.clone(), name.clone(), &q).await?;
     let result = apply(&path, uri.path().rsplit('/').next().unwrap(), &b).await;

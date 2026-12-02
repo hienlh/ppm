@@ -15,6 +15,7 @@ pub(crate) mod media;
 pub(crate) mod watch;
 use crate::{
     api::{self, bad, Failure, Reply},
+    body::{AsEmpty, Body, Caught500},
     Server,
 };
 use axum::{
@@ -165,7 +166,7 @@ fn field<'a>(v: &'a Value, key: &str, error: &str) -> Result<&'a str, Failure> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad(error))
 }
-async fn write(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
+async fn write(State(s): State<Server>, Path(name): Path<String>, Body(v, _): Body<Value, Caught500>) -> Reply {
     let path = field(&v, "path", "Missing required fields: path, content")?.to_owned();
     let events = s.events.clone();
     mutate(s, name.clone(), path.clone(), move |root, _| {
@@ -185,7 +186,7 @@ async fn write(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<
 async fn create(
     State(s): State<Server>,
     Path(name): Path<String>,
-    Json(v): Json<Value>,
+    Body(v, _): Body<Value, Caught500>,
 ) -> Result<(StatusCode, Json<Value>), Failure> {
     let path = field(&v, "path", "Missing required fields: path, type")?.to_owned();
     mutate(s, name, path.clone(), move |root, _| {
@@ -198,7 +199,7 @@ async fn create(
     })
     .await
 }
-async fn rename(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
+async fn rename(State(s): State<Server>, Path(name): Path<String>, Body(v, _): Body<Value, Caught500>) -> Reply {
     mutate(s, name, String::new(), move |root, _| {
         let error = "Missing required fields: oldPath, newPath";
         let from = field(&v, "oldPath", error)?;
@@ -277,14 +278,14 @@ async fn remove(
 async fn move_file(
     State(s): State<Server>,
     Path(project): Path<String>,
-    Json(v): Json<Value>,
+    Body(v, _): Body<Value, Caught500>,
 ) -> Reply {
     transfer(s, project, v, true).await
 }
 async fn copy_file(
     State(s): State<Server>,
     Path(project): Path<String>,
-    Json(v): Json<Value>,
+    Body(v, _): Body<Value, Caught500>,
 ) -> Reply {
     transfer(s, project, v, false).await
 }
@@ -449,7 +450,7 @@ async fn list(State(s): State<Server>, Path(name): Path<String>, Query(q): Query
         }
     })
 }
-async fn batch(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
+async fn batch(State(s): State<Server>, Path(name): Path<String>, Body(v, _): Body<Value, AsEmpty>) -> Reply {
     let paths = v["paths"]
         .as_array()
         .filter(|p| !p.is_empty())

@@ -48,7 +48,7 @@ pub(super) fn routes() -> Router<Server> {
 async fn global(State(s): State<Server>) -> Reply {
     api::db(s, |db| Ok(api::ok(read(db)?))).await
 }
-async fn update_global(State(s): State<Server>, Json(mut body): Json<Value>) -> Reply {
+async fn update_global(State(s): State<Server>, crate::body::Body(mut body, _): crate::body::Body<Value, crate::body::Caught400>) -> Reply {
     validate(&mut body, "")?;
     api::db(s,move|db|{
         let tx=db.transaction()?;
@@ -94,11 +94,13 @@ async fn project(State(s): State<Server>, Path(name): Path<String>) -> Reply {
 async fn update_project(
     State(s): State<Server>,
     Path(name): Path<String>,
-    Json(mut body): Json<Value>,
+    bytes: axum::body::Bytes,
 ) -> Reply {
     api::db(s,move|db|{
         let tx=db.transaction()?;
         let mut result=load_project(&tx,&name)?;
+        // The project is looked up before the body is read.
+        let mut body=crate::body::parse_or_failure(&bytes,StatusCode::BAD_REQUEST)?;
         if let Some(f)=body.get_mut("files"){validate(f,"files.")?;}
         let Value::Object(patch)=body else {return Err(bad("Patch must be a plain object"));};
         for (key,value) in patch {

@@ -26,6 +26,7 @@ mod card_files;
 mod bootstrap;
 mod terminal;
 mod api;
+mod body;
 mod basic;
 mod logs;
 mod ops;

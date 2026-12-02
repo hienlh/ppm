@@ -101,14 +101,14 @@ async fn create(s: Server, v: Value, dir: bool) -> Response {
     .await
     .unwrap_or_else(failure)
 }
-async fn mkdir(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+async fn mkdir(State(s): State<Server>, Body(v, _): Body<Value, crate::body::FsCaught500>) -> Response {
     create(s, v, true).await
 }
-async fn touch(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+async fn touch(State(s): State<Server>, Body(v, _): Body<Value, crate::body::FsCaught500>) -> Response {
     create(s, v, false).await
 }
 
-async fn rename(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+async fn rename(State(s): State<Server>, Body(v, _): Body<Value, crate::body::FsCaught500>) -> Response {
     let (Some(input), Some(name)) = (
         v["path"].as_str().filter(|s| !s.is_empty()),
         v["newName"].as_str().filter(|s| !s.is_empty()),
@@ -129,10 +129,10 @@ async fn rename(State(s): State<Server>, Json(v): Json<Value>) -> Response {
     .await
     .unwrap_or_else(failure)
 }
-async fn copy(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+async fn copy(State(s): State<Server>, Body(v, _): Body<Value, crate::body::FsCaught500>) -> Response {
     transfer(s, v, false).await
 }
-async fn move_entry(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+async fn move_entry(State(s): State<Server>, Body(v, _): Body<Value, crate::body::FsCaught500>) -> Response {
     transfer(s, v, true).await
 }
 async fn transfer(s: Server, v: Value, moving: bool) -> Response {
