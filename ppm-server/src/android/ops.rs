@@ -243,6 +243,7 @@ impl AndroidNonceStore {
         (entry.expires_at > Instant::now()).then_some(entry.device_id)
     }
 
+    #[cfg(test)]
     pub fn revoke_all(&self) {
         self.map.lock().unwrap().clear();
     }

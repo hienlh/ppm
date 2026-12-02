@@ -315,8 +315,7 @@ mod tests {
             cancelled_by: None,
             turn_still_running: still,
             origin: origin.map(str::to_owned),
-            project_name: "__assistant__".into(),
-            provider_id: "claude".into(), stop: None,
+            stop: None,
         }
     }
     fn text(t: &str) -> Lifecycle {
@@ -333,8 +332,6 @@ mod tests {
                 origin: origin.into(),
                 trace_origin: None,
                 image_count: 2,
-                project_name: "__assistant__".into(),
-                provider_id: "claude".into(),
             });
         }
         r.queue.when_idle().await;
@@ -383,8 +380,7 @@ mod tests {
             cancelled_by: None,
             turn_still_running: false,
             origin: None,
-            project_name: "__assistant__".into(),
-            provider_id: "claude".into(), stop: None,
+            stop: None,
         });
         r.queue.when_idle().await;
         assert_eq!(r.fake.texts(), ["whole answer"]);

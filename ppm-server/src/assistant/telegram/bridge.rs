@@ -665,18 +665,6 @@ pub fn suppresses_notification(session_id: &str, kind: &str) -> bool {
 }
 
 #[cfg(test)]
-pub async fn test_inbound_settle() {
-    let inbound = RUN.lock().unwrap().as_ref().map(|r| r.inbound.clone());
-    if let Some(i) = inbound {
-        i.settle().await;
-    }
-    let queue = RUN.lock().unwrap().as_ref().map(|r| r.queue.clone());
-    if let Some(q) = queue {
-        q.when_idle().await;
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::assistant::telegram::{

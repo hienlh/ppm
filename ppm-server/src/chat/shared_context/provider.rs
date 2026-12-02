@@ -1199,10 +1199,11 @@ pub(crate) struct NativeCodexMemory {
 pub(super) struct VerifiedSqliteDb {
     pub(super) display_path: PathBuf,
     pub(super) conn: Connection,
+    #[allow(dead_code)] // RAII guard: keeps private temp dir alive until `conn` drops.
     temp_dir: confine::PrivateTempDir,
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 impl VerifiedSqliteDb {
     pub(in crate::chat::shared_context) fn temp_dir_path(&self) -> &Path {
         self.temp_dir.path()

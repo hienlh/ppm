@@ -144,7 +144,6 @@ pub struct FileIndex {
     pub format: Format,
     pub gen: String,
     pub recs: Vec<Record>,
-    pub size: u64,
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -331,7 +330,6 @@ fn settle_order(recs: &mut [Record]) {
 /// Reads and indexes a file; `None` when it cannot be read.
 pub fn build(path: &Path, format: Format, mtime_ms: f64) -> Option<FileIndex> {
     let bytes = std::fs::read(path).ok()?;
-    let size = bytes.len() as u64;
     let mut recs: Vec<Record> = Vec::new();
     let mut gen = String::new();
     let mut orphan = false;
@@ -383,7 +381,7 @@ pub fn build(path: &Path, format: Format, mtime_ms: f64) -> Option<FileIndex> {
         }
     }
     settle_order(&mut recs);
-    Some(FileIndex { path: path.to_path_buf(), format, gen, recs, size })
+    Some(FileIndex { path: path.to_path_buf(), format, gen, recs })
 }
 
 fn now_ms() -> f64 {

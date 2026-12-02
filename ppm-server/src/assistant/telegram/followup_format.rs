@@ -53,6 +53,7 @@ pub struct PlacedLink {
     pub inline: Option<String>,
 }
 
+#[cfg(test)]
 impl PlacedLink {
     pub fn to_value(&self) -> Value {
         match (&self.button, &self.inline) {
@@ -78,6 +79,7 @@ pub struct FormattedFollowup {
     pub fallback_html: Option<String>,
 }
 
+#[cfg(test)]
 impl FormattedFollowup {
     pub fn to_value(&self) -> Value {
         let mut v = json!({"html": self.html});

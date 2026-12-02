@@ -35,6 +35,7 @@ pub enum WaitEnded {
     Ended,
 }
 
+#[cfg(test)]
 pub const WAIT_ENDED_ALL: [(&str, WaitEnded); 7] = [
     ("answered", WaitEnded::Answered),
     ("cancelled", WaitEnded::Cancelled),
@@ -220,6 +221,7 @@ pub fn answer_sent_html(text: &str) -> String {
     format!("✅ Answer sent: <b>{}</b>", echo_html(text, ANSWER_ECHO_MAX))
 }
 
+#[cfg(test)]
 pub fn answer_echo(text: &str) -> String {
     echo_html(text, ANSWER_ECHO_MAX)
 }

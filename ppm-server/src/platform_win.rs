@@ -555,23 +555,23 @@ mod win {
     }
     #[repr(C)]
     #[allow(dead_code)]
-    struct FileTime {
-        low_date_time: u32,
-        high_date_time: u32,
+    pub(crate) struct FileTime {
+        pub(crate) low_date_time: u32,
+        pub(crate) high_date_time: u32,
     }
     #[repr(C)]
     #[allow(dead_code)]
-    struct ByHandleFileInformation {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
+    pub(crate) struct ByHandleFileInformation {
+        pub(crate) file_attributes: u32,
+        pub(crate) creation_time: FileTime,
+        pub(crate) last_access_time: FileTime,
+        pub(crate) last_write_time: FileTime,
+        pub(crate) volume_serial_number: u32,
+        pub(crate) file_size_high: u32,
+        pub(crate) file_size_low: u32,
+        pub(crate) number_of_links: u32,
+        pub(crate) file_index_high: u32,
+        pub(crate) file_index_low: u32,
     }
 
     #[link(name = "kernel32")]
@@ -1025,12 +1025,16 @@ mod win {
         Ok(file)
     }
 
-    pub(crate) fn file_identity_handle(file: &File) -> io::Result<(u64, u64, u64)> {
+    pub(crate) fn file_info_by_handle(file: &File) -> io::Result<ByHandleFileInformation> {
         let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        let info = unsafe { info.assume_init() };
+        Ok(unsafe { info.assume_init() })
+    }
+
+    pub(crate) fn file_identity_handle(file: &File) -> io::Result<(u64, u64, u64)> {
+        let info = file_info_by_handle(file)?;
         let dev = u64::from(info.volume_serial_number);
         let ino = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
         let nlink = u64::from(info.number_of_links);
@@ -1171,9 +1175,10 @@ mod win {
 
 #[cfg(windows)]
 pub(crate) use win::{
-    create_private_dir_all, file_identity_handle, file_identity_path, file_stat_follow,
-    file_stat_nofollow, move_file_noreplace, open_private_create_new, open_private_truncate,
-    open_regular_nofollow, set_executable, set_owner_only_permissions,
+    create_private_dir_all, file_identity_handle, file_identity_path, file_info_by_handle,
+    file_stat_follow, file_stat_nofollow, move_file_noreplace, open_private_create_new,
+    open_private_truncate, open_regular_nofollow, set_executable, set_owner_only_permissions,
+    ByHandleFileInformation,
 };
 
 #[cfg(test)]

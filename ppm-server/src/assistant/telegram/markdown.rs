@@ -6,8 +6,6 @@ use crate::notifications::escape_html;
 use regex::{Captures, Regex};
 use std::sync::LazyLock;
 
-pub const TELEGRAM_MESSAGE_MAX: usize = 4096;
-
 fn re(p: &str) -> Regex {
     Regex::new(p).unwrap()
 }

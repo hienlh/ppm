@@ -7,18 +7,20 @@ use super::{
     host::{detect_linux_session, probe_x11, HostResolutions, LinuxSession, RemoteDisplay, X11Probe},
     quality::{QualityPreset, DEFAULT_FPS},
 };
+#[cfg(any(target_os = "linux", all(unix, test)))]
+use std::fs;
+#[cfg(any(target_os = "linux", test))]
+use std::{sync::Arc, time::Duration};
 use std::{
     env,
-    fs,
     future::Future,
     path::Path,
     pin::Pin,
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Mutex,
     },
-    time::Duration,
 };
 use tokio::process::Command;
 
@@ -26,9 +28,12 @@ use tokio::process::Command;
 // Evdev key map (`remote-desktop-evdev-key-map.ts`)
 // -----------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 pub const X11_KEYCODE_OFFSET: u32 = 8;
+#[cfg(target_os = "linux")]
 pub const MODIFIER_EVDEV_CODES: &[u16] = &[42, 54, 29, 97, 56, 100, 125, 126];
 
+#[cfg(any(target_os = "linux", test))]
 pub fn code_to_evdev(code: &str) -> Option<u16> {
     Some(match code {
         "Escape" => 1,
@@ -154,6 +159,7 @@ pub fn code_to_evdev(code: &str) -> Option<u16> {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub const ALL_EVDEV_CODES: &[u16] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
     27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
@@ -280,6 +286,7 @@ pub fn build_wayland_publish_args(publish_url: &str) -> Vec<String> {
 // Resolution switch planner (`remote-desktop-resolution.ts`)
 // -----------------------------------------------------------------------------
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolutionSwitchPlan {
     pub noop: bool,
@@ -287,6 +294,7 @@ pub struct ResolutionSwitchPlan {
     pub final_size: (u32, u32),
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn plan_resolution_switch(
     old_w: u32,
     old_h: u32,
@@ -312,6 +320,7 @@ pub fn plan_resolution_switch(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn mode_refresh(dot_clock: u64, h_total: u32, v_total: u32, flags: u64) -> f64 {
     if h_total == 0 || v_total == 0 || dot_clock == 0 {
         return 0.0;
@@ -339,6 +348,7 @@ pub struct PortalHandle {
 }
 
 impl PortalHandle {
+    #[cfg(any(target_os = "linux", all(unix, test)))]
     pub fn new(node_id: u32, stop_fn: impl FnOnce() + Send + 'static) -> Self {
         Self {
             node_id,
@@ -369,6 +379,7 @@ pub struct PrivacyGuard {
 }
 
 impl PrivacyGuard {
+    #[cfg(any(target_os = "linux", test))]
     pub fn new(blanked: bool, release_fn: impl FnOnce() + Send + 'static) -> Self {
         Self {
             blanked,
@@ -395,6 +406,7 @@ impl Drop for PrivacyGuard {
 /// Atomically publishes a private token file (e.g., Wayland portal restore token) with mode 0600
 /// from creation via a sibling temp file, fsync, and rename. Never leaves a world-readable window
 /// or partially overwritten existing file, and propagates every I/O or permission error.
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     #[cfg(unix)]
@@ -442,11 +454,13 @@ pub fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<(
 
 /// Serializes periodic DPMS Off reassertion with teardown (`release`) so an in-flight tick can
 /// never apply DPMS Off after teardown applies DPMS On.
+#[cfg(any(target_os = "linux", test))]
 pub struct DpmsBlankController {
     stopped: Arc<Mutex<bool>>,
     stop_notify: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl DpmsBlankController {
     pub fn start(
         interval: Duration,
