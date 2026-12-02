@@ -1,7 +1,7 @@
 //! Only the visible card goes in the reconnect snapshot. Provider requests take priority,
 //! while PPM requests can still be settled by their HTTP brokers while waiting.
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use tokio::sync::broadcast;
 
 #[derive(Clone, Debug)]
@@ -26,6 +26,7 @@ impl ResolvedCard {
 pub(super) struct Cards {
     provider: VecDeque<Value>,
     ppm: VecDeque<Value>,
+    claimed: HashSet<String>,
 }
 
 fn is_ppm(card: &Value) -> bool {
@@ -79,6 +80,35 @@ impl Cards {
             || self.ppm.iter().any(|c| c["requestId"] == id)
     }
 
+    pub(super) fn find(&self, state: &Value, id: &str) -> Option<Value> {
+        if state["pendingApproval"]["requestId"] == id {
+            return Some(state["pendingApproval"].clone());
+        }
+        self.provider
+            .iter()
+            .chain(self.ppm.iter())
+            .find(|c| c["requestId"] == id)
+            .cloned()
+    }
+
+    /// Claims one waiting non-password card for a single server-side settlement so two rapid
+    /// presses (e.g. Telegram + Assistant mirror) cannot double-settle or double-tally the card.
+    pub(super) fn claim(&mut self, state: &Value, id: &str) -> Option<Value> {
+        if self.claimed.contains(id) {
+            return None;
+        }
+        let card = self.find(state, id)?;
+        if matches!(card["tool"].as_str(), Some("ppm:db_execute" | "ppm:vault")) {
+            return None;
+        }
+        self.claimed.insert(id.to_owned());
+        Some(card)
+    }
+
+    pub(super) fn unclaim(&mut self, id: &str) {
+        self.claimed.remove(id);
+    }
+
     pub(super) fn offer(
         &mut self,
         state: &mut Value,
@@ -109,6 +139,7 @@ impl Cards {
         id: &str,
         resolved: Option<ResolvedCard>,
     ) -> Option<Value> {
+        self.claimed.remove(id);
         if state["pendingApproval"]["requestId"] != id {
             let before = self.ppm.len() + self.provider.len();
             self.ppm.retain(|card| card["requestId"] != id);
@@ -142,6 +173,7 @@ impl Cards {
         reason: &'static str,
         announce_ws: bool,
     ) {
+        self.claimed.clear();
         let visible = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
         state["pendingApproval"] = Value::Null;
         let queued: Vec<String> = self

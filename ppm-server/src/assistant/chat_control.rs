@@ -133,7 +133,7 @@ impl ChatControl for Control {
         {
             return Some("answered".into());
         }
-        self.0.chats.answer_approval(session_id, request_id, answer, by)
+        self.0.chats.answer_approval(&self.0, session_id, request_id, answer, by)
     }
     fn user_wrote(&self, session_id: &str) {
         let canonical = self.0.chats.canonical_of(session_id);

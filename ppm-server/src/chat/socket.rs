@@ -327,8 +327,97 @@ impl Chats {
         }
         None
     }
-    /// Answers a pending provider approval or question in any live chat (called by Telegram and Assistant cards).
-    pub(crate) fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &str) -> Option<String> {
+    pub(crate) fn emit_auto_approved(
+        &self,
+        project: &str,
+        id: &str,
+        request_id: &str,
+        tool: &str,
+        rule: &super::remembered_approvals::MatchedRule,
+    ) {
+        let handle = {
+            let map = self.0.lock().unwrap();
+            map.get(&format!("{project}/{id}")).cloned().or_else(|| {
+                let prefix = format!("{project}/");
+                map.iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .find(|(_, h)| h.preview.lock().unwrap().canonical.as_deref() == Some(id))
+                    .map(|(_, h)| h.clone())
+            })
+        };
+        if let Some(h) = handle {
+            let _ = h.events.send(json!({
+                "type": "auto_approved",
+                "requestId": request_id,
+                "tool": tool,
+                "ruleId": rule.id,
+                "label": rule.label,
+            }));
+        }
+    }
+    fn answer_provider_card(
+        &self,
+        handle: &Handle,
+        request_id: &str,
+        answer: &Value,
+        by: &'static str,
+    ) -> (String, Option<(String, PathBuf, String, Value, bool)>) {
+        let card = {
+            let state = handle.state.lock().unwrap();
+            handle.cards.lock().unwrap().claim(&state, request_id)
+        };
+        let Some(card) = card else {
+            return ("stale".into(), None);
+        };
+        let card_tool = card["tool"].as_str().unwrap_or("");
+        let approved = answer["approved"] == true;
+        let remember = answer["remember"] == true;
+        let person = super::remembered_approvals::is_person_origin(by);
+        let allow_remember = remember && person;
+        let mut cmd = json!({
+            "type": "approval_response",
+            "requestId": request_id,
+            "approved": approved,
+            "_answerBy": by,
+            "_allowRemember": allow_remember,
+            "_rememberRecorded": true,
+        });
+        if let Some(a) = answer.get("answers").filter(|v| !v.is_null()) {
+            cmd["answers"] = a.clone();
+        }
+        if let Some(a) = answer.get("answersById").filter(|v| !v.is_null()) {
+            cmd["answersById"] = a.clone();
+        }
+        if handle.commands.try_send(cmd).is_ok() {
+            let record = (person && card_tool != "AskUserQuestion" && handle.project != "__assistant__")
+                .then(|| {
+                    (
+                        handle.project.clone(),
+                        handle.project_path.clone(),
+                        card_tool.to_owned(),
+                        card["input"].clone(),
+                        allow_remember,
+                    )
+                });
+            ("answered".into(), record)
+        } else {
+            handle.cards.lock().unwrap().unclaim(request_id);
+            ("stale".into(), None)
+        }
+    }
+    /// Answers a pending provider or session-collab approval or question in any live chat
+    /// (called by Telegram, Assistant cards, or AI `chat_answer_approval`).
+    pub(crate) fn answer_approval(
+        &self,
+        server: &Server,
+        session_id: &str,
+        request_id: &str,
+        answer: &Value,
+        by: &'static str,
+    ) -> Option<String> {
+        if server.vault.broker.has(request_id) || server.db_approvals.has(request_id) {
+            return Some("stale".into());
+        }
         let handle = {
             let map = self.0.lock().unwrap();
             if let Some(h) = map.get(&format!("__assistant__/{session_id}")) {
@@ -343,30 +432,49 @@ impl Chats {
             }
         };
         let Some(handle) = handle else { return Some("stale".into()) };
-        let has = {
-            let state = handle.state.lock().unwrap();
-            handle.cards.lock().unwrap().has(&state, request_id)
-        };
-        if !has {
-            return Some("stale".into());
+        let approved = answer["approved"] == true;
+        let remember = answer["remember"] == true;
+        if server.collab_approvals.has(request_id) {
+            let state_sid = handle.state.lock().unwrap()["sessionId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let canonical = handle.preview.lock().unwrap().canonical.clone();
+            let mut ids: Vec<&str> = vec![session_id];
+            if !state_sid.is_empty() && state_sid != session_id {
+                ids.push(&state_sid);
+            }
+            if let Some(ref c) = canonical {
+                if !ids.contains(&c.as_str()) {
+                    ids.push(c.as_str());
+                }
+            }
+            return Some(
+                if server
+                    .collab_approvals
+                    .settle_from_server(server, &ids, request_id, approved, remember, by)
+                {
+                    "answered"
+                } else {
+                    "stale"
+                }
+                .into(),
+            );
         }
-        let mut cmd = json!({
-            "type": "approval_response",
-            "requestId": request_id,
-            "approved": answer["approved"] == true,
-            "_answerBy": by,
-        });
-        if let Some(a) = answer.get("answers").filter(|v| !v.is_null()) {
-            cmd["answers"] = a.clone();
+        let (outcome, record) = self.answer_provider_card(&handle, request_id, answer, by);
+        if let Some((project, project_path, tool, input, allow_remember)) = record {
+            super::remembered_approvals::record_answer_sync(
+                server,
+                &tool,
+                &input,
+                &project_path.to_string_lossy(),
+                &project,
+                approved,
+                allow_remember,
+                by,
+            );
         }
-        if let Some(a) = answer.get("answersById").filter(|v| !v.is_null()) {
-            cmd["answersById"] = a.clone();
-        }
-        if handle.commands.try_send(cmd).is_ok() {
-            Some("answered".into())
-        } else {
-            Some("stale".into())
-        }
+        Some(outcome)
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
@@ -816,6 +924,7 @@ impl Provider {
 pub(super) struct Handle {
     server: std::sync::Weak<Server>,
     project: String,
+    project_path: PathBuf,
     provider: Provider,
     cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
@@ -865,8 +974,9 @@ pub async fn upgrade(
     let assistant=project=="__assistant__";
     let client_id=q.get("clientId").filter(|s|(8..=64).contains(&s.len()) && s.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-')).cloned();
     let non_viewer=q.get("viewer").is_some_and(|s|s=="0");
+    let has_query_origin=q.get("origin").is_some_and(|s|!s.is_empty());
     match open_session(s,project,id,requested,false).await {
-        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server,assistant,client_id,non_viewer)),
+        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server,assistant,client_id,non_viewer,has_query_origin)),
         Err(error)=>error.into_response(),
     }
 }
@@ -1031,8 +1141,9 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     let (path,title,started,stop,id,provider,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let rx=CommandInbox{commands:commands_rx,wakes:wakes_rx};let(events,_)=broadcast::channel(512);
-        let h=Handle{server:s.weak.clone(),project:project_name.clone(),provider,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,provider,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
+        let cwd=PathBuf::from(path);
+        let h=Handle{server:s.weak.clone(),project:project_name.clone(),project_path:cwd.clone(),provider,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        tokio::spawn(run(s.clone(),project_name,started,provider,id,cwd,rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
     }).clone();
     Ok(handle)
 }
@@ -1044,7 +1155,7 @@ struct DeviceRegistration(Server,String,u64);
 impl Drop for DeviceRegistration{
     fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
-async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool) {
+async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -1138,12 +1249,30 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
                     match v["type"].as_str() {
-                        Some("approval_response") if v["requestId"].as_str().zip(v["approved"].as_bool()).is_some_and(|(id,approved)|server.assistant_approvals.settle(&session,id,approved))=>continue,
+                        Some("approval_response") => {
+                            if let Some(id) = v["requestId"].as_str() {
+                                if server.collab_approvals.has(id)
+                                    || server.db_approvals.has(id)
+                                    || server.vault.broker.has(id)
+                                {
+                                    continue;
+                                }
+                                if v["approved"].as_bool().is_some_and(|approved| server.assistant_approvals.settle(&session, id, approved)) {
+                                    continue;
+                                }
+                            }
+                            let human_tab = !non_viewer && !has_query_origin;
+                            let allow_remember = v["remember"] == true && human_tab;
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("_allowRemember".into(), Value::Bool(allow_remember));
+                                obj.insert("_recordRemember".into(), Value::Bool(human_tab));
+                            }
+                        }
                         Some("message")=>{server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);}
                         _=>{}
                     }
@@ -1390,11 +1519,16 @@ impl Turn {
         // The provider's events go into the trace as the reference's provider yields them: not the browser-only
         // signals, not the answer to a card (a server row of its own), and Claude's `turn_started` only where the
         // reference learns it, from the CLI (`execute`).
-        let browser_only=matches!(event["type"].as_str(),Some("phase_changed"|"queue_state"|"session_state"|"message_accepted"|"user_message"|"turn_stop"|"mcp_status"|"approval_resolved"))
+        let browser_only=matches!(event["type"].as_str(),Some("phase_changed"|"queue_state"|"session_state"|"message_accepted"|"user_message"|"turn_stop"|"mcp_status"|"approval_resolved"|"auto_approved"))
             || (self.provider==Provider::Claude && event["type"]=="turn_started");
         if !browser_only {
             let mut traced=event.clone();
-            if traced["type"]=="approval_request" {if let Some(o)=traced.as_object_mut(){o.shift_remove("origin");}}
+            if traced["type"]=="approval_request" {
+                if let Some(o)=traced.as_object_mut(){
+                    o.shift_remove("origin");
+                    o.shift_remove("remember");
+                }
+            }
             self.trace.lock().unwrap().observe(&traced);
         }
         let mut s = self.state.lock().unwrap();
@@ -1760,7 +1894,15 @@ impl Turn {
         let mut answer=String::new();let mut tools=Vec::new();
         let mut ppm_mcp_calls=std::collections::HashSet::new();
         let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
-        let mut pending: HashMap<String, (bool, String, Value)> = HashMap::new();
+        struct PendingClaudeApproval {
+            hook: bool,
+            tool: String,
+            input: Value,
+            rule: Option<super::approval_rules::ApprovalRule>,
+        }
+        let mut pending: HashMap<String, PendingClaudeApproval> = HashMap::new();
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_extension_turn = msg["_extension"].is_string();
         let mut background_request = None::<String>;
         let mut grace = None::<tokio::time::Instant>;
         let mut interrupted_for_queue = false;
@@ -1845,26 +1987,72 @@ impl Turn {
                             .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
                             .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
                         if self.answer_held_card(id,v["approved"]==true,by.clone()){continue;}
-                        if let Some((hook,tool_name,mut input))=pending.remove(id){
+                        if let Some(mut entry)=pending.remove(id){
                             let approved = v["approved"] == true;
                             let answers = v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned();
-                            let answer = if hook {
-                                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if approved{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})
-                            } else if tool_name == "AskUserQuestion" {
+                            let choice = super::approval_rules::approval_choice_from(answers.as_ref().unwrap_or(&Value::Null));
+                            let answer = if entry.hook {
+                                if approved {
+                                    if let Some(ref rule) = entry.rule {
+                                        if v["_fromUserSocket"] == true && v["_recordRemember"] == true {
+                                            match choice.scope {
+                                                Some(super::approval_rules::ApprovalScope::Chat) => {
+                                                    self.server.chat_approval_rules.allow_for_chat(&self.id, &rule.key);
+                                                }
+                                                Some(super::approval_rules::ApprovalScope::Project) if !cwd_str.is_empty() => {
+                                                    if let Err(err) = self.server.chat_approval_rules.allow_for_project(&self.server.home, &cwd_str, rule) {
+                                                        self.emit(json!({
+                                                            "type": "error",
+                                                            "message": format!("Approved this call, but could not save the project approval rule: {err}"),
+                                                        }));
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"User decision"}})
+                                } else {
+                                    let reason = match choice.message {
+                                        Some(m) => format!("User denied tool execution and said what to do instead: {m}"),
+                                        None => "User denied tool execution".into(),
+                                    };
+                                    json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}})
+                                }
+                            } else if entry.tool == "AskUserQuestion" {
                                 if approved && answers.is_some() {
-                                    if let (Some(obj), Some(ans)) = (input.as_object_mut(), answers.as_ref()) {
+                                    if let (Some(obj), Some(ans)) = (entry.input.as_object_mut(), answers.as_ref()) {
                                         obj.insert("answers".into(), ans.clone());
                                     }
-                                    json!({"behavior":"allow","updatedInput":input})
+                                    json!({"behavior":"allow","updatedInput":entry.input})
                                 } else {
                                     json!({"behavior":"deny","message":"User skipped the question"})
                                 }
                             } else if approved {
-                                json!({"behavior":"allow","updatedInput":input})
+                                json!({"behavior":"allow","updatedInput":entry.input})
                             } else {
                                 json!({"behavior":"deny","message":"Denied by user"})
                             };
                             conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
+                            if v["_rememberRecorded"] != true
+                                && v["_recordRemember"] != false
+                                && !restricted
+                                && entry.tool != "AskUserQuestion"
+                            {
+                                let origin = by.as_deref().unwrap_or("extension");
+                                let allow_rem = v["_allowRemember"] == true;
+                                super::remembered_approvals::record_answer(
+                                    &self.server,
+                                    &entry.tool,
+                                    &entry.input,
+                                    &cwd_str,
+                                    &self.project,
+                                    approved,
+                                    allow_rem,
+                                    origin,
+                                )
+                                .await;
+                            }
                             self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
                             self.finish_provider_card(id,Some(ResolvedCard::answered(approved,by,answers)));
                         }
@@ -2090,8 +2278,45 @@ impl Turn {
                                     }
                                 }
                             }
-                            pending.insert(id.to_owned(),(false,f["request"]["tool_name"].as_str().unwrap_or("").to_owned(),f["request"]["input"].clone()));
-                            self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
+                            if !restricted && tool_name != "AskUserQuestion" {
+                                if let Some(matched) = super::remembered_approvals::rule_for(
+                                    &self.server,
+                                    tool_name,
+                                    &f["request"]["input"],
+                                    &cwd_str,
+                                    &self.project,
+                                    is_extension_turn,
+                                )
+                                .await
+                                {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
+                                    self.emit(json!({"type":"auto_approved","requestId":id,"tool":tool_name,"ruleId":matched.id,"label":matched.label}));
+                                    continue;
+                                }
+                            }
+                            let remember = if !restricted && tool_name != "AskUserQuestion" {
+                                super::remembered_approvals::offer_for(
+                                    &self.server,
+                                    tool_name,
+                                    &f["request"]["input"],
+                                    &cwd_str,
+                                    &self.project,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            pending.insert(id.to_owned(), PendingClaudeApproval {
+                                hook: false,
+                                tool: tool_name.to_owned(),
+                                input: f["request"]["input"].clone(),
+                                rule: None,
+                            });
+                            let mut ev = json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"});
+                            if let Some(rem) = remember {
+                                ev["remember"] = rem;
+                            }
+                            self.approval(ev, is_extension_turn);
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
                             let tool_name = tool["tool_name"].as_str().unwrap_or("");
@@ -2117,8 +2342,66 @@ impl Turn {
                                     }
                                 }
                             }
-                            pending.insert(id.to_owned(),(true,tool["tool_name"].as_str().unwrap_or("").to_owned(),tool["tool_input"].clone()));
-                            self.approval(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}),msg["_extension"].is_string());
+                            let ruled = !restricted && !design;
+                            if ruled
+                                && self.server.chat_approval_rules.saved_approval(
+                                    &self.server.home,
+                                    &self.id,
+                                    Some(&cwd_str),
+                                    tool_name,
+                                    &tool["tool_input"],
+                                ).is_some()
+                            {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                continue;
+                            }
+                            if !restricted && tool_name != "AskUserQuestion" {
+                                if let Some(matched) = super::remembered_approvals::rule_for(
+                                    &self.server,
+                                    tool_name,
+                                    &tool["tool_input"],
+                                    &cwd_str,
+                                    &self.project,
+                                    is_extension_turn,
+                                )
+                                .await
+                                {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                    self.emit(json!({"type":"auto_approved","requestId":id,"tool":tool_name,"ruleId":matched.id,"label":matched.label}));
+                                    continue;
+                                }
+                            }
+                            let legacy_rule = if ruled {
+                                super::approval_rules::approval_rule_for(tool_name, &tool["tool_input"])
+                            } else {
+                                None
+                            };
+                            let remember = if !restricted && tool_name != "AskUserQuestion" {
+                                super::remembered_approvals::offer_for(
+                                    &self.server,
+                                    tool_name,
+                                    &tool["tool_input"],
+                                    &cwd_str,
+                                    &self.project,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            let mut ev = json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"});
+                            if let Some(ref r) = legacy_rule {
+                                ev["rule"] = json!({"label": r.label, "project": !cwd_str.is_empty()});
+                            }
+                            if let Some(rem) = remember {
+                                ev["remember"] = rem;
+                            }
+                            pending.insert(id.to_owned(), PendingClaudeApproval {
+                                hook: true,
+                                tool: tool_name.to_owned(),
+                                input: tool["tool_input"].clone(),
+                                rule: legacy_rule,
+                            });
+                            self.approval(ev, is_extension_turn);
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some(kind@("assistant"|"user"))=>{
@@ -2610,7 +2893,15 @@ impl Turn {
             Err(e)=>refusal=Some((json!({"error":{"message":e.to_string()}}),true)),
         }
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
-        let mut pending=HashMap::new();
+        struct PendingCodexApproval {
+            rpc_id: Value,
+            legacy: bool,
+            tool: String,
+            input: Value,
+        }
+        let mut pending: HashMap<String, PendingCodexApproval> = HashMap::new();
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_extension_turn = msg["_extension"].is_string();
         let mut auto_approved_items = std::collections::HashSet::<String>::new();
         let mut usage=None;
         // Follow-ups steered into this turn, which a replay on another account is steered again, and
@@ -2718,14 +3009,32 @@ impl Turn {
                             let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
                             steer_calls.insert(call,(next,false));
                         }}
-                    Some("approval_response")=>if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
+                    Some("approval_response")=>if let Some(entry)=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
                         let approved=cmd["approved"]==true;
-                        let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
-                        rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
+                        let decision=match (entry.legacy,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
+                        rpc.send(&json!({"id":entry.rpc_id,"result":{"decision":decision}})).await?;
                         self.trace.lock().unwrap().approval(cmd["requestId"].as_str().unwrap_or(""),approved,cmd.get("data"));
                         let by = cmd["_answerBy"].as_str().map(str::to_owned)
                             .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
-                            .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                            .or_else(|| is_extension_turn.then(|| "extension".into()));
+                        if cmd["_rememberRecorded"] != true
+                            && cmd["_recordRemember"] != false
+                            && !is_assistant
+                        {
+                            let origin = by.as_deref().unwrap_or("extension");
+                            let allow_rem = cmd["_allowRemember"] == true;
+                            super::remembered_approvals::record_answer(
+                                &self.server,
+                                &entry.tool,
+                                &entry.input,
+                                &cwd_str,
+                                &self.project,
+                                approved,
+                                allow_rem,
+                                origin,
+                            )
+                            .await;
+                        }
                         self.finish_provider_card(cmd["requestId"].as_str().unwrap(),Some(ResolvedCard::answered(approved,by,None)));
                     },_=>{}
                 }},
@@ -2778,9 +3087,48 @@ impl Turn {
                                         crate::assistant::shell_decision::CodexApprovalAnswer::Card { .. } => {}
                                     }
                                 }
+                                let card_input = super::remembered_approvals::codex_approval_input(method, p);
                                 let key=uuid::Uuid::new_v4().to_string();
-                                pending.insert(key.clone(),(f["id"].clone(),legacy));
-                                self.approval(json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":p,"origin":"ppm"}),msg["_extension"].is_string());
+                                if !is_assistant {
+                                    if let Some(matched) = super::remembered_approvals::rule_for(
+                                        &self.server,
+                                        tool_label,
+                                        &card_input,
+                                        &cwd_str,
+                                        &self.project,
+                                        is_extension_turn,
+                                    )
+                                    .await
+                                    {
+                                        let decision = if legacy { "approved" } else { "accept" };
+                                        rpc.send(&json!({"id":f["id"],"result":{"decision":decision}})).await?;
+                                        self.emit(json!({"type":"auto_approved","requestId":key,"tool":tool_label,"ruleId":matched.id,"label":matched.label}));
+                                        continue;
+                                    }
+                                }
+                                let remember = if !is_assistant {
+                                    super::remembered_approvals::offer_for(
+                                        &self.server,
+                                        tool_label,
+                                        &card_input,
+                                        &cwd_str,
+                                        &self.project,
+                                    )
+                                    .await
+                                } else {
+                                    None
+                                };
+                                pending.insert(key.clone(), PendingCodexApproval {
+                                    rpc_id: f["id"].clone(),
+                                    legacy,
+                                    tool: tool_label.to_owned(),
+                                    input: card_input.clone(),
+                                });
+                                let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input,"origin":"ppm"});
+                                if let Some(rem) = remember {
+                                    ev["remember"] = rem;
+                                }
+                                self.approval(ev, is_extension_turn);
                             },_=>rpc.send(&json!({"id":f["id"],"error":{"code":-32601,"message":"Unsupported approval request"}})).await?
                         }
                         continue;
@@ -3428,7 +3776,16 @@ impl Turn {
         let held_events: Vec<Value> = live.out_of_turn.drain(..).collect();
         let mut tools = std::mem::take(&mut live.out_of_turn_tools);
         let mut turn_usage: Option<Value> = None;
-        let mut pending_perms: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
+        struct PendingAgyApproval {
+            rpc_id: Value,
+            options: Vec<Value>,
+            tool: String,
+            input: Value,
+        }
+        let mut pending_perms: HashMap<String, PendingAgyApproval> = HashMap::new();
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_extension_turn = msg["_extension"].is_string();
+        let is_assistant = self.project == "__assistant__";
 
         self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
         self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
@@ -3503,17 +3860,63 @@ impl Turn {
                             }
                             let (tool, input) = acp_tool_card(&params["toolCall"]);
                             let key = uuid::Uuid::new_v4().to_string();
-                            pending_perms.insert(key.clone(), (req_id, options));
-                            self.approval(
-                                json!({
-                                    "type": "approval_request",
-                                    "requestId": key,
-                                    "tool": tool,
-                                    "input": input,
-                                    "origin": "ppm",
-                                }),
-                                false,
+                            if !is_assistant && tool != "AskUserQuestion" {
+                                if let Some(matched) = super::remembered_approvals::rule_for(
+                                    &self.server,
+                                    &tool,
+                                    &input,
+                                    &cwd_str,
+                                    &self.project,
+                                    is_extension_turn,
+                                )
+                                .await
+                                {
+                                    live.client
+                                        .rpc
+                                        .respond(req_id, permission_outcome(&options, true))
+                                        .await;
+                                    self.emit(json!({
+                                        "type": "auto_approved",
+                                        "requestId": key,
+                                        "tool": tool,
+                                        "ruleId": matched.id,
+                                        "label": matched.label,
+                                    }));
+                                    continue;
+                                }
+                            }
+                            let remember = if !is_assistant && tool != "AskUserQuestion" {
+                                super::remembered_approvals::offer_for(
+                                    &self.server,
+                                    &tool,
+                                    &input,
+                                    &cwd_str,
+                                    &self.project,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            pending_perms.insert(
+                                key.clone(),
+                                PendingAgyApproval {
+                                    rpc_id: req_id,
+                                    options,
+                                    tool: tool.clone(),
+                                    input: input.clone(),
+                                },
                             );
+                            let mut ev = json!({
+                                "type": "approval_request",
+                                "requestId": key,
+                                "tool": tool,
+                                "input": input,
+                                "origin": "ppm",
+                            });
+                            if let Some(rem) = remember {
+                                ev["remember"] = rem;
+                            }
+                            self.approval(ev, is_extension_turn);
                         }
                         Some(AcpIncoming::Closed { code, last_stderr }) => {
                             keep_alive = false;
@@ -3637,15 +4040,34 @@ impl Turn {
                     match v["type"].as_str() {
                         Some("approval_response") => {
                             if let Some(req_id) = v["requestId"].as_str() {
-                                if let Some((rpc_id, options)) = pending_perms.remove(req_id) {
+                                if let Some(entry) = pending_perms.remove(req_id) {
                                     let approved = v["approved"] == true;
                                     live.client
                                         .rpc
-                                        .respond(rpc_id, permission_outcome(&options, approved))
+                                        .respond(entry.rpc_id, permission_outcome(&entry.options, approved))
                                         .await;
                                     let by = v["_answerBy"].as_str().map(str::to_owned)
                                         .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
-                                        .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                                        .or_else(|| is_extension_turn.then(|| "extension".into()));
+                                    if v["_rememberRecorded"] != true
+                                        && v["_recordRemember"] != false
+                                        && !is_assistant
+                                        && entry.tool != "AskUserQuestion"
+                                    {
+                                        let origin = by.as_deref().unwrap_or("extension");
+                                        let allow_rem = v["_allowRemember"] == true;
+                                        super::remembered_approvals::record_answer(
+                                            &self.server,
+                                            &entry.tool,
+                                            &entry.input,
+                                            &cwd_str,
+                                            &self.project,
+                                            approved,
+                                            allow_rem,
+                                            origin,
+                                        )
+                                        .await;
+                                    }
                                     self.finish_provider_card(req_id, Some(ResolvedCard::answered(approved, by, None)));
                                 }
                             }
@@ -3655,10 +4077,10 @@ impl Turn {
                             self.queue_paused = !self.queue.is_empty();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
-                            for (_, (rpc_id, _)) in pending_perms.drain() {
+                            for (_, entry) in pending_perms.drain() {
                                 live.client
                                     .rpc
-                                    .respond(rpc_id, json!({"outcome": {"outcome": "cancelled"}}))
+                                    .respond(entry.rpc_id, json!({"outcome": {"outcome": "cancelled"}}))
                                     .await;
                             }
                             live.client
@@ -4116,7 +4538,7 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     let (wakes, _wakes_rx) = mpsc::channel(1);
     let preview:Arc<Mutex<Preview>>=Default::default();
     preview.lock().unwrap().canonical=Some("thread".into());
-    let handle=Handle{server:std::sync::Weak::new(),project:"app".into(),provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+    let handle=Handle{server:std::sync::Weak::new(),project:"app".into(),project_path:PathBuf::from("/tmp/app"),provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
         state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
     let chats=Chats::default();
     chats.0.lock().unwrap().insert("app/start".into(),handle);
@@ -4148,11 +4570,14 @@ fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids(
     let cards: Arc<Mutex<Cards>> = Default::default();
     let events = broadcast::channel(8).0;
     let state = Arc::new(Mutex::new(json!({"sessionId":"orig-1","phase":"thinking","pendingApproval":null})));
-    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1","tool":"Bash"}));
-    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-2","tool":"Read"}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1","tool":"Bash","input":{"command":"git status"}}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1b","tool":"Bash","input":{"command":"git status"}}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-2","tool":"Read","input":{"file_path":"/tmp/alpha/a.rs"}}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-db","tool":"ppm:db_execute","input":{"sql":"DELETE FROM t"}}));
     let handle = Handle {
         server: std::sync::Weak::new(),
         project: "alpha".into(),
+        project_path: PathBuf::from("/tmp/alpha"),
         provider: Provider::Codex,
         wakes,
         cards,
@@ -4163,16 +4588,38 @@ fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids(
         state: state.clone(),
     };
     let chats = Chats::default();
-    chats.0.lock().unwrap().insert("alpha/orig-1".into(), handle);
+    chats.0.lock().unwrap().insert("alpha/orig-1".into(), handle.clone());
 
     // any_turn_origin resolves both original and migrated canonical id across non-assistant projects.
     assert_eq!(chats.any_turn_origin("orig-1"), Some(TurnOrigin::Telegram));
     assert_eq!(chats.any_turn_origin("thread-99"), Some(TurnOrigin::Telegram));
     assert_eq!(chats.any_turn_origin("missing"), None);
 
-    // answer_approval accepts visible and queued cards via migrated id and rejects stale requests.
-    assert_eq!(chats.answer_approval("thread-99", "stale-req", &json!({"approved":true}), "telegram"), Some("stale".into()));
-    assert_eq!(chats.answer_approval("thread-99", "req-2", &json!({"approved":false}), "telegram"), Some("answered".into()));
+    // answer_provider_card accepts visible and queued cards, rejects stale and password-gated db_execute,
+    // allows remember only for human origins (telegram/assistant_card), and never records for AI ("assistant").
+    assert_eq!(chats.answer_provider_card(&handle, "stale-req", &json!({"approved":true}), "telegram").0, "stale");
+    assert_eq!(chats.answer_provider_card(&handle, "req-db", &json!({"approved":true,"remember":true}), "assistant_card").0, "stale");
+
+    let (outcome_ai, record_ai) = chats.answer_provider_card(&handle, "req-1", &json!({"approved":true,"remember":true}), "assistant");
+    assert_eq!(outcome_ai, "answered");
+    assert!(record_ai.is_none(), "AI origin must never record remembered approvals");
+    let cmd_ai = commands_rx.try_recv().unwrap();
+    assert_eq!(cmd_ai["_answerBy"], "assistant");
+    assert_eq!(cmd_ai["_allowRemember"], false);
+    // Second settlement of an already-claimed card is refused as stale (no double answer/tally).
+    assert_eq!(chats.answer_provider_card(&handle, "req-1", &json!({"approved":true,"remember":true}), "assistant_card").0, "stale");
+
+    let (outcome_ac, record_ac) = chats.answer_provider_card(&handle, "req-1b", &json!({"approved":true,"remember":true}), "assistant_card");
+    assert_eq!(outcome_ac, "answered");
+    let (proj, path, tool, inp, allow_rem) = record_ac.expect("assistant_card records server-stored request");
+    assert_eq!((proj.as_str(), path, tool.as_str(), inp, allow_rem), ("alpha", PathBuf::from("/tmp/alpha"), "Bash", json!({"command":"git status"}), true));
+    let cmd_ac = commands_rx.try_recv().unwrap();
+    assert_eq!(cmd_ac["_answerBy"], "assistant_card");
+    assert_eq!(cmd_ac["_allowRemember"], true);
+    assert_eq!(cmd_ac["_rememberRecorded"], true);
+    assert_eq!(chats.answer_provider_card(&handle, "req-1b", &json!({"approved":true,"remember":true}), "telegram").0, "stale");
+
+    assert_eq!(chats.answer_provider_card(&handle, "req-2", &json!({"approved":false}), "telegram").0, "answered");
     let cmd = commands_rx.try_recv().unwrap();
     assert_eq!(cmd["type"], "approval_response");
     assert_eq!(cmd["requestId"], "req-2");
@@ -4272,6 +4719,7 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
         format!("__assistant__/{sid}"),
         Handle {
             server: server.weak.clone(),
+            project_path: tmp.path().to_path_buf(),
             project: "__assistant__".into(),
             provider: Provider::Claude,
             wakes,

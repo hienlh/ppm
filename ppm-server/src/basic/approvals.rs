@@ -93,30 +93,11 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
 
 // ---- per-project rules saved from a card's "Always allow in this project"
 
-fn rules_file(s: &Server) -> std::path::PathBuf {
-    s.home.join("approval-rules.json")
-}
-
-fn read_rules(s: &Server) -> Value {
-    std::fs::read_to_string(rules_file(s))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(|v| v["version"] == 1 && v["projects"].is_object())
-        .unwrap_or_else(|| json!({ "version": 1, "projects": {} }))
-}
-
 async fn project_rules(State(s): State<Server>) -> Reply {
-    let file = read_rules(&s);
-    let mut rows = Vec::new();
-    for (path, list) in file["projects"].as_object().into_iter().flatten() {
-        for rule in list.as_array().into_iter().flatten() {
-            let mut row = json!({ "projectPath": path });
-            for (k, v) in rule.as_object().into_iter().flatten() {
-                row[k] = v.clone();
-            }
-            rows.push(row);
-        }
-    }
+    let rows = s
+        .chat_approval_rules
+        .list_project_rules(&s.home)
+        .map_err(|e| Failure(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(ok(json!(rows)))
 }
 
@@ -125,25 +106,12 @@ async fn remove_project_rule(State(s): State<Server>, body: Bytes) -> Reply {
     let (Some(path), Some(key)) = (body["projectPath"].as_str(), body["key"].as_str()) else {
         return Err(bad("projectPath and key are required"));
     };
-    let mut file = read_rules(&s);
-    let Some(list) = file["projects"][path].as_array().cloned() else { return Err(not_found("No such rule")) };
-    if !list.iter().any(|r| r["key"] == key) {
+    let removed = s
+        .chat_approval_rules
+        .remove_project_rule(&s.home, path, key)
+        .map_err(|e| Failure(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !removed {
         return Err(not_found("No such rule"));
     }
-    let rest: Vec<Value> = list.into_iter().filter(|r| r["key"] != key).collect();
-    if rest.is_empty() {
-        file["projects"].as_object_mut().map(|m| m.remove(path));
-    } else {
-        file["projects"][path] = json!(rest);
-    }
-    let target = rules_file(&s);
-    let tmp = target.with_extension("json.tmp");
-    let write = || -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&tmp, serde_json::to_string_pretty(&file).unwrap_or_default())?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&tmp, &target)
-    };
-    write().map_err(|e| Failure(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(ok(json!({ "removed": true })))
 }

@@ -30,7 +30,14 @@ def send_next():
     req_id = step["id"]
     if step["kind"] == "cmd":
         notice("item/started", {"item": {"type": "commandExecution", "id": step["itemId"], "command": step["command"], "status": "inProgress"}, "turnId": turn})
-        emit({"id": req_id, "method": "item/commandExecution/requestApproval", "params": {"threadId": thread, "turnId": turn, "itemId": step["itemId"], "command": step["command"]}})
+        req_params = {"threadId": thread, "turnId": turn, "itemId": step["itemId"], "command": step["command"]}
+        if "commandActions" in step:
+            req_params["commandActions"] = step["commandActions"]
+        if "cwd" in step:
+            req_params["cwd"] = step["cwd"]
+        if "reason" in step:
+            req_params["reason"] = step["reason"]
+        emit({"id": req_id, "method": "item/commandExecution/requestApproval", "params": req_params})
     elif step["kind"] == "file":
         emit({"id": req_id, "method": "item/fileChange/requestApproval", "params": {"threadId": thread, "turnId": turn, "itemId": step["itemId"], "changes": [{"path": step["path"]}]}})
 

@@ -98,18 +98,15 @@ async function traceOf(c, session) {
 }
 
 /**
- * Two rows waiting for features this server does not have yet (docs/deviations.md, "Session trace, chat runs"), checked
- * rather than ignored: the reference writes them and this server does not. Drop each check when its feature lands.
+ * One row waiting for a feature this server does not have yet (docs/deviations.md, "Session trace, chat runs"), checked
+ * rather than ignored: the reference writes it and this server does not. Drop when its feature lands.
  * - `context_added`: the reference adds its shared provider context to a stream's first message.
- * - `rule` on an `approval_request`: the reference offers "Allow & remember".
  */
 function knownDeviations(ts, rs) {
   const contexts = ts.rows.filter((r) => r[5] === "context_added");
   for (const r of contexts) assert.equal(r[6].via, "provider", "the reference's context reaches the provider");
   assert(!rs.rows.some((r) => r[5] === "context_added"), "this server adds no shared context");
   ts.rows = ts.rows.filter((r) => r[5] !== "context_added");
-  for (const r of ts.rows) if (r[5] === "approval_request") { assert(r[6].rule, "the reference offers a rule"); delete r[6].rule; }
-  assert(!rs.rows.some((r) => r[5] === "approval_request" && "rule" in r[6]), "this server offers no rule");
 }
 
 const failures = [];
