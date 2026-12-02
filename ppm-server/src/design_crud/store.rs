@@ -19,7 +19,6 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -28,10 +27,11 @@ const MAX_MANIFEST: u64 = 256 * 1024;
 const MAX_SUFFIX: usize = 999;
 
 fn regular(path: &Path) -> Result<Option<fs::Metadata>, Refusal> {
-    Ok(lstat(path)?.filter(fs::Metadata::is_file))
+    Ok(lstat(path)?
+        .filter(|m| m.is_file() && !crate::storage::platform_win::is_symlink_or_reparse(m)))
 }
 fn mtime_ms(m: &fs::Metadata) -> i64 {
-    m.mtime() * 1000 + m.mtime_nsec() / 1_000_000
+    crate::storage::platform_win::mtime_ms_i64(m)
 }
 
 /// `designs/` as a real path, `None` when it does not exist (TS `resolveDesignsRoot`). A symlinked
@@ -56,11 +56,11 @@ pub fn designs_root(s: &Server, project: &str, create: bool) -> Result<Option<Pa
         st = lstat(&root)?;
     }
     let Some(st) = st else { return Ok(None) };
-    if st.file_type().is_symlink() || !st.is_dir() {
+    if crate::storage::platform_win::is_symlink_or_reparse(&st) || !st.is_dir() {
         return Err(design_path_refusal("designs/ must be a real directory"));
     }
     let (real_project, real_root) = (fs::canonicalize(&project)?, fs::canonicalize(&root)?);
-    if !real_root.starts_with(&real_project) {
+    if !crate::storage::platform_win::path_starts_with(&real_root, &real_project) {
         return Err(design_path_refusal("designs/ resolves outside the project"));
     }
     if private(s, &real_root) {
@@ -125,7 +125,9 @@ pub fn list(s: &Server, project: &str) -> Result<Vec<Value>, Refusal> {
             continue;
         }
         let dir = root.join(&name);
-        if !lstat(&dir)?.is_some_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        if !lstat(&dir)?
+            .is_some_and(|m| m.is_dir() && !crate::storage::platform_win::is_symlink_or_reparse(&m))
+        {
             continue;
         }
         if regular(&dir.join(FILE))?.is_none() && regular(&dir.join(DEFAULT_ENTRY))?.is_none() {
@@ -183,7 +185,14 @@ fn candidate(base: &str, n: usize) -> String {
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), Refusal> {
     let tmp = path.with_file_name(format!(".tmp-{}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8], jsdate::parse_ms(&jsdate::now_iso()).unwrap_or(0)));
     let write = || -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o666).open(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o666);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(text.as_bytes())?;
         fs::rename(&tmp, path)
     };
@@ -237,7 +246,9 @@ pub fn create(s: &Server, project: &str, body: &serde_json::Map<String, Value>) 
             if !lstat(&dot)?.is_some() {
                 fs::create_dir(&dot)?;
             }
-            if lstat(&dot)?.is_some_and(|m| m.file_type().is_symlink() || !m.is_dir()) {
+            if lstat(&dot)?.is_some_and(|m| {
+                crate::storage::platform_win::is_symlink_or_reparse(&m) || !m.is_dir()
+            }) {
                 return Err(design_path_refusal(".design must be a real directory"));
             }
             if lstat(&dot.join(".gitignore"))?.is_none() {
@@ -256,7 +267,11 @@ pub fn create(s: &Server, project: &str, body: &serde_json::Map<String, Value>) 
 
 /// A `design.json` that exists but cannot be read as a manifest: a symlink, a folder or a file over 256 KiB.
 fn unreadable_manifest(dir: &Path) -> Result<bool, Refusal> {
-    Ok(lstat(&dir.join(FILE))?.is_some_and(|m| !m.is_file() || m.len() > MAX_MANIFEST))
+    Ok(lstat(&dir.join(FILE))?.is_some_and(|m| {
+        crate::storage::platform_win::is_symlink_or_reparse(&m)
+            || !m.is_file()
+            || m.len() > MAX_MANIFEST
+    }))
 }
 
 /// Changes the title only: the slug is fixed because design sessions carry it in their instructions.

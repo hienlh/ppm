@@ -264,8 +264,7 @@ async fn install_archive(
         .await?;
     }
     let bin = next.join(asset["binary"].as_str().unwrap());
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).await?;
+    crate::storage::platform_win::set_executable(&bin)?;
     run(Command::new(bin).arg("--version").current_dir(stage), 30).await?;
     let dest = dir.join(id);
     let previous = stage.join("previous");

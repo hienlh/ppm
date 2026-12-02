@@ -8,7 +8,6 @@ use regex::Regex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
@@ -33,16 +32,7 @@ static MODELS_CACHE: Mutex<Option<ModelsCache>> = Mutex::new(None);
 
 /// Resolve `cursor-agent` executable on PATH (mirrors TS `which cursor-agent`).
 pub fn resolve_cursor_exe() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("cursor-agent");
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    crate::storage::platform_win::which_in_path("cursor-agent", None)
 }
 
 pub fn is_available() -> bool {

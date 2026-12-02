@@ -3,7 +3,6 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -54,7 +53,7 @@ pub(super) fn localize(server:&Server, home:&Path, cwd:&Path, id:&str)->std::io:
         let root=source.join("sessions");
         if root.canonicalize().ok().as_ref()!=Some(&root){continue}
         let Some(path)=locate(&root,id) else{continue};
-        let mut file=fs::File::options().read(true).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&path)?;
+        let mut file=crate::platform::open_regular_nofollow(&path)?;
         let meta=file.metadata()?;
         if !meta.is_file() || server.protected.refuses(&meta).unwrap_or(true){continue}
         let mut line=String::new();
@@ -126,10 +125,7 @@ fn parse(
     let Some(path) = locate(root, id) else {
         return Ok(vec![]);
     };
-    let f = fs::File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(&path)
+    let f = crate::platform::open_regular_nofollow(&path)
         .map_err(|e| api::bad(e.to_string()))?;
     let meta = f.metadata().map_err(|e| api::bad(e.to_string()))?;
     if !meta.is_file() || server.protected.refuses(&meta).unwrap_or(true) {

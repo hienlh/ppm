@@ -396,16 +396,28 @@ static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Signature, Arc<FileIndex>)>>> = L
 
 /// The index of a file as it stands, reused while its inode, size and time are unchanged; `None` when the file does not exist.
 pub fn index_for(path: &Path, format: Format) -> Option<Arc<FileIndex>> {
-    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta.mtime() as u128 * 1_000_000_000 + meta.mtime_nsec() as u128;
-    let sig: Signature = (meta.ino(), meta.len(), mtime);
+    let mtime = crate::storage::platform_win::mtime_ns_u128(&meta);
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = crate::storage::platform_win::file_identity_path(path, true)
+        .map(|(_, ino, _)| ino)
+        .unwrap_or(0);
+    let sig: Signature = (ino, meta.len(), mtime);
     if let Some((cached, index)) = CACHE.lock().unwrap().get(path) {
         if *cached == sig {
             return Some(index.clone());
         }
     }
-    let index = Arc::new(build(path, format, meta.mtime() as f64 * 1000.0 + (meta.mtime_nsec() / 1_000_000) as f64)?);
+    let index = Arc::new(build(
+        path,
+        format,
+        crate::storage::platform_win::mtime_ms_i64(&meta) as f64,
+    )?);
     CACHE.lock().unwrap().insert(path.to_path_buf(), (sig, index.clone()));
     Some(index)
 }

@@ -8,7 +8,6 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{BufRead, BufReader, Read},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -20,10 +19,7 @@ pub const MAX_TRANSCRIPT_BYTES: u64 = 50 * 1024 * 1024;
 const LIST_SCAN_BYTES: u64 = 256 * 1024;
 
 fn open_regular_nofollow(path: &Path) -> std::io::Result<(File, u64)> {
-    let file = File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
+    let file = crate::platform::open_regular_nofollow(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
