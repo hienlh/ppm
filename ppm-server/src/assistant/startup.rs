@@ -706,6 +706,12 @@ pub fn started() -> Option<Arc<Started>> {
     STARTED.lock().unwrap().clone()
 }
 
+/// Whether an active Assistant watch report turn holds back the chat's own "Chat completed" alert
+/// (`assistant-watch.service.ts:144`).
+pub(crate) fn suppresses_done_notification(session_id: &str) -> bool {
+    started().is_some_and(|st| st.watch.holds_alert_for(session_id))
+}
+
 /// Entry point for `report_to_assistant` (kind: `"digest"`) — nối vào `p8-cards` (`report_tools.rs`) sau khi gộp.
 pub fn answer_digest(session_id: &str, items: Vec<String>) -> Result<digest::Answer, String> {
     match started() {

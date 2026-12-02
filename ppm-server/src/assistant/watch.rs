@@ -965,4 +965,35 @@ mod tests {
         assert!(parse_notify_on(Some(&json!([])), false).is_err());
         assert!(wakes_for("expired", &[]) && wakes_for("interrupted", &["stopped".into()]) && !wakes_for("done", &["stopped".into()]));
     }
+
+    #[tokio::test]
+    async fn holds_alert_for_tracks_wake_reporting_and_unbound_telegram_chats() {
+        let r = rig();
+        assert!(!r.wake.queue.reporting("a1"));
+        assert!(!r.svc.holds_alert_for("a1"));
+
+        r.svc.watch(request(true));
+        r.wake.tx.send(target_done("build green")).unwrap();
+        settle().await;
+
+        // While the Assistant's watch-report turn is running with no bound Telegram chats,
+        // the chat's own "Chat completed" alert is held back because the watch push replaces it.
+        assert!(r.wake.queue.reporting("a1"));
+        assert!(r.svc.holds_alert_for("a1"));
+
+        // If a Telegram chat is bound to the Assistant session, holds_alert_for yields to Telegram.
+        r.chats.lock().unwrap().push("tg-chat-1".into());
+        assert!(!r.svc.holds_alert_for("a1"));
+        r.chats.lock().unwrap().clear();
+        assert!(r.svc.holds_alert_for("a1"));
+
+        // Once the Assistant's report turn finishes, reporting and holds_alert_for clear.
+        r.wake.tx.send(Lifecycle::TurnEnded {
+            session_id: "a1".into(), outcome: Outcome::Done, final_text: Some("Build is green.".into()), error: None, cancelled_by: None,
+            turn_still_running: false, origin: Some("ppm".into()), project_name: "__assistant__".into(), provider_id: "claude".into(), stop: None,
+        }).unwrap();
+        settle().await;
+        assert!(!r.wake.queue.reporting("a1"));
+        assert!(!r.svc.holds_alert_for("a1"));
+    }
 }

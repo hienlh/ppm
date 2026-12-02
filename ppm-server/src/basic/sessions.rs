@@ -452,6 +452,8 @@ pub(crate) fn delete_session_in_tx(
             "DELETE FROM schedules WHERE kind='session' AND target_session_id=?1",
             [id],
         )?;
+        // Watches the chat set or was the target of go with it (`chat.service.ts:318`).
+        crate::assistant::watch::delete_for(c, id)?;
         c.execute("DELETE FROM chat_sessions WHERE id=?1", [id])?;
         c.execute("DELETE FROM session_pins WHERE session_id=?1", [id])?;
         c.execute("DELETE FROM session_archive WHERE session_id=?1", [id])?;
@@ -1101,5 +1103,42 @@ mod tests {
         assert_eq!(total_scheds, 0);
         assert_eq!(tabs.resolve(&tok_orig), None);
         assert_eq!(tabs.resolve(&tok_thread), None);
+    }
+
+    #[test]
+    fn delete_session_removes_assistant_watches_for_both_roles_and_migrated_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open(dir.path()).unwrap();
+        let proj_path = dir.path().to_string_lossy().into_owned();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj_path]).unwrap();
+        for id in ["orig-target", "asst-owner", "unrelated-a", "unrelated-t"] {
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Chat','2026-12-02T00:00:00.000Z')",
+                [id],
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('orig-target','thread-target')", []).unwrap();
+        for (wid, asst, target) in [
+            ("w-by-orig", "asst-owner", "orig-target"),
+            ("w-by-thread", "asst-owner", "thread-target"),
+            ("w-as-asst", "orig-target", "unrelated-t"),
+            ("w-keep", "unrelated-a", "unrelated-t"),
+        ] {
+            db.execute(
+                "INSERT INTO assistant_watches(id,assistant_session_id,target_session_id,target_project,target_provider,created_at,expires_at,armed_running,status)
+                 VALUES(?1,?2,?3,'demo','codex',100,200,1,'active')",
+                params![wid, asst, target],
+            )
+            .unwrap();
+        }
+
+        let tabs = crate::tab_tools::Tokens::default();
+        delete_session_transactional(&mut db, &tabs, &proj_path, &["thread-target"]).unwrap();
+        let remaining: Vec<String> = {
+            let mut st = db.prepare("SELECT id FROM assistant_watches ORDER BY id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(remaining, vec!["w-keep".to_owned()]);
     }
 }

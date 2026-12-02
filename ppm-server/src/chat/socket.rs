@@ -2245,17 +2245,18 @@ impl Turn {
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("tool_use") if event["parentToolUseId"].is_null() => self.preview.lock().unwrap().reset_answer(),
             Some("done") => {
-                self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
                 let (canonical_id, final_text, is_extension, notify_on_done) = {
-                    let mut preview = self.preview.lock().unwrap();
-                    let sid = preview.canonical.clone().unwrap_or_else(|| self.id.clone());
-                    let text = (!preview.final_text.is_empty()).then(|| preview.final_text.clone());
-                    let ext = preview.is_extension;
-                    let nod = preview.notify_on_done;
-                    preview.finish();
-                    (sid, text, ext, nod)
+                    let preview = self.preview.lock().unwrap();
+                    (
+                        preview.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                        (!preview.final_text.is_empty()).then(|| preview.final_text.clone()),
+                        preview.is_extension,
+                        preview.notify_on_done,
+                    )
                 };
                 let turn_stop = s.get("turnStop").filter(|v| !v.is_null()).cloned();
+                // Reserve unread order and sample done-notification suppressors BEFORE `publish_end`
+                // emits `Lifecycle::TurnEnded` (matching TS `ws/chat.ts:2212`).
                 crate::notifications::chat_notify::on_chat_done(
                     self.server.clone(),
                     self.project.clone(),
@@ -2266,6 +2267,8 @@ impl Turn {
                     is_extension,
                     notify_on_done,
                 );
+                self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
+                self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
                 if !self.held_cards.iter().any(|id|s["pendingApproval"]["requestId"]==id.as_str()) {
                     self.cards.lock().unwrap().clear_all(&mut s,&self.events,"turn_ended",false);
