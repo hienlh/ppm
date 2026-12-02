@@ -69,6 +69,10 @@ beforeEach(async () => {
   await git(["init", "-q", "-b", "main"]);
   // These tests compare bytes, and Git for Windows checks text out with CRLF by default.
   await git(["config", "core.autocrlf", "false"]);
+  // The routes commit through their own git, which sees no GIT_AUTHOR_* from this helper: without
+  // an identity in the repository they depend on the machine's global one (CI has none).
+  await git(["config", "user.name", "T"]);
+  await git(["config", "user.email", "t@e.x"]);
   write("file.txt", ORIGINAL);
   await git(["add", "file.txt"]);
   await git(["commit", "-qm", "initial"]);
