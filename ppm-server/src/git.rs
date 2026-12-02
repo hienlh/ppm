@@ -315,7 +315,7 @@ async fn worktree_action(
     Path(name): Path<String>,
     Query(q): Query<Params>,
     OriginalUri(uri): OriginalUri,
-    bytes: axum::body::Bytes,
+    req: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     // Prune reads no body; add and remove read it with no catch of their own, after the project.
@@ -325,6 +325,10 @@ async fn worktree_action(
         if let Err(refused) = repo(s.clone(), name.clone(), &q).await {
             return refused.into_response();
         }
+        let bytes = match crate::body::read(req).await {
+            Ok(b) => b,
+            Err(refusal) => return refusal.into_response(),
+        };
         match crate::body::parse::<crate::body::Caught500>(&bytes) {
             Ok(v) => v,
             Err(refusal) => return refusal,

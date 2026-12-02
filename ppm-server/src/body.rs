@@ -84,6 +84,18 @@ impl Policy for AsEmpty {
 
 pub struct Body<T, P>(pub T, pub PhantomData<P>);
 
+/// Bun.serve's default `maxRequestBodySize`: a larger body is refused with a 413 before any handler.
+const BODY_LIMIT: usize = 128 * 1024 * 1024;
+
+/// A request's body, read only when the handler asks for it (after its project check) and bounded by
+/// the reference server's limit rather than axum's 2 MiB default, which would answer 413 where the
+/// reference reads the body and answers for it.
+pub async fn read(req: Request) -> Result<Bytes, api::Failure> {
+    axum::body::to_bytes(req.into_body(), BODY_LIMIT)
+        .await
+        .map_err(|_| api::Failure(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large".into()))
+}
+
 /// A body as the reference parses it: JavaScriptCore's wording for what it refuses. An empty body, a
 /// bare word and a truncated document are worded as JSC words them (checked against the pinned
 /// reference); other malformed input gets the nearest match, `Unrecognized token`, or `Expected '}'`
@@ -100,6 +112,8 @@ pub fn parse_reference(body: &[u8]) -> Result<Value, String> {
         Err(_) if first.is_ascii_alphabetic() || first == '_' || first == '$' => {
             let word: String =
                 trimmed.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+            // JavaScriptCore quotes at most 200 characters of the word, then "...".
+            let word = if word.chars().count() > 200 { format!("{}...", word.chars().take(200).collect::<String>()) } else { word };
             Err(format!("Unexpected identifier \"{word}\""))
         }
         Err(e) if e.to_string().starts_with("key must be a string") => Err("Expected '}'".into()),
@@ -153,7 +167,7 @@ where
                 return Err(refused.into_response());
             }
         }
-        let bytes = Bytes::from_request(req, state).await.map_err(IntoResponse::into_response)?;
+        let bytes = read(req).await.map_err(IntoResponse::into_response)?;
         let value = parse::<P>(&bytes)?;
         match serde_json::from_value::<T>(value) {
             Ok(v) => Ok(Body(v, PhantomData)),
@@ -176,6 +190,8 @@ mod tests {
         assert_eq!(parse_reference(br#"{"path":"#).unwrap_err(), "Unexpected EOF");
         assert_eq!(parse_reference(b"{nope").unwrap_err(), "Expected '}'");
         assert_eq!(parse_reference(b"path=/x").unwrap_err(), "Unexpected identifier \"path\"");
+        let long = parse_reference("x".repeat(300).as_bytes()).unwrap_err();
+        assert_eq!(long, format!("Unexpected identifier \"{}...\"", "x".repeat(200)));
         assert_eq!(parse_reference(b"[1]").unwrap(), json!([1]));
         assert_eq!(parse_reference(b"null").unwrap(), Value::Null);
     }

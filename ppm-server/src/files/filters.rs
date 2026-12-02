@@ -94,12 +94,15 @@ async fn project(State(s): State<Server>, Path(name): Path<String>) -> Reply {
 async fn update_project(
     State(s): State<Server>,
     Path(name): Path<String>,
-    bytes: axum::body::Bytes,
+    req: axum::extract::Request,
 ) -> Reply {
+    let project = name.clone();
+    api::db(s.clone(), move |db| load_project(db, &project).map(drop)).await?;
+    // The project is looked up before the body is read.
+    let bytes = crate::body::read(req).await?;
     api::db(s,move|db|{
         let tx=db.transaction()?;
         let mut result=load_project(&tx,&name)?;
-        // The project is looked up before the body is read.
         let mut body=crate::body::parse_or_failure(&bytes,StatusCode::BAD_REQUEST)?;
         if let Some(f)=body.get_mut("files"){validate(f,"files.")?;}
         let Value::Object(patch)=body else {return Err(bad("Patch must be a plain object"));};

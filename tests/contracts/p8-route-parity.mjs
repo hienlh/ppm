@@ -24,7 +24,10 @@ async function http(who, method, path, { body, json, auth = true } = {}) {
   let payload = body;
   if (json !== undefined) { headers["Content-Type"] = "application/json"; payload = JSON.stringify(json); }
   else if (body !== undefined && body.type) { headers["Content-Type"] = body.type; payload = body.text; }
-  const r = await fetch(base(who) + path, { method, headers, body: payload, redirect: "manual", signal: AbortSignal.timeout(10000) });
+  // A server that answers without reading a big body leaves its bytes on the connection: never reuse it.
+  const huge = typeof payload === "string" && payload.length > 1024 * 1024;
+  if (huge) headers.Connection = "close";
+  const r = await fetch(base(who) + path, { method, headers, body: payload, keepalive: !huge, redirect: "manual", signal: AbortSignal.timeout(10000) });
   const ct = (r.headers.get("content-type") ?? "").split(";")[0];
   return { status: r.status, ct, text: await r.text() };
 }
@@ -168,6 +171,19 @@ for (const path of ["/ws/global", "/ws/extensions", "/ws/project/" + PROJECT + "
 for (const [label, base] of [["terminal", "/ws/project/no-such-project/terminal/9371"], ["lsp", "/ws/project/no-such-project/lsp"], ["group", "/ws/project/no-such-project/group/9371"], ["extensions", "/ws/extensions"]])
   for (const [order, build] of [["good then wrong", (tk) => base + "?token=" + tk + "&token=wrong"], ["wrong then good", (tk) => base + "?token=wrong&token=" + tk], ["no token", () => base], ["good only", (tk) => base + "?token=" + tk]])
     await same("socket " + label + " duplicate token: " + order, (who) => sock(who, build(encodeURIComponent(tokens[who])), { token: false }), (r) => ({ ...closeOf(r), frames: r.frames.map((f) => f.slice(0, 40)).filter((f) => f.includes("error")) }));
+
+
+// An oversized body: the project is resolved first (404, never a 413), a known project reads the whole
+// body and answers for it as it would for any other that does not parse, and prune never reads one.
+const big = { body: { type: "application/json", text: "x".repeat(3 * 1024 * 1024) } };
+for (const [method, path] of bodyRoutes.filter(([, p]) => p.startsWith(P)).concat([["PATCH", "/api/projects/" + PROJECT + "/settings"]])) {
+  const unknown = path.replace(PROJECT, "no-such-project");
+  await httpCase(method + " " + unknown + " (unknown project, 3 MiB body)", method, unknown, big);
+}
+for (const [method, path] of bodyRoutes.filter(([, p]) => p.startsWith(P)).concat([["PATCH", "/api/projects/" + PROJECT + "/settings"]]))
+  if (!/\/git\/(pull|push)$/.test(path)) await httpCase(method + " " + path + " (known project, 3 MiB body)", method, path, big, (r) => ({ ...r, text: r.text.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>")}));
+await httpCase("POST /git/worktree/prune ignores a 3 MiB body", "POST", P + "/git/worktree/prune", big);
+await httpCase("POST /git/worktree/prune ignores a malformed body", "POST", P + "/git/worktree/prune", badBodies[2][1]);
 
 // Last: the reference answers without reading this body, and the connection it leaves behind can stall the next request.
 await httpCase("DELETE /files/delete unknown project, 3 MiB body", "DELETE", "/api/project/no-such-project/files/delete", { body: { type: "application/json", text: "x".repeat(3 * 1024 * 1024) } });
