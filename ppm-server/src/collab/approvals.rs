@@ -15,12 +15,18 @@ struct Pending {
     project_path: String,
     input: Value,
     allow_session: bool,
+    /// When the card gives up on its own (milliseconds since the epoch): shown wherever the card is mirrored.
+    expires_at: i64,
     answer: oneshot::Sender<String>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Approvals(Arc<Mutex<HashMap<String, Pending>>>);
 
 impl Approvals {
+    /// When a waiting card gives up (`collabApprovalBroker.expiresAt`); None once it no longer waits.
+    pub(crate) fn expires_at(&self, id: &str) -> Option<i64> {
+        self.0.lock().unwrap().get(id).map(|p| p.expires_at)
+    }
     pub(crate) fn cancel(&self,session:&str){
         self.0.lock().unwrap().retain(|_,entry|entry.session!=session);
     }
@@ -163,6 +169,7 @@ pub(crate) async fn ask(
                 project_path,
                 input: input.clone(),
                 allow_session,
+                expires_at: crate::assistant::startup::now_ms() + 3_600_000,
                 answer: tx,
             },
         );

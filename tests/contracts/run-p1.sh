@@ -106,7 +106,7 @@ if [ "$suite" = p10-remote-desktop ]; then
         fi
     done
 fi
-if [ "$suite" = p5-accounts ] || [ "$suite" = p10-account-switch ] || [ "$suite" = p8-trace ]; then
+if [ "$suite" = p5-accounts ] || [ "$suite" = p10-account-switch ] || [ "$suite" = p8-trace ] || [ "$suite" = p8-assistant-tools-mirror-shared-id ]; then
     mkdir -p "$scratch/account-bin"
     install -m 700 "$repo/tests/contracts/account-fixture-codex.py" "$scratch/account-bin/codex"
     install -m 700 "$repo/tests/contracts/account-fixture-stream.py" "$scratch/account-bin/chat-claude"
@@ -204,6 +204,10 @@ if [ "$suite" = p8-tab-tools ]; then
     if [ "$(date -u +%-H)" -ge 10 ]; then tz=Pacific/Kiritimati; else tz=Etc/GMT+12; fi
     set -- "$@" --setenv TZ "${PPM_CONTRACT_TZ:-$tz}"
 fi
+if [ "$suite" = p8-assistant-tools-mirror-cards ] || [ "$suite" = p8-assistant-tools-mirror-shared-id ]; then
+    # Both servers mark a card overdue after 3 s instead of 3 minutes (the reference's own end-to-end override).
+    set -- "$@" --setenv PPM_APPROVAL_OVERDUE_MS 3000
+fi
 if [ "$suite" = p1-ui-new ] || [ "$suite" = p7-extensions ]; then
     set -- "$@" --ro-bind "${PLAYWRIGHT_DIR:?}" /playwright --ro-bind "${CHROMIUM_DIR:?}" /chrome --setenv PLAYWRIGHT_MODULE /playwright/index.mjs --setenv CHROME /chrome/chrome
 fi
@@ -255,7 +259,7 @@ fi
       export ANTHROPIC_BASE_URL=$(cat /scratch/logs-fake-url)
       export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
     fi
-    if [ "$PPM_CONTRACT" = p5-accounts ] || [ "$PPM_CONTRACT" = p10-account-switch ] || [ "$PPM_CONTRACT" = p8-trace ]; then
+    if [ "$PPM_CONTRACT" = p5-accounts ] || [ "$PPM_CONTRACT" = p10-account-switch ] || [ "$PPM_CONTRACT" = p8-trace ] || [ "$PPM_CONTRACT" = p8-assistant-tools-mirror-shared-id ]; then
       mkdir -p /scratch/bin
       install -m 700 /contracts/account-fixture-claude.sh /scratch/bin/claude
       export PATH=/scratch/bin:$PATH

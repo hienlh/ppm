@@ -75,6 +75,15 @@ pub(super) struct Cards {
     persists: HashMap<String, (PendingPersist, bool)>,
 }
 
+/// The kind of a card answered only with a password typed into PPM.
+fn password_kind(card: &Value) -> Option<&'static str> {
+    match card["tool"].as_str() {
+        Some("ppm:db_execute") => Some("db_execute"),
+        Some("ppm:vault") => Some("vault"),
+        _ => None,
+    }
+}
+
 fn is_ppm(card: &Value) -> bool {
     matches!(
         card["tool"].as_str(),
@@ -88,13 +97,25 @@ impl Cards {
         if let (Some(ports), Some(session), Some(request)) =
             (ports::get(), state["sessionId"].as_str(), card["requestId"].as_str())
         {
-            let _ = ports.lifecycle.send(Lifecycle::ApprovalShown {
-                session_id: session.into(),
-                request_id: request.into(),
-                card: card.clone(),
+            // A `db_execute` or vault card takes a password typed into PPM: listeners only hear that the chat waits.
+            let _ = ports.lifecycle.send(match password_kind(&card) {
+                Some(kind) => Lifecycle::PpmOnlyCardShown { session_id: session.into(), request_id: request.into(), kind },
+                None => Lifecycle::ApprovalShown { session_id: session.into(), request_id: request.into(), card: card.clone() },
             });
         }
         let _ = events.send(card);
+    }
+
+    /// A card that waits behind another: listeners hear it now (a provider card, or a session tool's card; a password
+    /// card says nothing until shown).
+    fn publish_queued(state: &Value, card: &Value) {
+        use crate::assistant::telegram::ports::{self, Lifecycle};
+        if password_kind(card).is_some() {
+            return;
+        }
+        if let (Some(ports), Some(session)) = (ports::get(), state["sessionId"].as_str()) {
+            let _ = ports.lifecycle.send(Lifecycle::ApprovalQueued { session_id: session.into(), card: card.clone() });
+        }
     }
 
     fn publish_resolved(state: &Value, events: &broadcast::Sender<Value>, request_id: &str, r: ResolvedCard) {
@@ -245,12 +266,14 @@ impl Cards {
         if current.is_null() {
             *current = card.clone();
         } else if is_ppm(&card) {
+            Self::publish_queued(state, &card);
             self.ppm.push_back(card);
             return None;
         } else if is_ppm(current) {
             self.ppm
                 .push_front(std::mem::replace(current, card.clone()));
         } else {
+            Self::publish_queued(state, &card);
             self.provider.push_back(card);
             return None;
         }

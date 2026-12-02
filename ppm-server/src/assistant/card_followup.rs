@@ -216,10 +216,12 @@ pub fn start(s: Server) {
             loop {
                 match rx.recv().await {
                     Ok(Lifecycle::Stream { session_id, event }) => tracker.on_stream(&session_id, &event),
-                    Ok(Lifecycle::TurnEnded { session_id, outcome, final_text, error, cancelled_by, turn_still_running, .. }) => {
+                    Ok(Lifecycle::TurnEnded { session_id, outcome, final_text, error, cancelled_by, turn_still_running, stop, .. }) => {
                         // The manager signals first, as the reference starts them before the follow-ups: the reply this
                         // turn answers is still known to `answering`.
-                        super::manager_signals::turn_ended(&session_id, &outcome, final_text.as_deref());
+                        super::manager_signals::turn_ended(&session_id, &super::manager_signals::TurnEnd {
+                            outcome: &outcome, final_text: final_text.as_deref(), error: error.as_deref(), cancelled_by: cancelled_by.as_deref(), stop: stop.as_ref(),
+                        });
                         tracker.on_turn_ended(&session_id, TurnEnd { outcome: Some(followup_outcome(&outcome, &cancelled_by)), turn_still_running, error });
                     }
                     Ok(Lifecycle::Migrated { old_session_id, new_session_id }) => tracker.on_migrated(&old_session_id, &new_session_id),

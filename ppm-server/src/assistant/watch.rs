@@ -529,7 +529,9 @@ impl WatchService {
                     asked.push((new_session_id, t));
                 }
             }
-            Lifecycle::Stream { .. } | Lifecycle::ApprovalResolved { .. } => {}
+            // The reference's watch hears only `approval_shown`: a queued card, a password card or a lost MCP sign-in is
+            // not relayed.
+            Lifecycle::Stream { .. } | Lifecycle::ApprovalResolved { .. } | Lifecycle::ApprovalQueued { .. } | Lifecycle::PpmOnlyCardShown { .. } | Lifecycle::McpSignInNeeded { .. } => {}
         }
     }
 
@@ -805,7 +807,7 @@ mod tests {
     fn target_done(text: &str) -> Lifecycle {
         Lifecycle::TurnEnded {
             session_id: "t1".into(), outcome: Outcome::Done, final_text: Some(text.into()), error: None, cancelled_by: None,
-            turn_still_running: false, origin: Some("ws".into()), project_name: "shop".into(), provider_id: "claude".into(),
+            turn_still_running: false, origin: Some("ws".into()), project_name: "shop".into(), provider_id: "claude".into(), stop: None,
         }
     }
     async fn settle() {
@@ -925,7 +927,7 @@ mod tests {
         for attempt in 1..=3 {
             r.wake.tx.send(Lifecycle::TurnEnded {
                 session_id: "a1".into(), outcome: Outcome::Failed, final_text: None, error: Some("boom".into()), cancelled_by: None,
-                turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(),
+                turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(), stop: None,
             }).unwrap();
             settle().await;
             r.clock.fetch_add(61_000, Ordering::SeqCst);
@@ -942,7 +944,7 @@ mod tests {
         settle().await;
         r.wake.tx.send(Lifecycle::TurnEnded {
             session_id: "a1".into(), outcome: Outcome::Stopped, final_text: None, error: None, cancelled_by: Some("user".into()),
-            turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(),
+            turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(), stop: None,
         }).unwrap();
         settle().await;
         assert!(watch_of(&r).delivered_at.is_some() && r.pushes.lock().unwrap().is_empty() && r.emitted.lock().unwrap().is_empty());
