@@ -15,7 +15,9 @@ use super::{
     },
 };
 use regex::Regex;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// What the follow-up shows of an answer.
@@ -50,6 +52,7 @@ impl Origin {
         }
     }
 
+    #[cfg(test)]
     pub fn to_value(&self) -> Value {
         match self {
             Origin::Ppm => json!({"channel": "ppm"}),
@@ -150,6 +153,7 @@ pub struct FollowupResult {
     pub reply: Option<String>,
 }
 
+#[cfg(test)]
 impl FollowupResult {
     pub fn to_value(&self) -> Value {
         let mut v = json!({
@@ -179,6 +183,7 @@ pub struct Unanswered {
     pub replied_at: i64,
 }
 
+#[cfg(test)]
 impl Unanswered {
     pub fn to_value(&self) -> Value {
         json!({"cardId": self.card_id, "origin": self.origin.to_value(), "sessionId": self.session_id, "repliedAt": self.replied_at})
@@ -705,6 +710,7 @@ impl FollowupTracker {
     }
 
     /// Replies still waiting for their answer, for tests and the log.
+    #[cfg(test)]
     pub fn size(&self) -> usize {
         self.0.state.lock().unwrap().pending.len()
     }

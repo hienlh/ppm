@@ -355,7 +355,6 @@ fn decode_chunked(input: &[u8]) -> Option<Vec<u8>> {
 pub struct RelayHandle {
     pub publish_url: String,
     pub whep_url: String,
-    pub path_name: String,
     config_path: PathBuf,
     stopped: Arc<AtomicBool>,
     kill_notify: Arc<Notify>,
@@ -520,7 +519,6 @@ pub async fn start_relay(
     let handle = RelayHandle {
         publish_url: rtsp_publish_url(rtsp_port, &path_name),
         whep_url: whep_url(whep_port, &path_name),
-        path_name: path_name.clone(),
         config_path,
         stopped,
         kill_notify,

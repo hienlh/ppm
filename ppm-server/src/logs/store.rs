@@ -111,12 +111,6 @@ impl Stream {
             Stream::List(_) => 0,
         }
     }
-    fn id(&self, i: usize) -> String {
-        match self {
-            Stream::File { ix, base, .. } => ix.id_of(base + i),
-            Stream::List(l) => l[i].id.clone(),
-        }
-    }
     /// The entries at `indices`; `None` where the record could not be read.
     fn entries(&self, indices: &[usize]) -> Vec<Option<Entry>> {
         match self {

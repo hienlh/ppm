@@ -3,7 +3,9 @@
 //! are rebuilt from the block's JSON when a chat reads one, so a block whose text does not match its JSON stays plain text.
 //! The JSON is written by hand, key by key in the order TS writes it, because the bytes are compared.
 use super::telegram::card_format::js_space;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
 pub const USER_WORDS_BLOCK_START: &str = "\n\n<ppm-user-words-v1>\n";
 pub const USER_WORDS_BLOCK_END: &str = "\n</ppm-user-words-v1>";
@@ -329,6 +331,7 @@ pub fn encode_digest_ask_blocks(
 }
 
 /// What the golden traces feed in: `{words:{…}, card:{…}|null}` or `{context:{id,kind,title,body,tasks}}`.
+#[cfg(test)]
 pub fn trace_case(case: &Value) -> Value {
     let words = &case["words"];
     let parsed = (!words.is_null()).then(|| UserWords {

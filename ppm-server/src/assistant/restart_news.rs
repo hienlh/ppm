@@ -14,10 +14,9 @@
 //! lenient here: restarts need `at`/`kind`/`toVersion`, chat lists must be arrays of objects.
 use super::wake::{WakeItem, WakeSource};
 use serde_json::{json, Map, Value};
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::{path::Path, sync::Arc};
 
 pub const RESTART_SOURCE_NAME: &str = "restart";
 pub const RESTART_NEWS_ROW: &str = "assistant_restart_news";
@@ -38,8 +37,10 @@ pub trait RowStore: Send + Sync {
     fn save(&self, json: &str);
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub struct MemoryStore(Mutex<Option<String>>);
+#[cfg(test)]
 impl RowStore for MemoryStore {
     fn load(&self) -> Option<String> {
         self.0.lock().unwrap().clone()

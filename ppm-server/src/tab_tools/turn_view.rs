@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) struct ViewTurn {
     pub id: String,
-    pub anchor: String,
     pub started_at: String,
     pub prompt: String,
+    #[cfg(test)]
     pub messages: usize,
     pub closed: bool,
     /// `(from, to)` byte ranges; an absent `to` means "to where the index has read".
@@ -40,7 +40,15 @@ impl View {
         let turns: Vec<ViewTurn> = scan
             .turns
             .iter()
-            .map(|t| ViewTurn { id: t.id.clone(), anchor: t.anchor.clone(), started_at: t.started_at.clone(), prompt: t.prompt.clone(), messages: t.messages, closed: false, ranges: vec![(t.start, t.end)] })
+            .map(|t| ViewTurn {
+                id: t.id.clone(),
+                started_at: t.started_at.clone(),
+                prompt: t.prompt.clone(),
+                #[cfg(test)]
+                messages: t.messages,
+                closed: false,
+                ranges: vec![(t.start, t.end)],
+            })
             .collect();
         let starts = scan.turns.iter().map(|t| (t.start, (t.anchor.clone(), Some(t.prompt.clone())))).collect();
         View { provider: "claude", turns, rolled_back: HashSet::new(), indexed_to: scan.indexed_to, file: scan.file, starts, summaries: scan.summaries }

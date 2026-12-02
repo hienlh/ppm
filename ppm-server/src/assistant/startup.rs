@@ -712,14 +712,6 @@ pub(crate) fn suppresses_done_notification(session_id: &str) -> bool {
     started().is_some_and(|st| st.watch.holds_alert_for(session_id))
 }
 
-/// Entry point for `report_to_assistant` (kind: `"digest"`) — nối vào `p8-cards` (`report_tools.rs`) sau khi gộp.
-pub fn answer_digest(session_id: &str, items: Vec<String>) -> Result<digest::Answer, String> {
-    match started() {
-        Some(st) => st.digest.answer(session_id, items),
-        None => Ok(digest::Answer::Refused(digest::DIGEST_NOT_ASKED)),
-    }
-}
-
 /// Records this run, queues its restart news, and starts the services. Calling it again replaces the first run's
 /// services (a test restarts one server in one process); returns `None` when no chat engine is installed.
 pub fn start(s: Server) -> Option<Arc<Started>> {
@@ -958,17 +950,6 @@ pub fn record_clean_stop(s: &Server, trigger: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn answer_digest_returns_not_asked_when_service_is_stopped() {
-        // When startup::start() has not been called in this test process, answer_digest fails closed.
-        if started().is_none() {
-            assert_eq!(
-                answer_digest("unknown-session", vec!["item".into()]).unwrap(),
-                digest::Answer::Refused(digest::DIGEST_NOT_ASKED)
-            );
-        }
-    }
 
     #[test]
     fn card_wake_news_formats_digest_notice_matching_ts_shape() {

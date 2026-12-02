@@ -340,7 +340,7 @@ pub(crate) fn entry_kind_at(parent: &File, name: &str) -> io::Result<DirEntryKin
             NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&f)?.dw_file_attributes;
+        let attrs = windows_file_info(&f)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             Ok(DirEntryKind::Symlink)
         } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
@@ -384,7 +384,7 @@ pub(crate) fn openat_dir_nofollow(parent: &File, name: &str) -> io::Result<File>
             NT_FILE_DIRECTORY_FILE | NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&dir)?.dw_file_attributes;
+        let attrs = windows_file_info(&dir)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -433,7 +433,7 @@ pub(crate) fn openat_file_nofollow(parent: &File, name: &str) -> io::Result<File
                 | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&file)?.dw_file_attributes;
+        let attrs = windows_file_info(&file)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -550,7 +550,7 @@ pub(crate) fn unlinkat_file(parent: &File, name: &str) -> io::Result<()> {
             NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&entry)?.dw_file_attributes;
+        let attrs = windows_file_info(&entry)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
@@ -582,7 +582,7 @@ pub(crate) fn unlinkat_dir(parent: &File, name: &str) -> io::Result<()> {
             NT_FILE_DIRECTORY_FILE | NT_FILE_OPEN_REPARSE_POINT | NT_FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null_mut(),
         )?;
-        let attrs = windows_file_info(&entry)?.dw_file_attributes;
+        let attrs = windows_file_info(&entry)?.file_attributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
@@ -799,7 +799,7 @@ pub(crate) fn file_nlink(file: &File) -> io::Result<u64> {
     }
     #[cfg(windows)]
     {
-        Ok(windows_file_info(file)?.n_number_of_links as u64)
+        Ok(windows_file_info(file)?.number_of_links as u64)
     }
 }
 
@@ -814,8 +814,8 @@ pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     #[cfg(windows)]
     {
         let info = windows_file_info(file)?;
-        let index = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
-        Ok((info.dw_volume_serial_number as u64, index))
+        let index = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        Ok((info.volume_serial_number as u64, index))
     }
 }
 
@@ -2072,21 +2072,6 @@ struct FileFullDirInfo {
 }
 
 #[cfg(windows)]
-#[repr(C)]
-struct ByHandleFileInformation {
-    dw_file_attributes: u32,
-    ft_creation_time: [u32; 2],
-    ft_last_access_time: [u32; 2],
-    ft_last_write_time: [u32; 2],
-    dw_volume_serial_number: u32,
-    n_file_size_high: u32,
-    n_file_size_low: u32,
-    n_number_of_links: u32,
-    n_file_index_high: u32,
-    n_file_index_low: u32,
-}
-
-#[cfg(windows)]
 struct LocalMemGuard(*mut std::ffi::c_void);
 #[cfg(windows)]
 impl Drop for LocalMemGuard {
@@ -2443,34 +2428,10 @@ fn windows_read_dir_entries_handle(dir: &File) -> io::Result<Vec<(String, DirEnt
 }
 
 #[cfg(windows)]
-fn windows_file_info(file: &File) -> io::Result<ByHandleFileInformation> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandle(
-            hFile: *mut c_void,
-            lpFileInformation: *mut ByHandleFileInformation,
-        ) -> i32;
-    }
-
-    let mut info = ByHandleFileInformation {
-        dw_file_attributes: 0,
-        ft_creation_time: [0; 2],
-        ft_last_access_time: [0; 2],
-        ft_last_write_time: [0; 2],
-        dw_volume_serial_number: 0,
-        n_file_size_high: 0,
-        n_file_size_low: 0,
-        n_number_of_links: 0,
-        n_file_index_high: 0,
-        n_file_index_low: 0,
-    };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info)
+fn windows_file_info(
+    file: &File,
+) -> io::Result<crate::storage::platform_win::ByHandleFileInformation> {
+    crate::storage::platform_win::file_info_by_handle(file)
 }
 
 #[cfg(windows)]

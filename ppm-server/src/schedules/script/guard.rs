@@ -12,7 +12,9 @@ use std::time::Duration;
 /// Whether the live process `pid` is a child PPM started with `token`.
 #[derive(PartialEq, Debug)]
 pub enum Ownership {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Ours,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     NotOurs,
     Unknown,
 }
@@ -99,11 +101,15 @@ pub async fn start(s: &Server, id: i64, token: String, opts: impl FnOnce(String)
 
 /// Decide about one recorded child; true when the schedule is free to start.
 async fn settle(id: i64, pid: u32, token: Option<&str>, kill_wait: Duration, unknown_wait: Duration) -> bool {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (id, kill_wait);
     if !is_alive(pid) {
         return true;
     }
     match token.map_or(Ownership::Unknown, |t| ownership(pid, t)) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Ownership::NotOurs => true,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Ownership::Ours => {
             eprintln!("Schedule {id}: killing child {pid}, left running by the previous server");
             if let Some(p) = crate::platform::ProcessId::from_u32(pid) {
