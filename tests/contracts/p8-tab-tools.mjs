@@ -565,14 +565,19 @@ await runPaired("AI tab tools",async kit=>{
     try{
       await new Promise((res,rej)=>{const t=setTimeout(()=>rej(Error("no session_state")),30000);old.onmessage=e=>{if(JSON.parse(e.data).type==="session_state"){clearTimeout(t);res();}};});
       assert.equal((await call("DELETE","/api/project/app/chat/sessions/"+gone))[0],200);
-      const afterwards=await new Promise((res,rej)=>{
-        const t=setTimeout(()=>rej(Error("the old socket's message was never answered")),30000);
-        old.onmessage=e=>{const f=JSON.parse(e.data);if(f.type==="message_accepted"||f.type==="phase_changed"||f.type==="done"||f.type==="error"||f.type==="message_rejected"){clearTimeout(t);res(f.type);}};
-        old.send(JSON.stringify({type:"message",content:"hello again",permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID(),turnRefs:[refOf()]}));
+      // The delete stopped the chat (deviation row "a message from a chat socket that was attached before the delete"): the old socket's
+      // next message gets exactly one answer, the deletion error, and then the server closes the socket; nothing runs and nothing is granted.
+      const answers=[];
+      const closed=new Promise((res,rej)=>{
+        const t=setTimeout(()=>rej(Error("the server never closed the old socket; answers "+JSON.stringify(answers))),30000);
+        old.onmessage=e=>{const f=JSON.parse(e.data);if(["message_accepted","message_rejected","phase_changed","done","error"].includes(f.type))answers.push(f);};
+        old.onclose=()=>{clearTimeout(t);res();};
       });
-      assert.notEqual(afterwards,"message_rejected","the stale tab's message was refused instead of being left without a grant");
+      old.send(JSON.stringify({type:"message",content:"hello again",permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID(),turnRefs:[refOf()]}));
+      await closed;
+      assert.deepEqual(answers,[{type:"error",message:"Session was deleted"}]);
       assert.ok(!existsSync(home+"/session-turn-grants/"+gone+".json"),"a socket attached before the delete wrote the revoked ledger back");
-    }finally{old.close();}
+    }finally{if(old.readyState!==WebSocket.CLOSED)old.close();}
   }
   // ---- open_url: a server on this machine, shown on the device through a forward. The host's tailscale is a stand-in (fake-tailscale.sh,
   // one state folder a side), so no real forward is ever started.

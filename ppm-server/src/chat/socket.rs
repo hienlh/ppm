@@ -2443,6 +2443,12 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             }
                         }
                         Some("message")=>{
+                            // A chat deleted under this socket: its actor is stopped, so the message is told why before anything
+                            // else looks at it (no turn-reference check, no grant, no approval withdrawn), and nothing runs.
+                            if h.is_deleted() {
+                                let _ = ws.send(Message::Text(json!({"type":"error","message":"Session was deleted"}).to_string().into())).await;
+                                return;
+                            }
                             // Turn references the person attached: checked, written into the message and granted to this chat's AI (browser frames only).
                             if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&session,&mut v,&grant_scope).await{
                                 if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
@@ -2452,14 +2458,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         _=>{}
                     }
-                    if h.is_deleted() {
-                        // The chat was deleted under this socket, its actor stopped: a message is told why, never run.
-                        if v["type"]=="message" {
-                            let _ = ws.send(Message::Text(json!({"type":"error","message":"Session was deleted"}).to_string().into())).await;
-                        }
-                        return;
-                    }
-                    if h.commands.send(v).await.is_err(){return}
+                    if h.is_deleted() || h.commands.send(v).await.is_err(){return}
                 },
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
