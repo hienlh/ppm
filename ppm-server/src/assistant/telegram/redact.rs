@@ -10,30 +10,63 @@ struct Rule {
     keep: bool,
     /// Text after the replacement that the rule consumed only to look ahead.
     tail: &'static str,
+    /// True when the rule identifies a secret only by a preceding name (`password:`, `Bearer`, `pwd=`, `?token=`),
+    /// matching TS `TELEGRAM_NAMED_SECRETS` + `SECRET_RULES.named`.
+    named: bool,
 }
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
-    let r = |pattern: &str, keep: bool, tail: &'static str| Rule { re: Regex::new(pattern).unwrap(), keep, tail };
+    let r = |pattern: &str, keep: bool, tail: &'static str, named: bool| Rule {
+        re: Regex::new(pattern).unwrap(),
+        keep,
+        tail,
+        named,
+    };
     vec![
         // A PEM private key keeps its BEGIN line and hides the key material up to the END line, or, for a key cut off
         // before it, the base64 lines that follow. TS caps the lines at 512 of 16384 characters; the `regex` crate's size
         // limit refuses counted repeats that large, so they are unbounded here.
-        r(r"(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----)(?:(?:(?:\s|\\[rn])+(?:[A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info):[^\r\n\\]{0,200}))*(?:\s|\\[rn])+-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|(?:(?:\r?\n|\\r?\\n)(?:[A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info):[^\r\n\\]{0,200}))+)", true, ""),
-        r(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", false, ""),
-        r(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}", false, ""),
-        r(r"\bxox[abprs]-[A-Za-z0-9-]{10,}", false, ""),
-        r(r"\bAIza[0-9A-Za-z_-]{35}", false, ""),
-        r(r"(?i)(\bpwd\s*=\s*)[^;\s\x22\x27]+", true, ""),
-        r(r"\b(?:sk-[\w-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*)", false, ""),
-        r(r"(\d{6,}:)[\w-]{30,}", true, ""),
-        r(r"(://[^/\s:@]*:)[^@\s/]+@", true, "@"),
-        r(r"(?i)([?&#][\w.-]*(?:token|key|secret|passw|auth|code|state|ticket|sig|credential)[\w.-]*=)[^&#\s\x22\x27<>\[\]]+", true, ""),
-        r(r#"(?i)(\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?)(?:(?:basic|bearer|digest|token)\s+)?[^\s"',;]+"#, true, ""),
-        r(r#"(?i)(\b(?:set-)?cookie["']?\s*[:=]\s*["']?)(?:[^\s=;"']+=[^\r\n"']*)"#, true, ""),
-        r(r#"(?i)(\bbearer\s+)[^\s"',;\[\]]+"#, true, ""),
-        r(r#"(?i)((?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key)["']?\s*[:=]\s*["']?)[^\s"'&,;)}\[\]]+"#, true, ""),
+        r(r"(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----)(?:(?:(?:\s|\\[rn])+(?:[A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info):[^\r\n\\]{0,200}))*(?:\s|\\[rn])+-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|(?:(?:\r?\n|\\r?\\n)(?:[A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info):[^\r\n\\]{0,200}))+)", true, "", false),
+        r(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", false, "", false),
+        r(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}", false, "", false),
+        r(r"\bxox[abprs]-[A-Za-z0-9-]{10,}", false, "", false),
+        r(r"\bAIza[0-9A-Za-z_-]{35}", false, "", false),
+        r(r"(?i)(\bpwd\s*=\s*)[^;\s\x22\x27]+", true, "", true),
+        r(r"\b(?:sk-[\w-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*)", false, "", false),
+        r(r"(\d{6,}:)[\w-]{30,}", true, "", false),
+        r(r"(://[^/\s:@]*:)[^@\s/]+@", true, "@", false),
+        r(r"(?i)([?&#][\w.-]*(?:token|key|secret|passw|auth|code|state|ticket|sig|credential)[\w.-]*=)[^&#\s\x22\x27<>\[\]]+", true, "", true),
+        r(r#"(?i)(\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?)(?:(?:basic|bearer|digest|token)\s+)?[^\s"',;]+"#, true, "", true),
+        r(r#"(?i)(\b(?:set-)?cookie["']?\s*[:=]\s*["']?)(?:[^\s=;"']+=[^\r\n"']*)"#, true, "", true),
+        r(r#"(?i)(\bbearer\s+)[^\s"',;\[\]]+"#, true, "", true),
+        r(r#"(?i)((?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key)["']?\s*[:=]\s*["']?)[^\s"'&,;)}\[\]]+"#, true, "", true),
     ]
 });
+
+/// One stretch of text matched by a secret rule (`telegram-html-format.ts::SecretMatch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretMatch {
+    pub text: String,
+    pub named: bool,
+}
+
+/// Every stretch of `text` that one of `redact_secrets`'s rules matches, each rule run independently over
+/// the whole text (`telegram-html-format.ts::secretMatches`).
+pub fn secret_matches(text: &str) -> Vec<SecretMatch> {
+    let mut out = Vec::new();
+    for rule in RULES.iter() {
+        for m in rule.re.find_iter(text) {
+            let matched = m.as_str().strip_suffix(rule.tail).unwrap_or(m.as_str());
+            if !matched.is_empty() {
+                out.push(SecretMatch {
+                    text: matched.to_owned(),
+                    named: rule.named,
+                });
+            }
+        }
+    }
+    out
+}
 
 /// A `*.trycloudflare.com` host is PPM's own link back to the person; the Logs rules would rename it, Telegram keeps it.
 static TUNNEL_HOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com\b").unwrap());

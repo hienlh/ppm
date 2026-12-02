@@ -142,6 +142,25 @@ pub async fn serve(s: Server) {
     super::task_reminder::sweep(&s).await;
     let wakes = s.schedules.dispatch().start();
     tokio::spawn(super::dispatch::run(s.clone(), wakes));
+    if let Some(ports) = crate::assistant::telegram::ports::get() {
+        let mut rx = ports.lifecycle.subscribe();
+        let migrated_s = s.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(crate::assistant::telegram::ports::Lifecycle::Migrated {
+                        old_session_id,
+                        new_session_id,
+                    }) => {
+                        super::dispatch::on_migrated(&migrated_s, &old_session_id, &new_session_id)
+                            .await;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
     let settle = s.clone();
     tokio::spawn(async move {
         super::script::always_on::prepare(&settle).await;
@@ -156,6 +175,11 @@ pub async fn serve(s: Server) {
             _ = s.schedules.0.wake.notified() => resync(&s),
         }
     }
+}
+
+/// Stops every always-on script schedule when PPM shuts down (`scheduler-core.ts::stop`).
+pub async fn stop(s: &Server) {
+    super::script::always_on::stop_all(s, "PPM stopped").await;
 }
 
 /// At start, before the timer is armed: a session schedule's fire missed while PPM was off becomes

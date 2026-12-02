@@ -68,8 +68,29 @@ pub(crate) struct ReserveError {
     pub(crate) paused_now: bool,
 }
 
-pub(crate) fn looks_like_secret(raw: &str) -> bool {
-    crate::assistant::telegram::redact::redact_secrets(raw).1 > 0
+pub(crate) fn looks_like_secret(raw: &str, ppm_wrote: &[String]) -> bool {
+    let text: String = raw.chars().filter(|c| !matches!(c, '\u{1}'..='\u{3}')).collect();
+    if crate::assistant::telegram::redact::redact_secrets(&text).1 == 0 {
+        return false;
+    }
+    if ppm_wrote.is_empty() {
+        return true;
+    }
+    let matches = crate::assistant::telegram::redact::secret_matches(&text);
+    if matches.is_empty() {
+        return true;
+    }
+    if matches
+        .iter()
+        .any(|m| !m.named || !ppm_wrote.iter().any(|p| p.contains(&m.text)))
+    {
+        return true;
+    }
+    let mut rest = text;
+    for m in &matches {
+        rest = rest.replace(&m.text, " ");
+    }
+    crate::assistant::telegram::redact::redact_secrets(&rest).1 > 0
 }
 
 fn pair_key(assistant: &str, manager: &str) -> String {
@@ -269,22 +290,18 @@ fn persist_for(s: &Server) -> PersistFn {
     Arc::new(move |json_text: &str| write_budget_row(&server, json_text))
 }
 
+fn carrying_urgent_restart_in_items(
+    items: &[crate::assistant::wake::WakeItem],
+    manager_project: &str,
+) -> bool {
+    items.iter().any(|item| item.urgent)
+        && !crate::assistant::restart_news::restart_chats_carried(items, manager_project).is_empty()
+}
+
 fn carrying_urgent_restart_for_project(assistant: &str, manager_project: &str) -> bool {
     let Some(started) = crate::assistant::startup::started() else { return false };
     let items = started.queue.carried_items(assistant, RESTART_SOURCE_NAME);
-    items.iter().any(|item| {
-        if !item.urgent {
-            return false;
-        }
-        let Some(restart) = item.news.as_ref().and_then(|n| n.get("restart")) else {
-            return false;
-        };
-        ["chats", "background"].iter().any(|k| {
-            restart[k]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|c| c["projectName"].as_str() == Some(manager_project)))
-        })
-    })
+    carrying_urgent_restart_in_items(&items, manager_project)
 }
 
 /// Whether quiet hours currently hold an unattended message from `assistant` to a manager of `manager_project`.
@@ -656,9 +673,60 @@ mod tests {
 
     #[test]
     fn secret_detection_matches_redactor() {
-        assert!(looks_like_secret("use key sk-fixture01234567890123456789"));
-        assert!(looks_like_secret("password=fixture_value_123"));
-        assert!(!looks_like_secret("Please check the build status for alpha."));
+        assert!(looks_like_secret("use key sk-fixture01234567890123456789", &[]));
+        assert!(looks_like_secret("password=fixture_value_123", &[]));
+        assert!(!looks_like_secret("Please check the build status for alpha.", &[]));
+    }
+
+    #[test]
+    fn restart_news_quoted_named_phrase_is_exempt_but_shaped_secrets_and_extra_secrets_remain_blocked() {
+        use crate::assistant::{restart_news::restart_text_carried, wake::WakeItem};
+
+        let items = vec![WakeItem {
+            key: "restart:100".into(),
+            at: 100,
+            urgent: true,
+            cap_exempt: true,
+            watch: None,
+            news: Some(json!({
+                "kind": "restart",
+                "restart": {
+                    "restarts": [],
+                    "chats": [
+                        {
+                            "sessionId": "cut-1",
+                            "projectName": "alpha",
+                            "title": "Reset password: BE builds the link",
+                            "prompt": "check sk-fixture01234567890123456789"
+                        }
+                    ],
+                    "backgroundChats": [
+                        {
+                            "sessionId": "bg-1",
+                            "projectName": "alpha",
+                            "title": "Bg sync",
+                            "tasks": [{"taskId": "t1", "description": "sync", "command": "curl https://x/?token=demo123"}]
+                        }
+                    ]
+                }
+            })),
+        }];
+        assert!(carrying_urgent_restart_in_items(&items, "alpha"));
+        assert!(!carrying_urgent_restart_in_items(&items, "beta"));
+
+        let wrote = restart_text_carried(&items, "alpha");
+        // Named matches quoted from restart news for this project are allowed.
+        assert!(!looks_like_secret("Please resume chat \"Reset password: BE builds the link\"", &wrote));
+        assert!(!looks_like_secret("Stopped command was: curl https://x/?token=demo123", &wrote));
+        // Shaped secrets are NEVER exempt, even when copied verbatim from restart news.
+        assert!(looks_like_secret("Prompt was: check sk-fixture01234567890123456789", &wrote));
+        // A named match not written by PPM is still blocked, even alongside an exempt quote.
+        assert!(looks_like_secret("Reset password: BE builds the link; also password=real_secret", &wrote));
+        // Control-char smuggling inside a secret cannot evade detection.
+        assert!(looks_like_secret("pass\u{1}word=real_secret", &wrote));
+        // Wrong project's restart text does not exempt.
+        let other = restart_text_carried(&items, "beta");
+        assert!(looks_like_secret("Please resume chat \"Reset password: BE builds the link\"", &other));
     }
 
     fn sqlite_store() -> (tempfile::NamedTempFile, std::path::PathBuf) {

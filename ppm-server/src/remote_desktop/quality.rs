@@ -28,7 +28,7 @@ pub const CONGESTION_STEP: f64 = 0.6;
 pub const CONGESTION_MIN_SCALE: f64 = 0.2;
 
 pub const BACKPRESSURE_THRESHOLD_BYTES: usize = 512 * 1024;
-pub const BACKPRESSURE_SUSTAIN_MS: u64 = 150;
+pub const BACKPRESSURE_SUSTAIN_MS: u64 = 250;
 
 const RESOLUTION_BITRATE_PRESETS: &[(u32, u32, u32)] = &[
     (640, 480, 400),
@@ -498,4 +498,48 @@ pub fn build_capture_args(
 
 pub fn explain_capture_failure(reason: &str) -> String {
     format!("Capture failed: {reason}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn congestion_state_requires_sustained_250ms_above_512kib() {
+        let over = BACKPRESSURE_THRESHOLD_BYTES + 1;
+        // At or below threshold: never congested.
+        assert_eq!(congestion_state(None, BACKPRESSURE_THRESHOLD_BYTES, 1_000), (None, false));
+        // Brief spike shorter than 250ms: records start, not yet congested.
+        let (since, congested) = congestion_state(None, over, 1_000);
+        assert_eq!((since, congested), (Some(1_000), false));
+        assert_eq!(congestion_state(since, over, 1_249), (Some(1_000), false));
+        // Sustained >= 250ms: congested.
+        assert_eq!(congestion_state(since, over, 1_250), (Some(1_000), true));
+        // Draining resets sustain timer.
+        assert_eq!(congestion_state(since, BACKPRESSURE_THRESHOLD_BYTES, 1_260), (None, false));
+    }
+
+    #[test]
+    fn adaptive_state_degrades_after_threshold_and_recovers_after_quiet_stretch() {
+        let mut st = AdaptiveState::initial(10_000);
+        // Cooldown suppresses changes inside CHANGE_COOLDOWN_MS.
+        st.note_backpressure(11_000);
+        st.note_backpressure(12_000);
+        st.note_backpressure(13_000);
+        assert_eq!(st.next_ratio_scale(1.0, 19_999), None);
+        // After cooldown with 3 recent events inside DEGRADE_WINDOW_MS -> degrades by CONGESTION_STEP.
+        st.note_backpressure(20_000);
+        st.note_backpressure(20_500);
+        st.note_backpressure(21_000);
+        let degraded = st.next_ratio_scale(1.0, 21_000).expect("must degrade");
+        assert!((degraded - 0.6).abs() < 1e-6);
+
+        // Reset state as restart_capture does, then wait UPGRADE_QUIET_MS with no backpressure.
+        let recovered_state = AdaptiveState::initial(21_000);
+        assert_eq!(recovered_state.next_ratio_scale(degraded, 40_999), None);
+        let upgraded = recovered_state
+            .next_ratio_scale(degraded, 41_000)
+            .expect("must recover after quiet stretch");
+        assert!((upgraded - 1.0).abs() < 1e-6);
+    }
 }
