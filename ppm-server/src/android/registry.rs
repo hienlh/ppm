@@ -12,17 +12,11 @@ const MAX_DISCOVERY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RunningEmulator {
-    pub file: PathBuf,
     pub pid: u32,
     pub avd_name: String,
-    pub avd_dir: Option<String>,
-    pub emulator_version: Option<String>,
     pub grpc_port: u16,
     pub grpc_token: Option<String>,
-    pub grpc_jwks: Option<String>,
-    pub adb_port: Option<u16>,
     pub adb_serial: Option<String>,
-    pub cmdline: Option<String>,
 }
 
 pub fn discovery_dirs() -> Vec<PathBuf> {
@@ -118,20 +112,13 @@ pub fn find_running_emulators() -> Vec<RunningEmulator> {
                 continue;
             }
             seen_pids.insert(pid_u32);
-            let adb_port = parse_port(fields.get("port.adb"));
             let serial_port = parse_port(fields.get("port.serial"));
             found.push(RunningEmulator {
-                file,
                 pid: pid_u32,
                 avd_name: avd_ref.unwrap_or("(unknown)").to_string(),
-                avd_dir: fields.get("avd.dir").cloned(),
-                emulator_version: fields.get("emulator.version").cloned(),
                 grpc_port,
                 grpc_token: fields.get("grpc.token").cloned(),
-                grpc_jwks: fields.get("grpc.jwks").cloned(),
-                adb_port,
                 adb_serial: serial_port.map(|p| format!("emulator-{p}")),
-                cmdline: fields.get("cmdline").cloned(),
             });
         }
     }
@@ -248,8 +235,6 @@ fn ownership_matches(rec: Option<&OwnershipRecord>, emu: &RunningEmulator) -> bo
 pub struct RuntimeDevice {
     pub device_id: String,
     pub generation: u64,
-    pub pid: u32,
-    pub grpc_port: u16,
     pub adb_serial: Option<String>,
     pub owned_by_ppm: bool,
 }
@@ -298,8 +283,6 @@ fn runtime_of(e: &RunningEmulator, ownership: &[OwnershipRecord]) -> RuntimeDevi
     RuntimeDevice {
         device_id: format!("{}:{}", e.pid, e.grpc_port),
         generation: if owned { rec.map(|r| r.generation).unwrap_or(0) } else { 0 },
-        pid: e.pid,
-        grpc_port: e.grpc_port,
         adb_serial: e.adb_serial.clone(),
         owned_by_ppm: owned,
     }

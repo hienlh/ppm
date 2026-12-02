@@ -111,6 +111,7 @@ impl Window {
         }
         wait
     }
+    #[cfg(test)]
     pub fn size(&self) -> usize {
         self.keys.len()
     }
@@ -175,6 +176,7 @@ impl Limits {
         w.link_writes.record(link, now);
         0
     }
+    #[cfg(test)]
     pub fn sizes(&self) -> [usize; 4] {
         let w = self.0.lock().unwrap();
         [w.assets.size(), w.api.size(), w.client_writes.size(), w.link_writes.size()]

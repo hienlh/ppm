@@ -339,7 +339,6 @@ pub struct Guest {
 /// Who is making a change; a reviewer's `name` is needed only to write something new.
 #[derive(Clone, Debug)]
 pub enum Actor {
-    Owner,
     Guest { who: Guest, name: Option<String> },
 }
 

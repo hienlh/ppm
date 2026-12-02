@@ -6,7 +6,7 @@ use crate::{api, Server};
 use axum::{
     extract::{
         ws::{CloseFrame, Message, WebSocket},
-        Path, Query, State, WebSocketUpgrade,
+        Path, State,
     },
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -94,11 +94,12 @@ pub async fn upgrade(
     State(s): State<Server>,
     Path(name): Path<String>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: WebSocketUpgrade,
+    ws: api::MaybeUpgrade,
 ) -> Response {
     if !api::ws_authorized(&s, raw.as_deref()).await {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
+    let ws = match api::upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
     ws.on_upgrade(move |ws| async move {
         let root = api::db(s.clone(), move |db| api::project_path(db, &name)).await;
         match root {

@@ -141,7 +141,7 @@ pub enum Outcome {
 
 #[derive(Clone, Debug)]
 pub enum Lifecycle {
-    UserMessage { session_id: String, text: String, origin: String, trace_origin: Option<String>, image_count: usize, project_name: String, provider_id: String },
+    UserMessage { session_id: String, text: String, origin: String, trace_origin: Option<String>, image_count: usize },
     Stream { session_id: String, event: Value },
     TurnEnded {
         session_id: String,
@@ -152,8 +152,6 @@ pub enum Lifecycle {
         turn_still_running: bool,
         /// Who started the turn, as `UserMessage.origin` says; `None` for a turn that began without a message of its own.
         origin: Option<String>,
-        project_name: String,
-        provider_id: String,
         /// How an error ended the turn (`TurnStop`: `message`, `subtype`, `at`), when it did.
         stop: Option<Value>,
     },

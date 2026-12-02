@@ -144,7 +144,7 @@ async fn get_bot(State(s): State<Server>) -> Reply {
 
 /// Save the Assistant's bot token, checked with Telegram first. An empty token removes the bot.
 async fn put_bot(State(s): State<Server>, raw: Bytes) -> Reply {
-    let body: Value = serde_json::from_slice(&raw).map_err(|e| api::bad(e.to_string()))?;
+    let body = crate::body::parse_or_failure(&raw, StatusCode::BAD_REQUEST)?;
     let current = api::db(s.clone(), |db| Ok(bots::bot(db))).await?;
     let current_token = current["bot_token"].as_str().unwrap_or("").to_owned();
     let requested = match body.get("bot_token") {

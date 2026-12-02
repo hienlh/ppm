@@ -258,7 +258,6 @@ pub fn parse_logcat_line(line: &str, id: u64) -> Option<AndroidLogEntry> {
 #[derive(Debug, Clone)]
 pub enum OutboundControl {
     Text(String),
-    Close(u16, String),
 }
 
 #[derive(Clone)]
@@ -590,7 +589,6 @@ struct SessionInner {
 
 pub struct DeviceSession {
     pub device_id: String,
-    pub emulator: RunningEmulator,
     pub channel: Arc<EmulatorChannel>,
     pub video_channel: Arc<EmulatorChannel>,
     pub ffmpeg_bin: String,
@@ -1350,7 +1348,6 @@ async fn open_device_session(
 
     let session = Arc::new(DeviceSession {
         device_id: device_id.to_string(),
-        emulator,
         channel,
         video_channel,
         ffmpeg_bin,

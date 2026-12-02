@@ -348,8 +348,12 @@ fn apply_changes(
     Ok(())
 }
 async fn update(State(s): State<Server>, body: Bytes) -> api::Reply {
-    let changes: serde_json::Map<String, Value> =
-        serde_json::from_slice(&body).map_err(|e| api::bad(format!("{e}")))?;
+    let mut parsed = crate::body::parse_or_failure(&body, axum::http::StatusCode::BAD_REQUEST)?;
+    // An array, a number or a string holds none of the keys the handler reads: no change.
+    if !parsed.is_object() && !parsed.is_null() {
+        parsed = json!({});
+    }
+    let changes: serde_json::Map<String, Value> = serde_json::from_value(parsed).map_err(|e| api::bad(format!("{e}")))?;
     let had_ppm_tools = changes.contains_key("ppm_tools");
     api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

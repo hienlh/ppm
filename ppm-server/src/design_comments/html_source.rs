@@ -40,6 +40,7 @@ pub struct HtmlSource {
     /// Located elements by the UTF-16 offset of their start tag (the canvas's `data-ppm-id`).
     starts: HashMap<usize, Handle>,
     /// Why positions stopped being trusted, if they did (an outstanding parity issue).
+    #[cfg(test)]
     pub broken: Option<String>,
 }
 
@@ -384,6 +385,7 @@ pub fn parse(text: &str) -> HtmlSource {
         dom,
         locs,
         starts,
+        #[cfg(test)]
         broken: s.broken.clone(),
     }
 }

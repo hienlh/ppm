@@ -477,15 +477,3 @@ pub fn suppresses_notification(session_id: &str) -> bool {
         .and_then(|r| r.mirror.as_ref())
         .is_some_and(|(m, _)| m.telling(session_id))
 }
-
-#[cfg(test)]
-pub async fn test_inbound_settle() {
-    let inbound = RUN.lock().unwrap().as_ref().map(|r| r.inbound.clone());
-    if let Some(i) = inbound {
-        i.settle().await;
-    }
-    let queue = RUN.lock().unwrap().as_ref().map(|r| r.queue.clone());
-    if let Some(q) = queue {
-        q.when_idle().await;
-    }
-}

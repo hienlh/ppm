@@ -6,7 +6,6 @@
 //! (TS keeps a lone surrogate there; recorded as a deviation).
 use super::html_source::{addr, HtmlSource};
 use markup5ever_rcdom::{Handle, NodeData};
-use serde_json::{json, Value};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -14,12 +13,6 @@ pub struct Quote {
     pub exact: String,
     pub prefix: String,
     pub suffix: String,
-}
-
-impl Quote {
-    pub fn json(&self) -> Value {
-        json!({"exact":self.exact,"prefix":self.prefix,"suffix":self.suffix})
-    }
 }
 
 pub fn units(s: &str) -> usize {

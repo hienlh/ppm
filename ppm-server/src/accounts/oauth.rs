@@ -4,7 +4,6 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
@@ -201,7 +200,7 @@ async fn complete(
     }
     result
 }
-pub(super) async fn exchange(State(s): State<Server>, Json(body): Json<Value>) -> api::Reply {
+pub(super) async fn exchange(State(s): State<Server>, crate::body::Body(body, _): crate::body::Body<Value, crate::body::Uncaught500>) -> api::Reply {
     let missing = || api::bad("code and state are required");
     let pasted = body["code"]
         .as_str()

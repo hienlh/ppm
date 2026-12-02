@@ -9,7 +9,7 @@ use crate::{api, bootstrap::choices, Server};
 use axum::{
     body::{Body, Bytes},
     extract::{
-        ws::{CloseFrame, Message, WebSocketUpgrade},
+        ws::{CloseFrame, Message},
         Path as UrlPath, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
@@ -1040,7 +1040,7 @@ async fn delete_avd_route(
 pub async fn ws_upgrade(
     State(s): State<Server>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: WebSocketUpgrade,
+    ws: api::MaybeUpgrade,
 ) -> Response {
     let cfg = match load_cfg(&s).await {
         Ok(c) => c,
@@ -1059,6 +1059,7 @@ pub async fn ws_upgrade(
         )
             .into_response();
     }
+    let ws = match api::upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
 
     ws.on_upgrade(move |mut socket| async move {
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<session::OutboundControl>();
@@ -1078,13 +1079,6 @@ pub async fn ws_upgrade(
                             if socket.send(Message::Text(t.into())).await.is_err() {
                                 break;
                             }
-                        }
-                        session::OutboundControl::Close(code, reason) => {
-                            let _ = socket.send(Message::Close(Some(CloseFrame {
-                                code,
-                                reason: reason.into(),
-                            }))).await;
-                            break;
                         }
                     }
                 }

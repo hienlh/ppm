@@ -271,6 +271,7 @@ pub struct HostResolutions {
 pub struct X11Probe {
     pub connected: bool,
     pub has_xtest: bool,
+    #[cfg(target_os = "linux")]
     pub has_xrandr: bool,
     pub has_dpms: bool,
     pub displays: Vec<RemoteDisplay>,
@@ -477,7 +478,6 @@ mod x11_dl {
         X11Probe {
             connected: false,
             has_xtest: false,
-            has_xrandr: false,
             has_dpms: false,
             displays: Vec::new(),
         }

@@ -163,10 +163,6 @@ impl WakeQueue {
         WeakWakeQueue(Arc::downgrade(&self.0))
     }
 
-    pub fn running(&self) -> bool {
-        self.0.st.lock().unwrap().running
-    }
-
     pub fn add_source(&self, source: Arc<dyn WakeSource>) {
         let mut st = self.0.st.lock().unwrap();
         st.sources.retain(|s| s.name() != source.name());
@@ -583,7 +579,7 @@ pub mod tests {
     pub fn done(text: &str) -> Lifecycle {
         Lifecycle::TurnEnded {
             session_id: "a1".into(), outcome: Outcome::Done, final_text: Some(text.into()), error: None, cancelled_by: None,
-            turn_still_running: false, origin: Some("watch".into()), project_name: "__assistant__".into(), provider_id: "claude".into(), stop: None,
+            turn_still_running: false, origin: Some("watch".into()), stop: None,
         }
     }
     async fn settle() {
@@ -682,7 +678,7 @@ pub mod tests {
         r.queue.pump("a1").await;
         r.tx.send(Lifecycle::TurnEnded {
             session_id: "a1".into(), outcome: Outcome::Failed, final_text: None, error: Some("boom".into()), cancelled_by: None,
-            turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(), stop: None,
+            turn_still_running: false, origin: None, stop: None,
         }).unwrap();
         settle().await;
         assert_eq!(*r.source.failed.lock().unwrap(), 1);
@@ -693,7 +689,7 @@ pub mod tests {
         assert_eq!(r.control.sent.lock().unwrap().len(), 2);
         r.tx.send(Lifecycle::TurnEnded {
             session_id: "a1".into(), outcome: Outcome::Stopped, final_text: None, error: None, cancelled_by: Some("user".into()),
-            turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(), stop: None,
+            turn_still_running: false, origin: None, stop: None,
         }).unwrap();
         settle().await;
         assert_eq!(*r.source.ended.lock().unwrap(), ["user"]);
@@ -763,7 +759,7 @@ mod wake_trace {
                         if m == "early" {
                             let _ = tx.send(Lifecycle::TurnEnded {
                                 session_id: id.clone(), outcome: Outcome::Done, final_text: Some("early answer".into()), error: None,
-                                cancelled_by: None, turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(), stop: None,
+                                cancelled_by: None, turn_still_running: false, origin: None, stop: None,
                             });
                             // The TypeScript emit is synchronous: the end is heard before the send answers.
                             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -869,7 +865,7 @@ mod wake_trace {
                     let text = |k: &str| step[k].as_str().map(str::to_owned);
                     let _ = tx.send(Lifecycle::TurnEnded {
                         session_id: session, outcome, final_text: text("text"), error: text("error"), cancelled_by: text("cancelledBy"),
-                        turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(), stop: None,
+                        turn_still_running: false, origin: None, stop: None,
                     });
                 }
                 "approvalResolved" => { let _ = tx.send(Lifecycle::ApprovalResolved { session_id: session, request_id: String::new(), approved: true, reason: String::new(), by: None, answers: None }); }

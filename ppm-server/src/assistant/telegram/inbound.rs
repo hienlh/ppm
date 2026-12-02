@@ -433,6 +433,7 @@ impl Inbound {
     }
 
     /// Waits for every chat's work so far (tests, a clean stop).
+    #[cfg(test)]
     pub async fn settle(&self) {
         for _ in 0..200 {
             // A voice message being read holds its chat's burst open, so its lane stays until the transcript is back.

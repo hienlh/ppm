@@ -103,7 +103,7 @@ pub(super) async fn replace(
     State(s): State<Server>,
     Path(project): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    crate::body::Body(body, _): crate::body::Body<Value, crate::body::Malformed400>,
 ) -> Result<Response, Failure> {
     request(s, project, Params::new(), Some(body), headers).await
 }
