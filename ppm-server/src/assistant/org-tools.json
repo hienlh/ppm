@@ -1,0 +1,22 @@
+[
+  {
+    "name": "org_overview",
+    "title": "Show the agent team",
+    "description": "The agent org chart as text, per project in chart order: each agent's title, state (working, waiting for the user, idle), session id, whom it reports to, its department, how many rule lines apply to it and how many chats it started, and — for a project whose Telegram detail is \"full\" — its chat, current task and schedules. A project whose Telegram detail is \"title\" shows names and states only. Use the session ids with org_member_update (to change an agent, which asks the user on a card) and the chat tools. Only while the agent org chart is on. Asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Only this registered project, as projects_list gives it."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  }
+]

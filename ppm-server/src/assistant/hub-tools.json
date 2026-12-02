@@ -1,0 +1,124 @@
+[
+  {
+    "name": "chats_attention",
+    "title": "What needs the user",
+    "description": "Overview of what waits on the user across projects: the PPM Assistant's own cards still open (assistantCards: a manager's needs-decision or urgent report, a manager chat's approval or question, a held rules change, a paused budget; id, project, kind, title, when it was sent; any age, `since` does not apply), then the user's chats, open or not: cards waiting for an answer (with what each would run), chats running, cards lost to a restart, chats stopped on an error, finished chats not yet read, and finished ones already read. Each group lists at most 20. Never asks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Only this project's chats."
+        },
+        "since": {
+          "type": "string",
+          "description": "Finished and stopped chats from \"today\" (default) or the last hours, e.g. \"6h\" (up to 168h). Open Assistant cards are listed whatever their age."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_answer_approval",
+    "title": "Answer another chat's card",
+    "description": "Answer the card a chat is waiting on (take the ids from chats_attention). Always asks the user first, denying included; the confirmation repeats exactly what the card would run. A question card is answered with `answersById` (question id → list of chosen option labels or typed text; one entry unless the question allows several); `deny` skips it. A card PPM cannot show in full here can only be denied.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "The chat's session id."
+        },
+        "requestId": {
+          "type": "string",
+          "description": "The waiting card's id."
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["allow", "deny"],
+          "description": "Allow (or answer) the card, or deny (or skip) it."
+        },
+        "answersById": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "A question card's answers."
+        }
+      },
+      "required": ["project", "sessionId", "requestId", "decision"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "card_withdraw",
+    "title": "Withdraw cards from Waiting on you",
+    "description": "Only when the user turned on card withdrawal (Settings → Tools → Cards). Withdraws report cards (needs_decision, urgent, done, failed; ids from chats_attention, whole or the first 8 characters) that no longer need the user: a newer card replaced them, or the user says they handled it. In a turn the user started, any project's report cards; in a turn PPM started, only cards you wrote yourself. Never a chat's approval or question card, a rules change or a budget card. At most 5 per turn. Each card says why, and the user can bring it back.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cards": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "description": "The cards' ids."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, in a few words the user reads on the card."
+        },
+        "supersededBy": {
+          "type": "string",
+          "description": "The id of an open card that replaces them, when one does."
+        }
+      },
+      "required": ["cards", "reason"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ppm_cli_reference",
+    "title": "PPM CLI reference",
+    "description": "How to run the `ppm` command line against this PPM: how a command finds this PPM and prints the one it reached, that writes go through the running server, which commands need no server, which steps only the user takes, and the secret rule. Without `group`, that plus an index of the command groups; with `group`, that group's commands and options. For what the Assistant's own tools do not cover (extensions, rarer git operations such as worktrees, settings): projects, chats, git, schedules, forwards and database connections have tools of their own, with cards. Running a command is a shell call, which asks the user; a refusal from an AI chat is advice, not a lock.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "group": {
+          "type": "string",
+          "description": "A command group, such as \"config\", \"db\", \"ext\", or \"core\" for the top-level commands."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  }
+]

@@ -61,6 +61,39 @@ pub(super) fn compose(layers: &[Value]) -> String {
     text
 }
 
+pub(crate) fn count_rule_lines_in_db(db: &Connection, session_id: &str) -> u64 {
+    let Ok(true) = enabled(db) else { return 0 };
+    let Ok(all) = subjects::agents(db) else { return 0 };
+    let Ok(assistant) = crate::assistant::sessions::main_id(db) else { return 0 };
+    let Ok(id) = members::canonical(db, session_id) else { return 0 };
+    let mut current = id;
+    let mut found = None;
+    for depth in 0..=8 {
+        if let Some(agent) = all.iter().find(|a| a.id == current) {
+            found = Some((agent, depth > 0));
+            break;
+        }
+        let parent = db
+            .query_row(
+                "SELECT coalesce(c.thread_id,p.parent) FROM chat_spawns p LEFT JOIN codex_sessions c ON c.id=p.parent WHERE p.child=coalesce((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)",
+                [&current],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some(parent) = parent else { break };
+        current = parent;
+    }
+    let Some((agent, child)) = found else { return 0 };
+    let scopes = subjects::scopes(agent, &all, assistant.as_deref(), child);
+    scopes
+        .iter()
+        .filter_map(|(kind, scope_id)| layer::view(db, kind, scope_id).ok())
+        .filter_map(|v| v["lines"].as_u64())
+        .sum()
+}
+
 pub(in crate::org) async fn get(
     State(s): State<Server>,
     Query(q): Query<HashMap<String, String>>,

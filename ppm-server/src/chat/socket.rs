@@ -202,6 +202,50 @@ impl Chats {
         out.sort_by(|a,b|a["sessionId"].as_str().cmp(&b["sessionId"].as_str()));
         out
     }
+    /// Snapshot of every live chat handle for `chats_attention` (TS `chatControl().listLive()`).
+    pub(crate) fn list_live(&self) -> Vec<LiveAttention> {
+        let entries: Vec<(String, Handle)> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, h)| (k.clone(), h.clone()))
+            .collect();
+        let mut out = Vec::with_capacity(entries.len());
+        for (key, handle) in entries {
+            let Some((project_name, raw_id)) = key.rsplit_once('/') else { continue };
+            let state = handle.state.lock().unwrap();
+            let phase = state["phase"].as_str().unwrap_or("idle").to_owned();
+            let pending = &state["pendingApproval"];
+            let card = (!pending.is_null()).then(|| pending.clone());
+            let canonical = handle.preview.lock().unwrap().canonical.clone();
+            let queued_cards = handle.cards.lock().unwrap().queued_count();
+            out.push(LiveAttention {
+                session_id: canonical.unwrap_or_else(|| raw_id.to_owned()),
+                project_name: project_name.to_owned(),
+                provider_id: handle.provider.as_str(),
+                running: phase != "idle",
+                phase,
+                card,
+                queued_cards,
+            });
+        }
+        out
+    }
+    /// The visible waiting approval/question card of a live chat, if any (`chatControl().liveState(id)?.card`).
+    pub(crate) fn live_card(&self, session_id: &str) -> Option<Value> {
+        let handles: Vec<Handle> = self.0.lock().unwrap().values().cloned().collect();
+        for handle in handles {
+            let state = handle.state.lock().unwrap();
+            let sid_match = state["sessionId"] == session_id;
+            let canon_match = handle.preview.lock().unwrap().canonical.as_deref() == Some(session_id);
+            if sid_match || canon_match {
+                let pending = &state["pendingApproval"];
+                return (!pending.is_null()).then(|| pending.clone());
+            }
+        }
+        None
+    }
     pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return false};
         let ticket = h.reserve_unread();
@@ -987,6 +1031,17 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
 #[derive(Clone)]
 pub(crate) struct DeliveryChat(Handle);
+#[derive(Clone, Debug)]
+pub(crate) struct LiveAttention {
+    pub session_id: String,
+    pub project_name: String,
+    pub provider_id: &'static str,
+    pub running: bool,
+    pub phase: String,
+    pub card: Option<Value>,
+    pub queued_cards: usize,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LiveChat {
     pub running: bool,

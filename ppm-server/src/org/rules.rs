@@ -1,7 +1,7 @@
 pub(crate) mod guard;
 pub(super) mod write;
 mod managed_file;
-pub(super) mod merged;
+pub(crate) mod merged;
 mod sentinels;
 mod diff;
 mod layer;

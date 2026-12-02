@@ -57,8 +57,7 @@ fn realpath_contained(file: &Path, root: &Path) -> bool {
     real == real_root || real.starts_with(&real_root)
 }
 
-fn has_claude_transcript(session_id: &str, project_path: &str) -> bool {
-    let Some(root) = claude_projects_root() else { return false };
+pub(crate) fn claude_transcript_path_in(root: &Path, session_id: &str, project_path: &str) -> Option<PathBuf> {
     let mut paths = vec![project_path.to_owned()];
     if let Ok(canon) = std::fs::canonicalize(project_path) {
         let s = canon.to_string_lossy().into_owned();
@@ -69,12 +68,21 @@ fn has_claude_transcript(session_id: &str, project_path: &str) -> bool {
     for p in paths {
         for slug in [encode_claude_slug_ts(&p), encode_claude_slug_rs(&p)] {
             let file = root.join(slug).join(format!("{session_id}.jsonl"));
-            if file.is_file() && realpath_contained(&file, &root) {
-                return true;
+            if file.is_file() && realpath_contained(&file, root) {
+                return Some(file);
             }
         }
     }
-    false
+    None
+}
+
+pub(crate) fn claude_transcript_path(session_id: &str, project_path: &str) -> Option<PathBuf> {
+    let root = claude_projects_root()?;
+    claude_transcript_path_in(&root, session_id, project_path)
+}
+
+pub(crate) fn has_claude_transcript(session_id: &str, project_path: &str) -> bool {
+    claude_transcript_path(session_id, project_path).is_some()
 }
 
 fn has_codex_rollout(session_id: &str, project_path: &str) -> bool {
@@ -107,6 +115,16 @@ pub(crate) fn resolve_session_target(
     project: &Listed,
     session_id: &Value,
     provider_id: Option<&Value>,
+) -> Result<SessionTarget, String> {
+    resolve_session_target_in(db, project, session_id, provider_id, None)
+}
+
+pub(crate) fn resolve_session_target_in(
+    db: &Connection,
+    project: &Listed,
+    session_id: &Value,
+    provider_id: Option<&Value>,
+    claude_root: Option<&Path>,
 ) -> Result<SessionTarget, String> {
     let Some(raw_id) = session_id.as_str().filter(|s| valid_session_id(s)) else {
         return Err("`sessionId` is not a valid session id; take one from chat_list_sessions or chat_search.".into());
@@ -152,7 +170,10 @@ pub(crate) fn resolve_session_target(
     };
     for cand in candidates {
         let ok = match cand {
-            "claude" => has_claude_transcript(id, &project.path),
+            "claude" => match claude_root {
+                Some(r) => claude_transcript_path_in(r, id, &project.path).is_some(),
+                None => has_claude_transcript(id, &project.path),
+            },
             "codex" => has_codex_rollout(id, &project.path),
             _ => false,
         };

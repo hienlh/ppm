@@ -6,7 +6,7 @@
 //! The agent half (`trace-recorder.ts`): each chat's runs write what opened a turn, every event the provider sent, the
 //! decisions taken on its behalf and how it ended, through one batching writer thread (`trace-writer.ts`). See `Recorder`.
 use crate::{
-    api::{bad, ok, Failure, Reply},
+    api::{bad, ok, Failure},
     basic::system_procs::redact_secrets,
     Server,
 };
@@ -471,6 +471,133 @@ pub(crate) fn turn_end_since(home: &FsPath, session: &str, since: i64) -> rusqli
         at,
         stop_reason: error.map(|message| describe_stop(&message, subtype.as_deref())),
     }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnStop {
+    pub message: String,
+    pub subtype: Option<String>,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnEnd {
+    pub session_id: String,
+    pub trace_id: String,
+    pub provider_id: Option<String>,
+    pub ended_at: i64,
+    pub stop: Option<TurnStop>,
+}
+
+pub(crate) const MAX_TURN_ENDS: usize = 500;
+
+/// Exact Rust twin of TS `turn-stop-reader.ts::lastTurnStop` over rows ordered newest-first.
+pub(crate) fn last_turn_stop(rows: &[(String, i64, Option<String>, Option<String>)]) -> Option<TurnStop> {
+    let mut end: Option<(&str, i64, Option<&str>)> = None;
+    let mut stop: Option<TurnStop> = None;
+    for (kind, ts, message, subtype) in rows {
+        if end.is_none() {
+            if kind == "turn_aborted" {
+                continue;
+            }
+            if !matches!(kind.as_str(), "done" | "run_failed" | "error") {
+                return None;
+            }
+            end = Some((kind.as_str(), *ts, subtype.as_deref()));
+            if kind != "done" {
+                let msg = message
+                    .as_deref()
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("The turn ended with an error.")
+                    .to_owned();
+                stop = Some(TurnStop { message: msg, subtype: None, at: *ts });
+            }
+            continue;
+        }
+        if kind == "turn_aborted" {
+            return None;
+        }
+        if kind == "user_message" || kind == "done" {
+            break;
+        }
+        if stop.is_some() {
+            continue;
+        }
+        if kind != "error" {
+            return None;
+        }
+        let (_, end_ts, end_sub) = end.unwrap();
+        let msg = message
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .unwrap_or("The turn ended with an error.")
+            .to_owned();
+        stop = Some(TurnStop {
+            message: msg,
+            subtype: end_sub.filter(|s| !s.is_empty()).map(str::to_owned),
+            at: end_ts,
+        });
+    }
+    stop
+}
+
+/// Every chat whose turn ended at or after `since_ms`, newest first (`turn-ends-query.ts::turnEndsSince`).
+pub(crate) fn turn_ends_since(
+    home: &FsPath,
+    main_db: &Connection,
+    since_ms: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<TurnEnd>> {
+    use rusqlite::OptionalExtension;
+    let db = open(home)?;
+    let clamped = limit.clamp(1, MAX_TURN_ENDS) as i64;
+    let mut stmt = db.prepare(
+        "SELECT trace_id, MAX(ts) AS ended_at, provider_id
+           FROM session_events
+          WHERE ts >= ?1
+            AND type IN ('done', 'run_failed', 'error')
+            AND json_extract(payload_json, '$.parentToolUseId') IS NULL
+          GROUP BY trace_id
+          ORDER BY ended_at DESC
+          LIMIT ?2",
+    )?;
+    let heads: Vec<(String, i64, Option<String>)> = stmt
+        .query_map(params![since_ms, clamped], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut last_stmt = db.prepare(
+        "SELECT type, ts,
+                CASE WHEN type IN ('error', 'run_failed') THEN json_extract(payload_json, '$.message') END AS message,
+                CASE WHEN type = 'done' THEN json_extract(payload_json, '$.resultSubtype') END AS subtype
+           FROM session_events
+          WHERE trace_id = ?1
+            AND type IN ('user_message', 'done', 'run_failed', 'turn_aborted', 'error', 'text', 'thinking', 'tool_use')
+            AND json_extract(payload_json, '$.parentToolUseId') IS NULL
+          ORDER BY seq DESC
+          LIMIT 64",
+    )?;
+    let mut out = Vec::with_capacity(heads.len());
+    for (trace_id, ended_at, provider_id) in heads {
+        let rows: Vec<(String, i64, Option<String>, Option<String>)> = last_stmt
+            .query_map([&trace_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let stop = last_turn_stop(&rows);
+        let migrated: Option<String> = main_db
+            .query_row(
+                "SELECT thread_id FROM codex_sessions WHERE id=?1 AND thread_id IS NOT NULL",
+                [&trace_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let session_id = migrated.unwrap_or_else(|| trace_id.clone());
+        out.push(TurnEnd {
+            session_id,
+            trace_id,
+            provider_id,
+            ended_at,
+            stop,
+        });
+    }
+    Ok(out)
 }
 
 fn describe_stop(message: &str, subtype: Option<&str>) -> String {
