@@ -36,7 +36,7 @@ scope() {
 }
 cd "$repo"
 case "$mode" in
-test) scope cargo test --locked -j 8 -p ppm-server "$@" ;;
+test) scope cargo test --locked -j 2 -p ppm-server "$@" ;;
 fetch) scope cargo fetch ;;
 build)
     dest=${1:?destination directory}

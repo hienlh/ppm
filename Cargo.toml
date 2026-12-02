@@ -2,6 +2,9 @@
 members = ["ppm-walk", "ppm-server"]
 resolver = "2"
 
+[profile.dev.package.ppm-server]
+codegen-units = 256
+
 [profile.release]
 opt-level = 3
 lto = true
