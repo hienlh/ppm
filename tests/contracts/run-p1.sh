@@ -14,7 +14,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p8-shared-context|p8-notification-producers|p8-gate-e2e|p8-trace|p10-settings|p8-assistant-persona|p8-assistant-task-restart|p8-permission-policy|p8-remembered-approvals|p10-remote-desktop|p10-speech|p10-android|p8-vault-redaction|p10-jira|p10-web-browser|p10-cloud|p10-tailscale|p8-tab-tools|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-digest|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-valid-requests|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+case "$suite" in p8-shared-context|p8-notification-producers|p8-gate-e2e|p8-trace|p10-settings|p8-assistant-persona|p8-assistant-task-restart|p8-permission-policy|p8-remembered-approvals|p10-remote-desktop|p10-speech|p10-android|p8-vault-redaction|p10-jira|p10-web-browser|p10-cloud|p10-tailscale|p8-tab-tools|p8-tab-browser|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-digest|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export|p8-valid-requests) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -85,7 +85,7 @@ if [ "$suite" = p10-upgrade ]; then
     printf '127.0.0.1 localhost registry.npmjs.org github.com\n' > "$scratch/upgrade-hosts"
     set -- "$@" --ro-bind "$scratch/upgrade-hosts" /etc/hosts
 fi
-if [ "$suite" = p10-web-browser ]; then
+if [ "$suite" = p10-web-browser ] || [ "$suite" = p8-tab-browser ]; then
     for real_browser in /usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium /usr/bin/chromium-browser /usr/bin/microsoft-edge; do
         if [ -e "$real_browser" ] || [ -L "$real_browser" ]; then
             set -- "$@" --ro-bind /usr/bin/false "$real_browser"
@@ -193,6 +193,11 @@ if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] 
     codex_binary=$(readlink -f "$(command -v codex)")
     if [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ] || [ "$suite" = p8-tab-tools ] || [ "$suite" = p8-valid-requests ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
     set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
+fi
+if [ "$suite" = p8-tab-browser ]; then
+    mkdir -p "$scratch/bin" "$scratch/codex" "$scratch/project"
+    ln -s /tools/codex "$scratch/bin/codex"
+    set -- "$@" --ro-bind "$repo/tests/e2e/fixtures/replay-codex.py" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
 fi
 if [ "$suite" = p8-tab-tools ]; then
     # Both servers register Cursor only when `cursor-agent` is on PATH (the p10 fixture: it answers a turn and writes the chat's store.db),
@@ -353,11 +358,17 @@ fi
       chmod 755 /scratch/upgrade-stage/ppm-server
       printf "<html>original</html>" > /scratch/upgrade-stage/web/index.html
     fi
-    if [ "$PPM_CONTRACT" = p10-web-browser ]; then
-      mkdir -p /scratch/bin
-      printf "#!/bin/sh\nexec /tools/bun /contracts/web-browser-fake-chrome.mjs \"\$@\"\n" > /scratch/bin/chromium
-      chmod +x /scratch/bin/chromium
-      export PATH=/scratch/bin:$PATH
+    if [ "$PPM_CONTRACT" = p10-web-browser ] || [ "$PPM_CONTRACT" = p8-tab-browser ]; then
+      mkdir -p /scratch/chrome-bin
+      printf "#!/bin/sh\nexec /tools/bun /contracts/web-browser-fake-chrome.mjs \"\$@\"\n" > /scratch/chrome-bin/chromium
+      chmod +x /scratch/chrome-bin/chromium
+      if [ "$PPM_CONTRACT" = p10-web-browser ]; then
+        mkdir -p /scratch/bin
+        cp /scratch/chrome-bin/chromium /scratch/bin/chromium
+        export PATH=/scratch/bin:$PATH
+      else
+        export PATH=/scratch/chrome-bin:$PATH
+      fi
     fi
     if [ "$PPM_CONTRACT" = p10-remote-desktop ]; then
       mkdir -p /scratch/bin
