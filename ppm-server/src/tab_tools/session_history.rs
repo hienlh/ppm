@@ -642,6 +642,24 @@ fn turn_ids_arg(args: &Value) -> Result<Option<Vec<String>>, String> {
     Ok(Some(out))
 }
 
+/// Which of the asked turns one cross-project read may return: the first grant fixes the project and provider, and a turn whose grant names
+/// another, or that has none, is denied.
+fn pin_grants(turn_ids: &[String], grants: Vec<Option<turn_grants::Grant>>) -> (Option<(String, String)>, Vec<String>, Vec<(String, &'static str)>) {
+    let mut denied = vec![];
+    let mut allowed = vec![];
+    let mut pinned: Option<(String, String)> = None;
+    for (turn, grant) in turn_ids.iter().zip(grants) {
+        match grant {
+            Some(g) if pinned.as_ref().is_none_or(|(p, prov)| *p == g.project && *prov == g.provider) => {
+                pinned.get_or_insert((g.project, g.provider));
+                allowed.push(turn.clone());
+            }
+            _ => denied.push((turn.clone(), "not_permitted")),
+        }
+    }
+    (pinned, allowed, denied)
+}
+
 /// A session of another project, readable only through the grants this chat holds (`crossProjectAccess`): exact turn ids, one session and
 /// one project per call, the transcript looked up in the granted project's configured folder.
 async fn cross_project(
@@ -667,19 +685,7 @@ async fn cross_project(
         Ok((grants, configured))
     })
     .await?;
-    let mut denied = vec![];
-    let mut allowed = vec![];
-    let mut pinned: Option<(String, String)> = None;
-    for (turn, grant) in turn_ids.iter().zip(grants) {
-        // One call reads one session in one project; a grant naming another is not this read's.
-        match grant {
-            Some(g) if pinned.as_ref().is_none_or(|(p, prov)| *p == g.project && *prov == g.provider) => {
-                pinned.get_or_insert((g.project, g.provider));
-                allowed.push(turn.clone());
-            }
-            _ => denied.push((turn.clone(), "not_permitted")),
-        }
-    }
+    let (pinned, allowed, denied) = pin_grants(turn_ids, grants);
     let Some((project_name, provider)) = pinned else {
         return not_permitted("Those turns are in another project and the user has not sent links to them in this chat.".into());
     };
@@ -934,5 +940,99 @@ mod tests {
         assert_eq!(turn_ids_arg(&json!({"turn_ids": ["a", "b", "a"]})), Ok(Some(vec!["a".into(), "b".into()])));
         assert!(turn_ids_arg(&json!({"turn_ids": []})).is_err());
         assert_eq!(turn_ids_arg(&json!({})), Ok(None));
+    }
+
+    // ---- cross-project reads: who may ask, what a grant proves, when it stops (`crossProjectAccess` of the reference)
+
+    fn grant(project: &str, provider: &str, turn: &str) -> Option<turn_grants::Grant> {
+        Some(turn_grants::Grant { project: project.into(), provider: provider.into(), session: "sess-bbbbbbbb".into(), turn: turn.into(), granted_at: "2026-12-01T10:00:00.000Z".into() })
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|t| (*t).to_owned()).collect()
+    }
+
+    #[test]
+    fn one_read_is_pinned_to_the_first_grants_project_and_provider() {
+        let asked = ids(&["turn-0001", "turn-0002", "turn-0003", "turn-0004"]);
+        let (pinned, allowed, denied) = pin_grants(&asked, vec![grant("other", "claude", "turn-0001"), None, grant("third", "claude", "turn-0003"), grant("other", "codex", "turn-0004")]);
+        assert_eq!(pinned, Some(("other".into(), "claude".into())));
+        assert_eq!(allowed, ids(&["turn-0001"]));
+        assert_eq!(denied, vec![("turn-0002".to_owned(), "not_permitted"), ("turn-0003".to_owned(), "not_permitted"), ("turn-0004".to_owned(), "not_permitted")]);
+        let (none, nothing, all) = pin_grants(&asked[..2], vec![None, None]);
+        assert!(none.is_none() && nothing.is_empty() && all.len() == 2, "no grant at all pins nothing");
+        let (pinned, allowed, denied) = pin_grants(&asked[..2], vec![None, grant("third", "codex", "turn-0002")]);
+        assert_eq!((pinned, allowed, denied.len()), (Some(("third".into(), "codex".into())), ids(&["turn-0002"]), 1), "an earlier denial pins nothing");
+    }
+
+    struct Cross {
+        server: Server,
+        db: rusqlite::Connection,
+        _tmp: tempfile::TempDir,
+    }
+
+    fn cross() -> Cross {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('other','/nonexistent/ppm-tt/other',1)", []).unwrap();
+        Cross { server, db, _tmp: tmp }
+    }
+
+    fn caller(session: &str) -> Caller {
+        Caller { session: session.into(), project: Some(Listed { name: "app".into(), path: "/nonexistent/ppm-tt/app".into() }) }
+    }
+
+    fn sent_by(c: &Cross, chat: &str, project: &str, turn: &str) {
+        let r = turn_refs::TurnRef { project: project.into(), provider: "claude".into(), session: "sess-bbbbbbbb".into(), turn: turn.into(), n: 1, title: "t".into(), prompt: "p".into(), at: "2026-12-01T10:00:00.000Z".into() };
+        turn_grants::record(&c.db, &c.server.home, chat, &[r], &turn_grants::GrantScope::begin());
+    }
+
+    /// The refusal a cross-project read ends in, or the code of the lookup it reached.
+    async fn outcome(c: &Cross, chat: &str, project: Option<&str>, ranged: bool, turns: &[&str]) -> (&'static str, String) {
+        match cross_project(&c.server, &caller(chat), "sess-bbbbbbbb", project, ranged, &ids(turns)).await.unwrap() {
+            Ok(_) => ("read", String::new()),
+            Err(Refusal(code, message)) => (code, message),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_chat_the_user_sent_the_link_in_may_read_across_projects() {
+        let c = cross();
+        sent_by(&c, "chat-reqxxxx1", "other", "turn-0001");
+        // The chat that holds the grant gets as far as the lookup in the granted project (which is not on disk here); every other chat is refused.
+        assert_eq!(outcome(&c, "chat-reqxxxx1", None, false, &["turn-0001"]).await.0, "session_missing");
+        for other in ["chat-reqyyyy1", "chat-reqxxxx", "chat-reqxxxx11"] {
+            let (code, message) = outcome(&c, other, None, false, &["turn-0001"]).await;
+            assert_eq!((code, message.as_str()), ("not_permitted", "Those turns are in another project and the user has not sent links to them in this chat."), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grant_proves_exactly_the_turn_session_and_project_it_names() {
+        let c = cross();
+        sent_by(&c, "chat-reqxxxx1", "other", "turn-0001");
+        let not_permitted = |r: (&str, String)| assert_eq!(r.0, "not_permitted", "{}", r.1);
+        not_permitted(outcome(&c, "chat-reqxxxx1", None, false, &["turn-0002"]).await);
+        not_permitted(outcome(&c, "chat-reqxxxx1", Some("app-two"), false, &["turn-0001"]).await);
+        not_permitted(outcome(&c, "chat-reqxxxx1", None, true, &["turn-0001"]).await);
+        not_permitted(outcome(&c, "chat-reqxxxx1", None, false, &[]).await);
+        // A read of another session id is not covered by this session's grant.
+        let other_session = cross_project(&c.server, &caller("chat-reqxxxx1"), "sess-cccccccc", None, false, &ids(&["turn-0001"])).await.unwrap();
+        assert!(matches!(other_session, Err(Refusal("not_permitted", _))));
+        assert_eq!(outcome(&c, "chat-reqxxxx1", Some("other"), false, &["turn-0001"]).await.0, "session_missing", "naming the granted project is the same read");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_chat_and_a_removed_project_end_the_read() {
+        let c = cross();
+        sent_by(&c, "chat-reqxxxx1", "other", "turn-0001");
+        sent_by(&c, "chat-reqyyyy1", "other", "turn-0001");
+        c.db.execute("DELETE FROM projects WHERE name='other'", []).unwrap();
+        assert_eq!(outcome(&c, "chat-reqxxxx1", None, false, &["turn-0001"]).await, ("not_permitted", "Project other is no longer configured in PPM.".to_owned()));
+        c.db.execute("INSERT INTO projects(name,path,sort_order) VALUES('other','/nonexistent/ppm-tt/other',1)", []).unwrap();
+        turn_grants::delete(&c.server.home, &["chat-reqxxxx1".to_owned()]);
+        assert_eq!(outcome(&c, "chat-reqxxxx1", None, false, &["turn-0001"]).await.0, "not_permitted", "the deleted chat's grant is gone");
+        assert_eq!(outcome(&c, "chat-reqyyyy1", None, false, &["turn-0001"]).await.0, "session_missing", "another chat's grant is not");
     }
 }

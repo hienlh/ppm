@@ -129,7 +129,7 @@ await runPaired("AI tab tools",async kit=>{
   const first=await codexTurn(codexChat,"tab tools fixture",()=>({opened:true}));
   assert.ok(first.migrated,"a new Codex chat is renamed to its thread during the first turn");
   // Only the tools ppm-rs serves so far are compared (the rest land with their own slices and this list widens with them).
-  const SERVED=["open_file","open_preview","open_url","list_session_turns","read_session_turns"];
+  const SERVED=["open_file","open_preview","open_url","open_branch_review","list_session_turns","read_session_turns"];
   const only=r=>({...r,listed:r.listed.filter(n=>SERVED.includes(n))});
   const reported=only(JSON.parse(first.text));
   rec("codex: registration, listing and calls across the rename",{reported,asked:first.asked,renamed:first.migrated!==codexChat});
@@ -810,6 +810,16 @@ await runPaired("AI tab tools",async kit=>{
     const prober=await fsession();
     const probe=await turn(prober,[["search_sessions",{query:"ibex"}],["search_sessions",{query:"Cursor hills"}]],()=>({opened:true}),"","find");
     escapeQueries=false;
+    // The turn tools read Claude and Codex chats only: an Antigravity or a Cursor chat of the project answers as any session that is not
+    // there, in both servers (the reference's turn providers are Claude and Codex).
+    {
+      const asker=await fsession();
+      const items=[["list_session_turns",{session_id:agyHere}],["read_session_turns",{session_id:agyHere,turn_ids:["u:turn-00000001"]}],
+        ["read_session_turns",{session_id:agyHere,from_turn:1,to_turn:1}],["list_session_turns",{session_id:curHere}],["read_session_turns",{session_id:agyAway,project:"find",turn_ids:["u:turn-00000001"]}]];
+      const out=await turn(asker,items,()=>({opened:true}),"","find");
+      assert.equal(out.results.length,items.length,"every call answers: "+JSON.stringify(out.results));
+      rec("history: an Antigravity or Cursor chat is not a session the turn tools read",items.map(([t,input],i)=>[t,JSON.parse(lab(JSON.stringify(input))),out.errors[i],lab(out.results[i])]));
+    }
     const seen=lab(probe.results.join("\n"));
     if(label==="rust")assert.ok(!/cursor-away/.test(seen),"ppm-rs does not list another project's Cursor chat: "+seen);
     else assert.ok(/cursor-away[^\n]*ibex/.test(seen)&&/Title matches[^`]*cursor-away/.test(seen),"the pinned build finds another project's Cursor chat by its text and its title: "+seen);
