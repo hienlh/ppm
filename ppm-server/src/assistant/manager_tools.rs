@@ -136,12 +136,7 @@ fn projects_in_db(db: &Connection) -> rusqlite::Result<Vec<Listed>> {
 
 fn transcript_title_fallback(path: &std::path::Path) -> Option<String> {
     use std::io::{BufRead, BufReader, Read};
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-        .ok()?;
+    let file = crate::platform::open_regular_nofollow(path).ok()?;
     let mut custom: Option<String> = None;
     let mut summary: Option<String> = None;
     let mut first_user: Option<String> = None;

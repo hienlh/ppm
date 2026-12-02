@@ -88,31 +88,30 @@ pub fn write_cmd(home: &Path, action: &str) -> bool {
     atomic_write_json(&path, &json!({ "action": action })).is_ok()
 }
 
-/// Strictly parse a JSON value as a positive POSIX PID (`1..=i32::MAX`).
+/// Strictly parse a JSON value as a positive OS PID (`1..=i32::MAX`).
 /// Rejects `<= 0`, values `> i32::MAX` (which would narrow to negative PIDs / `-1`!), floats, and non-numbers.
-pub fn parse_positive_pid(val: &Value) -> Option<rustix::process::Pid> {
-    let n = val.as_i64()?;
-    if n <= 0 {
-        return None;
-    }
-    let raw = i32::try_from(n).ok()?;
-    rustix::process::Pid::from_raw(raw)
+pub fn parse_positive_pid(val: &Value) -> Option<crate::platform::ProcessId> {
+    val.as_i64().and_then(crate::platform::ProcessId::from_i64)
 }
 
-pub fn pid_alive(pid: rustix::process::Pid) -> bool {
-    match rustix::process::test_kill_process(pid) {
-        Ok(()) => true,
-        Err(rustix::io::Errno::PERM) => true,
-        Err(_) => false,
-    }
+pub fn pid_alive(pid: crate::platform::ProcessId) -> bool {
+    crate::platform::pid_exists(pid)
 }
 
 pub fn value_pid_alive(val: Option<&Value>) -> bool {
     val.and_then(parse_positive_pid).is_some_and(pid_alive)
 }
 
-fn send_sigusr2(pid: rustix::process::Pid) {
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::USR2);
+fn send_sigusr2(pid: crate::platform::ProcessId) {
+    #[cfg(unix)]
+    {
+        let _ = crate::platform::signal_usr2(pid);
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows, the supervisor polls `.supervisor-cmd` written by `write_cmd`.
+        let _ = pid;
+    }
 }
 
 pub fn request_tunnel_reload(home: &Path) -> &'static str {
