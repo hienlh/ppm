@@ -4,9 +4,11 @@ import {
 } from "../../../../src/web/remote-viewer/console-host/console-host-escape";
 
 describe("why a capped session was refused", () => {
-  test("administrator surfaces, the lock and sign-in screens, and Ctrl+Alt+Del's own screen", () => {
-    for (const s of ["elevated", "uac", "secure"] as const) expect(escapeReasonFor(s)).toBe("admin");
+  test("each surface has its own reason", () => {
+    expect(escapeReasonFor("elevated")).toBe("admin");
+    expect(escapeReasonFor("uac")).toBe("uac");
     for (const s of ["lock", "login"] as const) expect(escapeReasonFor(s)).toBe("locked");
+    expect(escapeReasonFor("secure")).toBe("secure");
     expect(escapeReasonFor("cad")).toBe("sas");
     expect(escapeReasonFor("desktop")).toBe("full-rights");
   });
@@ -38,9 +40,26 @@ describe("the ways out it offers", () => {
 });
 
 describe("what it says", () => {
-  test("an administrator window adds that closing it also works", () => {
-    expect(escapeText("admin", "relay").extra).toBe("Or close the admin window");
-    for (const k of ["locked", "sas", "privacy", "full-rights"] as const) expect(escapeText(k, "relay").extra).toBeNull();
+  test("an administrator window: it can be closed", () => {
+    const t = escapeText("admin", "relay");
+    expect(t.title).toBe("An administrator window is in front");
+    expect(t.extra).toBe("Or close the admin window");
+  });
+
+  test("a UAC prompt: it can only be answered, never closed", () => {
+    const t = escapeText("uac", "relay");
+    expect(t.title).toBe("An administrator prompt (UAC) is waiting");
+    expect(t.extra).toBe("Answer it over Tailscale or at the machine");
+    expect(`${t.title} ${t.body} ${t.extra}`).not.toContain("close");
+  });
+
+  test("the lock, sign-in and Ctrl+Alt+Del screens: unlock or sign in over Tailscale", () => {
+    expect(escapeText("locked", "relay")).toMatchObject({ title: "The machine is locked or signed out", extra: "Unlock or sign in over Tailscale" });
+    expect(escapeText("secure", "relay")).toMatchObject({ title: "The Ctrl+Alt+Del screen is open", extra: "Unlock or sign in over Tailscale" });
+  });
+
+  test("refused actions on the desktop add nothing about the screen", () => {
+    for (const k of ["sas", "privacy", "full-rights"] as const) expect(escapeText(k, "relay").extra).toBeNull();
   });
 
   test("names the door it came through", () => {

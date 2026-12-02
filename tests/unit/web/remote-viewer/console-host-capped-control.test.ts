@@ -20,14 +20,16 @@ describe("which sessions act with the signed-in user's rights only", () => {
 });
 
 describe("the note beside a dimmed Control button", () => {
-  test("administrator surfaces point to closing the window or Tailscale", () => {
-    for (const s of ["elevated", "uac", "secure"] as const) {
-      expect(cappedControlHint(true, s)).toBe("Close the admin window, or use Tailscale");
-    }
+  test("an administrator window can be closed", () => {
+    expect(cappedControlHint(true, "elevated")).toBe("Close the admin window, or use Tailscale");
   });
 
-  test("the lock and sign-in screens point to unlocking over Tailscale", () => {
-    for (const s of ["lock", "login"] as const) {
+  test("a UAC prompt can only be answered, over Tailscale or at the machine", () => {
+    expect(cappedControlHint(true, "uac")).toBe("Answer it over Tailscale or at the machine");
+  });
+
+  test("the lock, sign-in and Ctrl+Alt+Del screens point to unlocking over Tailscale", () => {
+    for (const s of ["lock", "login", "secure"] as const) {
       expect(cappedControlHint(true, s)).toBe("Unlock or sign in over Tailscale");
     }
   });

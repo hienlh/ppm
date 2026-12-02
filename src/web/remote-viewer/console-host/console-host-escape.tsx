@@ -22,7 +22,7 @@ export interface ConsoleHostEscapeRoutes {
 }
 
 /** What was refused, which decides the wording. */
-export type EscapeReasonKind = "admin" | "locked" | "sas" | "privacy" | "full-rights";
+export type EscapeReasonKind = "admin" | "uac" | "locked" | "secure" | "sas" | "privacy" | "full-rights";
 
 export interface EscapeReason {
   kind: EscapeReasonKind;
@@ -37,8 +37,10 @@ export function escapeReasonFor(surface: SurfaceKind, action?: "sas" | "privacy"
   if (action === "sas") return "sas";
   if (action === "privacy") return "privacy";
   switch (surface) {
-    case "elevated": case "uac": case "secure": return "admin";
+    case "elevated": return "admin";
+    case "uac": return "uac";
     case "lock": case "login": return "locked";
+    case "secure": return "secure";
     case "cad": return "sas";
     default: return "full-rights";
   }
@@ -73,7 +75,9 @@ export function escapeActions(routes: ConsoleHostEscapeRoutes | undefined): Esca
 
 const TITLE: Record<EscapeReasonKind, string> = {
   admin: "An administrator window is in front",
+  uac: "An administrator prompt (UAC) is waiting",
   locked: "The machine is locked or signed out",
+  secure: "The Ctrl+Alt+Del screen is open",
   sas: "Ctrl+Alt+Del needs the machine's full rights",
   privacy: "Privacy mode needs the machine's full rights",
   "full-rights": "This needs the machine's full rights",
@@ -81,10 +85,17 @@ const TITLE: Record<EscapeReasonKind, string> = {
 
 export function escapeText(kind: EscapeReasonKind, path: Path): { title: string; body: string; extra: string | null } {
   const via = path === "tunnel" ? "Through this address" : "Through PPM";
-  const body = kind === "admin" || kind === "locked"
+  const watchOnly = kind === "admin" || kind === "uac" || kind === "locked" || kind === "secure";
+  const body = watchOnly
     ? `${via} you can watch this screen but not use it. Remote Desktop over Tailscale can.`
     : `${via} Remote Desktop acts with your own rights. Remote Desktop over Tailscale has the machine's.`;
-  return { title: TITLE[kind], body, extra: kind === "admin" ? "Or close the admin window" : null };
+  // What else gets past it: an admin window can be closed, a UAC prompt only answered, and the
+  // lock, sign-in and Ctrl+Alt+Del screens only got past.
+  const extra = kind === "admin" ? "Or close the admin window"
+    : kind === "uac" ? "Answer it over Tailscale or at the machine"
+    : kind === "locked" || kind === "secure" ? "Unlock or sign in over Tailscale"
+    : null;
+  return { title: TITLE[kind], body, extra };
 }
 
 export interface ConsoleHostEscapeProps {

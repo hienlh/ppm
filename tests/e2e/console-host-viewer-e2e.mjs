@@ -310,14 +310,15 @@ try {
     const control = page.locator('[data-testid="console-host-control-toggle"]');
     check("relay (service reports capped:false): Control is dimmed on the administrator prompt",
       !!(await until(async () => (await control.getAttribute("aria-disabled")) === "true", 3000)));
-    check("relay: beside it, close the admin window or use Tailscale",
-      (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Close the admin window, or use Tailscale");
+    check("relay: beside it, answer the UAC prompt over Tailscale or at the machine",
+      (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Answer it over Tailscale or at the machine");
     // Dimmed by aria-disabled, which Playwright will not click; a person still can.
     await control.click({ force: true });
-    check("relay: a click on the dimmed Control says why, with the ways out", !!(await escapeReason(page, "admin")));
+    check("relay: a click on the dimmed Control says why, with the ways out", !!(await escapeReason(page, "uac")));
     const relayPanel = await escapePanel(page);
-    check("relay: the panel names the administrator window and that closing it also works",
-      relayPanel?.title === "An administrator window is in front" && relayPanel?.extra === "Or close the admin window", JSON.stringify(relayPanel));
+    check("relay: the panel names the UAC prompt and that it can only be answered, not closed",
+      relayPanel?.title === "An administrator prompt (UAC) is waiting" && relayPanel?.extra === "Answer it over Tailscale or at the machine"
+        && !(await page.locator('[data-testid="console-host-escape"]').innerText()).toLowerCase().includes("close the admin window"), JSON.stringify(relayPanel));
     check("relay: Open over Tailscale points at the machine's own page; Get Tailscale at the download page",
       relayPanel?.open === `${ORIGIN}/` && relayPanel?.get === "https://tailscale.com/download");
     check("relay: no button for a way that does not exist yet", (await page.locator('[data-testid="console-host-escape"] a').count()) === 2);
@@ -336,12 +337,30 @@ try {
     const relayInputs = await presses("relay");
     await page.locator('[data-testid="remote-desktop-canvas"]').click();
     check("relay: a click on the administrator prompt is refused, and the panel says why",
-      !!(await escapeReason(page, "admin")) && (await presses("relay")) === relayInputs);
+      !!(await escapeReason(page, "uac")) && (await presses("relay")) === relayInputs);
     check("relay: no fingerprint prompt (the service offers no confirmation)", (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0
       && (await page.locator('[data-testid="console-host-approve-action"]').count()) === 0);
     await page.locator('[data-testid="console-host-sas"]').click();
     check("relay: Ctrl+Alt+Del is refused too, and the panel says it needs full rights",
       !!(await escapeReason(page, "sas")) && (await count("relay", "sas")) === 0);
+    await closeEscape(page);
+    // An administrator window, unlike UAC, can be closed; the Ctrl+Alt+Del screen only got past.
+    await surface("relay", "elevated");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "elevated");
+    check("relay: an administrator window: close it, or use Tailscale",
+      (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Close the admin window, or use Tailscale");
+    await control.click({ force: true });
+    check("relay: its panel adds that closing the window also works", !!(await escapeReason(page, "admin"))
+      && (await escapePanel(page))?.title === "An administrator window is in front" && (await escapePanel(page))?.extra === "Or close the admin window");
+    await shot(page, "desktop-1440-relay-elevated-escape");
+    await closeEscape(page);
+    await surface("relay", "secure");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "secure");
+    check("relay: the Ctrl+Alt+Del screen: unlock or sign in over Tailscale",
+      (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Unlock or sign in over Tailscale");
+    await control.click({ force: true });
+    check("relay: its panel names the Ctrl+Alt+Del screen", !!(await escapeReason(page, "secure"))
+      && (await escapePanel(page))?.extra === "Unlock or sign in over Tailscale");
     await closeEscape(page);
     await surface("relay", "desktop");
     check("relay: back on the desktop, Control can be used again",
@@ -368,11 +387,11 @@ try {
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
     check("tunnel (service reports capped:true): Control is dimmed with the same note",
       !!(await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-disabled")) === "true", 3000))
-        && (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Close the admin window, or use Tailscale");
+        && (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Answer it over Tailscale or at the machine");
     const tunnelInputs = await presses("tunnel");
     await page.locator('[data-testid="remote-desktop-canvas"]').click();
     check("tunnel: with user rights, an administrator prompt cannot be clicked, and the panel says why",
-      !!(await escapeReason(page, "admin")) && (await presses("tunnel")) === tunnelInputs);
+      !!(await escapeReason(page, "uac")) && (await presses("tunnel")) === tunnelInputs);
     const tunnelPanel = await escapePanel(page);
     check("tunnel: without the machine's Tailscale address, only Get Tailscale is offered",
       tunnelPanel?.open === null && tunnelPanel?.get === "https://tailscale.com/download"
@@ -466,7 +485,7 @@ try {
       !!(await escapeReason(page, "locked")) && (await presses("relay")) === relayBefore);
     const phonePanel = await escapePanel(page);
     check("phone relay: Open over Tailscale and Get Tailscale are offered",
-      phonePanel?.open === `${ORIGIN}/` && phonePanel?.get === "https://tailscale.com/download" && phonePanel?.extra === null, JSON.stringify(phonePanel));
+      phonePanel?.open === `${ORIGIN}/` && phonePanel?.get === "https://tailscale.com/download" && phonePanel?.extra === "Unlock or sign in over Tailscale", JSON.stringify(phonePanel));
     check("buttons with text in the panel are 26px on a phone",
       (await height(page, "console-host-escape-open-tailscale")) === 26 && (await height(page, "console-host-escape-get-tailscale")) === 26,
       `${await height(page, "console-host-escape-open-tailscale")}px`);
@@ -476,8 +495,9 @@ try {
     await surface("relay", "uac");
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
     await page.touchscreen.tap(b2.x + b2.width / 2, b2.y + b2.height / 2);
-    check("phone relay: on the administrator prompt the panel adds closing the window", !!(await escapeReason(page, "admin"))
-      && (await escapePanel(page))?.extra === "Or close the admin window");
+    check("phone relay: on the UAC prompt the panel says to answer it, not close it", !!(await escapeReason(page, "uac"))
+      && (await escapePanel(page))?.title === "An administrator prompt (UAC) is waiting" && (await escapePanel(page))?.extra === "Answer it over Tailscale or at the machine"
+      && (await page.locator('[data-testid="console-host-control-hint"]').innerText()) === "Answer it over Tailscale or at the machine");
     await shot(page, "phone-390-relay-uac-escape");
     const overlap = await page.evaluate(() => {
       const hint = document.querySelector('[data-testid="console-host-control-hint"]')?.getBoundingClientRect();

@@ -39,8 +39,11 @@ export function isCappedSession(session: { capped: boolean } | null | undefined,
 export function cappedControlHint(capped: boolean, surface: SurfaceKind): string | null {
   if (!capped) return null;
   switch (surface) {
-    case "elevated": case "uac": case "secure": return "Close the admin window, or use Tailscale";
-    case "lock": case "login": return "Unlock or sign in over Tailscale";
+    // An admin window can be closed; a UAC prompt can only be answered, and the lock, sign-in and
+    // secure (Ctrl+Alt+Del) screens only got past.
+    case "elevated": return "Close the admin window, or use Tailscale";
+    case "uac": return "Answer it over Tailscale or at the machine";
+    case "lock": case "login": case "secure": return "Unlock or sign in over Tailscale";
     default: return null;
   }
 }

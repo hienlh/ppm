@@ -197,10 +197,10 @@ try {
   const uacBefore = inputs("uac");
   await canvas().click();
   // needs-direct now opens the panel with the ways out rather than a short notice.
-  const refused = await until(async () => (await page.locator('[data-testid="console-host-escape"]').getAttribute("data-reason").catch(() => null)) === "admin", 8000);
+  const refused = await until(async () => (await page.locator('[data-testid="console-host-escape"]').getAttribute("data-reason").catch(() => null)) === "uac", 8000);
   check("relay: the console host refuses the administrator prompt with needs-direct", !!refused);
   check("relay: the panel says why and offers Get Tailscale",
-    refused ? (await page.locator('[data-testid="console-host-escape-title"]').innerText()) === "An administrator window is in front"
+    refused ? (await page.locator('[data-testid="console-host-escape-title"]').innerText()) === "An administrator prompt (UAC) is waiting"
       && (await page.locator('[data-testid="console-host-escape-get-tailscale"]').count()) === 1 : false);
   check("relay: no fingerprint prompt", (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0);
   await shot("relay-uac-needs-direct");
