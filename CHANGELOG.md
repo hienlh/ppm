@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.27.0-beta.2] - 2026-12-02
+
+### Added
+
+- **Remote Desktop reaches the sign-in screen, the lock screen, administrator prompts and Ctrl+Alt+Del over Tailscale (Windows, beta)** through an optional service an administrator installs.
+- **Through PPM the service acts only with your own account's rights**, and each device is approved once with a passkey.
+- **The service brings H.264 video, the machine's sound, display switching, a privacy mode that blacks out its screen, a text clipboard, Send file / Get copied files and Restart this machine.**
+- **Settings → Remote Desktop shows the service and can switch it off**, as do `ppm console-host status` and `ppm console-host off`.
+- **The PPM Assistant knows which cards you answered**: each choice, OK, Allow or Deny on a tool card and dismissed card, newest first, and `card_lookup` shows one card whole.
+- **Telegram says plainly what a card press did**: a check mark beside the choice and a "You chose: …" line with where and when.
+
+### Fixed
+
+- **PPM's token is compared in constant time** on every HTTP request and socket.
+- **A project that shows titles only on Telegram keeps its choices and drafts out of the Assistant's answered cards** whenever its session is linked to Telegram.
+- **The Remote Desktop phone sheet always has a close button**, also before a session opens and clear of the BETA ribbon.
+
 ## [0.27.0-beta.1] - 2026-12-01
 
 - **Update channels and lighter idle chats**: choose Stable or Beta in Settings → General, and a chat left quiet for 10 minutes now frees its memory.
