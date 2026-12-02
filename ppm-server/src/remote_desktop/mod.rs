@@ -389,6 +389,7 @@ pub async fn ws_upgrade(
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<session::OutboundControl>();
         let (frame_tx, mut frame_rx) =
             mpsc::channel::<Vec<u8>>(session::MAX_QUEUED_VIDEO_FRAMES);
+        let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
         let mut authed = false;
         let mut active_session: Option<Arc<session::RemoteDesktopSession>> = None;
@@ -443,6 +444,7 @@ pub async fn ws_upgrade(
                 frame = frame_rx.recv() => {
                     match frame {
                         Some(bin) => {
+                            session::RemoteDesktopSocketHandle::note_dequeued(&queued_bytes, bin.len());
                             if socket.send(Message::Binary(bin.into())).await.is_err() {
                                 break;
                             }
@@ -497,6 +499,7 @@ pub async fn ws_upgrade(
                         let handle = session::RemoteDesktopSocketHandle {
                             ctrl_tx: ctrl_tx.clone(),
                             frame_tx: frame_tx.clone(),
+                            queued_bytes: queued_bytes.clone(),
                             closed: closed.clone(),
                         };
                         let opts = session::CreateSessionOpts {
@@ -1100,6 +1103,7 @@ mod tests {
         let ws = session::RemoteDesktopSocketHandle {
             ctrl_tx,
             frame_tx,
+            queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1474,5 +1478,42 @@ mod tests {
         let final_ops = ops.lock().unwrap().clone();
         assert_eq!(final_ops, vec!["off", "off", "on"]);
         assert_eq!(final_ops.last(), Some(&"on"));
+    }
+
+    #[test]
+    fn socket_handle_tracks_queued_bytes_across_enqueue_and_dequeue() {
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, mut frame_rx) = mpsc::channel(2);
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ws = session::RemoteDesktopSocketHandle {
+            ctrl_tx,
+            frame_tx,
+            queued_bytes: queued.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert_eq!(ws.queued_bytes(), 0);
+        assert!(ws.try_send_binary(vec![0u8; 300_000]));
+        assert_eq!(ws.queued_bytes(), 300_000);
+        assert!(ws.try_send_binary(vec![0u8; 300_000]));
+        assert_eq!(ws.queued_bytes(), 600_000);
+        // Channel full: rejected frame must not inflate queued_bytes.
+        assert!(!ws.try_send_binary(vec![0u8; 100_000]));
+        assert_eq!(ws.queued_bytes(), 600_000);
+
+        // Sustained >= 250ms above 512 KiB triggers congestion; draining clears it.
+        let (since, congested) = quality::congestion_state(None, ws.queued_bytes(), 1_000);
+        assert!(!congested);
+        let (_, congested_later) = quality::congestion_state(since, ws.queued_bytes(), 1_250);
+        assert!(congested_later);
+
+        let first = frame_rx.try_recv().unwrap();
+        session::RemoteDesktopSocketHandle::note_dequeued(&queued, first.len());
+        assert_eq!(ws.queued_bytes(), 300_000);
+        assert_eq!(quality::congestion_state(since, ws.queued_bytes(), 1_300), (None, false));
+
+        let second = frame_rx.try_recv().unwrap();
+        session::RemoteDesktopSocketHandle::note_dequeued(&queued, second.len());
+        assert_eq!(ws.queued_bytes(), 0);
     }
 }

@@ -11,9 +11,10 @@ use super::{
         AUDIO_SAMPLE_RATE, MAX_CLIPBOARD_CHARS,
     },
     quality::{
-        build_capture_args, clamp_custom_fps, clamp_custom_quality_percent, custom_bitrate_arg,
-        explain_capture_failure, ratio_bitrate_arg, AdaptiveState, CaptureInput, CaptureRect,
-        CustomQuality, QualityPreset, QualityPresetId, DEFAULT_FPS,
+        build_capture_args, clamp_custom_fps, clamp_custom_quality_percent, congestion_state,
+        custom_bitrate_arg, explain_capture_failure, ratio_bitrate_arg, AdaptiveState,
+        CaptureInput, CaptureRect, CustomQuality, QualityPreset, QualityPresetId,
+        BACKPRESSURE_THRESHOLD_BYTES, DEFAULT_FPS, DEFAULT_PRESET_ID,
     },
     relay::{start_relay, RelayHandle, WhepTicketRegistry},
 };
@@ -94,6 +95,7 @@ pub enum OutboundControl {
 pub struct RemoteDesktopSocketHandle {
     pub ctrl_tx: mpsc::UnboundedSender<OutboundControl>,
     pub frame_tx: mpsc::Sender<Vec<u8>>,
+    pub queued_bytes: Arc<AtomicUsize>,
     pub closed: Arc<AtomicBool>,
 }
 
@@ -104,11 +106,27 @@ impl RemoteDesktopSocketHandle {
         }
     }
 
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::SeqCst)
+    }
+
+    pub fn note_dequeued(queued_bytes: &AtomicUsize, len: usize) {
+        let _ = queued_bytes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.saturating_sub(len))
+        });
+    }
+
     pub fn try_send_binary(&self, bytes: Vec<u8>) -> bool {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
-        self.frame_tx.try_send(bytes).is_ok()
+        let len = bytes.len();
+        if self.frame_tx.try_send(bytes).is_ok() {
+            self.queued_bytes.fetch_add(len, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn close(&self, code: u16, reason: &str) {
@@ -178,6 +196,7 @@ struct SessionState {
     custom: Option<CustomQuality>,
     ratio_scale: f64,
     adaptive: AdaptiveState,
+    backpressure_since: Option<u64>,
     sent_config: bool,
     dropping_until_key: bool,
     capture_generation: u64,
@@ -382,6 +401,7 @@ impl RemoteDesktopSession {
             st.capture_generation += 1;
             st.sent_config = false;
             st.dropping_until_key = false;
+            st.backpressure_since = None;
             (st.capture_generation, Self::effective_preset(&st), st.draw_mouse)
         };
 
@@ -695,6 +715,7 @@ impl RemoteDesktopSession {
             st.capture_generation += 1;
             st.sent_config = false;
             st.dropping_until_key = false;
+            st.backpressure_since = None;
             let enc = st
                 .encoder
                 .clone()
@@ -863,8 +884,33 @@ impl RemoteDesktopSession {
         Ok(())
     }
 
+    fn consider_ratio_scale(self: &Arc<Self>) {
+        let next_scale = {
+            let st = self.state.lock().unwrap();
+            if st.closed || st.switching_capture || st.custom.is_some() {
+                None
+            } else {
+                st.adaptive.next_ratio_scale(st.ratio_scale, now_ms())
+            }
+        };
+        if let Some(scale) = next_scale {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let _ = me
+                    .restart_capture(move |st| {
+                        st.ratio_scale = scale;
+                        st.adaptive = AdaptiveState::initial(now_ms());
+                    })
+                    .await;
+                me.send_quality();
+            });
+        }
+    }
+
     fn handle_access_unit(self: &Arc<Self>, bytes: Vec<u8>, is_key: bool, codec: Option<String>, gen: u64) {
-        let config_msg: Option<Value> = {
+        let now = now_ms();
+        let buffered = self.ws.queued_bytes();
+        let (config_msg, drop_frame, check_ratio) = {
             let mut st = self.state.lock().unwrap();
             if st.closed || st.capture_generation != gen {
                 return;
@@ -882,17 +928,30 @@ impl RemoteDesktopSession {
                     "encoder": st.encoder,
                 }));
             }
-            if st.dropping_until_key && !is_key {
-                return;
+            let (since, congested) = congestion_state(st.backpressure_since, buffered, now);
+            st.backpressure_since = since;
+            if congested && !is_key {
+                st.dropping_until_key = true;
+                st.adaptive.note_backpressure(now);
+                (cfg, true, true)
+            } else if st.dropping_until_key && !is_key {
+                (cfg, true, false)
+            } else {
+                if is_key {
+                    st.dropping_until_key = false;
+                }
+                (cfg, false, false)
             }
-            if is_key {
-                st.dropping_until_key = false;
-            }
-            cfg
         };
 
         if let Some(msg) = config_msg {
             self.ws.send_json(&msg);
+        }
+        if check_ratio {
+            self.consider_ratio_scale();
+        }
+        if drop_frame {
+            return;
         }
 
         let mut framed = Vec::with_capacity(1 + bytes.len());
@@ -904,31 +963,23 @@ impl RemoteDesktopSession {
         framed.extend_from_slice(&bytes);
 
         if !self.ws.try_send_binary(framed) {
-            // Viewer channel saturated: drop deltas until next keyframe and note adaptive backpressure.
-            let next_scale = {
+            // Bounded viewer channel saturated: drop deltas until next keyframe, and only feed
+            // adaptive degradation once backpressure is sustained for `BACKPRESSURE_SUSTAIN_MS`.
+            let should_consider = {
                 let mut st = self.state.lock().unwrap();
                 if !is_key {
                     st.dropping_until_key = true;
                 }
-                let now = now_ms();
-                st.adaptive.note_backpressure(now);
-                if st.custom.is_none() && !st.switching_capture {
-                    st.adaptive.next_ratio_scale(st.ratio_scale, now)
-                } else {
-                    None
+                let (since, congested) =
+                    congestion_state(st.backpressure_since, BACKPRESSURE_THRESHOLD_BYTES + 1, now);
+                st.backpressure_since = since;
+                if congested {
+                    st.adaptive.note_backpressure(now);
                 }
+                congested
             };
-            if let Some(scale) = next_scale {
-                let me = self.clone();
-                tokio::spawn(async move {
-                    let _ = me
-                        .restart_capture(move |st| {
-                            st.ratio_scale = scale;
-                            st.adaptive = AdaptiveState::initial(now_ms());
-                        })
-                        .await;
-                    me.send_quality();
-                });
+            if should_consider {
+                self.consider_ratio_scale();
             }
         }
     }
@@ -1588,10 +1639,12 @@ impl RemoteDesktopSessionHub {
                 draw_mouse: opts.show_cursor,
                 encoder: usable,
                 prefer_webrtc: opts.webrtc,
-                preset: QualityPresetId::Balanced,
+                preset: QualityPresetId::parse(Some(DEFAULT_PRESET_ID))
+                    .unwrap_or(QualityPresetId::Balanced),
                 custom: None,
                 ratio_scale: 1.0,
                 adaptive: AdaptiveState::initial(now_ms()),
+                backpressure_since: None,
                 sent_config: false,
                 dropping_until_key: false,
                 capture_generation: 0,
@@ -1631,6 +1684,7 @@ impl RemoteDesktopSessionHub {
                     hb_sess.close("heartbeat-timeout");
                     break;
                 }
+                hb_sess.consider_ratio_scale();
             }
         });
 
