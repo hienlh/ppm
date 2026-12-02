@@ -1846,9 +1846,16 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     let assistant_path=s.home.join("assistant/ppm");
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
-        let valid_id = uuid::Uuid::parse_str(&session).is_ok()
-            || (requested == Provider::Antigravity && crate::antigravity::history::is_safe_session_id(&session))
-            || (requested == Provider::Cursor && !session.is_empty() && !session.contains('/') && !session.contains('\\') && session != "." && session != "..");
+        // Match TS `src/server/index.ts` + `src/server/ws/chat.ts`: any non-empty safe path segment
+        // may open a chat socket and receive an idle `session_state` greeting even before a DB row
+        // or UUID exists (e.g. restored tabs or unknown IDs like `9371`). Reject path separators,
+        // NULs and dot segments so no downstream lookup can escape its directory.
+        let valid_id = !session.is_empty()
+            && !session.contains('/')
+            && !session.contains('\\')
+            && !session.contains('\0')
+            && session != "."
+            && session != "..";
         if !valid_id {
             return Err(api::bad("Invalid session id"));
         }
@@ -1906,7 +1913,7 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
         let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[&session],|r| r.get::<_,bool>(0))?;
         let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[&session],|r|r.get(0)).optional()?;
         let stop:Option<Value>=stop.map(|v|serde_json::from_str(&v)).transpose()?;
-        let resume=provider==Provider::Claude && (started || super::history::transcript_path(&path,&session)?.symlink_metadata().is_ok_and(|m|m.is_file()));
+        let resume=provider==Provider::Claude && (started || transcript_exists(&path,&session));
         let stored:Option<String>=db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?",[&session],|r|r.get(0)).optional()?;
         Ok((path,title,resume,stop,session,provider,stored))
     })
@@ -2566,6 +2573,9 @@ impl Turn {
         Ok(())
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
+        if uuid::Uuid::parse_str(&self.id).is_err() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
+        }
         let client = msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
@@ -6045,4 +6055,90 @@ async fn submit_user_words_respects_supersede_when_approval_is_pending() {
         .unwrap();
     assert_eq!(d2, "inserted");
     assert_eq!(rx.try_recv().unwrap()["_supersedeApproval"], true);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unknown_non_uuid_chat_opens_idle_for_claude_and_codex_while_rejecting_unsafe_ids_and_non_uuid_claude_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let server = crate::test_server(tmp.path());
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",
+            [proj_dir.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    }
+
+    // Unknown non-UUID IDs (like `9371` in p1-p7-route-coverage) open with an idle session_state
+    // greeting for claude, codex, and default (no providerId), without writing a chat_sessions row.
+    for (sid, provider) in [
+        ("9371", Provider::Claude),
+        ("9372", Provider::Codex),
+        ("9373", Provider::from_param(None)),
+    ] {
+        let (handle, _scope) = open_with_grant_scope(server.clone(), "demo".into(), sid.into(), provider)
+            .await
+            .ok()
+            .expect("unknown non-UUID chat id should open");
+        let state = handle.state.lock().unwrap().clone();
+        assert_eq!(state["type"], "session_state");
+        assert_eq!(state["sessionId"], sid);
+        assert_eq!(state["phase"], "idle");
+    }
+
+    // Unsafe path segments are still refused at upgrade/open time.
+    for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+        let err = open_with_grant_scope(server.clone(), "demo".into(), bad.into(), Provider::Claude)
+            .await
+            .err()
+            .expect("unsafe id must be refused");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    // Existing-project internal delivery policy still rejects unknown non-UUID IDs.
+    assert!(open_session(
+        server.clone(),
+        "demo".into(),
+        "9371".into(),
+        Provider::Claude,
+        OpenPolicy::ExistingProject { allow_design: false },
+    )
+    .await
+    .is_err());
+
+    // Sending a Claude turn on a non-UUID chat emits an error frame and never creates a DB row.
+    let (handle, _scope) = open_with_grant_scope(server.clone(), "demo".into(), "9371".into(), Provider::Claude)
+        .await
+        .ok()
+        .unwrap();
+    let mut rx = handle.events.subscribe();
+    handle
+        .commands
+        .send(json!({"type": "message", "content": "hello", "clientMessageId": "c1"}))
+        .await
+        .unwrap();
+    let mut saw_error = false;
+    let mut saw_done = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(saw_error && saw_done) {
+        if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+            if ev["type"] == "error" && ev["message"] == "Invalid session id" {
+                saw_error = true;
+            }
+            if ev["type"] == "done" && ev["resultSubtype"] == "error" {
+                saw_done = true;
+            }
+        }
+    }
+    assert!(saw_error && saw_done, "non-UUID Claude turn must fail cleanly with error + done(error)");
+
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM chat_sessions WHERE id IN ('9371','9372','9373')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0, "opening or failing a non-UUID Claude turn must not insert chat_sessions rows");
 }
