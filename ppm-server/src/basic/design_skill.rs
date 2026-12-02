@@ -24,29 +24,9 @@ fn in_flight() -> &'static InFlightSlot {
 }
 
 pub fn has_python_on_path() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for bin in ["python3", "python"] {
-        for dir in std::env::split_paths(&path) {
-            let p = dir.join(bin);
-            let Ok(meta) = std::fs::metadata(&p) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    continue;
-                }
-            }
-            return true;
-        }
-    }
-    false
+    ["python3", "python"]
+        .iter()
+        .any(|bin| crate::storage::platform_win::which_in_path(bin, None).is_some())
 }
 
 pub fn design_skills_dir(runtime: &str, home: &Path, claude_config_dir: Option<&Path>) -> PathBuf {
@@ -437,7 +417,28 @@ fn rename_noreplace(from: &Path, to: &Path) -> Result<(), RenameError> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn rename_noreplace(from: &Path, to: &Path) -> Result<(), RenameError> {
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    match crate::storage::platform_win::move_file_noreplace(from, to) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
+                ) =>
+        {
+            Err(RenameError::AlreadyExists)
+        }
+        Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => Err(RenameError::Exdev),
+        Err(e) => Err(RenameError::Other(e.to_string())),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn rename_noreplace(_from: &Path, _to: &Path) -> Result<(), RenameError> {
     Err(RenameError::Unsupported)
 }

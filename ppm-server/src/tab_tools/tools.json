@@ -103,6 +103,58 @@
     }
   },
   {
+    "name": "read_terminal",
+    "title": "Read a PPM terminal",
+    "description": "Read what a terminal open in PPM printed, as its screen shows it: a dev server's log, a test run, the error the user is looking at. Use it when the user mentions their terminal, instead of asking them to paste from it. It reads the terminals started in this chat's project folder and the ones run_in_terminal opened. Without `terminal`, a single terminal comes back whole and several come back as a list, each with its id and last lines. PPM keeps the last 1 MB of each terminal's output.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "terminal": {
+          "type": "string",
+          "description": "A terminal's id, as read_terminal or run_in_terminal gave it."
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Lines to read, from the end (default 100)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_in_terminal",
+    "title": "Type a command into a PPM terminal",
+    "description": "Open a new terminal in PPM on the device the user is chatting from, with a shell command typed at its prompt. Nothing runs until the user presses Enter, so use it for what you should not or cannot run yourself: a command that needs sudo or a password, signs in interactively, or that the user wants to run themselves. Run everything else with your own shell tool. One line only: join steps with && or ;. The result names the terminal, so read_terminal can read what the command printed once the user has run it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "The command, on one line."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Folder the shell starts in: absolute, or relative to the project folder (default: the project folder)."
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "search_sessions",
     "title": "Search this project's chats",
     "description": "Search the titles and the prompt and answer text of this project's earlier chat sessions (Claude and Codex). Call it when the user mentions something discussed or decided in another chat (\"where we talked about X\", \"the fix from last week\") instead of asking them to find it. Each content match names its session and turn; read the turn with read_session_turns. It does not search what tools printed, and it reads only what PPM has already indexed: the answer says when that index is incomplete.",

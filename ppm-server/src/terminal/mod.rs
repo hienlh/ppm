@@ -18,6 +18,15 @@ use std::{
 };
 use tokio::sync::broadcast;
 pub(crate) mod run;
+/// Why `Sessions::write` did not type its text.
+#[derive(Debug, PartialEq)]
+pub(crate) enum WriteFailed {
+    /// Nothing was written: the terminal is gone or its shell exited.
+    NotSent(&'static str),
+    /// The PTY refused part way (`write_all` or `flush`): some of the text may have reached it.
+    Unconfirmed(String),
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Sessions(Arc<Mutex<HashMap<String, Arc<Session>>>>);
 struct Output {
@@ -26,8 +35,16 @@ struct Output {
     connected: bool,
     exited: bool,
     expiry: Option<tokio::task::AbortHandle>,
+    /// When the shell last printed anything (ms since the epoch).
+    last_output_at: Option<u64>,
+    cols: u16,
+    rows: u16,
 }
 struct Session {
+    /// Where the shell started.
+    cwd: PathBuf,
+    /// When it started (ms since the epoch).
+    created_at: u64,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     shell: std::os::fd::OwnedFd,
@@ -48,6 +65,9 @@ impl Session {
         let _ = self.events.send(text);
     }
 }
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
 fn size(cols: u16, rows: u16) -> PtySize {
     PtySize {
         cols,
@@ -56,7 +76,8 @@ fn size(cols: u16, rows: u16) -> PtySize {
         pixel_height: 0,
     }
 }
-fn create(home: &std::path::Path, cwd: PathBuf) -> Result<Arc<Session>, String> {
+/// `ai_mark`: an AI typed the line waiting in this shell, so it keeps the AI-chat mark for its whole life (`terminalEnv`).
+fn create(home: &std::path::Path, cwd: PathBuf, ai_mark: bool) -> Result<Arc<Session>, String> {
     if !cwd.is_dir() {
         return Err(format!("Directory not found: {}", cwd.display()));
     }
@@ -65,8 +86,11 @@ fn create(home: &std::path::Path, cwd: PathBuf) -> Result<Arc<Session>, String> 
         .map_err(|e| e.to_string())?;
     let mut cmd = CommandBuilder::new(std::env::var_os("SHELL").unwrap_or("/bin/zsh".into()));
     cmd.arg("-l");
-    cmd.cwd(cwd);
+    cmd.cwd(&cwd);
     cmd.env_remove("PPM_AI_CHAT");
+    if ai_mark {
+        cmd.env("PPM_AI_CHAT", "1");
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env("PPM_HOME", home.join("cli"));
     cmd.env("PPM_RS_HOME", home);
@@ -77,6 +101,8 @@ fn create(home: &std::path::Path, cwd: PathBuf) -> Result<Arc<Session>, String> 
     let shell=rustix::process::pidfd_open(pid,rustix::process::PidfdFlags::empty()).map_err(|e|e.to_string())?;
     drop(pair.slave);
     let session = Arc::new(Session {
+        cwd,
+        created_at: now_ms(),
         master: Mutex::new(pair.master),
         writer: Mutex::new(writer),
         shell,
@@ -86,6 +112,9 @@ fn create(home: &std::path::Path, cwd: PathBuf) -> Result<Arc<Session>, String> 
             connected: false,
             exited: false,
             expiry: None,
+            last_output_at: None,
+            cols: 80,
+            rows: 24,
         }),
         events: broadcast::channel(256).0,
     });
@@ -103,6 +132,7 @@ fn create(home: &std::path::Path, cwd: PathBuf) -> Result<Arc<Session>, String> 
                 _ => pending.len(),
             };
             if used > 0 {
+                output.state.lock().unwrap().last_output_at = Some(now_ms());
                 output.send(String::from_utf8_lossy(&pending[..used]).into_owned());
                 pending.drain(..used);
             }
@@ -153,7 +183,7 @@ async fn attach(
         };
         let app = s.clone();
         let created =
-            tokio::task::spawn_blocking(move || dir.and_then(|cwd| create(&app.home, cwd))).await;
+            tokio::task::spawn_blocking(move || dir.and_then(|cwd| create(&app.home, cwd, false))).await;
         match created {
             Ok(Ok(session)) => {
                 id = uuid::Uuid::new_v4().to_string();
@@ -221,7 +251,7 @@ async fn attach(
                 frame=ws.recv()=>{let text=match frame{Some(Ok(Message::Text(t)))=>t.to_string(),Some(Ok(Message::Binary(b)))=>String::from_utf8_lossy(&b).into_owned(),Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,_=>break};
                     if session.state.lock().unwrap().generation!=generation{break;}
                     if text=="\x01PING"{if ws.send(Message::Text("\x01PONG".into())).await.is_err(){break;}}
-                    else if let Some((cols,rows))=text.strip_prefix("\x01RESIZE:").and_then(|s|s.split_once(',')){if let (Ok(c),Ok(r))=(cols.parse::<u16>(),rows.parse::<u16>()){if c>=20 && r>=2{let _=session.master.lock().unwrap().resize(size(c,r));}}}
+                    else if let Some((cols,rows))=text.strip_prefix("\x01RESIZE:").and_then(|s|s.split_once(',')){if let (Ok(c),Ok(r))=(cols.parse::<u16>(),rows.parse::<u16>()){if c>=20 && r>=2 && session.master.lock().unwrap().resize(size(c,r)).is_ok(){let mut state=session.state.lock().unwrap();state.cols=c;state.rows=r;}}}
                     else{let shell=session.clone();let _=tokio::task::spawn_blocking(move||shell.writer.lock().unwrap().write_all(text.as_bytes())).await;}
                 }
             }
@@ -275,15 +305,106 @@ fn detach(
     );
 }
 
+/// A terminal as the AI's terminal tools see it (`TerminalSessionInfo`).
+pub(crate) struct Info {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub created_at: u64,
+    pub connected: bool,
+    pub last_output_at: Option<u64>,
+}
+
+impl Sessions {
+    /// A shell the server starts for an AI to type into: it waits, like a detached one, for a tab to attach to it.
+    pub(crate) fn create_marked(&self, home: &std::path::Path, cwd: PathBuf) -> Result<String, String> {
+        let session = create(home, cwd, true)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        self.0.lock().unwrap().insert(id.clone(), session.clone());
+        detach(self, id.clone(), &session, 0, Duration::from_secs(1800));
+        Ok(id)
+    }
+
+    pub(crate) fn list(&self) -> Vec<Info> {
+        let map = self.0.lock().unwrap();
+        map.iter()
+            .map(|(id, s)| {
+                let state = s.state.lock().unwrap();
+                Info { id: id.clone(), cwd: s.cwd.clone(), created_at: s.created_at, connected: state.connected, last_output_at: state.last_output_at }
+            })
+            .collect()
+    }
+
+    /// The shell's output as the reference keeps it (without the exit notice sent to tabs), and the PTY's size.
+    pub(crate) fn screen_source(&self, id: &str) -> Option<(String, u16, u16)> {
+        let session = self.0.lock().unwrap().get(id).cloned()?;
+        let state = session.state.lock().unwrap();
+        let mut raw = state.replay.as_str();
+        if state.exited {
+            raw = raw.strip_suffix("\r\n[Process exited]\r\n").unwrap_or(raw);
+        }
+        Some((raw.to_owned(), state.cols, state.rows))
+    }
+
+    /// `None` once the shell is gone or exited; otherwise when it last printed.
+    pub(crate) fn live_output_at(&self, id: &str) -> Option<Option<u64>> {
+        let session = self.0.lock().unwrap().get(id).cloned()?;
+        let state = session.state.lock().unwrap();
+        (!state.exited).then_some(state.last_output_at)
+    }
+
+    /// Types `text` at the shell's prompt; nothing when it is gone.
+    /// Types `text` into a live terminal.
+    pub(crate) fn write(&self, id: &str, text: &str) -> Result<(), WriteFailed> {
+        let Some(session) = self.0.lock().unwrap().get(id).cloned() else { return Err(WriteFailed::NotSent("the terminal is gone")) };
+        if session.state.lock().unwrap().exited {
+            return Err(WriteFailed::NotSent("its shell exited"));
+        }
+        let mut writer = session.writer.lock().unwrap();
+        writer.write_all(text.as_bytes()).and_then(|()| writer.flush()).map_err(|e| WriteFailed::Unconfirmed(e.to_string()))
+    }
+
+    pub(crate) fn kill(&self, id: &str) {
+        let Some(session) = self.0.lock().unwrap().remove(id) else { return };
+        if let Some(timer) = session.state.lock().unwrap().expiry.take() {
+            timer.abort();
+        }
+        tokio::spawn(async move {
+            if rustix::process::pidfd_send_signal(&session.shell, rustix::process::Signal::HUP).is_ok() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = rustix::process::pidfd_send_signal(&session.shell, rustix::process::Signal::KILL);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn typing_is_refused_once_the_shell_exited_or_the_terminal_is_gone() {
+        let sessions = Sessions::default();
+        let home = tempfile::tempdir().unwrap();
+        let id = sessions.create_marked(home.path(), home.path().to_path_buf()).unwrap();
+        assert_eq!(sessions.write(&id, "exit\r"), Ok(()));
+        let session = sessions.0.lock().unwrap().get(&id).cloned().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !session.state.lock().unwrap().exited {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the shell exits");
+        assert_eq!(sessions.write(&id, "echo late"), Err(WriteFailed::NotSent("its shell exited")));
+        sessions.kill(&id);
+        assert_eq!(sessions.write(&id, "echo late"), Err(WriteFailed::NotSent("the terminal is gone")));
+    }
+
+    #[tokio::test]
     async fn detached_shell_expires_and_is_reaped() {
         let sessions = Sessions::default();
         let cwd = std::env::temp_dir();
-        let session = create(&cwd, cwd.clone()).unwrap();
+        let session = create(&cwd, cwd.clone(), false).unwrap();
         let id = "fixture".to_owned();
         sessions
             .0

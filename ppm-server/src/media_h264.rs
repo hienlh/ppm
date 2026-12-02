@@ -243,23 +243,12 @@ pub fn encoder_args(encoder: &str) -> Vec<String> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+    crate::storage::platform_win::is_executable(path)
 }
 
 pub fn which_in_path(name: &str, search_path: Option<&str>) -> Option<String> {
-    let path_var = search_path
-        .map(str::to_owned)
-        .or_else(|| env::var("PATH").ok())?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-    }
-    None
+    crate::storage::platform_win::which_in_path(name, search_path.map(std::ffi::OsStr::new))
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 pub fn find_ffmpeg_binary(name: &str) -> Option<String> {

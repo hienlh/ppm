@@ -1,5 +1,6 @@
 use super::*;
-use std::{fs::Metadata, os::unix::fs::MetadataExt, time::SystemTime};
+use crate::storage::platform_win;
+use std::{fs::Metadata, time::SystemTime};
 pub(super) fn routes() -> Router<Server> {
     Router::new()
         .route("/api/fs/browse", get(browse))
@@ -7,14 +8,27 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/fs/list", get(list))
 }
 fn kind(m: &Metadata) -> &'static str {
-    if m.is_dir() {
+    if platform_win::is_symlink_or_reparse(m) {
+        "symlink"
+    } else if m.is_dir() {
         "directory"
     } else if m.is_file() {
         "file"
-    } else if m.is_symlink() {
-        "symlink"
     } else {
         "unknown"
+    }
+}
+fn is_hidden_entry(name: &str, m: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = m;
+        name.starts_with('.')
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+        name.starts_with('.') || (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0
     }
 }
 fn time(t: std::io::Result<SystemTime>) -> String {
@@ -31,11 +45,30 @@ async fn stat(State(s): State<Server>, Query(q): Query<Params>) -> Response {
     };
     with_path(s,input,|root,path|{
         let (_dir,entry,m)=root.entry(&path.to_string_lossy())?;
-        let name=path.file_name().map_or_else(||"/".into(),|n|n.to_string_lossy());
-        let ctime=jiff::Timestamp::new(m.ctime(),m.ctime_nsec() as i32).map_err(|e|bad(e.to_string()))?;
-        let mut row=json!({"path":path,"name":name,"kind":kind(&m),"size":m.len(),"mtime":time(m.modified()),"ctime":format!("{ctime:.3}"),"birthtime":time(m.created()),"mode":m.mode(),"readonly":m.mode() & 0o200==0,"isHidden":name.starts_with('.')});
-        if m.is_symlink(){if let Ok(target)=std::fs::read_link(entry){row["target"]=json!(target);}}
-        if m.is_dir(){if let Ok(dir)=root.directory(&path.to_string_lossy()){
+        let name=path.file_name().map_or_else(||path.to_string_lossy(),|n|n.to_string_lossy());
+        #[cfg(unix)]
+        let (ctime_str, mode, readonly) = {
+            use std::os::unix::fs::MetadataExt;
+            let ctime = jiff::Timestamp::new(m.ctime(), m.ctime_nsec() as i32)
+                .map_err(|e| bad(e.to_string()))?;
+            (format!("{ctime:.3}"), m.mode(), m.mode() & 0o200 == 0)
+        };
+        #[cfg(windows)]
+        let (ctime_str, mode, readonly) = {
+            let readonly = m.permissions().readonly();
+            let mode: u32 = if m.is_dir() {
+                if readonly { 0o040555 } else { 0o040777 }
+            } else if readonly {
+                0o100444
+            } else {
+                0o100666
+            };
+            (time(m.modified()), mode, readonly)
+        };
+        let is_reparse = platform_win::is_symlink_or_reparse(&m);
+        let mut row=json!({"path":path,"name":name,"kind":kind(&m),"size":m.len(),"mtime":time(m.modified()),"ctime":ctime_str,"birthtime":time(m.created()),"mode":mode,"readonly":readonly,"isHidden":is_hidden_entry(&name,&m)});
+        if is_reparse{if let Ok(target)=std::fs::read_link(entry){row["target"]=json!(target);}}
+        if m.is_dir() && !is_reparse{if let Ok(dir)=root.directory(&path.to_string_lossy()){
             if let Ok(rd)=std::fs::read_dir(descriptor_path(&dir)){
                 let count=rd.take(10000).count();row["childCount"]=count.into();if count==10000{row["truncated"]=true.into();}
             }
@@ -61,9 +94,11 @@ async fn browse(State(s): State<Server>, Query(q): Query<Params>) -> Response {
             if !show && name.starts_with('.') {continue;}
             let child=path.join(&name);
             let Ok((_dir,_entry,m))=root.entry(&child.to_string_lossy()) else {continue};
+            if !show && is_hidden_entry(&name, &m) {continue;}
             if entries.len()==5000{truncated=true;break;}
-            let mut row=json!({"name":name,"path":child,"type":if m.is_dir(){"directory"}else{"file"},"kind":kind(&m),"modified":time(m.modified())});
-            if m.is_file(){row["size"]=m.len().into();}
+            let is_dir = m.is_dir() && !platform_win::is_symlink_or_reparse(&m);
+            let mut row=json!({"name":name,"path":child,"type":if is_dir{"directory"}else{"file"},"kind":kind(&m),"modified":time(m.modified())});
+            if m.is_file() && !platform_win::is_symlink_or_reparse(&m){row["size"]=m.len().into();}
             entries.push(row);
         }
         let collator=icu_collator::Collator::try_new(Default::default(),Default::default()).map_err(|e|bad(e.to_string()))?;
@@ -75,10 +110,11 @@ async fn browse(State(s): State<Server>, Query(q): Query<Params>) -> Response {
         let mut breadcrumbs=Vec::new();
         for p in path.ancestors(){
             if p==home{breadcrumbs.push(json!({"name":"~","path":p}));break;}
-            breadcrumbs.push(json!({"name":p.file_name().and_then(|n|n.to_str()).unwrap_or("/"),"path":p}));
+            let label = p.file_name().and_then(|n|n.to_str()).unwrap_or_else(||p.to_str().unwrap_or(std::path::MAIN_SEPARATOR_STR));
+            breadcrumbs.push(json!({"name":label,"path":p}));
         }
         breadcrumbs.reverse();
-        let mut data=json!({"entries":entries,"current":path,"parent":path.parent(),"breadcrumbs":breadcrumbs,"sep":"/"});
+        let mut data=json!({"entries":entries,"current":path,"parent":path.parent(),"breadcrumbs":breadcrumbs,"sep":std::path::MAIN_SEPARATOR_STR});
         if truncated{data["truncated"]=true.into();}
         Ok(api::ok(data).into_response())
     }).await.unwrap_or_else(failure)

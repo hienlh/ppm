@@ -852,15 +852,22 @@ mod ai_search_tests {
         assert_eq!(titled(&codex, true), "Feed the gulls");
         assert_eq!(reads() - start, 2);
         // A second search of the chat list: the same answers, no file opened (the files could not even be read).
-        use std::os::unix::fs::PermissionsExt;
-        for f in [&claude, &codex] {
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&claude, &codex] {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
         }
         assert_eq!(titled(&claude, false), "Plan the harbour");
         assert_eq!(titled(&codex, true), "Feed the gulls");
         assert_eq!(reads() - start, 2, "a title whose file did not change is not read again");
-        for f in [&claude, &codex] {
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&claude, &codex] {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
         }
         // The file grew: it is read again.
         let mut grown = std::fs::read_to_string(&claude).unwrap();

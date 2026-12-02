@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
-use std::{fs, io::Read, os::unix::fs::MetadataExt, path::Path, process::Command, time::{Duration, Instant}};
+use std::{fs, io::Read, path::Path, process::Command, time::{Duration, Instant}};
 
 const LIMIT: usize = 5 * 1024 * 1024;
 
@@ -402,7 +402,7 @@ pub(super) fn evaluate(s: &Session, reader: &Project, path: &Path, include_text:
             let mut bytes = Vec::new();
             if meta.len() <= LIMIT as u64 { file.take((LIMIT+1) as u64).read_to_end(&mut bytes).map_err(io_failure)?; }
             let mut side = if meta.len() > LIMIT as u64 { Side { exists:true, large:true, ..Side::default() } } else { Side::bytes(&bytes) };
-            let ms = meta.mtime() as f64 * 1000.0 + meta.mtime_nsec() as f64 / 1e6;
+            let ms = crate::storage::platform_win::mtime_ms_f64(&meta);
             side.version = format!("{}:{ms}",meta.len());
             if !side.large { side.hash = Some(format!("{:x}",Sha256::digest(&bytes))); }
             side

@@ -493,6 +493,7 @@ impl VoiceDeps for LiveVoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn wav(seconds: f64) -> Vec<u8> {
@@ -511,6 +512,7 @@ mod tests {
         b
     }
 
+    #[cfg(unix)]
     fn script(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -519,6 +521,7 @@ mod tests {
 
     /// An install in a scratch folder: a fake `whisper-cli` that records its arguments and prints `said`, the models, and
     /// a fake ffmpeg that writes a two-second WAV.
+    #[cfg(unix)]
     fn install(said: &str) -> (tempfile::TempDir, Speech) {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_path_buf();
@@ -607,6 +610,7 @@ mod tests {
         assert_eq!(whisper_words(&json!(null), "p", ms), Vec::<String>::new());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_voice_note_is_converted_transcribed_with_the_words_and_the_temp_files_are_gone() {
         let (dir, speech) = install("[BLANK_AUDIO]\\n Xin chào PPM \\n");
@@ -625,6 +629,7 @@ mod tests {
         assert_eq!(without.process(&wav(1.0), &[], "vi").await.unwrap().text, "Xin chào PPM");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn silence_and_a_written_back_prompt_come_out_empty_and_a_bad_language_falls_back() {
         let (dir, speech) = install("Hãy subscribe cho kênh Ghiền Mì Gõ Để không bỏ lỡ những video hấp dẫn\\n");
@@ -636,6 +641,7 @@ mod tests {
         assert_eq!(echo.process(&wav(1.0), &words, "auto").await.unwrap().raw, "");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn each_failure_has_its_own_code() {
         let (dir, mut speech) = install("hi\\n");
@@ -661,6 +667,7 @@ mod tests {
         assert_eq!(code(speech.process(&wav(1.0), &[], "vi").await.err().unwrap()), "whisper_missing");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_flag_for_carrying_the_prompt_is_left_out_of_a_build_that_lacks_it() {
         let (dir, speech) = install("x\\n");
@@ -670,6 +677,7 @@ mod tests {
         assert!(args.contains("--prompt") && !args.contains("--carry-initial-prompt"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_install_is_found_in_its_own_folder_first_and_is_ready_only_with_all_three_parts() {
         let dir = tempfile::tempdir().unwrap();

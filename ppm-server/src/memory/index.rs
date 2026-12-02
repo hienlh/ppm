@@ -4,8 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::{ErrorKind, Read},
-    os::unix::fs::OpenOptionsExt,
+    io::ErrorKind,
     path::Path,
     time::{Duration, UNIX_EPOCH},
 };
