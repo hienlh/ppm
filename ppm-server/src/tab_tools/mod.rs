@@ -5,6 +5,7 @@
 //! A token names one session and nothing more; the project is looked up per call. It lives in memory only (a restart revokes
 //! every token), is looked up by its SHA-256, stays the same for as long as its session lives (a Claude query keeps the MCP config
 //! it started with), and goes when the session is deleted. A request that carries an `Origin` came from a browser and is refused.
+mod browser;
 pub(crate) mod codex_turns;
 mod journal;
 mod memory;
@@ -229,7 +230,17 @@ impl Drop for Access {
 }
 
 fn definitions() -> Vec<Value> {
-    serde_json::from_str(include_str!("tools.json")).unwrap()
+    let mut defs: Vec<Value> = serde_json::from_str(include_str!("tools.json")).unwrap();
+    let at = defs.iter().position(|d| d["name"] == "journal_append").unwrap_or(defs.len());
+    defs.splice(at..at, browser::definitions());
+    defs
+}
+
+fn unavailable_reason(ai: &Value, wb: &Value, name: &str) -> Option<String> {
+    if browser::is_browser_tool(name) {
+        return browser::unavailable(wb).map(str::to_owned);
+    }
+    (!tool_on(ai, name)).then(|| format!("The user turned off {name} in PPM's settings (Settings → Tools), so it did nothing."))
 }
 
 /// `ppmToolOn` (`src/shared/ppm-tools.ts`): a switch the user set wins; a tool of a feature the tour introduces is off until the user
@@ -251,7 +262,11 @@ pub(crate) fn tool_on(ai: &Value, name: &str) -> bool {
 
 /// Whether a chat is given this server at all: at least one of its tools is on.
 pub(crate) fn any_on(ai: &Value) -> bool {
-    definitions().iter().any(|d| tool_on(ai, d["name"].as_str().unwrap_or("")))
+    definitions()
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .filter(|n| !browser::is_browser_tool(n))
+        .any(|n| tool_on(ai, n))
 }
 
 /// `Authorization: Bearer <token>` the way the reference reads it: `/^Bearer\s+(\S+)$/i`.
@@ -297,27 +312,36 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
         }),
         "ping" => json!({}),
         method @ ("tools/list" | "tools/call") => {
-            let ai = api::db(s.clone(), |db| {
-                let raw: Option<String> = db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0)).optional()?;
-                Ok(serde_json::from_str::<Value>(raw.as_deref().unwrap_or("{}"))?)
+            let settings = api::db(s.clone(), |db| {
+                let read = |key: &str| -> Result<Value, api::Failure> {
+                    let raw: Option<String> = db.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional()?;
+                    Ok(serde_json::from_str::<Value>(raw.as_deref().unwrap_or("{}"))?)
+                };
+                Ok((read("ai")?, read("web_browser")?))
             })
             .await;
-            let Ok(ai) = ai else {
+            let Ok((ai, wb)) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
             let defs = definitions();
             if method == "tools/list" {
-                json!({"tools": defs.iter().filter(|d| tool_on(&ai, d["name"].as_str().unwrap_or(""))).collect::<Vec<_>>()})
+                json!({"tools": defs.iter().filter(|d| unavailable_reason(&ai, &wb, d["name"].as_str().unwrap_or("")).is_none()).collect::<Vec<_>>()})
             } else {
                 let name = params["name"].as_str();
                 let Some(tool) = name.filter(|n| defs.iter().any(|d| d["name"] == *n)) else {
                     let shown: String = if params.get("name").is_none() { "undefined".into() } else { js_string(&params["name"]).chars().take(60).collect() };
                     return Json(err(id, -32602, &format!("Unknown tool: {shown}"))).into_response();
                 };
-                if !tool_on(&ai, tool) {
-                    text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."), true)
+                if let Some(reason) = unavailable_reason(&ai, &wb, tool) {
+                    text_result(&reason, true)
                 } else {
-                    match call(&s, &session, &ai, tool, &params["arguments"]).await {
+                    let outcome = if browser::is_browser_tool(tool) {
+                        let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
+                        browser::call(&s, &session, &wb, tool, &args).await
+                    } else {
+                        call(&s, &session, &ai, tool, &params["arguments"]).await
+                    };
+                    match outcome {
                         Ok(v) => v,
                         Err(e) => {
                             eprintln!("[ppm-tabs] {} failed (session {session}): {}", method.chars().take(60).collect::<String>(), e.1);
