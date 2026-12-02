@@ -19,7 +19,7 @@ mod rows;
 mod catalog_pg;
 mod catalog_my;
 mod introspect_routes;
-mod sqlsplit;
+pub(crate) mod sqlsplit;
 mod readonly;
 mod query_session;
 mod script_run;

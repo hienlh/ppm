@@ -659,7 +659,7 @@ fn resolve_project_task(
     Ok(json!({"taskId": id, "ref": reference, "title": title}))
 }
 
-fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -673,7 +673,7 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
         return None;
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
-    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf).ok()?;
     if buf.len() as u64 > max_bytes {
         return None;
     }

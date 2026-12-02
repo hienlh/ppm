@@ -37,6 +37,9 @@ pub(crate) mod settings_write;
 // The Assistant's tool families (project, schedule, git): one confined route caller, one card vocabulary, one private-folder rule.
 pub(crate) mod route_call;
 pub(crate) mod private_paths;
+pub(crate) mod tool_policy;
+pub(crate) mod readonly_shell;
+pub(crate) mod shell_decision;
 pub(crate) mod project_scope;
 pub(crate) mod card_summary;
 pub(crate) mod project_tools;

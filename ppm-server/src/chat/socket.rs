@@ -17,20 +17,116 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 use super::approval_queue::{Cards, ResolvedCard};
 
-fn assistant_tool_allowed(name: &Value) -> bool {
-    matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"
-        | "mcp__ppm-assistant__settings_get" | "mcp__ppm-assistant__settings_history"
-        // The endpoint asks the user itself (`assistant/approval_broker.rs`), so the provider shows no second card.
-        | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"
-        | "mcp__ppm-assistant__project_add" | "mcp__ppm-assistant__project_update" | "mcp__ppm-assistant__project_remove"
-        | "mcp__ppm-assistant__ui_get_state" | "mcp__ppm-assistant__ui_open_tab" | "mcp__ppm-assistant__ui_focus_tab"
-        | "mcp__ppm-assistant__ui_switch_project" | "mcp__ppm-assistant__ui_move_tab"
-        | "mcp__ppm-assistant__schedules_list" | "mcp__ppm-assistant__schedule_get" | "mcp__ppm-assistant__schedule_save"
-        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"
-        | "mcp__ppm-assistant__git_status" | "mcp__ppm-assistant__git_log" | "mcp__ppm-assistant__git_diff"
-        | "mcp__ppm-assistant__git_branches" | "mcp__ppm-assistant__git_stage" | "mcp__ppm-assistant__git_discard"
-        | "mcp__ppm-assistant__git_undo" | "mcp__ppm-assistant__git_commit" | "mcp__ppm-assistant__git_sync"
-        | "mcp__ppm-assistant__git_branch" | "mcp__ppm-assistant__git_stash" | "mcp__ppm-assistant__git_history"))
+async fn load_assistant_policy_inputs(
+    server: &Server,
+) -> io::Result<(crate::assistant::shell_decision::PolicySwitches, Vec<PathBuf>)> {
+    api::db(server.clone(), |db| {
+        let cfg = crate::assistant::settings::current(db)?;
+        let switches = crate::assistant::shell_decision::PolicySwitches::from_settings(&cfg);
+        let mut stmt = db.prepare("SELECT path FROM projects")?;
+        let roots = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        Ok((switches, roots))
+    })
+    .await
+    .map_err(|e| io::Error::other(e.1))
+}
+
+fn record_assistant_auto_allow(
+    server: &Server,
+    session_id: &str,
+    turn_id: Option<&str>,
+    origin: &str,
+    provider_id: &str,
+    tool: &str,
+    via: &str,
+    reason: &str,
+    tool_use_id: Option<&str>,
+) {
+    let mut payload = json!({
+        "type": "assistant_auto_allowed",
+        "tool": tool,
+        "via": via,
+        "reason": reason,
+    });
+    if let Some(uid) = tool_use_id.filter(|s| !s.is_empty()) {
+        payload["toolUseId"] = json!(uid);
+    }
+    crate::session_trace::record_server_event(
+        server,
+        session_id,
+        turn_id,
+        "server",
+        origin,
+        Some(provider_id),
+        "assistant_auto_allowed",
+        &payload,
+    );
+}
+
+async fn decide_assistant_claude(
+    server: &Server,
+    session_id: &str,
+    turn_id: &str,
+    origin: crate::assistant::full_mode::TurnOrigin,
+    session_cwd: &std::path::Path,
+    tool_name: &str,
+    input: &Value,
+    hook_cwd: Option<&str>,
+    tool_use_id: Option<&str>,
+) -> io::Result<crate::assistant::shell_decision::AssistantDecision> {
+    use crate::assistant::{
+        private_paths::Places,
+        shell_decision::{assistant_claude_decision, AssistantDecision},
+        tool_policy::PolicyContext,
+    };
+    let (switches, project_roots) = load_assistant_policy_inputs(server).await?;
+    let cwd = hook_cwd
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| session_cwd.to_owned());
+    let ctx = PolicyContext {
+        cwd: Some(cwd),
+        project_roots,
+        places: Places::live_for_cli(&server.home, true),
+        install_root: crate::assistant::tool_policy::InstallRoot::Discover,
+        platform: None,
+    };
+    let decision = assistant_claude_decision(tool_name, input, &ctx, switches, origin.is_user());
+    match &decision {
+        AssistantDecision::AllowReadonly(reason) => {
+            record_assistant_auto_allow(
+                server,
+                session_id,
+                Some(turn_id),
+                origin.channel(),
+                "claude",
+                tool_name,
+                "readonly",
+                reason,
+                tool_use_id,
+            );
+        }
+        AssistantDecision::AllowActOnOwn(reason) => {
+            record_assistant_auto_allow(
+                server,
+                session_id,
+                Some(turn_id),
+                origin.channel(),
+                "claude",
+                tool_name,
+                "act_on_own",
+                reason,
+                tool_use_id,
+            );
+        }
+        AssistantDecision::AllowPolicy | AssistantDecision::Ask(_) => {}
+    }
+    Ok(decision)
 }
 
 /// Lock order, outermost first: the chat map, then a handle's `state`, then its `preview` or `cards` (the last two are never held
@@ -1508,6 +1604,7 @@ impl Turn {
         };
         conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
         let mut turn = uuid::Uuid::new_v4().to_string();
+        let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
         user_content=with_card_notes(&self.project,&self.id,&msg,&user_content);
         let mut steered=std::collections::VecDeque::new();
@@ -1538,6 +1635,7 @@ impl Turn {
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
         let mut ppm_mcp_calls=std::collections::HashSet::new();
+        let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
         let mut pending: HashMap<String, (bool, String, Value)> = HashMap::new();
         let mut background_request = None::<String>;
         let mut grace = None::<tokio::time::Instant>;
@@ -1570,6 +1668,8 @@ impl Turn {
                         steered.clear();
                         if !progressed{
                             self.store_mode(&next).await?;
+                            turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
+                            self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
@@ -1750,7 +1850,8 @@ impl Turn {
                                 let (id,msg)=steered.pop_front().unwrap();
                                 self.take_queued();
                                 self.store_mode(&msg).await?;
-                                self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
+                                turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
+                                self.preview.lock().unwrap().origin = Some(turn_origin);
                                 turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;
                                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
                                 self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":msg["clientMessageId"]}));
@@ -1826,22 +1927,50 @@ impl Turn {
                             continue;
                         }
                         if f["request"]["subtype"]=="can_use_tool"{
-                            if (!restricted && (!design || f["request"]["tool_name"]=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,f["request"]["tool_name"].as_str().unwrap_or(""),&f["request"]["input"]))) && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && assistant_tool_allowed(&f["request"]["tool_name"])) {
+                            let tool_name = f["request"]["tool_name"].as_str().unwrap_or("");
+                            if !restricted && (!design || tool_name=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool_name,&f["request"]["input"]))) && tool_name!="AskUserQuestion" {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
                                 continue;
+                            }
+                            if restricted && tool_name != "AskUserQuestion" {
+                                let call_id = f["request"]["tool_use_id"].as_str();
+                                match decide_assistant_claude(&self.server, &self.id, &turn, turn_origin, &self.cwd, tool_name, &f["request"]["input"], None, call_id).await? {
+                                    crate::assistant::shell_decision::AssistantDecision::Ask(_) => {}
+                                    decision => {
+                                        if matches!(decision, crate::assistant::shell_decision::AssistantDecision::AllowReadonly(_)) {
+                                            if let Some(uid) = call_id { auto_approved_readonly.insert(uid.to_owned()); }
+                                        }
+                                        conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
+                                        continue;
+                                    }
+                                }
                             }
                             pending.insert(id.to_owned(),(false,f["request"]["tool_name"].as_str().unwrap_or("").to_owned(),f["request"]["input"].clone()));
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
-                            if !restricted && design && (tool["tool_name"]=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool["tool_name"].as_str().unwrap_or(""),&tool["tool_input"]))){conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;continue;}
-                            if !restricted && !design && matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
+                            let tool_name = tool["tool_name"].as_str().unwrap_or("");
+                            if !restricted && design && (tool_name=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool_name,&tool["tool_input"]))){conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;continue;}
+                            if !restricted && !design && matches!(tool_name,"Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion") {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
-                            if restricted && assistant_tool_allowed(&tool["tool_name"]) {
-                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
-                                continue;
+                            if restricted {
+                                if tool_name == "AskUserQuestion" {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                                    continue;
+                                }
+                                let call_id = tool["tool_use_id"].as_str();
+                                match decide_assistant_claude(&self.server, &self.id, &turn, turn_origin, &self.cwd, tool_name, &tool["tool_input"], tool["cwd"].as_str(), call_id).await? {
+                                    crate::assistant::shell_decision::AssistantDecision::Ask(_) => {}
+                                    decision => {
+                                        if matches!(decision, crate::assistant::shell_decision::AssistantDecision::AllowReadonly(_)) {
+                                            if let Some(uid) = call_id { auto_approved_readonly.insert(uid.to_owned()); }
+                                        }
+                                        conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                        continue;
+                                    }
+                                }
                             }
                             pending.insert(id.to_owned(),(true,tool["tool_name"].as_str().unwrap_or("").to_owned(),tool["tool_input"].clone()));
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}),msg["_extension"].is_string());
@@ -1852,7 +1981,14 @@ impl Turn {
                         if kind=="assistant" && f["parent_tool_use_id"].is_null(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__") || n.starts_with("mcp__ppm-sessions__") || n=="mcp__ppm-design__design_check"{if let Some(id)=block["id"].as_str(){ppm_mcp_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
-                        Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if ppm_mcp_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
+                        Some("tool_result")=>{
+                            let uid = block["tool_use_id"].as_str().unwrap_or("");
+                            let mut ev = json!({"type":"tool_result","output":if ppm_mcp_calls.remove(uid) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]});
+                            if auto_approved_readonly.remove(uid) {
+                                ev["autoApproved"] = json!("readonly");
+                            }
+                            self.emit(ev);
+                        },_=>{}
                     }}},
                     Some("result")=>{
                         grace=None;background_request=None;progressed=false;
@@ -1900,7 +2036,8 @@ impl Turn {
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
                             self.store_mode(&next).await?;
-                            self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&next));
+                            turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
+                            self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
@@ -2295,12 +2432,23 @@ impl Turn {
         };
         // A refusal to act on before reading on: an `error` notification's params, or turn/start's own
         // error (then `true`), which the reference treats the same way.
+        let codex_turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut refusal=None::<(Value,bool)>;
         let mut turn=String::new();
         let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
         if let Some(ref model) = effective_codex_model { turn_params["model"] = json!(model); }
         if let Some(ref effort) = effective_codex_effort {
             turn_params["effort"] = json!(effort);
+        }
+        if is_assistant {
+            let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
+            let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
+            let writable = (switches.act_on_own && codex_turn_origin.is_user())
+                .then(|| crate::assistant::tool_policy::assistant_writable_roots(&project_roots, &places));
+            let (approval_policy, sandbox_policy) =
+                crate::assistant::shell_decision::assistant_turn_policy(writable.as_deref());
+            turn_params["approvalPolicy"] = json!(approval_policy);
+            turn_params["sandboxPolicy"] = sandbox_policy;
         }
         match rpc.request("turn/start", turn_params).await{
             Ok(start)=>{
@@ -2311,6 +2459,7 @@ impl Turn {
         }
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut pending=HashMap::new();
+        let mut auto_approved_items = std::collections::HashSet::<String>::new();
         let mut usage=None;
         // Follow-ups steered into this turn, which a replay on another account is steered again, and
         // the turn/steer calls still waiting for an answer (the message, and whether it is a replay).
@@ -2334,11 +2483,23 @@ impl Turn {
                             params["threadId"]=json!(canonical);
                             rpc.request("thread/resume",params.clone()).await?;
                             let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
-        if let Some(ref model) = effective_codex_model { turn_params["model"] = json!(model); }
-        if let Some(ref effort) = effective_codex_effort {
-            turn_params["effort"] = json!(effort);
-        }
-        match rpc.request("turn/start", turn_params).await{
+                            if let Some(ref model) = effective_codex_model {
+                                turn_params["model"] = json!(model);
+                            }
+                            if let Some(ref effort) = effective_codex_effort {
+                                turn_params["effort"] = json!(effort);
+                            }
+                            if is_assistant {
+                                let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
+                                let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
+                                let writable = (switches.act_on_own && codex_turn_origin.is_user())
+                                    .then(|| crate::assistant::tool_policy::assistant_writable_roots(&project_roots, &places));
+                                let (approval_policy, sandbox_policy) =
+                                    crate::assistant::shell_decision::assistant_turn_policy(writable.as_deref());
+                                turn_params["approvalPolicy"] = json!(approval_policy);
+                                turn_params["sandboxPolicy"] = sandbox_policy;
+                            }
+                            match rpc.request("turn/start", turn_params).await{
                                 Ok(start)=>{
                                     turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
                                     self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
@@ -2421,9 +2582,53 @@ impl Turn {
                     if f.get("id").is_some() && !method.is_empty(){
                         match method{
                             "execCommandApproval"|"applyPatchApproval"|"item/commandExecution/requestApproval"|"item/fileChange/requestApproval"=>{
+                                let legacy = method=="execCommandApproval"||method=="applyPatchApproval";
+                                let tool_label = if method.contains("ommand") {
+                                    crate::assistant::shell_decision::codex_shell_tool_name(&p["command"])
+                                } else {
+                                    "Edit"
+                                };
+                                if is_assistant {
+                                    let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
+                                    let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
+                                    match crate::assistant::shell_decision::codex_assistant_approval_answer(
+                                        method,
+                                        p,
+                                        switches,
+                                        codex_turn_origin.is_user(),
+                                        project_roots,
+                                        places,
+                                    ) {
+                                        crate::assistant::shell_decision::CodexApprovalAnswer::Accept { reason, item_id } => {
+                                            if let Some(ref uid) = item_id {
+                                                auto_approved_items.insert(uid.clone());
+                                            }
+                                            let decision = if legacy { "approved" } else { "accept" };
+                                            rpc.send(&json!({"id":f["id"],"result":{"decision":decision}})).await?;
+                                            record_assistant_auto_allow(
+                                                &self.server,
+                                                &canonical,
+                                                (!turn.is_empty()).then_some(turn.as_str()),
+                                                codex_turn_origin.channel(),
+                                                "codex",
+                                                tool_label,
+                                                "readonly",
+                                                &reason,
+                                                item_id.as_deref(),
+                                            );
+                                            continue;
+                                        }
+                                        crate::assistant::shell_decision::CodexApprovalAnswer::Decline { .. } => {
+                                            let decision = if legacy { "denied" } else { "decline" };
+                                            rpc.send(&json!({"id":f["id"],"result":{"decision":decision}})).await?;
+                                            continue;
+                                        }
+                                        crate::assistant::shell_decision::CodexApprovalAnswer::Card { .. } => {}
+                                    }
+                                }
                                 let key=uuid::Uuid::new_v4().to_string();
-                                pending.insert(key.clone(),(f["id"].clone(),method=="execCommandApproval"||method=="applyPatchApproval"));
-                                self.approval(json!({"type":"approval_request","requestId":key,"tool":if method.contains("ommand"){"Bash"}else{"Edit"},"input":p,"origin":"ppm"}),msg["_extension"].is_string());
+                                pending.insert(key.clone(),(f["id"].clone(),legacy));
+                                self.approval(json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":p,"origin":"ppm"}),msg["_extension"].is_string());
                             },_=>rpc.send(&json!({"id":f["id"],"error":{"code":-32601,"message":"Unsupported approval request"}})).await?
                         }
                         continue;
@@ -2431,7 +2636,12 @@ impl Turn {
 
                     match method{
                         "thread/tokenUsage/updated"=>{usage=super::codex_usage::turn(p,msg["model"].as_str().or(response["model"].as_str()).unwrap_or(""));}
-                        "item/started"|"item/completed"=>if let Some(ev)=super::codex_events::item_event(method,&p["item"]){self.emit(ev);},
+                        "item/started"|"item/completed"=>if let Some(mut ev)=super::codex_events::item_event(method,&p["item"]){
+                            if ev["type"]=="tool_result" && ev["toolUseId"].as_str().is_some_and(|uid| auto_approved_items.remove(uid)) {
+                                ev["autoApproved"] = json!("readonly");
+                            }
+                            self.emit(ev);
+                        },
                         "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
                         "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));self.record_provider_stop(err,Some("success")).await?;}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});

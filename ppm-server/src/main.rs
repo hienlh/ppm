@@ -139,6 +139,9 @@ fn main() -> storage::Result<()> {
     if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
         return memory::status::worker();
     }
+    if std::env::args().nth(1).as_deref() == Some("__judge_shell__") {
+        return assistant::shell_decision::run_judge_shell_cli().map_err(Into::into);
+    }
     run()
 }
 #[tokio::main]
