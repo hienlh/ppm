@@ -256,10 +256,12 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
         }
-        Some("tools/call") if matches!(p["name"].as_str(),Some("schedules_list"|"schedule_get"|"schedule_save"|"schedule_delete"|"schedule_run_now"))=>{
+        Some("tools/call") if matches!(p["name"].as_str(),Some("schedules_list"|"schedule_get"|"schedule_save"|"schedule_delete"|"schedule_run_now"|"schedule_propose_script"))=>{
             // Reads answer at once; every write is held open until the user answers its card (or Full mode answers it).
-            match super::schedule_tools::call(&s,&caller,p["name"].as_str().unwrap_or_default(),p["arguments"].clone()).await{
-                Ok(value)=>text_result(&bounded_json(value,Some("schedules")),false),
+            let name = p["name"].as_str().unwrap_or_default();
+            let list_key = match name { "schedules_list" => Some("schedules"), "schedule_get" => Some("runs"), _ => None };
+            match super::schedule_tools::call(&s,&caller,name,p["arguments"].clone(),clean_before_call).await{
+                Ok(value)=>text_result(&bounded_json(value,list_key),false),
                 Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
@@ -370,18 +372,27 @@ mod tests {
                 "Assistant MCP tool `{full}` advertised by /api/assistant-mcp tools/list is missing from tool_policy::OWN_MCP_TOOLS"
             );
         }
-        // Manager-only tools live in collab/tools.json but specs/mcp.rs hides them from Assistant
-        // sessions (`is_manager && !is_assistant`), matching TS `OWN_MCP_TOOLS`.
-        const MANAGER_ONLY_SESSIONS_TOOLS: &[&str] = &["report_to_assistant", "report_withdraw"];
+        // Manager-only and project-chat schedule tools live in collab/tools.json but specs/mcp.rs hides
+        // them from Assistant sessions, matching TS `OWN_MCP_TOOLS` (`session-collab-endpoint.ts`).
+        const NON_ASSISTANT_SESSIONS_TOOLS: &[&str] = &[
+            "report_to_assistant",
+            "report_withdraw",
+            "session_schedule_create",
+            "session_schedule_list",
+            "session_schedule_delete",
+            "session_schedule_set_enabled",
+            "session_schedule_propose_script",
+            "session_schedule_claim",
+        ];
         let sessions: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json"))
             .expect("collab/tools.json definitions");
         for tool in sessions {
             let name = tool["name"].as_str().expect("sessions tool name");
             let full = format!("mcp__ppm-sessions__{name}");
-            if MANAGER_ONLY_SESSIONS_TOOLS.contains(&name) {
+            if NON_ASSISTANT_SESSIONS_TOOLS.contains(&name) {
                 assert!(
                     !super::tool_policy::OWN_MCP_TOOLS.contains(full.as_str()),
-                    "Manager-only tool `{full}` must not be in tool_policy::OWN_MCP_TOOLS"
+                    "Non-assistant sessions tool `{full}` must not be in tool_policy::OWN_MCP_TOOLS"
                 );
             } else {
                 assert!(

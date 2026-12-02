@@ -1,0 +1,1349 @@
+//! `ppm-sessions` schedule tools: `session_schedule_create`, `session_schedule_list`,
+//! `session_schedule_delete`, `session_schedule_set_enabled`, `session_schedule_propose_script`,
+//! and `session_schedule_claim`
+//! (`collab-schedules.ts`, `collab-schedule-proposals.ts`, `collab-schedule-claim.ts`,
+//! `collab-schedule-created-notice.ts`, `collab-schedule-notice-limit.ts`,
+//! `shared/cron-in-words.ts`, pin `b22b8718`).
+use super::approvals::{self, Outcome};
+use crate::{
+    api::{self, Failure},
+    assistant::{
+        family::project_of_folder,
+        full_mode::TurnOrigin,
+        project_scope::Listed,
+        schedule_tools::unchanged_since,
+    },
+    mcp_http::text_result,
+    notifications::{self, DetailStyle, Options, Payload},
+    schedules::{self, proposals, session as sched_session, store, view},
+    Server,
+};
+use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+};
+
+pub(crate) const CREATE: &str = "session_schedule_create";
+pub(crate) const LIST: &str = "session_schedule_list";
+pub(crate) const DELETE: &str = "session_schedule_delete";
+pub(crate) const SET_ENABLED: &str = "session_schedule_set_enabled";
+pub(crate) const PROPOSE_SCRIPT: &str = "session_schedule_propose_script";
+pub(crate) const CLAIM: &str = "session_schedule_claim";
+
+pub(crate) const TOOLS: [&str; 6] = [CREATE, LIST, DELETE, SET_ENABLED, PROPOSE_SCRIPT, CLAIM];
+
+pub(crate) fn is_tool(name: &str) -> bool {
+    TOOLS.contains(&name)
+}
+
+pub(crate) fn any_enabled(ai: &Value) -> bool {
+    TOOLS.iter().any(|name| super::enabled(ai, name))
+}
+
+const PROMPT_SUMMARY_MAX: usize = 120;
+pub(crate) const AI_SCHEDULE_NOTICES_PER_HOUR: usize = 5;
+pub(crate) const AI_SCHEDULE_NOTICE_WINDOW_MS: i64 = 60 * 60_000;
+const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+
+// ---- 1-space pretty JSON + helpers ----
+
+fn pretty_1(value: &Value) -> String {
+    let mut buf = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    value
+        .serialize(&mut serde_json::Serializer::with_formatter(&mut buf, fmt))
+        .expect("JSON serializes");
+    String::from_utf8(buf).expect("JSON is UTF-8")
+}
+
+fn json_result(value: &Value, is_error: bool) -> Value {
+    text_result(&pretty_1(value), is_error)
+}
+
+fn fail(message: &str) -> Value {
+    text_result(message, true)
+}
+
+fn parse_id(raw: Option<&Value>) -> Option<i64> {
+    match raw {
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                (1..=MAX_SAFE_INT).contains(&i).then_some(i)
+            } else {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 1.0 && *f <= MAX_SAFE_INT as f64)
+                    .map(|f| f as i64)
+            }
+        }
+        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse::<i64>().ok().filter(|i| (1..=MAX_SAFE_INT).contains(i))
+        }
+        _ => None,
+    }
+}
+
+fn slice_utf16(s: &str, max_units: usize) -> String {
+    let mut units = 0usize;
+    let mut out = String::new();
+    for c in s.chars() {
+        let len = c.len_utf16();
+        if units + len > max_units {
+            break;
+        }
+        out.push(c);
+        units += len;
+    }
+    out
+}
+
+// ---- cron-in-words.ts ----
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn pad2(s: &str) -> String {
+    if s.len() < 2 {
+        format!("{:0>2}", s)
+    } else {
+        s.to_owned()
+    }
+}
+
+fn weekday_text(field: &str) -> Option<String> {
+    if field == "1-5" {
+        return Some("weekdays".into());
+    }
+    if field == "0,6" || field == "6,0" {
+        return Some("weekends".into());
+    }
+    let mut days = Vec::new();
+    for part in field.split(',') {
+        let bytes = part.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_digit() && bytes[1] == b'-' && bytes[2].is_ascii_digit() {
+            let from = (bytes[0] - b'0') as usize;
+            let to = (bytes[2] - b'0') as usize;
+            if from > to || to > 7 {
+                return None;
+            }
+            days.push(format!("{}–{}", WEEKDAYS[from % 7], WEEKDAYS[to % 7]));
+        } else if bytes.len() == 1 && bytes[0].is_ascii_digit() {
+            let d = (bytes[0] - b'0') as usize;
+            if d > 7 {
+                return None;
+            }
+            days.push(WEEKDAYS[d % 7].to_owned());
+        } else {
+            return None;
+        }
+    }
+    Some(days.join(", "))
+}
+
+/// Exact port of `src/shared/cron-in-words.ts::describeCron`.
+pub(crate) fn describe_cron(expr: &str) -> String {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return expr.to_owned();
+    }
+    let (min, hour, dom, mon, dow) = (fields[0], fields[1], fields[2], fields[3], fields[4]);
+    if hour == "*" && dom == "*" && mon == "*" && dow == "*" {
+        if min == "*" {
+            return "Every minute".into();
+        }
+        if let Some(step) = min.strip_prefix("*/").filter(|s| is_digits(s)) {
+            return format!("Every {step} minutes");
+        }
+        if is_digits(min) {
+            return format!("Hourly at :{}", pad2(min));
+        }
+        return expr.to_owned();
+    }
+    if !is_digits(min) || !is_digits(hour) {
+        return expr.to_owned();
+    }
+    let at = format!("{}:{}", pad2(hour), pad2(min));
+    if dom == "*" && mon == "*" {
+        if dow == "*" {
+            return format!("Daily at {at}");
+        }
+        if let Some(days) = weekday_text(dow) {
+            let mut chars = days.chars();
+            let cap = match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            };
+            return format!("{cap} at {at}");
+        }
+        return expr.to_owned();
+    }
+    if dow != "*" || !is_digits(dom) {
+        return expr.to_owned();
+    }
+    if mon == "*" {
+        return format!("Monthly on day {dom} at {at}");
+    }
+    if is_digits(mon) {
+        if let Ok(m) = mon.parse::<usize>() {
+            if (1..=12).contains(&m) {
+                return format!("{} {dom} at {at}", MONTHS[m - 1]);
+            }
+        }
+    }
+    expr.to_owned()
+}
+
+// ---- collab-schedule-created-notice.ts & collab-schedule-notice-limit.ts ----
+
+fn weekday_short(wd: jiff::civil::Weekday) -> &'static str {
+    match wd {
+        jiff::civil::Weekday::Sunday => "Sun",
+        jiff::civil::Weekday::Monday => "Mon",
+        jiff::civil::Weekday::Tuesday => "Tue",
+        jiff::civil::Weekday::Wednesday => "Wed",
+        jiff::civil::Weekday::Thursday => "Thu",
+        jiff::civil::Weekday::Friday => "Fri",
+        jiff::civil::Weekday::Saturday => "Sat",
+    }
+}
+
+/// `2026-11-17 Mon 09:00` in `zone`, matching `wallClock` in `collab-schedule-created-notice.ts`.
+pub(crate) fn wall_clock(iso: &str, zone: &str) -> String {
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return iso.to_owned();
+    };
+    let Ok(ts) = jiff::Timestamp::from_second(dt.timestamp()) else {
+        return iso.to_owned();
+    };
+    let tz = jiff::tz::TimeZone::get(zone).unwrap_or_else(|_| jiff::tz::TimeZone::system());
+    let z = ts.to_zoned(tz);
+    format!(
+        "{:04}-{:02}-{:02} {} {:02}:{:02}",
+        z.year(),
+        z.month(),
+        z.day(),
+        weekday_short(z.weekday()),
+        z.hour(),
+        z.minute(),
+    )
+}
+
+/// One-line prompt preview capped at 120 UTF-16 code units with an ellipsis.
+pub(crate) fn prompt_summary(prompt: &str) -> String {
+    let mut line = String::new();
+    let mut in_space = false;
+    for c in prompt.chars() {
+        if c.is_whitespace() {
+            if !in_space && !line.is_empty() {
+                line.push(' ');
+            }
+            in_space = true;
+        } else {
+            line.push(c);
+            in_space = false;
+        }
+    }
+    let line = line.trim_end();
+    if line.encode_utf16().count() <= PROMPT_SUMMARY_MAX {
+        line.to_owned()
+    } else {
+        format!("{}…", slice_utf16(line, PROMPT_SUMMARY_MAX - 1).trim_end())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NoticeTurn {
+    Notify,
+    Muted { resumes_at: i64 },
+    Drop,
+}
+
+#[derive(Default)]
+struct ChatNotices {
+    sent: Vec<i64>,
+    muted_at: Option<i64>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct NoticeLimit(Arc<Mutex<HashMap<String, ChatNotices>>>);
+
+impl NoticeLimit {
+    pub(crate) fn take(&self, chat_id: &str, now_ms: i64) -> NoticeTurn {
+        self.take_with(chat_id, now_ms, AI_SCHEDULE_NOTICES_PER_HOUR, AI_SCHEDULE_NOTICE_WINDOW_MS)
+    }
+
+    fn take_with(&self, chat_id: &str, now_ms: i64, max: usize, window_ms: i64) -> NoticeTurn {
+        let since = now_ms - window_ms;
+        let mut map = self.0.lock().unwrap();
+        map.retain(|id, c| {
+            c.sent.retain(|t| *t > since);
+            id == chat_id || !c.sent.is_empty() || c.muted_at.is_some_and(|m| m > since)
+        });
+        let chat = map.entry(chat_id.to_owned()).or_default();
+        if chat.muted_at.is_some_and(|m| m <= since) {
+            chat.muted_at = None;
+        }
+        if chat.sent.len() < max {
+            chat.sent.push(now_ms);
+            return NoticeTurn::Notify;
+        }
+        if chat.muted_at.is_some() {
+            return NoticeTurn::Drop;
+        }
+        chat.muted_at = Some(now_ms);
+        let resumes_at = chat.sent.first().copied().unwrap_or(now_ms) + window_ms;
+        NoticeTurn::Muted { resumes_at }
+    }
+}
+
+fn stored_chat_title(db: &Connection, session_id: &str) -> String {
+    if let Ok(ids) = view::chat_ids(db, session_id) {
+        for id in ids {
+            if let Ok(Some(title)) = db
+                .query_row("SELECT title FROM session_titles WHERE session_id=?", [&id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+            {
+                if !title.is_empty() {
+                    return title;
+                }
+            }
+        }
+    }
+    format!("Session {}", slice_utf16(session_id, 8))
+}
+
+fn notify_about_created(
+    s: &Server,
+    created: &Value,
+    chat: &sched_session::Target,
+    chat_title: &str,
+    local_zone: &str,
+) {
+    let turn = s.schedule_notice_limit.take(&chat.session_id, notifications::now_ms());
+    match turn {
+        NoticeTurn::Drop => {}
+        NoticeTurn::Muted { resumes_at } => {
+            let resumes_iso = chrono::DateTime::from_timestamp_millis(resumes_at)
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .unwrap_or_default();
+            let payload = Payload {
+                title: format!("AI keeps scheduling prompts in {chat_title}"),
+                body: format!(
+                    "It created more than {AI_SCHEDULE_NOTICES_PER_HOUR} schedules within an hour in {chat_title} ({}). PPM will not notify about more of them before {} ({local_zone}); open the chat to see its schedules.",
+                    chat.project_name,
+                    wall_clock(&resumes_iso, local_zone),
+                ),
+                project: chat.project_name.clone(),
+                session_id: chat.session_id.clone(),
+                provider_id: Some(chat.provider.clone()),
+                ..Default::default()
+            };
+            let opts = Options {
+                own_key: Some(format!("session-schedules-muted-{}", chat.session_id)),
+                ..Default::default()
+            };
+            let server = s.clone();
+            tokio::spawn(async move {
+                let _ = notifications::broadcast(&server, "schedule_created", payload, opts).await;
+            });
+        }
+        NoticeTurn::Notify => {
+            let id = created["id"].as_i64().unwrap_or(0);
+            let zone = created["timezone"].as_str().unwrap_or(local_zone);
+            let next = created["next_fire_at"].as_str().map(|iso| wall_clock(iso, zone));
+            let cron = created["cron_expr"].as_str().unwrap_or("");
+            let when = if created["recurring"].as_i64() == Some(1) {
+                format!(
+                    "{} ({zone}){}",
+                    describe_cron(cron),
+                    next.as_deref().map_or(String::new(), |n| format!(", next run {n}")),
+                )
+            } else if let Some(ref n) = next {
+                format!("Runs once, at {n} ({zone})")
+            } else {
+                format!("Runs once, at the next match of {cron} ({zone})")
+            };
+            let payload = Payload {
+                title: format!("AI scheduled a prompt: {}", created["name"].as_str().unwrap_or("")),
+                body: format!("In {chat_title} ({}). {when}.", chat.project_name),
+                detail: Some(prompt_summary(created["prompt"].as_str().unwrap_or(""))),
+                detail_style: Some(DetailStyle::Quote),
+                project: chat.project_name.clone(),
+                session_id: chat.session_id.clone(),
+                provider_id: Some(chat.provider.clone()),
+                ..Default::default()
+            };
+            let home = s.home.clone();
+            let db_id = s.db_id;
+            let opts = Options {
+                own_key: Some(format!("session-schedule-created-{id}")),
+                still_unseen: Some(Box::new(move || {
+                    crate::storage::open_known(&home, Some(db_id))
+                        .ok()
+                        .and_then(|db| store::get(&db, id).ok().flatten())
+                        .is_some()
+                })),
+                ..Default::default()
+            };
+            let server = s.clone();
+            tokio::spawn(async move {
+                let _ = notifications::broadcast(&server, "schedule_created", payload, opts).await;
+            });
+        }
+    }
+}
+
+// ---- descriptions & views ----
+
+fn describe_own(s: &Value, local_zone: &str, held: bool) -> Map<String, Value> {
+    let zone = s["timezone"].as_str().unwrap_or(local_zone);
+    let repeats = s["recurring"].as_i64() == Some(1);
+    let cron = s["cron_expr"].as_str().unwrap_or("");
+    let mut m = Map::new();
+    m.insert("id".into(), s["id"].clone());
+    m.insert("name".into(), s["name"].clone());
+    m.insert("prompt".into(), s["prompt"].clone());
+    m.insert("cron".into(), s["cron_expr"].clone());
+    m.insert("timeZone".into(), json!(zone));
+    if s.get("timezone").is_none_or(Value::is_null) {
+        m.insert("timeZoneIsMachineLocal".into(), json!(true));
+    }
+    m.insert("recurring".into(), json!(repeats));
+    m.insert(
+        "schedule".into(),
+        json!(if repeats {
+            format!("Every match of \"{cron}\" (minute hour day-of-month month day-of-week) in {zone}, until deleted.")
+        } else {
+            format!("Once, at the next match of \"{cron}\" in {zone}; then it deletes itself.")
+        }),
+    );
+    m.insert("enabled".into(), json!(s["enabled"].as_i64() == Some(1)));
+    let next_fire = s["next_fire_at"]
+        .as_str()
+        .map(|iso| json!({"at": iso, "local": wall_clock(iso, zone)}))
+        .unwrap_or(Value::Null);
+    m.insert("nextFire".into(), next_fire);
+    if let Some(pending) = s["pending_since"].as_str().filter(|p| !p.is_empty()) {
+        m.insert("waitingSince".into(), json!(pending));
+        m.insert(
+            "waiting".into(),
+            json!(if held {
+                "It came due and is held after Stop: the user stopped a turn in this chat, so it goes once this chat's next turn ends or its next fire comes due."
+            } else {
+                "It came due and is delivered once this chat is idle."
+            }),
+        );
+    }
+    if let Some(reason) = s["paused_reason"].as_str().filter(|p| !p.is_empty()) {
+        m.insert("pausedReason".into(), json!(reason));
+    }
+    if let Some(task_id) = s["task_id"].as_str().filter(|t| !t.is_empty()) {
+        m.insert("taskId".into(), json!(task_id));
+        m.insert(
+            "taskNote".into(),
+            json!("It belongs to that task and is deleted when the task is closed."),
+        );
+    }
+    m
+}
+
+fn describe_project_schedule(s: &Value, local_zone: &str) -> Value {
+    let zone = s["timezone"].as_str().unwrap_or(local_zone);
+    let enabled = s["enabled"].as_i64() == Some(1);
+    let mut m = Map::new();
+    m.insert("id".into(), s["id"].clone());
+    m.insert("name".into(), s["name"].clone());
+    m.insert("kind".into(), s["kind"].clone());
+    m.insert("mode".into(), s["mode"].clone());
+    if s["mode"] == "tick" {
+        m.insert("cron".into(), s["cron_expr"].clone());
+        m.insert("timeZone".into(), json!(zone));
+    }
+    m.insert("enabled".into(), json!(enabled));
+    let next_fire = if enabled {
+        s["next_fire_at"]
+            .as_str()
+            .map(|iso| json!({"at": iso, "local": wall_clock(iso, zone)}))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    m.insert("nextFire".into(), next_fire);
+    if let Some(desc) = s["description"].as_str().filter(|d| !d.is_empty()) {
+        m.insert("description".into(), json!(slice_utf16(desc, 300)));
+    }
+    let owner = s
+        .get("created_by_session_id")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
+    m.insert("owner".into(), owner);
+    Value::Object(m)
+}
+
+fn proposal_view(s: &Value) -> Value {
+    json!({
+        "id": s["id"],
+        "name": s["name"],
+        "kind": s["kind"],
+        "mode": s["mode"],
+        "cron": s["cron_expr"],
+        "timeZone": s["timezone"],
+        "folder": s["project_path"],
+        "enabled": s["enabled"].as_i64() == Some(1),
+        "nextFire": s["next_fire_at"],
+    })
+}
+
+fn not_allowed(reason: &str, message: &str, what: &str) -> Value {
+    json_result(
+        &json!({
+            "done": false,
+            "outcome": reason,
+            "note": format!("{message} {what}"),
+        }),
+        true,
+    )
+}
+
+fn session_refusal_text(e: sched_session::Error) -> String {
+    match e {
+        sched_session::Error::Edit(problems) => format!("Not saved: {}.", problems.join("; ")),
+        sched_session::Error::Refused { message, .. } => format!("Not saved: {message}"),
+    }
+}
+
+/// Resolves the token's chat plus its original `chat_sessions.id` (the key `s.chats` holds its handle under).
+fn resolve_chat(
+    db: &Connection,
+    token_session: &str,
+) -> Result<(sched_session::Target, String), String> {
+    let target = sched_session::resolve_target(db, token_session)?;
+    let orig = super::original(db, &target.project_name, token_session)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| target.session_id.clone());
+    Ok((target, orig))
+}
+
+fn session_schedules_of(db: &Connection, session_id: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut by_id: BTreeMap<i64, Value> = BTreeMap::new();
+    for id in view::chat_ids(db, session_id)? {
+        for row in store::query(
+            db,
+            "SELECT * FROM schedules WHERE kind='session' AND target_session_id=? ORDER BY id",
+            [&id],
+        )? {
+            by_id.insert(row["id"].as_i64().unwrap_or(0), row);
+        }
+    }
+    Ok(by_id.into_values().collect())
+}
+
+// ---- entry point ----
+
+pub(crate) async fn call(
+    s: Server,
+    token_session: String,
+    tool: &str,
+    raw_args: Value,
+) -> Result<Value, Failure> {
+    let args = raw_args.as_object().cloned().unwrap_or_default();
+    match tool {
+        PROPOSE_SCRIPT => propose_script(s, token_session, args).await,
+        SET_ENABLED => set_enabled(s, token_session, args).await,
+        CREATE => create(s, token_session, args).await,
+        LIST => list(s, token_session).await,
+        DELETE => delete(s, token_session, args).await,
+        CLAIM => claim(s, token_session, args).await,
+        other => Ok(fail(&format!("{other} is not served here."))),
+    }
+}
+
+async fn create(s: Server, token_session: String, args: Map<String, Value>) -> Result<Value, Failure> {
+    let local_zone = proposals::machine_zone();
+    let res = api::db(s.clone(), move |db| {
+        let (chat, _orig) = match resolve_chat(db, &token_session) {
+            Ok(c) => c,
+            Err(reason) => return Ok(Err(format!("This chat cannot have scheduled prompts: {reason}"))),
+        };
+        let mut body = Map::new();
+        body.insert("target_session_id".into(), json!(chat.session_id));
+        body.insert("created_by_session_id".into(), json!(chat.session_id));
+        if let Some(v) = args.get("cron") {
+            body.insert("cron_expr".into(), v.clone());
+        }
+        if let Some(v) = args.get("prompt") {
+            body.insert("prompt".into(), v.clone());
+        }
+        if let Some(v) = args.get("recurring") {
+            body.insert("recurring".into(), v.clone());
+        }
+        if let Some(v) = args.get("timezone") {
+            body.insert("timezone".into(), v.clone());
+        }
+        if let Some(v) = args.get("name") {
+            body.insert("name".into(), v.clone());
+        }
+        if let Some(v) = args.get("task") {
+            body.insert("task".into(), v.clone());
+        }
+        let id = match sched_session::create(db, &body) {
+            Ok(id) => id,
+            Err(e) => return Ok(Err(session_refusal_text(e))),
+        };
+        let created = store::get(db, id)?.unwrap();
+        let title = stored_chat_title(db, &chat.session_id);
+        Ok(Ok((created, chat, title)))
+    })
+    .await?;
+
+    let (created, chat, title) = match res {
+        Ok(v) => v,
+        Err(msg) => return Ok(fail(&msg)),
+    };
+    schedules::announce(&s);
+    s.schedules.rearm();
+    notify_about_created(&s, &created, &chat, &title, &local_zone);
+
+    let mut out = Map::new();
+    out.insert("created".into(), json!(true));
+    for (k, v) in describe_own(&created, &local_zone, false) {
+        out.insert(k, v);
+    }
+    out.insert(
+        "note".into(),
+        json!("PPM stores this schedule: it survives restarts of PPM and of this chat. At each fire the prompt arrives in this chat as a message, once the chat is idle. Delete it with session_schedule_delete and this id."),
+    );
+    Ok(json_result(&Value::Object(out), false))
+}
+
+async fn list(s: Server, token_session: String) -> Result<Value, Failure> {
+    let local_zone = proposals::machine_zone();
+    let held_set = s.schedules.live().held;
+    let res = api::db(s.clone(), move |db| {
+        let (chat, _orig) = match resolve_chat(db, &token_session) {
+            Ok(c) => c,
+            Err(reason) => return Ok(Err(format!("This chat cannot have scheduled prompts: {reason}"))),
+        };
+        let own = session_schedules_of(db, &chat.session_id)?;
+        let all = store::query(db, "SELECT * FROM schedules ORDER BY id", [])?;
+        let proj = [Listed {
+            name: chat.project_name.clone(),
+            path: chat.project_path.clone(),
+        }];
+        let project_schedules: Vec<Value> = all
+            .into_iter()
+            .filter(|row| {
+                row["kind"] != "session"
+                    && project_of_folder(row["project_path"].as_str().unwrap_or(""), &proj).is_some()
+            })
+            .map(|row| describe_project_schedule(&row, &local_zone))
+            .collect();
+        let schedules_list: Vec<Value> = own
+            .iter()
+            .map(|row| {
+                let held = row["target_session_id"]
+                    .as_str()
+                    .is_some_and(|t| held_set.contains(t));
+                Value::Object(describe_own(row, &local_zone, held))
+            })
+            .collect();
+        Ok(Ok(json!({
+            "schedules": schedules_list,
+            "count": own.len(),
+            "max": sched_session::MAX_PER_CHAT,
+            "projectSchedules": project_schedules,
+        })))
+    })
+    .await?;
+
+    Ok(match res {
+        Ok(v) => json_result(&v, false),
+        Err(msg) => fail(&msg),
+    })
+}
+
+async fn delete(s: Server, token_session: String, args: Map<String, Value>) -> Result<Value, Failure> {
+    let res = api::db(s.clone(), move |db| {
+        let (chat, _orig) = match resolve_chat(db, &token_session) {
+            Ok(c) => c,
+            Err(reason) => return Ok(Err(format!("This chat cannot have scheduled prompts: {reason}"))),
+        };
+        let Some(id) = parse_id(args.get("id")) else {
+            return Ok(Err("`id` must be a schedule id from session_schedule_list.".into()));
+        };
+        let schedule = store::get(db, id)?;
+        let aliases = view::chat_ids(db, &chat.session_id)?;
+        let own = schedule.as_ref().is_some_and(|row| {
+            row["kind"] == "session"
+                && row["target_session_id"]
+                    .as_str()
+                    .is_some_and(|t| aliases.iter().any(|a| a == t))
+        });
+        let Some(schedule) = schedule.filter(|_| own) else {
+            return Ok(Err(format!(
+                "This chat has no schedule with id {id}; see session_schedule_list."
+            )));
+        };
+        db.execute("DELETE FROM schedules WHERE id=?", [id])?;
+        Ok(Ok((id, schedule["name"].as_str().unwrap_or("").to_owned())))
+    })
+    .await?;
+
+    let (id, name) = match res {
+        Ok(v) => v,
+        Err(msg) => return Ok(fail(&msg)),
+    };
+    schedules::announce(&s);
+    s.schedules.rearm();
+    Ok(json_result(
+        &json!({
+            "deleted": true,
+            "id": id,
+            "name": name,
+            "note": "It will not fire again.",
+        }),
+        false,
+    ))
+}
+
+async fn claim(s: Server, token_session: String, args: Map<String, Value>) -> Result<Value, Failure> {
+    let res = api::db(s.clone(), move |db| {
+        let (chat, _orig) = match resolve_chat(db, &token_session) {
+            Ok(c) => c,
+            Err(reason) => return Ok(Err(format!("This chat cannot have scheduled prompts: {reason}"))),
+        };
+        let Some(id) = parse_id(args.get("id")) else {
+            return Ok(Err("`id` must be a schedule id from session_schedule_list.".into()));
+        };
+        let proj = [Listed {
+            name: chat.project_name.clone(),
+            path: chat.project_path.clone(),
+        }];
+        let Some(schedule) = store::get(db, id)?.filter(|row| {
+            row["kind"] != "session"
+                && project_of_folder(row["project_path"].as_str().unwrap_or(""), &proj).is_some()
+        }) else {
+            return Ok(Err(format!(
+                "This project has no script or prompt schedule with id {id}; see projectSchedules in session_schedule_list."
+            )));
+        };
+        let name = schedule["name"].as_str().unwrap_or("").to_owned();
+        if schedule["created_by_session_id"].as_str() == Some(chat.session_id.as_str()) {
+            return Ok(Ok((false, id, name, "This chat already owns it.")));
+        }
+        if let Some(other) = schedule["created_by_session_id"].as_str().filter(|o| !o.is_empty()) {
+            return Ok(Err(format!(
+                "Another chat ({other}) owns schedule {id}. Only the user can move it, in Settings → Schedules."
+            )));
+        }
+        let changed = db.execute(
+            "UPDATE schedules SET created_by_session_id=?1, updated_at=datetime('now') WHERE id=?2 AND kind IN ('script','prompt') AND created_by_session_id IS NULL",
+            rusqlite::params![&chat.session_id, id],
+        )?;
+        if changed == 0 {
+            if let Some(now) = store::get(db, id)? {
+                if let Some(other) = now["created_by_session_id"].as_str().filter(|o| !o.is_empty()) {
+                    return Ok(Err(format!(
+                        "Not claimed: Another chat ({other}) already owns this schedule. Only the user can move it, in Settings → Schedules."
+                    )));
+                }
+            }
+            return Ok(Err("Not claimed: Schedule not found".into()));
+        }
+        Ok(Ok((
+            true,
+            id,
+            name,
+            "This chat's footer chip lists it now. Nothing else about the schedule changed.",
+        )))
+    })
+    .await?;
+
+    let (changed, id, name, note) = match res {
+        Ok(v) => v,
+        Err(msg) => return Ok(fail(&msg)),
+    };
+    if changed {
+        schedules::announce(&s);
+    }
+    Ok(json_result(
+        &json!({
+            "claimed": true,
+            "id": id,
+            "name": name,
+            "note": note,
+        }),
+        false,
+    ))
+}
+
+async fn propose_script(
+    s: Server,
+    token_session: String,
+    args: Map<String, Value>,
+) -> Result<Value, Failure> {
+    let token_session_recheck = token_session.clone();
+    let setup = api::db(s.clone(), move |db| {
+        let (chat, orig) = match resolve_chat(db, &token_session) {
+            Ok(c) => c,
+            Err(reason) => return Ok(Err(format!("This chat cannot manage schedules: {reason}"))),
+        };
+        let provider_id = view::default_provider(db);
+        Ok(Ok((chat, orig, provider_id)))
+    })
+    .await?;
+
+    let (chat, orig_session, provider_id) = match setup {
+        Ok(v) => v,
+        Err(msg) => return Ok(fail(&msg)),
+    };
+
+    let roots = [chat.project_path.clone()];
+    let proposal = match proposals::parse_script_proposal(
+        &args,
+        proposals::ProposalProject {
+            name: chat.project_name.clone(),
+            path: chat.project_path.clone(),
+        },
+        &roots,
+        None,
+        &s.home,
+        &s.vault.scrubber,
+    ) {
+        Ok(p) => p,
+        Err(e) => return Ok(fail(&e)),
+    };
+
+    let chat_ids = proposals::named_chat_ids(&proposal.script, &proposal.inputs, &proposal.input_values);
+    let deps = proposals::live_card_deps_for(&s, chat_ids).await;
+    let summary = proposals::script_proposal_summary(&proposal, &provider_id, &deps);
+    let card = json!({
+        "kind": "schedule",
+        "action": "create_script",
+        "summary": summary,
+    });
+    match approvals::request(&s, &chat.project_name, &orig_session, card, false).await {
+        Outcome::Allowed(_) => {}
+        Outcome::Refused { reason, message } => {
+            return Ok(not_allowed(reason, &message, "No schedule was created."));
+        }
+    }
+
+    let (now_provider, live_roots) = api::db(s.clone(), move |db| {
+        let provider = view::default_provider(db);
+        let roots = resolve_chat(db, &token_session_recheck)
+            .map(|(c, _)| vec![c.project_path])
+            .unwrap_or_default();
+        Ok((provider, roots))
+    })
+    .await
+    .unwrap_or_else(|_| ("claude".into(), vec![]));
+    if let Some(stale) = proposals::proposal_stale_reason_in(&proposal, &provider_id, &now_provider, &live_roots) {
+        return Ok(json_result(
+            &json!({
+                "done": false,
+                "outcome": "stale",
+                "note": format!("{stale} Nothing was created; propose it again if it is still wanted."),
+            }),
+            true,
+        ));
+    }
+
+    let home = s.home.clone();
+    let created_by = chat.session_id.clone();
+    let saved = api::db(s.clone(), move |db| {
+        Ok(proposals::create_proposed_schedule(
+            db,
+            &home,
+            &proposal,
+            &provider_id,
+            Some(&created_by),
+        ))
+    })
+    .await?;
+
+    let saved = match saved {
+        Ok(row) => row,
+        Err(e) => return Ok(fail(&e)),
+    };
+    schedules::announce(&s);
+    s.schedules.rearm();
+    Ok(json_result(
+        &json!({
+            "created": true,
+            "schedule": proposal_view(&saved),
+            "note": "The user allowed it. It runs at its next fire; its log is in Settings → Schedules. Pause it with session_schedule_set_enabled, never by deleting and creating it again.",
+        }),
+        false,
+    ))
+}
+
+async fn set_enabled(
+    s: Server,
+    token_session: String,
+    args: Map<String, Value>,
+) -> Result<Value, Failure> {
+    let id = match parse_id(args.get("id")) {
+        Some(id) => id,
+        None => {
+            // Check chat target first, matching TS `scheduleProposalToolCall` order.
+            let check = api::db(s.clone(), move |db| Ok(resolve_chat(db, &token_session).err())).await?;
+            if let Some(reason) = check {
+                return Ok(fail(&format!("This chat cannot manage schedules: {reason}")));
+            }
+            return Ok(fail("`id` must be a schedule id from session_schedule_list."));
+        }
+    };
+    let setup = api::db(s.clone(), move |db| {
+        let (chat, orig) = match resolve_chat(db, &token_session) {
+            Ok(c) => c,
+            Err(reason) => return Ok(Err(format!("This chat cannot manage schedules: {reason}"))),
+        };
+        let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
+            return Ok(Err("`enabled` must be true (turn it on) or false (pause it).".into()));
+        };
+        let Some(seen) = store::get(db, id)? else {
+            return Ok(Err(format!(
+                "This chat has no schedule with id {id} it may change; see session_schedule_list."
+            )));
+        };
+        let own_reminder = if seen["kind"] == "session" {
+            let aliases = view::chat_ids(db, &chat.session_id)?;
+            if seen["target_session_id"]
+                .as_str()
+                .is_some_and(|t| aliases.iter().any(|a| a == t))
+            {
+                true
+            } else {
+                return Ok(Err(format!(
+                    "This chat has no schedule with id {id} it may change; see session_schedule_list."
+                )));
+            }
+        } else {
+            let proj = [Listed {
+                name: chat.project_name.clone(),
+                path: chat.project_path.clone(),
+            }];
+            if project_of_folder(seen["project_path"].as_str().unwrap_or(""), &proj).is_none() {
+                return Ok(Err(format!(
+                    "This chat has no schedule with id {id} it may change; see session_schedule_list."
+                )));
+            }
+            false
+        };
+        if (seen["enabled"].as_i64() == Some(1)) == enabled {
+            return Ok(Err(format!(
+                "Schedule {id} is already {}; nothing to do.",
+                if enabled { "on" } else { "paused" }
+            )));
+        }
+        Ok(Ok((chat, orig, enabled, seen, own_reminder)))
+    })
+    .await?;
+
+    let (chat, orig_session, enabled, seen, own_reminder) = match setup {
+        Ok(v) => v,
+        Err(msg) => return Ok(fail(&msg)),
+    };
+
+    let unattended = s.chats.any_turn_origin(&orig_session) == Some(TurnOrigin::Watch)
+        || s.chats.any_turn_origin(&chat.session_id) == Some(TurnOrigin::Watch);
+    let asked = !own_reminder && (enabled || unattended);
+    if asked {
+        let deps = proposals::live_card_deps_for(&s, vec![]).await;
+        let summary = proposals::schedule_toggle_summary(&seen, enabled, &chat.project_name, &deps);
+        let card = json!({
+            "kind": "schedule",
+            "action": if enabled { "enable" } else { "disable" },
+            "summary": summary,
+        });
+        match approvals::request(&s, &chat.project_name, &orig_session, card, false).await {
+            Outcome::Allowed(_) => {}
+            Outcome::Refused { reason, message } => {
+                return Ok(not_allowed(reason, &message, "The schedule was not changed."));
+            }
+        }
+        let now = api::db(s.clone(), move |db| Ok(store::get(db, id)?)).await?;
+        if now.as_ref().is_none_or(|cur| !unchanged_since(&seen, cur)) {
+            return Ok(json_result(
+                &json!({
+                    "done": false,
+                    "outcome": "stale",
+                    "note": format!("Schedule {id} changed (or went) while the card waited. Nothing was done; read it again with session_schedule_list."),
+                }),
+                true,
+            ));
+        }
+    }
+
+    let home = s.home.clone();
+    let saved = api::db(s.clone(), move |db| {
+        Ok(proposals::set_schedule_enabled(db, &home, &seen, enabled))
+    })
+    .await?;
+
+    let saved = match saved {
+        Ok(row) => row,
+        Err(e) => return Ok(fail(&e)),
+    };
+    schedules::announce(&s);
+    s.schedules.rearm();
+
+    let saved_id = saved["id"].as_i64().unwrap_or(id);
+    let saved_name = saved["name"].as_str().unwrap_or("");
+    let saved_kind = saved["kind"].as_str().unwrap_or("prompt");
+    let saved_mode = saved["mode"].as_str().unwrap_or("tick");
+    let what = format!(
+        "schedule #{saved_id} \"{saved_name}\" ({saved_kind}{}) in project \"{}\"",
+        if saved_mode == "always-on" { ", always on" } else { "" },
+        chat.project_name,
+    );
+    let resume = if own_reminder {
+        "until it is turned on again"
+    } else {
+        "until it is turned on again, which the user approves on a card"
+    };
+    let mut out = Map::new();
+    out.insert("updated".into(), json!(true));
+    out.insert(
+        if enabled { "turnedOn" } else { "paused" }.into(),
+        json!({
+            "id": saved_id,
+            "name": saved_name,
+            "kind": saved_kind,
+            "project": chat.project_name,
+        }),
+    );
+    out.insert("schedule".into(), proposal_view(&saved));
+    out.insert(
+        "note".into(),
+        json!(if enabled {
+            format!("Turned on {what}. It runs again from its next fire.")
+        } else {
+            format!(
+                "Paused {what}{}. Tell the user. It will not run {resume}.",
+                if asked { "" } else { " without asking: pausing needs no card" },
+            )
+        }),
+    );
+    Ok(json_result(&Value::Object(out), false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::telegram::deciding_input::deciding_input;
+
+    const SCRIPT: &str = "export default async function main(ctx) {\n  ctx.log('hi');\n}\n";
+
+    fn parse_text(v: &Value) -> Value {
+        serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn describe_cron_matches_ts_cron_in_words() {
+        assert_eq!(describe_cron("* * * * *"), "Every minute");
+        assert_eq!(describe_cron("*/15 * * * *"), "Every 15 minutes");
+        assert_eq!(describe_cron("5 * * * *"), "Hourly at :05");
+        assert_eq!(describe_cron("0 8 * * *"), "Daily at 08:00");
+        assert_eq!(describe_cron("30 9 * * 1-5"), "Weekdays at 09:30");
+        assert_eq!(describe_cron("0 10 * * 0,6"), "Weekends at 10:00");
+        assert_eq!(describe_cron("0 9 * * 1,3,5"), "Mon, Wed, Fri at 09:00");
+        assert_eq!(describe_cron("0 9 * * 1-3"), "Mon–Wed at 09:00");
+        assert_eq!(describe_cron("0 9 1 * *"), "Monthly on day 1 at 09:00");
+        assert_eq!(describe_cron("30 14 28 2 *"), "Feb 28 at 14:30");
+        assert_eq!(describe_cron("0 */5 * * * *"), "0 */5 * * * *");
+    }
+
+    #[test]
+    fn notice_limit_caps_per_hour_and_sends_single_muted_notice() {
+        let lim = NoticeLimit::default();
+        let t0 = 1_700_000_000_000i64;
+        for i in 0..AI_SCHEDULE_NOTICES_PER_HOUR {
+            assert_eq!(lim.take("c1", t0 + i as i64 * 1000), NoticeTurn::Notify);
+        }
+        assert_eq!(
+            lim.take("c1", t0 + 10_000),
+            NoticeTurn::Muted { resumes_at: t0 + AI_SCHEDULE_NOTICE_WINDOW_MS }
+        );
+        assert_eq!(lim.take("c1", t0 + 20_000), NoticeTurn::Drop);
+        // After window rolls past first notice, resumes notifying.
+        assert_eq!(lim.take("c1", t0 + AI_SCHEDULE_NOTICE_WINDOW_MS + 1), NoticeTurn::Notify);
+    }
+
+    #[tokio::test]
+    async fn session_schedule_create_list_delete_claim_and_toggle_work_with_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let path_a = proj_a.to_string_lossy().into_owned();
+        let path_b = proj_b.to_string_lossy().into_owned();
+
+        let s = crate::test_server(dir.path());
+        let chat_a = "11111111-1111-4111-8111-111111111111";
+        let chat_a2 = "22222222-2222-4222-8222-222222222222";
+        let chat_b = "33333333-3333-4333-8333-333333333333";
+
+        let (script_a_id, script_b_id) = api::db(s.clone(), {
+            let path_a = path_a.clone();
+            let path_b = path_b.clone();
+            move |db| {
+                db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj-a',?1,0)", [&path_a])?;
+                db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj-b',?1,1)", [&path_b])?;
+                for (cid, proj) in [(chat_a, "proj-a"), (chat_a2, "proj-a"), (chat_b, "proj-b")] {
+                    db.execute(
+                        "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,?2,'Chat','2026-12-03T00:00:00Z')",
+                        rusqlite::params![cid, proj],
+                    )?;
+                }
+                db.execute(
+                    "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind,mode,script,description)
+                     VALUES('Watch A','0 */5 * * * *','claude',?1,'','default',60000,1,'script','tick',?2,'Watches A')",
+                    rusqlite::params![&path_a, SCRIPT],
+                )?;
+                let id_a = db.last_insert_rowid();
+                db.execute(
+                    "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind,mode,script)
+                     VALUES('Watch B','0 */5 * * * *','claude',?1,'','default',60000,1,'script','tick',?2)",
+                    rusqlite::params![&path_b, SCRIPT],
+                )?;
+                let id_b = db.last_insert_rowid();
+                Ok((id_a, id_b))
+            }
+        })
+        .await
+        .unwrap();
+
+        // 1. Create own session schedule, list sees own + proj-a projectSchedules (never proj-b).
+        let created = call(
+            s.clone(),
+            chat_a.into(),
+            CREATE,
+            json!({"cron":"0 9 * * 1-5","prompt":"Check PRs","timezone":"UTC","name":"Morning check"}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(created["isError"], true, "{created}");
+        let created_json = parse_text(&created);
+        assert_eq!(created_json["created"], true);
+        let own_id = created_json["id"].as_i64().unwrap();
+
+        let listed = call(s.clone(), chat_a.into(), LIST, json!({})).await.unwrap();
+        let list_json = parse_text(&listed);
+        assert_eq!(list_json["count"], 1);
+        assert_eq!(list_json["schedules"][0]["id"], own_id);
+        let proj_scheds = list_json["projectSchedules"].as_array().unwrap();
+        assert_eq!(proj_scheds.len(), 1);
+        assert_eq!(proj_scheds[0]["id"], script_a_id);
+        assert_eq!(proj_scheds[0]["owner"], Value::Null);
+
+        // 2. Claim unowned proj-a script works; another chat cannot steal it; proj-b reads as missing.
+        let claimed = call(s.clone(), chat_a.into(), CLAIM, json!({"id": script_a_id})).await.unwrap();
+        assert_ne!(claimed["isError"], true);
+        assert_eq!(parse_text(&claimed)["claimed"], true);
+
+        let stolen = call(s.clone(), chat_a2.into(), CLAIM, json!({"id": script_a_id})).await.unwrap();
+        assert_eq!(stolen["isError"], true);
+        assert!(stolen["content"][0]["text"].as_str().unwrap().contains("Another chat"));
+
+        let cross_claim = call(s.clone(), chat_a.into(), CLAIM, json!({"id": script_b_id})).await.unwrap();
+        assert_eq!(cross_claim["isError"], true);
+        assert!(cross_claim["content"][0]["text"].as_str().unwrap().contains("This project has no script or prompt schedule"));
+
+        // 3. Pause proj-a script without a card; proj-b script out of reach; turning on asks a card!
+        let paused = call(
+            s.clone(),
+            chat_a.into(),
+            SET_ENABLED,
+            json!({"id": script_a_id, "enabled": false}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(paused["isError"], true, "{paused}");
+        let paused_json = parse_text(&paused);
+        assert_eq!(paused_json["updated"], true);
+        assert_eq!(paused_json["paused"]["id"], script_a_id);
+        assert!(paused_json["note"].as_str().unwrap().contains("without asking: pausing needs no card"));
+
+        let cross_pause = call(
+            s.clone(),
+            chat_a.into(),
+            SET_ENABLED,
+            json!({"id": script_b_id, "enabled": false}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cross_pause["isError"], true);
+        assert!(cross_pause["content"][0]["text"].as_str().unwrap().contains("no schedule with id"));
+
+        // Turning proj-a script back on needs a card -> no-chat when chat is not open in PPM.
+        let enable_no_chat = call(
+            s.clone(),
+            chat_a.into(),
+            SET_ENABLED,
+            json!({"id": script_a_id, "enabled": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(enable_no_chat["isError"], true);
+        assert_eq!(parse_text(&enable_no_chat)["outcome"], "no-chat");
+
+        // Own reminder toggles unasked both ways, and can be deleted only by its owning chat.
+        let own_off = call(s.clone(), chat_a.into(), SET_ENABLED, json!({"id": own_id, "enabled": false})).await.unwrap();
+        assert_ne!(own_off["isError"], true);
+        let own_on = call(s.clone(), chat_a.into(), SET_ENABLED, json!({"id": own_id, "enabled": true})).await.unwrap();
+        assert_ne!(own_on["isError"], true);
+
+        let other_del = call(s.clone(), chat_a2.into(), DELETE, json!({"id": own_id})).await.unwrap();
+        assert_eq!(other_del["isError"], true);
+        let own_del = call(s.clone(), chat_a.into(), DELETE, json!({"id": own_id})).await.unwrap();
+        assert_ne!(own_del["isError"], true);
+        assert_eq!(parse_text(&own_del)["deleted"], true);
+
+        // 4. Proposing a script outside project folder is refused before asking.
+        let outside_file = proj_b.join("bad.ppm-schedule.json");
+        std::fs::write(
+            &outside_file,
+            r#"{"kind":"script","name":"Bad","cron":"0 * * * *","script":"export default async function(){}"}"#,
+        )
+        .unwrap();
+        let outside = call(
+            s.clone(),
+            chat_a.into(),
+            PROPOSE_SCRIPT,
+            json!({"file": outside_file.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outside["isError"], true);
+        assert!(outside["content"][0]["text"].as_str().unwrap().contains("this chat's project folder"));
+
+        // 5. Proposing a valid script with a live chat card: Telegram Allow is blocked, Telegram Deny succeeds,
+        // and PPM browser WS Allow creates the schedule.
+        let _chat_handle = s.chats.insert_test_handle(&s, "proj-a", proj_a.clone(), chat_a, "thinking");
+        let s_clone = s.clone();
+        let handle = tokio::spawn(async move {
+            call(
+                s_clone,
+                chat_a.into(),
+                PROPOSE_SCRIPT,
+                json!({
+                    "name": "Proposed watch",
+                    "cron": "0 */5 * * * *",
+                    "script": SCRIPT,
+                }),
+            )
+            .await
+            .unwrap()
+        });
+        // Wait for the pending approval card to appear in collab_approvals (fail fast if handle exits).
+        let req_id = {
+            let mut found = None;
+            for _ in 0..200 {
+                if let Some(id) = s.collab_approvals.pending_id_for(chat_a) {
+                    found = Some(id);
+                    break;
+                }
+                if handle.is_finished() {
+                    panic!("propose_script returned before asking: {:?}", handle.await);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            found.expect("pending approval card did not appear")
+        };
+        let card_input = s.collab_approvals.pending_input(&req_id).unwrap();
+        assert_eq!(card_input["kind"], "schedule");
+        assert_eq!(card_input["action"], "create_script");
+        assert_eq!(card_input["summary"]["reviewInPpm"], proposals::SCRIPT_REVIEW_IN_PPM);
+        assert!(!deciding_input(&json!({"tool":"ppm:session_collab","input":card_input})).complete);
+        // Telegram Allow must fail and leave card waiting; Telegram Deny must succeed.
+        assert!(!s.collab_approvals.settle_from_server(&s, &[chat_a], &req_id, true, false, "telegram"));
+        assert!(s.collab_approvals.has(&req_id));
+        assert!(s.collab_approvals.settle_from_server(&s, &[chat_a], &req_id, false, false, "telegram"));
+        let denied = handle.await.unwrap();
+        assert_eq!(denied["isError"], true);
+        assert_eq!(parse_text(&denied)["outcome"], "denied");
+
+        // 6. Proposing from a project file and allowing in PPM creates the schedule owned by chat_a.
+        let tpl = proj_a.join("watch.ppm-schedule.json");
+        std::fs::write(
+            &tpl,
+            r#"{"ppmScheduleTemplate":1,"kind":"script","mode":"tick","name":"File watch","cron":"0 */5 * * * *","script":"export default async function main(ctx){ctx.log(1);}"}"#,
+        )
+        .unwrap();
+        let s_clone = s.clone();
+        let tpl_path = tpl.to_string_lossy().into_owned();
+        let handle = tokio::spawn(async move {
+            call(s_clone, chat_a.into(), PROPOSE_SCRIPT, json!({"file": tpl_path}))
+                .await
+                .unwrap()
+        });
+        let req_id = {
+            let mut found = None;
+            for _ in 0..200 {
+                if let Some(id) = s.collab_approvals.pending_id_for(chat_a) {
+                    found = Some(id);
+                    break;
+                }
+                if handle.is_finished() {
+                    panic!("propose_script(file) returned before asking: {:?}", handle.await);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            found.expect("pending approval card did not appear for file proposal")
+        };
+        assert!(s.collab_approvals.settle_test(&req_id, "allow_once"));
+        let created_script = handle.await.unwrap();
+        assert_ne!(created_script["isError"], true, "{created_script}");
+        let created_script_json = parse_text(&created_script);
+        assert_eq!(created_script_json["created"], true);
+        assert_eq!(created_script_json["schedule"]["name"], "File watch");
+        assert_eq!(created_script_json["schedule"]["enabled"], true);
+
+        // 7. Modifying the file while the card waits stops creation (`stale`).
+        let s_clone = s.clone();
+        let tpl_path = tpl.to_string_lossy().into_owned();
+        let handle = tokio::spawn(async move {
+            call(s_clone, chat_a.into(), PROPOSE_SCRIPT, json!({"file": tpl_path}))
+                .await
+                .unwrap()
+        });
+        let req_id = {
+            let mut found = None;
+            for _ in 0..200 {
+                if let Some(id) = s.collab_approvals.pending_id_for(chat_a) {
+                    found = Some(id);
+                    break;
+                }
+                if handle.is_finished() {
+                    panic!("propose_script(stale) returned before asking: {:?}", handle.await);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            found.expect("pending approval card did not appear for stale test")
+        };
+        std::fs::write(
+            &tpl,
+            r#"{"ppmScheduleTemplate":1,"kind":"script","mode":"tick","name":"File watch","cron":"0 */5 * * * *","script":"export default async function main(ctx){ctx.log(2);}"}"#,
+        )
+        .unwrap();
+        assert!(s.collab_approvals.settle_test(&req_id, "allow_once"));
+        let stale = handle.await.unwrap();
+        assert_eq!(stale["isError"], true);
+        assert_eq!(parse_text(&stale)["outcome"], "stale");
+    }
+}

@@ -3,12 +3,13 @@
 //! `docs/p8-schedules.md`).
 pub(crate) mod cron;
 mod backfill;
-mod definition;
+pub(crate) mod definition;
 mod dispatch;
-mod edit;
+pub(crate) mod edit;
 mod notify;
-mod owner;
+pub(crate) mod owner;
 mod problem;
+pub(crate) mod proposals;
 mod run;
 mod run_block;
 pub(crate) use run_block::neutralize_ppm_tags;
@@ -16,10 +17,10 @@ mod scheduler;
 mod script;
 mod script_routes;
 pub(crate) mod secrets;
-mod session;
-mod store;
+pub(crate) mod session;
+pub(crate) mod store;
 mod task_reminder;
-mod view;
+pub(crate) mod view;
 
 use crate::{api, Server};
 use axum::{
@@ -150,7 +151,7 @@ async fn read(State(s): State<Server>, Path(id): Path<String>) -> Reply {
 }
 
 /// `insertSchedule`: every column a new schedule has, answering its id.
-pub(super) fn insert(db: &rusqlite::Connection, new: &edit::NewSchedule, provider: &str, creator: Option<&str>) -> rusqlite::Result<i64> {
+pub(crate) fn insert(db: &rusqlite::Connection, new: &edit::NewSchedule, provider: &str, creator: Option<&str>) -> rusqlite::Result<i64> {
     db.execute(
         "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,max_turns,timeout_ms,enabled,next_fire_at,kind,mode,description,script,inputs_json,input_values_json,secrets_enc,timezone,created_by_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         rusqlite::params![new.name, new.cron_expr, provider, new.project_path, new.prompt, new.permission_mode.as_deref().unwrap_or("bypassPermissions"), new.max_turns, new.timeout_ms, new.enabled as i64, new.next_fire_at, new.kind, new.mode, new.description, new.script, new.inputs_json, new.input_values_json, new.secrets_enc, new.timezone, creator],

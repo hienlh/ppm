@@ -33,6 +33,18 @@ impl Approvals {
     pub(crate) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
     }
+    #[cfg(test)]
+    pub(crate) fn pending_id_for(&self, session: &str) -> Option<String> {
+        self.0.lock().unwrap().iter().find(|(_, p)| p.session == session).map(|(id, _)| id.clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn pending_input(&self, id: &str) -> Option<Value> {
+        self.0.lock().unwrap().get(id).map(|p| p.input.clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn settle_test(&self, id: &str, answer: &str) -> bool {
+        self.0.lock().unwrap().remove(id).is_some_and(|p| p.answer.send(answer.into()).is_ok())
+    }
     /// Settles a pending `ppm:session_collab` approval pressed on Telegram or an Assistant card
     /// (`chat-collab-approval-relay.ts`). Never allows AI (`"assistant"`) or WS to settle here,
     /// and never allows cards whose deciding input is incomplete (e.g., script schedules).
@@ -107,13 +119,25 @@ impl Drop for Card {
         );
     }
 }
-pub(crate) async fn ask(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Allowed(String),
+    Refused { reason: &'static str, message: String },
+}
+
+pub(crate) async fn request(
     s: &Server,
     project: &str,
     session: &str,
     input: Value,
     allow_session: bool,
-) -> Result<String, String> {
+) -> Outcome {
+    if s.chats.any_turn_origin(session) == Some(crate::assistant::full_mode::TurnOrigin::Watch) {
+        return Outcome::Refused {
+            reason: "unattended",
+            message: crate::assistant::full_mode::UNATTENDED_REFUSAL.into(),
+        };
+    }
     if s.collab_approvals
         .0
         .lock()
@@ -121,7 +145,10 @@ pub(crate) async fn ask(
         .values()
         .any(|p| p.session == session)
     {
-        return Err("Another request is already waiting for the user's answer in this chat; wait for it, then call again.".into());
+        return Outcome::Refused {
+            reason: "busy",
+            message: "Another request is already waiting for the user's answer in this chat; wait for it, then call again.".into(),
+        };
     }
     let project_path = if project == "__assistant__" {
         String::new()
@@ -144,7 +171,7 @@ pub(crate) async fn ask(
         let auto_id = format!("remembered-{}", uuid::Uuid::new_v4());
         s.chats
             .emit_auto_approved(project, session, &auto_id, "ppm:session_collab", &rule);
-        return Ok("allow_once".into());
+        return Outcome::Allowed("allow_once".into());
     }
     let remember = crate::chat::remembered_approvals::offer_for(
         s,
@@ -159,7 +186,10 @@ pub(crate) async fn ask(
     {
         let mut store = s.collab_approvals.0.lock().unwrap();
         if store.values().any(|p| p.session == session) {
-            return Err("Another request is already waiting for the user's answer in this chat; wait for it, then call again.".into());
+            return Outcome::Refused {
+                reason: "busy",
+                message: "Another request is already waiting for the user's answer in this chat; wait for it, then call again.".into(),
+            };
         }
         store.insert(
             id.clone(),
@@ -186,19 +216,47 @@ pub(crate) async fn ask(
         event["remember"] = rem;
     }
     if !s.chats.offer_card(project, session, event) {
-        return Err(
-            "This chat is not open in PPM, so the user cannot be asked. Nothing was done.".into(),
-        );
+        return Outcome::Refused {
+            reason: "no-chat",
+            message: "This chat is not open in PPM, so the user cannot be asked. Nothing was done.".into(),
+        };
     }
-    let answer = tokio::time::timeout(Duration::from_secs(3600), rx)
-        .await
-        .map_err(|_| "The request timed out before the user answered.")?
-        .map_err(|_| "The request was cancelled.")?;
+    let answer = match tokio::time::timeout(Duration::from_secs(3600), rx).await {
+        Err(_) => {
+            return Outcome::Refused {
+                reason: "timeout",
+                message: "The user did not answer within 60 minutes, so nothing was done.".into(),
+            }
+        }
+        Ok(Err(_)) => {
+            return Outcome::Refused {
+                reason: "cancelled",
+                message: "The call was cancelled before the user answered.".into(),
+            }
+        }
+        Ok(Ok(a)) => a,
+    };
     card.answer = Some(answer.clone());
     if answer == "deny" {
-        Err("The user said no, so nothing was done. Do not ask again in this turn.".into())
+        Outcome::Refused {
+            reason: "denied",
+            message: "The user said no, so nothing was done. Do not ask again in this turn.".into(),
+        }
     } else {
-        Ok(answer)
+        Outcome::Allowed(answer)
+    }
+}
+
+pub(crate) async fn ask(
+    s: &Server,
+    project: &str,
+    session: &str,
+    input: Value,
+    allow_session: bool,
+) -> Result<String, String> {
+    match request(s, project, session, input, allow_session).await {
+        Outcome::Allowed(answer) => Ok(answer),
+        Outcome::Refused { message, .. } => Err(message),
     }
 }
 pub(super) async fn answer(State(s): State<Server>, Path(id): Path<String>, body: Bytes) -> Reply {

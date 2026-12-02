@@ -143,7 +143,9 @@ impl Access {
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn sessions_config(&self) -> Value {
-        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session","create_session","report_to_assistant","report_withdraw","vault_list","vault_read","vault_propose","ppm_task_create"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
+        let tools: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json")).unwrap();
+        let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
+        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":names,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
@@ -242,6 +244,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
                 } else if name == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
                     task_create_off.is_none()
+                } else if crate::collab::schedules::is_tool(name) {
+                    !is_assistant && crate::collab::enabled(&ai, name)
                 } else if crate::vault::tools::is_vault_tool(name) {
                     crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
                 } else {
@@ -288,6 +292,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                                 &format!("Refused: this contains the value of the vault item \"{leaked}\". Vault values never go to another chat, a report or a schedule; refer to the item by name instead."),
                                 true,
                             ))
+                        } else if crate::collab::schedules::is_tool(tool) {
+                            crate::collab::schedules::call(s, session, tool, args).await
                         } else if tool == "report_to_assistant" {
                             crate::assistant::report_tools::call_report(s, session, args).await
                         } else if tool == "report_withdraw" {

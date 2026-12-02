@@ -2589,6 +2589,7 @@ impl Turn {
             let is_manager = crate::assistant::report_tools::is_reporting_manager(db, &id).unwrap_or(false);
             let sessions_on = is_manager
                 || crate::collab::any_enabled(&ai)
+                || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
                 || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound)
                 || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, ext_bound);
             let assistant_cfg = if project == "__assistant__" {
@@ -3787,6 +3788,7 @@ impl Turn {
                 extension,
                 // The session tools also carry the vault's and task-create's, as a Claude chat's do.
                 crate::collab::any_enabled(&ai)
+                    || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
                     || crate::vault::tools::any_enabled(&ai, project=="__assistant__", extension)
                     || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension),
                 crate::tab_tools::any_on(&ai),
@@ -4410,7 +4412,7 @@ impl Turn {
 
             let ppm_tools = !design && !extension && self.project != "__assistant__";
             let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
-            let sessions_on = ppm_tools && crate::collab::any_enabled(&ai);
+            let sessions_on = ppm_tools && (crate::collab::any_enabled(&ai) || crate::collab::schedules::any_enabled(&ai));
             let mut spec_access = if specs_on || sessions_on {
                 Some(crate::specs::mcp::Access::new_scoped(
                     &self.server,
