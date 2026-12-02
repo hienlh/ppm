@@ -1342,6 +1342,33 @@ fn session_ids_of(server: &Server, preview: &Mutex<Preview>, chat: &str) -> Vec<
 /// its flush is what can be pending after the frame is delivered (on Windows), and an actor dropped there would leave
 /// a card the provider was told to decline shown. On a failed write nothing is ended, as before; the actor gets the
 /// error back.
+/// The Codex supersede arm's forced declines, written one after another. Each runs its flush and its card's end in one
+/// task the actor cannot cancel, owned meanwhile by a `DeclineGuard`, so a delete leaves the card to the decline
+/// (`Cards::close`). A decline whose chat was closed before it began is not written: the close ended its card (Hold 14).
+async fn decline_superseded<Fut>(
+    declines: Vec<(String, Value)>,
+    send: impl Fn(&Value) -> Fut,
+    trace: &Arc<Mutex<crate::session_trace::Recorder>>,
+    card: &LiveCard,
+) -> io::Result<()>
+where
+    Fut: std::future::Future<Output = io::Result<()>> + Send + 'static,
+{
+    for (id, frame) in declines {
+        let Some(owner) = DeclineGuard::begin(&card.cards, &id) else {
+            continue;
+        };
+        let (trace, card) = (trace.clone(), card.clone());
+        let declined = write_then(send(&frame), move || {
+            let _owner = owner;
+            trace.lock().unwrap().approval(&id, false, None);
+            card.finish(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
+        });
+        declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")))?;
+    }
+    Ok(())
+}
+
 fn write_then<E: Send + 'static>(
     write: impl std::future::Future<Output = Result<(), E>> + Send + 'static,
     then: impl FnOnce() + Send + 'static,
@@ -5080,19 +5107,11 @@ impl Turn {
                             if supersede {
                                 self.cancel_ppm_approvals(PPM_APPROVAL_SUPERSEDED);
                                 self.release_held_cards();
-                                for (id, entry) in pending.drain() {
+                                let declines = pending.drain().map(|(id, entry)| {
                                     let decision = if entry.legacy { "denied" } else { "decline" };
-                                    let (trace, card) = (self.trace.clone(), self.live_card());
-                                    // The decline's flush and the card's end run in one task the actor cannot cancel; the
-                                    // guard owns the card meanwhile, so a delete leaves it to the decline (`Cards::close`).
-                                    let owner = DeclineGuard::begin(&self.cards, &id);
-                                    let declined = write_then(rpc.send_owned(&json!({"id":entry.rpc_id,"result":{"decision":decision}})), move || {
-                                        let _owner = owner;
-                                        trace.lock().unwrap().approval(&id, false, None);
-                                        card.finish(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
-                                    });
-                                    declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")))?;
-                                }
+                                    (id, json!({"id":entry.rpc_id,"result":{"decision":decision}}))
+                                }).collect::<Vec<_>>();
+                                decline_superseded(declines, |frame| rpc.send_owned(frame), &self.trace, &self.live_card()).await?;
                                 let mut state = self.state.lock().unwrap();
                                 self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
                             }
@@ -9349,7 +9368,7 @@ async fn deleting_a_chat_during_a_forced_decline_ends_its_card_once() {
             };
             let id = rid.clone();
             // The Codex supersede arm, from the decline on (the other card is the one the arm's clear_all would end).
-            let owner = DeclineGuard::begin(&cards, &id);
+            let owner = DeclineGuard::begin(&cards, &id).expect("the chat is open");
             let mut actor = Box::pin(async move {
                 let declined = write_then(writer.send_owned(&json!({"id":7,"result":{"decision":"decline"}})), move || {
                     let _owner = owner;
@@ -10557,4 +10576,120 @@ async fn unregistered_project_chat_ws_upgrades_idle_without_leaking_cross_projec
             .expect("internal open_session must reject unregistered project");
         assert_eq!(err.0, StatusCode::NOT_FOUND);
     }
+}
+
+/// Hold 14 (1): an owner giving its card back on a closed chat (a dispatch whose write failed, a decline whose write
+/// failed or whose task went away) ends it in the same critical section, state then cards. A cleanup taken in between
+/// (`clear_all`, as a turn end runs it) still sees the card owned and leaves it, so the card ends once, as the close
+/// ends cards. The give-back is started on another thread while the chat's state is held, and the cleanup is run there.
+#[cfg(test)]
+#[test]
+fn a_card_given_back_on_a_closed_chat_ends_before_any_cleanup_sees_it_unowned() {
+    use super::approval_queue::RESOLVED_LOG;
+    let log = |id: &str| RESOLVED_LOG.lock().unwrap().get(id).cloned().unwrap_or_default();
+    for dispatch in [true, false] {
+        let what = if dispatch { "dispatch" } else { "decline" };
+        let (sid, rid) = (format!("sess-h14g-{what}"), format!("req-h14g-{what}"));
+        let events = broadcast::channel(32).0;
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"waiting_approval","pendingApproval":null})));
+        cards.lock().unwrap().offer(
+            &mut state.lock().unwrap(),
+            &events,
+            json!({"type":"approval_request","requestId":rid,"tool":"Bash","input":{"command":"printf ok"}}),
+        );
+        let owner: Box<dyn Send> = if dispatch {
+            let ClaimOutcome::Claimed { token, .. } = cards.lock().unwrap().claim(&state.lock().unwrap(), &rid) else { panic!("not claimed") };
+            Box::new(DispatchGuard::begin(&cards, &rid, token).unwrap())
+        } else {
+            Box::new(DeclineGuard::begin(&cards, &rid).expect("the chat is open"))
+        };
+        {
+            let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
+            let mut st = state.lock().unwrap();
+            cards.lock().unwrap().close(&mut st, &events, closing);
+        }
+        assert_eq!(log(&rid), vec![], "{what}: the close leaves the owned card");
+        let mut st = state.lock().unwrap();
+        let giving_back = std::thread::spawn(move || drop(owner));
+        // The give-back now waits for the state this thread holds; whatever it did before that is done.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        cards.lock().unwrap().clear_all(&mut st, &events, "turn_ended", false);
+        assert_eq!(log(&rid), vec![], "{what}: the cleanup in the gap still sees the card owned");
+        drop(st);
+        giving_back.join().unwrap();
+        assert_eq!(log(&rid), vec![("cancelled", false)], "{what}: one terminal reason, the close's");
+        assert!(state.lock().unwrap()["pendingApproval"].is_null(), "{what}");
+    }
+}
+
+/// Hold 14 (2): with two superseded Codex cards, the decline loop writes the first; a delete while that flush is held
+/// closes the chat and ends the second card (`cancelled`). The second decline is then never written: the close won, so
+/// `DeclineGuard::begin` refuses it in the same critical section that would have taken it. The first card ends once,
+/// as its decline did.
+#[cfg(test)]
+#[tokio::test]
+async fn a_decline_whose_chat_was_closed_first_is_never_written() {
+    use super::approval_queue::RESOLVED_LOG;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let log = |id: &str| RESOLVED_LOG.lock().unwrap().get(id).cloned().unwrap_or_default();
+    let (sid, first, second) = ("sess-h14d".to_owned(), "req-h14d-1".to_owned(), "req-h14d-2".to_owned());
+    let events = broadcast::channel(32).0;
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
+    for request in [&first, &second] {
+        cards.lock().unwrap().offer(
+            &mut state.lock().unwrap(),
+            &events,
+            json!({"type":"approval_request","requestId":request,"tool":"Bash","input":{"command":"printf ok"}}),
+        );
+    }
+    let (delivered, flushing, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+    let writer = crate::provider_input::ProviderInput::new(GatedWriter {
+        delivered: delivered.clone(),
+        flushing: flushing.clone(),
+        gate: gate.clone(),
+        wait: None,
+        outcome: GatedOutcome::Flushed,
+    });
+    let card = LiveCard {
+        server: server.clone(),
+        project: "proj".into(),
+        chat: sid.clone(),
+        provider: Provider::Codex,
+        state: state.clone(),
+        cards: cards.clone(),
+        events: events.clone(),
+        preview: Default::default(),
+    };
+    let trace = Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+        (*server.home).clone(),
+        sid.clone(),
+        "codex",
+        server.vault.scrubber.clone(),
+        Box::new(Vec::new),
+    )));
+    let declines = vec![
+        (first.clone(), json!({"id":7,"result":{"decision":"decline"}})),
+        (second.clone(), json!({"id":8,"result":{"decision":"decline"}})),
+    ];
+    let looping = tokio::spawn(async move { decline_superseded(declines, |frame| writer.send_owned(frame), &trace, &card).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), flushing.notified()).await.expect("the first decline is flushing");
+    {
+        let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
+        let mut st = state.lock().unwrap();
+        cards.lock().unwrap().close(&mut st, &events, closing);
+    }
+    assert_eq!(log(&second), vec![("cancelled", false)], "the delete ends the card not yet declined");
+    assert_eq!(log(&first), vec![], "the declining card is left to its decline");
+    // Enough permits for a second flush too, so a second write would not hang the loop but show up.
+    gate.add_permits(2);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), looping).await.expect("the loop ends").unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    let sent = String::from_utf8(delivered.lock().unwrap().clone()).unwrap();
+    let frames: Vec<Value> = sent.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(frames, vec![json!({"id":7,"result":{"decision":"decline"}})], "only the first decline is written");
+    assert_eq!(log(&first), vec![("superseded_by_message", false)], "one terminal reason");
+    assert_eq!(log(&second), vec![("cancelled", false)], "one terminal reason");
 }

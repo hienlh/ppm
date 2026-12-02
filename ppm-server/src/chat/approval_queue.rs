@@ -121,27 +121,48 @@ pub(super) struct DeclineGuard {
 }
 
 impl DeclineGuard {
-    pub(super) fn begin(cards: &Arc<Mutex<Cards>>, id: &str) -> Self {
-        cards.lock().unwrap().declining.insert(id.to_owned());
-        Self { cards: cards.clone(), id: id.to_owned() }
+    /// `None` once the chat is closed: the close ended the card, so no decline is to be written for it. The check and
+    /// the ownership are one critical section, so a close either finds the card owned or the decline never begins.
+    pub(super) fn begin(cards: &Arc<Mutex<Cards>>, id: &str) -> Option<Self> {
+        let mut guard = cards.lock().unwrap();
+        if guard.closing.is_some() {
+            return None;
+        }
+        guard.declining.insert(id.to_owned());
+        Some(Self { cards: cards.clone(), id: id.to_owned() })
     }
 }
 
 impl Drop for DeclineGuard {
-    /// The cards lock is let go before the chat's state is taken (state, then cards).
     fn drop(&mut self) {
-        let closing = {
-            let mut cards = self.cards.lock().unwrap();
-            cards.declining.remove(&self.id);
-            cards.closing.clone()
-        };
-        if let Some(closing) = closing {
-            let mut state = closing.state.lock().unwrap();
-            let mut cards = self.cards.lock().unwrap();
-            if cards.has(&state, &self.id) {
-                cards.finish(&mut state, &closing.events, &self.id, Some(ResolvedCard::ended(false, closing.reason, true)));
+        let id = self.id.clone();
+        give_back(&self.cards, &id, |cards| {
+            cards.declining.remove(&id);
+            true
+        });
+    }
+}
+
+/// An owner's give-back (`release`, which answers whether the card is now unowned) and, on a closed chat, the end of
+/// the card it leaves, as one critical section taken state then cards: no cleanup can see the card unowned before the
+/// close's reason is published for it, so it ends once, as the close ends every card (Hold 14). On an open chat the
+/// give-back needs only the cards lock, and the check that the chat is open is under that same lock.
+fn give_back(cards: &Arc<Mutex<Cards>>, id: &str, mut release: impl FnMut(&mut Cards) -> bool) {
+    let closing = {
+        let mut guard = cards.lock().unwrap();
+        match guard.closing.clone() {
+            None => {
+                release(&mut guard);
+                return;
             }
+            Some(closing) => closing,
         }
+    };
+    // Still the owner here: whatever ends cards meanwhile leaves this one alone.
+    let mut state = closing.state.lock().unwrap();
+    let mut guard = cards.lock().unwrap();
+    if release(&mut guard) && guard.has(&state, id) {
+        guard.finish(&mut state, &closing.events, id, Some(ResolvedCard::ended(false, closing.reason, true)));
     }
 }
 
@@ -153,18 +174,11 @@ impl std::fmt::Debug for DispatchGuard {
 
 impl Drop for DispatchGuard {
     /// On a chat closed while this dispatch was in flight, a dispatch given back with no decision taken (the write
-    /// failed, or nothing was written) ends its card as the close ended every other one; the cards lock is let go
-    /// before the chat's state is taken (state, then cards).
+    /// failed, or nothing was written) ends its card as the close ended every other one, in the give-back's own
+    /// critical section (`give_back`).
     fn drop(&mut self) {
-        let closing = {
-            let mut cards = self.cards.lock().unwrap();
-            let released = cards.release_dispatch(&self.id, self.token);
-            if released && !cards.persists.contains_key(&self.id) { cards.closing.clone() } else { None }
-        };
-        if let Some(closing) = closing {
-            let mut state = closing.state.lock().unwrap();
-            self.cards.lock().unwrap().finish(&mut state, &closing.events, &self.id, Some(ResolvedCard::ended(false, closing.reason, true)));
-        }
+        let (id, token) = (self.id.clone(), self.token);
+        give_back(&self.cards, &id, |cards| cards.release_dispatch(&id, token) && !cards.persists.contains_key(&id));
     }
 }
 
