@@ -26,12 +26,28 @@ pub struct Failure {
 
 pub type Reply = Result<Value, Failure>;
 
+/// One file upload through `sendDocument`.
+#[derive(Clone, Debug)]
+pub struct DocumentUpload {
+    pub chat_id: String,
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    pub mime: String,
+    pub caption: Option<String>,
+    pub reply_to: Option<i64>,
+    pub silent: bool,
+}
+
 /// One Bot API call, answered with Telegram's JSON (`{ok,result}` or `{ok:false,error_code,...}`).
 pub trait Transport: Send + Sync {
     fn call(&self, method: &str, body: Value, timeout_s: u64) -> BoxFut<Result<Value, Failure>>;
     /// The bytes of a file `getFile` named a path for; refused over `max_bytes`.
     fn download(&self, _path: &str, _max_bytes: u64) -> BoxFut<Result<Vec<u8>, Failure>> {
         Box::pin(async { Err(Failure { error_code: None, description: "file downloads are not available".into(), retry_after: None, maybe_sent: false }) })
+    }
+    /// Uploads a file with `sendDocument`.
+    fn send_document(&self, _upload: DocumentUpload, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+        Box::pin(async { Err(Failure { error_code: None, description: "file uploads are not available".into(), retry_after: None, maybe_sent: false }) })
     }
 }
 
@@ -57,6 +73,68 @@ impl Transport for Curl {
     fn download(&self, path: &str, max_bytes: u64) -> BoxFut<Result<Vec<u8>, Failure>> {
         let (me, path) = (Curl { token: self.token.clone() }, path.to_owned());
         Box::pin(async move { me.fetch(&path, max_bytes).await })
+    }
+    fn send_document(&self, upload: DocumentUpload, timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+        let url = format!("{}/bot{}/sendDocument", base::api_base(), self.token);
+        let token = self.token.clone();
+        Box::pin(async move {
+            let reply_params = upload
+                .reply_to
+                .map(|id| json!({"message_id": id, "allow_sending_without_reply": true}).to_string());
+            let mut parts = vec![http::FormPart::Text {
+                name: "chat_id",
+                value: &upload.chat_id,
+            }];
+            if upload.silent {
+                parts.push(http::FormPart::Text {
+                    name: "disable_notification",
+                    value: "true",
+                });
+            }
+            if let Some(ref rp) = reply_params {
+                parts.push(http::FormPart::Text {
+                    name: "reply_parameters",
+                    value: rp,
+                });
+            }
+            if let Some(ref caption) = upload.caption {
+                parts.push(http::FormPart::Text {
+                    name: "caption",
+                    value: caption,
+                });
+                parts.push(http::FormPart::Text {
+                    name: "parse_mode",
+                    value: "HTML",
+                });
+            }
+            parts.push(http::FormPart::File {
+                name: "document",
+                filename: &upload.filename,
+                mime: &upload.mime,
+                bytes: &upload.bytes,
+            });
+            let reply = http::post_multipart(&url, &parts, timeout_s)
+                .await
+                .map_err(|e| {
+                    let said = base::scrub(&e, &token);
+                    Failure { error_code: None, maybe_sent: network_maybe_sent(&said), description: said, retry_after: None }
+                })?;
+            match serde_json::from_slice::<Value>(&reply.body) {
+                Ok(v) if v.is_object() => Ok(v),
+                _ if (200..300).contains(&reply.status) || reply.status == 504 => Err(Failure {
+                    error_code: None,
+                    description: format!("answer cut off (HTTP {})", reply.status),
+                    retry_after: None,
+                    maybe_sent: true,
+                }),
+                _ => Err(Failure {
+                    error_code: Some(reply.status as i64),
+                    description: format!("not a Bot API answer (HTTP {})", reply.status),
+                    retry_after: None,
+                    maybe_sent: false,
+                }),
+            }
+        })
     }
     fn call(&self, method: &str, body: Value, timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
         let url = format!("{}/bot{}/{}", base::api_base(), self.token, method);
@@ -320,6 +398,64 @@ impl Client {
         let list: Vec<Value> = commands.iter().map(|(c, d)| json!({"command":c,"description":d})).collect();
         self.call("setMyCommands", json!({"commands":list}), self.options.request_timeout_s).await
     }
+
+    pub async fn send_document(
+        &self,
+        chat_id: &str,
+        bytes: Vec<u8>,
+        filename: &str,
+        mime: &str,
+        caption: Option<&str>,
+        options: &SendOptions,
+    ) -> Reply {
+        const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+        const MAX_CAPTION: usize = 1024;
+        if bytes.is_empty() || bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(Failure {
+                error_code: Some(400),
+                description: "file must be 1 byte to 50 MB for sendDocument".into(),
+                retry_after: None,
+                maybe_sent: false,
+            });
+        }
+        let clean_caption = caption.and_then(|c| {
+            let scrubbed = match &self.scrubber {
+                Some(s) if s.any() => s.scrub_telegram_html(c),
+                _ => c.to_owned(),
+            };
+            super::markdown::split_telegram_html(&scrubbed, MAX_CAPTION)
+                .into_iter()
+                .next()
+                .filter(|s| !s.is_empty())
+        });
+        let timeout_s = (60 + (bytes.len() as u64).div_ceil(200 * 1024)).min(600);
+        let upload = DocumentUpload {
+            chat_id: chat_id.to_owned(),
+            bytes,
+            filename: filename.to_owned(),
+            mime: if mime.is_empty() { "application/octet-stream".into() } else { mime.to_owned() },
+            caption: clean_caption,
+            reply_to: options.reply_to,
+            silent: options.silent,
+        };
+        let once = |u: DocumentUpload| async move {
+            let v = self.transport.send_document(u, timeout_s).await?;
+            if v["ok"] == true { Ok(v["result"].clone()) } else { Err(failure(&v)) }
+        };
+        let mut res = once(upload.clone()).await;
+        if let Err(f) = &res {
+            if f.error_code == Some(429) && f.retry_after.is_some_and(|s| s <= self.options.max_retry_after_s) {
+                tokio::time::sleep((self.options.scale)(Duration::from_secs(f.retry_after.unwrap()))).await;
+                res = once(upload).await;
+            }
+        }
+        if let Err(f) = &res {
+            if let Some(code) = f.error_code {
+                eprintln!("[telegram] sendDocument failed: {code} {}", f.description);
+            }
+        }
+        res
+    }
 }
 
 #[cfg(test)]
@@ -354,6 +490,35 @@ pub mod fake {
         }
     }
     impl Transport for Fake {
+        fn send_document(&self, upload: DocumentUpload, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+            let mut body = json!({
+                "chat_id": upload.chat_id,
+                "filename": upload.filename,
+                "mime": upload.mime,
+                "bytes": upload.bytes.len(),
+            });
+            if let Some(c) = upload.caption {
+                body["caption"] = json!(c);
+                body["parse_mode"] = json!("HTML");
+            }
+            if let Some(id) = upload.reply_to {
+                body["reply_parameters"] = json!({"message_id": id, "allow_sending_without_reply": true});
+            }
+            if upload.silent {
+                body["disable_notification"] = json!(true);
+            }
+            self.calls.lock().unwrap().push(("sendDocument".to_owned(), body));
+            let scripted = {
+                let mut all = self.answers.lock().unwrap();
+                all.get_mut("sendDocument").filter(|v| !v.is_empty()).map(|v| v.remove(0))
+            };
+            let default = {
+                let mut id = self.next_id.lock().unwrap();
+                *id += 1;
+                json!({"ok":true,"result":{"message_id":*id}})
+            };
+            Box::pin(async move { scripted.unwrap_or(Ok(default)) })
+        }
         fn download(&self, path: &str, max_bytes: u64) -> BoxFut<Result<Vec<u8>, Failure>> {
             let found = self.files.lock().unwrap().values().find(|(p, _)| p == path).map(|(_, b)| b.clone());
             Box::pin(async move {

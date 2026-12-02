@@ -9,28 +9,40 @@
 //! Approve / Revert buttons of a rules change. `Live*` are the production pieces on the server's database.
 use super::{
     buttons::Codes,
-    card_format::{card_end_line, format_manager_card, CardView, Detail, Op},
+    card_followups::CARD_FOLLOWUP_LOUD_MS,
+    card_format::{card_end_line, format_file_size, format_manager_card, CardView, Detail, Op},
     card_replies::{Actions, CardPress},
+    client::{Client, SendOptions},
+    followup_format::{place_link, OPEN_IN_PPM},
     inbound::Action,
     ports::BoxFut,
-    send_queue::{edit_message_task, send_message_task, Message, SendQueue, SendTaskOptions},
+    send_queue::{
+        edit_message_task, outcome_of, send_message_task, Message, Outcome, SendQueue,
+        SendTaskOptions, Task, MAYBE_SENT_RESEND,
+    },
 };
 use crate::{
     api,
     assistant::{
         card_actions::{self, Actor, Fail, Sent},
+        card_followup_tracker::{is_answer_card, AnsweredReply, CardCandidate, Origin},
         card_live::Live,
         card_outbound::{Deps, Listener, Sink},
         card_store,
         digest::{Cancel, Clock},
         quiet_hours::{window_end, Quiet},
     },
+    card_files::stage::TELEGRAM_UPLOAD_MAX_BYTES,
     notifications::escape_html,
     Server,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 /// Copies of one card the store keeps, oldest dropped first; follow-up messages are kept apart (a handful).
 const MAX_REFS: usize = 20;
@@ -54,21 +66,127 @@ pub struct Relay {
     /// Whether the user is at PPM, so a card goes out without a sound.
     pub silent: Arc<dyn Fn() -> bool + Send + Sync>,
     pub store: Arc<dyn RelayStore>,
+    /// Server home dir for reading stored card files (`<home>/card-files/<id>.bin`).
+    pub home: Option<PathBuf>,
+    /// Link that opens this card's chat (or main Assistant session) in PPM.
+    pub chat_link: Option<Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>>,
+    /// Base URL for `/card-file/<id>` links (`http://localhost:<port>`).
+    pub file_link_base: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Replies currently being answered by a manager session (for threading a new card under the user's reply).
+    pub answering: Option<Arc<dyn Fn(Option<&str>) -> Vec<AnsweredReply> + Send + Sync>>,
+    /// Cards sent threaded under a user's Telegram reply (`"card\nchat"` -> asked).
+    pub threaded: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 fn group_of(card_id: &str, chat: &str) -> String {
     format!("mcard:{card_id}:{chat}")
 }
 
+/// Caption under a card file sent via `sendDocument` (TS `cardFileCaption`).
+pub fn card_file_caption(file: &Value, index: usize, total: usize, view_link: Option<&str>) -> String {
+    let number = if total > 1 {
+        format!("<b>{}/{total}.</b> ", index + 1)
+    } else {
+        String::new()
+    };
+    let size = format_file_size(file["size"].as_u64().unwrap_or(0));
+    let link = match view_link {
+        Some(url) => format!("\n<a href=\"{}\">▶ Open in PPM</a>", escape_html(url)),
+        None => String::new(),
+    };
+    format!(
+        "📎 {number}{} · {size}{link}",
+        escape_html(file["name"].as_str().unwrap_or(""))
+    )
+}
+
+/// Fallback message sent when a file is over Telegram's 50 MB Bot API limit (TS `tooLargeHtml`).
+pub fn too_large_html(file: &Value, why: &str, url: Option<&str>, view_link: Option<&str>) -> String {
+    let where_ = match (view_link, url) {
+        (Some(v), _) => format!("<a href=\"{}\">open it in PPM</a> (the original, nothing compressed)", escape_html(v)),
+        (None, Some(u)) => format!("<a href=\"{}\">open the card in PPM</a>", escape_html(u)),
+        (None, None) => "open the card in PPM (PPM Assistant → the card)".into(),
+    };
+    format!(
+        "⚠️ <b>{}</b> ({}) is too large to send here: {}. To watch or download it, {where_}.",
+        escape_html(file["name"].as_str().unwrap_or("")),
+        format_file_size(file["size"].as_u64().unwrap_or(0)),
+        escape_html(why)
+    )
+}
+
 impl Relay {
-    fn view<'a>(card: &'a Value) -> CardView<'a> {
-        CardView { card, ok_offered: card["okOffered"] == true, file_link_base: None }
+    pub fn threaded_in(&self, card_id: &str, chat_id: &str) -> bool {
+        let mut map = self.threaded.lock().unwrap();
+        let key = format!("{card_id}\n{chat_id}");
+        if let Some(asked) = map.get_mut(&key) {
+            *asked = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn base_for(&self, card: &Value) -> Option<String> {
+        let has_files = card["payload"]["files"]
+            .as_array()
+            .is_some_and(|f| !f.is_empty());
+        if !has_files {
+            return None;
+        }
+        self.file_link_base
+            .as_ref()
+            .and_then(|f| f())
+            .map(|b| b.trim_end_matches('/').to_owned())
+    }
+
+    fn view<'a>(card: &'a Value, file_link_base: Option<&'a str>) -> CardView<'a> {
+        CardView { card, ok_offered: card["okOffered"] == true, file_link_base }
+    }
+
+    fn superseded_thread(&self, card: &Value, chat: &str) -> Option<(i64, bool)> {
+        let arr = card["payload"]["supersedes"].as_array()?;
+        for old in arr {
+            let Some(old_id) = old["id"].as_str() else { continue };
+            if let Some((_, msg_id)) = self.store.refs(old_id).into_iter().find(|(c, _)| c == chat) {
+                return Some((msg_id, false));
+            }
+        }
+        None
+    }
+
+    fn reply_threads(&self, card: &Value) -> HashMap<String, (i64, bool)> {
+        let mut out = HashMap::new();
+        let kind = card["kind"].as_str().unwrap_or_default();
+        if kind == "approval" || kind == "question" || !is_answer_card(&CardCandidate::from_card(card)) {
+            return out;
+        }
+        let Some(ref ask) = self.answering else { return out };
+        let now = now_ms();
+        let created_at = card["createdAt"].as_i64().unwrap_or(now);
+        for a in ask(card["sessionId"].as_str()) {
+            let Origin::Telegram { chat_id, reply_to, message_id } = a.origin else { continue };
+            if out.contains_key(&chat_id) || created_at < a.replied_at {
+                continue;
+            }
+            if let Some(target) = message_id.or(reply_to) {
+                out.insert(chat_id, (target, now - a.replied_at <= CARD_FOLLOWUP_LOUD_MS));
+            }
+        }
+        out
     }
 
     /// A card's text and buttons for one chat, its codes minted in the card's group there. Approve and Revert have
     /// nothing to run in this build, so they are not shown.
-    fn message(&self, chat: &str, card: &Value, detail: Detail) -> (String, Vec<Value>) {
-        let formatted = format_manager_card(Self::view(card), detail);
+    fn message(
+        &self,
+        chat: &str,
+        card: &Value,
+        detail: Detail,
+        url: Option<&str>,
+        file_link_base: Option<&str>,
+    ) -> (String, Vec<Value>, Option<String>) {
+        let formatted = format_manager_card(Self::view(card, file_link_base), detail);
         let id = card["id"].as_str().unwrap_or_default();
         let group = group_of(id, chat);
         let mut choices = vec![];
@@ -93,31 +211,155 @@ impl Relay {
         if !others.is_empty() {
             rows.push(Value::Array(others));
         }
-        (formatted.html, rows)
+        let mut html = formatted.html;
+        let mut fallback_html = None;
+        if let Some(url) = url.filter(|u| !u.is_empty()) {
+            let link = place_link(url, OPEN_IN_PPM);
+            if let Some(inline) = link.inline {
+                html = format!("{html}\n\n{inline}");
+            } else if let Some((text, addr)) = link.button {
+                fallback_html = Some(format!("{html}\n\n{}: {}", escape_html(&text), escape_html(&addr)));
+                rows.push(json!([{"text": text, "url": addr}]));
+            }
+        }
+        (html, rows, fallback_html)
     }
 
-    fn send_one(&self, chat: &str, card: &Value) {
+    fn send_one(&self, chat: &str, card: &Value, reply_thread: Option<(i64, bool)>) {
         let id = card["id"].as_str().unwrap_or_default().to_owned();
         let kind = card["kind"].as_str().unwrap_or_default().to_owned();
         if kind == "approval" || kind == "question" {
             eprintln!("[telegram] card {id}: its request is relayed by the chat engine, not here");
             return;
         }
-        let (html, rows) = self.message(chat, card, (self.detail_of)(card));
+        let detail = (self.detail_of)(card);
+        let base = self.base_for(card);
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        let (html, rows, fallback_html) = self.message(chat, card, detail, url.as_deref(), base.as_deref());
+        let thread = reply_thread.or_else(|| self.superseded_thread(card, chat));
+        let loud_thread = thread.is_some_and(|(_, loud)| loud);
+        let card_msg_id: Arc<Mutex<Option<i64>>> = Arc::default();
         let (store, chat_s, silent) = (self.store.clone(), chat.to_owned(), self.silent.clone());
         let (codes, group, store_f, id_f) = (self.codes.clone(), group_of(&id, chat), self.store.clone(), id.clone());
         let mut opts = SendTaskOptions::new(&format!("{kind} card"));
         // An urgent card rings even while the user is at PPM: it is the one kind that asked to be heard.
-        opts.silent = Some(Arc::new(move || kind != "urgent" && silent()));
+        let kind_for_silent = kind.clone();
+        opts.silent = Some(Arc::new(move || kind_for_silent != "urgent" && !loud_thread && silent()));
         let id_sent = id.clone();
-        opts.on_sent = Some(Arc::new(move |message_id, _silent| store.add_ref(&id_sent, &chat_s, message_id)));
+        let msg_slot = card_msg_id.clone();
+        opts.on_sent = Some(Arc::new(move |message_id, _silent| {
+            *msg_slot.lock().unwrap() = Some(message_id);
+            store.add_ref(&id_sent, &chat_s, message_id);
+        }));
         // Refused (a 400 is never retried), past its deadline or its chat gone: on record, not assumed sent.
+        let threaded_drop = self.threaded.clone();
+        let chat_drop = chat.to_owned();
         opts.on_dropped = Some(Arc::new(move |why| {
             codes.drop_group(&group);
+            threaded_drop.lock().unwrap().remove(&format!("{id_f}\n{chat_drop}"));
             store_f.failed(&id_f, why);
         }));
-        let message = Message { html, markup: (!rows.is_empty()).then(|| json!({"inline_keyboard": rows})), fallback_html: None, reply_to: None };
+        let message = Message {
+            html,
+            markup: (!rows.is_empty()).then(|| json!({"inline_keyboard": rows})),
+            fallback_html,
+            reply_to: thread.map(|(m, _)| m),
+        };
         self.queue.enqueue(chat, send_message_task(&self.queue, chat, message, opts));
+
+        // Files follow the card silently, replying to its message, only at Full detail.
+        if detail == Detail::Full {
+            if let (Some(home), Some(files)) = (
+                self.home.as_ref(),
+                card["payload"]["files"].as_array().filter(|f| !f.is_empty()),
+            ) {
+                let total = files.len();
+                for (index, file) in files.iter().enumerate() {
+                    let file_id = file["id"].as_str().unwrap_or_default().to_owned();
+                    if !crate::card_files::valid_id(&file_id) {
+                        continue;
+                    }
+                    let path = home.join("card-files").join(format!("{file_id}.bin"));
+                    let file_val = file.clone();
+                    let chat_f = chat.to_owned();
+                    let view_link = base.as_ref().map(|b| format!("{b}/card-file/{file_id}"));
+                    let url_f = url.clone();
+                    let reply_slot = card_msg_id.clone();
+                    let label = format!("{kind} card file");
+                    let state = Arc::new(Mutex::new((0u32, false)));
+                    let task = Task {
+                        key: None,
+                        final_: true,
+                        label: label.clone(),
+                        run: Arc::new(move |client: Arc<Client>| {
+                            let (path, file_val, chat_f, view_link, url_f, reply_slot, state) = (
+                                path.clone(),
+                                file_val.clone(),
+                                chat_f.clone(),
+                                view_link.clone(),
+                                url_f.clone(),
+                                reply_slot.clone(),
+                                state.clone(),
+                            );
+                            Box::pin(async move {
+                                let attempts = {
+                                    let mut st = state.lock().unwrap();
+                                    st.0 += 1;
+                                    st.0
+                                };
+                                let reply_to = *reply_slot.lock().unwrap();
+                                let send_opts = SendOptions { reply_markup: None, reply_to, silent: true };
+                                let size = file_val["size"].as_u64().unwrap_or(0);
+                                if !path.is_file() {
+                                    return Outcome::Done;
+                                }
+                                let res = if size > TELEGRAM_UPLOAD_MAX_BYTES {
+                                    let why = if file_val["kind"] == "video" {
+                                        "it is over Telegram's 50 MB limit for bots, and ffmpeg is not installed on the PPM host to make it smaller"
+                                    } else {
+                                        "it is over Telegram's 50 MB limit for bots"
+                                    };
+                                    let html = too_large_html(&file_val, why, url_f.as_deref(), view_link.as_deref());
+                                    client.send_message(&chat_f, &html, &send_opts).await
+                                } else {
+                                    let Ok(bytes) = tokio::fs::read(&path).await else {
+                                        return Outcome::Failed("the file could not be read".into());
+                                    };
+                                    let caption = card_file_caption(&file_val, index, total, view_link.as_deref());
+                                    let filename = file_val["name"].as_str().unwrap_or("file");
+                                    let mime = file_val["mime"].as_str().unwrap_or("application/octet-stream");
+                                    client
+                                        .send_document(&chat_f, bytes, filename, mime, Some(&caption), &send_opts)
+                                        .await
+                                };
+                                match &res {
+                                    Ok(_) => Outcome::Done,
+                                    Err(f) if f.maybe_sent => {
+                                        let again = {
+                                            let mut st = state.lock().unwrap();
+                                            let was = st.1;
+                                            st.1 = true;
+                                            was
+                                        };
+                                        if again {
+                                            Outcome::Failed(format!(
+                                                "Telegram did not answer ({}); it may have arrived, so it is not sent again",
+                                                f.description
+                                            ))
+                                        } else {
+                                            Outcome::Retry { after: MAYBE_SENT_RESEND, why: f.description.clone() }
+                                        }
+                                    }
+                                    Err(f) => outcome_of(&Err(f.clone()), attempts),
+                                }
+                            })
+                        }),
+                        on_dropped: None,
+                    };
+                    self.queue.enqueue(chat, task);
+                }
+            }
+        }
     }
 }
 
@@ -128,6 +370,24 @@ impl Sink for Relay {
 
     fn send(&self, cards: &[Value], header: Option<&str>) {
         let chats = (self.recipients)();
+        if chats.is_empty() {
+            return;
+        }
+        let threads: Vec<HashMap<String, (i64, bool)>> = cards.iter().map(|c| self.reply_threads(c)).collect();
+        {
+            let mut map = self.threaded.lock().unwrap();
+            for (card, tmap) in cards.iter().zip(&threads) {
+                let cid = card["id"].as_str().unwrap_or_default();
+                for chat_id in tmap.keys() {
+                    if chats.contains(chat_id) {
+                        map.insert(format!("{cid}\n{chat_id}"), false);
+                    }
+                }
+            }
+            if map.len() > 500 {
+                map.clear();
+            }
+        }
         for chat in &chats {
             if let Some(header) = header {
                 let mut opts = SendTaskOptions::new("away header");
@@ -136,8 +396,8 @@ impl Sink for Relay {
                 let message = Message { html: format!("<b>{}</b>", escape_html(header)), markup: None, fallback_html: None, reply_to: None };
                 self.queue.enqueue(chat, send_message_task(&self.queue, chat, message, opts));
             }
-            for card in cards {
-                self.send_one(chat, card);
+            for (card, tmap) in cards.iter().zip(&threads) {
+                self.send_one(chat, card, tmap.get(chat).copied());
             }
         }
     }
@@ -149,7 +409,12 @@ impl Sink for Relay {
             return;
         }
         let id = card["id"].as_str().unwrap_or_default();
-        let html = format!("{}\n\n{}", format_manager_card(Self::view(card), (self.detail_of)(card)).html, card_end_line(card));
+        let base = self.base_for(card);
+        let html = format!(
+            "{}\n\n{}",
+            format_manager_card(Self::view(card, base.as_deref()), (self.detail_of)(card)).html,
+            card_end_line(card)
+        );
         let reachable = (self.recipients)();
         for (chat, message_id) in self.store.refs(id) {
             self.codes.drop_group(&group_of(id, &chat));
@@ -424,6 +689,11 @@ mod tests {
             detail_of: Arc::new(move |_| detail),
             silent: Arc::new(move || *s.lock().unwrap()),
             store: store.clone(),
+            home: None,
+            chat_link: None,
+            file_link_base: None,
+            answering: None,
+            threaded: Arc::default(),
         };
         Rig { relay, fake, store, codes, silent }
     }
@@ -512,5 +782,53 @@ mod tests {
         r.relay.send(&[decision("c6")], Some("x"));
         r.relay.queue.when_idle().await;
         assert!(r.fake.sent("sendMessage").is_empty());
+    }
+
+    #[tokio::test]
+    async fn card_files_follow_as_silent_documents_and_superseded_cards_thread_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join("card-files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let fid = "ab".repeat(16);
+        let big = "cd".repeat(16);
+        std::fs::write(files_dir.join(format!("{fid}.bin")), b"hello-attachment").unwrap();
+        std::fs::write(files_dir.join(format!("{big}.bin")), b"x").unwrap();
+
+        let mut r = rig(vec!["5"], Detail::Full);
+        r.relay.home = Some(dir.path().to_path_buf());
+        r.relay.file_link_base = Some(Arc::new(|| Some("http://localhost:8403".into())));
+        r.store.add_ref("old-card", "5", 42);
+
+        let mut card = decision("c7");
+        card["payload"] = json!({
+            "supersedes": [{"id": "old-card", "title": "Old"}],
+            "files": [
+                {"id": fid, "name": "notes.txt", "mime": "text/plain", "kind": "text", "size": 16, "sha256": "0".repeat(64)},
+                {"id": big, "name": "huge.zip", "mime": "application/zip", "kind": "other", "size": 60 * 1024 * 1024, "sha256": "1".repeat(64)}
+            ]
+        });
+        r.relay.send(&[card.clone()], None);
+        r.relay.queue.when_idle().await;
+
+        let msgs = r.fake.sent("sendMessage");
+        assert_eq!(msgs.len(), 2, "card + too-large notice");
+        assert_eq!(msgs[0]["reply_parameters"]["message_id"], 42, "replies under superseded card");
+        let docs = r.fake.sent("sendDocument");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["filename"], "notes.txt");
+        assert_eq!(docs[0]["disable_notification"], true);
+        assert!(docs[0]["reply_parameters"]["message_id"].as_i64().is_some());
+        assert!(docs[0]["caption"].as_str().unwrap().contains("notes.txt"));
+        assert!(docs[0]["caption"].as_str().unwrap().contains(&format!("/card-file/{fid}")));
+        assert!(msgs[1]["text"].as_str().unwrap().contains("huge.zip"));
+        assert!(msgs[1]["text"].as_str().unwrap().contains("too large to send here"));
+        assert_eq!(msgs[1]["disable_notification"], true);
+
+        // Title-only projects omit card file attachments.
+        let mut t = rig(vec!["5"], Detail::Title);
+        t.relay.home = Some(dir.path().to_path_buf());
+        t.relay.send(&[card], None);
+        t.relay.queue.when_idle().await;
+        assert!(t.fake.sent("sendDocument").is_empty());
     }
 }

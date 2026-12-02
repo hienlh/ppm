@@ -1,4 +1,5 @@
 mod smooth;
+pub(crate) mod stage;
 use crate::Server;
 use axum::{
     extract::{Path, Query, Request, State},
@@ -30,18 +31,18 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 #[derive(Deserialize, serde::Serialize)]
-struct Metadata {
-    id: String,
-    name: String,
-    mime: String,
-    kind: String,
-    size: u64,
-    sha256: String,
+pub(crate) struct Metadata {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) mime: String,
+    pub(crate) kind: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
     #[serde(rename = "createdAt", skip_serializing)]
-    created_at: String,
+    pub(crate) created_at: String,
 }
 
-fn regular(path: PathBuf) -> Option<File> {
+pub(crate) fn regular(path: PathBuf) -> Option<File> {
     let f = File::options()
         .read(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
@@ -50,7 +51,7 @@ fn regular(path: PathBuf) -> Option<File> {
     f.metadata().ok()?.is_file().then_some(f)
 }
 
-fn stored(dir: &std::path::Path, id: &str) -> Option<(Metadata, File)> {
+pub(crate) fn stored(dir: &std::path::Path, id: &str) -> Option<(Metadata, File)> {
     if !valid_id(id) {
         return None;
     }

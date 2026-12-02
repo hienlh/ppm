@@ -35,7 +35,30 @@ function peer() {
       const match = /^\/bot([^/]+)\/(\w+)$/.exec(url.pathname);
       if (!match || req.method !== "POST") return new Response("not found", { status: 404 });
       const [, , method] = match;
-      const body = await req.json();
+      const contentType = req.headers.get("content-type") ?? "";
+      let body: any;
+      if (contentType.includes("multipart/form-data")) {
+        const form = await req.formData();
+        body = {};
+        for (const [key, val] of form.entries()) {
+          if (typeof val === "string") {
+            if (key === "disable_notification") body[key] = val === "true";
+            else if (key === "reply_parameters") {
+              try { body[key] = JSON.parse(val); } catch { body[key] = val; }
+            } else body[key] = val;
+          } else {
+            const bytes = new Uint8Array(await val.arrayBuffer());
+            body[key] = {
+              filename: val.name,
+              mime: val.type,
+              size: bytes.byteLength,
+              text: bytes.byteLength <= 4096 ? new TextDecoder().decode(bytes) : "<binary>",
+            };
+          }
+        }
+      } else {
+        body = await req.json();
+      }
       if (method === "getUpdates") {
         const next = scripted[method]?.shift();
         seen.push({ method, offset: body.offset, timeout: body.timeout });
@@ -54,7 +77,7 @@ function peer() {
       const next = scripted[method]?.shift();
       if (next) return Response.json(next.body, { status: next.status });
       if (method === "getMe") return Response.json({ ok: true, result: { id: 1, is_bot: true, first_name: "Fixture", username: "fixture_bot" } });
-      if (method === "sendMessage") return Response.json({ ok: true, result: { message_id: nextMessage++ } });
+      if (method === "sendMessage" || method === "sendDocument") return Response.json({ ok: true, result: { message_id: nextMessage++ } });
       if (["answerCallbackQuery", "editMessageReplyMarkup", "editMessageText", "setMyCommands"].includes(method)) return Response.json({ ok: true, result: true });
       return Response.json({ ok: false, error_code: 404, description: "Not Found" }, { status: 404 });
     },

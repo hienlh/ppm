@@ -4,7 +4,7 @@
 // open a conversation needs a model, which has its own contracts.
 import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
-import {readFileSync} from "node:fs";
+import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 
 const peers=JSON.parse(readFileSync("/scratch/peers.json","utf8"));
 const good="123456789:"+"A".repeat(35);
@@ -15,6 +15,7 @@ const servers=[
 const norm=value=>JSON.parse(JSON.stringify(value)
   .replace(/"callback_data":"a:[A-Za-z0-9_-]+"/g,'"callback_data":"a:CODE"')
   .replace(/start=[A-Za-z0-9_-]{16,}/g,"start=TOKEN")
+  .replace(/http:\/\/localhost:\d+/g,"http://localhost:PORT")
   .replace(/"created_at":\d+/g,'"created_at":"T"'));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function waitFor(check,what,ms=15000){
@@ -23,7 +24,7 @@ async function waitFor(check,what,ms=15000){
   throw Error("timed out waiting for "+what);
 }
 
-async function scenario(label,port,token,peer){
+async function scenario(label,port,token,peer,home,file){
   const log=[];
   const base="http://127.0.0.1:"+port;
   const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
@@ -123,6 +124,107 @@ async function scenario(label,port,token,peer){
   await waitFor(async()=>(await call("GET","/api/assistant/telegram"))[1].data.error===null,"the conflict to clear",20000);
   rec("recovered",await call("GET","/api/assistant/telegram"));
 
+  // Transient 502 on getUpdates: Settings reports the error, then reconnects and handles the next update.
+  await script("getUpdates",[{status:502,body:{ok:false,error_code:502,description:"Bad Gateway"}}]);
+  await waitFor(async()=>(await call("GET","/api/assistant/telegram"))[1].data.error!==null,"the 502 error to show");
+  rec("transient 502 error",await call("GET","/api/assistant/telegram"));
+  await waitFor(async()=>(await call("GET","/api/assistant/telegram"))[1].data.error===null,"the 502 error to clear",20000);
+  rec("transient 502 recovered",await call("GET","/api/assistant/telegram"));
+  await push({chat:privateChat,from:owner,text:"/help"});
+  rec("after 502 /help",await next(1,"after 502 /help"));
+
+  // Silent delivery while at PPM, card attachments (sendDocument), urgent bypass, /status open cards,
+  // dismiss edit on Telegram, and title-only project detail.
+  const demoPath="/scratch/tg-demo-"+label;
+  const secretPath="/scratch/tg-secret-"+label;
+  mkdirSync(demoPath,{recursive:true});
+  mkdirSync(secretPath,{recursive:true});
+  assert.equal((await call("POST","/api/projects",{name:"demo",path:demoPath}))[0],201);
+  assert.equal((await call("POST","/api/projects",{name:"secretproj",path:secretPath}))[0],201);
+  const fid="a1".repeat(16);
+  mkdirSync(home+"/card-files",{recursive:true});
+  writeFileSync(home+"/card-files/"+fid+".bin","hello-card-file");
+  writeFileSync(home+"/card-files/"+fid+".json",JSON.stringify({id:fid,name:"report.txt",mime:"text/plain",kind:"text",size:15,sha256:"0".repeat(64),createdAt:"2026-12-01",projectPath:demoPath}));
+  const cardId=n=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+  const c1=cardId(101),c2=cardId(102),c3=cardId(103),c4=cardId(104);
+  const withdrawn=JSON.stringify({by:"manager",withdrawn:{reason:"recheck"},at:100});
+  const seed=new Database(home+"/"+file);
+  seed.query("INSERT INTO manager_project_settings(project_key,telegram_detail) VALUES(?,'full'),(?, 'title')").run(demoPath,secretPath);
+  const ins=seed.query("INSERT INTO assistant_cards(id,kind,project_key,title,body,status,payload_json,answer_json,created_at,updated_at) VALUES(?,?,?,?,?,'dismissed',?,?,?,?)");
+  ins.run(c1,"needs_decision",demoPath,"Review release notes","Please check the attached file.",JSON.stringify({projectName:"demo",files:[{id:fid,name:"report.txt",mime:"text/plain",kind:"text",size:15,sha256:"0".repeat(64)}]}),withdrawn,101,101);
+  ins.run(c2,"urgent",demoPath,"Production alert","Disk almost full.",JSON.stringify({projectName:"demo"}),withdrawn,102,102);
+  ins.run(c3,"needs_decision",demoPath,"Ship beta build?","All checks passed.",JSON.stringify({projectName:"demo"}),withdrawn,103,103);
+  ins.run(c4,"needs_decision",secretPath,"Private review","Secret body text.",JSON.stringify({projectName:"secretproj",files:[{id:fid,name:"report.txt",mime:"text/plain",kind:"text",size:15,sha256:"0".repeat(64)}]}),withdrawn,104,104);
+  seed.close();
+
+  // Confirm quiet_while_in_ppm is on, signal user presence in PPM, and restore c1 (ordinary + attachment) and c2 (urgent).
+  assert.equal((await call("GET","/api/settings/clawbot"))[1].data.quiet_while_in_ppm,true);
+  const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+  await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+  ws.send(JSON.stringify({type:"presence:input"}));
+  await sleep(100);
+
+  assert.equal((await call("POST","/api/assistant/cards/"+c1+"/restore"))[0],200);
+  const c1Calls=await next(2,"silent card + sendDocument attachment");
+  const c1Msg=c1Calls.find(c=>c[0]==="sendMessage");
+  const c1Doc=c1Calls.find(c=>c[0]==="sendDocument");
+  assert.ok(c1Msg && c1Doc,JSON.stringify(c1Calls));
+  assert.equal(c1Msg[1].disable_notification,true,"ordinary card silent while user is at PPM");
+  assert.equal(c1Doc[1].disable_notification,true,"attachment silent");
+  assert.equal(c1Doc[1].document.filename,"report.txt");
+  assert.equal(c1Doc[1].document.text,"hello-card-file");
+  assert.ok(c1Doc[1].reply_parameters?.message_id,"attachment replies to card message");
+  const c1OkCode=c1Msg[1].reply_markup.inline_keyboard[0][0].callback_data;
+  rec("silent card + attachment",c1Calls);
+
+  assert.equal((await call("POST","/api/assistant/cards/"+c2+"/restore"))[0],200);
+  const c2Calls=await next(1,"urgent card rings while user is at PPM");
+  assert.notEqual(c2Calls[0][1].disable_notification,true,"urgent rings even while user is at PPM");
+  rec("urgent card while at PPM",c2Calls);
+
+  await push({chat:privateChat,from:owner,text:"/status"});
+  rec("status with open cards",await next(1,"/status with open cards"));
+
+  // Dismissing a card updates its Telegram copy (removes keyboard and appends end line) and invalidates its buttons.
+  assert.equal((await call("POST","/api/assistant/cards/"+c2+"/dismiss"))[0],200);
+  rec("dismissed urgent edited on telegram",await next(1,"c2 dismissed edit"));
+  assert.equal((await call("POST","/api/assistant/cards/"+c1+"/dismiss"))[0],200);
+  rec("dismissed decision edited on telegram",await next(1,"c1 dismissed edit"));
+  await press({from:owner,data:c1OkCode,message:{message_id:700,chat:privateChat}});
+  rec("spent card button after dismiss",await next(1,"spent card button"));
+
+  // Turning quiet_while_in_ppm off makes ordinary cards ring even while user is at PPM.
+  assert.equal((await call("PUT","/api/settings/clawbot",{quiet_while_in_ppm:false}))[0],200);
+  ws.send(JSON.stringify({type:"presence:input"}));
+  await sleep(100);
+  assert.equal((await call("POST","/api/assistant/cards/"+c3+"/restore"))[0],200);
+  const c3Calls=await next(1,"ordinary card rings when quiet_while_in_ppm is off");
+  assert.notEqual(c3Calls[0][1].disable_notification,true,"rings when quiet_while_in_ppm is off");
+  rec("loud card when quiet off",c3Calls);
+  assert.equal((await call("POST","/api/assistant/cards/"+c3+"/dismiss"))[0],200);
+  await next(1,"c3 dismissed edit");
+
+  // Title-only project detail omits body, buttons, and sendDocument attachments.
+  assert.equal((await call("POST","/api/assistant/cards/"+c4+"/restore"))[0],200);
+  const c4Calls=await next(1,"title-only project card");
+  assert.equal(c4Calls[0][0],"sendMessage");
+  assert.ok(!c4Calls[0][1].text.includes("Secret body text"));
+  assert.equal(c4Calls[0][1].reply_markup,undefined);
+  await quiet();
+  rec("title-only project card",c4Calls);
+  assert.equal((await call("POST","/api/assistant/cards/"+c4+"/dismiss"))[0],200);
+  await next(1,"c4 dismissed edit");
+  ws.close();
+
+  // Duplicate update_id (both repeated inside one batch and repeated on the next poll) is handled once.
+  const dupUpdate={update_id:900,message:{message_id:990,date:Math.floor(Date.now()/1000),chat:privateChat,from:owner,text:"/help"}};
+  await script("getUpdates",[
+    {status:200,body:{ok:true,result:[dupUpdate,dupUpdate]}},
+    {status:200,body:{ok:true,result:[dupUpdate]}},
+  ]);
+  rec("duplicate update handled once",await next(1,"duplicate update reply"));
+  await quiet(600);
+
   // Switching off stops the reader.
   assert.equal((await call("PUT","/api/settings/clawbot",{enabled:false}))[0],200);
   await waitFor(async()=>(await call("GET","/api/assistant/telegram"))[1].data.running===false,"the bridge to stop");
@@ -135,7 +237,7 @@ for(const [label,port,home,file,query] of servers){
   const db=new Database(home+"/"+file,{readonly:true});
   const {token}=db.query(query).get();
   db.close();
-  logs.push(await scenario(label,port,token,peers[label]));
+  logs.push(await scenario(label,port,token,peers[label],home,file));
 }
 const [reference,rust]=logs;
 assert.equal(rust.length,reference.length);

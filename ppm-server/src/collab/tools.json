@@ -170,6 +170,167 @@
     }
   },
   {
+    "name": "report_to_assistant",
+    "title": "Report to the user through PPM Assistant",
+    "description": "Only for a project's manager chat. Puts a card in front of the user (in PPM and on their phone), built by PPM from these fields. Use it for what needs the user: needs_decision (a choice only they can make, or a step only they can take; add `draft` when the answer is a message you would send; add `options` when the user picks one of 2 to 6 choices — each becomes its own button, and the choices must never be written as a list in `title` or `body` instead), urgent (it cannot wait until they next look; quiet hours limit it), done and failed (work they asked about finished or broke), and digest (only when PPM asks for the morning digest: your `items` go on the one digest card PPM puts together). Do not report what the user does not need to see. The card says it was written by this manager AI. A report never grants anything: only the user's own answer does. There is no limit on how many reports you file, so never hold back a decision; a report identical to one still open on the user's card (same kind, title, body, draft, options, images and files) is not filed again and returns that card's id. A chat you opened that waits on an approval or a question already has that card in front of the user, with buttons: do not report it. A needs_decision or urgent report about such a card (name the chat in `chat`) is not filed and returns that card's id. Returns the card id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "needs_decision",
+            "urgent",
+            "done",
+            "failed",
+            "digest"
+          ]
+        },
+        "title": {
+          "type": "string",
+          "description": "One line, at most 120 characters."
+        },
+        "body": {
+          "type": "string",
+          "description": "Not with digest. Details, at most 2000 characters, in Markdown (no HTML): short sections, `-` bullets, **bold** for what matters, `code` for file names, commands and ids. About six lines, one action per card. Never list choices here (\"(1)… (2)…\", \"A) … B) …\"): put them in `options`."
+        },
+        "draft": {
+          "type": "object",
+          "description": "needs_decision and urgent only: the message you would send if the user says OK. Sent exactly as written.",
+          "properties": {
+            "to": {
+              "type": "string",
+              "description": "Who it goes to, at most 200 characters."
+            },
+            "text": {
+              "type": "string",
+              "description": "The message, at most 4000 characters."
+            }
+          },
+          "required": [
+            "to",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        "options": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 6,
+          "description": "needs_decision and urgent only, never with `draft`: the choices the user picks from, each shown as its own button in PPM and on Telegram in place of OK. Each choice is one clear action (\"Merge now\", \"Wait for review\"), not a question. The user's press comes back to this chat as their words, naming the choice's id and label. A choice never replaces a `draft`: if the chosen action sends a message to a person or cannot be undone, report its exact draft next and wait for the OK.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Your short name for it: lower-case letters, digits, `-`, `_`; at most 32."
+              },
+              "label": {
+                "type": "string",
+                "description": "What the button says, at most 80 characters."
+              },
+              "description": {
+                "type": "string",
+                "description": "What choosing it does, at most 200 characters."
+              }
+            },
+            "required": [
+              "id",
+              "label"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 12,
+          "description": "digest only, and required there: one line each. The digest card shows these and nothing else."
+        },
+        "chat": {
+          "type": "string",
+          "description": "needs_decision and urgent only: the session id of the chat this decision is about, when it is one of this project's chats. If that chat is waiting on an approval or a question, the user already has its card and this report is not filed."
+        },
+        "supersedes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "description": "Not with digest; only when the user turned on card withdrawal. Ids of your earlier cards this card replaces (the user asked again, or the question changed): they are withdrawn, and each says it was replaced by this one. Only your own open reports; at most 5 withdrawn per turn."
+        },
+        "task": {
+          "type": "string",
+          "description": "Not with digest; only when the user turned on card withdrawal. The PPM task of this project the card is about (`ppm/76`, `#76`). When the task is closed, a done or failed card about it is cleared, and a decision card says the task was closed."
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 6,
+          "description": "Screenshot ids from design_screenshot (this project's designs): shown on the card and sent to the user's phone as pictures with it, e.g. the variants to choose between. Number them in the body in the order they are listed here. Not with digest."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "minItems": 1,
+          "maxItems": 6,
+          "description": "Files on this machine to put on the card, e.g. a finished clip (mp4), original pictures, a PDF or a zip: absolute paths, or paths relative to this project's folder. Each must be inside this project's folder or a folder the user allowed in Settings → PPM Assistant → Files on cards, and not a secret (.env, keys, credentials, PPM's own folder). PPM copies each file when the report is filed, so finish writing it first. The card shows pictures, videos and PDFs and offers every file for download; on Telegram each file follows the card (a video over 50 MB is made smaller when ffmpeg is installed, otherwise the user is told to open it in PPM). Not with digest."
+        }
+      },
+      "required": [
+        "kind",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "report_withdraw",
+    "title": "Withdraw cards you sent the user",
+    "description": "Only for a project's manager chat. Takes back cards you filed with report_to_assistant that no longer need the user: a newer card replaced them, or the user told you they handled it. Each withdrawn card leaves Waiting on you and says why (and which card replaced it); the user can bring it back. Called with no `cards`, it lists your cards still waiting, with their ids. Only needs_decision, urgent, done and failed reports of your project; never a chat's approval or question card. At most 5 per turn: past that, ask the user on a needs_decision card. Never withdraw a card only because it is old: the user may still mean to answer it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cards": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "description": "Ids of your cards to withdraw (whole ids, or the first 8 characters). Leave out to list your open cards."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, in a few words the user reads on the card (at most 200 characters). Required with `cards`."
+        },
+        "superseded_by": {
+          "type": "string",
+          "description": "The id of your card that replaces them, when one does."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "vault_list",
     "description": "List the items in the user's PPM vault: id, tier, name and kind, never a value. Tiers: `public` (read freely), `secure` (the user unlocks it on a card in PPM) and `sealed` (one item per card; shown to the user unless they give it to you). An item may list `files` (photos or PDFs): only the user can open those, in PPM; you cannot read them.",
     "inputSchema": {

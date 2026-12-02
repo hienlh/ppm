@@ -142,6 +142,87 @@ pub async fn send_capped(
     })
 }
 
+pub enum FormPart<'a> {
+    Text {
+        name: &'a str,
+        value: &'a str,
+    },
+    File {
+        name: &'a str,
+        filename: &'a str,
+        mime: &'a str,
+        bytes: &'a [u8],
+    },
+}
+
+fn multipart_param(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").replace('"', "%22")
+}
+
+/// Sends a `multipart/form-data` POST through curl's private temporary file and stdin config (never argv).
+pub async fn post_multipart(
+    url: &str,
+    parts: &[FormPart<'_>],
+    timeout_seconds: u64,
+) -> Result<Reply, String> {
+    let boundary = format!("----ppm{}", uuid::Uuid::new_v4().simple());
+    let mut body = Vec::new();
+    for part in parts {
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\n");
+        match part {
+            FormPart::Text { name, value } => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                        multipart_param(name)
+                    )
+                    .as_bytes(),
+                );
+                body.extend_from_slice(value.as_bytes());
+                body.extend_from_slice(b"\r\n");
+            }
+            FormPart::File {
+                name,
+                filename,
+                mime,
+                bytes,
+            } => {
+                let mime = if mime.is_empty() || mime.contains(['\r', '\n', '\0']) {
+                    "application/octet-stream"
+                } else {
+                    mime
+                };
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {mime}\r\n\r\n",
+                        multipart_param(name),
+                        multipart_param(filename)
+                    )
+                    .as_bytes(),
+                );
+                body.extend_from_slice(bytes);
+                body.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    send_capped(
+        "POST",
+        url,
+        &[("Content-Type", &content_type)],
+        Some(Body::Bytes(&body)),
+        timeout_seconds,
+        true,
+        4 * 1024 * 1024,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

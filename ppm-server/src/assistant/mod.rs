@@ -65,6 +65,7 @@ pub(crate) mod forward_blocks;
 pub(crate) mod chat_control;
 mod card_images;
 pub(crate) mod card_store;
+pub(crate) mod report_tools;
 pub(crate) mod quiet_hours;
 pub(crate) mod sessions;
 pub(crate) mod managers;

@@ -1032,8 +1032,11 @@ impl Turn {
     }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
-        let origin=TurnOrigin::of_message(msg);
-        let canonical=self.server.chats.canonical_of(&self.id);
+        let origin = TurnOrigin::of_message(msg);
+        if origin == TurnOrigin::Ws {
+            self.server.presence.note_ppm_message();
+        }
+        let canonical = self.server.chats.canonical_of(&self.id);
         {
             // The device that typed the message is where the Assistant's screen tools and any chat's tab tools open things.
             self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
@@ -1243,13 +1246,14 @@ impl Turn {
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            let sessions_on=crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound);
+            let is_manager = crate::assistant::report_tools::is_reporting_manager(db, &id).unwrap_or(false);
+            let sessions_on = is_manager || crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound);
             let assistant_cfg = if project == "__assistant__" {
                 crate::assistant::settings::current(db)?
             } else {
                 Value::Null
             };
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on,crate::tab_tools::any_on(&ai),assistant_cfg))
+            Ok((ai["providers"]["claude"].clone(), ai["resume_recovery"] != false, design, binding, sessions_on, crate::tab_tools::any_on(&ai), assistant_cfg))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
