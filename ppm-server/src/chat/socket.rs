@@ -704,6 +704,9 @@ impl Chats {
             state: Arc::new(Mutex::new(json!({"sessionId": session_id, "phase": "thinking", "pendingApproval": null}))),
             deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             delete_scope: self.begin_scope(),
+            deleted_signal: tokio::sync::watch::channel(false).0,
+            acks: Default::default(),
+            ack_timeout: std::time::Duration::from_secs(10),
         };
         self.0.lock().unwrap().insert(format!("{project}/{session_id}"), handle);
     }
@@ -6439,7 +6442,8 @@ fn chats_lookups_let_go_of_the_map_before_they_take_a_chats_state() {
     let delete_scope=chats.begin_scope();
     let handle=Handle{server:std::sync::Weak::new(),project:"app".into(),project_path:PathBuf::from("/tmp/app"),provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview:Default::default(),commands,events:broadcast::channel(1).0,
         state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"running","pendingApproval":null}))),
-        deleted:Arc::new(std::sync::atomic::AtomicBool::new(false)),delete_scope};
+        deleted:Arc::new(std::sync::atomic::AtomicBool::new(false)),delete_scope,
+        deleted_signal:tokio::sync::watch::channel(false).0,acks:Default::default(),ack_timeout:std::time::Duration::from_secs(10)};
     chats.0.lock().unwrap().insert("app/start".into(),handle.clone());
     type Lookup=Box<dyn Fn(&Chats)+Send>;
     let lookups:Vec<(&str,Lookup)>=vec![
@@ -9097,6 +9101,9 @@ async fn submit_user_words_respects_supersede_when_approval_is_pending() {
         }))),
         deleted: Arc::default(),
         delete_scope: scope,
+        deleted_signal: tokio::sync::watch::channel(false).0,
+        acks: Default::default(),
+        ack_timeout: std::time::Duration::from_secs(10),
     };
     let chat = DeliveryChat(handle);
     // Without supersede, a message delivered while pendingApproval is active reports "queued".
