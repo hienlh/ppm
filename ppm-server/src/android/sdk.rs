@@ -255,19 +255,18 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-pub fn parse_positive_pid_str(raw: &str) -> Option<rustix::process::Pid> {
+pub fn parse_positive_pid_str(raw: &str) -> Option<crate::platform::ProcessId> {
     let trimmed = raw.trim_start();
     let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
     }
     let val: i64 = digits.parse().ok()?;
-    let pid_i32 = i32::try_from(val).ok().filter(|&p| p > 0)?;
-    rustix::process::Pid::from_raw(pid_i32)
+    crate::platform::ProcessId::from_i64(val)
 }
 
-pub fn pid_is_alive(pid: rustix::process::Pid) -> bool {
-    rustix::process::test_kill_process(pid).is_ok()
+pub fn pid_is_alive(pid: crate::platform::ProcessId) -> bool {
+    crate::platform::pid_is_alive(pid)
 }
 
 fn is_avd_locked(avd_dir: &Path) -> bool {

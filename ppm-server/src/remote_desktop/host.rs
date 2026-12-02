@@ -12,13 +12,17 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     env,
-    ffi::{CStr, CString},
     fs,
-    os::raw::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void},
+    os::raw::{c_uchar, c_uint},
     path::Path,
     process::Stdio,
     sync::Mutex,
     time::{Duration, Instant},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::{CStr, CString},
+    os::raw::{c_char, c_int, c_ulong, c_void},
 };
 use tokio::{io::AsyncWriteExt, process::Command};
 
@@ -90,8 +94,9 @@ fn runtime_dir_from(env_map: Option<&HashMap<String, String>>) -> String {
             return t.to_string();
         }
     }
-    let uid = rustix::process::getuid().as_raw();
-    format!("/run/user/{uid}")
+    crate::platform::current_uid()
+        .map(|uid| format!("/run/user/{uid}"))
+        .unwrap_or_default()
 }
 
 fn sockets_matching(dir: &str, prefix: &str, digits_only_after_prefix: bool) -> Vec<String> {
