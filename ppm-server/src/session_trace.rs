@@ -778,6 +778,7 @@ impl Writer {
         warn(&format!("the writer is behind: {total} row(s) dropped so far"));
     }
 
+    #[cfg(test)]
     fn backlog(&self) -> usize {
         self.backlog.load(std::sync::atomic::Ordering::SeqCst)
     }

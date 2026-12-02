@@ -88,9 +88,6 @@ pub fn name_error(name: &str) -> Option<String> {
 fn record(v: &Value) -> Option<&Map<String, Value>> {
     v.as_object()
 }
-fn absent(v: Option<&Value>) -> bool {
-    matches!(v, None | Some(Value::Null))
-}
 /// A JSON number that JavaScript would call a safe integer.
 fn safe_int(v: &Value) -> Option<i64> {
     let f = v.as_f64()?;

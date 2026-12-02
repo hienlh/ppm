@@ -405,7 +405,21 @@ impl Speech {
         let heard = heard.trim().to_owned();
         let raw = if !heard.is_empty() && looks_like_prompt_echo(&heard, &hint) { String::new() } else { heard };
         let silent = raw.is_empty();
-        Ok(ProcessResult { text: raw.clone(), raw, cleaned: false, cleanup_error: None, cleanup_skipped: !silent, transcribe_ms: ms, cleanup_ms: 0, fixes: vec![], learned: vec![] })
+        Ok(ProcessResult {
+            #[cfg(test)]
+            text: raw.clone(),
+            #[cfg(not(test))]
+            text: raw,
+            #[cfg(test)]
+            raw,
+            cleaned: false,
+            cleanup_error: None,
+            cleanup_skipped: !silent,
+            transcribe_ms: ms,
+            cleanup_ms: 0,
+            fixes: vec![],
+            learned: vec![],
+        })
     }
 }
 

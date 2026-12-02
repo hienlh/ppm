@@ -53,6 +53,7 @@ pub struct ProcessInput {
 
 #[derive(Clone)]
 pub struct ProcessResult {
+    #[cfg(test)]
     pub raw: String,
     pub text: String,
     pub cleaned: bool,
@@ -205,6 +206,7 @@ impl Pending {
     }
 
     /// Whether any voice message is still being read.
+    #[cfg(test)]
     pub fn reading(&self) -> bool {
         self.jobs.lock().unwrap().values().any(|j| j.st.lock().unwrap().state == State::Processing)
     }
@@ -326,6 +328,7 @@ impl Voice {
     }
 
     /// Whether a voice message is still being downloaded or read (not one waiting on the user).
+    #[cfg(test)]
     pub fn reading(&self) -> bool {
         self.pending.reading()
     }

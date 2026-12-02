@@ -156,6 +156,7 @@ impl SendQueue {
     }
 
     /// Resolves once no lane has work left (tests, and a clean stop).
+    #[cfg(test)]
     pub async fn when_idle(&self) {
         loop {
             let waiting = self.0.idle.notified();

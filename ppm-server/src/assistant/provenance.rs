@@ -54,12 +54,9 @@ impl StartedBy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum UntrustedReason {
-    Digest,
     Forwarded,
-    LateReply,
     News,
     Read,
-    Restart,
     Scheduled,
     Unknown,
 }
@@ -67,12 +64,9 @@ pub(crate) enum UntrustedReason {
 impl UntrustedReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Digest => "digest",
             Self::Forwarded => "forwarded",
-            Self::LateReply => "late_reply",
             Self::News => "news",
             Self::Read => "read",
-            Self::Restart => "restart",
             Self::Scheduled => "scheduled",
             Self::Unknown => "unknown",
         }
@@ -1000,8 +994,6 @@ mod tests {
             origin: "ws".into(),
             trace_origin: None,
             image_count: 0,
-            project_name: "__assistant__".into(),
-            provider_id: "claude".into(),
         })
         .unwrap();
         after_user_msg.wait().await;

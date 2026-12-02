@@ -448,6 +448,7 @@ impl Digest {
     }
 
     /// Waits for whatever the digest is doing.
+    #[cfg(test)]
     pub async fn settled(&self) {
         loop {
             let waiting = self.0.idle.notified();

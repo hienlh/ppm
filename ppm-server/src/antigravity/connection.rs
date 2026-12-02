@@ -21,7 +21,6 @@ const MAX_LS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct AntigravityPaths {
     pub home: PathBuf,
-    pub gemini_dir: PathBuf,
     pub brain_dirs: Vec<PathBuf>,
     pub ls_log_path: PathBuf,
 }
@@ -75,7 +74,6 @@ pub fn resolve_paths(custom_home: Option<&Path>, ppm_home: Option<&Path>) -> Ant
     AntigravityPaths {
         ls_log_path: home.join(".config").join("Antigravity").join("logs").join("language_server.log"),
         home,
-        gemini_dir,
         brain_dirs,
     }
 }

@@ -1239,6 +1239,7 @@ pub(super) struct Handle {
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
     deleted: Arc<std::sync::atomic::AtomicBool>,
+    #[allow(dead_code)] // RAII guard: pins the TurnDeleteGate epoch until this Handle drops.
     delete_scope: DeleteScope,
 }
 
@@ -2068,7 +2069,6 @@ impl Turn {
                 final_text:(!preview.final_text.is_empty()).then(||preview.final_text.clone()),error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
                 turn_still_running,
                 origin:preview.origin.map(|o|o.channel().into()),
-                project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
                 stop,
             });
         }
@@ -2107,7 +2107,6 @@ impl Turn {
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
                 session_id,text,origin:lifecycle_origin,trace_origin,
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
-                project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
         }
     }

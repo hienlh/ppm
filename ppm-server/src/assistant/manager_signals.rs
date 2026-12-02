@@ -633,7 +633,7 @@ mod tests {
             late_reply: Arc::new(|_| {}),
         });
         let bash = |id: &str| json!({"type": "approval_request", "requestId": id, "tool": "Bash", "input": {"command": "make"}});
-        signals.on_lifecycle(&Lifecycle::UserMessage { session_id: "chat".into(), text: "x".into(), origin: "schedule".into(), trace_origin: None, image_count: 0, project_name: "app".into(), provider_id: "claude".into() });
+        signals.on_lifecycle(&Lifecycle::UserMessage { session_id: "chat".into(), text: "x".into(), origin: "schedule".into(), trace_origin: None, image_count: 0 });
         signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "chat".into(), request_id: "r1".into(), card: bash("r1") });
         signals.on_lifecycle(&Lifecycle::ApprovalQueued { session_id: "chat".into(), card: bash("r2") });
         signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "mgr1".into(), request_id: "m1".into(), card: bash("m1") });

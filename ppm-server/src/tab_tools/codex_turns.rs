@@ -403,6 +403,7 @@ struct Info {
     end: Option<u64>,
     started_at: String,
     prompt: Option<String>,
+    #[cfg(test)]
     messages: usize,
     closed: bool,
     compacted: bool,
@@ -430,7 +431,20 @@ impl State {
                     previous.end = Some(start);
                 }
             }
-            self.info.insert(raw.to_owned(), Info { raw: raw.to_owned(), start, end: None, started_at: at.to_owned(), prompt: None, messages: 0, closed: false, compacted: false });
+            self.info.insert(
+                raw.to_owned(),
+                Info {
+                    raw: raw.to_owned(),
+                    start,
+                    end: None,
+                    started_at: at.to_owned(),
+                    prompt: None,
+                    #[cfg(test)]
+                    messages: 0,
+                    closed: false,
+                    compacted: false,
+                },
+            );
             self.entered.push(raw.to_owned());
             self.open_raw = Some(raw.to_owned());
         }
@@ -476,7 +490,10 @@ impl State {
         } else if let Some(text) = user_text(p) {
             let raw = self.tracker.user_message(line_no);
             let info = self.enter(&raw, start, at);
-            info.messages += 1;
+            #[cfg(test)]
+            {
+                info.messages += 1;
+            }
             let prompt = if info.prompt.is_none() { prompt_text_of(&text) } else { None };
             if let Some(prompt) = prompt {
                 info.prompt = Some(first_line(&prompt, 200));
@@ -486,7 +503,11 @@ impl State {
             }
         } else if is_answer(p) {
             let raw = self.tracker.item(line_no);
-            self.enter(&raw, start, at).messages += 1;
+            let _info = self.enter(&raw, start, at);
+            #[cfg(test)]
+            {
+                _info.messages += 1;
+            }
         }
     }
 }
@@ -566,10 +587,21 @@ fn into_view(state: State, indexed_to: u64, file: Stamp) -> View {
         let Some(info) = state.info.get(raw) else { continue };
         let range = (info.start, info.end);
         if let Some(prompt) = &info.prompt {
-            turns.push(ViewTurn { id: raw.clone(), anchor: raw.clone(), started_at: info.started_at.clone(), prompt: prompt.clone(), messages: info.messages, closed: info.closed, ranges: vec![range] });
+            turns.push(ViewTurn {
+                id: raw.clone(),
+                started_at: info.started_at.clone(),
+                prompt: prompt.clone(),
+                #[cfg(test)]
+                messages: info.messages,
+                closed: info.closed,
+                ranges: vec![range],
+            });
         } else if let Some(owner) = turns.last_mut() {
             owner.ranges.push(range);
-            owner.messages += info.messages;
+            #[cfg(test)]
+            {
+                owner.messages += info.messages;
+            }
             owner.closed = info.closed;
         }
     }

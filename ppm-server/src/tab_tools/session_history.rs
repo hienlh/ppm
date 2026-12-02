@@ -195,7 +195,6 @@ struct Summary {
     n: usize,
     started_at: String,
     prompt: String,
-    message_count: usize,
     running: bool,
 }
 
@@ -204,7 +203,7 @@ fn summaries(view: &View, running: bool) -> Vec<Summary> {
     view.turns
         .iter()
         .enumerate()
-        .map(|(i, t)| Summary { turn_id: t.id.clone(), n: i + 1, started_at: t.started_at.clone(), prompt: t.prompt.clone(), message_count: t.messages, running: i == last && running && !t.closed })
+        .map(|(i, t)| Summary { turn_id: t.id.clone(), n: i + 1, started_at: t.started_at.clone(), prompt: t.prompt.clone(), running: i == last && running && !t.closed })
         .collect()
 }
 
@@ -844,7 +843,7 @@ mod tests {
                 {"type":"tool_use","tool":"Bash","input":{"command":"ls"},"toolUseId":"t1"},
                 {"type":"tool_result","output":"x","isError":true,"toolUseId":"t1"}]}),
         ];
-        let turn = Summary { turn_id: "u:abc".into(), n: 2, started_at: "2026-12-01T10:00:00Z".into(), prompt: "p".into(), message_count: 2, running: true };
+        let turn = Summary { turn_id: "u:abc".into(), n: 2, started_at: "2026-12-01T10:00:00Z".into(), prompt: "p".into(), running: true };
         let session = Rendered { session_id: "sess", provider: "claude", project_name: "demo", reader_project: "demo" };
         assert_eq!(
             render_turn(&session, &turn, &messages),
@@ -854,7 +853,7 @@ mod tests {
 
     #[test]
     fn a_long_answer_is_cut_and_the_turns_after_it_are_named() {
-        let turn = |n: usize| Summary { turn_id: format!("turn-{n:08}"), n, started_at: "t".into(), prompt: String::new(), message_count: 1, running: false };
+        let turn = |n: usize| Summary { turn_id: format!("turn-{n:08}"), n, started_at: "t".into(), prompt: String::new(), running: false };
         let big = json!({"role":"user","content":"x".repeat(7_900)});
         let many: Vec<(Summary, Vec<Value>)> = (1..=9).map(|n| (turn(n), vec![big.clone()])).collect();
         let session = Rendered { session_id: "s", provider: "claude", project_name: "p", reader_project: "p" };

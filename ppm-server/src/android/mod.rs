@@ -1079,13 +1079,6 @@ pub async fn ws_upgrade(
                                 break;
                             }
                         }
-                        session::OutboundControl::Close(code, reason) => {
-                            let _ = socket.send(Message::Close(Some(CloseFrame {
-                                code,
-                                reason: reason.into(),
-                            }))).await;
-                            break;
-                        }
                     }
                 }
                 Some(bin) = frame_rx.recv() => {
