@@ -2452,7 +2452,14 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         _=>{}
                     }
-                    if h.is_deleted() || h.commands.send(v).await.is_err(){return}
+                    if h.is_deleted() {
+                        // The chat was deleted under this socket, its actor stopped: a message is told why, never run.
+                        if v["type"]=="message" {
+                            let _ = ws.send(Message::Text(json!({"type":"error","message":"Session was deleted"}).to_string().into())).await;
+                        }
+                        return;
+                    }
+                    if h.commands.send(v).await.is_err(){return}
                 },
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
