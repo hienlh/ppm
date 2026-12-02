@@ -239,6 +239,12 @@ for line in sys.stdin:
                 failure=[frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename==__file__][-1]
                 notice("item/agentMessage/delta",{"delta":f"assistant unattended failed at {failure.lineno}: {type(error).__name__}: {error}","itemId":"au","turnId":turn})
                 done()
+        elif "[PPM] News from manager chats" in scenario:
+            # A manager's answer nobody waited for, told to the Assistant in a turn PPM starts (late-reply news). In
+            # p6-controls only ppm-rs gets here: the reference's Claude manager turn never ends under this harness's
+            # fake API (it stays `thinking`), so it has no answer to report; p8-assistant-tools-manager-news pairs the news.
+            notice("item/agentMessage/delta",{"delta":"news noted","itemId":"an","turnId":turn})
+            done()
         elif scenario.endswith("assistant attended quiet fixture"):
             import urllib.request
             try:
