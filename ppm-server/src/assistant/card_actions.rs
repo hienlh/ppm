@@ -360,8 +360,19 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
             moved => Err(conflict(moved)),
         };
     }
+    if outcome == "busy" {
+        // Another caller's answer is currently queued or being written to the provider.
+        // Never mark the DB card stale/resolved: the in-flight winner may still fail.
+        let latest = cards.get(id).await;
+        return Err(Fail {
+            status: 409,
+            error: "approval_in_progress".into(),
+            card: latest,
+            question: None,
+        });
+    }
     if outcome == "failed" {
-        // Provider write failed or the session was deleted/closed before the actor could write:
+        // Provider write failed, timed out, or the session was deleted/closed before completion:
         // keep the DB card open and emit no card-change event.
         return Err(fail(502, "Could not deliver the answer to the chat; the card is still open."));
     }
@@ -1004,6 +1015,41 @@ mod tests {
     scenario!(card_actions_trace_answer, "answer-cards");
     scenario!(card_actions_trace_press, "press-cards");
     scenario!(card_actions_trace_reply, "reply-cards");
+
+    #[tokio::test]
+    async fn answer_card_distinguishes_busy_and_failed_from_definitive_stale() {
+        let rig = Rig::new();
+        let cid = "00000000-0000-4000-8000-000000007777";
+        rig.db.lock().unwrap().execute(
+            "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+             VALUES(?1, 'approval', '/p', 's1', 'Run', 'Body', 'open', ?2, 100, 100)",
+            rusqlite::params![
+                cid,
+                json!({"requestId":"r1","deciding":{"complete":true}}).to_string()
+            ],
+        ).unwrap();
+
+        // Busy (another answer is in flight): 409 approval_in_progress, DB card stays open.
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["busy".into()]);
+        let busy_err = answer_card(cid, &json!({"decision":"deny"}), &rig, &rig, &rig).await.unwrap_err();
+        assert_eq!(busy_err.status, 409);
+        assert_eq!(busy_err.error, "approval_in_progress");
+        assert_eq!(busy_err.card.as_ref().unwrap()["status"], "open");
+        assert_eq!(read(&rig.db.lock().unwrap(), cid).unwrap().unwrap()["status"], "open");
+
+        // Delivery failure: 502, DB card stays open.
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["failed".into()]);
+        let fail_err = answer_card(cid, &json!({"decision":"allow"}), &rig, &rig, &rig).await.unwrap_err();
+        assert_eq!(fail_err.status, 502);
+        assert_eq!(read(&rig.db.lock().unwrap(), cid).unwrap().unwrap()["status"], "open");
+
+        // Definitive stale: 200 stale:true, DB card moves to resolved "No longer waiting".
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["stale".into()]);
+        let stale_ok = answer_card(cid, &json!({"decision":"allow"}), &rig, &rig, &rig).await.unwrap();
+        assert!(stale_ok.stale);
+        assert_eq!(stale_ok.card["status"], "resolved");
+        assert_eq!(stale_ok.card["answer"]["note"], "No longer waiting");
+    }
     scenario!(card_actions_trace_dismiss_restore, "dismiss-restore");
 
     #[test]

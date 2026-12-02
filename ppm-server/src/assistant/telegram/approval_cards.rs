@@ -114,6 +114,7 @@ struct Shown {
 enum AnswerOutcome {
     Answered,
     Stale,
+    Busy,
     Failed,
 }
 
@@ -453,6 +454,7 @@ impl ApprovalCards {
         };
         match self.answer(&card, &answer, WaitEnded::Ended).await {
             AnswerOutcome::Stale => return "This card is no longer waiting.".into(),
+            AnswerOutcome::Busy => return "Already sending an answer for this request.".into(),
             AnswerOutcome::Failed => return "Could not deliver the answer to the chat. Please try again.".into(),
             AnswerOutcome::Answered => {}
         }
@@ -468,6 +470,7 @@ impl ApprovalCards {
     /// Answers the chat the card waits on, awaiting provider acknowledgement:
     /// - `Answered`: drops button codes and ends the armed prompt with `answered_why` (`ApprovalResolved` closes the card).
     /// - `Stale`: drops button codes and closes the card with "No longer waiting.".
+    /// - `Busy`: another caller's answer is already in flight; keeps button codes and the card open.
     /// - `Failed`: keeps button codes and the card open so the user is told delivery failed and can retry.
     async fn answer(&self, card: &Card, answer: &Value, answered_why: WaitEnded) -> AnswerOutcome {
         let (chat, request, session, group) = {
@@ -476,7 +479,7 @@ impl ApprovalCards {
                 return AnswerOutcome::Stale;
             }
             if s.answering {
-                return AnswerOutcome::Failed;
+                return AnswerOutcome::Busy;
             }
             s.answering = true;
             (s.chat_id.clone(), s.request_id.clone(), s.session_id.clone(), s.group.clone())
@@ -492,6 +495,10 @@ impl ApprovalCards {
                 self.0.armed.end_card(&key_of(&chat, &request), answered_why);
                 card.lock().unwrap().answering = false;
                 AnswerOutcome::Answered
+            }
+            Some("busy") => {
+                card.lock().unwrap().answering = false;
+                AnswerOutcome::Busy
             }
             Some("failed") => {
                 card.lock().unwrap().answering = false;
@@ -600,6 +607,7 @@ impl ApprovalCards {
         match self.answer(&card, &json!({"approved": true, "answersById": by_id}), why).await {
             AnswerOutcome::Answered => Some(typed::answer_sent_html(text)),
             AnswerOutcome::Stale => Some("This card is no longer waiting.".into()),
+            AnswerOutcome::Busy => Some("Already sending an answer for this request.".into()),
             AnswerOutcome::Failed => Some("Could not deliver the answer to the chat. Please try again.".into()),
         }
     }
@@ -1001,10 +1009,16 @@ mod tests {
         r.settle().await;
         assert!(r.fake.sent("editMessageText").is_empty(), "failed delivery must not close or edit the card");
         assert!(r.cards.is_showing("5", "r1"), "card must stay showing after delivery failure");
+        // Busy (another answer is in flight): also keeps card & buttons open without closing as stale.
+        *r.control.result.lock().unwrap() = Some("busy".into());
+        assert_eq!(r.press(&allow).await, "Already sending an answer for this request.");
+        r.settle().await;
+        assert!(r.fake.sent("editMessageText").is_empty(), "busy must not close or edit the card");
+        assert!(r.cards.is_showing("5", "r1"), "card must stay showing while busy");
         // Buttons stayed live: once delivery succeeds, retrying the same button answers the card.
         *r.control.result.lock().unwrap() = Some("answered".into());
         assert_eq!(r.press(&allow).await, "Allowed.");
-        assert_eq!(r.answered().len(), 2);
+        assert_eq!(r.answered().len(), 3);
 
         // Typed answer path also keeps the card and armed wait alive on delivery failure.
         let r2 = rig();

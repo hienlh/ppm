@@ -490,11 +490,19 @@ async function runScenario(label, port, home, file, tokenSql) {
         label + " missing approval_stale on WS after HTTP won race " + plan.id,
       );
     } else {
-      // WS claimed the card: HTTP MUST report 409 already_answered (or 200 stale:true) with card status "resolved",
-      // provider MUST have executed WS's decision, and WS got no approval_stale.
+      // WS claimed the card: HTTP MUST report 409 already_answered (resolved), 409 approval_in_progress (in-flight
+      // busy — never prematurely closing the open DB card), or 200 stale:true (resolved); provider MUST have executed
+      // WS's decision, WS got no approval_stale, and the DB card ended up resolved with WS's decision.
       const isConflict = httpRes[0] === 409 && httpRes[1].error === "already_answered" && httpRes[1].data?.card?.status === "resolved";
+      const isBusy = httpRes[0] === 409 && httpRes[1].error === "approval_in_progress" && httpRes[1].data?.card?.status === "open";
       const isStale = httpRes[0] === 200 && httpRes[1].data?.stale === true && httpRes[1].data?.card?.status === "resolved";
-      assert.ok(isConflict || isStale, label + " WS won race " + plan.id + " but HTTP returned unexpected: " + JSON.stringify(httpRes));
+      assert.ok(isConflict || isBusy || isStale, label + " WS won race " + plan.id + " but HTTP returned unexpected: " + JSON.stringify(httpRes));
+      if (isBusy) {
+        const afterCards = await api("GET", "assistant/cards?limit=100");
+        const finalCard = afterCards[1].data.cards.find((c) => c.id === cardId(plan.id));
+        assert.equal(finalCard?.status, "resolved", label + " WS won busy race " + plan.id + " but DB card did not resolve: " + JSON.stringify(finalCard));
+        assert.equal(finalCard?.answer?.approved, plan.wsApproved);
+      }
       assert.equal(
         providerRanAllow,
         plan.wsApproved,

@@ -296,6 +296,71 @@ pub async fn resolve_open_request_card(
     }
 }
 
+/// Persists an `open -> answered` transition for a mirrored HTTP `assistant_card` whose caller
+/// timed out or disconnected after the actor had already started writing to the provider.
+pub(crate) fn answer_open_request_card_in_db(
+    db: &mut Connection,
+    session_ids: &[&str],
+    request_id: &str,
+    approved: bool,
+    now: i64,
+) -> rusqlite::Result<Option<Moved>> {
+    if request_id.is_empty() || session_ids.is_empty() {
+        return Ok(None);
+    }
+    let aliases = expand_session_aliases(db, session_ids);
+    if aliases.is_empty() {
+        return Ok(None);
+    }
+    let placeholders = std::iter::repeat_n("?", aliases.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT id FROM assistant_cards \
+         WHERE status='open' AND session_id IN ({placeholders}) \
+           AND json_extract(payload_json, '$.requestId')=? \
+         ORDER BY created_at DESC LIMIT 1"
+    );
+    let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(aliases.len() + 1);
+    for a in &aliases {
+        bind.push(a);
+    }
+    bind.push(&request_id);
+    let found: Option<String> = db.query_row(&sql, bind.as_slice(), |r| r.get(0)).optional()?;
+    let Some(card_id) = found else {
+        return Ok(None);
+    };
+    let answer = json!({
+        "by": "user",
+        "channel": "ppm",
+        "at": now,
+        "approved": approved,
+    });
+    cas(db, &card_id, "open", "answered", Some(&answer), now).map(Some)
+}
+
+pub async fn answer_open_request_card(
+    s: &Server,
+    session_ids: &[String],
+    request_id: &str,
+    approved: bool,
+) {
+    if request_id.is_empty() || session_ids.is_empty() {
+        return;
+    }
+    let sids = session_ids.to_vec();
+    let req = request_id.to_owned();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let moved = crate::api::db(s.clone(), move |db| {
+        let refs: Vec<&str> = sids.iter().map(String::as_str).collect();
+        Ok(answer_open_request_card_in_db(db, &refs, &req, approved, now)?)
+    })
+    .await;
+    if let Ok(Some(Moved { ok: true, card: Some(card), waiting_moved })) = moved {
+        announce(s, &card, waiting_moved, "changed").await;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn memory_db() -> Connection {
     let db = Connection::open_in_memory().unwrap();

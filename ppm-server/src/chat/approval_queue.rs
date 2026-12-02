@@ -1,8 +1,33 @@
 //! Only the visible card goes in the reconnect snapshot. Provider requests take priority,
 //! while PPM requests can still be settled by their HTTP brokers while waiting.
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
+
+static NEXT_CLAIM_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimPhase {
+    /// Claimed by a caller (WS / HTTP / Telegram / extension timeout); queued for the actor and
+    /// not yet dispatched to the provider. May be atomically cancelled by its owner before dispatch.
+    Queued(u64),
+    /// Actor verified the claim token and is actively writing to the provider (or answering a held
+    /// card). Only the actor may move a request out of `Dispatching`.
+    Dispatching(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClaimOutcome {
+    /// Caller exclusively claimed the open provider card under `token`.
+    Claimed { card: Value, token: u64 },
+    /// Card is still pending in `Cards`, but another caller's claim (`Queued` or `Dispatching`) is
+    /// currently in flight. Callers must NOT treat this as definitive stale or close the DB card.
+    Busy,
+    /// Card is definitively absent (already finished/withdrawn/expired) or is a non-provider card
+    /// (`ppm:*` or `origin == "endpoint"`).
+    Missing,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct ResolvedCard {
@@ -26,8 +51,8 @@ impl ResolvedCard {
 pub(super) struct Cards {
     provider: VecDeque<Value>,
     ppm: VecDeque<Value>,
-    /// Provider approval requests already accepted by WS/`answer_approval`/extension timeout and queued for the actor loop.
-    claimed: HashSet<String>,
+    /// Exclusive claim state for each in-flight provider approval request.
+    claims: HashMap<String, ClaimPhase>,
 }
 
 fn is_ppm(card: &Value) -> bool {
@@ -92,26 +117,61 @@ impl Cards {
             .cloned()
     }
 
-    /// Claims one waiting provider card for a single server-side settlement so concurrent presses
-    /// (WS, Telegram, Assistant mirror, extension timeout) cannot double-settle or double-tally.
-    pub(super) fn claim(&mut self, state: &Value, id: &str) -> Option<Value> {
-        if self.claimed.contains(id) {
-            return None;
-        }
-        let card = self.find(state, id)?;
+    /// Atomically claims one waiting provider card (`Open -> Queued(token)`).
+    /// Distinguishes an in-flight claim (`Busy`, card still exists so callers must NOT mark the DB
+    /// card stale) from a definitively absent or non-provider card (`Missing`).
+    pub(super) fn claim(&mut self, state: &Value, id: &str) -> ClaimOutcome {
+        let Some(card) = self.find(state, id) else {
+            return ClaimOutcome::Missing;
+        };
         if is_ppm(&card) || card["origin"] == "endpoint" {
-            return None;
+            return ClaimOutcome::Missing;
         }
-        self.claimed.insert(id.to_owned());
-        Some(card)
+        if self.claims.contains_key(id) {
+            return ClaimOutcome::Busy;
+        }
+        let token = NEXT_CLAIM_TOKEN.fetch_add(1, Ordering::Relaxed);
+        self.claims.insert(id.to_owned(), ClaimPhase::Queued(token));
+        ClaimOutcome::Claimed { card, token }
     }
 
-    pub(super) fn claim_provider(&mut self, state: &Value, id: &str) -> bool {
-        self.claim(state, id).is_some()
+    /// Atomically cancels an owned claim ONLY if it is still `Queued(token)` (not yet popped and
+    /// dispatched by the actor). If the actor has already transitioned the claim to
+    /// `Dispatching(token)`, ownership remains with the actor and this returns `false`.
+    pub(super) fn cancel_queued(&mut self, id: &str, token: u64) -> bool {
+        if self.claims.get(id) == Some(&ClaimPhase::Queued(token)) {
+            self.claims.remove(id);
+            return true;
+        }
+        false
     }
 
-    pub(super) fn unclaim(&mut self, id: &str) {
-        self.claimed.remove(id);
+    /// Actor-only transition `Queued(token) -> Dispatching(token)`. Returns `false` if the claim
+    /// was already cancelled before dispatch, belongs to a different token, or is already gone;
+    /// the actor MUST NOT write to the provider when this returns `false`.
+    pub(super) fn begin_dispatch(&mut self, id: &str, token: u64) -> bool {
+        if let Some(phase) = self.claims.get_mut(id) {
+            if *phase == ClaimPhase::Queued(token) {
+                *phase = ClaimPhase::Dispatching(token);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Actor-only rollback `Dispatching(token) -> Open` when writing the decision to the provider
+    /// fails, allowing a future caller to retry.
+    pub(super) fn release_dispatch(&mut self, id: &str, token: u64) -> bool {
+        if self.claims.get(id) == Some(&ClaimPhase::Dispatching(token)) {
+            self.claims.remove(id);
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(super) fn claim_phase(&self, id: &str) -> Option<ClaimPhase> {
+        self.claims.get(id).copied()
     }
 
     pub(super) fn is_ppm_card(card: &Value) -> bool {
@@ -148,7 +208,7 @@ impl Cards {
         id: &str,
         resolved: Option<ResolvedCard>,
     ) -> Option<Value> {
-        self.claimed.remove(id);
+        self.claims.remove(id);
         if state["pendingApproval"]["requestId"] != id {
             let before = self.ppm.len() + self.provider.len();
             self.ppm.retain(|card| card["requestId"] != id);
@@ -182,7 +242,7 @@ impl Cards {
         reason: &'static str,
         announce_ws: bool,
     ) {
-        self.claimed.clear();
+        self.claims.clear();
         let visible = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
         state["pendingApproval"] = Value::Null;
         let queued: Vec<String> = self
@@ -243,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_provider_is_atomic_and_rejects_ppm_cards() {
+    fn claim_state_machine_enforces_ownership_busy_cancel_and_dispatch() {
         let (events, _rx) = broadcast::channel(8);
         let mut cards = Cards::default();
         let mut state = json!({"pendingApproval": null});
@@ -254,16 +314,59 @@ mod tests {
         cards.offer(&mut state, &events, json!({"requestId":"p1","tool":"Bash","input":{"command":"echo hi"}}));
         assert!(cards.find(&state, "v1").is_some());
         assert!(cards.find(&state, "p1").is_some());
-        assert!(!cards.claim_provider(&state, "v1"));
-        assert!(!cards.claim_provider(&state, "d1"));
-        assert!(!cards.claim_provider(&state, "c1"));
-        assert!(!cards.claim_provider(&state, "e1"));
-        assert!(cards.claim_provider(&state, "p1"));
-        assert!(!cards.claim_provider(&state, "p1"));
-        cards.unclaim("p1");
-        assert!(cards.claim_provider(&state, "p1"));
+        assert_eq!(cards.claim(&state, "v1"), ClaimOutcome::Missing);
+        assert_eq!(cards.claim(&state, "d1"), ClaimOutcome::Missing);
+        assert_eq!(cards.claim(&state, "c1"), ClaimOutcome::Missing);
+        assert_eq!(cards.claim(&state, "e1"), ClaimOutcome::Missing);
+        assert_eq!(cards.claim(&state, "absent"), ClaimOutcome::Missing);
+
+        // Open -> Queued(t1); competing caller sees Busy (not Missing).
+        let t1 = match cards.claim(&state, "p1") {
+            ClaimOutcome::Claimed { token, .. } => token,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert_eq!(cards.claim_phase("p1"), Some(ClaimPhase::Queued(t1)));
+        assert_eq!(cards.claim(&state, "p1"), ClaimOutcome::Busy);
+
+        // Wrong token cannot cancel or begin_dispatch.
+        assert!(!cards.cancel_queued("p1", t1 + 999));
+        assert!(!cards.begin_dispatch("p1", t1 + 999));
+        assert_eq!(cards.claim_phase("p1"), Some(ClaimPhase::Queued(t1)));
+
+        // Owner cancels while Queued(t1) -> Open; delayed actor with t1 is refused by begin_dispatch.
+        assert!(cards.cancel_queued("p1", t1));
+        assert_eq!(cards.claim_phase("p1"), None);
+        assert!(!cards.begin_dispatch("p1", t1));
+
+        // Retry claims Open -> Queued(t2); actor moves Queued(t2) -> Dispatching(t2).
+        let t2 = match cards.claim(&state, "p1") {
+            ClaimOutcome::Claimed { token, .. } => token,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert_ne!(t1, t2);
+        assert!(cards.begin_dispatch("p1", t2));
+        assert_eq!(cards.claim_phase("p1"), Some(ClaimPhase::Dispatching(t2)));
+        assert_eq!(cards.claim(&state, "p1"), ClaimOutcome::Busy);
+
+        // Once Dispatching(t2), caller timeout/cancel CANNOT release ownership and begin_dispatch cannot run twice.
+        assert!(!cards.cancel_queued("p1", t2));
+        assert!(!cards.begin_dispatch("p1", t2));
+        assert_eq!(cards.claim_phase("p1"), Some(ClaimPhase::Dispatching(t2)));
+
+        // Actor rollback on write failure: Dispatching(t2) -> Open.
+        assert!(!cards.release_dispatch("p1", t1));
+        assert!(cards.release_dispatch("p1", t2));
+        assert_eq!(cards.claim_phase("p1"), None);
+
+        // Final claim -> Dispatching(t3) -> finish -> Missing.
+        let t3 = match cards.claim(&state, "p1") {
+            ClaimOutcome::Claimed { token, .. } => token,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert!(cards.begin_dispatch("p1", t3));
         cards.finish(&mut state, &events, "p1", None);
-        assert!(!cards.claim_provider(&state, "p1"));
+        assert_eq!(cards.claim_phase("p1"), None);
+        assert_eq!(cards.claim(&state, "p1"), ClaimOutcome::Missing);
     }
 
     #[test]
