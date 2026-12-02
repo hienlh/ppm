@@ -1,11 +1,11 @@
 //! One run of a prompt schedule (`scheduler-prompt-run.ts`, `scheduler-runner.ts`): the schedule's own
-//! chat, the prompt run through the Claude CLI in the project folder, and the row that records it.
-//! Not yet done, and listed in docs/p8-schedules.md: Codex schedules, the CLI's own context window
-//! (`cliContextWindow`: only the model's window from the result's `modelUsage` is used), and delivery
-//! of the run's notification.
+//! chat, the prompt run through the Claude or Codex CLI in the project folder, and the row that records it.
+//! Remaining gaps: the CLI's own context window (`cliContextWindow`: only the model's window from the
+//! result's `modelUsage` is used).
 use crate::{accounts::CliLogin, api, chat::sessions::insert_session, claude::Connection, Server};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{ffi::OsStr, path::Path, time::Duration};
 
 /// `BoundedBuffer`: the first and last 16 KiB of what a run said, the middle dropped.
 #[derive(Default)]
@@ -48,6 +48,14 @@ struct Outcome {
     output: String,
     cost: Option<f64>,
     context_pct: Option<f64>,
+    resolved_session_id: Option<String>,
+}
+
+struct SessionTarget {
+    session_id: String,
+    in_chat_sessions: bool,
+    codex_thread: Option<String>,
+    resume: bool,
 }
 
 /// A run past this share of its context window moves the schedule to a fresh chat for its next run.
@@ -72,19 +80,53 @@ fn context_window(model_usage: &Value, model: Option<&str>) -> f64 {
     mine.map(|(_, w)| *w).unwrap_or_else(|| entries.iter().fold(0.0, |max, (_, w)| f64::max(max, *w)))
 }
 
+fn codex_context_pct(params: &Value) -> Option<f64> {
+    let usage = &params["tokenUsage"];
+    let tokens = usage["last"]["inputTokens"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let window = usage["modelContextWindow"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    Some((tokens / window * 100.0).round().min(100.0))
+}
+
 pub async fn execute(s: &Server, schedule: &Value, run_id: i64) {
+    let claude_cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let codex_cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
+    execute_with_clis(s, schedule, run_id, &claude_cli, &codex_cli).await;
+}
+
+async fn execute_with_clis(
+    s: &Server,
+    schedule: &Value,
+    run_id: i64,
+    claude_cli: &OsStr,
+    codex_cli: &OsStr,
+) {
     let started = std::time::Instant::now();
     let id = schedule["id"].as_i64().unwrap_or(0);
     let outcome = match session_for(s, schedule, run_id).await {
-        Ok((session, resume)) => drive(s, schedule, &session, resume).await,
+        Ok(target) => drive_with_clis(s, schedule, run_id, &target, claude_cli, codex_cli).await,
         Err(e) => Err(e),
     };
-    let (status, output, cost, error, pct) = match outcome {
-        Ok(o) => (if o.error.is_some() { "error" } else { "done" }, o.output, o.cost, o.error, o.context_pct),
-        Err(e) => ("error", String::new(), None, Some(e), None),
+    let (status, output, cost, error, pct, resolved_sid) = match outcome {
+        Ok(o) => (
+            if o.error.is_some() { "error" } else { "done" },
+            o.output,
+            o.cost,
+            o.error,
+            o.context_pct,
+            o.resolved_session_id,
+        ),
+        Err(e) => ("error", String::new(), None, Some(e), None, None),
     };
     eprintln!("Schedule {id} run {run_id} {status} in {}ms{}", started.elapsed().as_millis(), error.as_deref().map(|e| format!(": {}", e.chars().take(300).collect::<String>())).unwrap_or_default());
-    super::notify::run_finished(s, schedule, status, &output, error.as_deref(), cost);
+    let mut notify_schedule = schedule.clone();
+    if let Some(sid) = resolved_sid {
+        notify_schedule["session_id"] = json!(sid);
+    }
+    super::notify::run_finished(s, &notify_schedule, status, &output, error.as_deref(), cost);
     let fields = (status.to_owned(), output, cost, error);
     let schedule = schedule.clone();
     let saved = api::db(s.clone(), move |db| {
@@ -109,13 +151,14 @@ pub async fn execute(s: &Server, schedule: &Value, run_id: i64) {
 /// logged and leaves the schedule on its current chat, as the reference does.
 fn rotate(db: &rusqlite::Connection, schedule: &Value) -> Option<String> {
     let id = schedule["id"].as_i64().unwrap_or(0);
+    let codex = schedule["provider_id"] == "codex";
     let key = super::view::folder_key(schedule["project_path"].as_str().unwrap_or(""));
     let made = (|| -> rusqlite::Result<Option<String>> {
         let mut st = db.prepare("SELECT name,path FROM projects")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let Some((project, _)) = rows.into_iter().find(|(_, p)| super::view::folder_key(p) == key) else { return Ok(None) };
         let tx = db.unchecked_transaction()?;
-        let (session, _) = insert_session(&tx, &project, &format!("Schedule: {}", schedule["name"].as_str().unwrap_or("")), false)?;
+        let (session, _) = insert_session(&tx, &project, &format!("Schedule: {}", schedule["name"].as_str().unwrap_or("")), codex)?;
         tx.execute("UPDATE schedules SET session_id=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![session, id])?;
         tx.commit()?;
         Ok(Some(session))
@@ -131,10 +174,11 @@ fn rotate(db: &rusqlite::Connection, schedule: &Value) -> Option<String> {
 
 /// `ensureScheduleSession`: the schedule's own chat, or a new one named for it. Answers the chat's
 /// id and whether the CLI already holds a conversation under it.
-async fn session_for(s: &Server, schedule: &Value, run_id: i64) -> Result<(String, bool), String> {
+async fn session_for(s: &Server, schedule: &Value, run_id: i64) -> Result<SessionTarget, String> {
     let schedule = schedule.clone();
     api::db(s.clone(), move |db| {
         let id = schedule["id"].as_i64().unwrap_or(0);
+        let codex = schedule["provider_id"] == "codex";
         let path = schedule["project_path"].as_str().unwrap_or("");
         let key = super::view::folder_key(path);
         let project: Option<String> = {
@@ -143,40 +187,101 @@ async fn session_for(s: &Server, schedule: &Value, run_id: i64) -> Result<(Strin
             rows.into_iter().find(|(_, p)| super::view::folder_key(p) == key).map(|(n, _)| n)
         };
         if let Some(existing) = schedule["session_id"].as_str() {
-            let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?)", [existing], |r| r.get(0))?;
-            if known || project.is_none() {
-                let started: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)", [existing], |r| r.get(0))?;
-                return Ok((existing.to_owned(), started));
+            if codex {
+                let row: Option<(String, Option<String>)> = db
+                    .query_row(
+                        "SELECT s.id, c.thread_id FROM chat_sessions s
+                         LEFT JOIN codex_sessions c ON c.id = s.id
+                         WHERE s.id = ?1 OR c.thread_id = ?1",
+                        [existing],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((chat_id, thread_id)) = row {
+                    return Ok(SessionTarget {
+                        session_id: chat_id,
+                        in_chat_sessions: true,
+                        resume: thread_id.is_some(),
+                        codex_thread: thread_id,
+                    });
+                }
+                if project.is_none() {
+                    return Ok(SessionTarget {
+                        session_id: existing.to_owned(),
+                        in_chat_sessions: false,
+                        codex_thread: Some(existing.to_owned()),
+                        resume: true,
+                    });
+                }
+                eprintln!("Schedule {id}: chat {existing} is gone; created a new one");
+            } else {
+                let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?)", [existing], |r| r.get(0))?;
+                if known || project.is_none() {
+                    let started: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)", [existing], |r| r.get(0))?;
+                    return Ok(SessionTarget {
+                        session_id: existing.to_owned(),
+                        in_chat_sessions: known,
+                        codex_thread: None,
+                        resume: started,
+                    });
+                }
+                eprintln!("Schedule {id}: chat {existing} is gone; created a new one");
             }
-            eprintln!("Schedule {id}: chat {existing} is gone; created a new one");
         }
-        let session = match &project {
+        let (session, in_chat_sessions) = match &project {
             Some(name) => {
                 let tx = db.unchecked_transaction()?;
-                let (session, _) = insert_session(&tx, name, &format!("Schedule: {}", schedule["name"].as_str().unwrap_or("")), false)?;
+                let (session, _) = insert_session(&tx, name, &format!("Schedule: {}", schedule["name"].as_str().unwrap_or("")), codex)?;
                 tx.commit()?;
-                session
+                (session, true)
             }
-            None => uuid::Uuid::new_v4().to_string(),
+            None => (uuid::Uuid::new_v4().to_string(), false),
         };
-        db.execute("UPDATE schedules SET session_id=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![session, id])?;
-        db.execute("UPDATE schedule_runs SET session_id=? WHERE id=?", rusqlite::params![session, run_id])?;
-        Ok((session, false))
+        // For an unregistered Codex folder, wait until thread/start returns a real thread id
+        // before saving schedules.session_id, so a failed startup never leaves a bogus resume id.
+        if !codex || in_chat_sessions {
+            db.execute("UPDATE schedules SET session_id=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![session, id])?;
+            db.execute("UPDATE schedule_runs SET session_id=? WHERE id=?", rusqlite::params![session, run_id])?;
+        }
+        Ok(SessionTarget {
+            session_id: session,
+            in_chat_sessions,
+            codex_thread: None,
+            resume: false,
+        })
     })
     .await
     .map_err(|e| e.1)
 }
 
 /// `runScheduleOnce`: send the prompt, read the answer to its end, enforce the wall-clock timeout.
-async fn drive(s: &Server, schedule: &Value, session: &str, resume: bool) -> Result<Outcome, String> {
-    if schedule["provider_id"] != "claude" {
-        return Err(format!("Provider {} is unavailable for schedules in this build", schedule["provider_id"].as_str().unwrap_or("")));
+async fn drive_with_clis(
+    s: &Server,
+    schedule: &Value,
+    run_id: i64,
+    target: &SessionTarget,
+    claude_cli: &OsStr,
+    codex_cli: &OsStr,
+) -> Result<Outcome, String> {
+    let provider = schedule["provider_id"].as_str().unwrap_or("claude");
+    match provider {
+        "claude" => drive_claude(s, schedule, &target.session_id, target.resume, claude_cli).await,
+        "codex" => drive_codex(s, schedule, run_id, target, codex_cli).await,
+        other => Err(format!("Provider {other} is unavailable for schedules in this build")),
     }
+}
+
+async fn drive_claude(
+    s: &Server,
+    schedule: &Value,
+    session: &str,
+    resume: bool,
+    cli: &OsStr,
+) -> Result<Outcome, String> {
     let cwd = Path::new(schedule["project_path"].as_str().unwrap_or(""));
     if !cwd.is_dir() {
         return Err(format!("Project folder not found: {}", cwd.display()));
     }
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
     let mut args: Vec<String> = vec![
         if resume { "--resume" } else { "--session-id" }.into(),
         session.into(),
@@ -270,7 +375,255 @@ async fn drive(s: &Server, schedule: &Value, session: &str, resume: bool) -> Res
             format!("result: {}", subtype.unwrap_or_default())
         }
     });
-    Ok(Outcome { error, output: buffer.text(), cost, context_pct })
+    Ok(Outcome {
+        error,
+        output: buffer.text(),
+        cost,
+        context_pct,
+        resolved_session_id: Some(session.to_owned()),
+    })
+}
+
+async fn drive_codex(
+    s: &Server,
+    schedule: &Value,
+    run_id: i64,
+    target: &SessionTarget,
+    cli: &OsStr,
+) -> Result<Outcome, String> {
+    let cwd = Path::new(schedule["project_path"].as_str().unwrap_or(""));
+    if !cwd.is_dir() {
+        return Err(format!("Project folder not found: {}", cwd.display()));
+    }
+    let (codex_model, codex_effort) = api::db(s.clone(), |db| {
+        let raw: Option<String> = db
+            .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
+            .optional()?;
+        let ai: Value = raw
+            .as_deref()
+            .and_then(|v| serde_json::from_str::<Value>(v).ok())
+            .unwrap_or_else(|| json!({}));
+        let model = ai["providers"]["codex"]["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.to_ascii_lowercase().starts_with("claude"))
+            .map(str::to_owned);
+        let effort = ai["providers"]["codex"]["effort"]
+            .as_str()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned);
+        Ok((model, effort))
+    })
+    .await
+    .map_err(|e| e.1)?;
+
+    let mut params = crate::codex::permission(
+        schedule.get("permission_mode").filter(|v| !v.is_null()),
+        None,
+        false,
+        false,
+    )
+    .map_err(|e| e.1)?;
+
+    let account = crate::accounts::session_login(s.clone(), target.session_id.clone(), "codex")
+        .await
+        .map_err(|e| e.1)?;
+    let home = account.as_ref().map(|(_, home)| home.clone());
+    if let (Some(dir), Some(thread_id)) = (&home, &target.codex_thread) {
+        let (server, dir, cwd_buf, tid) = (
+            s.clone(),
+            std::path::PathBuf::from(dir),
+            cwd.to_path_buf(),
+            thread_id.clone(),
+        );
+        tokio::task::spawn_blocking(move || crate::chat::rollout::localize(&server, &dir, &cwd_buf, &tid))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut rpc = crate::codex::Client::open_with_cli(
+        cli,
+        cwd,
+        home.as_deref().map(Path::new),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    params["cwd"] = json!(cwd);
+    if let Some(ref model) = codex_model {
+        params["model"] = json!(model);
+    }
+    let method = if let Some(ref thread_id) = target.codex_thread {
+        params["threadId"] = json!(thread_id);
+        "thread/resume"
+    } else {
+        "thread/start"
+    };
+    let response = match rpc.request(method, params).await {
+        Ok(r) => r,
+        Err(e) => {
+            rpc.close().await;
+            return Err(e.to_string());
+        }
+    };
+    let Some(canonical) = response["thread"]["id"].as_str().map(str::to_owned) else {
+        rpc.close().await;
+        return Err("Codex returned no thread id".into());
+    };
+    if target.codex_thread.is_none() {
+        let sched_id = schedule["id"].as_i64().unwrap_or(0);
+        let chat_id = target.session_id.clone();
+        let in_chat_sessions = target.in_chat_sessions;
+        let thread = canonical.clone();
+        api::db(s.clone(), move |db| {
+            let tx = db.transaction()?;
+            if in_chat_sessions {
+                tx.execute(
+                    "INSERT INTO codex_sessions(id, thread_id) VALUES (?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id",
+                    rusqlite::params![chat_id, thread],
+                )?;
+            }
+            tx.execute(
+                "UPDATE schedules SET session_id=?2, updated_at=datetime('now') WHERE id=?1",
+                rusqlite::params![sched_id, thread],
+            )?;
+            tx.execute(
+                "UPDATE schedule_runs SET session_id=?2 WHERE id=?1",
+                rusqlite::params![run_id, thread],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.1)?;
+    }
+
+    let timeout_ms = schedule["timeout_ms"].as_u64().unwrap_or(1_800_000);
+    let prompt = schedule["prompt"].as_str().unwrap_or("");
+    let mut turn_params = json!({
+        "threadId": canonical,
+        "input": [{"type": "text", "text": prompt, "text_elements": []}],
+    });
+    if let Some(ref model) = codex_model {
+        turn_params["model"] = json!(model);
+    }
+    if let Some(ref effort) = codex_effort {
+        turn_params["effort"] = json!(effort);
+    }
+
+    let mut buffer = Buffer::default();
+    let mut errors: Vec<String> = Vec::new();
+    let mut context_pct: Option<f64> = None;
+    let mut turn_id = String::new();
+    let mut saw_delta = false;
+
+    let drove = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+        let start = rpc.request("turn/start", turn_params).await?;
+        turn_id = start["turn"]["id"].as_str().unwrap_or("").to_owned();
+        loop {
+            let f = rpc.read().await?;
+            let p = &f["params"];
+            if f.get("id").is_some() {
+                let req_method = f["method"].as_str().unwrap_or("");
+                match req_method {
+                    "execCommandApproval" | "applyPatchApproval" => {
+                        rpc.send(&json!({"id": f["id"], "result": {"decision": "denied"}})).await?;
+                    }
+                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                        rpc.send(&json!({"id": f["id"], "result": {"decision": "decline"}})).await?;
+                    }
+                    _ => {
+                        rpc.send(&json!({
+                            "id": f["id"],
+                            "error": {"code": -32601, "message": "Unsupported schedule approval request"}
+                        }))
+                        .await?;
+                    }
+                }
+                continue;
+            }
+            if p["threadId"].as_str().is_some_and(|tid| tid != canonical) {
+                continue;
+            }
+            match f["method"].as_str() {
+                Some("item/agentMessage/delta") => {
+                    if let Some(delta) = p["delta"].as_str() {
+                        buffer.append(delta);
+                        saw_delta = true;
+                    }
+                }
+                Some("item/completed") if p["item"]["type"] == "agentMessage" => {
+                    if !saw_delta {
+                        if let Some(text) = p["item"]["text"].as_str() {
+                            buffer.append(text);
+                        }
+                    }
+                    saw_delta = false;
+                }
+                Some("thread/tokenUsage/updated") => {
+                    if let Some(pct) = codex_context_pct(p) {
+                        context_pct = Some(pct);
+                    }
+                }
+                Some("error") => {
+                    if p["willRetry"] != true {
+                        let msg = p["error"]["message"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Codex request failed");
+                        errors.push(msg.to_owned());
+                    }
+                }
+                Some("turn/completed") => {
+                    let status = p["turn"]["status"].as_str().unwrap_or("completed");
+                    if let Some(err) = p["turn"]["error"]["message"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        errors.push(err.to_owned());
+                    } else if status != "completed" {
+                        errors.push(format!("result: {status}"));
+                    }
+                    return Ok::<(), std::io::Error>(());
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    match drove {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => errors.push(e.to_string()),
+        Err(_) => {
+            errors.push(format!("Timed out after {timeout_ms}ms (aborted)"));
+            if !turn_id.is_empty() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    rpc.request("turn/interrupt", json!({"threadId": canonical, "turnId": turn_id})),
+                )
+                .await;
+            }
+        }
+    }
+    rpc.close().await;
+
+    let error = (!errors.is_empty()).then(|| errors.join("\n"));
+    Ok(Outcome {
+        error,
+        output: buffer.text(),
+        cost: None,
+        context_pct,
+        resolved_session_id: Some(canonical),
+    })
 }
 
 #[cfg(test)]
@@ -291,5 +644,258 @@ mod tests {
         assert_eq!(context_window(&usage, Some("claude-b")), 1000000.0);
         assert_eq!(context_window(&usage, Some("other")), 1000000.0);
         assert_eq!(context_window(&Value::Null, Some("claude-a")), 0.0);
+    }
+
+    #[test]
+    fn codex_context_pct_computes_and_clamps() {
+        assert_eq!(
+            codex_context_pct(&json!({"tokenUsage":{"last":{"inputTokens":250},"modelContextWindow":1000}})),
+            Some(25.0)
+        );
+        assert_eq!(
+            codex_context_pct(&json!({"tokenUsage":{"last":{"inputTokens":1500},"modelContextWindow":1000}})),
+            Some(100.0)
+        );
+        assert_eq!(
+            codex_context_pct(&json!({"tokenUsage":{"last":{"inputTokens":0},"modelContextWindow":1000}})),
+            None
+        );
+        assert_eq!(
+            codex_context_pct(&json!({"tokenUsage":{"last":{"inputTokens":100},"modelContextWindow":0}})),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_prompt_schedule_starts_resumes_rotates_and_handles_errors_and_timeouts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let server = crate::test_server(&home);
+        let sched_id: i64 = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('sched-proj',?,0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)",
+                [json!({
+                    "default_provider": "codex",
+                    "providers": { "codex": { "model": "gpt-sched-test", "effort": "medium" } }
+                })
+                .to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Nightly Codex','0 9 * * *','codex',?,'FIRST','bypassPermissions',10000,1,'prompt')",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+
+        let rpc_log = dir.path().join("codex-sched.jsonl");
+        let fake_codex = dir.path().join("fake-codex-sched.py");
+        let thread_seq = dir.path().join("thread-seq.txt");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys, time, os
+log_path = {rpc_log:?}
+seq_path = {thread_seq:?}
+def next_thread():
+    n = 0
+    if os.path.exists(seq_path):
+        n = int(open(seq_path).read().strip() or "0")
+    n += 1
+    with open(seq_path, "w") as f:
+        f.write(str(n))
+    return f"codex-thr-{{n}}"
+
+cur_thread = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    elif method == "thread/start":
+        cur_thread = next_thread()
+        print(json.dumps({{"id": mid, "result": {{"thread": {{"id": cur_thread}}}}}}), flush=True)
+    elif method == "thread/resume":
+        cur_thread = msg["params"]["threadId"]
+        print(json.dumps({{"id": mid, "result": {{"thread": {{"id": cur_thread}}}}}}), flush=True)
+    elif method == "turn/start":
+        prompt = msg["params"]["input"][0]["text"]
+        tid = msg["params"]["threadId"]
+        print(json.dumps({{"id": mid, "result": {{"turn": {{"id": "turn-1"}}}}}}), flush=True)
+        if prompt == "FIRST":
+            print(json.dumps({{"method": "item/agentMessage/delta", "params": {{"threadId": tid, "delta": "Hello "}}}}), flush=True)
+            print(json.dumps({{"method": "item/agentMessage/delta", "params": {{"threadId": tid, "delta": "Codex!"}}}}), flush=True)
+            print(json.dumps({{"method": "item/completed", "params": {{"threadId": tid, "item": {{"type": "agentMessage", "text": "Hello Codex!"}}}}}}), flush=True)
+            print(json.dumps({{"method": "thread/tokenUsage/updated", "params": {{"threadId": tid, "tokenUsage": {{"last": {{"inputTokens": 250}}, "modelContextWindow": 1000}}}}}}), flush=True)
+            print(json.dumps({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"status": "completed"}}}}}}), flush=True)
+        elif prompt == "ROTATE":
+            print(json.dumps({{"method": "item/completed", "params": {{"threadId": tid, "item": {{"type": "agentMessage", "text": "Nearly full"}}}}}}), flush=True)
+            print(json.dumps({{"method": "thread/tokenUsage/updated", "params": {{"threadId": tid, "tokenUsage": {{"last": {{"inputTokens": 850}}, "modelContextWindow": 1000}}}}}}), flush=True)
+            print(json.dumps({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"status": "completed"}}}}}}), flush=True)
+        elif prompt == "AFTER_ROTATE":
+            print(json.dumps({{"method": "item/agentMessage/delta", "params": {{"threadId": tid, "delta": "Fresh thread"}}}}), flush=True)
+            print(json.dumps({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"status": "completed"}}}}}}), flush=True)
+        elif prompt == "FAIL":
+            print(json.dumps({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"status": "failed", "error": {{"message": "quota blown"}}}}}}}}), flush=True)
+        elif prompt == "SLEEP":
+            # Wait until turn/interrupt arrives or stdin closes
+            continue
+    elif method == "turn/interrupt":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+        break
+"#
+        );
+        std::fs::write(&fake_codex, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_codex, perms).unwrap();
+
+        let run_once = |prompt: &str, timeout_ms: i64| {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "UPDATE schedules SET prompt=?1, timeout_ms=?2 WHERE id=?3",
+                rusqlite::params![prompt, timeout_ms, sched_id],
+            )
+            .unwrap();
+            let sched = super::super::store::get(&db, sched_id).unwrap().unwrap();
+            db.execute(
+                "INSERT INTO schedule_runs(schedule_id, status, session_id, started_at) VALUES(?1, 'running', ?2, ?3)",
+                rusqlite::params![sched_id, sched["session_id"].as_str(), super::super::store::iso_now()],
+            )
+            .unwrap();
+            let run_id = db.last_insert_rowid();
+            (sched, run_id)
+        };
+        let fetch_run = |run_id: i64| -> (String, Option<String>, Option<f64>, Option<String>, Option<String>, Option<String>) {
+            let db = server._db_anchor.lock().unwrap();
+            db.query_row(
+                "SELECT status, output_truncated, context_window_pct, error, session_id, rotated_to_session_id FROM schedule_runs WHERE id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap()
+        };
+
+        // 1. First run: starts a Codex thread, maps codex_sessions, no duplicate delta+completed text, 25% context -> no rotation.
+        let (sched1, run1) = run_once("FIRST", 10_000);
+        execute_with_clis(&server, &sched1, run1, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let (status, out, pct, err, sid, rot) = fetch_run(run1);
+        assert_eq!(status, "done", "err={err:?}");
+        assert_eq!(out.as_deref(), Some("Hello Codex!"));
+        assert_eq!(pct, Some(25.0));
+        assert_eq!(sid.as_deref(), Some("codex-thr-1"));
+        assert!(rot.is_none());
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let mapped: String = db
+                .query_row("SELECT thread_id FROM codex_sessions WHERE thread_id='codex-thr-1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mapped, "codex-thr-1");
+            let saved_sid: String = db
+                .query_row("SELECT session_id FROM schedules WHERE id=?", [sched_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(saved_sid, "codex-thr-1");
+        }
+        let frames1: Vec<Value> = std::fs::read_to_string(&rpc_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ts1 = frames1.iter().find(|f| f["method"] == "thread/start").unwrap();
+        assert_eq!(ts1["params"]["sandbox"], "danger-full-access");
+        assert_eq!(ts1["params"]["approvalPolicy"], "never");
+        assert_eq!(ts1["params"]["model"], "gpt-sched-test");
+        let turn1 = frames1.iter().find(|f| f["method"] == "turn/start").unwrap();
+        assert_eq!(turn1["params"]["effort"], "medium");
+
+        // 2. Second run: resumes codex-thr-1, receives 85% context -> rotates to a new Codex chat session!
+        std::fs::remove_file(&rpc_log).unwrap();
+        let (sched2, run2) = run_once("ROTATE", 10_000);
+        execute_with_clis(&server, &sched2, run2, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let (status2, out2, pct2, err2, _, rot2) = fetch_run(run2);
+        assert_eq!(status2, "done", "err={err2:?}");
+        assert_eq!(out2.as_deref(), Some("Nearly full"));
+        assert_eq!(pct2, Some(85.0));
+        let rotated_id = rot2.expect("expected rotation above 80%");
+        let frames2: Vec<Value> = std::fs::read_to_string(&rpc_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let resume2 = frames2.iter().find(|f| f["method"] == "thread/resume").expect("expected thread/resume");
+        assert_eq!(resume2["params"]["threadId"], "codex-thr-1");
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let has_codex_row: bool = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=? AND thread_id IS NULL)", [&rotated_id], |r| r.get(0))
+                .unwrap();
+            assert!(has_codex_row, "rotated session must be created as a Codex session");
+        }
+
+        // 3. Third run after rotation: calls thread/start (not thread/resume) and migrates rotated session to codex-thr-2.
+        std::fs::remove_file(&rpc_log).unwrap();
+        let (sched3, run3) = run_once("AFTER_ROTATE", 10_000);
+        execute_with_clis(&server, &sched3, run3, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let (status3, out3, _, err3, sid3, _) = fetch_run(run3);
+        assert_eq!(status3, "done", "err={err3:?}");
+        assert_eq!(out3.as_deref(), Some("Fresh thread"));
+        assert_eq!(sid3.as_deref(), Some("codex-thr-2"));
+        let frames3: Vec<Value> = std::fs::read_to_string(&rpc_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(frames3.iter().any(|f| f["method"] == "thread/start"));
+        assert!(!frames3.iter().any(|f| f["method"] == "thread/resume"));
+
+        // 4. Failed Codex turn -> status="error" with error message.
+        let (sched4, run4) = run_once("FAIL", 10_000);
+        execute_with_clis(&server, &sched4, run4, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let (status4, _, _, err4, _, _) = fetch_run(run4);
+        assert_eq!(status4, "error");
+        assert_eq!(err4.as_deref(), Some("quota blown"));
+
+        // 5. Timeout -> status="error" with Timed out message and turn/interrupt sent.
+        std::fs::remove_file(&rpc_log).unwrap();
+        let (sched5, run5) = run_once("SLEEP", 150);
+        execute_with_clis(&server, &sched5, run5, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let (status5, _, _, err5, _, _) = fetch_run(run5);
+        assert_eq!(status5, "error");
+        assert!(err5.as_deref().unwrap_or("").contains("Timed out after 150ms (aborted)"), "err={err5:?}");
+        let frames5: Vec<Value> = std::fs::read_to_string(&rpc_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(frames5.iter().any(|f| f["method"] == "turn/interrupt"), "expected turn/interrupt: {frames5:?}");
+
+        // 6. Unsupported provider -> status="error".
+        let mut unsupported = sched5.clone();
+        unsupported["provider_id"] = json!("antigravity");
+        let (_, run6) = run_once("FIRST", 10_000);
+        execute_with_clis(&server, &unsupported, run6, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let (status6, _, _, err6, _, _) = fetch_run(run6);
+        assert_eq!(status6, "error");
+        assert!(err6.as_deref().unwrap_or("").contains("unavailable for schedules"));
     }
 }
