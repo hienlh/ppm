@@ -4,27 +4,21 @@
 //! so tests can exercise every success & error path with a disposable fake backend without
 //! touching the real desktop.
 use super::{
-    host::{detect_linux_session, probe_x11, HostMode, HostResolutions, LinuxSession, RemoteDisplay, X11Probe},
+    host::{detect_linux_session, probe_x11, HostResolutions, LinuxSession, RemoteDisplay, X11Probe},
     quality::{QualityPreset, DEFAULT_FPS},
 };
 use std::{
-    collections::HashMap,
     env,
-    ffi::{CStr, CString},
     fs,
     future::Future,
-    os::{
-        raw::{c_char, c_int, c_uint, c_ulong, c_ushort, c_void},
-        unix::{fs::PermissionsExt, io::AsRawFd},
-    },
     path::Path,
     pin::Pin,
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::process::Command;
 
@@ -404,7 +398,7 @@ impl Drop for PrivacyGuard {
 pub fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "token path has no parent")
@@ -418,11 +412,14 @@ pub fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<(
         })?;
     let tmp_path = parent.join(format!(".{fname}.tmp.{}", uuid::Uuid::new_v4().simple()));
 
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(&tmp_path)?;
+    let mut file = {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        opts.open(&tmp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = crate::storage::platform_win::open_private_create_new(&tmp_path)?;
 
     let write_res = (|| -> std::io::Result<()> {
         #[cfg(unix)]
@@ -552,7 +549,18 @@ pub trait HostBackend: Send + Sync {
 
 #[cfg(target_os = "linux")]
 mod linux_real {
+    use super::super::host::HostMode;
     use super::*;
+    use std::{
+        collections::HashMap,
+        ffi::{CStr, CString},
+        os::{
+            raw::{c_char, c_int, c_uint, c_ulong, c_ushort, c_void},
+            unix::io::AsRawFd,
+        },
+        sync::OnceLock,
+        time::Instant,
+    };
 
     const RTLD_LAZY: c_int = 1;
     const RTLD_LOCAL: c_int = 0;
@@ -1966,12 +1974,12 @@ mod linux_real {
 }
 
 fn find_on_path(bin: &str) -> Option<String> {
-    let path_var = env::var("PATH").ok()?;
-    for dir in path_var.split(':') {
-        if dir.is_empty() {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
             continue;
         }
-        let cand = Path::new(dir).join(bin);
+        let cand = dir.join(bin);
         if cand.is_file() {
             return Some(cand.to_string_lossy().into_owned());
         }

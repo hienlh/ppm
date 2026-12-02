@@ -104,7 +104,6 @@ pub(super) async fn query(State(s): State<Server>, Param(id): Param<String>, Que
         let e = Entry { sql, source, operation, params: params.clone(), status, error, count, duration: started.elapsed().as_millis(), result };
         log(&s.home, &r, &caller, &e)
     };
-    let mut audit_failed: Option<String> = None;
     let respond = |mut response: Response, failed: Option<String>| {
         if let Some(message) = failed {
             let failure = Failure(StatusCode::OK, message);
@@ -115,7 +114,7 @@ pub(super) async fn query(State(s): State<Server>, Param(id): Param<String>, Que
         Ok(response)
     };
     if r.readonly && !is_read_only_query(sql, dialect_of(&r)) {
-        audit_failed = entry("blocked", Some(READONLY_MESSAGE), None, None);
+        let audit_failed = entry("blocked", Some(READONLY_MESSAGE), None, None);
         return respond(error(StatusCode::FORBIDDEN, READONLY_MESSAGE), audit_failed);
     }
     match query_session::run_query(&r.cfg, r.readonly, sql).await {
@@ -123,17 +122,17 @@ pub(super) async fn query(State(s): State<Server>, Param(id): Param<String>, Que
             let columns: Vec<Value> = result.cols.iter().map(|c| json!({"name": c.name, "type": c.type_name})).collect();
             let sample = json!({"columns": columns, "rows": result.rows});
             let count = if result.select { result.rows.len() as u64 } else { result.rows_affected };
-            audit_failed = entry("ok", None, Some(count), Some(&sample));
+            let audit_failed = entry("ok", None, Some(count), Some(&sample));
             let data = json!({"columns": columns, "rows": result.rows, "rowsAffected": result.rows_affected, "changeType": if result.select {"select"} else {"modify"}, "executionTimeMs": result.millis as u64});
             respond((StatusCode::OK, Json(json!({"ok": true, "data": data}))).into_response(), audit_failed)
         }
         Err(e) if e.refusal => {
             let message = if e.message == READONLY_MESSAGE { e.message.clone() } else { format!("Connection is readonly — the database refused a write: {}", e.message) };
-            audit_failed = entry("blocked", Some(&message), None, None);
+            let audit_failed = entry("blocked", Some(&message), None, None);
             respond(error(StatusCode::FORBIDDEN, &message), audit_failed)
         }
         Err(e) => {
-            audit_failed = entry("error", Some(&e.message), None, None);
+            let audit_failed = entry("error", Some(&e.message), None, None);
             respond(error(StatusCode::INTERNAL_SERVER_ERROR, &e.message), audit_failed)
         }
     }

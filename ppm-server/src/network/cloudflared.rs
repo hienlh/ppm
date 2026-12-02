@@ -1,7 +1,6 @@
 use crate::notifications::http::{self};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::OnceLock,
@@ -113,6 +112,7 @@ pub async fn ensure_cloudflared(home: &Path) -> Result<PathBuf, String> {
         }
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let mut perms = fs::metadata(&target)
                 .map_err(|e| e.to_string())?
                 .permissions();

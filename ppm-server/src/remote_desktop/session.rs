@@ -339,6 +339,8 @@ impl RemoteDesktopSession {
         if let Some(pid) = child.id().and_then(|n| rustix::process::Pid::from_raw(n as i32)) {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::INT);
         }
+        #[cfg(not(unix))]
+        let _ = child;
     }
 
     async fn begin_wayland_capture(

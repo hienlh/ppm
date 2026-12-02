@@ -7,7 +7,7 @@
 //! key, an empty segment, a path over 4096 characters, a body on a GET, a body that is not a small JSON object. A project
 //! route names its project with `:project`, which must be a registered project's exact name (the route's own resolver would
 //! also take a path inside a project). Reference: `assistant-mcp/assistant-route-call.ts` + `assistant-route-rules.ts`.
-use super::settings_route::{self, CallRoute, RouteResult, MAX_BODY_BYTES, ROUTE_NOT_ALLOWED};
+use super::settings_route::{self, CallRoute, RouteResult, MAX_BODY_BYTES};
 use crate::{api, Server};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -299,6 +299,7 @@ pub(crate) fn caller(s: Server, rules: &'static [Rule]) -> CallRoute {
 
 #[cfg(test)]
 mod tests {
+    use super::super::settings_route::ROUTE_NOT_ALLOWED;
     use super::*;
 
     const RULES: &[Rule] = &[
