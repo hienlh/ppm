@@ -9,7 +9,8 @@
 //    itself is not obtainable over HTTP, so that half is the unit tests' — here the deleted chat's calls are not asked of
 //    the first chat's device).
 import assert from "node:assert/strict";
-import {mkdirSync,writeFileSync,appendFileSync,statSync,utimesSync,openSync,writeSync,closeSync,existsSync,readdirSync} from "node:fs";
+import {mkdirSync,writeFileSync,appendFileSync,statSync,utimesSync,openSync,writeSync,closeSync,existsSync,readdirSync,rmSync} from "node:fs";
+import {createHash} from "node:crypto";
 import {Database} from "bun:sqlite";
 import {runPaired,toolText} from "./p8-assistant-tools-lib.mjs";
 
@@ -36,6 +37,13 @@ await runPaired("AI tab tools",async kit=>{
   const session=async(proj="app")=>(await call("POST","/api/project/"+proj+"/chat/sessions",{providerId:"claude",title:"Tab tools"}))[1].data.id;
 
   // One turn: `items` are [tool, input]; every `tab_open` the server sends is answered by `answer(frame)` on the sending socket.
+  // A search chat's own prompt must not hold the words it searches for, or the chat finds itself: every letter of a `query` value is
+  // written as a JSON \\uXXXX escape, which the scripted API decodes back to the same string.
+  let escapeQueries=false;
+  const promptOf=items=>{
+    const json=JSON.stringify(items);
+    return "TABTOOL: "+(escapeQueries?json.replace(/"query":"((?:[^"\\]|\\.)*)"/g,(m,v)=>'"query":"'+v.replace(/[A-Za-z]/g,c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"))+'"'):json);
+  };
   async function turn(chatId,items,answer,query="",proj="app"){
     const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/"+proj+"/chat/"+chatId+"?providerId=claude&token="+encodeURIComponent(token)+query);
     const out={asked:[],results:[],errors:[],cards:[]};
@@ -45,7 +53,7 @@ await runPaired("AI tab tools",async kit=>{
         const timer=setTimeout(()=>reject(Error("tab tools turn timed out")),90000);
         ws.onmessage=e=>{
           const f=JSON.parse(e.data);
-          if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content:"TABTOOL: "+JSON.stringify(items),permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
+          if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content:promptOf(items),permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
           if(f.type==="tab_open"){
             const {type,requestId,...request}=f;
             out.asked.push(request);
@@ -89,8 +97,8 @@ await runPaired("AI tab tools",async kit=>{
 
   // Codex: the server is registered on the thread's own config with a bearer token in the child's environment, the tools are used
   // (the device answers over the sending socket) while the new chat is renamed to its thread id, and the token goes with the chat.
-  const codexTurn=async(chatId,content,answer)=>{
-    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/app/chat/"+chatId+"?providerId=codex&token="+encodeURIComponent(token));
+  const codexTurn=async(chatId,content,answer,proj="app")=>{
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/"+proj+"/chat/"+chatId+"?providerId=codex&token="+encodeURIComponent(token));
     const out={asked:[],text:"",migrated:null};
     let sent=false;
     try{
@@ -373,6 +381,167 @@ await runPaired("AI tab tools",async kit=>{
     ["read_session_turns",{session_id:foreign,turn_ids:[tf]}],["read_session_turns",{session_id:foreign,turn_ids:[tf],project:"other"}],["read_session_turns",{session_id:foreign,from_turn:1,to_turn:1,project:"other"}],
     ["read_session_turns",{session_id:foreign,project:"other"}],["read_session_turns",{session_id:foreign,turn_ids:[tf],project:"nowhere"}],["list_session_turns",{session_id:foreign}],
   ]);
+  const codexRoots=[H+"/.codex/sessions",process.env.CODEX_HOME+"/sessions"];
+  const rolloutFile=(root0,id)=>root0+"/2026/12/01/rollout-2026-12-01T10-00-00-"+id+".jsonl";
+  const putRollout=(id,text)=>{for(const r of codexRoots){mkdirSync(r+"/2026/12/01",{recursive:true});writeFileSync(rolloutFile(r,id),text);}};
+  const ro=(type,payload)=>JSON.stringify({timestamp:"2026-12-01T10:00:00.000Z",type,payload})+"\n";
+  // ---- search_sessions: reads only what the chat list's search has already indexed; the tool lists and backfills nothing. A project of
+  // its own holds only controlled chats (hand-written transcripts and rollouts, fixed timestamps), the search chats' prompts hold their
+  // queries only as JSON escapes, and every answer is compared whole: ids mapped to the chats' names, every line in the order given,
+  // no filtering, sorting or de-duplication.
+  assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{open_file:true,open_preview:true,memory_search:true,memory_read:true,memory_write:true,memory_forget:true,list_session_turns:true,read_session_turns:true,search_sessions:true}}))[0],200);
+  const findDir=root+"/find.v2-"+label;   // both servers read one HOME: each side keeps its own folder, so neither lists the other's transcripts
+  mkdirSync(findDir,{recursive:true});
+  assert.equal((await call("POST","/api/projects",{path:findDir,name:"find"}))[0],201);
+  const fslug=findDir.replace(/[^a-zA-Z0-9]/g,"-");
+  mkdirSync(H+"/.claude/projects/"+fslug,{recursive:true});
+  const names=new Map();
+  const lab=t=>{let out=String(t).replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g,m=>names.get(m)??"UNKNOWN-ID");for(const [k,v] of names)if(!/^[0-9a-f]{8}-/.test(k))out=out.replaceAll(k,v);return out;};
+  const fsession=async()=>{const id=(await call("POST","/api/project/find/chat/sessions",{providerId:"claude",title:"Search chat"}))[1].data.id;names.set(id,"searcher");return id;};
+  // A Claude record names the session it belongs to, so each is a function of the chat's id.
+  const crec=o=>sid=>JSON.stringify({isSidechain:false,sessionId:sid,version:"2.1.0",cwd:findDir,...o})+"\n";
+  const cask=(n,text,at)=>crec({type:"user",uuid:"aaaaaaaa-0000-4000-8000-0000000000"+n,promptId:"pppppppp-0000-4000-8000-0000000000"+n,timestamp:at,message:{role:"user",content:text}});
+  const creply=(n,text,at)=>crec({type:"assistant",uuid:"bbbbbbbb-0000-4000-8000-0000000000"+n,timestamp:at,message:{id:"msg_find"+n,role:"assistant",model:"claude-sonnet-5-5",content:[{type:"text",text}]}});
+  const claudeFile=id=>H+"/.claude/projects/"+fslug+"/"+id+".jsonl";
+  // Which chat the index reads first is the one changed most recently, so every file gets a modification time of its own, a minute
+  // after the one before it: the order does not depend on how fast the two servers write.
+  let tick=0;
+  const stamp=(...files)=>{const t=Date.parse("2026-12-01T12:00:00.000Z")/1000+(++tick)*60;for(const f of files)utimesSync(f,t,t);};
+  const claudeChat=async(label,title,records)=>{
+    const id=(await call("POST","/api/project/find/chat/sessions",{providerId:"claude",title}))[1].data.id;
+    names.set(id,label);
+    writeFileSync(claudeFile(id),records.map(r=>r(id)).join(""));
+    stamp(claudeFile(id));
+    return id;
+  };
+  const cxRollout=(id,body)=>ro("session_meta",{id,cwd:findDir,timestamp:"2026-12-01T09:00:00.000Z"})+body;
+  const codexChatIn=async(label,title,body)=>{
+    const id=(await call("POST","/api/project/find/chat/sessions",{providerId:"codex",title}))[1].data.id;
+    const out=await codexTurn(id,"tab tools fixture",()=>({opened:true}),"find");
+    assert.ok(out.migrated,"the Codex chat was renamed to its thread");
+    names.set(id,label);names.set(out.migrated,label);
+    putRollout(out.migrated,cxRollout(out.migrated,body));
+    stamp(...codexRoots.map(r=>rolloutFile(r,out.migrated)));
+    return out.migrated;
+  };
+  // Reads the chat list's search the way the UI does until nothing is running, so the index holds what is on disk.
+  const settleIndex=async q=>{
+    let calm=0;
+    for(let n=0;n<80&&calm<3;n++){
+      const found=(await call("GET","/api/project/find/chat/search?q="+encodeURIComponent(q)))[1].data;
+      calm=found.indexing.running?0:calm+1;
+      await new Promise(r=>setTimeout(r,500));
+    }
+    assert.ok(calm>=3,"the index settled");
+  };
+  const sessShape=async(name,items)=>{
+    escapeQueries=true;
+    const reader=await fsession();
+    const out=await turn(reader,items,()=>({opened:true}),"","find");
+    escapeQueries=false;
+    assert.deepEqual(out.cards,[],name+": a card was shown");
+    assert.equal(out.results.length,items.length,name+": every call answers: "+JSON.stringify(out.results));
+    rec("search: "+name,items.map(([t,input],i)=>[t,input,out.errors[i],lab(out.results[i])]));
+  };
+  const zebra=await claudeChat("zebra-chat","Quokka planning",
+    [cask("01","Plan the zebrafinch logo","2026-12-01T10:00:00.000Z"),creply("01","We chose a green zebrafinch","2026-12-01T10:00:01.000Z"),
+    cask("02","Again, the zebrafinch and one quokka","2026-12-01T10:01:00.000Z"),creply("02","Noted, a quokka it is","2026-12-01T10:01:01.000Z")]);
+  const narwhal=await codexChatIn("narwhal-chat","Codex narwhals",
+    ro("event_msg",{type:"task_started",turn_id:"turn-nnnnnnn1"})+ro("event_msg",{type:"user_message",message:"Count the narwhal pod"})+ro("event_msg",{type:"agent_message",message:"The narwhal pod has seven members"})+ro("event_msg",{type:"task_complete",turn_id:"turn-nnnnnnn1"})+
+    ro("event_msg",{type:"task_started",turn_id:"turn-nnnnnnn2"})+ro("event_msg",{type:"user_message",message:"And the second pod?"})+ro("event_msg",{type:"agent_message",message:"Six, plus a calf"})+ro("event_msg",{type:"task_complete",turn_id:"turn-nnnnnnn2"}));
+  await settleIndex("zebrafinch");
+  await sessShape("what the index holds",[
+    ["search_sessions",{query:"zebrafinch"}],["search_sessions",{query:"zebra"}],["search_sessions",{query:"  zebrafinch  "}],["search_sessions",{query:"zebrafinch again"}],
+    ["search_sessions",{query:"zebrafinch OR nothing"}],["search_sessions",{query:"zebrafinch",limit:1}],["search_sessions",{query:"quokka"}],
+    ["search_sessions",{query:"Quokka planning"}],["search_sessions",{query:"Quo_kka"}],["search_sessions",{query:"Quo%"}],
+    ["search_sessions",{query:"narwhal"}],["search_sessions",{query:"calf"}],["search_sessions",{query:"Codex narwhals"}],["search_sessions",{query:"narwhal pod seven"}],
+    ["search_sessions",{query:"pelican"}],["search_sessions",{query:"no-such-word-anywhere"}],["search_sessions",{query:"***"}],["search_sessions",{query:"\"zebrafinch\" -x ("}],
+  ]);
+  await sessShape("refused",[
+    ["search_sessions",{}],["search_sessions",{query:""}],["search_sessions",{query:"   "}],["search_sessions",{query:5}],["search_sessions",{query:"x".repeat(501)}],
+    ["search_sessions",{query:"qqqqnone",limit:0}],["search_sessions",{query:"qqqqnone",limit:21}],["search_sessions",{query:"qqqqnone",limit:"2"}],["search_sessions",{query:"qqqqnone",limit:1.5}],
+    ["search_sessions",{query:"qqqqnone",limit:20}],["search_sessions",{query:"qqqqnone",limit:1}],["search_sessions",{query:"qqqqnone",limit:null}],
+  ]);
+  // Chats created after that search are not there for the tool until a search of the chat list has read them.
+  const pelican=await claudeChat("pelican-chat","Pelican notes",[cask("03","The pelican arrives at dawn","2026-12-01T11:00:00.000Z"),creply("03","Pelican noted","2026-12-01T11:00:01.000Z")]);
+  const pelicanCx=await codexChatIn("pelican-codex","Codex pelicans",
+    ro("event_msg",{type:"task_started",turn_id:"turn-ppppppp1"})+ro("event_msg",{type:"user_message",message:"Feed the pelican"})+ro("event_msg",{type:"agent_message",message:"The pelican ate"})+ro("event_msg",{type:"task_complete",turn_id:"turn-ppppppp1"}));
+  await sessShape("a chat created since the last search is not indexed yet",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}],["search_sessions",{query:"zebrafinch"}]]);
+  await settleIndex("pelican");
+  await sessShape("after a search of the chat list has read them",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}],["search_sessions",{query:"zebrafinch"}],["search_sessions",{query:"narwhal"}]]);
+  // A conversation that grew is read again; an answer already indexed stays.
+  appendFileSync(claudeFile(zebra),cask("04","A gannet joins the zebrafinch","2026-12-01T12:00:00.000Z")(zebra)+creply("04","Gannet noted","2026-12-01T12:00:01.000Z")(zebra));
+  stamp(claudeFile(zebra));
+  for(const r of codexRoots)appendFileSync(rolloutFile(r,narwhal),ro("event_msg",{type:"task_started",turn_id:"turn-nnnnnnn3"})+ro("event_msg",{type:"user_message",message:"A gannet follows the narwhal"})+ro("event_msg",{type:"agent_message",message:"Gannet seen"})+ro("event_msg",{type:"task_complete",turn_id:"turn-nnnnnnn3"}));
+  stamp(...codexRoots.map(r=>rolloutFile(r,narwhal)));
+  await sessShape("a conversation that grew is not read until the next search",[["search_sessions",{query:"gannet"}]]);
+  await settleIndex("gannet");
+  await sessShape("after the next search",[["search_sessions",{query:"gannet"}],["search_sessions",{query:"zebrafinch"}],["search_sessions",{query:"narwhal"}]]);
+  // A deleted chat leaves its indexed text where it was, in both.
+  assert.equal((await call("DELETE","/api/project/find/chat/sessions/"+pelican))[0],200);
+  await settleIndex("pelican");
+  await sessShape("after a chat was deleted",[["search_sessions",{query:"pelican"}],["search_sessions",{query:"Pelican notes"}]]);
+
+  // Chats that exist only on disk (no chat row, nothing created through the API): a Claude transcript and a Codex rollout of the project.
+  // The chat list's search lists them from the disk, indexes them, and the tool finds what only their answers say.
+  const lapwing=crypto.randomUUID(),curlew=crypto.randomUUID();
+  names.set(lapwing,"disk-claude");names.set(curlew,"disk-codex");
+  writeFileSync(claudeFile(lapwing),[cask("05","List the waders","2026-12-01T15:00:00.000Z"),creply("05","The lapwing is a wader","2026-12-01T15:00:01.000Z")].map(r=>r(lapwing)).join(""));
+  putRollout(curlew,cxRollout(curlew,ro("event_msg",{type:"task_started",turn_id:"turn-ccccccc1"})+ro("event_msg",{type:"user_message",message:"List the shore birds"})+ro("event_msg",{type:"agent_message",message:"The curlew has a long bill"})+ro("event_msg",{type:"task_complete",turn_id:"turn-ccccccc1"})));
+  stamp(claudeFile(lapwing));stamp(...codexRoots.map(r=>rolloutFile(r,curlew)));
+  await settleIndex("lapwing");
+  await sessShape("a Claude and a Codex chat that exist only on disk",[
+    ["search_sessions",{query:"lapwing"}],["search_sessions",{query:"curlew"}],["search_sessions",{query:"waders"}],["search_sessions",{query:"shore birds"}],["search_sessions",{query:"List the"}],
+  ]);
+
+  // ---- Cursor and Antigravity chats found by their content, with no chat row: both providers' sessions are files in the shared HOME, so
+  // each side writes its own (an id per side, mapped to one name) and removes them when done. Antigravity is listed per project in both.
+  // Cursor is listed per project only in ppm-rs: the pinned build has no `listSessionsByDir` for Cursor, so every Cursor chat on disk
+  // is indexed under whichever project's chat list is searched (deviation, proven below by a chat of another project).
+  const elsewhere=root+"/elsewhere";
+  const agyBrain=H+"/.gemini/antigravity/brain";
+  const putAgy=(id,project,user,reply)=>{
+    const logs=agyBrain+"/"+id+"/.system_generated/logs";mkdirSync(logs,{recursive:true});
+    writeFileSync(logs+"/transcript.jsonl",
+      JSON.stringify({step_index:0,type:"USER_INPUT",created_at:"2026-12-01T13:00:00.000Z",content:"Command Working Directory: "+project+"\n<USER_REQUEST>\n"+user+"\n</USER_REQUEST>"})+"\n"+
+      JSON.stringify({step_index:1,type:"PLANNER_RESPONSE",created_at:"2026-12-01T13:00:05.000Z",content:reply})+"\n");
+  };
+  const cursorDir=id=>project=>H+"/.cursor/chats/"+createHash("md5").update(project).digest("hex")+"/"+id;
+  const putCursor=(id,project,name,user,reply)=>{
+    const dir=cursorDir(id)(project);mkdirSync(dir,{recursive:true});
+    const cdb=new Database(dir+"/store.db");
+    cdb.run("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");cdb.run("CREATE TABLE blobs (id TEXT, data BLOB)");
+    cdb.run("INSERT INTO meta VALUES ('0', ?)",[Buffer.from(JSON.stringify({name,createdAt:Date.parse("2026-12-01T14:00:00.000Z")})).toString("hex")]);
+    cdb.run("INSERT INTO blobs VALUES ('b1', ?)",[Buffer.from(JSON.stringify({role:"user",content:"<user_query>\n"+user+"\n</user_query>"}))]);
+    cdb.run("INSERT INTO blobs VALUES ('b2', ?)",[Buffer.from(JSON.stringify({role:"assistant",content:reply}))]);
+    cdb.close();
+  };
+  const agyHere=("agyhere"+label+"0000").slice(0,16),agyAway=("agyaway"+label+"0000").slice(0,16);
+  const curHere="cur-here-"+label,curAway="cur-away-"+label;
+  names.set(agyHere,"agy-here");names.set(agyAway,"agy-away");names.set(curHere,"cursor-here");names.set(curAway,"cursor-away");
+  putAgy(agyHere,findDir,"Count the pond creatures","We found one axolotl in the pond");
+  putAgy(agyAway,elsewhere,"Count the jungle creatures","We found one ocelot in the jungle");
+  putCursor(curHere,findDir,"Cursor birds","Watch the sky","The kestrel hovers over the field");
+  putCursor(curAway,elsewhere,"Cursor hills","Watch the hills","The ibex climbs the ridge");
+  try{
+    await settleIndex("axolotl");
+    await sessShape("an Antigravity and a Cursor chat of the project, found by what they say",[
+      ["search_sessions",{query:"axolotl"}],["search_sessions",{query:"pond creatures"}],["search_sessions",{query:"kestrel"}],["search_sessions",{query:"Cursor birds"}],
+      ["search_sessions",{query:"ocelot"}],["search_sessions",{query:"jungle"}],
+    ]);
+    // The Cursor chat of another project: the pinned build lists it under this project, ppm-rs does not.
+    escapeQueries=true;
+    const prober=await fsession();
+    const probe=await turn(prober,[["search_sessions",{query:"ibex"}],["search_sessions",{query:"Cursor hills"}]],()=>({opened:true}),"","find");
+    escapeQueries=false;
+    const seen=lab(probe.results.join("\n"));
+    if(label==="rust")assert.ok(!/cursor-away/.test(seen),"ppm-rs does not list another project's Cursor chat: "+seen);
+    else assert.ok(/cursor-away[^\n]*ibex/.test(seen)&&/Title matches[^`]*cursor-away/.test(seen),"the pinned build finds another project's Cursor chat by its text and its title: "+seen);
+  }finally{
+    for(const id of [agyHere,agyAway])rmSync(agyBrain+"/"+id,{recursive:true,force:true});
+    for(const id of [curHere,curAway])for(const proj of [findDir,elsewhere])rmSync(cursorDir(id)(proj),{recursive:true,force:true});
+  }
+
   // ---- a transcript that moves under the reader. Hand-written Claude transcripts in the shared HOME (both servers read the same file):
   // a same-size rewrite, one that keeps the mtime, one that shifts every later record, and an append — each read must answer the file
   // as it is now, never a mix of two versions. Then a turn longer than the 64 MiB read budget, whose last answer lies beyond it.
@@ -415,10 +584,6 @@ await runPaired("AI tab tools",async kit=>{
   await sessHist("a turn longer than the read budget",bigReader,[["read_session_turns",{session_id:HUGE,from_turn:1,to_turn:1}],["list_session_turns",{session_id:HUGE}]]);
   // ---- Codex rollouts, hand-written (the fake CLI writes none worth reading). The pinned build looks in ~/.codex/sessions and ppm-rs in
   // $CODEX_HOME/sessions, so each file is put in both; every rollout names this project as its cwd.
-  const codexRoots=[H+"/.codex/sessions",process.env.CODEX_HOME+"/sessions"];
-  const rolloutFile=(root0,id)=>root0+"/2026/12/01/rollout-2026-12-01T10-00-00-"+id+".jsonl";
-  const putRollout=(id,text)=>{for(const r of codexRoots){mkdirSync(r+"/2026/12/01",{recursive:true});writeFileSync(rolloutFile(r,id),text);}};
-  const ro=(type,payload)=>JSON.stringify({timestamp:"2026-12-01T10:00:00.000Z",type,payload})+"\n";
   const ev=p=>ro("event_msg",p);
   const item=it=>ev({type:"item_completed",item:it});
   const cmeta=id=>ro("session_meta",{id,cwd:root+"/app",timestamp:"2026-12-01T10:00:00.000Z"});

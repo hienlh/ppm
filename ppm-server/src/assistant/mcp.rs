@@ -1,10 +1,50 @@
 use super::*;
+pub(crate) use super::mcp_tokens::Tokens;
+use super::provenance::{own_tool_brings_outside_text, UntrustedReason};
 use crate::mcp_http::{bearer,err,message,text_result};
 use axum::{extract::Request,response::{IntoResponse,Response},Json};
-use std::{collections::HashMap,io,sync::{Arc,Mutex}};
+use std::{io,sync::OnceLock};
 
-#[derive(Clone,Default)]
-pub(crate) struct Tokens(Arc<Mutex<HashMap<String,String>>>);
+/// Single source of truth for every tool served by `/api/assistant-mcp`, in TS `ASSISTANT_TOOLS` order.
+/// Both `tools/list` and Codex `enabled_tools` derive from this list; Claude auto-allow is decided
+/// solely by `tool_policy::OWN_MCP_TOOLS` (verified against this list in unit tests).
+fn all_tool_definitions(include_settings: bool) -> Vec<Value> {
+    let mut tools = vec![json!({
+        "name": "projects_list",
+        "title": "List PPM projects",
+        "description": "List the projects registered in PPM, with their folders. Every other tool takes one of these names.",
+        "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": false},
+        "annotations": {"readOnlyHint": true, "openWorldHint": false}
+    })];
+    tools.push(serde_json::from_str(include_str!("project-add-tool.json")).expect("project_add definition"));
+    let ui: Vec<Value> = serde_json::from_str(include_str!("ui-tools.json")).expect("ui tool definitions");
+    tools.extend(ui);
+    let watches: Vec<Value> = serde_json::from_str(include_str!("watch-tools.json")).expect("watch tool definitions");
+    tools.extend(watches);
+    let notebook: Vec<Value> = serde_json::from_str(include_str!("notebook-tools.json")).expect("notebook tool definitions");
+    tools.extend(notebook);
+    let git: Vec<Value> = serde_json::from_str(include_str!("git-tools.json")).expect("git tool definitions");
+    tools.extend(git);
+    let schedules: Vec<Value> = serde_json::from_str(include_str!("schedule-tools.json")).expect("schedule tool definitions");
+    tools.extend(schedules);
+    let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
+    tools.extend(projects);
+    if include_settings {
+        let settings: Vec<Value> = serde_json::from_str(include_str!("settings-tools.json")).expect("settings tool definitions");
+        tools.extend(settings);
+    }
+    tools
+}
+
+fn enabled_tool_names() -> &'static Vec<String> {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        all_tool_definitions(true)
+            .into_iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect()
+    })
+}
 
 pub(crate) struct Access {
     store:Tokens,
@@ -14,52 +54,60 @@ pub(crate) struct Access {
 }
 impl Access{
     pub(crate) fn new(server:&Server,session:&str)->io::Result<Self>{
-        let token=uuid::Uuid::new_v4().simple().to_string();
+        let token=server.assistant_tokens.mint_held(session);
         let port=std::env::var("PPM_RS_PORT").unwrap_or_else(|_|"8303".into());
         let url=format!("http://127.0.0.1:{port}/api/assistant-mcp");
         let file=tempfile::NamedTempFile::new_in(&*server.home)?;
         serde_json::to_writer(file.as_file(),&json!({"mcpServers":{"ppm-assistant":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}))?;
-        server.assistant_tokens.0.lock().unwrap().insert(token.clone(),session.to_owned());
         Ok(Self{store:server.assistant_tokens.clone(),token,url,file})
     }
     pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
     pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
-    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","project_add","git_status","git_log","git_diff","git_branches","git_stage","git_discard","git_undo","git_commit","git_sync","git_branch","git_stash","git_history","schedules_list","schedule_get","schedule_save","schedule_delete","schedule_run_now","project_update","project_remove","ui_get_state","ui_open_tab","ui_focus_tab","ui_switch_project","ui_move_tab","settings_get","settings_set","settings_history","settings_undo"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
+    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":enabled_tool_names(),"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
 }
-impl Drop for Access{fn drop(&mut self){self.store.0.lock().unwrap().remove(&self.token);}}
+impl Drop for Access{fn drop(&mut self){self.store.release_hold(&self.token);}}
 
 pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
     if req.method()==axum::http::Method::OPTIONS{return StatusCode::NO_CONTENT.into_response();}
     let token=match bearer(&req){Ok(t)=>t,Err(r)=>return r};
-    let session=token.and_then(|t|s.assistant_tokens.0.lock().unwrap().get(t).cloned());
+    let session=token.and_then(|t|s.assistant_tokens.resolve(t));
     let caller=session.clone().unwrap_or_default();
     let allowed=if let Some(id)=session{
-        api::db(s.clone(),move|db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1 OR id IN (SELECT id FROM codex_sessions WHERE thread_id=?1))",[id],|r|r.get::<_,bool>(0))?)).await.unwrap_or(false)
+        let resolved = s.chats.assistant_canonical(&id);
+        api::db(s.clone(),move|db|Ok(is_live_assistant_session(db, &id, &resolved)?)).await.unwrap_or(false)
     }else{false};
     if !allowed{return (StatusCode::UNAUTHORIZED,Json(json!({"error":"A PPM Assistant session token is required"}))).into_response();}
     let msg=match message(req).await{Ok(v)=>v,Err(r)=>return r};
     let id=&msg["id"];
     let p=&msg["params"];
+    if msg["method"].as_str() == Some("tools/call") {
+        if let Some(name) = p["name"].as_str() {
+            let turn_session = s.chats.assistant_canonical(&caller);
+            if own_tool_brings_outside_text(name) {
+                s.assistant_provenance.mark_untrusted(&turn_session, UntrustedReason::Read);
+            }
+        }
+    }
     let result=match msg["method"].as_str(){
         Some("initialize")=>json!({"protocolVersion":match p["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ppm-assistant","version":"1.0.0"}}),
         Some("ping")=>json!({}),
         Some("tools/list")=>{
-            // The reference's order: projects_list and project_add first, the families, then project_update/remove, then the settings tools.
-            let mut tools=vec![json!({"name":"projects_list","title":"List PPM projects","description":"List the projects registered in PPM, with their folders. Every other tool takes one of these names.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}})];
-            tools.push(serde_json::from_str(include_str!("project-add-tool.json")).expect("project_add definition"));
-            let git: Vec<Value> = serde_json::from_str(include_str!("git-tools.json")).expect("git tool definitions");
-            tools.extend(git);
-            let schedules: Vec<Value> = serde_json::from_str(include_str!("schedule-tools.json")).expect("schedule tool definitions");
-            tools.extend(schedules);
-            let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
-            tools.extend(projects);
-            let ui: Vec<Value> = serde_json::from_str(include_str!("ui-tools.json")).expect("ui tool definitions");
-            tools.extend(ui);
-            if api::db(s, |db| Ok(settings_tools::tools_on(db))).await.unwrap_or(false) {
-                let settings: Vec<Value> = serde_json::from_str(include_str!("settings-tools.json")).expect("settings tool definitions");
-                tools.extend(settings);
+            let include_settings = api::db(s, |db| Ok(settings_tools::tools_on(db))).await.unwrap_or(false);
+            json!({"tools": all_tool_definitions(include_settings)})
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n|super::notebook_tools::TOOLS.contains(&n))=>{
+            match super::notebook_tools::call(&s,&caller,p["name"].as_str().unwrap_or_default(),&p["arguments"]).await{
+                Ok(value)=>text_result(&bounded_json(value,None),false),
+                Err(error)=>text_result(&error,true),
             }
-            json!({"tools":tools})
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n|super::watch_tools::TOOLS.contains(&n))=>{
+            let name=p["name"].as_str().unwrap_or_default();
+            let list_key=(name=="chat_list_watches").then_some("watches");
+            match super::watch_tools::call(&s,&caller,name,&p["arguments"]).await{
+                Ok(value)=>text_result(&bounded_json(value,list_key),false),
+                Err(error)=>text_result(&error,true),
+            }
         }
         Some("tools/call") if matches!(p["name"].as_str(),Some("settings_get"|"settings_history"))=>{
             let args=p["arguments"].clone();
@@ -122,6 +170,19 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
+pub(super) fn is_live_assistant_session(
+    db: &rusqlite::Connection,
+    raw_id: &str,
+    canonical_id: &str,
+) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)
+         AND EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?2 OR c.thread_id=?2)",
+        rusqlite::params![raw_id, canonical_id],
+        |r| r.get::<_, bool>(0),
+    )
+}
+
 pub(super) fn bounded_json(mut value:Value, list_key:Option<&str>)->String{
     use serde::Serialize;
     const MAX:usize=48*1024;
@@ -138,5 +199,91 @@ pub(super) fn bounded_json(mut value:Value, list_key:Option<&str>)->String{
         }else{
             return format!("{}\n… [answer cut at {MAX} bytes; narrow the request]",String::from_utf8_lossy(&buffer[..MAX-120]));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_db() -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE assistant_sessions(id TEXT PRIMARY KEY, provider TEXT NOT NULL, title TEXT NOT NULL, created TEXT NOT NULL);
+             CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT);",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn live_assistant_session_checks_raw_and_migrated_ids_and_revokes_on_delete() {
+        let db = mem_db();
+        let tokens = Tokens::default();
+        db.execute(
+            "INSERT INTO assistant_sessions VALUES('orig-1', 'codex', 'Asst', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO codex_sessions VALUES('orig-1', 'thread-99')", []).unwrap();
+
+        let tok = tokens.mint_held("orig-1");
+        assert_eq!(tokens.resolve(&tok).as_deref(), Some("orig-1"));
+        assert!(is_live_assistant_session(&db, "orig-1", "thread-99").unwrap());
+        assert!(!is_live_assistant_session(&db, "ordinary-project-chat", "ordinary-project-chat").unwrap());
+
+        // Deleting the assistant session row invalidates live check even before token revocation.
+        db.execute("DELETE FROM assistant_sessions WHERE id='orig-1'", []).unwrap();
+        assert!(!is_live_assistant_session(&db, "orig-1", "thread-99").unwrap());
+
+        // Revoking by session id invalidates the bearer token immediately.
+        assert!(tokens.revoke("orig-1"));
+        assert_eq!(tokens.resolve(&tok), None);
+    }
+
+    #[test]
+    fn migrated_session_with_stale_original_row_still_fails_when_resolved_id_missing() {
+        let db = mem_db();
+        db.execute(
+            "INSERT INTO assistant_sessions VALUES('orig-old', 'codex', 'Asst', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        // Migrated thread id was deleted (no codex_sessions mapping or row for `thread-gone`).
+        assert!(!is_live_assistant_session(&db, "orig-old", "thread-gone").unwrap());
+    }
+
+    #[test]
+    fn every_advertised_assistant_and_sessions_tool_is_in_tool_policy_own_mcp_tools() {
+        for tool in all_tool_definitions(true) {
+            let name = tool["name"].as_str().expect("assistant tool name");
+            let full = format!("mcp__ppm-assistant__{name}");
+            assert!(
+                super::tool_policy::OWN_MCP_TOOLS.contains(full.as_str()),
+                "Assistant MCP tool `{full}` advertised by /api/assistant-mcp tools/list is missing from tool_policy::OWN_MCP_TOOLS"
+            );
+        }
+        // Manager-only tools live in collab/tools.json but specs/mcp.rs hides them from Assistant
+        // sessions (`is_manager && !is_assistant`), matching TS `OWN_MCP_TOOLS`.
+        const MANAGER_ONLY_SESSIONS_TOOLS: &[&str] = &["report_to_assistant", "report_withdraw"];
+        let sessions: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json"))
+            .expect("collab/tools.json definitions");
+        for tool in sessions {
+            let name = tool["name"].as_str().expect("sessions tool name");
+            let full = format!("mcp__ppm-sessions__{name}");
+            if MANAGER_ONLY_SESSIONS_TOOLS.contains(&name) {
+                assert!(
+                    !super::tool_policy::OWN_MCP_TOOLS.contains(full.as_str()),
+                    "Manager-only tool `{full}` must not be in tool_policy::OWN_MCP_TOOLS"
+                );
+            } else {
+                assert!(
+                    super::tool_policy::OWN_MCP_TOOLS.contains(full.as_str()),
+                    "Sessions MCP tool `{full}` in collab/tools.json is missing from tool_policy::OWN_MCP_TOOLS"
+                );
+            }
+        }
+        assert!(!super::tool_policy::OWN_MCP_TOOLS.contains("mcp__ppm-assistant___x"));
+        assert!(!super::tool_policy::OWN_MCP_TOOLS.contains("mcp__ppm-sessions___x"));
     }
 }

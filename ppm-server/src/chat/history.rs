@@ -16,8 +16,8 @@ use std::{
 pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/sessions/{id}/messages", get(read))
 }
-pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
-    if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}
+/// The folder Claude keeps a project's transcripts in: the project's canonical path with everything but ASCII letters and digits as `-`.
+pub(crate) fn project_transcript_dir(path:&str)->Result<PathBuf,api::Failure>{
     let base = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".claude")))
@@ -28,7 +28,11 @@ pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    Ok(base.join("projects").join(slug).join(format!("{id}.jsonl")))
+    Ok(base.join("projects").join(slug))
+}
+pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
+    if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}
+    Ok(project_transcript_dir(path)?.join(format!("{id}.jsonl")))
 }
 fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
     if uuid::Uuid::parse_str(id).is_err() {

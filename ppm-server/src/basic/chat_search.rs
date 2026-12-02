@@ -1,6 +1,6 @@
 //! `GET /chat/search`: a project's chats by title, then by what was said in them.
 //!
-//! Content is searched in an FTS5 index (`search-index.db` beside the database) that is kept fresh lazily, as the reference
+//! Content is searched in an FTS5 index (`search-index-v3.db` beside the database; the older `search-index.db` is never opened) that is kept fresh lazily, as the reference
 //! does: a search lists the chats, starts a background pass that re-reads those whose conversation changed, and answers from
 //! what the index holds at that moment. The first search of a project therefore finds titles only.
 use super::appearance::{js_trim, utf16_len};
@@ -26,7 +26,12 @@ pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/search", get(search))
 }
 
-const INDEXER_VERSION: i64 = 5;
+/// Bumped when what an index row holds widens, so rows written before are read again (6: Codex, Antigravity and Cursor content;
+/// an index saved at 5 holds title-only rows for them, with a matching mtime).
+const INDEXER_VERSION: i64 = 6;
+/// FTS5 cannot gain a column, so the turn-aware index is a file of its own (`search-index-db.service.ts`); the old file is left alone.
+const SEARCH_INDEX_FILE: &str = "search-index-v3.db";
+const SEARCH_INDEX_SCHEMA_VERSION: i64 = 3;
 const MESSAGE_TEXT_CAP: usize = 64_000;
 const EVENT_TEXT_CAP: usize = 4000;
 const RECONCILE_BUDGET: usize = 200;
@@ -142,19 +147,30 @@ fn columns(msg: &Value) -> (String, String) {
 // ---- the index
 
 fn index_path(s: &Server) -> PathBuf {
-    s.home.join("search-index.db")
+    s.home.join(SEARCH_INDEX_FILE)
 }
 
-fn open_index(s: &Server) -> rusqlite::Result<Connection> {
+pub(crate) fn open_index(s: &Server) -> rusqlite::Result<Connection> {
     let c = Connection::open(index_path(s))?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
+    c.execute_batch("PRAGMA journal_mode = WAL;")?;
+    init_schema(&c)?;
+    Ok(c)
+}
+
+fn init_schema(c: &Connection) -> rusqlite::Result<()> {
+    // Every migration is behind the version check, as in the reference: a store a later build migrated is left exactly as it is.
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= SEARCH_INDEX_SCHEMA_VERSION {
+        return Ok(());
+    }
     c.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tool_text, session_id UNINDEXED, project_path UNINDEXED, message_id UNINDEXED, turn_id UNINDEXED, turn_n UNINDEXED, role UNINDEXED, ts UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
+        "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tool_text, session_id UNINDEXED, project_path UNINDEXED, message_id UNINDEXED, turn_id UNINDEXED, turn_n UNINDEXED, role UNINDEXED, ts UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
          CREATE TABLE IF NOT EXISTS session_meta (session_id TEXT PRIMARY KEY, project_path TEXT NOT NULL, provider_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', jsonl_mtime INTEGER NOT NULL DEFAULT 0, indexed_at INTEGER NOT NULL DEFAULT 0, msg_count INTEGER NOT NULL DEFAULT 0, indexer_version INTEGER NOT NULL DEFAULT 0);
          CREATE INDEX IF NOT EXISTS idx_session_meta_project ON session_meta(project_path);",
     )?;
-    Ok(c)
+    // Stamped only once the schema exists.
+    c.execute_batch(&format!("PRAGMA user_version = {SEARCH_INDEX_SCHEMA_VERSION}"))
 }
 
 fn is_stale(c: &Connection, id: &str, mtime: i64) -> bool {
@@ -168,7 +184,9 @@ fn is_stale(c: &Connection, id: &str, mtime: i64) -> bool {
 #[derive(Clone)]
 struct SessionInfo {
     id: String,
-    provider: &'static str,
+    provider: String,
+    /// The id the provider knows the chat by, which its history is read under (the Antigravity brain id, the Cursor session id).
+    history_id: String,
     title: Option<String>,
     created: String,
     updated: Option<String>,
@@ -179,33 +197,106 @@ fn stale_key(info: &SessionInfo) -> i64 {
     info.updated.as_deref().or(Some(info.created.as_str())).and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond()).unwrap_or(0)
 }
 
+/// The turn each message belongs to. Claude (`stampClaudeMessages`): by record uuid, else the turn of the message before it, never
+/// onto a real prompt the scan has no uuid for. Codex (`stampCodexMessages`): by the message's native turn id, none for a synthetic
+/// copy. A chat with no turn index is indexed without turn ids.
+fn stamp_turns(info: &SessionInfo, messages: &[Value]) -> Vec<Option<(String, i64)>> {
+    let mut out = vec![None; messages.len()];
+    let Some(path) = &info.path else { return out };
+    if info.provider == "codex" {
+        let Ok(stamps) = crate::tab_tools::codex_turns::turn_stamps(path) else { return out };
+        for (at, m) in messages.iter().enumerate() {
+            if m["synthetic"] != true {
+                out[at] = m["turnId"].as_str().and_then(|t| stamps.get(t)).cloned();
+            }
+        }
+        return out;
+    }
+    if info.provider != "claude" {
+        return out;
+    }
+    let Ok(scanned) = super::turns::scan(path) else { return out };
+    let mut last: Option<usize> = None;
+    for (at, m) in messages.iter().enumerate() {
+        let own = m["sdkUuid"].as_str().and_then(|u| scanned.of_uuid.get(u)).copied();
+        if own.is_some() {
+            last = own;
+        } else if real_prompt_message(m).is_some() {
+            last = None;
+        }
+        out[at] = last.map(|t| (scanned.turns[t].id.clone(), t as i64 + 1));
+    }
+    out
+}
+
+/// Codex rollouts larger than this are indexed up to this many bytes (the reference reads the whole file).
+const MAX_CODEX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+
+fn codex_messages(path: &std::path::Path) -> Vec<Value> {
+    let Ok(mut file) = std::fs::File::open(path) else { return vec![] };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0).min(MAX_CODEX_INDEX_BYTES);
+    match super::turns::read_lines(&mut file, 0, len) {
+        Ok(lines) => crate::tab_tools::codex_turns::rollout_messages(&lines),
+        Err(_) => vec![],
+    }
+}
+
 fn index_session(s: &Server, c: &Connection, project_path: &str, info: &SessionInfo, mtime: i64) -> rusqlite::Result<()> {
-    let messages: Vec<Value> = match &info.path {
-        Some(path) if info.provider == "claude" => match crate::chat::history::parse_transcript(s, path, &info.id) {
+    // Each provider's own history path, as the chat's history route reads it (`getFullMessages` of the reference).
+    let messages: Vec<Value> = match (info.provider.as_str(), &info.path) {
+        ("claude", Some(path)) => match crate::chat::history::parse_transcript(s, path, &info.id) {
             Ok(Some((history, _))) => history,
             _ => vec![],
         },
+        ("codex", Some(path)) => codex_messages(path),
+        ("antigravity", _) => crate::storage::open_known(&s.home, Some(s.db_id))
+            .ok()
+            .and_then(|db| crate::antigravity::history::load_history(&db, &s.home, &info.history_id).ok())
+            .unwrap_or_default(),
+        ("cursor", _) => crate::cursor::load_history(&info.history_id, Some(project_path)).unwrap_or_default(),
         _ => vec![],
     };
+    write_index(c, project_path, info, mtime, &messages)
+}
+
+/// When a session was indexed, in ms: later than any before it, so that "newest indexed first" is the order they were indexed in even
+/// when two sessions are written within one millisecond.
+fn indexed_at() -> i64 {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = now.max(last + 1);
+        match LAST.compare_exchange(last, next, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
+/// Replaces a session's rows with its messages, each stamped with the turn it belongs to, and records the version that wrote them.
+fn write_index(c: &Connection, project_path: &str, info: &SessionInfo, mtime: i64, messages: &[Value]) -> rusqlite::Result<()> {
+    let stamps = stamp_turns(info, messages);
     c.execute_batch("BEGIN")?;
     let done = (|| -> rusqlite::Result<()> {
         c.execute("DELETE FROM messages_fts WHERE session_id = ?1", [&info.id])?;
         let mut count = 0i64;
-        for msg in &messages {
+        for (at, msg) in messages.iter().enumerate() {
             let (text, tool_text) = columns(msg);
             if text.is_empty() && tool_text.is_empty() {
                 continue;
             }
+            let (turn_id, turn_n) = stamps[at].clone().map_or((None, None), |(id, n)| (Some(id), Some(n)));
             c.execute(
-                "INSERT INTO messages_fts (text, tool_text, session_id, project_path, message_id, turn_id, turn_n, role, ts) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7)",
-                params![text, tool_text, info.id, project_path, msg["id"].as_str().unwrap_or(""), msg["role"].as_str().unwrap_or(""), msg["timestamp"].as_str().unwrap_or("")],
+                "INSERT INTO messages_fts (text, tool_text, session_id, project_path, message_id, turn_id, turn_n, role, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![text, tool_text, info.id, project_path, msg["id"].as_str().unwrap_or(""), turn_id, turn_n, msg["role"].as_str().unwrap_or(""), msg["timestamp"].as_str().unwrap_or("")],
             )?;
             count += 1;
         }
         c.execute(
             "INSERT INTO session_meta (session_id, project_path, provider_id, title, jsonl_mtime, indexed_at, msg_count, indexer_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT(session_id) DO UPDATE SET project_path=excluded.project_path, provider_id=excluded.provider_id, title=excluded.title, jsonl_mtime=excluded.jsonl_mtime, indexed_at=excluded.indexed_at, msg_count=excluded.msg_count, indexer_version=excluded.indexer_version",
-            params![info.id, project_path, info.provider, info.title.clone().unwrap_or_default(), mtime, jiff::Timestamp::now().as_millisecond(), count, INDEXER_VERSION],
+            params![info.id, project_path, info.provider, info.title.clone().unwrap_or_default(), mtime, indexed_at(), count, INDEXER_VERSION],
         )?;
         Ok(())
     })();
@@ -259,11 +350,11 @@ fn start_backfill(s: &Server, project_path: &str, sessions: Vec<SessionInfo>) {
     });
 }
 
-fn indexed_count(c: &Connection, project_path: &str) -> i64 {
+pub(crate) fn indexed_count(c: &Connection, project_path: &str) -> i64 {
     c.query_row("SELECT COUNT(*) FROM session_meta WHERE project_path=?1 AND indexer_version=?2", params![project_path, INDEXER_VERSION], |r| r.get(0)).unwrap_or(0)
 }
 
-fn known_count(c: &Connection, project_path: &str) -> i64 {
+pub(crate) fn known_count(c: &Connection, project_path: &str) -> i64 {
     let stored: i64 = c.query_row("SELECT COUNT(*) FROM session_meta WHERE project_path=?1", [project_path], |r| r.get(0)).unwrap_or(0);
     stored.max(enumerated().lock().unwrap().get(project_path).copied().unwrap_or(0) as i64)
 }
@@ -281,16 +372,138 @@ fn fts_query(raw: &str) -> String {
         .join(" ")
 }
 
+// ---- what the AI's `search_sessions` reads (`session-search.ts`): the index as it is, nothing listed, nothing backfilled
+
+/// Most hits of either kind one AI search returns.
+pub(crate) const MAX_AI_SEARCH_HITS: usize = 20;
+/// Rows read per hit asked for, so several matches in one turn still leave enough turns.
+const ROWS_PER_HIT: usize = 5;
+
+pub(crate) struct TextHit {
+    pub session_id: String,
+    pub provider_id: String,
+    pub title: String,
+    pub turn_id: Option<String>,
+    pub turn_n: Option<i64>,
+    pub role: String,
+    pub ts: String,
+    pub snippet: String,
+}
+
+pub(crate) struct TitleHit {
+    pub session_id: String,
+    pub provider_id: String,
+    pub title: String,
+}
+
+/// The best content hit of each turn, matched in the `text` column only, quoted as plain text.
+pub(crate) fn ai_text_hits(c: &Connection, project_path: &str, raw_query: &str, limit: usize) -> rusqlite::Result<Vec<TextHit>> {
+    let matched = fts_query(raw_query);
+    let max = limit.clamp(1, MAX_AI_SEARCH_HITS);
+    if matched.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut stmt = c.prepare(
+        "SELECT messages_fts.session_id, COALESCE(meta.provider_id, ''), COALESCE(meta.title, ''), messages_fts.turn_id, messages_fts.turn_n, messages_fts.role, messages_fts.ts, \
+         snippet(messages_fts, 0, '', '', '…', 16) \
+         FROM messages_fts LEFT JOIN session_meta AS meta ON meta.session_id = messages_fts.session_id \
+         WHERE messages_fts MATCH ?1 AND messages_fts.project_path = ?2 ORDER BY bm25(messages_fts) LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![format!("{{text}} : ({matched})"), project_path, (max * ROWS_PER_HIT) as i64], |r| {
+        Ok(TextHit {
+            session_id: r.get(0)?,
+            provider_id: r.get(1)?,
+            title: r.get(2)?,
+            turn_id: r.get::<_, Option<String>>(3)?,
+            turn_n: r.get::<_, Option<rusqlite::types::Value>>(4)?.and_then(|v| match v {
+                rusqlite::types::Value::Integer(n) => Some(n),
+                rusqlite::types::Value::Text(t) => t.parse().ok(),
+                _ => None,
+            }),
+            role: r.get(5)?,
+            ts: r.get(6)?,
+            snippet: r.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let row = row?;
+        let key = format!("{}\0{}", row.session_id, row.turn_id.clone().unwrap_or_else(|| format!("?{}", row.ts)));
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(row);
+        if out.len() >= max {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Sessions of the project whose indexed title holds the whole query, newest indexed first.
+pub(crate) fn ai_title_hits(c: &Connection, project_path: &str, raw_query: &str, limit: usize) -> rusqlite::Result<Vec<TitleHit>> {
+    let q = js_trim(raw_query);
+    if q.is_empty() {
+        return Ok(vec![]);
+    }
+    let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let mut stmt = c.prepare(
+        "SELECT session_id, provider_id, title FROM session_meta WHERE project_path = ?1 AND title != '' AND title LIKE ?2 ESCAPE '\\' ORDER BY indexed_at DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![project_path, pattern, limit.clamp(1, MAX_AI_SEARCH_HITS) as i64], |r| Ok(TitleHit { session_id: r.get(0)?, provider_id: r.get(1)?, title: r.get(2)? }))?;
+    rows.collect()
+}
+
 // ---- the route
 
 fn iso(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms).map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default()
 }
 
+/// Most bytes of a transcript's head read to find its opening prompt.
+const TITLE_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+struct Titled {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    title: String,
+}
+
+/// Titles read from transcripts, by path and the size and mtime they were read under: a search of the chat list asks for every
+/// chat's title before it asks whether the chat changed, so a title is read again only when its file did.
+static TITLES: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, Titled>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Titles read from disk, for the test that a second search reads none.
+static TITLE_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn titled(path: &std::path::Path, codex: bool) -> String {
+    let stamp = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    if let Some((size, modified)) = stamp {
+        if let Some(t) = TITLES.lock().unwrap_or_else(|e| e.into_inner()).get(path).filter(|t| t.size == size && t.modified == modified) {
+            return t.title.clone();
+        }
+    }
+    TITLE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let title = if codex { crate::tab_tools::codex_turns::rollout_title(path).unwrap_or_else(|| "Codex session".into()) } else { first_prompt(path) };
+    if let Some((size, modified)) = stamp {
+        let mut cache = TITLES.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 50_000 {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), Titled { size, modified, title: title.clone() });
+    }
+    title
+}
+
+
 /// What the reference lists a chat under when nothing named it: its first prompt on one line, or "Chat".
 fn first_prompt(path: &std::path::Path) -> String {
-    let Ok(bytes) = std::fs::read(path) else { return "Chat".into() };
-    for line in bytes.split(|&b| b == b'\n') {
+    use std::io::{BufRead, Read};
+    let Ok(file) = std::fs::File::open(path) else { return "Chat".into() };
+    // Only the head of the file is read: a prompt past it is not looked for, and a line cut by the limit does not parse.
+    for line in std::io::BufReader::new(file.take(TITLE_READ_BYTES)).split(b'\n') {
+        let Ok(line) = line else { break };
+        let line = line.as_slice();
         let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
         if record["type"] != "user" || !super::turns::real_prompt(&record) {
             continue;
@@ -308,22 +521,113 @@ fn first_prompt(path: &std::path::Path) -> String {
     "Chat".into()
 }
 
+/// The project's chats as the chat list shows them: its rows for every provider, and the Antigravity and Cursor sessions that are on
+/// disk with no row of ours (`chatService.listSessions(undefined, projectPath)`).
 fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::Result<Vec<SessionInfo>> {
-    let mut stmt = c.prepare("SELECT s.id, s.created, x.id IS NOT NULL FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id WHERE coalesce(s.project,'__assistant__')=?1 ORDER BY s.rowid")?;
-    let rows = stmt.query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let project_path = crate::api::chat_project_path(c, home, name).ok();
+    let mut stmt = c.prepare(
+        "SELECT s.id, s.created, c.id IS NOT NULL, ag.id IS NOT NULL, cur.id IS NOT NULL, coalesce(ag.acp_id, cur.cli_id), st.title, s.title, coalesce(o.provider, ''), c.thread_id
+         FROM chat_sessions s
+         LEFT JOIN codex_sessions c ON c.id=s.id
+         LEFT JOIN antigravity_sessions ag ON ag.id=s.id
+         LEFT JOIN cursor_sessions cur ON cur.id=s.id
+         LEFT JOIN other_chat_providers o ON o.id=s.id
+         LEFT JOIN session_titles st ON st.session_id=coalesce(c.thread_id, ag.acp_id, cur.cli_id, s.id)
+         WHERE coalesce(s.project,'__assistant__')=?1 ORDER BY s.rowid",
+    )?;
+    let rows = stmt
+        .query_map([name], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(9)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // Antigravity's sessions on disk, with what the disk says of each (`listSessionsByDir`), and Cursor's that ran in this folder.
+    let agy_disk: Vec<(String, String, String, String)> = project_path.as_deref().map(|p| crate::antigravity::history::list_disk_sessions(c, home, p)).unwrap_or_default();
+    let cursor_disk: Vec<(String, String, String)> = project_path.as_deref().map(crate::cursor::list_project_disk_sessions).unwrap_or_default();
     let mut out = Vec::new();
-    for (id, created, codex) in rows {
+    let mut seen = HashSet::new();
+    for (id, created, codex, agy, cursor, mapped, custom, plain, thread) in rows {
+        if agy || cursor {
+            // A chat is the provider's own session under the id that provider gave it; one that never ran has no conversation to find.
+            let Some(history_id) = mapped else { continue };
+            seen.insert(history_id.clone());
+            let (provider, disk_title, updated) = if agy {
+                let found = agy_disk.iter().find(|d| d.0 == history_id);
+                ("antigravity", found.map(|d| d.1.clone()), found.map(|d| d.3.clone()))
+            } else {
+                let file = crate::cursor::find_store_db(&history_id, project_path.as_deref());
+                let modified = file.and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
+                ("cursor", cursor_disk.iter().find(|d| d.0 == history_id).map(|d| d.1.clone()), modified)
+            };
+            out.push(SessionInfo { id: history_id.clone(), provider: provider.into(), history_id, title: Some(custom.or(disk_title).or(plain).unwrap_or_default()), created, updated, path: None });
+            continue;
+        }
         let (transcript, _, _) = transcript_of(c, home, &id)?;
         let file = transcript.file.filter(|_| transcript.exists);
         // The reference lists what has a conversation on disk: a chat that never ran is not there to find.
         let Some(path) = file.as_ref() else { continue };
+        seen.insert(id.clone());
+        seen.extend(thread);
         // A name kept beside the conversation (a rename, or the title the first message was sent under), else its opening prompt.
         let stored: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&id], |r| r.get(0)).optional()?;
-        let title = Some(stored.unwrap_or_else(|| first_prompt(path)));
+        let title = Some(stored.unwrap_or_else(|| titled(path, codex)));
         let updated = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
-        out.push(SessionInfo { id, provider: if codex { "codex" } else { "claude" }, title, created, updated, path: file });
+        out.push(SessionInfo { history_id: id.clone(), id, provider: if codex { "codex" } else { "claude" }.into(), title, created, updated, path: file });
     }
-    Ok(out)
+    for (id, title, created, updated) in agy_disk {
+        if seen.insert(id.clone()) {
+            out.push(SessionInfo { history_id: id.clone(), id, provider: "antigravity".into(), title: Some(title), created, updated: Some(updated), path: None });
+        }
+    }
+    for (id, title, created) in cursor_disk {
+        if seen.insert(id.clone()) {
+            let modified = crate::cursor::find_store_db(&id, project_path.as_deref()).and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
+            out.push(SessionInfo { history_id: id.clone(), id, provider: "cursor".into(), title: Some(title), created, updated: modified, path: None });
+        }
+    }
+    // Claude's transcripts and Codex's rollouts of the project that no chat row of ours names (`listSessionsByDir`).
+    let stored_title = |id: &str| c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [id], |r| r.get::<_, String>(0)).optional().ok().flatten();
+    if let Some(dir) = project_path.as_deref().and_then(|p| crate::chat::history::project_transcript_dir(p).ok()) {
+        let mut files: Vec<(String, std::path::PathBuf, i64)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                let id = path.file_name()?.to_str()?.strip_suffix(".jsonl")?.to_owned();
+                uuid::Uuid::parse_str(&id).ok()?;
+                let modified = e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+                Some((id, path, modified))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, path, modified) in files {
+            if seen.insert(id.clone()) {
+                let title = stored_title(&id).unwrap_or_else(|| titled(&path, false));
+                out.push(SessionInfo { history_id: id.clone(), id, provider: "claude".into(), title: Some(title), created: iso(modified), updated: Some(iso(modified)), path: Some(path) });
+            }
+        }
+    }
+    if let Some(path) = project_path.as_deref() {
+        for r in crate::tab_tools::codex_turns::project_rollouts(home, crate::tab_tools::codex_turns::default_sessions_root(), path) {
+            if seen.insert(r.id.clone()) {
+                let title = stored_title(&r.id).unwrap_or_else(|| titled(&r.path, true));
+                out.push(SessionInfo { history_id: r.id.clone(), id: r.id, provider: "codex".into(), title: Some(title), created: r.created.unwrap_or_else(|| iso(r.modified_ms)), updated: Some(iso(r.modified_ms)), path: Some(r.path) });
+            }
+        }
+    }
+    // The order the reference indexes in: a manager chat, then a pinned one, then the most recently active first (`compareSessionsByActivity`).
+    let rank = |id: &str| -> u8 {
+        if c.query_row("SELECT 1 FROM manager_chats WHERE session_id=?1", [id], |_| Ok(())).is_ok() {
+            0
+        } else if c.query_row("SELECT 1 FROM session_pins WHERE session_id=?1", [id], |_| Ok(())).is_ok() {
+            1
+        } else {
+            2
+        }
+    };
+    let mut ranked: Vec<(u8, SessionInfo)> = out.into_iter().map(|s| (rank(&s.id), s)).collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(stale_key(&b.1).cmp(&stale_key(&a.1))));
+    Ok(ranked.into_iter().map(|(_, s)| s).collect())
 }
 
 fn results_page_limit(raw: Option<&String>) -> i64 {
@@ -438,4 +742,233 @@ async fn search(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw)
         }
     });
     Ok(ok(json!({"results": results, "indexing": indexing})))
+}
+
+#[cfg(test)]
+mod ai_search_tests {
+    use super::*;
+
+    fn claude_prompt_line(text: &str) -> String {
+        json!({"type":"user","uuid":"aaaaaaaa-0000-4000-8000-000000000001","promptId":"pppppppp-0000-4000-8000-000000000001","message":{"role":"user","content":text}}).to_string() + "\n"
+    }
+
+    #[test]
+    fn a_title_is_read_from_its_file_once_and_again_only_when_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("tt-titles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (claude, codex) = (dir.join("c.jsonl"), dir.join("rollout.jsonl"));
+        std::fs::write(&claude, claude_prompt_line("Plan the harbour")).unwrap();
+        std::fs::write(&codex, json!({"type":"session_meta","payload":{"id":"x","cwd":"/p"}}).to_string() + "\n" + &json!({"type":"event_msg","payload":{"type":"user_message","message":"Feed the gulls"}}).to_string() + "\n").unwrap();
+        let reads = || TITLE_READS.load(std::sync::atomic::Ordering::Relaxed);
+        let start = reads();
+        assert_eq!(titled(&claude, false), "Plan the harbour");
+        assert_eq!(titled(&codex, true), "Feed the gulls");
+        assert_eq!(reads() - start, 2);
+        // A second search of the chat list: the same answers, no file opened (the files could not even be read).
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&claude, &codex] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        assert_eq!(titled(&claude, false), "Plan the harbour");
+        assert_eq!(titled(&codex, true), "Feed the gulls");
+        assert_eq!(reads() - start, 2, "a title whose file did not change is not read again");
+        for f in [&claude, &codex] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // The file grew: it is read again.
+        let mut grown = std::fs::read_to_string(&claude).unwrap();
+        grown.push_str(&claude_prompt_line("Another"));
+        std::fs::write(&claude, grown).unwrap();
+        assert_eq!(titled(&claude, false), "Plan the harbour");
+        assert_eq!(reads() - start, 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_the_head_of_a_transcript_is_read_for_its_title() {
+        let dir = std::env::temp_dir().join(format!("tt-titles-head-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.jsonl");
+        // One line of junk longer than the head that is read, then a prompt that is never reached.
+        let mut text = "x".repeat(TITLE_READ_BYTES as usize + 1024);
+        text.push('\n');
+        text.push_str(&claude_prompt_line("Too late"));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(first_prompt(&path), "Chat");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn index() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        init_schema(&c).unwrap();
+        c
+    }
+
+    fn row(c: &Connection, session: &str, project: &str, turn: Option<(&str, i64)>, text: &str, tool_text: &str, ts: &str) {
+        c.execute(
+            "INSERT INTO messages_fts (text, tool_text, session_id, project_path, message_id, turn_id, turn_n, role, ts) VALUES (?1, ?2, ?3, ?4, 'm', ?5, ?6, 'user', ?7)",
+            params![text, tool_text, session, project, turn.map(|t| t.0), turn.map(|t| t.1), ts],
+        )
+        .unwrap();
+    }
+
+    fn meta(c: &Connection, session: &str, project: &str, title: &str, indexed_at: i64) {
+        c.execute("INSERT INTO session_meta (session_id, project_path, provider_id, title, indexed_at) VALUES (?1, ?2, 'claude', ?3, ?4)", params![session, project, title, indexed_at]).unwrap();
+    }
+
+    #[test]
+    fn the_schema_is_stamped_version_3_once() {
+        let c = index();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+    }
+
+    #[test]
+    fn a_store_a_newer_build_migrated_is_left_exactly_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("tt-v4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("search-index-v3.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT); CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, other TEXT); PRAGMA user_version = 4;").unwrap();
+        }
+        let schema = |c: &Connection| -> Vec<(String, String, String)> {
+            let mut st = c.prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_schema ORDER BY name").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let before = schema(&Connection::open(&path).unwrap());
+        let c = Connection::open(&path).unwrap();
+        init_schema(&c).unwrap();
+        assert_eq!(schema(&c), before, "no table, index or view is created, altered or dropped");
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 4, "and the version is not stamped over");
+    }
+
+    #[test]
+    fn an_index_saved_before_content_was_widened_is_read_again_and_gains_the_content() {
+        let c = index();
+        // A title-only row as the previous build wrote it for a Codex chat: its version is 5 and its mtime still matches.
+        c.execute("INSERT INTO session_meta (session_id, project_path, provider_id, title, jsonl_mtime, indexed_at, msg_count, indexer_version) VALUES ('cx', '/p', 'codex', 'Count the narwhal pod', 1000, 1, 0, 5)", []).unwrap();
+        assert!(ai_text_hits(&c, "/p", "narwhal", 10).unwrap().is_empty());
+        assert!(is_stale(&c, "cx", 1000), "a row written by an earlier indexer is stale although the file did not change");
+        let dir = std::env::temp_dir().join(format!("tt-reindex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        let rec = |kind: &str, payload: Value| json!({"timestamp":"2026-12-01T10:00:00.000Z","type":kind,"payload":payload}).to_string();
+        let lines = [
+            rec("event_msg", json!({"type":"task_started","turn_id":"turn-1"})),
+            rec("event_msg", json!({"type":"user_message","message":"Count the narwhal pod"})),
+            rec("event_msg", json!({"type":"agent_message","message":"seven narwhals"})),
+            rec("event_msg", json!({"type":"task_complete","turn_id":"turn-1"})),
+        ];
+        std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let info = SessionInfo { id: "cx".into(), provider: "codex".into(), history_id: "cx".into(), title: Some("Count the narwhal pod".into()), created: String::new(), updated: None, path: Some(path.clone()) };
+        write_index(&c, "/p", &info, 1000, &codex_messages(&path)).unwrap();
+        let hits = ai_text_hits(&c, "/p", "narwhal", 10).unwrap();
+        assert_eq!(hits.len(), 1, "one hit for the turn, and the old title row did not make a second");
+        assert_eq!((hits[0].turn_id.as_deref(), hits[0].turn_n), (Some("turn-1"), Some(1)));
+        assert!(!is_stale(&c, "cx", 1000), "and the row now carries the current version");
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM session_meta WHERE session_id='cx'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn a_cursor_or_antigravity_chat_is_indexed_by_its_content_with_no_turn_to_name() {
+        let c = index();
+        let info = |provider: &str| SessionInfo { id: format!("{provider}-1"), provider: provider.into(), history_id: format!("{provider}-1"), title: Some("t".into()), created: String::new(), updated: None, path: None };
+        let messages = vec![
+            json!({"id":"m0","role":"user","content":"find the platypus","timestamp":"2026-12-01T10:00:00.000Z"}),
+            json!({"id":"m1","role":"assistant","content":"the platypus is here","timestamp":"2026-12-01T10:00:01.000Z"}),
+        ];
+        for provider in ["cursor", "antigravity"] {
+            write_index(&c, "/p", &info(provider), 5, &messages).unwrap();
+        }
+        let hits = ai_text_hits(&c, "/p", "platypus", 10).unwrap();
+        let mut seen: Vec<_> = hits.iter().map(|h| (h.session_id.as_str(), h.provider_id.as_str(), h.turn_id.is_none())).collect();
+        seen.sort();
+        assert!(seen.contains(&("antigravity-1", "antigravity", true)) && seen.contains(&("cursor-1", "cursor", true)), "{seen:?}");
+        assert!(ai_text_hits(&c, "/other", "platypus", 10).unwrap().is_empty(), "another project finds nothing");
+    }
+
+    #[test]
+    fn a_codex_chat_is_indexed_by_its_content_and_stamped_by_native_turn() {
+        let dir = std::env::temp_dir().join(format!("tt-codex-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        let rec = |kind: &str, payload: Value| json!({"timestamp":"2026-12-01T10:00:00.000Z","type":kind,"payload":payload}).to_string();
+        let lines = [
+            rec("event_msg", json!({"type":"task_started","turn_id":"turn-1"})),
+            rec("event_msg", json!({"type":"user_message","message":"find the narwhal"})),
+            rec("event_msg", json!({"type":"agent_message","message":"the narwhal is here"})),
+            rec("event_msg", json!({"type":"task_complete","turn_id":"turn-1"})),
+        ];
+        std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let info = SessionInfo { id: "cx".into(), provider: "codex".into(), history_id: "cx".into(), title: None, created: String::new(), updated: None, path: Some(path.clone()) };
+        let messages = codex_messages(&path);
+        assert_eq!(messages.len(), 2);
+        let stamps = stamp_turns(&info, &messages);
+        assert_eq!(stamps, vec![Some(("turn-1".to_string(), 1)), Some(("turn-1".to_string(), 1))]);
+    }
+
+    #[test]
+    fn only_the_text_column_is_matched_and_a_turn_is_named_once() {
+        let c = index();
+        meta(&c, "s1", "/p", "Plan", 1);
+        row(&c, "s1", "/p", Some(("t1", 1)), "we chose zebrafinch for the logo", "", "2026-12-01T10:00:00Z");
+        row(&c, "s1", "/p", Some(("t1", 1)), "zebrafinch again in the same turn", "", "2026-12-01T10:00:01Z");
+        row(&c, "s1", "/p", Some(("t2", 2)), "nothing here", "password=hunter2 zebrafinch", "2026-12-01T10:00:02Z");
+        row(&c, "s2", "/other", Some(("t9", 1)), "zebrafinch in another project", "", "2026-12-01T10:00:03Z");
+        row(&c, "s1", "/p", None, "zebra before the turn was known", "", "2026-12-01T10:00:04Z");
+        let hits = ai_text_hits(&c, "/p", "zebrafinch", 10).unwrap();
+        let turns: Vec<_> = hits.iter().map(|h| (h.session_id.as_str(), h.turn_id.clone(), h.turn_n)).collect();
+        assert_eq!(turns, vec![("s1", Some("t1".to_string()), Some(1))], "tool text and other projects are not read, one hit per turn");
+        assert_eq!(hits[0].title, "Plan");
+        let prefix = ai_text_hits(&c, "/p", "zebra", 10).unwrap();
+        assert_eq!(prefix.len(), 2, "prefix match: the first turn, and the message with no turn yet");
+        assert!(prefix.iter().any(|h| h.turn_id.is_none()));
+        assert!(ai_text_hits(&c, "/p", "***", 10).unwrap().is_empty());
+        assert_eq!(ai_text_hits(&c, "/p", "zebra", 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn titles_match_the_whole_query_literally_newest_indexed_first() {
+        let c = index();
+        meta(&c, "a", "/p", "100% sure plan", 1);
+        meta(&c, "b", "/p", "Plan_b", 3);
+        meta(&c, "c", "/p", "plan c", 2);
+        meta(&c, "d", "/other", "plan d", 9);
+        meta(&c, "e", "/p", "", 9);
+        let ids = |q: &str| ai_title_hits(&c, "/p", q, 10).unwrap().into_iter().map(|t| t.session_id).collect::<Vec<_>>();
+        assert_eq!(ids("plan"), vec!["b", "c", "a"]);
+        assert_eq!(ids("100%"), vec!["a"], "a % in the query is a character, not a wildcard");
+        assert_eq!(ids("plan_b"), vec!["b"]);
+        assert!(ids("pla_").is_empty(), "nor is _");
+        assert!(ids("   ").is_empty());
+    }
+    #[test]
+    fn messages_are_stamped_by_record_uuid_and_never_onto_an_unknown_prompt() {
+        let dir = std::env::temp_dir().join(format!("tt-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let user = |uuid: &str, pid: &str, text: &str| json!({"type":"user","uuid":uuid,"promptId":pid,"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":text}}).to_string();
+        let reply = |uuid: &str| json!({"type":"assistant","uuid":uuid,"timestamp":"2026-12-01T10:00:01.000Z","message":{"id":format!("msg_{uuid}"),"role":"assistant","content":[{"type":"text","text":"ok"}]}}).to_string();
+        std::fs::write(&path, [user("u1", "p1", "first"), reply("r1"), user("u2", "p2", "second"), reply("r2")].join("\n") + "\n").unwrap();
+        let info = SessionInfo { id: "s".into(), provider: "claude".into(), history_id: "s".into(), title: None, created: String::new(), updated: None, path: Some(path) };
+        let messages = vec![
+            json!({"role":"user","content":"first","sdkUuid":"u1"}),
+            json!({"role":"assistant","content":"merged, no uuid"}),
+            json!({"role":"assistant","content":"ok","sdkUuid":"r2"}),
+            json!({"role":"user","content":"written after the scan","sdkUuid":"u3"}),
+            json!({"role":"assistant","content":"its answer"}),
+        ];
+        let stamps = stamp_turns(&info, &messages);
+        assert_eq!(stamps[0], Some(("u:u1".to_string(), 1)));
+        assert_eq!(stamps[1], Some(("u:u1".to_string(), 1)), "a message with no uuid takes the turn before it");
+        assert_eq!(stamps[2], Some(("u:u2".to_string(), 2)));
+        assert_eq!(stamps[3], None, "a real prompt the scan has not seen opens no known turn");
+        assert_eq!(stamps[4], None);
+        let other = SessionInfo { provider: "codex".into(), ..info };
+        assert!(stamp_turns(&other, &messages).iter().all(Option::is_none));
+    }
 }

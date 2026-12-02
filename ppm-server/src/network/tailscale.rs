@@ -643,6 +643,34 @@ async fn read_state(s: &Server, name: Option<&str>) -> SetupState {
     state
 }
 
+/// PPM's Tailscale Service address while the service is on, approved and pointing at PPM.
+pub async fn active_service_url(s: &Server) -> Option<String> {
+    let setting = read_service_setting(s).await;
+    if setting.enabled == Some(false) || tailscale_binary().is_none() {
+        return None;
+    }
+    // On Linux, if tailscaled's local socket is absent (e.g. tailscaled stopped or sandboxed),
+    // avoid spawning CLI probes that only wait to fail.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("PPM_TAILSCALE_BIN").is_none()
+        && !std::path::Path::new("/run/tailscale/tailscaled.sock").exists()
+        && !std::path::Path::new("/var/run/tailscale/tailscaled.sock").exists()
+    {
+        return None;
+    }
+    let state = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        read_state(s, None),
+    )
+    .await
+    .ok()?;
+    if state.enabled && state.service_approved && state.service_points_at_ppm {
+        state.service_url
+    } else {
+        None
+    }
+}
+
 fn reject_cross_origin(headers: &HeaderMap) -> Result<(), Response> {
     let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
         return Ok(());

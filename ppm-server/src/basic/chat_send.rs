@@ -134,7 +134,7 @@ async fn send(State(s): State<Server>, Path((name, raw_id)): Path<(String, Strin
     }
     let mut message = Map::new();
     message.insert("content".into(), body["content"].clone());
-    for key in ["model", "effort", "thinking", "images", "timeoutMs", "permissionMode", "replyTo", "priority"] {
+    for key in ["model", "effort", "thinking", "images", "timeoutMs", "permissionMode", "replyTo", "priority", "notifyOnDone"] {
         if let Some(v) = body.get(key) {
             message.insert(key.into(), v.clone());
         }

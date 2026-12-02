@@ -8,9 +8,11 @@ import {createECDH,generateKeyPairSync,randomBytes} from "node:crypto";
 
 const peers=JSON.parse(readFileSync("/scratch/peers.json","utf8"));
 const goodToken="123456789:"+"A".repeat(35);
+const rsPort=Number(process.env.PPM_RS_PORT||8343);
+const tsPort=Number(process.env.PPM_TS_PORT||8345);
 const servers=[
-  ["rust",8343,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
-  ["ts",8345,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
+  ["rust",rsPort,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+  ["ts",tsPort,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
 ];
 const norm=value=>JSON.parse(JSON.stringify(value)
   .replace(/localhost:\d+/g,"localhost:PORT")
@@ -97,6 +99,12 @@ async function scenario(label,port,token,peer){
   rec("telegram bot saved",await call("GET","/api/settings/telegram"));
   rec("telegram test no chat",await call("POST","/api/settings/telegram/test"));
   rec("telegram status with bot",await call("GET","/api/notifications/telegram"));
+  // Same bot id on the Assistant's Telegram bot reports sharedWithPPMBot=true; another bot or clearing clears it.
+  rec("assistant bot same as notify",await call("PUT","/api/settings/clawbot/telegram",{bot_token:"123456789:"+"C".repeat(35)}));
+  rec("telegram status shared true",await call("GET","/api/notifications/telegram"));
+  rec("assistant bot different",await call("PUT","/api/settings/clawbot/telegram",{bot_token:"987654321:"+"D".repeat(35)}));
+  rec("telegram status shared false",await call("GET","/api/notifications/telegram"));
+  rec("assistant bot cleared",await call("PUT","/api/settings/clawbot/telegram",{bot_token:""}));
   rec("telegram disconnect none",await call("DELETE","/api/notifications/telegram/chats/4242"));
   const push=message=>fetch("http://127.0.0.1:"+peer.telegram+"/__push",{method:"POST",body:JSON.stringify({message_id:1,date:0,...message})});
   const connect=async(chat,from,expectChats)=>{

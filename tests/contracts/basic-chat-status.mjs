@@ -22,7 +22,6 @@ const shape = (view) => {
     s.lastUserMessageAt = mark(s.lastUserMessageAt);
     if (s.lastTurn) s.lastTurn.at = mark(s.lastTurn.at);
     if (s.pending) s.pending.since = mark(s.pending.since);
-    delete s.unreadType; // the Rust server does not mark a finished turn unread (docs/deviations.md)
   });
   return view;
 };

@@ -39,6 +39,29 @@ fn is_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
 }
 
+/// The tables that map a chat's row id to the id its provider gave it later (Codex thread, Antigravity ACP session,
+/// Cursor CLI session): the Rust form of the reference's `migrated_to`, the provider's id being the one the chat goes by.
+pub(crate) const PROVIDER_ID_MAPS: [(&str, &str); 3] = [("codex_sessions", "thread_id"), ("antigravity_sessions", "acp_id"), ("cursor_sessions", "cli_id")];
+
+/// SQL for every id the chat `?1` went by: `?1` itself and the row whose provider id it is (`sessionIdAliases`).
+pub(crate) const ALIASES_OF_P1: &str = "(?1,(SELECT id FROM codex_sessions WHERE thread_id=?1),(SELECT id FROM antigravity_sessions WHERE acp_id=?1),(SELECT id FROM cursor_sessions WHERE cli_id=?1))";
+
+/// The id a chat goes by now (`resolveMigratedSession`): the id its provider gave it, else the id given.
+pub(crate) fn live_id(c: &Connection, id: &str) -> String {
+    for (table, column) in PROVIDER_ID_MAPS {
+        let mapped = c.query_row(&format!("SELECT {column} FROM {table} WHERE id=?1 AND {column} IS NOT NULL"), [id], |r| r.get::<_, String>(0));
+        if let Ok(mapped) = mapped {
+            return mapped;
+        }
+    }
+    id.to_owned()
+}
+
+/// The row id behind a provider's id, when `id` is one.
+pub(crate) fn row_of_provider_id(c: &Connection, id: &str) -> Option<String> {
+    PROVIDER_ID_MAPS.iter().find_map(|(table, column)| c.query_row(&format!("SELECT id FROM {table} WHERE {column}=?1"), [id], |r| r.get(0)).ok())
+}
+
 /// The row id a session is known by here: its own, or the one whose Codex/Antigravity/Cursor provider id it names.
 fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, String)>> {
     if let Some(found) = c
@@ -169,6 +192,7 @@ fn clear_unread(c: &Connection, id: &str) -> rusqlite::Result<()> {
 }
 
 async fn unread_list(State(s): State<Server>, Path(name): Path<String>) -> Reply {
+    s.unread_order.flush().await;
     let home = s.home.clone();
     db(s, move |c| {
         chat_project_path(c, &home, &name)?;
@@ -191,20 +215,35 @@ async fn unread_list(State(s): State<Server>, Path(name): Path<String>) -> Reply
     .await
 }
 
-async fn read(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+pub(crate) async fn mark_session_read_ordered(s: Server, name: String, id: String) -> Reply {
+    let _unread_guard = s.unread_order.enter().await;
     let events = s.clone();
     let home = s.home.clone();
+    let canonical = s.chats.canonical_of(&id);
     let reply = db(s, move |c| {
         chat_project_path(c, &home, &name)?;
         clear_unread(c, &id)?;
-        Ok((ok(json!({"id":id,"unreadCount":0})), id))
+        let mut feed_changed = crate::notifications::feed::mark_session_read(c, &id)?;
+        if canonical != id {
+            clear_unread(c, &canonical)?;
+            feed_changed |= crate::notifications::feed::mark_session_read(c, &canonical)?;
+        }
+        Ok((ok(json!({"id":id,"unreadCount":0})), id, feed_changed))
     })
     .await?;
+    if reply.2 {
+        broadcast(&events, json!({"type": crate::notifications::feed::CHANGED_EVENT}));
+    }
     broadcast(&events, json!({"type":"session:unread_changed","sessionId":reply.1,"unreadCount":0,"unreadType":Value::Null,"projectName":""}));
     Ok(reply.0)
 }
 
+async fn read(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    mark_session_read_ordered(s, name, id).await
+}
+
 async fn mark_unread(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let _unread_guard = s.unread_order.enter().await;
     let events = s.clone();
     let home = s.home.clone();
     let (reply, project, title) = db(s, move |c| {
@@ -225,6 +264,7 @@ async fn mark_unread(State(s): State<Server>, Path((name, id)): Path<(String, St
 }
 
 async fn read_many(State(s): State<Server>, body: Bytes) -> Reply {
+    let _unread_guard = s.unread_order.enter().await;
     let events = s.clone();
     let ids = db(s, move |c| {
         let body = json_body(&body).map_err(server_error)?;
@@ -339,20 +379,53 @@ async fn running(State(s): State<Server>, Path(name): Path<String>) -> Reply {
 
 // ---- deleting ----
 
-/// Every row PPM keeps about the chat, then its conversation file. The chat's own tables go with it by cascade.
-/// Returns every session ID (row id, mapped Codex/Antigravity/Cursor provider id, and requested id) that was deleted.
-pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, project: &str, path: &str, id: &str) -> Result<Vec<String>, Failure> {
-    let row = row_id(c, id)?;
-    let mut rows: Vec<String> = row.iter().map(|(r, _, _)| r.clone()).chain(std::iter::once(id.to_owned())).collect();
-    if let Some((r, _, _)) = &row {
-        for sql in [
-            "SELECT thread_id FROM codex_sessions WHERE id=?1",
-            "SELECT acp_id FROM antigravity_sessions WHERE id=?1",
-            "SELECT cli_id FROM cursor_sessions WHERE id=?1",
-        ] {
-            if let Ok(Some(mapped)) = c.query_row(sql, [r], |x| x.get::<_, Option<String>>(0)).optional() {
-                if let Some(m) = mapped {
-                    if !rows.contains(&m) {
+/// Result of deleting one chat's rows inside a SQLite transaction. Non-DB side effects
+/// (`tab_tools::forget_session`, transcript file removal) are deferred to [`apply_side_effects`]
+/// so a rolled-back transaction never revokes tokens or removes files.
+pub(crate) struct DeletedSession {
+    pub(crate) ids: Vec<String>,
+    pub(crate) removed_schedules: usize,
+    transcripts: Vec<std::path::PathBuf>,
+}
+
+impl DeletedSession {
+    pub(crate) fn apply_side_effects(&self, tabs: &crate::tab_tools::Tokens) {
+        for id in &self.ids {
+            // The chat's tab-tools token stops working with it, and its tab calls' rate window goes.
+            crate::tab_tools::forget_session(tabs, id);
+        }
+        for file in &self.transcripts {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// Every row PPM keeps about one chat across all its aliases (row id, mapped Codex/Antigravity/Cursor
+/// provider ids, and any caller-supplied seed ids). Must be called inside an active SQLite transaction;
+/// performs DB mutations only and returns a [`DeletedSession`] whose side effects run only after commit.
+pub(crate) fn delete_session_in_tx(
+    c: &Connection,
+    path: &str,
+    seed_ids: &[&str],
+) -> Result<DeletedSession, Failure> {
+    let mut rows: Vec<String> = Vec::new();
+    for &seed in seed_ids {
+        if !rows.iter().any(|r| r == seed) {
+            rows.push(seed.to_owned());
+        }
+        if let Some((r, _, _)) = row_id(c, seed)? {
+            if !rows.iter().any(|x| x == &r) {
+                rows.push(r.clone());
+            }
+            for (table, column) in PROVIDER_ID_MAPS {
+                if let Some(m) = c
+                    .query_row(&format!("SELECT {column} FROM {table} WHERE id=?1"), [&r], |x| {
+                        x.get::<_, Option<String>>(0)
+                    })
+                    .optional()?
+                    .flatten()
+                {
+                    if !rows.iter().any(|x| x == &m) {
                         rows.push(m);
                     }
                 }
@@ -361,10 +434,23 @@ pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, pr
     }
     rows.sort();
     rows.dedup();
-    let transcript = super::transcript_of(path, id);
+    let mut transcripts: Vec<std::path::PathBuf> = Vec::new();
     for id in &rows {
-        // The chat's tab-tools token stops working with it, and its tab calls' rate window goes.
-        crate::tab_tools::forget_session(tabs, id);
+        if let Some(file) = super::transcript_of(path, id) {
+            if !transcripts.contains(&file) {
+                transcripts.push(file);
+            }
+        }
+    }
+    let mut removed_schedules = 0usize;
+    for id in &rows {
+        // Remove session schedules targeting any alias of this chat before deleting chat_sessions
+        // inside the same transaction so a later failure rolls back both, and on commit we know
+        // whether to broadcast `schedules:changed` and re-arm the scheduler.
+        removed_schedules += c.execute(
+            "DELETE FROM schedules WHERE kind='session' AND target_session_id=?1",
+            [id],
+        )?;
         c.execute("DELETE FROM chat_sessions WHERE id=?1", [id])?;
         c.execute("DELETE FROM session_pins WHERE session_id=?1", [id])?;
         c.execute("DELETE FROM session_archive WHERE session_id=?1", [id])?;
@@ -374,11 +460,22 @@ pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, pr
         c.execute("DELETE FROM chat_branches WHERE child=?1 OR parent=?1", [id])?;
         c.execute("DELETE FROM chat_drafts WHERE project_path=?1 AND session_id=?2", params![path, id])?;
     }
-    let _ = project;
-    if let Some(file) = transcript {
-        let _ = std::fs::remove_file(file);
-    }
-    Ok(rows)
+    Ok(DeletedSession { ids: rows, removed_schedules, transcripts })
+}
+
+/// Deletes one chat (all its aliases) in a single `BEGIN IMMEDIATE` transaction and runs
+/// non-DB side effects only after the transaction commits.
+fn delete_session_transactional(
+    c: &mut Connection,
+    tabs: &crate::tab_tools::Tokens,
+    path: &str,
+    seed_ids: &[&str],
+) -> Result<DeletedSession, Failure> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let deleted = delete_session_in_tx(&tx, path, seed_ids)?;
+    tx.commit()?;
+    deleted.apply_side_effects(tabs);
+    Ok(deleted)
 }
 
 async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Reply {
@@ -403,29 +500,33 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             return Err(Failure(StatusCode::CONFLICT, "The turn did not stop, so the chat was not deleted".into()));
         }
     }
+    let _unread_guard = s.unread_order.enter().await;
     let tabs = s.tab_tokens.clone();
     let home = s.home.clone();
-    let (reply, deleted_ids, manager_projects, org_projects) = db(s, move |c| {
-        let path = chat_project_path(c, &home, &name).map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
-        if let Some((_, _, owner)) = row_id(c, &id)? {
+    let (reply, deleted_ids, manager_projects, org_projects, removed_schedules) = db(s, move |c| {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let path = chat_project_path(&tx, &home, &name).map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
+        if let Some((_, _, owner)) = row_id(&tx, &id)? {
             if owner != name {
                 return Err(not_found("Session not found"));
             }
         }
-        let children: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM chat_branches WHERE parent=?1)", [&id], |r| r.get(0))?;
+        let children: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_branches WHERE parent=?1)", [&id], |r| r.get(0))?;
         if children {
             return Err(Failure(StatusCode::CONFLICT, "Cannot delete: this session has edited versions branched from it".into()));
         }
         if stop {
-            let manager: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1)", [&id], |r| r.get(0)).unwrap_or(false);
+            let manager: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1)", [&id], |r| r.get(0)).unwrap_or(false);
             if manager {
                 return Err(Failure(StatusCode::CONFLICT, "This is the project's manager chat; delete it from PPM's session list, which ends that role".into()));
             }
         }
-        let ids = delete_session(c, &tabs, &name, &path, &id)?;
-        let manager_projects = crate::assistant::forget_manager_session_in_db(c, &ids)?;
-        let org_projects = crate::org::forget_session_in_db(c, &ids)?;
-        Ok((ok(json!({"deleted":id})), ids, manager_projects, org_projects))
+        let deleted = delete_session_in_tx(&tx, &path, &[&id])?;
+        let manager_projects = crate::assistant::forget_manager_session_in_db(&tx, &deleted.ids)?;
+        let org_projects = crate::org::forget_session_in_db(&tx, &deleted.ids)?;
+        tx.commit()?;
+        deleted.apply_side_effects(&tabs);
+        Ok((ok(json!({"deleted":id})), deleted.ids, manager_projects, org_projects, deleted.removed_schedules))
     })
     .await?;
     for sid in &deleted_ids {
@@ -443,6 +544,10 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
     if !org_projects.is_empty() {
         crate::org::announce_org_changed(&events, &org_projects);
     }
+    if removed_schedules > 0 {
+        crate::schedules::announce(&events);
+        events.schedules.rearm();
+    }
     announce_list(&events, &project, None);
     Ok(reply)
 }
@@ -452,49 +557,59 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
     let events = s.clone();
     let project = name.clone();
     let running: Vec<String> = s.chats.running(Some(&name)).into_iter().filter_map(|v| v["sessionId"].as_str().map(str::to_owned)).collect();
+    let _unread_guard = s.unread_order.enter().await;
     let tabs = s.tab_tokens.clone();
     let home = s.home.clone();
-    let (reply, deleted_ids) = db(s, move |c| {
+    let (reply, deleted_ids, removed_schedules) = db(s, move |c| {
         let path = chat_project_path(c, &home, &name)?;
         let provider = q.get("providerId").map(String::as_str).unwrap_or("claude").to_owned();
         let days = super::parse_int_prefix(q.get("olderThanDays").map(String::as_str).unwrap_or("0")).unwrap_or(0);
         if days < 1 {
             return Err(bad("olderThanDays must be >= 1"));
         }
-        let mut st = c.prepare(
-            "SELECT s.id, coalesce(x.thread_id,s.id), julianday('now') - julianday(s.created) FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id
-             WHERE coalesce(s.project,'__assistant__')=?1 AND ?2=CASE WHEN x.id IS NULL THEN 'claude' ELSE 'codex' END
-               AND NOT EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id IN (s.id, x.thread_id))
-               AND NOT EXISTS(SELECT 1 FROM chat_branches b WHERE b.parent=s.id OR b.parent=x.thread_id)
-               AND NOT EXISTS(SELECT 1 FROM manager_chats m WHERE m.session_id IN (s.id, x.thread_id))
-               AND NOT EXISTS(SELECT 1 FROM org_members o WHERE o.session_id IN (s.id, x.thread_id))
-               AND NOT EXISTS(SELECT 1 FROM assistant_main am WHERE am.session_id IN (s.id, x.thread_id))",
-        )?;
-        let old = st
-            .query_map(params![name, provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            // The reference ages a chat by when its conversation file last changed; a chat with no file yet by its creation.
-            .filter(|(row, shown, since_created)| {
-                let modified = super::transcript_of(&path, shown)
-                    .and_then(|f| std::fs::metadata(f).ok())
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.elapsed().ok())
-                    .map(|e| e.as_secs_f64() / 86400.0);
-                modified.or(*since_created).is_some_and(|age| age > days as f64) && !running.contains(row) && !running.contains(shown)
-            })
-            .map(|(row, shown, _)| (row, shown))
-            .collect::<Vec<_>>();
+        let old: Vec<(String, String)> = {
+            let mut st = c.prepare(
+                "SELECT s.id, coalesce(x.thread_id,s.id), julianday('now') - julianday(s.created) FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id
+                 WHERE coalesce(s.project,'__assistant__')=?1 AND ?2=CASE WHEN x.id IS NULL THEN 'claude' ELSE 'codex' END
+                   AND NOT EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id IN (s.id, x.thread_id))
+                   AND NOT EXISTS(SELECT 1 FROM chat_branches b WHERE b.parent=s.id OR b.parent=x.thread_id)
+                   AND NOT EXISTS(SELECT 1 FROM manager_chats m WHERE m.session_id IN (s.id, x.thread_id))
+                   AND NOT EXISTS(SELECT 1 FROM org_members o WHERE o.session_id IN (s.id, x.thread_id))
+                   AND NOT EXISTS(SELECT 1 FROM assistant_main am WHERE am.session_id IN (s.id, x.thread_id))",
+            )?;
+            let rows = st
+                .query_map(params![name, provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                // The reference ages a chat by when its conversation file last changed; a chat with no file yet by its creation.
+                .filter(|(row, shown, since_created)| {
+                    let modified = super::transcript_of(&path, shown)
+                        .and_then(|f| std::fs::metadata(f).ok())
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|e| e.as_secs_f64() / 86400.0);
+                    modified.or(*since_created).is_some_and(|age| age > days as f64) && !running.contains(row) && !running.contains(shown)
+                })
+                .map(|(row, shown, _)| (row, shown))
+                .collect();
+            rows
+        };
         let mut deleted = 0;
         let mut ids = Vec::new();
+        let mut removed_schedules = 0usize;
         for (row, shown) in &old {
-            if let (Ok(a), Ok(b)) = (delete_session(c, &tabs, &name, &path, shown), delete_session(c, &tabs, &name, &path, row)) {
-                ids.extend(a);
-                ids.extend(b);
-                deleted += 1;
+            match delete_session_transactional(c, &tabs, &path, &[shown.as_str(), row.as_str()]) {
+                Ok(done) => {
+                    ids.extend(done.ids);
+                    removed_schedules += done.removed_schedules;
+                    deleted += 1;
+                }
+                Err(e) => {
+                    eprintln!("[chat] bulk-delete skipped session {row} ({shown}): {}", e.1);
+                }
             }
         }
-        Ok((ok(json!({"deleted":deleted,"total":old.len()})), ids))
+        Ok((ok(json!({"deleted":deleted,"total":old.len()})), ids, removed_schedules))
     })
     .await?;
     for sid in &deleted_ids {
@@ -505,6 +620,10 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
         events.vault.scrubber.release(sid);
         events.vault.redactor.forget(sid);
+    }
+    if removed_schedules > 0 {
+        crate::schedules::announce(&events);
+        events.schedules.rearm();
     }
     announce_list(&events, &project, None);
     Ok(reply)
@@ -518,7 +637,7 @@ mod tests {
     #[test]
     fn migrated_session_single_and_bulk_delete_release_only_deleted_vault_secrets() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::storage::open(dir.path()).unwrap();
+        let mut db = crate::storage::open(dir.path()).unwrap();
         let proj_path = dir.path().to_string_lossy().into_owned();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj_path]).unwrap();
 
@@ -557,7 +676,7 @@ mod tests {
         redactor.note("active-keep", &[("ActiveKey".into(), "SYNTH-KEEP-4444".into())]);
 
         // 1. Single delete by migrated Antigravity ID (`acp-agy-88`).
-        let agy_ids = delete_session(&db, &tabs, "demo", &proj_path, "acp-agy-88").unwrap();
+        let agy_ids = delete_session_transactional(&mut db, &tabs, &proj_path, &["acp-agy-88"]).unwrap().ids;
         assert!(agy_ids.contains(&"orig-agy".to_owned()) && agy_ids.contains(&"acp-agy-88".to_owned()));
         for sid in &agy_ids {
             scrubber.release(sid);
@@ -568,7 +687,7 @@ mod tests {
         assert_eq!(scrubber.find("SYNTH-KEEP-4444", None).as_deref(), Some("ActiveKey"));
 
         // 2. Single delete by migrated Cursor ID (`cli-cur-77`).
-        let cur_ids = delete_session(&db, &tabs, "demo", &proj_path, "cli-cur-77").unwrap();
+        let cur_ids = delete_session_transactional(&mut db, &tabs, &proj_path, &["cli-cur-77"]).unwrap().ids;
         assert!(cur_ids.contains(&"orig-cursor".to_owned()) && cur_ids.contains(&"cli-cur-77".to_owned()));
         for sid in &cur_ids {
             scrubber.release(sid);
@@ -588,8 +707,11 @@ mod tests {
         assert_eq!(old, vec![("orig-codex".to_owned(), "thread-codex-99".to_owned())]);
         let mut bulk_ids = Vec::new();
         for (row, shown) in &old {
-            bulk_ids.extend(delete_session(&db, &tabs, "demo", &proj_path, shown).unwrap());
-            bulk_ids.extend(delete_session(&db, &tabs, "demo", &proj_path, row).unwrap());
+            bulk_ids.extend(
+                delete_session_transactional(&mut db, &tabs, &proj_path, &[shown.as_str(), row.as_str()])
+                    .unwrap()
+                    .ids,
+            );
         }
         for sid in &bulk_ids {
             scrubber.release(sid);
@@ -599,5 +721,108 @@ mod tests {
         assert!(redactor.values_for("thread-codex-99").is_empty());
         assert_eq!(scrubber.find("SYNTH-KEEP-4444", None).as_deref(), Some("ActiveKey"));
         assert!(!redactor.values_for("active-keep").is_empty());
+    }
+
+    #[test]
+    fn delete_session_removes_session_schedules_and_reports_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open(dir.path()).unwrap();
+        let proj_path = dir.path().to_string_lossy().into_owned();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj_path]).unwrap();
+        db.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('orig-cx','demo','Codex','2026-12-02T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('orig-cx','thread-cx')", []).unwrap();
+        db.execute(
+            "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled)
+             VALUES('By thread','0 0 1 1 *','codex',?1,'hi','session','thread-cx',1)",
+            [&proj_path],
+        )
+        .unwrap();
+        let tabs = crate::tab_tools::Tokens::default();
+        let deleted = delete_session_transactional(&mut db, &tabs, &proj_path, &["orig-cx"]).unwrap();
+        assert!(deleted.ids.contains(&"orig-cx".to_owned()) && deleted.ids.contains(&"thread-cx".to_owned()));
+        assert_eq!(deleted.removed_schedules, 1);
+        let left: i64 = db.query_row("SELECT COUNT(*) FROM schedules WHERE kind='session'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn delete_session_rolls_back_schedules_and_skips_side_effects_on_db_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open(dir.path()).unwrap();
+        let proj_path = dir.path().to_string_lossy().into_owned();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj_path]).unwrap();
+        for (id, title) in [("ok-chat", "Healthy"), ("orig-fail", "Failing")] {
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo',?2,'2026-12-02T00:00:00.000Z')",
+                params![id, title],
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('orig-fail','thread-fail')", []).unwrap();
+        db.execute(
+            "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled)
+             VALUES('Healthy sched','0 0 1 1 *','claude',?1,'ok','session','ok-chat',1)",
+            [&proj_path],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled)
+             VALUES('Failing sched','0 0 1 1 *','codex',?1,'stay','session','thread-fail',1)",
+            [&proj_path],
+        )
+        .unwrap();
+
+        // Fail right between `DELETE FROM schedules` and `DELETE FROM chat_sessions` for `orig-fail`.
+        db.execute_batch(
+            "CREATE TRIGGER fail_chat_delete BEFORE DELETE ON chat_sessions
+             WHEN OLD.id = 'orig-fail'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated chat delete failure');
+             END;",
+        )
+        .unwrap();
+
+        let tabs = crate::tab_tools::Tokens::default();
+        let tok_ok = tabs.mint("ok-chat");
+        let tok_orig = tabs.mint("orig-fail");
+        let tok_thread = tabs.mint("thread-fail");
+
+        // Single-chat transaction fails after schedule DELETE -> schedule + chat + tokens remain intact.
+        let err = delete_session_transactional(&mut db, &tabs, &proj_path, &["thread-fail", "orig-fail"])
+            .err()
+            .expect("trigger must fail chat_sessions delete");
+        assert!(err.1.contains("simulated chat delete failure"), "unexpected error: {}", err.1);
+        let fail_scheds: i64 = db
+            .query_row("SELECT COUNT(*) FROM schedules WHERE target_session_id='thread-fail'", [], |r| r.get(0))
+            .unwrap();
+        let fail_chats: i64 = db
+            .query_row("SELECT COUNT(*) FROM chat_sessions WHERE id='orig-fail'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fail_scheds, 1, "schedule delete must roll back when chat_sessions delete fails");
+        assert_eq!(fail_chats, 1, "chat row must still exist");
+        assert_eq!(tabs.resolve(&tok_orig).as_deref(), Some("orig-fail"), "side effect must not run on rollback");
+        assert_eq!(tabs.resolve(&tok_thread).as_deref(), Some("thread-fail"), "side effect must not run on rollback");
+
+        // Bulk-style isolation: healthy chat commits and removes its schedule/token while failing chat stays rolled back.
+        let ok_done = delete_session_transactional(&mut db, &tabs, &proj_path, &["ok-chat"]).unwrap();
+        assert_eq!(ok_done.removed_schedules, 1);
+        assert_eq!(tabs.resolve(&tok_ok), None);
+        let ok_scheds: i64 = db
+            .query_row("SELECT COUNT(*) FROM schedules WHERE target_session_id='ok-chat'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok_scheds, 0);
+
+        // Once the trigger is gone, retrying the failing chat commits cleanly and applies side effects.
+        db.execute_batch("DROP TRIGGER fail_chat_delete;").unwrap();
+        let retry = delete_session_transactional(&mut db, &tabs, &proj_path, &["thread-fail", "orig-fail"]).unwrap();
+        assert_eq!(retry.removed_schedules, 1);
+        let total_scheds: i64 = db.query_row("SELECT COUNT(*) FROM schedules WHERE kind='session'", [], |r| r.get(0)).unwrap();
+        assert_eq!(total_scheds, 0);
+        assert_eq!(tabs.resolve(&tok_orig), None);
+        assert_eq!(tabs.resolve(&tok_thread), None);
     }
 }

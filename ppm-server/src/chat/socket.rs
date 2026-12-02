@@ -17,20 +17,116 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 use super::approval_queue::{Cards, ResolvedCard};
 
-fn assistant_tool_allowed(name: &Value) -> bool {
-    matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"
-        | "mcp__ppm-assistant__settings_get" | "mcp__ppm-assistant__settings_history"
-        // The endpoint asks the user itself (`assistant/approval_broker.rs`), so the provider shows no second card.
-        | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"
-        | "mcp__ppm-assistant__project_add" | "mcp__ppm-assistant__project_update" | "mcp__ppm-assistant__project_remove"
-        | "mcp__ppm-assistant__ui_get_state" | "mcp__ppm-assistant__ui_open_tab" | "mcp__ppm-assistant__ui_focus_tab"
-        | "mcp__ppm-assistant__ui_switch_project" | "mcp__ppm-assistant__ui_move_tab"
-        | "mcp__ppm-assistant__schedules_list" | "mcp__ppm-assistant__schedule_get" | "mcp__ppm-assistant__schedule_save"
-        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"
-        | "mcp__ppm-assistant__git_status" | "mcp__ppm-assistant__git_log" | "mcp__ppm-assistant__git_diff"
-        | "mcp__ppm-assistant__git_branches" | "mcp__ppm-assistant__git_stage" | "mcp__ppm-assistant__git_discard"
-        | "mcp__ppm-assistant__git_undo" | "mcp__ppm-assistant__git_commit" | "mcp__ppm-assistant__git_sync"
-        | "mcp__ppm-assistant__git_branch" | "mcp__ppm-assistant__git_stash" | "mcp__ppm-assistant__git_history"))
+async fn load_assistant_policy_inputs(
+    server: &Server,
+) -> io::Result<(crate::assistant::shell_decision::PolicySwitches, Vec<PathBuf>)> {
+    api::db(server.clone(), |db| {
+        let cfg = crate::assistant::settings::current(db)?;
+        let switches = crate::assistant::shell_decision::PolicySwitches::from_settings(&cfg);
+        let mut stmt = db.prepare("SELECT path FROM projects")?;
+        let roots = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        Ok((switches, roots))
+    })
+    .await
+    .map_err(|e| io::Error::other(e.1))
+}
+
+fn record_assistant_auto_allow(
+    server: &Server,
+    session_id: &str,
+    turn_id: Option<&str>,
+    origin: &str,
+    provider_id: &str,
+    tool: &str,
+    via: &str,
+    reason: &str,
+    tool_use_id: Option<&str>,
+) {
+    let mut payload = json!({
+        "type": "assistant_auto_allowed",
+        "tool": tool,
+        "via": via,
+        "reason": reason,
+    });
+    if let Some(uid) = tool_use_id.filter(|s| !s.is_empty()) {
+        payload["toolUseId"] = json!(uid);
+    }
+    crate::session_trace::record_server_event(
+        server,
+        session_id,
+        turn_id,
+        "server",
+        origin,
+        Some(provider_id),
+        "assistant_auto_allowed",
+        &payload,
+    );
+}
+
+async fn decide_assistant_claude(
+    server: &Server,
+    session_id: &str,
+    turn_id: &str,
+    origin: crate::assistant::full_mode::TurnOrigin,
+    session_cwd: &std::path::Path,
+    tool_name: &str,
+    input: &Value,
+    hook_cwd: Option<&str>,
+    tool_use_id: Option<&str>,
+) -> io::Result<crate::assistant::shell_decision::AssistantDecision> {
+    use crate::assistant::{
+        private_paths::Places,
+        shell_decision::{assistant_claude_decision, AssistantDecision},
+        tool_policy::PolicyContext,
+    };
+    let (switches, project_roots) = load_assistant_policy_inputs(server).await?;
+    let cwd = hook_cwd
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| session_cwd.to_owned());
+    let ctx = PolicyContext {
+        cwd: Some(cwd),
+        project_roots,
+        places: Places::live_for_cli(&server.home, true),
+        install_root: crate::assistant::tool_policy::InstallRoot::Discover,
+        platform: None,
+    };
+    let decision = assistant_claude_decision(tool_name, input, &ctx, switches, origin.is_user());
+    match &decision {
+        AssistantDecision::AllowReadonly(reason) => {
+            record_assistant_auto_allow(
+                server,
+                session_id,
+                Some(turn_id),
+                origin.channel(),
+                "claude",
+                tool_name,
+                "readonly",
+                reason,
+                tool_use_id,
+            );
+        }
+        AssistantDecision::AllowActOnOwn(reason) => {
+            record_assistant_auto_allow(
+                server,
+                session_id,
+                Some(turn_id),
+                origin.channel(),
+                "claude",
+                tool_name,
+                "act_on_own",
+                reason,
+                tool_use_id,
+            );
+        }
+        AssistantDecision::AllowPolicy | AssistantDecision::Ask(_) => {}
+    }
+    Ok(decision)
 }
 
 /// Lock order, outermost first: the chat map, then a handle's `state`, then its `preview` or `cards` (the last two are never held
@@ -124,17 +220,27 @@ impl Chats {
         out
     }
     pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
-        let map=self.0.lock().unwrap();
-        let Some(h)=map.get(&format!("{p}/{id}")) else {return false};
-        let mut state=h.state.lock().unwrap();
-        if h.events.receiver_count()==0{return false;}
-        h.cards.lock().unwrap().offer(&mut state,&h.events,e);
+        let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return false};
+        let ticket = h.reserve_unread();
+        let shown = {
+            let mut state=h.state.lock().unwrap();
+            if h.events.receiver_count()==0{return false;}
+            h.cards.lock().unwrap().offer(&mut state,&h.events,e)
+        };
+        if let Some(card) = shown {
+            h.notify_approval(card, ticket);
+        }
         true
     }
     pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,approved:bool){
-        if let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")){
+        let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return};
+        let ticket = h.reserve_unread();
+        let promoted = {
             let mut state=h.state.lock().unwrap();
-            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(ResolvedCard::answered(approved,Some("ws".into()),None)));
+            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(ResolvedCard::answered(approved,Some("ws".into()),None)))
+        };
+        if let Some(card) = promoted {
+            h.notify_approval(card, ticket);
         }
     }
     pub(crate) fn open_query_tab(&self,p:&str,id:&str,e:Value)->Option<broadcast::Receiver<Value>>{
@@ -224,16 +330,28 @@ impl Chats {
     }
     pub(crate) fn offer_card(&self,project:&str,id:&str,event:Value)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return false};
-        let mut state=h.state.lock().unwrap();
-        h.cards.lock().unwrap().offer(&mut state,&h.events,event);
+        let ticket = h.reserve_unread();
+        let shown = {
+            let mut state=h.state.lock().unwrap();
+            h.cards.lock().unwrap().offer(&mut state,&h.events,event)
+        };
+        if let Some(card) = shown {
+            h.notify_approval(card, ticket);
+        }
         true
     }
     /// Like `offer_card`, but says why a card was not shown: no such chat open, or another card holds the slot.
     pub(crate) fn try_offer_card(&self,project:&str,id:&str,event:Value)->Offer{
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return Offer::NoChat};
-        let mut state=h.state.lock().unwrap();
-        if !state["pendingApproval"].is_null() {return Offer::Busy}
-        h.cards.lock().unwrap().offer(&mut state,&h.events,event);
+        let ticket = h.reserve_unread();
+        let shown = {
+            let mut state=h.state.lock().unwrap();
+            if !state["pendingApproval"].is_null() {return Offer::Busy}
+            h.cards.lock().unwrap().offer(&mut state,&h.events,event)
+        };
+        if let Some(card) = shown {
+            h.notify_approval(card, ticket);
+        }
         Offer::Shown
     }
     /// Who opened the chat's running turn, as the server saw its first message; `None` when no turn runs.
@@ -264,41 +382,56 @@ impl Chats {
         }
         None
     }
-    /// Answers a pending provider approval or question in any live chat (called by Telegram and Assistant cards).
-    /// Awaits actor acknowledgement so HTTP/Telegram only report `"answered"` once the actor actually wrote
-    /// the decision to the provider; returns `"failed"` on write/delivery failure or session deletion while
-    /// queued, and `"stale"` only when the request is definitively no longer waiting.
-    pub(crate) async fn answer_approval(
+    pub(crate) fn emit_auto_approved(
         &self,
-        session_id: &str,
+        project: &str,
+        id: &str,
         request_id: &str,
-        answer: &Value,
-        by: &str,
-    ) -> Option<String> {
+        tool: &str,
+        rule: &super::remembered_approvals::MatchedRule,
+    ) {
         let handle = {
             let map = self.0.lock().unwrap();
-            if let Some(h) = map.get(&format!("__assistant__/{session_id}")) {
-                Some(h.clone())
-            } else {
-                map.values()
-                    .find(|h| {
-                        let sid_match = h.state.lock().unwrap()["sessionId"] == session_id;
-                        sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(session_id)
-                    })
-                    .cloned()
-            }
+            map.get(&format!("{project}/{id}")).cloned().or_else(|| {
+                let prefix = format!("{project}/");
+                map.iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .find(|(_, h)| h.preview.lock().unwrap().canonical.as_deref() == Some(id))
+                    .map(|(_, h)| h.clone())
+            })
         };
-        let Some(handle) = handle else { return Some("stale".into()) };
+        if let Some(h) = handle {
+            let _ = h.events.send(json!({
+                "type": "auto_approved",
+                "requestId": request_id,
+                "tool": tool,
+                "ruleId": rule.id,
+                "label": rule.label,
+            }));
+        }
+    }
+    async fn answer_provider_card(
+        &self,
+        handle: &Handle,
+        request_id: &str,
+        answer: &Value,
+        by: &'static str,
+    ) -> (String, Option<(String, PathBuf, String, Value, bool)>) {
         if *handle.deleted.borrow() {
-            return Some("stale".into());
+            return ("stale".into(), None);
         }
-        let claimed = {
+        let card = {
             let state = handle.state.lock().unwrap();
-            handle.cards.lock().unwrap().claim_provider(&state, request_id)
+            handle.cards.lock().unwrap().claim(&state, request_id)
         };
-        if !claimed {
-            return Some("stale".into());
-        }
+        let Some(card) = card else {
+            return ("stale".into(), None);
+        };
+        let card_tool = card["tool"].as_str().unwrap_or("");
+        let approved = answer["approved"] == true;
+        let remember = answer["remember"] == true;
+        let person = super::remembered_approvals::is_person_origin(by);
+        let allow_remember = remember && person;
         static NEXT_ACK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let ack_id = NEXT_ACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -306,8 +439,10 @@ impl Chats {
         let mut cmd = json!({
             "type": "approval_response",
             "requestId": request_id,
-            "approved": answer["approved"] == true,
+            "approved": approved,
             "_answerBy": by,
+            "_allowRemember": allow_remember,
+            "_rememberRecorded": true,
             "_ackId": ack_id,
         });
         if let Some(a) = answer.get("answers").filter(|v| !v.is_null()) {
@@ -327,27 +462,126 @@ impl Chats {
         if !sent {
             handle.acks.lock().unwrap().remove(&ack_id);
             handle.cards.lock().unwrap().unclaim(request_id);
-            return Some("failed".into());
+            return ("failed".into(), None);
         }
         match tokio::time::timeout(std::time::Duration::from_secs(10), ack_rx).await {
-            Ok(Ok(ApprovalAck::Answered)) => Some("answered".into()),
-            Ok(Ok(ApprovalAck::Stale)) => Some("stale".into()),
-            Ok(Ok(ApprovalAck::Failed)) => Some("failed".into()),
+            Ok(Ok(ApprovalAck::Answered)) => {
+                let record = (person && card_tool != "AskUserQuestion" && handle.project != "__assistant__")
+                    .then(|| {
+                        (
+                            handle.project.clone(),
+                            handle.project_path.clone(),
+                            card_tool.to_owned(),
+                            card["input"].clone(),
+                            allow_remember,
+                        )
+                    });
+                ("answered".into(), record)
+            }
+            Ok(Ok(ApprovalAck::Stale)) => ("stale".into(), None),
+            Ok(Ok(ApprovalAck::Failed)) => ("failed".into(), None),
             Ok(Err(_)) | Err(_) => {
                 handle.acks.lock().unwrap().remove(&ack_id);
                 handle.cards.lock().unwrap().unclaim(request_id);
-                Some("failed".into())
+                ("failed".into(), None)
             }
         }
     }
+    /// Answers a pending provider or session-collab approval or question in any live chat
+    /// (called by Telegram, Assistant cards, or AI `chat_answer_approval`).
+    /// Awaits actor acknowledgement so HTTP/Telegram only report `"answered"` and record remembered
+    /// approvals once the actor actually wrote the decision to the provider; returns `"failed"` on
+    /// write/delivery failure or session deletion while queued, and `"stale"` only when the request
+    /// is definitively no longer waiting.
+    pub(crate) async fn answer_approval(
+        &self,
+        server: &Server,
+        session_id: &str,
+        request_id: &str,
+        answer: &Value,
+        by: &'static str,
+    ) -> Option<String> {
+        if server.vault.broker.has(request_id) || server.db_approvals.has(request_id) {
+            return Some("stale".into());
+        }
+        let handle = {
+            let map = self.0.lock().unwrap();
+            if let Some(h) = map.get(&format!("__assistant__/{session_id}")) {
+                Some(h.clone())
+            } else {
+                map.values()
+                    .find(|h| {
+                        let sid_match = h.state.lock().unwrap()["sessionId"] == session_id;
+                        sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(session_id)
+                    })
+                    .cloned()
+            }
+        };
+        let Some(handle) = handle else { return Some("stale".into()) };
+        if *handle.deleted.borrow() {
+            return Some("stale".into());
+        }
+        let approved = answer["approved"] == true;
+        let remember = answer["remember"] == true;
+        if server.collab_approvals.has(request_id) {
+            let state_sid = handle.state.lock().unwrap()["sessionId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let canonical = handle.preview.lock().unwrap().canonical.clone();
+            let mut ids: Vec<&str> = vec![session_id];
+            if !state_sid.is_empty() && state_sid != session_id {
+                ids.push(&state_sid);
+            }
+            if let Some(ref c) = canonical {
+                if !ids.contains(&c.as_str()) {
+                    ids.push(c.as_str());
+                }
+            }
+            return Some(
+                if server
+                    .collab_approvals
+                    .settle_from_server(server, &ids, request_id, approved, remember, by)
+                {
+                    "answered"
+                } else {
+                    "stale"
+                }
+                .into(),
+            );
+        }
+        let (outcome, record) = self.answer_provider_card(&handle, request_id, answer, by).await;
+        if outcome == "answered" {
+            if let Some((project, project_path, tool, input, allow_remember)) = record {
+                super::remembered_approvals::record_answer(
+                    server,
+                    &tool,
+                    &input,
+                    &project_path.to_string_lossy(),
+                    &project,
+                    approved,
+                    allow_remember,
+                    by,
+                )
+                .await;
+            }
+        }
+        Some(outcome)
+    }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
-        let mut state=h.state.lock().unwrap();
-        let resolved = match answer {
-            Some(a) => ResolvedCard::answered(a != "deny", Some("ws".into()), Some(json!({"answer": a}))),
-            None => ResolvedCard::ended(false, "request_ended", true),
+        let ticket = h.reserve_unread();
+        let promoted = {
+            let mut state=h.state.lock().unwrap();
+            let resolved = match answer {
+                Some(a) => ResolvedCard::answered(a != "deny", Some("ws".into()), Some(json!({"answer": a}))),
+                None => ResolvedCard::ended(false, "request_ended", true),
+            };
+            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(resolved))
         };
-        h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(resolved));
+        if let Some(card) = promoted {
+            h.notify_approval(card, ticket);
+        }
     }
     pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
@@ -514,6 +748,9 @@ struct Preview {
     space: bool,
     /// Who opened the running turn, as the server saw its first message (`None` between turns).
     origin: Option<crate::assistant::full_mode::TurnOrigin>,
+    /// Extension / headless turn notification controls.
+    is_extension: bool,
+    notify_on_done: bool,
     /// Who will own the next turn opened from the queue behind the running turn (`nextTurnOrigin`).
     next_origin: Option<crate::assistant::full_mode::TurnOrigin>,
     /// Whether this session has completed a turn and holds warm state (mirrors TS `hasStreamingSession`).
@@ -856,6 +1093,9 @@ impl Provider {
 }
 #[derive(Clone)]
 pub(super) struct Handle {
+    server: std::sync::Weak<Server>,
+    project: String,
+    project_path: PathBuf,
     provider: Provider,
     cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
@@ -877,6 +1117,24 @@ impl Handle {
         self.commands.try_send(msg)?;
         Ok(queued)
     }
+    fn reserve_unread(&self) -> Option<crate::notifications::chat_notify::UnreadTicket> {
+        self.server.upgrade().map(|s| s.unread_order.reserve())
+    }
+    fn notify_approval(&self, card: Value, ticket: Option<crate::notifications::chat_notify::UnreadTicket>) {
+        let (Some(server), Some(ticket)) = (self.server.upgrade(), ticket) else { return };
+        let base_id = self.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
+        let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or(base_id);
+        if session_id.is_empty() { return; }
+        crate::notifications::chat_notify::on_approval_shown_with_ticket(
+            (*server).clone(),
+            self.project.clone(),
+            session_id,
+            self.provider.as_str().to_owned(),
+            card,
+            self.state.clone(),
+            ticket,
+        );
+    }
 }
 pub async fn upgrade(
     State(s): State<Server>,
@@ -892,8 +1150,9 @@ pub async fn upgrade(
     let assistant=project=="__assistant__";
     let client_id=q.get("clientId").filter(|s|(8..=64).contains(&s.len()) && s.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-')).cloned();
     let non_viewer=q.get("viewer").is_some_and(|s|s=="0");
+    let has_query_origin=q.get("origin").is_some_and(|s|!s.is_empty());
     match open_session(s,project,id,requested,false).await {
-        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server,assistant,client_id,non_viewer)),
+        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server,assistant,client_id,non_viewer,has_query_origin)),
         Err(error)=>error.into_response(),
     }
 }
@@ -1058,8 +1317,9 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     let (path,title,started,stop,id,provider,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let(deleted,deleted_rx)=tokio::sync::watch::channel(false);let acks:AckMap=Default::default();let rx=CommandInbox::new(commands_rx,wakes_rx,deleted_rx,acks.clone());let(events,_)=broadcast::channel(512);
-        let h=Handle{provider,wakes,deleted,acks:acks.clone(),cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,provider,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone(),acks)); h
+        let cwd=PathBuf::from(path);
+        let h=Handle{server:s.weak.clone(),project:project_name.clone(),project_path:cwd.clone(),provider,wakes,deleted,acks:acks.clone(),cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        tokio::spawn(run(s.clone(),project_name,started,provider,id,cwd,rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone(),acks)); h
     }).clone();
     Ok(handle)
 }
@@ -1071,7 +1331,7 @@ struct DeviceRegistration(Server,String,u64);
 impl Drop for DeviceRegistration{
     fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
-async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool) {
+async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -1165,7 +1425,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
@@ -1181,6 +1441,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                                 h.cards.lock().unwrap().find(&state, &id)
                             };
                             if server.vault.broker.has(&id)
+                                || server.db_approvals.has(&id)
                                 || server.collab_approvals.has(&id)
                                 || card.as_ref().is_some_and(Cards::is_ppm_card)
                             {
@@ -1204,6 +1465,12 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                                     if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
                                 }
                                 continue;
+                            }
+                            let human_tab = !non_viewer && !has_query_origin;
+                            let allow_remember = v["remember"] == true && human_tab;
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("_allowRemember".into(), Value::Bool(allow_remember));
+                                obj.insert("_recordRemember".into(), Value::Bool(human_tab));
                             }
                             // Provider approvals share the exact same atomic claim across WS, HTTP, Telegram, and extension timeouts.
                             // Never persist or announce card resolution here: only the actor loop persists it after the provider
@@ -1267,26 +1534,34 @@ async fn dispatch_ws_provider_approval(
     WsApprovalHandoff::Dispatched
 }
 
-/// Dispatches an Antigravity ACP permission decision and only returns `Ok(true)` once the JSON-RPC
-/// response line was actually written to `agy`'s stdin. On write error, restores `pending_perms`
-/// and releases the in-memory claim so neither the UI nor the DB card is marked answered.
+#[derive(Debug)]
+struct PendingAgyApproval {
+    rpc_id: Value,
+    options: Vec<Value>,
+    tool: String,
+    input: Value,
+}
+
+/// Dispatches an Antigravity ACP permission decision and only returns `Ok(Some(entry))` once the
+/// JSON-RPC response line was actually written to `agy`'s stdin. On write error, restores
+/// `pending_perms` and releases the in-memory claim so neither the UI nor the DB card is marked answered.
 async fn dispatch_acp_permission_response(
     rpc: &crate::antigravity::acp::AcpRpc,
     cards: &Mutex<Cards>,
-    pending_perms: &mut HashMap<String, (Value, Vec<Value>)>,
+    pending_perms: &mut HashMap<String, PendingAgyApproval>,
     req_id: &str,
     approved: bool,
-) -> Result<bool, String> {
-    let Some((rpc_id, options)) = pending_perms.remove(req_id) else {
-        return Ok(false);
+) -> Result<Option<PendingAgyApproval>, String> {
+    let Some(entry) = pending_perms.remove(req_id) else {
+        return Ok(None);
     };
-    let outcome = crate::antigravity::acp::permission_outcome(&options, approved);
-    if let Err(err) = rpc.respond(rpc_id.clone(), outcome).await {
-        pending_perms.insert(req_id.to_owned(), (rpc_id, options));
+    let outcome = crate::antigravity::acp::permission_outcome(&entry.options, approved);
+    if let Err(err) = rpc.respond(entry.rpc_id.clone(), outcome).await {
+        pending_perms.insert(req_id.to_owned(), entry);
         cards.lock().unwrap().unclaim(req_id);
         return Err(err);
     }
-    Ok(true)
+    Ok(Some(entry))
 }
 
 fn provider_card(server: &Server, session: &str, event: &Value) {
@@ -1358,6 +1633,9 @@ struct Turn {
 }
 /// Which door a message came through, as the trace names it (`TraceOrigin`).
 fn trace_origin(msg: &Value) -> &'static str {
+    if msg["_traceOrigin"].as_str() == Some("scheduler") {
+        return "scheduler";
+    }
     if msg["_extension"].is_string() {
         return "extension";
     }
@@ -1384,14 +1662,19 @@ impl Turn {
     }
     fn publish_end(&self,subtype:&str){
         use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
+        let preview=self.preview.lock().unwrap();
+        let session_id=preview.canonical.clone().unwrap_or_else(||self.id.clone());
+        let turn_still_running=!self.queue_paused && !self.queue.is_empty();
+        if self.project=="__assistant__" && !turn_still_running{
+            self.server.assistant_provenance.turn_ended(&session_id);
+        }
         if let Some(ports)=ports::get(){
-            let preview=self.preview.lock().unwrap();
             let outcome=if self.cancel_origin.is_some(){Outcome::Stopped}
                 else if subtype.starts_with("error") || self.last_error.is_some(){Outcome::Failed}else{Outcome::Done};
             let _=ports.lifecycle.send(Lifecycle::TurnEnded{
-                session_id:preview.canonical.clone().unwrap_or_else(||self.id.clone()),outcome,
+                session_id,outcome,
                 final_text:(!preview.final_text.is_empty()).then(||preview.final_text.clone()),error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
-                turn_still_running:!self.queue_paused && !self.queue.is_empty(),
+                turn_still_running,
                 origin:preview.origin.map(|o|o.channel().into()),
                 project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
@@ -1416,11 +1699,16 @@ impl Turn {
         if origin.is_user() && self.project=="__assistant__"{
             self.server.collab_send_guards.user_wrote(&self.server,&[&self.id,&canonical]);
         }
+        let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+        let trace_origin=msg["_traceOrigin"].as_str().map(str::to_owned);
+        let lifecycle_origin: String = if trace_origin.is_some(){"ws".into()}else if msg["origin"].as_str()==Some("schedule") && msg["_fromUserSocket"]!=true{"schedule".into()}else{origin.channel().into()};
+        let text=crate::assistant::provenance::encode_lifecycle_message_text(msg["content"].as_str().unwrap_or_default(),msg.get("replyTo"),&session_id,self.provider.as_str(),msg["_fromUserSocket"]==true);
+        if self.project=="__assistant__"{
+            self.server.assistant_provenance.note_message_known_assistant(&session_id,&text,&lifecycle_origin,trace_origin.as_deref());
+        }
         if let Some(ports)=ports::get(){
-            let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
-                session_id,text:msg["content"].as_str().unwrap_or_default().into(),
-                origin:origin.channel().into(),
+                session_id,text,origin:lifecycle_origin,trace_origin,
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
                 project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
@@ -1443,9 +1731,22 @@ impl Turn {
         ids
     }
     fn finish_provider_card(&self,id:&str,resolved:Option<ResolvedCard>){
-        {
+        let ticket = self.server.unread_order.reserve();
+        let promoted = {
             let mut state=self.state.lock().unwrap();
-            self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+            self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved)
+        };
+        if let Some(card) = promoted {
+            let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+            crate::notifications::chat_notify::on_approval_shown_with_ticket(
+                self.server.clone(),
+                self.project.clone(),
+                session_id,
+                self.provider.as_str().to_owned(),
+                card,
+                self.state.clone(),
+                ticket,
+            );
         }
         self.server.chats.restart_if_idle(&self.server,&self.project,&self.id);
     }
@@ -1543,11 +1844,16 @@ impl Turn {
         // The provider's events go into the trace as the reference's provider yields them: not the browser-only
         // signals, not the answer to a card (a server row of its own), and Claude's `turn_started` only where the
         // reference learns it, from the CLI (`execute`).
-        let browser_only=matches!(event["type"].as_str(),Some("phase_changed"|"queue_state"|"session_state"|"message_accepted"|"user_message"|"turn_stop"|"mcp_status"|"approval_resolved"))
+        let browser_only=matches!(event["type"].as_str(),Some("phase_changed"|"queue_state"|"session_state"|"message_accepted"|"user_message"|"turn_stop"|"mcp_status"|"approval_resolved"|"auto_approved"))
             || (self.provider==Provider::Claude && event["type"]=="turn_started");
         if !browser_only {
             let mut traced=event.clone();
-            if traced["type"]=="approval_request" {if let Some(o)=traced.as_object_mut(){o.shift_remove("origin");}}
+            if traced["type"]=="approval_request" {
+                if let Some(o)=traced.as_object_mut(){
+                    o.shift_remove("origin");
+                    o.shift_remove("remember");
+                }
+            }
             self.trace.lock().unwrap().observe(&traced);
         }
         let mut s = self.state.lock().unwrap();
@@ -1560,14 +1866,47 @@ impl Turn {
             Some("queue_state") => s["queue"] = event["queue"].clone(),
             Some("approval_request") => {
                 provider_card(&self.server,&self.id,&event);
-                self.cards.lock().unwrap().offer(&mut s,&self.events,event);
+                let ticket = self.server.unread_order.reserve();
+                let shown = self.cards.lock().unwrap().offer(&mut s,&self.events,event);
+                drop(s);
+                if let Some(card) = shown {
+                    let session_id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+                    crate::notifications::chat_notify::on_approval_shown_with_ticket(
+                        self.server.clone(),
+                        self.project.clone(),
+                        session_id,
+                        self.provider.as_str().to_owned(),
+                        card,
+                        self.state.clone(),
+                        ticket,
+                    );
+                }
                 return;
             }
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("tool_use") if event["parentToolUseId"].is_null() => self.preview.lock().unwrap().reset_answer(),
             Some("done") => {
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default());
-                self.preview.lock().unwrap().finish();
+                let (canonical_id, final_text, is_extension, notify_on_done) = {
+                    let mut preview = self.preview.lock().unwrap();
+                    let sid = preview.canonical.clone().unwrap_or_else(|| self.id.clone());
+                    let text = (!preview.final_text.is_empty()).then(|| preview.final_text.clone());
+                    let ext = preview.is_extension;
+                    let nod = preview.notify_on_done;
+                    preview.finish();
+                    (sid, text, ext, nod)
+                };
+                let turn_stop = s.get("turnStop").filter(|v| !v.is_null()).cloned();
+                crate::notifications::chat_notify::on_chat_done(
+                    self.server.clone(),
+                    self.project.clone(),
+                    canonical_id,
+                    self.provider.as_str().to_owned(),
+                    final_text,
+                    turn_stop,
+                    is_extension,
+                    notify_on_done,
+                );
                 s["phase"] = json!("idle");
                 if !self.held_cards.iter().any(|id|s["pendingApproval"]["requestId"]==id.as_str()) {
                     self.cards.lock().unwrap().clear_all(&mut s,&self.events,"turn_ended",false);
@@ -1589,8 +1928,22 @@ impl Turn {
                 self.server.vault.redactor.rekey(old, new);
             }
         }
+        let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+        if self.project=="__assistant__"{
+            match event["type"].as_str(){
+                Some("tool_use")=>{
+                    let live_origin=self.preview.lock().unwrap().origin.map(|o|o.channel());
+                    self.server.assistant_provenance.note_tool_use_known_assistant(&session_id,&event,live_origin);
+                }
+                Some("session_migrated")=>{
+                    if let (Some(old),Some(new))=(event["oldSessionId"].as_str(),event["newSessionId"].as_str()){
+                        self.server.assistant_provenance.migrated(old,new);
+                    }
+                }
+                _=>{}
+            }
+        }
         if let Some(ports)=ports::get(){
-            let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
             match event["type"].as_str(){
                 Some("turn_started"|"text"|"tool_use")=>{
                     let _=ports.lifecycle.send(Lifecycle::Stream{session_id,event:event.clone()});
@@ -1834,6 +2187,7 @@ impl Turn {
         };
         conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
         let mut turn = uuid::Uuid::new_v4().to_string();
+        let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
         user_content=with_card_notes(&self.project,&self.id,&msg,&user_content);
         let mut steered=std::collections::VecDeque::new();
@@ -1864,7 +2218,16 @@ impl Turn {
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
         let mut ppm_mcp_calls=std::collections::HashSet::new();
-        let mut pending: HashMap<String, (bool, String, Value)> = HashMap::new();
+        let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
+        struct PendingClaudeApproval {
+            hook: bool,
+            tool: String,
+            input: Value,
+            rule: Option<super::approval_rules::ApprovalRule>,
+        }
+        let mut pending: HashMap<String, PendingClaudeApproval> = HashMap::new();
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_extension_turn = msg["_extension"].is_string();
         let mut background_request = None::<String>;
         let mut grace = None::<tokio::time::Instant>;
         let mut interrupted_for_queue = false;
@@ -1896,6 +2259,8 @@ impl Turn {
                         steered.clear();
                         if !progressed{
                             self.store_mode(&next).await?;
+                            turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
+                            self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
@@ -1913,6 +2278,27 @@ impl Turn {
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
                         let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                         self.cancel_origin=Some(by.to_owned());
+                        {
+                            let (canonical_id, final_text, is_extension, notify_on_done) = {
+                                let p = self.preview.lock().unwrap();
+                                (
+                                    p.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                                    (!p.final_text.is_empty()).then(|| p.final_text.clone()),
+                                    p.is_extension,
+                                    p.notify_on_done,
+                                )
+                            };
+                            crate::notifications::chat_notify::on_chat_done(
+                                self.server.clone(),
+                                self.project.clone(),
+                                canonical_id,
+                                self.provider.as_str().to_owned(),
+                                final_text,
+                                None,
+                                is_extension,
+                                notify_on_done,
+                            );
+                        }
                         self.publish_end("stopped");
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
@@ -1931,38 +2317,87 @@ impl Turn {
                         if let Some(id)=v["requestId"].as_str(){
                             let by = v["_answerBy"].as_str().map(str::to_owned)
                                 .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
-                                .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                                .or_else(|| is_extension_turn.then(|| "extension".into()));
                             if self.answer_held_card(id,v["approved"]==true,by.clone()).await{
                                 send_ack(ack, ApprovalAck::Answered);
                                 continue;
                             }
-                            if let Some((hook,tool_name,mut input))=pending.remove(id){
+                            if let Some(entry)=pending.remove(id){
                                 let approved = v["approved"] == true;
                                 let answers = v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned();
-                                let answer = if hook {
-                                    json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if approved{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})
-                                } else if tool_name == "AskUserQuestion" {
+                                let choice = super::approval_rules::approval_choice_from(answers.as_ref().unwrap_or(&Value::Null));
+                                let answer = if entry.hook {
+                                    if approved {
+                                        json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"User decision"}})
+                                    } else {
+                                        let reason = match &choice.message {
+                                            Some(m) => format!("User denied tool execution and said what to do instead: {m}"),
+                                            None => "User denied tool execution".into(),
+                                        };
+                                        json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}})
+                                    }
+                                } else if entry.tool == "AskUserQuestion" {
                                     if approved && answers.is_some() {
-                                        if let (Some(obj), Some(ans)) = (input.as_object_mut(), answers.as_ref()) {
+                                        let mut updated_input = entry.input.clone();
+                                        if let (Some(obj), Some(ans)) = (updated_input.as_object_mut(), answers.as_ref()) {
                                             obj.insert("answers".into(), ans.clone());
                                         }
-                                        json!({"behavior":"allow","updatedInput":input})
+                                        json!({"behavior":"allow","updatedInput":updated_input})
                                     } else {
                                         json!({"behavior":"deny","message":"User skipped the question"})
                                     }
                                 } else if approved {
-                                    json!({"behavior":"allow","updatedInput":input})
+                                    json!({"behavior":"allow","updatedInput":entry.input})
                                 } else {
                                     json!({"behavior":"deny","message":"Denied by user"})
                                 };
                                 match conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await {
                                     Ok(()) => {
+                                        if entry.hook && approved {
+                                            if let Some(ref rule) = entry.rule {
+                                                if v["_fromUserSocket"] == true && v["_recordRemember"] == true {
+                                                    match choice.scope {
+                                                        Some(super::approval_rules::ApprovalScope::Chat) => {
+                                                            self.server.chat_approval_rules.allow_for_chat(&self.id, &rule.key);
+                                                        }
+                                                        Some(super::approval_rules::ApprovalScope::Project) if !cwd_str.is_empty() => {
+                                                            if let Err(err) = self.server.chat_approval_rules.allow_for_project(&self.server.home, &cwd_str, rule) {
+                                                                self.emit(json!({
+                                                                    "type": "error",
+                                                                    "message": format!("Approved this call, but could not save the project approval rule: {err}"),
+                                                                }));
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if v["_rememberRecorded"] != true
+                                            && v["_recordRemember"] != false
+                                            && !restricted
+                                            && entry.tool != "AskUserQuestion"
+                                        {
+                                            let origin = by.as_deref().unwrap_or("extension");
+                                            let allow_rem = v["_allowRemember"] == true;
+                                            super::remembered_approvals::record_answer(
+                                                &self.server,
+                                                &entry.tool,
+                                                &entry.input,
+                                                &cwd_str,
+                                                &self.project,
+                                                approved,
+                                                allow_rem,
+                                                origin,
+                                            )
+                                            .await;
+                                        }
                                         self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
                                         self.resolve_and_finish_provider_card(id,Some(ResolvedCard::answered(approved,by,answers))).await;
                                         send_ack(ack, ApprovalAck::Answered);
                                     }
                                     Err(e) => {
-                                        pending.insert(id.to_owned(), (hook, tool_name, input));
+                                        pending.insert(id.to_owned(), entry);
                                         self.cards.lock().unwrap().unclaim(id);
                                         send_ack(ack, ApprovalAck::Failed);
                                         return Err(e);
@@ -2101,7 +2536,8 @@ impl Turn {
                                 let (id,msg)=steered.pop_front().unwrap();
                                 self.take_queued();
                                 self.store_mode(&msg).await?;
-                                self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
+                                turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
+                                self.preview.lock().unwrap().origin = Some(turn_origin);
                                 turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;
                                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
                                 self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":msg["clientMessageId"]}));
@@ -2177,25 +2613,148 @@ impl Turn {
                             continue;
                         }
                         if f["request"]["subtype"]=="can_use_tool"{
-                            if (!restricted && (!design || f["request"]["tool_name"]=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,f["request"]["tool_name"].as_str().unwrap_or(""),&f["request"]["input"]))) && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && assistant_tool_allowed(&f["request"]["tool_name"])) {
+                            let tool_name = f["request"]["tool_name"].as_str().unwrap_or("");
+                            if !restricted && (!design || tool_name=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool_name,&f["request"]["input"]))) && tool_name!="AskUserQuestion" {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
                                 continue;
                             }
-                            pending.insert(id.to_owned(),(false,f["request"]["tool_name"].as_str().unwrap_or("").to_owned(),f["request"]["input"].clone()));
-                            self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
+                            if restricted && tool_name != "AskUserQuestion" {
+                                let call_id = f["request"]["tool_use_id"].as_str();
+                                match decide_assistant_claude(&self.server, &self.id, &turn, turn_origin, &self.cwd, tool_name, &f["request"]["input"], None, call_id).await? {
+                                    crate::assistant::shell_decision::AssistantDecision::Ask(_) => {}
+                                    decision => {
+                                        if matches!(decision, crate::assistant::shell_decision::AssistantDecision::AllowReadonly(_)) {
+                                            if let Some(uid) = call_id { auto_approved_readonly.insert(uid.to_owned()); }
+                                        }
+                                        conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if !restricted && tool_name != "AskUserQuestion" {
+                                if let Some(matched) = super::remembered_approvals::rule_for(
+                                    &self.server,
+                                    tool_name,
+                                    &f["request"]["input"],
+                                    &cwd_str,
+                                    &self.project,
+                                    is_extension_turn,
+                                )
+                                .await
+                                {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
+                                    self.emit(json!({"type":"auto_approved","requestId":id,"tool":tool_name,"ruleId":matched.id,"label":matched.label}));
+                                    continue;
+                                }
+                            }
+                            let remember = if !restricted && tool_name != "AskUserQuestion" {
+                                super::remembered_approvals::offer_for(
+                                    &self.server,
+                                    tool_name,
+                                    &f["request"]["input"],
+                                    &cwd_str,
+                                    &self.project,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            pending.insert(id.to_owned(), PendingClaudeApproval {
+                                hook: false,
+                                tool: tool_name.to_owned(),
+                                input: f["request"]["input"].clone(),
+                                rule: None,
+                            });
+                            let mut ev = json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"});
+                            if let Some(rem) = remember {
+                                ev["remember"] = rem;
+                            }
+                            self.approval(ev, is_extension_turn);
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
-                            if !restricted && design && (tool["tool_name"]=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool["tool_name"].as_str().unwrap_or(""),&tool["tool_input"]))){conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;continue;}
-                            if !restricted && !design && matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
+                            let tool_name = tool["tool_name"].as_str().unwrap_or("");
+                            if !restricted && design && (tool_name=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool_name,&tool["tool_input"]))){conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;continue;}
+                            if !restricted && !design && matches!(tool_name,"Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion") {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
-                            if restricted && assistant_tool_allowed(&tool["tool_name"]) {
+                            if restricted {
+                                if tool_name == "AskUserQuestion" {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                                    continue;
+                                }
+                                let call_id = tool["tool_use_id"].as_str();
+                                match decide_assistant_claude(&self.server, &self.id, &turn, turn_origin, &self.cwd, tool_name, &tool["tool_input"], tool["cwd"].as_str(), call_id).await? {
+                                    crate::assistant::shell_decision::AssistantDecision::Ask(_) => {}
+                                    decision => {
+                                        if matches!(decision, crate::assistant::shell_decision::AssistantDecision::AllowReadonly(_)) {
+                                            if let Some(uid) = call_id { auto_approved_readonly.insert(uid.to_owned()); }
+                                        }
+                                        conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                        continue;
+                                    }
+                                }
+                            }
+                            let ruled = !restricted && !design;
+                            if ruled
+                                && self.server.chat_approval_rules.saved_approval(
+                                    &self.server.home,
+                                    &self.id,
+                                    Some(&cwd_str),
+                                    tool_name,
+                                    &tool["tool_input"],
+                                ).is_some()
+                            {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
-                            pending.insert(id.to_owned(),(true,tool["tool_name"].as_str().unwrap_or("").to_owned(),tool["tool_input"].clone()));
-                            self.approval(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}),msg["_extension"].is_string());
+                            if !restricted && tool_name != "AskUserQuestion" {
+                                if let Some(matched) = super::remembered_approvals::rule_for(
+                                    &self.server,
+                                    tool_name,
+                                    &tool["tool_input"],
+                                    &cwd_str,
+                                    &self.project,
+                                    is_extension_turn,
+                                )
+                                .await
+                                {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                    self.emit(json!({"type":"auto_approved","requestId":id,"tool":tool_name,"ruleId":matched.id,"label":matched.label}));
+                                    continue;
+                                }
+                            }
+                            let legacy_rule = if ruled {
+                                super::approval_rules::approval_rule_for(tool_name, &tool["tool_input"])
+                            } else {
+                                None
+                            };
+                            let remember = if !restricted && tool_name != "AskUserQuestion" {
+                                super::remembered_approvals::offer_for(
+                                    &self.server,
+                                    tool_name,
+                                    &tool["tool_input"],
+                                    &cwd_str,
+                                    &self.project,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            let mut ev = json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"});
+                            if let Some(ref r) = legacy_rule {
+                                ev["rule"] = json!({"label": r.label, "project": !cwd_str.is_empty()});
+                            }
+                            if let Some(rem) = remember {
+                                ev["remember"] = rem;
+                            }
+                            pending.insert(id.to_owned(), PendingClaudeApproval {
+                                hook: true,
+                                tool: tool_name.to_owned(),
+                                input: tool["tool_input"].clone(),
+                                rule: legacy_rule,
+                            });
+                            self.approval(ev, is_extension_turn);
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some(kind@("assistant"|"user"))=>{
@@ -2203,7 +2762,14 @@ impl Turn {
                         if kind=="assistant" && f["parent_tool_use_id"].is_null(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__") || n.starts_with("mcp__ppm-sessions__") || n=="mcp__ppm-design__design_check"{if let Some(id)=block["id"].as_str(){ppm_mcp_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
-                        Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if ppm_mcp_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
+                        Some("tool_result")=>{
+                            let uid = block["tool_use_id"].as_str().unwrap_or("");
+                            let mut ev = json!({"type":"tool_result","output":if ppm_mcp_calls.remove(uid) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]});
+                            if auto_approved_readonly.remove(uid) {
+                                ev["autoApproved"] = json!("readonly");
+                            }
+                            self.emit(ev);
+                        },_=>{}
                     }}},
                     Some("result")=>{
                         grace=None;background_request=None;progressed=false;
@@ -2251,7 +2817,8 @@ impl Turn {
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
                             self.store_mode(&next).await?;
-                            self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&next));
+                            turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
+                            self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
@@ -2369,6 +2936,8 @@ async fn run(
             {
                 let mut preview=turn.preview.lock().unwrap();
                 preview.origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
+                preview.is_extension=msg["_extension"].is_string();
+                preview.notify_on_done=msg["_notifyOnDone"]==true;
                 preview.next_origin=None;
                 preview.reset_answer();
             }
@@ -2414,6 +2983,8 @@ async fn run(
             {
                 let mut preview = turn.preview.lock().unwrap();
                 let p = &mut *preview;
+                p.is_extension = false;
+                p.notify_on_done = false;
                 if turn.queue_paused || turn.queue.is_empty() {
                     p.origin = None;
                     p.next_origin = None;
@@ -2653,7 +3224,10 @@ impl Turn {
         self.preview.lock().unwrap().model=effective_codex_model.clone().or_else(||response["model"].as_str().map(str::to_owned));
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
-        if self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
+        if self.id!=canonical{
+            self.server.devices.rekey(&self.id,&canonical);
+            if self.project=="__assistant__"{self.server.assistant_provenance.migrated(&self.id,&canonical);}
+        }
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
@@ -2676,12 +3250,23 @@ impl Turn {
         };
         // A refusal to act on before reading on: an `error` notification's params, or turn/start's own
         // error (then `true`), which the reference treats the same way.
+        let codex_turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut refusal=None::<(Value,bool)>;
         let mut turn=String::new();
         let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
         if let Some(ref model) = effective_codex_model { turn_params["model"] = json!(model); }
         if let Some(ref effort) = effective_codex_effort {
             turn_params["effort"] = json!(effort);
+        }
+        if is_assistant {
+            let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
+            let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
+            let writable = (switches.act_on_own && codex_turn_origin.is_user())
+                .then(|| crate::assistant::tool_policy::assistant_writable_roots(&project_roots, &places));
+            let (approval_policy, sandbox_policy) =
+                crate::assistant::shell_decision::assistant_turn_policy(writable.as_deref());
+            turn_params["approvalPolicy"] = json!(approval_policy);
+            turn_params["sandboxPolicy"] = sandbox_policy;
         }
         match rpc.request("turn/start", turn_params).await{
             Ok(start)=>{
@@ -2691,7 +3276,16 @@ impl Turn {
             Err(e)=>refusal=Some((json!({"error":{"message":e.to_string()}}),true)),
         }
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
-        let mut pending=HashMap::new();
+        struct PendingCodexApproval {
+            rpc_id: Value,
+            legacy: bool,
+            tool: String,
+            input: Value,
+        }
+        let mut pending: HashMap<String, PendingCodexApproval> = HashMap::new();
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_extension_turn = msg["_extension"].is_string();
+        let mut auto_approved_items = std::collections::HashSet::<String>::new();
         let mut usage=None;
         // Follow-ups steered into this turn, which a replay on another account is steered again, and
         // the turn/steer calls still waiting for an answer (the message, and whether it is a replay).
@@ -2715,11 +3309,23 @@ impl Turn {
                             params["threadId"]=json!(canonical);
                             rpc.request("thread/resume",params.clone()).await?;
                             let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
-        if let Some(ref model) = effective_codex_model { turn_params["model"] = json!(model); }
-        if let Some(ref effort) = effective_codex_effort {
-            turn_params["effort"] = json!(effort);
-        }
-        match rpc.request("turn/start", turn_params).await{
+                            if let Some(ref model) = effective_codex_model {
+                                turn_params["model"] = json!(model);
+                            }
+                            if let Some(ref effort) = effective_codex_effort {
+                                turn_params["effort"] = json!(effort);
+                            }
+                            if is_assistant {
+                                let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
+                                let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
+                                let writable = (switches.act_on_own && codex_turn_origin.is_user())
+                                    .then(|| crate::assistant::tool_policy::assistant_writable_roots(&project_roots, &places));
+                                let (approval_policy, sandbox_policy) =
+                                    crate::assistant::shell_decision::assistant_turn_policy(writable.as_deref());
+                                turn_params["approvalPolicy"] = json!(approval_policy);
+                                turn_params["sandboxPolicy"] = sandbox_policy;
+                            }
+                            match rpc.request("turn/start", turn_params).await{
                                 Ok(start)=>{
                                     turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
                                     self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
@@ -2792,21 +3398,39 @@ impl Turn {
                         if rx.is_deleted(){
                             pending.clear();
                             send_ack(ack, ApprovalAck::Failed);
-                        }else if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
+                        }else if let Some(entry)=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
                             let req_id = cmd["requestId"].as_str().unwrap();
                             let approved=cmd["approved"]==true;
-                            let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
-                            match rpc.send(&json!({"id":key,"result":{"decision":decision}})).await {
+                            let decision=match (entry.legacy,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
+                            match rpc.send(&json!({"id":entry.rpc_id,"result":{"decision":decision}})).await {
                                 Ok(()) => {
                                     self.trace.lock().unwrap().approval(req_id,approved,cmd.get("data"));
                                     let by = cmd["_answerBy"].as_str().map(str::to_owned)
                                         .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
-                                        .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                                        .or_else(|| is_extension_turn.then(|| "extension".into()));
+                                    if cmd["_rememberRecorded"] != true
+                                        && cmd["_recordRemember"] != false
+                                        && !is_assistant
+                                    {
+                                        let origin = by.as_deref().unwrap_or("extension");
+                                        let allow_rem = cmd["_allowRemember"] == true;
+                                        super::remembered_approvals::record_answer(
+                                            &self.server,
+                                            &entry.tool,
+                                            &entry.input,
+                                            &cwd_str,
+                                            &self.project,
+                                            approved,
+                                            allow_rem,
+                                            origin,
+                                        )
+                                        .await;
+                                    }
                                     self.resolve_and_finish_provider_card(req_id,Some(ResolvedCard::answered(approved,by,None))).await;
                                     send_ack(ack, ApprovalAck::Answered);
                                 }
                                 Err(e) => {
-                                    pending.insert(req_id.to_owned(), (key, method));
+                                    pending.insert(req_id.to_owned(), entry);
                                     self.cards.lock().unwrap().unclaim(req_id);
                                     send_ack(ack, ApprovalAck::Failed);
                                     return Err(e);
@@ -2822,9 +3446,92 @@ impl Turn {
                     if f.get("id").is_some() && !method.is_empty(){
                         match method{
                             "execCommandApproval"|"applyPatchApproval"|"item/commandExecution/requestApproval"|"item/fileChange/requestApproval"=>{
+                                let legacy = method=="execCommandApproval"||method=="applyPatchApproval";
+                                let tool_label = if method.contains("ommand") {
+                                    crate::assistant::shell_decision::codex_shell_tool_name(&p["command"])
+                                } else {
+                                    "Edit"
+                                };
+                                if is_assistant {
+                                    let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
+                                    let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
+                                    match crate::assistant::shell_decision::codex_assistant_approval_answer(
+                                        method,
+                                        p,
+                                        switches,
+                                        codex_turn_origin.is_user(),
+                                        project_roots,
+                                        places,
+                                    ) {
+                                        crate::assistant::shell_decision::CodexApprovalAnswer::Accept { reason, item_id } => {
+                                            if let Some(ref uid) = item_id {
+                                                auto_approved_items.insert(uid.clone());
+                                            }
+                                            let decision = if legacy { "approved" } else { "accept" };
+                                            rpc.send(&json!({"id":f["id"],"result":{"decision":decision}})).await?;
+                                            record_assistant_auto_allow(
+                                                &self.server,
+                                                &canonical,
+                                                (!turn.is_empty()).then_some(turn.as_str()),
+                                                codex_turn_origin.channel(),
+                                                "codex",
+                                                tool_label,
+                                                "readonly",
+                                                &reason,
+                                                item_id.as_deref(),
+                                            );
+                                            continue;
+                                        }
+                                        crate::assistant::shell_decision::CodexApprovalAnswer::Decline { .. } => {
+                                            let decision = if legacy { "denied" } else { "decline" };
+                                            rpc.send(&json!({"id":f["id"],"result":{"decision":decision}})).await?;
+                                            continue;
+                                        }
+                                        crate::assistant::shell_decision::CodexApprovalAnswer::Card { .. } => {}
+                                    }
+                                }
+                                let card_input = super::remembered_approvals::codex_approval_input(method, p);
                                 let key=uuid::Uuid::new_v4().to_string();
-                                pending.insert(key.clone(),(f["id"].clone(),method=="execCommandApproval"||method=="applyPatchApproval"));
-                                self.approval(json!({"type":"approval_request","requestId":key,"tool":if method.contains("ommand"){"Bash"}else{"Edit"},"input":p,"origin":"ppm"}),msg["_extension"].is_string());
+                                if !is_assistant {
+                                    if let Some(matched) = super::remembered_approvals::rule_for(
+                                        &self.server,
+                                        tool_label,
+                                        &card_input,
+                                        &cwd_str,
+                                        &self.project,
+                                        is_extension_turn,
+                                    )
+                                    .await
+                                    {
+                                        let decision = if legacy { "approved" } else { "accept" };
+                                        rpc.send(&json!({"id":f["id"],"result":{"decision":decision}})).await?;
+                                        self.emit(json!({"type":"auto_approved","requestId":key,"tool":tool_label,"ruleId":matched.id,"label":matched.label}));
+                                        continue;
+                                    }
+                                }
+                                let remember = if !is_assistant {
+                                    super::remembered_approvals::offer_for(
+                                        &self.server,
+                                        tool_label,
+                                        &card_input,
+                                        &cwd_str,
+                                        &self.project,
+                                    )
+                                    .await
+                                } else {
+                                    None
+                                };
+                                pending.insert(key.clone(), PendingCodexApproval {
+                                    rpc_id: f["id"].clone(),
+                                    legacy,
+                                    tool: tool_label.to_owned(),
+                                    input: card_input.clone(),
+                                });
+                                let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input,"origin":"ppm"});
+                                if let Some(rem) = remember {
+                                    ev["remember"] = rem;
+                                }
+                                self.approval(ev, is_extension_turn);
                             },_=>rpc.send(&json!({"id":f["id"],"error":{"code":-32601,"message":"Unsupported approval request"}})).await?
                         }
                         continue;
@@ -2832,7 +3539,12 @@ impl Turn {
 
                     match method{
                         "thread/tokenUsage/updated"=>{usage=super::codex_usage::turn(p,msg["model"].as_str().or(response["model"].as_str()).unwrap_or(""));}
-                        "item/started"|"item/completed"=>if let Some(ev)=super::codex_events::item_event(method,&p["item"]){self.emit(ev);},
+                        "item/started"|"item/completed"=>if let Some(mut ev)=super::codex_events::item_event(method,&p["item"]){
+                            if ev["type"]=="tool_result" && ev["toolUseId"].as_str().is_some_and(|uid| auto_approved_items.remove(uid)) {
+                                ev["autoApproved"] = json!("readonly");
+                            }
+                            self.emit(ev);
+                        },
                         "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
                         "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));self.record_provider_stop(err,Some("success")).await?;}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
@@ -3467,7 +4179,10 @@ impl Turn {
         let held_events: Vec<Value> = live.out_of_turn.drain(..).collect();
         let mut tools = std::mem::take(&mut live.out_of_turn_tools);
         let mut turn_usage: Option<Value> = None;
-        let mut pending_perms: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
+        let mut pending_perms: HashMap<String, PendingAgyApproval> = HashMap::new();
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_extension_turn = msg["_extension"].is_string();
+        let is_assistant = self.project == "__assistant__";
 
         self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
         self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
@@ -3541,17 +4256,69 @@ impl Turn {
                             }
                             let (tool, input) = acp_tool_card(&params["toolCall"]);
                             let key = uuid::Uuid::new_v4().to_string();
-                            pending_perms.insert(key.clone(), (req_id, options));
-                            self.approval(
-                                json!({
-                                    "type": "approval_request",
-                                    "requestId": key,
-                                    "tool": tool,
-                                    "input": input,
-                                    "origin": "ppm",
-                                }),
-                                false,
+                            if !is_assistant && tool != "AskUserQuestion" {
+                                if let Some(matched) = super::remembered_approvals::rule_for(
+                                    &self.server,
+                                    &tool,
+                                    &input,
+                                    &cwd_str,
+                                    &self.project,
+                                    is_extension_turn,
+                                )
+                                .await
+                                {
+                                    if live
+                                        .client
+                                        .rpc
+                                        .respond(req_id, permission_outcome(&options, true))
+                                        .await
+                                        .is_err()
+                                    {
+                                        keep_alive = false;
+                                        continue;
+                                    }
+                                    self.emit(json!({
+                                        "type": "auto_approved",
+                                        "requestId": key,
+                                        "tool": tool,
+                                        "ruleId": matched.id,
+                                        "label": matched.label,
+                                    }));
+                                    continue;
+                                }
+                            }
+                            let remember = if !is_assistant && tool != "AskUserQuestion" {
+                                super::remembered_approvals::offer_for(
+                                    &self.server,
+                                    &tool,
+                                    &input,
+                                    &cwd_str,
+                                    &self.project,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            pending_perms.insert(
+                                key.clone(),
+                                PendingAgyApproval {
+                                    rpc_id: req_id,
+                                    options,
+                                    tool: tool.clone(),
+                                    input: input.clone(),
+                                },
                             );
+                            let mut ev = json!({
+                                "type": "approval_request",
+                                "requestId": key,
+                                "tool": tool,
+                                "input": input,
+                                "origin": "ppm",
+                            });
+                            if let Some(rem) = remember {
+                                ev["remember"] = rem;
+                            }
+                            self.approval(ev, is_extension_turn);
                         }
                         Some(AcpIncoming::Closed { code, last_stderr }) => {
                             keep_alive = false;
@@ -3691,14 +4458,33 @@ impl Turn {
                                 )
                                 .await
                                 {
-                                    Ok(true) => {
+                                    Ok(Some(entry)) => {
                                         let by = v["_answerBy"].as_str().map(str::to_owned)
                                             .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
-                                            .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                                            .or_else(|| is_extension_turn.then(|| "extension".into()));
+                                        if v["_rememberRecorded"] != true
+                                            && v["_recordRemember"] != false
+                                            && !is_assistant
+                                            && entry.tool != "AskUserQuestion"
+                                        {
+                                            let origin = by.as_deref().unwrap_or("extension");
+                                            let allow_rem = v["_allowRemember"] == true;
+                                            super::remembered_approvals::record_answer(
+                                                &self.server,
+                                                &entry.tool,
+                                                &entry.input,
+                                                &cwd_str,
+                                                &self.project,
+                                                approved,
+                                                allow_rem,
+                                                origin,
+                                            )
+                                            .await;
+                                        }
                                         self.resolve_and_finish_provider_card(req_id, Some(ResolvedCard::answered(approved, by, None))).await;
                                         send_ack(ack, ApprovalAck::Answered);
                                     }
-                                    Ok(false) => {
+                                    Ok(None) => {
                                         send_ack(ack, ApprovalAck::Stale);
                                     }
                                     Err(_) => {
@@ -3715,11 +4501,11 @@ impl Turn {
                             self.queue_paused = !self.queue.is_empty();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
-                            for (_, (rpc_id, _)) in pending_perms.drain() {
+                            for (_, entry) in pending_perms.drain() {
                                 let _ = live
                                     .client
                                     .rpc
-                                    .respond(rpc_id, json!({"outcome": {"outcome": "cancelled"}}))
+                                    .respond(entry.rpc_id, json!({"outcome": {"outcome": "cancelled"}}))
                                     .await;
                             }
                             live.client
@@ -3731,7 +4517,28 @@ impl Turn {
                                 prompt_rx.recv(),
                             )
                             .await;
-                            self.publish_end("stopped");
+                            {
+                            let (canonical_id, final_text, is_extension, notify_on_done) = {
+                                let p = self.preview.lock().unwrap();
+                                (
+                                    p.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                                    (!p.final_text.is_empty()).then(|| p.final_text.clone()),
+                                    p.is_extension,
+                                    p.notify_on_done,
+                                )
+                            };
+                            crate::notifications::chat_notify::on_chat_done(
+                                self.server.clone(),
+                                self.project.clone(),
+                                canonical_id,
+                                self.provider.as_str().to_owned(),
+                                final_text,
+                                None,
+                                is_extension,
+                                notify_on_done,
+                            );
+                        }
+                        self.publish_end("stopped");
                             {
                                 let id_c = self.id.clone();
                                 let _ = api::db(self.server.clone(), move |db| {
@@ -4068,7 +4875,28 @@ impl Turn {
                                 let _ = child.kill().await;
                                 let _ = child.wait().await;
                             }
-                            self.publish_end("stopped");
+                            {
+                            let (canonical_id, final_text, is_extension, notify_on_done) = {
+                                let p = self.preview.lock().unwrap();
+                                (
+                                    p.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                                    (!p.final_text.is_empty()).then(|| p.final_text.clone()),
+                                    p.is_extension,
+                                    p.notify_on_done,
+                                )
+                            };
+                            crate::notifications::chat_notify::on_chat_done(
+                                self.server.clone(),
+                                self.project.clone(),
+                                canonical_id,
+                                self.provider.as_str().to_owned(),
+                                final_text,
+                                None,
+                                is_extension,
+                                notify_on_done,
+                            );
+                        }
+                        self.publish_end("stopped");
                             {
                                 let id_c = self.id.clone();
                                 let _ = api::db(self.server.clone(), move |db| {
@@ -4135,7 +4963,7 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     let (wakes, _wakes_rx) = mpsc::channel(1);
     let preview:Arc<Mutex<Preview>>=Default::default();
     preview.lock().unwrap().canonical=Some("thread".into());
-    let handle=Handle{provider:Provider::Codex,wakes,deleted:tokio::sync::watch::channel(false).0,acks:Default::default(),cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+    let handle=Handle{server:std::sync::Weak::new(),project:"app".into(),project_path:PathBuf::from("/tmp/app"),provider:Provider::Codex,wakes,deleted:tokio::sync::watch::channel(false).0,acks:Default::default(),cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
         state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
     let chats=Chats::default();
     chats.0.lock().unwrap().insert("app/start".into(),handle);
@@ -4171,7 +4999,12 @@ async fn answer_provider_approval_matches_canonical_id_and_answers_once() {
             json!({"type":"approval_request","requestId":"req-1","tool":"Bash","input":{"command":"printf ok"}}),
         );
     }
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
     let handle = Handle {
+        server: std::sync::Weak::new(),
+        project: "app".into(),
+        project_path: PathBuf::from("/tmp/app"),
         provider: Provider::Codex,
         wakes,
         deleted: tokio::sync::watch::channel(false).0,
@@ -4198,12 +5031,12 @@ async fn answer_provider_approval_matches_canonical_id_and_answers_once() {
         (dispatched, commands_rx)
     });
     assert_eq!(
-        chats.answer_approval("canonical-thread", "req-1", &json!({"approved": true}), "assistant_card").await,
+        chats.answer_approval(&server, "canonical-thread", "req-1", &json!({"approved": true}), "assistant_card").await,
         Some("answered".into())
     );
     // Second answer for the same pending provider request is refused atomically.
     assert_eq!(
-        chats.answer_approval("orig-id", "req-1", &json!({"approved": false}), "assistant_card").await,
+        chats.answer_approval(&server, "orig-id", "req-1", &json!({"approved": false}), "assistant_card").await,
         Some("stale".into())
     );
     let (dispatched, mut commands_rx) = actor.await.unwrap();
@@ -4217,6 +5050,8 @@ async fn answer_provider_approval_matches_canonical_id_and_answers_once() {
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
     let barrier_arc = Arc::new(tokio::sync::Barrier::new(2));
     for trial in 0..32 {
         let (commands, mut commands_rx) = mpsc::channel(8);
@@ -4232,6 +5067,9 @@ async fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command(
             json!({"type":"approval_request","requestId":"req-race","tool":"Bash","input":{"command":"printf race"}}),
         );
         let handle = Handle {
+            server: std::sync::Weak::new(),
+            project: "app".into(),
+            project_path: PathBuf::from("/tmp/app"),
             provider: Provider::Codex,
             wakes,
             deleted: tokio::sync::watch::channel(false).0,
@@ -4272,10 +5110,11 @@ async fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command(
 
         let b_http = barrier_arc.clone();
         let http_chats = chats.clone();
+        let http_server = server.clone();
         let http_approved = !ws_approved;
         let http_task = tokio::spawn(async move {
             b_http.wait().await;
-            http_chats.answer_approval("race-sess", "req-race", &json!({"approved": http_approved}), "assistant_card").await
+            http_chats.answer_approval(&http_server, "race-sess", "req-race", &json!({"approved": http_approved}), "assistant_card").await
         });
 
         let ws_won = ws_task.await.unwrap();
@@ -4395,8 +5234,16 @@ async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
     ];
 
     // Case 1: closed/absent stdin returns Err, restores pending_perms, unclaims card, and leaves DB card open.
-    let mut pending_perms: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
-    pending_perms.insert("req-acp".into(), (json!(7), options.clone()));
+    let mut pending_perms: HashMap<String, PendingAgyApproval> = HashMap::new();
+    pending_perms.insert(
+        "req-acp".into(),
+        PendingAgyApproval {
+            rpc_id: json!(7),
+            options: options.clone(),
+            tool: "Bash".into(),
+            input: json!({"command":"printf acp"}),
+        },
+    );
     assert!(cards.lock().unwrap().claim_provider(&state.lock().unwrap(), "req-acp"));
     let closed_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(None, false);
     let err = dispatch_acp_permission_response(&closed_rpc, &cards, &mut pending_perms, "req-acp", true)
@@ -4446,7 +5293,7 @@ async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
     let dispatched = dispatch_acp_permission_response(&live_rpc, &cards, &mut pending_perms, "req-acp", true)
         .await
         .expect("live ACP pipe write must succeed");
-    assert!(dispatched);
+    assert!(dispatched.is_some());
     assert!(!pending_perms.contains_key("req-acp"));
     live_rpc.close_stdin().await;
     let output = live_child.wait_with_output().await.unwrap();
@@ -4458,6 +5305,8 @@ async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
 #[cfg(test)]
 #[tokio::test]
 async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_cancels_actor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
     let (commands, commands_rx) = mpsc::channel(1);
     let (wakes, wakes_rx) = mpsc::channel(1);
     let (deleted, deleted_rx) = tokio::sync::watch::channel(false);
@@ -4472,6 +5321,9 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
     );
 
     let handle = Handle {
+        server: std::sync::Weak::new(),
+        project: "proj".into(),
+        project_path: PathBuf::from("/tmp/proj"),
         provider: Provider::Codex,
         wakes,
         deleted,
@@ -4509,8 +5361,9 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
 
     // Saturate the 1-slot mailbox with an `allow` decision awaiting actor ack BEFORE deletion happens.
     let chats_ans = chats.clone();
+    let srv_ans = server.clone();
     let answer_task = tokio::spawn(async move {
-        chats_ans.answer_approval("sess-sat", "req-sat", &json!({"approved": true}), "assistant_card").await
+        chats_ans.answer_approval(&srv_ans, "sess-sat", "req-sat", &json!({"approved": true}), "assistant_card").await
     });
     for _ in 0..50 {
         if commands.capacity() == 0 {
@@ -4549,7 +5402,7 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
     assert!(commands.is_closed(), "actor must exit and drop its command receiver");
     assert!(chats.find_pending_card("sess-sat", "req-sat").is_none());
     assert_eq!(
-        chats.answer_approval("sess-sat", "req-sat", &json!({"approved": true}), "assistant_card").await,
+        chats.answer_approval(&server, "sess-sat", "req-sat", &json!({"approved": true}), "assistant_card").await,
         Some("stale".into())
     );
     assert!(state.lock().unwrap()["pendingApproval"].is_null());
@@ -4640,6 +5493,9 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
         server.chats.0.lock().unwrap().insert(
             "proj/sess-http-acp".into(),
             Handle {
+                server: std::sync::Weak::new(),
+                project: "proj".into(),
+                project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
                 deleted,
@@ -4670,7 +5526,15 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
         let actor = tokio::spawn(async move {
             let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, acks_actor.clone());
             let mut pending_perms = HashMap::new();
-            pending_perms.insert("req-http-acp".to_owned(), (json!(11), opts_actor));
+            pending_perms.insert(
+                "req-http-acp".to_owned(),
+                PendingAgyApproval {
+                    rpc_id: json!(11),
+                    options: opts_actor,
+                    tool: "Bash".into(),
+                    input: json!({"command":"printf ok"}),
+                },
+            );
             let cmd = rx.recv(false).await.unwrap();
             let ack = take_ack_from(&acks_actor, &cmd);
             let res = dispatch_acp_permission_response(&broken_rpc, &cards_actor, &mut pending_perms, "req-http-acp", true).await;
@@ -4717,6 +5581,9 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
         server.chats.0.lock().unwrap().insert(
             "proj/sess-http-del".into(),
             Handle {
+                server: std::sync::Weak::new(),
+                project: "proj".into(),
+                project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Codex,
                 wakes,
                 deleted,
@@ -4818,6 +5685,9 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
         server.chats.0.lock().unwrap().insert(
             "proj/sess-http-ok".into(),
             Handle {
+                server: std::sync::Weak::new(),
+                project: "proj".into(),
+                project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
                 deleted,
@@ -4847,13 +5717,21 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
         let actor = tokio::spawn(async move {
             let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, acks_actor.clone());
             let mut pending_perms = HashMap::new();
-            pending_perms.insert("req-http-ok".to_owned(), (json!(19), opts_actor));
+            pending_perms.insert(
+                "req-http-ok".to_owned(),
+                PendingAgyApproval {
+                    rpc_id: json!(19),
+                    options: opts_actor,
+                    tool: "Bash".into(),
+                    input: json!({"command":"printf ok"}),
+                },
+            );
             let cmd = rx.recv(false).await.unwrap();
             let ack = take_ack_from(&acks_actor, &cmd);
             let ok = dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-http-ok", true)
                 .await
                 .unwrap();
-            assert!(ok);
+            assert!(ok.is_some());
             cards_actor.lock().unwrap().finish(
                 &mut state_actor.lock().unwrap(),
                 &chat_events,
@@ -4899,9 +5777,14 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
     let acks: AckMap = Default::default();
     let events = broadcast::channel(8).0;
     let state = Arc::new(Mutex::new(json!({"sessionId":"orig-1","phase":"thinking","pendingApproval":null})));
-    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1","tool":"Bash"}));
-    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-2","tool":"Read"}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1","tool":"Bash","input":{"command":"git status"}}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1b","tool":"Bash","input":{"command":"git status"}}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-2","tool":"Read","input":{"file_path":"/tmp/alpha/a.rs"}}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-db","tool":"ppm:db_execute","input":{"sql":"DELETE FROM t"}}));
     let handle = Handle {
+        server: std::sync::Weak::new(),
+        project: "alpha".into(),
+        project_path: PathBuf::from("/tmp/alpha"),
         provider: Provider::Codex,
         wakes,
         deleted: tokio::sync::watch::channel(false).0,
@@ -4914,23 +5797,54 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
         state: state.clone(),
     };
     let chats = Chats::default();
-    chats.0.lock().unwrap().insert("alpha/orig-1".into(), handle);
+    chats.0.lock().unwrap().insert("alpha/orig-1".into(), handle.clone());
 
     // any_turn_origin resolves both original and migrated canonical id across non-assistant projects.
     assert_eq!(chats.any_turn_origin("orig-1"), Some(TurnOrigin::Telegram));
     assert_eq!(chats.any_turn_origin("thread-99"), Some(TurnOrigin::Telegram));
     assert_eq!(chats.any_turn_origin("missing"), None);
 
-    // answer_approval accepts visible and queued cards via migrated id and rejects stale requests.
-    assert_eq!(chats.answer_approval("thread-99", "stale-req", &json!({"approved":true}), "telegram").await, Some("stale".into()));
+    // answer_provider_card accepts visible and queued cards, rejects stale and password-gated db_execute,
+    // allows remember only for human origins (telegram/assistant_card), and never records for AI ("assistant").
+    assert_eq!(chats.answer_provider_card(&handle, "stale-req", &json!({"approved":true}), "telegram").await.0, "stale");
+    assert_eq!(chats.answer_provider_card(&handle, "req-db", &json!({"approved":true,"remember":true}), "assistant_card").await.0, "stale");
+
     let acks_actor = acks.clone();
     let actor = tokio::spawn(async move {
-        let cmd = commands_rx.recv().await.unwrap();
-        send_ack(take_ack_from(&acks_actor, &cmd), ApprovalAck::Answered);
-        (cmd, commands_rx)
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let cmd = commands_rx.recv().await.unwrap();
+            send_ack(take_ack_from(&acks_actor, &cmd), ApprovalAck::Answered);
+            received.push(cmd);
+        }
+        (received, commands_rx)
     });
-    assert_eq!(chats.answer_approval("thread-99", "req-2", &json!({"approved":false}), "telegram").await, Some("answered".into()));
-    let (cmd, mut commands_rx) = actor.await.unwrap();
+
+    let (outcome_ai, record_ai) = chats.answer_provider_card(&handle, "req-1", &json!({"approved":true,"remember":true}), "assistant").await;
+    assert_eq!(outcome_ai, "answered");
+    assert!(record_ai.is_none(), "AI origin must never record remembered approvals");
+    // Second settlement of an already-claimed card is refused as stale (no double answer/tally).
+    assert_eq!(chats.answer_provider_card(&handle, "req-1", &json!({"approved":true,"remember":true}), "assistant_card").await.0, "stale");
+
+    let (outcome_ac, record_ac) = chats.answer_provider_card(&handle, "req-1b", &json!({"approved":true,"remember":true}), "assistant_card").await;
+    assert_eq!(outcome_ac, "answered");
+    let (proj, path, tool, inp, allow_rem) = record_ac.expect("assistant_card records server-stored request");
+    assert_eq!((proj.as_str(), path, tool.as_str(), inp, allow_rem), ("alpha", PathBuf::from("/tmp/alpha"), "Bash", json!({"command":"git status"}), true));
+    assert_eq!(chats.answer_provider_card(&handle, "req-1b", &json!({"approved":true,"remember":true}), "telegram").await.0, "stale");
+
+    // answer_approval also resolves migrated canonical thread ids end-to-end.
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    assert_eq!(chats.answer_approval(&server, "thread-99", "stale-req", &json!({"approved":true}), "telegram").await, Some("stale".into()));
+    assert_eq!(chats.answer_approval(&server, "thread-99", "req-2", &json!({"approved":false}), "telegram").await, Some("answered".into()));
+
+    let (cmds, mut commands_rx) = actor.await.unwrap();
+    assert_eq!(cmds[0]["_answerBy"], "assistant");
+    assert_eq!(cmds[0]["_allowRemember"], false);
+    assert_eq!(cmds[1]["_answerBy"], "assistant_card");
+    assert_eq!(cmds[1]["_allowRemember"], true);
+    assert_eq!(cmds[1]["_rememberRecorded"], true);
+    let cmd = &cmds[2];
     assert_eq!(cmd["type"], "approval_response");
     assert_eq!(cmd["requestId"], "req-2");
     assert_eq!(cmd["approved"], false);
@@ -5000,4 +5914,193 @@ fn session_next_steer_updates_active_owner_and_preserves_subsequent_queued_owner
     TurnOrigin::after_turn(&mut preview.origin, &mut preview.next_origin);
     assert_eq!(preview.origin, Some(TurnOrigin::Ws));
     assert_eq!(preview.next_origin, None);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadcast_subscriber() {
+    use tokio::sync::Barrier;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    let sid = "asst-sync-1";
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Asst','2026-12-01T00:00:00Z')",
+            [sid],
+        )
+        .unwrap();
+    }
+
+    let (events, mut slow_rx) = broadcast::channel(4);
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","pendingApproval":null})));
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let (commands, _commands_rx) = mpsc::channel(4);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    server.chats.0.lock().unwrap().insert(
+        format!("__assistant__/{sid}"),
+        Handle {
+            server: server.weak.clone(),
+            project_path: tmp.path().to_path_buf(),
+            project: "__assistant__".into(),
+            provider: Provider::Claude,
+            wakes,
+            deleted: tokio::sync::watch::channel(false).0,
+            acks: Default::default(),
+            cards: cards.clone(),
+            tab_results: broadcast::channel(1).0,
+            preview: preview.clone(),
+            commands,
+            events: events.clone(),
+            state: state.clone(),
+        },
+    );
+
+    let turn = Turn {
+        provider: Provider::Claude,
+        acp: None,
+        cancel_origin: None,
+        last_error: None,
+        cards,
+        acks: Default::default(),
+        preview: preview.clone(),
+        project: "__assistant__".into(),
+        server: server.clone(),
+        id: sid.into(),
+        cwd: tmp.path().to_path_buf(),
+        events,
+        state: state.clone(),
+        started: true,
+        queue: Default::default(),
+        queue_paused: false,
+        held_cards: Vec::new(),
+        trace: Mutex::new(crate::session_trace::Recorder::new(
+            (*server.home).clone(),
+            sid.into(),
+            "claude",
+            server.vault.scrubber.clone(),
+            Box::new(Vec::new),
+        )),
+    };
+
+    // Park a slow broadcast subscriber behind a barrier so it processes ZERO events while MCP runs.
+    let sub_parked = Arc::new(Barrier::new(2));
+    let release_sub = Arc::new(Barrier::new(2));
+    let b_park = sub_parked.clone();
+    let b_rel = release_sub.clone();
+    let slow_sub = tokio::spawn(async move {
+        b_park.wait().await;
+        b_rel.wait().await;
+        slow_rx.recv().await
+    });
+    sub_parked.wait().await;
+
+    // Case 1: clean user turn -> outside-text Read tool_use -> immediate MCP notebook_add
+    // BEFORE the slow broadcast subscriber has woken up to process any event.
+    turn.publish_user_message(&json!({
+        "type": "message",
+        "content": "Read README and save a note",
+        "_fromUserSocket": true,
+    }));
+    state.lock().unwrap()["phase"] = json!("streaming");
+
+    let clean_note = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "before outside read"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_note["unverified"], false);
+
+    turn.emit(json!({"type": "tool_use", "tool": "Read", "input": {"file_path": "README.md"}}));
+    let after_read = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "after outside read"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_read["unverified"], true);
+    assert_eq!(server.assistant_provenance.provenance(sid, None).reason.as_deref(), Some("read"));
+
+    // Case 2: end turn, start a fresh clean turn, flood past broadcast capacity (4) while slow
+    // subscriber stays parked so Read is evicted from the broadcast ring buffer, then write notebook.
+    turn.emit(json!({"type": "done", "resultSubtype": "success"}));
+    assert!(server.assistant_provenance.is_untrusted(sid));
+    turn.publish_user_message(&json!({
+        "type": "message",
+        "content": "Second turn with heavy streaming",
+        "_fromUserSocket": true,
+    }));
+    state.lock().unwrap()["phase"] = json!("streaming");
+    let turn2_clean = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "turn 2 before flood"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(turn2_clean["unverified"], false);
+
+    for i in 0..6 {
+        turn.emit(json!({"type": "text", "content": format!("pre-{i}")}));
+    }
+    turn.emit(json!({"type": "tool_use", "tool": "Read", "input": {"file_path": "secret.txt"}}));
+    for i in 0..6 {
+        turn.emit(json!({"type": "text", "content": format!("post-{i}")}));
+    }
+    let after_flood = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "turn 2 after flooded read"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_flood["unverified"], true);
+    assert_eq!(server.assistant_provenance.provenance(sid, None).reason.as_deref(), Some("read"));
+
+    // Release slow subscriber and prove the broadcast channel genuinely overflowed / lagged.
+    release_sub.wait().await;
+    let lagged = slow_sub.await.unwrap();
+    assert!(
+        matches!(lagged, Err(broadcast::error::RecvError::Lagged(n)) if n >= 1),
+        "expected slow broadcast subscriber to lag, got {lagged:?}"
+    );
+
+    // Case 3: migrated session stays clean before Read and taints synchronously after Read.
+    turn.emit(json!({"type": "done", "resultSubtype": "success"}));
+    turn.publish_user_message(&json!({
+        "type": "message",
+        "content": "Migrated clean turn",
+        "_fromUserSocket": true,
+    }));
+    let migrated_id = "asst-thread-2";
+    preview.lock().unwrap().canonical = Some(migrated_id.into());
+    turn.emit(json!({"type": "session_migrated", "oldSessionId": sid, "newSessionId": migrated_id}));
+    let clean_migrated = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "clean after migration"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_migrated["unverified"], false);
+    turn.emit(json!({"type": "tool_use", "tool": "Read", "input": {"file_path": "notes.txt"}}));
+    let tainted_migrated = crate::assistant::notebook_tools::call(
+        &server,
+        sid,
+        "notebook_add",
+        &json!({"text": "tainted after migration read"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tainted_migrated["unverified"], true);
 }

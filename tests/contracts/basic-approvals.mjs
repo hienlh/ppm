@@ -1,5 +1,5 @@
 // Paired fixture: remembered approvals (the list, the switch, removing a rule) and the per-project rules Settings shows.
-import { existsSync, readFileSync, writeFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { compare, call, check, finish, globalEvents, HOMES } from "/contracts/basic-lib.mjs";
 
@@ -98,11 +98,61 @@ await compare("the project is gone", "/api/settings/approval-rules");
   check("the file stays private", modes[0] === modes[1], modes);
   check("no temporary file is left", !existsSync(file("ts") + ".tmp") && !existsSync(file("rs") + ".tmp"));
 }
-for (const side of ["ts", "rs"]) writeFileSync(file(side), "not json");
-await compare("an unreadable file lists nothing", "/api/settings/approval-rules");
-await compare("an unreadable file has nothing to remove", "/api/settings/approval-rules", "DELETE", { projectPath: "/a/proj", key: "edits" });
-for (const side of ["ts", "rs"]) writeFileSync(file(side), JSON.stringify({ version: 2, projects: { "/a": [{ key: "k" }] } }));
-await compare("another version lists nothing", "/api/settings/approval-rules");
+// Deviation (documented in docs/deviations.md): TS treats invalid/unsupported/unreadable
+// approval-rules.json as empty (GET 200 [], DELETE 404); Rust propagates the read error as 500
+// while preserving the existing file bytes intact, and recovers cleanly once the file is readable.
+for (const side of ["ts", "rs"]) writeFileSync(file(side), "not json", { mode: 0o600 });
+{
+  const [tsGet, rsGet] = [await call("ts", "/api/settings/approval-rules"), await call("rs", "/api/settings/approval-rules")];
+  check("invalid json: ts lists nothing, rs surfaces 500 error", tsGet.status === 200 && Array.isArray(tsGet.body?.data) && tsGet.body.data.length === 0 && rsGet.status === 500 && rsGet.body?.ok === false, { tsGet, rsGet });
+  const [tsDel, rsDel] = [
+    await call("ts", "/api/settings/approval-rules", "DELETE", { projectPath: "/a/proj", key: "edits" }),
+    await call("rs", "/api/settings/approval-rules", "DELETE", { projectPath: "/a/proj", key: "edits" }),
+  ];
+  check("invalid json DELETE: ts returns 404, rs surfaces 500 error and preserves bytes", tsDel.status === 404 && rsDel.status === 500 && rsDel.body?.ok === false && readFileSync(file("rs"), "utf8") === "not json", { tsDel, rsDel });
+}
+const unsupported = JSON.stringify({ version: 2, projects: { "/a": [{ key: "k" }] } });
+for (const side of ["ts", "rs"]) writeFileSync(file(side), unsupported, { mode: 0o600 });
+{
+  const [tsGet, rsGet] = [await call("ts", "/api/settings/approval-rules"), await call("rs", "/api/settings/approval-rules")];
+  check("unsupported version GET: ts lists nothing, rs surfaces 500 error", tsGet.status === 200 && Array.isArray(tsGet.body?.data) && tsGet.body.data.length === 0 && rsGet.status === 500 && rsGet.body?.ok === false, { tsGet, rsGet });
+  const [tsDel, rsDel] = [
+    await call("ts", "/api/settings/approval-rules", "DELETE", { projectPath: "/a", key: "k" }),
+    await call("rs", "/api/settings/approval-rules", "DELETE", { projectPath: "/a", key: "k" }),
+  ];
+  check("unsupported version DELETE: ts returns 404, rs surfaces 500 error and preserves bytes", tsDel.status === 404 && rsDel.status === 500 && rsDel.body?.ok === false && readFileSync(file("rs"), "utf8") === unsupported, { tsDel, rsDel });
+}
+// Transient unreadable file (chmod 000 -> recover 600): Rust errors while unreadable, preserves bytes,
+// then lists and revokes the real rule cleanly after recovery.
+{
+  const recoverable = JSON.stringify({
+    version: 1,
+    projects: { "/recover/proj": [{ key: "edits", label: "file edits", savedAt: "2026-12-01T00:00:00.000Z" }] },
+  }, null, 2);
+  writeFileSync(file("rs"), recoverable, { mode: 0o600 });
+  let unreadableGet, unreadableDel;
+  chmodSync(file("rs"), 0o000);
+  try {
+    unreadableGet = await call("rs", "/api/settings/approval-rules");
+    unreadableDel = await call("rs", "/api/settings/approval-rules", "DELETE", { projectPath: "/recover/proj", key: "edits" });
+  } finally {
+    chmodSync(file("rs"), 0o600);
+  }
+  check(
+    "unreadable approval-rules.json: rs GET and DELETE surface 500 without losing bytes",
+    unreadableGet.status === 500 && unreadableGet.body?.ok === false && unreadableDel.status === 500 && unreadableDel.body?.ok === false && readFileSync(file("rs"), "utf8") === recoverable,
+    { unreadableGet, unreadableDel },
+  );
+  const recoveredGet = await call("rs", "/api/settings/approval-rules");
+  const recoveredDel = await call("rs", "/api/settings/approval-rules", "DELETE", { projectPath: "/recover/proj", key: "edits" });
+  const afterDelGet = await call("rs", "/api/settings/approval-rules");
+  const missingDel = await call("rs", "/api/settings/approval-rules", "DELETE", { projectPath: "/recover/proj", key: "edits" });
+  check(
+    "after recovery: rs GET lists preserved rule, DELETE removes it (200), repeat DELETE returns 404",
+    recoveredGet.status === 200 && recoveredGet.body?.data?.length === 1 && recoveredGet.body.data[0].key === "edits" && recoveredDel.status === 200 && afterDelGet.status === 200 && afterDelGet.body?.data?.length === 0 && missingDel.status === 404,
+    { recoveredGet, recoveredDel, afterDelGet, missingDel },
+  );
+}
 
 events.close();
 finish("basic-approvals");

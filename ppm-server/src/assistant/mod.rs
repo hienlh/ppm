@@ -1,5 +1,9 @@
 pub(crate) mod settings;
 pub(crate) mod persona;
+pub(crate) mod mcp_tokens;
+pub(crate) mod provenance;
+pub(crate) mod notebook_tools;
+pub(crate) mod watch_tools;
 pub(crate) mod mcp;
 pub(crate) mod approval_broker;
 // The Assistant's screen tools reach the user's device through these; the chat sockets register with `requesting_device`.
@@ -37,6 +41,9 @@ pub(crate) mod settings_write;
 // The Assistant's tool families (project, schedule, git): one confined route caller, one card vocabulary, one private-folder rule.
 pub(crate) mod route_call;
 pub(crate) mod private_paths;
+pub(crate) mod tool_policy;
+pub(crate) mod readonly_shell;
+pub(crate) mod shell_decision;
 pub(crate) mod project_scope;
 pub(crate) mod card_summary;
 pub(crate) mod project_tools;
@@ -79,6 +86,7 @@ pub(crate) mod telegram;
 pub mod digest;
 pub mod startup;
 pub mod restart_news;
+pub mod restart_scan;
 pub mod wake;
 pub mod watch;
 use crate::{

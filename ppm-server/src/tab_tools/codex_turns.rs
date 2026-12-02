@@ -339,6 +339,53 @@ fn user_text(p: &Value) -> Option<String> {
     }
 }
 
+/// JavaScript's `\s`: Unicode white space, with U+FEFF in and U+0085 out.
+fn js_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
+/// A session-list label from a rollout's first user prompt (`readRolloutHeader` with a title): the first user message among the first
+/// 2,000 event records after `session_meta`, its shared context and blocks removed, white space collapsed, cut to 80 UTF-16 units.
+/// `None` when there is none — the caller names the chat then.
+/// Most bytes of a rollout's head read to find its first prompt.
+const TITLE_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn rollout_title(path: &Path) -> Option<String> {
+    // Only the head of the file is read (a line cut by the limit ends the search).
+    let mut reader = BufReader::new(std::io::Read::take(File::open(path).ok()?, TITLE_READ_BYTES));
+    let mut line = String::new();
+    let (mut seen_meta, mut scanned) = (false, 0usize);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 || !line.ends_with('\n') {
+            return None;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(&line) else { continue };
+        if rec["type"] == "session_meta" && !seen_meta {
+            seen_meta = true;
+            if rec["payload"]["parent_thread_id"].is_string() {
+                return None;
+            }
+            continue;
+        }
+        if !seen_meta || rec["type"] != "event_msg" {
+            continue;
+        }
+        scanned += 1;
+        if scanned > 2000 {
+            return None;
+        }
+        let Some(text) = user_text(&rec["payload"]) else { continue };
+        let body = super::turn_refs::decode_turn_refs(&crate::basic::turns::strip_shared_context(&text)).0;
+        let flat = body.split(|c: char| js_space(c)).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        if flat.is_empty() {
+            continue;
+        }
+        let units: Vec<u16> = flat.encode_utf16().collect();
+        return Some(if units.len() > 80 { format!("{}…", String::from_utf16_lossy(&units[..79])) } else { flat });
+    }
+}
+
 /// An answer, exactly as the history parser counts one.
 fn is_answer(p: &Value) -> bool {
     match p["type"].as_str() {
@@ -453,6 +500,31 @@ fn skipped(line: &str) -> bool {
 
 /// A rollout scanned into turns, as a `View` readers check ranges against.
 pub(crate) fn scan(path: &Path) -> std::io::Result<View> {
+    let (state, offset, stamp) = scan_state(path)?;
+    Ok(into_view(state, offset, stamp))
+}
+
+/// Every native turn id of a rollout → the visible turn it belongs to (its id and number): a turn with no prompt belongs to the one
+/// before it (`stampOf` of the reference's Codex view). What the search index stamps its rows by.
+pub(crate) fn turn_stamps(path: &Path) -> std::io::Result<HashMap<String, (String, i64)>> {
+    let (state, _, _) = scan_state(path)?;
+    let mut out = HashMap::new();
+    let mut owner: Option<(String, i64)> = None;
+    let mut visible = 0i64;
+    for raw in &state.tracker.turns {
+        let Some(info) = state.info.get(raw) else { continue };
+        if info.prompt.is_some() {
+            visible += 1;
+            owner = Some((raw.clone(), visible));
+        }
+        if let Some(own) = &owner {
+            out.insert(raw.clone(), own.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn scan_state(path: &Path) -> std::io::Result<(State, u64, Stamp)> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
     let mut stamp = Stamp { size: meta.len(), modified: meta.modified().ok(), fingerprint: String::new() };
@@ -484,7 +556,7 @@ pub(crate) fn scan(path: &Path) -> std::io::Result<View> {
         }
     }
     stamp.fingerprint = fingerprint_at(path, offset).unwrap_or_default();
-    Ok(into_view(state, offset, stamp))
+    Ok((state, offset, stamp))
 }
 
 /// The visible turns of a scan: turns with a prompt, each owning the prompt-less ones after it (`codexTurnView`).
@@ -615,6 +687,17 @@ struct Parser {
     messages: Vec<Value>,
     tracker: Tracker,
     pending: Vec<Value>,
+    /// The message ids (`rollout-N`) handed out so far, counted whether or not a rollback later removes the message.
+    next_id: usize,
+    /// The timestamp of the record being read.
+    ts: String,
+}
+
+impl Parser {
+    fn take_id(&mut self) -> String {
+        self.next_id += 1;
+        format!("rollout-{}", self.next_id - 1)
+    }
 }
 
 impl Parser {
@@ -622,7 +705,8 @@ impl Parser {
         if content.is_empty() && self.pending.is_empty() {
             return;
         }
-        let mut msg = json!({"role":"assistant","content":content});
+        let id = self.take_id();
+        let mut msg = json!({"id":id,"role":"assistant","content":content,"timestamp":self.ts});
         if !self.pending.is_empty() {
             let mut events = std::mem::take(&mut self.pending);
             if !content.is_empty() {
@@ -642,7 +726,8 @@ impl Parser {
             self.flush_assistant("");
         }
         let turn = self.tracker.user_message(line_no);
-        self.messages.push(json!({"role":"user","content":strip_shared_context(text),"turnId":turn}));
+        let id = self.take_id();
+        self.messages.push(json!({"id":id,"role":"user","content":strip_shared_context(text),"timestamp":self.ts,"turnId":turn}));
     }
 }
 
@@ -653,10 +738,13 @@ impl Parser {
 pub(crate) fn rollout_messages(lines: &[String]) -> Vec<Value> {
     let lines: Vec<&String> = lines.iter().filter(|l| !js_trim(l).is_empty()).collect();
     let has_item_events = lines.iter().any(|l| l.contains("\"item_completed\""));
-    let mut parser = Parser { messages: vec![], tracker: Tracker::default(), pending: vec![] };
+    let mut parser = Parser { messages: vec![], tracker: Tracker::default(), pending: vec![], next_id: 0, ts: String::new() };
     for (line_no, line) in lines.iter().enumerate() {
         let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
         let p = &rec["payload"];
+        if let Some(ts) = rec["timestamp"].as_str() {
+            parser.ts = ts.to_owned();
+        }
         match rec["type"].as_str() {
             Some("event_msg") => match p["type"].as_str() {
                 Some("task_started") if p["turn_id"].is_string() => {
@@ -720,7 +808,7 @@ pub(crate) fn rollout_messages(lines: &[String]) -> Vec<Value> {
                 }
                 let last_is_marker = parser.messages.last().is_some_and(|m| m["synthetic"] == true && m["content"] == COMPACTED_MARKER);
                 if !last_is_marker {
-                    parser.messages.push(json!({"role":"system","content":COMPACTED_MARKER,"synthetic":true}));
+                    parser.messages.push(json!({"id":format!("codex-compacted-{line_no}"),"role":"system","content":COMPACTED_MARKER,"timestamp":parser.ts,"synthetic":true}));
                 }
             }
             _ => {}
@@ -797,6 +885,9 @@ struct Listing {
 struct Meta {
     id: Option<String>,
     cwd: Option<String>,
+    /// One step of another session (a subagent's rollout), which is not a session of its own.
+    child: bool,
+    timestamp: Option<String>,
 }
 
 struct Cached {
@@ -858,7 +949,7 @@ impl HeaderIndex {
         }
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *fresh += 1;
-        let meta = header_of(&file.path).map(|h| Meta { id: h["id"].as_str().map(str::to_owned), cwd: h["cwd"].as_str().map(str::to_owned) });
+        let meta = header_of(&file.path).map(|h| Meta { id: h["id"].as_str().map(str::to_owned), cwd: h["cwd"].as_str().map(str::to_owned), child: h["parent_thread_id"].is_string(), timestamp: h["timestamp"].as_str().map(str::to_owned) });
         inner.headers.insert(file.path.clone(), Cached { size: file.size, modified: file.modified, meta: meta.clone() });
         meta
     }
@@ -910,6 +1001,35 @@ impl HeaderIndex {
         None
     }
 
+    /// Every rollout under `roots` that ran in `project_path` and is a session of its own (`listCodexRollouts`), newest first; the first
+    /// folder to hold a thread's id wins. The walk is made now, so a rollout written a moment ago is listed.
+    pub(crate) fn list(&self, roots: &[PathBuf], project_path: &str) -> Vec<ListedRollout> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let began = std::time::Instant::now();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for root in roots {
+            self.refresh(&mut inner, root, began);
+            let files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = inner.listings[root].files.iter().map(|f| (f.path.clone(), f.size, f.modified)).collect();
+            for (path, size, modified) in files {
+                let mut ignored = 0usize;
+                let Some(meta) = self.meta(&mut inner, &FileStat { path: path.clone(), size, modified }, &mut ignored) else { continue };
+                if meta.child || !meta.cwd.as_deref().is_some_and(|cwd| same_dir(cwd, project_path)) {
+                    continue;
+                }
+                let named = path.file_stem().and_then(|n| n.to_str()).and_then(|n| n.get(n.len().saturating_sub(36)..)).filter(|t| uuid::Uuid::parse_str(t).is_ok()).map(str::to_owned);
+                let Some(id) = meta.id.clone().or(named) else { continue };
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let modified_ms = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+                out.push(ListedRollout { id, path, modified_ms, created: meta.timestamp.clone() });
+            }
+        }
+        out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+        out
+    }
+
     pub(crate) fn lookup(&self, roots: &[PathBuf], project_path: &str, thread_id: &str, budget: usize) -> Option<PathBuf> {
         self.lookup_since(std::time::Instant::now(), roots, project_path, thread_id, budget)
     }
@@ -922,6 +1042,14 @@ impl HeaderIndex {
         self.pass(&mut inner, roots, project_path, thread_id, budget, &mut spent, recent)
             .or_else(|| self.pass(&mut inner, roots, project_path, thread_id, budget, &mut spent, began))
     }
+}
+
+/// A rollout found by its folder's headers: the thread it holds and when it last changed.
+pub(crate) struct ListedRollout {
+    pub id: String,
+    pub path: PathBuf,
+    pub modified_ms: i64,
+    pub created: Option<String>,
 }
 
 static HEADERS: LazyLock<HeaderIndex> = LazyLock::new(HeaderIndex::default);
@@ -945,6 +1073,11 @@ pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, proj
         return None;
     }
     HEADERS.lookup(&sessions_roots(ppm_home, default_root), project_path, thread_id, MAX_HEADER_PROBES)
+}
+
+/// The project's Codex sessions on disk, in every account's folder and the default one.
+pub(crate) fn project_rollouts(ppm_home: &Path, default_root: Option<PathBuf>, project_path: &str) -> Vec<ListedRollout> {
+    HEADERS.list(&sessions_roots(ppm_home, default_root), project_path)
 }
 
 /// The default sessions folder: `$CODEX_HOME/sessions` or `~/.codex/sessions`, never one inside PPM's own folder.
@@ -1001,6 +1134,23 @@ mod tests {
         let view = scan(&path).unwrap();
         assert_eq!(view.turns.len(), 1);
         assert_eq!(view.turns[0].ranges.len(), 2);
+    }
+
+    #[test]
+    fn messages_carry_an_id_and_a_timestamp_and_stamps_name_the_visible_turn() {
+        let path = write(
+            "stamps",
+            &[started("turn-00000001"), said("first"), answered("a1"), done("turn-00000001"), started("turn-00000002"), done("turn-00000002"), started("turn-00000003"), said("third"), answered("a3"), done("turn-00000003")],
+        );
+        let lines: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(str::to_owned).collect();
+        let messages = rollout_messages(&lines);
+        let ids: Vec<_> = messages.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(ids, vec!["rollout-0", "rollout-1", "rollout-2", "rollout-3"]);
+        assert!(messages.iter().all(|m| m["timestamp"] == "2026-12-01T10:00:00.000Z"));
+        let stamps = turn_stamps(&path).unwrap();
+        assert_eq!(stamps["turn-00000001"], ("turn-00000001".to_string(), 1));
+        assert_eq!(stamps["turn-00000002"], ("turn-00000001".to_string(), 1), "a turn with no prompt belongs to the one before it");
+        assert_eq!(stamps["turn-00000003"], ("turn-00000003".to_string(), 2));
     }
 
     #[test]

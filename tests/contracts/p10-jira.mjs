@@ -185,8 +185,19 @@ await compare("test-jql missing config", "/api/jira/watchers/test-jql", "POST", 
 await compare("test-jql valid", "/api/jira/watchers/test-jql", "POST", { configId: cid, jql: "project = PROJ" }, { expectStatus: 200 });
 await compare("test-jql upstream 400 -> 502", "/api/jira/watchers/test-jql", "POST", { configId: cid, jql: "FORCE_ERR" }, { expectStatus: 502 });
 
-// pull & pull-all
+// pull & pull-all (with notification delay=0 so watcher mode=notify & debug done land immediately in feed)
+await compare("set notification delay 0 for jira producers", "/api/notifications/settings", "PUT", { delay_seconds: 0 }, { expectStatus: 200 });
 await compare("pull watcher inserts 2 issues", `/api/jira/watchers/${wid}/pull`, "POST", {}, { expectStatus: 200 });
+for (const side of ["ts", "rs"]) {
+  let okNotify = false;
+  for (let i = 0; i < 40; i++) {
+    const f = await call(side, "/api/notifications/feed?limit=20", "GET");
+    const titles = (f.body?.data?.rows ?? []).map((r) => r.title);
+    if (titles.includes("Jira: PROJ-101") && titles.includes("Jira: PROJ-102")) { okNotify = true; break; }
+    await Bun.sleep(50);
+  }
+  assert.ok(okNotify, `${side}: expected notify watcher to record Jira: PROJ-101 and PROJ-102 in notification feed`);
+}
 await compare("pull watcher again deduplicates (0 new)", `/api/jira/watchers/${wid}/pull`, "POST", {}, { expectStatus: 200 });
 await compare("pull-all polls enabled watchers", "/api/jira/watchers/pull-all", "POST", {}, { expectStatus: 200 });
 
@@ -268,6 +279,24 @@ check(
     && doneTs.aiSummary === "claude-debug:managed-claude"
     && doneRs.aiSummary === "claude-debug:managed-claude",
   { ts: normTs(doneTs), rs: normTs(doneRs) },
+);
+const debugFeed = {};
+for (const [side, doneRow] of [["ts", doneTs], ["rs", doneRs]]) {
+  let matched = null;
+  for (let i = 0; i < 40; i++) {
+    const f = await call(side, "/api/notifications/feed?limit=20", "GET");
+    matched = (f.body?.data?.rows ?? []).find(
+      (r) => r.title === "Jira: PROJ-101" && r.project === "jirademo" && r.sessionId === doneRow.sessionId,
+    );
+    if (matched) break;
+    await Bun.sleep(50);
+  }
+  debugFeed[side] = matched ? { kind: matched.kind, title: matched.title, body: matched.body, project: matched.project } : null;
+}
+check(
+  "jira debug completion broadcasts jira notification feed row TS==Rust",
+  JSON.stringify(debugFeed.rs) === JSON.stringify(debugFeed.ts) && debugFeed.rs?.title === "Jira: PROJ-101",
+  debugFeed,
 );
 const [hist1Ts, hist1Rs] = await Promise.all([
   call("ts", `/api/project/jirademo/chat/sessions/${doneTs.sessionId}/messages`, "GET"),

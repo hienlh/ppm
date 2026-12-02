@@ -84,6 +84,7 @@ pub struct Server {
     sessions_tokens:specs::mcp::Tokens,
     tab_tokens:tab_tools::Tokens,
     assistant_tokens:assistant::mcp::Tokens,
+    assistant_provenance:assistant::provenance::TurnProvenance,
     assistant_approvals:assistant::approval_broker::Broker,
     full_mode:assistant::full_mode::FullMode,
     assistant_saves:assistant::save_listeners::SaveBus,
@@ -102,11 +103,13 @@ pub struct Server {
     extension_browser:extensions::chat_tab::Recent,
     presence:extensions::worker_api::Presence,
     notify_budget:extensions::notify::Budget,
+    pub(crate) unread_order:notifications::chat_notify::UnreadOrder,
     protected: std::sync::Arc<protected::Protected>,
     discards:std::sync::Arc<tokio::sync::Mutex<()>>,
     db_id: (u64,u64),
     terminals:terminal::Sessions,
     chats:chat::socket::Chats,
+    chat_approval_rules:chat::approval_rules::ChatRules,
     devices:std::sync::Arc<assistant::requesting_device::Devices>,
     usage:chat::usage::Usage,
     players:files::media::Players,
@@ -138,6 +141,9 @@ pub struct Server {
 fn main() -> storage::Result<()> {
     if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
         return memory::status::worker();
+    }
+    if std::env::args().nth(1).as_deref() == Some("__judge_shell__") {
+        return assistant::shell_decision::run_judge_shell_cli().map_err(Into::into);
     }
     run()
 }
@@ -210,6 +216,7 @@ async fn run() -> storage::Result<()> {
         sessions_tokens:Default::default(),
         tab_tokens:Default::default(),
         assistant_tokens:Default::default(),
+        assistant_provenance:Default::default(),
         assistant_approvals:Default::default(),
         full_mode:Default::default(),
         assistant_saves:Default::default(),
@@ -228,6 +235,7 @@ async fn run() -> storage::Result<()> {
         extension_browser:Default::default(),
         presence:Default::default(),
         notify_budget:Default::default(),
+        unread_order:Default::default(),
         protected,
         discards:Default::default(),
         db_id:(m.dev(),m.ino()),
@@ -245,6 +253,7 @@ async fn run() -> storage::Result<()> {
         share_limits:Default::default(),
         downloads:Default::default(),
         indexes: Default::default(),
+        chat_approval_rules: Default::default(),
         watches: Default::default(),
         leases: Default::default(),
         vault: Default::default(),
@@ -429,6 +438,7 @@ async fn run() -> storage::Result<()> {
         Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,false))),
         Some(std::sync::Arc::new(move |id|chats.canonical_of(id))),
     );
+    assistant::provenance::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
@@ -495,13 +505,14 @@ async fn minimal_mode_guard(
 }
 
 #[cfg(test)]
-pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
+pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
     use std::os::unix::fs::MetadataExt;
-    std::fs::create_dir_all(&home).unwrap();
-    let db = storage::open(&home).unwrap();
+    let home = home.as_ref().to_path_buf();
+    std::fs::create_dir_all(&home).expect("create test home");
+    let db = storage::open(&home).expect("open test db");
     drop(db);
-    let m = std::fs::metadata(home.join("ppm-rs.db")).unwrap();
-    let protected = std::sync::Arc::new(protected::Protected::new(&home, &home).unwrap());
+    let m = std::fs::metadata(home.join("ppm-rs.db")).expect("stat test db");
+    let protected = std::sync::Arc::new(protected::Protected::new(&home, &home).expect("protected"));
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         network: network::NetworkState::with_port(0),
         schedules: Default::default(),
@@ -516,6 +527,7 @@ pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
         languages: Default::default(),
         extension_changes: Default::default(),
         collab_approvals: Default::default(),
+        chat_approval_rules: Default::default(),
         collab_unread: Default::default(),
         collab_waits: Default::default(),
         spawn_slots: Default::default(),
@@ -525,6 +537,7 @@ pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
         sessions_tokens: Default::default(),
         tab_tokens: Default::default(),
         assistant_tokens: Default::default(),
+        assistant_provenance: Default::default(),
         assistant_approvals: Default::default(),
         full_mode: Default::default(),
         assistant_saves: Default::default(),
@@ -543,6 +556,7 @@ pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
         extension_browser: Default::default(),
         presence: Default::default(),
         notify_budget: Default::default(),
+        unread_order: Default::default(),
         protected,
         discards: Default::default(),
         db_id: (m.dev(), m.ino()),
@@ -576,5 +590,7 @@ pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
         instance_id: "test-instance".into(),
         port: 0,
     });
-    (*root).clone()
+    let server = (*root).clone();
+    server.assistant_provenance.install_live(server.clone());
+    server
 }

@@ -1,0 +1,117 @@
+[
+  {
+    "script": "$j = Get-Content C:\\ppmfx\\proj\\a.json -Raw | ConvertFrom-Json; $ps = $j.UmbrellaPayment.Payments | ForEach-Object { if ($_.Payment) { $_.Payment } else { $_ } }; $lines = $ps | ForEach-Object { $_.AssignmentDetails.AssignmentLines }; \"payments: $($ps.Count)\"; \"line types:\"; $lines | Group-Object PaymentType | ForEach-Object { \"  $($_.Name): $($_.Count)\" }; \"lines without Description: \" + ($lines | Where-Object { -not $_.Description }).Count; \"keys: \" + ($j.PSObject.Properties.Name -join ',')",
+    "expected": "readonly",
+    "why": "the Veripaye summary: parse JSON, group, count, list its keys"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; git status --short; git log -1 --format=%H; \"rc=$LASTEXITCODE\"",
+    "expected": "readonly",
+    "why": "a leading Set-Location into the project, then git reads"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; git fetch origin develop --quiet 2>&1 | Select-Object -Last 3; git merge-base --is-ancestor HEAD origin/develop; \"rc=$LASTEXITCODE\"",
+    "expected": "readonly",
+    "why": "fetch, then an ancestry check"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; git grep -n -i \"department\" HEAD -- 'src/*' | Select-Object -First 30",
+    "expected": "readonly",
+    "why": "git grep over a revision"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; $f = 'src/a.ts'; git show \"HEAD:$f\" | Select-Object -First 20",
+    "expected": "readonly",
+    "why": "a program argument built from a string with a literal start"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; git tag -l \"release-2.84*\" --sort=-creatordate | Select-Object -First 5",
+    "expected": "readonly",
+    "why": "a tag listing"
+  },
+  {
+    "script": "Get-ChildItem -Recurse -Path C:\\ppmfx\\proj\\sr* -Filter *.ts | Select-Object -ExpandProperty FullName",
+    "expected": "readonly",
+    "why": "a wildcard path whose folder is inside the project"
+  },
+  {
+    "script": "Get-ChildItem C:\\ppmfx\\proj -Filter *.json | Select-String -Pattern version",
+    "expected": "readonly",
+    "why": "Select-String over files a listing hands on"
+  },
+  {
+    "script": "gh pr view 12 --json state,mergedAt",
+    "expected": "readonly",
+    "why": "a pull request read"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\outside; Get-Content f.txt",
+    "expected": "ask",
+    "why": "Set-Location out of the project"
+  },
+  {
+    "script": "[IO.File]::WriteAllText('C:\\ppmfx\\proj\\x.txt', 'y')",
+    "expected": "ask",
+    "why": "a .NET call that writes"
+  },
+  {
+    "script": "Get-Content C:\\ppmfx\\proj\\a.json | Out-File C:\\ppmfx\\proj\\b.json",
+    "expected": "ask",
+    "why": "Out-File writes"
+  },
+  {
+    "script": "Remove-Item C:\\ppmfx\\proj\\a.json",
+    "expected": "ask",
+    "why": "a delete"
+  },
+  {
+    "script": "& python C:\\ppmfx\\proj\\s.py",
+    "expected": "ask",
+    "why": "the call operator runs a program"
+  },
+  {
+    "script": "$env:TAX_PERIOD = '1'; npx ts-node C:\\ppmfx\\proj\\s.ts",
+    "expected": "ask",
+    "why": "an environment change, then a program"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; git fetch origin main:main",
+    "expected": "ask",
+    "why": "a fetch that moves a local branch"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; git fetch --upload-pack=evil origin",
+    "expected": "ask",
+    "why": "a fetch that runs a program"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; git tag v1.0",
+    "expected": "ask",
+    "why": "a tag that creates one"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; git grep -Onotepad x",
+    "expected": "ask",
+    "why": "git grep -O opens a program"
+  },
+  {
+    "script": "Set-Location C:\\ppmfx\\proj; $x = '--output=C:\\ppmfx\\proj\\o.txt'; git log $x",
+    "expected": "ask",
+    "why": "a variable as a program argument may be a flag that writes"
+  },
+  {
+    "script": "$p = Get-Process | Select-Object -First 1; $p.PSObject.Properties.Name",
+    "expected": "ask",
+    "why": "reflection over live system objects"
+  },
+  {
+    "script": "Get-Process | ConvertTo-Json",
+    "expected": "ask",
+    "why": "serialising live objects"
+  },
+  {
+    "script": "gh pr merge 12",
+    "expected": "ask",
+    "why": "a gh command that acts"
+  }
+]

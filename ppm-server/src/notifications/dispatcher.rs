@@ -44,6 +44,13 @@ pub struct Options {
     pub own_key: Option<String>,
     /// Called the moment the notification goes out, and never for one that is switched off, replaced or seen.
     pub on_send: Option<Box<dyn Fn() + Send + Sync>>,
+    /// FIFO unread-order ticket held only across an immediate (`delay == 0`) feed write and dropped
+    /// before any delay sleep or external channel fan-out.
+    pub unread_ticket: Option<super::chat_notify::UnreadTicket>,
+    /// Test-only barrier paused right after a delayed `still_unseen` check succeeds and before
+    /// `deliver` loads config/provider and writes `notification_feed`.
+    #[cfg(test)]
+    pub after_still_unseen_barrier: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,7 +79,7 @@ static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 /// Notify on every enabled channel, after the configured delay and only if still unseen by then.
 /// Resolves once delivered or dropped; callers that fire and forget can spawn it.
-pub async fn broadcast(s: &Server, kind: &str, payload: Payload, opts: Options) -> Outcome {
+pub async fn broadcast(s: &Server, kind: &str, payload: Payload, mut opts: Options) -> Outcome {
     let config = match api::db(s.clone(), |db| Ok(settings::resolve(super::read(db, "notifications").as_ref()))).await {
         Ok(c) => c,
         Err(f) => {
@@ -89,9 +96,11 @@ pub async fn broadcast(s: &Server, kind: &str, payload: Payload, opts: Options) 
     let own_tag = opts.own_key.is_some();
     if delay == 0 {
         sent(&opts);
-        deliver(s, kind, payload, tag_key.as_deref(), own_tag).await;
+        deliver(s, kind, payload, tag_key.as_deref(), own_tag, opts.unread_ticket.take()).await;
         return Outcome::Sent;
     }
+    // Release the FIFO unread-order slot before sleeping so `/read` runs immediately during the delay.
+    drop(opts.unread_ticket.take());
     let key = opts
         .own_key
         .clone()
@@ -118,6 +127,15 @@ pub async fn broadcast(s: &Server, kind: &str, payload: Payload, opts: Options) 
     if !waited {
         return Outcome::Replaced;
     }
+    // Re-enter the FIFO unread-order queue before checking `still_unseen` and hold the ticket
+    // through `feed::record` (released before external channel fan-out). A `/read` arriving after
+    // `still_unseen` queues behind this ticket and marks the new feed row read; a `/read` that
+    // ran before this entry is seen by `still_unseen` and suppresses the alert cleanly.
+    let delayed_ticket = if !payload.session_id.is_empty() {
+        Some(s.unread_order.enter().await)
+    } else {
+        None
+    };
     // Cannot tell: better one notification too many than a missed approval.
     let unseen = opts
         .still_unseen
@@ -126,8 +144,13 @@ pub async fn broadcast(s: &Server, kind: &str, payload: Payload, opts: Options) 
     if !unseen {
         return Outcome::Seen;
     }
+    #[cfg(test)]
+    if let Some((entered, release)) = opts.after_still_unseen_barrier.take() {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
     sent(&opts);
-    deliver(s, kind, payload, tag_key.as_deref(), own_tag).await;
+    deliver(s, kind, payload, tag_key.as_deref(), own_tag, delayed_ticket).await;
     Outcome::Sent
 }
 
@@ -139,7 +162,14 @@ fn sent(opts: &Options) {
     }
 }
 
-async fn deliver(s: &Server, kind: &str, mut event: Payload, tag_key: Option<&str>, own_tag: bool) {
+async fn deliver(
+    s: &Server,
+    kind: &str,
+    mut event: Payload,
+    tag_key: Option<&str>,
+    own_tag: bool,
+    unread_ticket: Option<super::chat_notify::UnreadTicket>,
+) {
     if s.vault.scrubber.any() {
         event.title = s.vault.scrubber.scrub(&event.title, None);
         event.body = s.vault.scrubber.scrub(&event.body, None);
@@ -189,7 +219,10 @@ async fn deliver(s: &Server, kind: &str, mut event: Payload, tag_key: Option<&st
         }
         Err(f) => eprintln!("[notify] feed record failed: {}", f.1),
     }
+    // Feed row is committed; release the FIFO unread-order slot before external channel fan-out.
+    drop(unread_ticket);
     let urgent = URGENT.contains(&kind.as_str());
+    let base_url = super::public_base_url(s).await;
     let push_part = async {
         let (title, body) = super::format::push(&event, &device);
         // Same tag = the newer notification replaces the older one on the device. Right for a session or a
@@ -218,14 +251,14 @@ async fn deliver(s: &Server, kind: &str, mut event: Payload, tag_key: Option<&st
         if config["telegram"] != true {
             return "off".to_owned();
         }
-        telegram::deliver(&bot, &chats, &event, &device).await
+        telegram::deliver(&bot, &chats, &event, &device, base_url.as_deref()).await
     };
     let ntfy_part = async {
         if config["ntfy"] != true {
             return "off".to_owned();
         }
         let Some(c) = ntfy_config else { return "not set up".to_owned() };
-        match ntfy::send(&c, &event, &device, urgent).await {
+        match ntfy::send(&c, &event, &device, urgent, base_url.as_deref()).await {
             Ok(()) => "sent".to_owned(),
             Err(e) => {
                 eprintln!("[notify] ntfy failed: {}", ntfy::loggable(&e.message, &c));
@@ -247,9 +280,25 @@ fn provider_of(db: &rusqlite::Connection, session: &str) -> Option<String> {
         return None;
     }
     let exists = |sql: &str| db.query_row(sql, [session], |r| r.get::<_, bool>(0)).unwrap_or(false);
-    if exists("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1)") {
-        Some("codex".into())
-    } else if exists("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)") {
+    if exists("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)") {
+        return Some("codex".into());
+    }
+    if let Ok(Some(other)) = db.query_row(
+        "SELECT o.provider FROM other_chat_providers o
+         LEFT JOIN antigravity_sessions a ON a.id = o.id
+         LEFT JOIN cursor_sessions c ON c.id = o.id
+         WHERE o.id = ?1 OR a.acp_id = ?1 OR c.cli_id = ?1",
+        [session],
+        |r| r.get::<_, String>(0),
+    )
+    .map(Some)
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other),
+    }) {
+        return Some(other);
+    }
+    if exists("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)") {
         Some("claude".into())
     } else {
         None

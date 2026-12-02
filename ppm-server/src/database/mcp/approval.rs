@@ -8,6 +8,12 @@ struct Pending {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Broker(Arc<Mutex<Pending>>);
+
+impl Broker {
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.0.lock().unwrap().writes.contains_key(id)
+    }
+}
 struct Slot<'a> {
     s: &'a Server,
     project: &'a str,

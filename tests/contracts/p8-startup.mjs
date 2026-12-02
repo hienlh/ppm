@@ -4,6 +4,7 @@
 // news, watch row and digest state behind (times, pids and versions masked), because those rows are what the
 // Assistant's wake turns, the digest and every later restart read.
 import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
 import { HOMES, call, check, finish } from "/contracts/basic-lib.mjs";
 
 const stage = process.env.RESTARTED ?? "0";
@@ -72,7 +73,94 @@ if (stage === "0") {
     db.query("INSERT INTO assistant_watches (id, assistant_session_id, target_session_id, target_project, target_provider, created_at, expires_at, armed_running, status) VALUES (?, ?, ?, ?, 'claude', ?, ?, 1, 'active')")
       .run("00000000-0000-4000-8000-0000000000a3", "seed-assistant", "seed-ended", "seed-project", at - 60_000, at + 6 * 3_600_000);
     db.close();
+    await seedRestartChats(side, at);
   }
+}
+
+// What boot 2's restart scans find: chats of one registered project whose last turn nothing ended, chats between
+// turns with background work, and the chats both scans must leave out. Each side records its chats its own way.
+async function seedRestartChats(side, at) {
+  const root = "/scratch/p8-startup/" + side + "/proj";
+  mkdirSync(root, { recursive: true });
+  const added = await call(side, "/api/projects", "POST", { path: root, name: "proj" });
+  check("boot 1: " + side + " registers the project", added.status === 200 || added.status === 201, added);
+  const db = open(side);
+  const chat = (id, { parent = null, design = null, title = null } = {}) => {
+    if (side === "ts") {
+      db.query("INSERT INTO session_metadata(session_id,project_name,project_path,provider_id,spawned_by,design_slug) VALUES (?,?,?,?,?,?)").run(id, "proj", root, "claude", parent, design);
+    } else {
+      db.query("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,?,?)").run(id, "proj", "", "2026-12-01T00:00:00Z");
+      if (parent) db.query("INSERT INTO chat_spawns(child,parent) VALUES (?,?)").run(id, parent);
+      if (design) db.query("INSERT INTO session_designs(session_id,design_slug) VALUES (?,?)").run(id, design);
+    }
+    if (title) db.query("INSERT INTO session_titles(session_id,title) VALUES (?,?)").run(id, title);
+  };
+  chat("rs-parent");
+  chat("rs-cut", { parent: "rs-parent" });
+  chat("rs-bg", { title: "Background chat" });
+  chat("rs-cont");
+  chat("rs-design", { design: "landing" });
+  chat("rs-cli");
+  chat("rs-ended");
+  // Chats a provider renamed after their first turn (an Antigravity ACP session, a Cursor CLI session): the trace was
+  // written under the first id, and the news must name the id the chat goes by now.
+  const renamed = (row, live, provider) => {
+    if (side === "ts") {
+      db.query("INSERT INTO session_metadata(session_id,project_name,project_path,provider_id,migrated_to) VALUES (?,?,?,?,?)").run(row, "proj", root, provider, live);
+      db.query("INSERT INTO session_metadata(session_id,project_name,project_path,provider_id) VALUES (?,?,?,?)").run(live, "proj", root, provider);
+    } else {
+      db.query("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,?,?)").run(row, "proj", "", "2026-12-01T00:00:00Z");
+      db.query("INSERT INTO " + (provider === "antigravity" ? "antigravity_sessions(id,acp_id)" : "cursor_sessions(id,cli_id)") + " VALUES (?,?)").run(row, live);
+      db.query("INSERT INTO other_chat_providers(id,provider) VALUES (?,?)").run(row, provider);
+    }
+  };
+  renamed("rs-agy-row", "rs-agy", "antigravity");
+  renamed("rs-cur-row", "rs-cur", "cursor");
+  db.query("INSERT INTO assistant_cards(id,kind,session_id,title,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run("rs-card-" + side, "question", "rs-cont", "Which port?", "open", at, at);
+  db.close();
+  const trace = new Database(HOMES[side] + "/session-trace.db");
+  const rows = {
+    // Mid-turn: a tool running, an approval unanswered, and a background shell the shutdown killed seconds before.
+    "rs-cut": [
+      ["t1", "user_message", { type: "user_message", text: "Fix the build with token sk-abcdefghijklmnopqrstuvwxyz0123\nsecond line" }],
+      ["t1", "tool_use", { type: "tool_use", tool: "Bash", toolUseId: "tu-bg", input: { command: "mysql -pSecret shop < dump.sql", run_in_background: true } }],
+      ["t1", "system", { type: "system", subtype: "task_started", taskId: "bgkilled1", taskToolUseId: "tu-bg" }],
+      ["t1", "system", { type: "system", subtype: "task_updated", taskId: "bgkilled1", taskStatus: "killed" }],
+      ["t1", "approval_request", { type: "approval_request", tool: "Write", requestId: "req-1" }],
+    ],
+    // Between turns, with a shell and an agent still running.
+    "rs-bg": [
+      ["t2", "user_message", { type: "user_message", text: "Start the dev server" }],
+      ["t2", "tool_use", { type: "tool_use", tool: "Bash", toolUseId: "tu-dev", input: { command: "curl -u me:hunter2 https://example.test", run_in_background: true } }],
+      ["t2", "system", { type: "system", subtype: "task_started", taskId: "bgdev1", taskToolUseId: "tu-dev" }],
+      ["t2", "tool_use", { type: "tool_use", tool: "Agent", toolUseId: "tu-agent", input: { description: "Review the diff", prompt: "x" } }],
+      ["t2", "system", { type: "system", subtype: "task_started", taskId: "bgagent1", taskToolUseId: "tu-agent" }],
+      ["t2", "text", { type: "text", content: "Started." }],
+      ["t2", "done", { type: "done" }],
+    ],
+    // The provider carried on by itself after its turn ended.
+    "rs-cont": [
+      ["t3", "user_message", { type: "user_message", text: "Run the tests" }],
+      ["t3", "done", { type: "done" }],
+      [null, "text", { type: "text", content: "The background job finished." }],
+    ],
+    "rs-design": [["t4", "user_message", { type: "user_message", text: "Draw it" }], ["t4", "thinking", { type: "thinking", content: "..." }]],
+    "rs-cli": [["t5", "user_message", { type: "user_message", text: "From the CLI" }], ["t5", "text", { type: "text", content: "..." }]],
+    "rs-agy-row": [["t8", "user_message", { type: "user_message", text: "Port the parser" }], ["t8", "text", { type: "text", content: "..." }]],
+    "rs-cur-row": [["t9", "user_message", { type: "user_message", text: "Fix the lint" }], ["t9", "text", { type: "text", content: "Linting." }], ["t9", "tool_use", { type: "tool_use", tool: "Bash", toolUseId: "tu-l", input: { command: "bun lint" } }], ["t9", "text", { type: "text", content: "..." }]],
+    "rs-ended": [["t6", "user_message", { type: "user_message", text: "Done one" }], ["t6", "text", { type: "text", content: "ok" }], ["t6", "done", { type: "done" }]],
+    // A chat this database never recorded.
+    "rs-stranger": [["t7", "user_message", { type: "user_message", text: "Someone else's" }], ["t7", "text", { type: "text", content: "..." }]],
+  };
+  const insert = trace.query("INSERT INTO session_events(trace_id,seq,turn_id,ts,source,origin,provider_id,type,payload_json) VALUES (?,?,?,?,?,?,?,?,?)");
+  for (const [id, list] of Object.entries(rows)) {
+    list.forEach(([turn, kind, payload], i) => {
+      const source = kind === "user_message" ? "server" : "agent";
+      const provider = id === "rs-agy-row" ? "antigravity" : id === "rs-cur-row" ? "cursor" : "claude";
+      insert.run(id, i + 1, turn, at + i, source, id === "rs-cli" ? "cli" : "ws", provider, kind, JSON.stringify(payload));
+    });
+  }
+  trace.close();
 }
 
 if (stage === "1") {
@@ -86,6 +174,16 @@ if (stage === "1") {
   const news = both("assistant_restart_news");
   same("boot 2: the restart news names a clean manual restart", news);
   check("boot 2: restart news is pending", news.rs !== null && JSON.stringify(news.rs).includes("manual"), news);
+  for (const side of ["ts", "rs"]) {
+    const n = news[side] ?? {};
+    const ids = (list) => (list ?? []).map((c) => c.sessionId).join(",");
+    check("boot 2: " + side + " lists the chats the restart cut off", ids(n.chats) === "rs-cut,rs-cur,rs-cont,rs-agy", n.chats);
+    check("boot 2: " + side + " names a renamed chat by the id it goes by now", !/-row"/.test(JSON.stringify(n)), n.chats);
+    check("boot 2: " + side + " lists the chat whose background work stopped", ids(n.backgroundChats) === "rs-bg" && n.backgroundChats[0].tasks.length === 2, n.backgroundChats);
+    check("boot 2: " + side + " names the background shell the shutdown killed", n.chats?.[0]?.killedTasks?.[0]?.taskId === "bgkilled1", n.chats?.[0]);
+    const text = JSON.stringify(n);
+    check("boot 2: " + side + " quotes no secret from a prompt or a command", !/sk-abcdef|Secret shop|hunter2/.test(text), text);
+  }
 
   // The watch sweep a start does: an armed watch of a chat nobody runs is fired as interrupted, an old one expires.
   const watches = (side) => {
@@ -111,6 +209,33 @@ if (stage === "1") {
   const digestCards = async (side) => ((await call(side, "/api/assistant/cards")).body.data.cards ?? []).filter((x) => x.kind === "digest").length;
   const c = { ts: await digestCards("ts"), rs: await digestCards("rs") };
   same("boot 2: the same number of digest cards", c);
+
+  // Recheck before the news is told: a listed chat that ran again since the restart drops out, a renamed one through
+  // the id it goes by now. With every chat gone the news is no longer urgent, so quiet hours hold it and the rechecked
+  // row stays to compare.
+  for (const side of ["ts", "rs"]) {
+    const quiet = await call(side, "/api/assistant/settings", "PUT", { quiet_hours: { enabled: true, start: "00:00", end: "23:59" } });
+    check("boot 2: " + side + " saves quiet hours", quiet.status === 200, quiet);
+    const created = await call(side, "/api/project/__assistant__/chat/sessions", "POST", { assistant: true, providerId: "claude", title: "Main" });
+    const main = await call(side, "/api/assistant/main-session", "PUT", { sessionId: created.body?.data?.id });
+    check("boot 2: " + side + " has a main Assistant session", main.status === 200, main);
+    const trace = new Database(HOMES[side] + "/session-trace.db");
+    const insert = trace.query("INSERT INTO session_events(trace_id,seq,turn_id,ts,source,origin,provider_id,type,payload_json) VALUES (?,?,?,?,?,?,?,?,?)");
+    for (const id of ["rs-cut", "rs-cont", "rs-bg", "rs-agy", "rs-cur"]) {
+      const { seq } = trace.query("SELECT coalesce(max(seq),0) seq FROM session_events WHERE trace_id=?").get(id);
+      insert.run(id, seq + 1, "again", Date.now(), "server", "ws", "claude", "user_message", JSON.stringify({ type: "user_message", text: "Go on" }));
+      insert.run(id, seq + 2, "again", Date.now(), "agent", "ws", "claude", "done", JSON.stringify({ type: "done" }));
+    }
+    trace.close();
+  }
+  // The wake queue's tick (30 s) asks the restart news what it holds for the main session.
+  await settle(35000);
+  const rechecked = both("assistant_restart_news");
+  same("boot 2: the rechecked news", rechecked);
+  for (const side of ["ts", "rs"]) {
+    const n = rechecked[side] ?? {};
+    check("boot 2: " + side + " dropped every chat that ran again, renamed ones too", (n.chats ?? []).length === 0 && (n.backgroundChats ?? []).length === 0 && (n.restarts ?? []).length > 0, n);
+  }
 }
 
 if (stage === "2") {

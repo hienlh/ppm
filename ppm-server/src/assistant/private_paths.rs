@@ -14,19 +14,32 @@ const HOME_CREDENTIAL_STORES: [&str; 17] = [
 ];
 
 /// Where things are on this machine, so a test can name a scratch home.
+#[derive(Clone, Debug)]
 pub(crate) struct Places {
     pub home: PathBuf,
     /// PPM's own data folder.
     pub ppm_dir: PathBuf,
     /// Every folder holding database snapshots.
     pub backups: Vec<PathBuf>,
-    /// The variables that move a credential store (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`, `GNUPGHOME`).
+    /// Environment variables visible to the checked tool or shell (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+    /// `XDG_CONFIG_HOME`, `GNUPGHOME`, `RIPGREP_CONFIG_PATH`, `GREP_OPTIONS`, `GIT_*`, …).
     pub env: HashMap<String, String>,
 }
 impl Places {
     pub(crate) fn live(ppm_dir: &Path) -> Self {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let env = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "GNUPGHOME"].into_iter().filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k.to_owned(), v))).collect();
+        Self { backups: vec![home.join(".ppm-backups"), home.join(".ppm-rs-backups"), ppm_dir.join("backups")], home, ppm_dir: ppm_dir.to_owned(), env }
+    }
+
+    /// Live places carrying the full inherited environment (minus `RIPGREP_CONFIG_PATH` when the child
+    /// CLI was spawned without it, matching TS `assistantContext`'s `cliEnv`).
+    pub(crate) fn live_for_cli(ppm_dir: &Path, strip_ripgrep: bool) -> Self {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let mut env: HashMap<String, String> = std::env::vars().filter(|(_, v)| !v.is_empty()).collect();
+        if strip_ripgrep {
+            env.remove("RIPGREP_CONFIG_PATH");
+        }
         Self { backups: vec![home.join(".ppm-backups"), home.join(".ppm-rs-backups"), ppm_dir.join("backups")], home, ppm_dir: ppm_dir.to_owned(), env }
     }
 }
@@ -50,6 +63,37 @@ pub(crate) fn resolve(path: &Path) -> PathBuf {
 /// `child` is `parent` or somewhere inside it.
 pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
     resolve(child).starts_with(resolve(parent))
+}
+
+/// Whether `target` exists as a filesystem entry (including a dangling symlink).
+pub(crate) fn entry_exists(target: &Path) -> bool {
+    target.symlink_metadata().is_ok()
+}
+
+/// Realpath of the path, or of its nearest existing ancestor with the missing tail re-appended.
+/// Returns `None` when nothing along the chain resolves or when an existing entry cannot be
+/// canonicalized (e.g. a dangling symlink — fail-closed, matching `tool-path-scope.ts:canonicalPath`).
+pub(crate) fn canonical_path(target: &Path) -> Option<PathBuf> {
+    let mut current = resolve(target);
+    let mut tail: Vec<std::ffi::OsString> = vec![];
+    loop {
+        if let Ok(real) = current.canonicalize() {
+            return Some(tail.iter().rev().fold(real, |acc, part| acc.join(part)));
+        }
+        // Something is there but cannot be resolved — typically a dangling symlink, which a
+        // Write or Read would follow to wherever it points. Only a truly absent entry may fall
+        // back to its parent.
+        if entry_exists(&current) {
+            return None;
+        }
+        let parent = current.parent()?.to_owned();
+        if parent == current {
+            return None;
+        }
+        let name = current.file_name()?.to_owned();
+        tail.push(name);
+        current = parent;
+    }
 }
 
 /// The path resolved through symlinks; a path that does not exist yet through its deepest existing ancestor, which is what
@@ -143,6 +187,16 @@ pub(crate) fn is_private_path(path: &Path, places: &Places, project_roots: &[Pat
         return !holders.is_empty() && holders.iter().all(|root| homes.iter().any(|h| is_inside(h, root)));
     }
     false
+}
+
+/// A private root lying inside the folder `dir` — what a recursive search from `dir` would walk
+/// into — or None. A folder holding the home folder holds its application-state area too.
+/// Matches `assistant-private-paths.ts:privateRootWithin`.
+pub(crate) fn private_root_within(dir: &Path, places: &Places) -> Option<PathBuf> {
+    if let Some(root) = private_roots(places).into_iter().find(|root| is_inside(root, dir)) {
+        return Some(root);
+    }
+    spellings([resolve(&places.home)]).into_iter().find(|home| is_inside(home, dir))
 }
 
 /// Why an AI must not register (or move a project to) the folder `abs`, or None when it may ask to. Stricter than the
@@ -277,5 +331,30 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
         let got = real_or_self(&tmp.path().join("link/not/yet"));
         assert_eq!(got, tmp.path().canonicalize().unwrap().join("real/not/yet"));
+    }
+
+    #[test]
+    fn canonical_path_fails_closed_on_dangling_symlinks_and_resolves_missing_tails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("live")).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere/secret"), root.join("dangling")).unwrap();
+        assert_eq!(canonical_path(&root.join("live/new/file.txt")), Some(root.join("real/new/file.txt")));
+        assert_eq!(canonical_path(&root.join("dangling")), None);
+        assert_eq!(canonical_path(&root.join("dangling/sub")), None);
+    }
+
+    #[test]
+    fn private_root_within_catches_home_and_fixed_private_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let p = places(&home);
+        assert!(private_root_within(&home, &p).is_some());
+        assert!(private_root_within(&root, &p).is_some());
+        assert_eq!(private_root_within(&work, &p), None);
     }
 }

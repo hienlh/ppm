@@ -71,7 +71,12 @@ fn start_turn(chat: DeliveryChat, session: String, content: String, mode: Option
             return outcome;
         }
         let mut events = chat.events();
-        let mut message = json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":content});
+        let mut message = json!({
+            "type": "message",
+            "clientMessageId": uuid::Uuid::new_v4().to_string(),
+            "content": content,
+            "_traceOrigin": "scheduler",
+        });
         if let Some(mode) = mode {
             message["permissionMode"] = json!(mode);
         }
@@ -170,7 +175,11 @@ fn project_of_chat(db: &Connection, id: &str) -> rusqlite::Result<Option<Project
 }
 
 fn session_known(db: &Connection, id: &str) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?)", [id], |r| r.get(0))
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1) OR EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1)",
+        [id],
+        |r| r.get(0),
+    )
 }
 
 fn explicit_title(db: &Connection, id: &str) -> Option<String> {
@@ -265,7 +274,7 @@ pub async fn chat(s: &Server, schedule: &Value, key: &str, prompt: &str, opts: &
     let requested_path = opts.project_path.clone().unwrap_or_else(|| schedule["project_path"].as_str().unwrap_or("").to_owned());
     let (key_owned, wanted_session) = (key.to_owned(), opts.session_id.clone());
     let create_title = opts.title.clone().unwrap_or_else(|| key.to_owned());
-    let (session, project, is_new, bound) = api::db(s.clone(), move |db| {
+    let (session, project, is_new, bound, assistant_provider) = api::db(s.clone(), move |db| {
         let Some(requested) = registered_project(db, &requested_path)? else {
             return Ok(Err(format!("{requested_path} is not a project in PPM")));
         };
@@ -279,22 +288,38 @@ pub async fn chat(s: &Server, schedule: &Value, key: &str, prompt: &str, opts: &
                 break;
             }
         }
+        let assistant_provider: Option<String> = chosen
+            .as_deref()
+            .map(|cid| {
+                db.query_row("SELECT provider FROM assistant_sessions WHERE id=?", [cid], |r| r.get(0))
+                    .optional()
+            })
+            .transpose()?
+            .flatten();
         Ok(Ok(match chosen {
             Some(session) => {
                 // A chat keeps the project it was made in, whatever the script asks for new ones.
                 let project = project_of_chat(db, &session)?.unwrap_or(requested);
-                (session, project, false, bound)
+                (session, project, false, bound, assistant_provider)
             }
             None => {
                 let (session, _) = crate::chat::sessions::insert_session(db, &requested.name, &create_title, false)?;
-                (session, requested, true, bound)
+                (session, requested, true, bound, None)
             }
         }))
     })
     .await
     .map_err(|e| e.1)??;
 
-    let chat = crate::chat::socket::open_for_delivery(s.clone(), project.name.clone(), session.clone()).await.map_err(|e| e.1)?;
+    let chat = if let Some(ref prov) = assistant_provider {
+        crate::chat::socket::open_assistant(s.clone(), session.clone(), prov == "codex")
+            .await
+            .map_err(|e| e.1)?
+    } else {
+        crate::chat::socket::open_for_delivery(s.clone(), project.name.clone(), session.clone())
+            .await
+            .map_err(|e| e.1)?
+    };
     let timeout_ms = opts.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     let mode = schedule["permission_mode"].as_str().map(str::to_owned);
     let Turn { sent, done } = start_turn(chat, session.clone(), prompt.to_owned(), mode, timeout_ms);

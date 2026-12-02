@@ -134,7 +134,6 @@ pub fn read_all(db: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Marks a session's rows read. True when something changed, for producers that clear a feed on open.
-#[allow(dead_code)]
 pub fn mark_session_read(db: &Connection, session: &str) -> rusqlite::Result<bool> {
     if session.is_empty() {
         return Ok(false);

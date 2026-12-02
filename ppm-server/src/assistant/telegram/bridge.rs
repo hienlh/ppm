@@ -388,6 +388,15 @@ pub fn chats_changed() {
     }
 }
 
+/// Whether Telegram is currently mirroring this session's turn (so a separate push/Telegram alert would duplicate it).
+pub fn suppresses_notification(session_id: &str) -> bool {
+    RUN.lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|r| r.mirror.as_ref())
+        .is_some_and(|(m, _)| m.telling(session_id))
+}
+
 #[cfg(test)]
 pub async fn test_inbound_settle() {
     let inbound = RUN.lock().unwrap().as_ref().map(|r| r.inbound.clone());

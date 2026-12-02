@@ -26,7 +26,7 @@ impl ResolvedCard {
 pub(super) struct Cards {
     provider: VecDeque<Value>,
     ppm: VecDeque<Value>,
-    /// Provider approval requests already accepted by `answer_approval` and queued for the actor loop.
+    /// Provider approval requests already accepted by WS/`answer_approval`/extension timeout and queued for the actor loop.
     claimed: HashSet<String>,
 }
 
@@ -81,32 +81,6 @@ impl Cards {
             || self.ppm.iter().any(|c| c["requestId"] == id)
     }
 
-    pub(super) fn offer(
-        &mut self,
-        state: &mut Value,
-        events: &broadcast::Sender<Value>,
-        card: Value,
-    ) {
-        let current = &mut state["pendingApproval"];
-        if current.is_null() {
-            *current = card.clone();
-        } else if is_ppm(&card) {
-            self.ppm.push_back(card);
-            return;
-        } else if is_ppm(current) {
-            self.ppm
-                .push_front(std::mem::replace(current, card.clone()));
-        } else {
-            self.provider.push_back(card);
-            return;
-        }
-        Self::publish_shown(state, events, card);
-    }
-
-    pub(super) fn is_ppm_card(card: &Value) -> bool {
-        is_ppm(card)
-    }
-
     pub(super) fn find(&self, state: &Value, id: &str) -> Option<Value> {
         if state["pendingApproval"]["requestId"] == id {
             return Some(state["pendingApproval"].clone());
@@ -114,25 +88,57 @@ impl Cards {
         self.provider
             .iter()
             .chain(self.ppm.iter())
-            .find(|card| card["requestId"] == id)
+            .find(|c| c["requestId"] == id)
             .cloned()
     }
 
-    pub(super) fn claim_provider(&mut self, state: &Value, id: &str) -> bool {
+    /// Claims one waiting provider card for a single server-side settlement so concurrent presses
+    /// (WS, Telegram, Assistant mirror, extension timeout) cannot double-settle or double-tally.
+    pub(super) fn claim(&mut self, state: &Value, id: &str) -> Option<Value> {
         if self.claimed.contains(id) {
-            return false;
+            return None;
         }
-        let Some(card) = self.find(state, id) else {
-            return false;
-        };
+        let card = self.find(state, id)?;
         if is_ppm(&card) || card["origin"] == "endpoint" {
-            return false;
+            return None;
         }
-        self.claimed.insert(id.to_owned())
+        self.claimed.insert(id.to_owned());
+        Some(card)
+    }
+
+    pub(super) fn claim_provider(&mut self, state: &Value, id: &str) -> bool {
+        self.claim(state, id).is_some()
     }
 
     pub(super) fn unclaim(&mut self, id: &str) {
         self.claimed.remove(id);
+    }
+
+    pub(super) fn is_ppm_card(card: &Value) -> bool {
+        is_ppm(card)
+    }
+
+    pub(super) fn offer(
+        &mut self,
+        state: &mut Value,
+        events: &broadcast::Sender<Value>,
+        card: Value,
+    ) -> Option<Value> {
+        let current = &mut state["pendingApproval"];
+        if current.is_null() {
+            *current = card.clone();
+        } else if is_ppm(&card) {
+            self.ppm.push_back(card);
+            return None;
+        } else if is_ppm(current) {
+            self.ppm
+                .push_front(std::mem::replace(current, card.clone()));
+        } else {
+            self.provider.push_back(card);
+            return None;
+        }
+        Self::publish_shown(state, events, card.clone());
+        Some(card)
     }
 
     pub(super) fn finish(
@@ -141,7 +147,7 @@ impl Cards {
         events: &broadcast::Sender<Value>,
         id: &str,
         resolved: Option<ResolvedCard>,
-    ) {
+    ) -> Option<Value> {
         self.claimed.remove(id);
         if state["pendingApproval"]["requestId"] != id {
             let before = self.ppm.len() + self.provider.len();
@@ -155,16 +161,17 @@ impl Cards {
                     Self::publish_resolved(state, events, id, r);
                 }
             }
-            return;
+            return None;
         }
         if let Some(r) = resolved {
             Self::publish_resolved(state, events, id, r);
         }
         let next = self.provider.pop_front().or_else(|| self.ppm.pop_front());
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
-        if let Some(card) = next {
-            Self::publish_shown(state, events, card);
+        if let Some(card) = &next {
+            Self::publish_shown(state, events, card.clone());
         }
+        next
     }
 
     /// Clears the visible card and every queued card, emitting `Lifecycle::ApprovalResolved` for each.

@@ -174,19 +174,19 @@ pub async fn poll_watcher(s: &Server, watcher_id: i64, source: &str) -> Result<u
     let issues = response["issues"].as_array().cloned().unwrap_or_default();
     let src_owned = source.to_string();
     let wid = watcher.id;
-    let inserted_ids = api::db(s.clone(), move |c| {
-        let mut new_ids = Vec::new();
+    let inserted = api::db(s.clone(), move |c| {
+        let mut created = Vec::new();
         for issue in &issues {
             let Some(key) = issue["key"].as_str() else {
                 continue;
             };
             let summary = issue["fields"]["summary"].as_str();
             let updated = issue["fields"]["updated"].as_str();
-            let (inserted, rid) =
+            let (was_inserted, rid) =
                 db::insert_result(c, Some(wid), key, summary, updated, "watcher", &src_owned)?;
-            if inserted {
+            if was_inserted {
                 if let Some(id) = rid {
-                    new_ids.push(id);
+                    created.push((id, key.to_owned(), summary.unwrap_or("").to_owned()));
                 }
             }
         }
@@ -194,14 +194,35 @@ pub async fn poll_watcher(s: &Server, watcher_id: i64, source: &str) -> Result<u
             "UPDATE jira_watchers SET last_polled_at = datetime('now') WHERE id = ?1",
             [wid],
         )?;
-        Ok(new_ids)
+        Ok(created)
     })
     .await
     .map_err(|e| e.1)?;
 
-    let new_count = inserted_ids.len();
-    if watcher.mode == "debug" && source == "auto" && !inserted_ids.is_empty() && new_count <= 5 {
-        for rid in inserted_ids {
+    let new_count = inserted.len();
+    if watcher.mode == "notify" {
+        for (_, key, summary) in &inserted {
+            let srv = s.clone();
+            let payload = crate::notifications::Payload {
+                title: format!("Jira: {key}"),
+                body: summary.clone(),
+                project: String::new(),
+                session_id: String::new(),
+                ..Default::default()
+            };
+            tokio::spawn(async move {
+                let _ = crate::notifications::broadcast(
+                    &srv,
+                    "jira",
+                    payload,
+                    crate::notifications::Options::default(),
+                )
+                .await;
+            });
+        }
+    }
+    if watcher.mode == "debug" && source == "auto" && !inserted.is_empty() && new_count <= 5 {
+        for (rid, _, _) in inserted {
             let _ = s.jira.debug.enqueue(s, rid, None).await;
         }
     }

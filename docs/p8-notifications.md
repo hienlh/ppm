@@ -10,7 +10,7 @@ Reference: TypeScript at `b22b8718a85105537545ea20077409a2586a75a9`. Code: `ppm-
 It resolves to `Sent`, `Off`, `Replaced` or `Seen`; a fire-and-forget producer spawns it. Producers pass the project NAME in
 `Payload.project`, never a path. `ppm.notify` calls it as `extension` with a fresh coalesce key (`extensions/notify.rs`).
 
-## Done and compared with the reference (`tests/contracts/p8-notifications.mjs`, 258 steps)
+## Done and compared with the reference (`tests/contracts/p8-notifications.mjs`, 263 steps)
 
 - Settings GET/PUT, strict patches. Feed list/paging/read/unread/read-all and `notifications:feed_changed` on `/ws/global`.
 - ntfy: status, validation, health and token probe, token kept or dropped on a server change, publish, test, delete.
@@ -28,13 +28,19 @@ It resolves to `Sent`, `Off`, `Replaced` or `Seen`; a fire-and-forget producer s
   can be moved only to loopback (`PPM_FCM_OAUTH_BASE`, `PPM_FCM_API_BASE`).
 - The dispatcher sends push alongside Telegram and ntfy with the reference's tag rules (`ppm-<key>` for an own key, else the
   session, else the coalesce key, else random) and `Urgency: high` for approval/question/collab/spec events.
+- Vault value scrubbing (`s.vault.scrubber`), public link resolution (active tunnel -> active Tailscale Service -> localhost),
+  quick-tunnel `*.trycloudflare.com` click-URL rewriting in `push::service::target_url`, and real `sharedWithPPMBot` detection
+  against the Assistant's Telegram bot.
+- Producers wired and paired (`tests/contracts/p8-notification-producers.mjs`, `tests/contracts/p10-jira.mjs`,
+  `tests/contracts/basic-chat-status.mjs`): chat `done` (incl. `turnStop`, `chat_spawns`, headless `notifyOnDone`, `stillUnseen`,
+  `session_unread`, `POST .../read` clearing `notification_feed`), chat `approval_request` (`Bash`, `ppm:db_execute` with password
+  redaction, `ppm:vault` lock-screen redaction), `question` (`AskUserQuestion`), `collab_approval`, `spec_review`, `jira`
+  (notify watcher + debug completion), `schedule`, `design_review`, `extension`, and watch `done`.
 
-## Not done
+## Remaining notes
 
-- A quick-tunnel rewrite of a subscription's click URL (needs the P10 tunnel). `Urgency: high` is unit-untested and not reachable
-  from `ppm.notify` (only approval-type producers set it).
-- Vault scrubbing of values in a payload (needs the P10 vault). Producers in other phases (chat, schedules, specs, memory).
-- The tunnel / Tailscale link base: links are `http://localhost:<port>` until P10 supplies a public base.
+- `memory` (host memory watchdog) and `schedule_created` (AI-created session schedule MCP notice) remain unwired until their
+  backing features land.
 
 ## Differences from the reference
 
@@ -43,8 +49,7 @@ It resolves to `Sent`, `Off`, `Replaced` or `Seen`; a fire-and-forget producer s
 | ntfy server with a non-ASCII host | punycodes it | refused (`Enter the server's address…`) |
 | ntfy refusal with no JSON `error` | HTTP status text from the response | canonical reason phrase for 400/401/403/404/429/500/502/503, else `error` |
 | ntfy / Telegram network failure wording | the JavaScript fetch message | curl's message (token redacted) |
-| Provider of a session named by `ppm.notify` | recorded provider, default provider | `codex` when a Codex row exists, else `claude` |
-| `sharedWithPPMBot` | compares with the Assistant's bot | always `false` (no Assistant Telegram bot yet) |
+| Provider of a session named by `ppm.notify` | recorded provider, default provider | checks `codex_sessions`, `other_chat_providers`, `chat_sessions` |
 | Delivery answer to `ppm.notify` | the outcome when known inside 2 s, else `queued` (TS's first delivery probes Tailscale and can pass 2 s) | same rule; the contract requires Rust to say `sent` for undelayed events and judges the reference by the clock |
 | Push endpoint host with non-ASCII characters | WHATWG URL (punycode) | the `url` crate's WHATWG parser, same |
 | FCM service-account key under 2048 bits | WebCrypto imports it | refused as unreadable (`ring` needs 2048+; Google issues 2048) |

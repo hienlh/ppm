@@ -100,6 +100,27 @@ pub(super) fn apply(
     let _ = s
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+    if !approve && !approved {
+        let title = spec["title"].as_str().unwrap_or(slug).to_owned();
+        let file = spec["phases"][phase]["file"]
+            .as_str()
+            .and_then(|f| f.rsplit('/').next())
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{phase}.md"));
+        let session_id = spec["sessionId"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        crate::notifications::chat_notify::on_spec_submitted(
+            s.clone(),
+            name.to_owned(),
+            slug.to_owned(),
+            title,
+            file,
+            session_id,
+        );
+    }
     if approved && phase == "tasks" {
         testing::baseline(s, name, slug, &path, &spec);
     }

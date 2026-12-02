@@ -166,7 +166,7 @@ fn skipped(reason: &str, misconfigured: bool) -> String {
 }
 
 /// Send a notification to every connected chat. Resolves to what happened, for the delivery log line.
-pub async fn deliver(token: &str, chats: &[Value], payload: &Payload, device: &str) -> String {
+pub async fn deliver(token: &str, chats: &[Value], payload: &Payload, device: &str, base_url: Option<&str>) -> String {
     if token.is_empty() {
         return skipped("no bot token", false);
     }
@@ -177,7 +177,7 @@ pub async fn deliver(token: &str, chats: &[Value], payload: &Payload, device: &s
         return skipped("no connected chats", true);
     }
     *LAST_SKIP.lock().unwrap() = None;
-    let text = format::telegram(payload, device, Some(&format::link(payload)));
+    let text = format::telegram(payload, device, Some(&format::link_with_base(payload, base_url)));
     let results = futures_util::future::join_all(chats.iter().map(|chat| async {
         let id = chat["chatId"].as_str().unwrap_or("");
         match send_message(token, id, &text).await {

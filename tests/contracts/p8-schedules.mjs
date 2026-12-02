@@ -315,6 +315,11 @@ async function drive(port, home, file, query) {
     note("session create " + label, answer);
     if (accepted) await call("DELETE", "/schedules/" + answer[1].data.id);
   }
+  const asstMade = await call("POST", "/project/__assistant__/chat/sessions", {providerId: "claude", title: "No schedules", assistant: true});
+  assert.equal(asstMade[0], 201, JSON.stringify(asstMade));
+  const asstId = asstMade[1].data.id;
+  note("session create assistant refused", await sesPost({target_session_id: asstId}));
+  assert.equal((await call("DELETE", "/project/__assistant__/chat/sessions/" + asstId + "?providerId=claude"))[0], 200);
   const sesMade = await changed("session create", () => sesPost({prompt: "  First line of the reminder  \nsecond line", name: undefined, cron_expr: "  0   0 1   1 * ", timezone: "asia/saigon"}));
   note("session create ok", sesMade);
   const sesId = sesMade[1].data.id;
@@ -396,12 +401,11 @@ async function drive(port, home, file, query) {
   note("notice run finished", seen(await heardNotice("Schedule: Carrier — done")));
   note("notice hollow paused", seen(await heardNotice("Schedule paused: Hollow")));
   for (const id of [carrier.id, recurring.id, paused.id, hollow.id]) await call("DELETE", "/schedules/" + id);
-  // A chat's schedules go with it.
+  // A chat's schedules go with it, and clients are told schedules changed.
   const doomed = (await call("POST", "/project/sched/chat/sessions", {title: "Doomed"}))[1].data.id;
   const doomedSchedule = (await sesPost({target_session_id: doomed, prompt: "orphan soon"}))[1].data;
-  // Rust has no chat-delete route yet: the rows go as the route would remove them.
-  if (port === 8303) db.query("DELETE FROM chat_sessions WHERE id=?").run(doomed);
-  else await call("DELETE", "/project/sched/chat/sessions/" + doomed);
+  const doomedDeleted = await changed("session follows chat delete", () => call("DELETE", "/project/sched/chat/sessions/" + doomed));
+  assert.equal(doomedDeleted[0], 200, JSON.stringify(doomedDeleted));
   note("session follows chat delete", (await call("GET", "/schedules/" + doomedSchedule.id))[0]);
 
   // Script schedules: the definition's rules, inputs and secrets, state, templates and the log.
@@ -841,6 +845,27 @@ async function drive(port, home, file, query) {
   await call("PATCH", "/schedules/" + timed.id, {enabled: false});
   await call("PATCH", "/schedules/" + timed.id, {enabled: true});
   await call("PATCH", "/schedules/" + timed.id, {cron_expr: "0 0 1 1 *"});
+
+  // A six-field script schedule fires on the real second clock and delivers its notification.
+  const secScript = (await call("POST", "/schedules", {
+    ...sv,
+    name: "Timed seconds script",
+    cron_expr: "*/5 * * * * *",
+    script: "export default async function (ctx) { ctx.log('sec-tick'); await ctx.notify({ title: 'Timed seconds tick', body: 'fired on clock' }); }\n",
+    enabled: true,
+  }))[1].data;
+  let secTick = null;
+  for (const end = Date.now() + 20000; Date.now() < end && !secTick; await sleep(200)) {
+    secTick = (await runsOf(secScript.id)).find(r => r.status !== "running");
+  }
+  assert(secTick, port + " did not run the 6-field script schedule");
+  assert.equal(secTick.status, "done", JSON.stringify(secTick));
+  const secView = await stable(secScript.id);
+  assert(secView.last_run_at, port + " 6-field script last_run_at missing");
+  assert(Date.parse(secView.next_fire_at) > Date.now() - 1000, port + " 6-field script next_fire_at missing");
+  const secNotice = await heardNotice("Timed seconds tick");
+  note("timed seconds script", [secTick.status, seen(secNotice)]);
+  assert.equal((await call("DELETE", "/schedules/" + secScript.id))[0], 200);
   ws.close();
   db.close();
   return record;

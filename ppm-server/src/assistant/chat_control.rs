@@ -217,8 +217,8 @@ pub(crate) async fn answer_approval_on_server(
         return Some("stale".into());
     }
     let approved = answer["approved"] == true;
-    // Vault cards always require the tier's password typed into PPM.
-    if server.vault.broker.has(request_id) {
+    // Vault and db_execute cards always require typing a password into PPM.
+    if server.vault.broker.has(request_id) || server.db_approvals.has(request_id) {
         return Some("stale".into());
     }
     if let Some((canonical, card)) = server.chats.find_pending_card(session_id, request_id) {
@@ -236,19 +236,13 @@ pub(crate) async fn answer_approval_on_server(
                 return Some("stale".into());
             }
         }
-        if server.collab_approvals.has(request_id) {
-            let settled = server
-                .collab_approvals
-                .settle_for_session(session_id, &canonical, request_id, approved);
-            return Some(if settled { "answered" } else { "stale" }.into());
-        }
         if server.assistant_approvals.owns(request_id) {
             let settled = server.assistant_approvals.settle(&canonical, request_id, approved)
                 || (canonical != session_id
                     && server.assistant_approvals.settle(session_id, request_id, approved));
             return Some(if settled { "answered" } else { "stale" }.into());
         }
-        return server.chats.answer_approval(session_id, request_id, answer, by).await;
+        return server.chats.answer_approval(server, session_id, request_id, answer, by).await;
     }
     let canonical = server.chats.canonical_of(session_id);
     if server.assistant_approvals.settle(session_id, request_id, approved)

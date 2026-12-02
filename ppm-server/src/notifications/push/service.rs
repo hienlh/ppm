@@ -84,10 +84,25 @@ pub fn parse_fcm(body: &Value) -> Result<FcmInput, &'static str> {
     Ok(FcmInput { token: token.to_owned(), device_id: body["deviceId"].as_str().filter(|d| !d.is_empty()).map(str::to_owned) })
 }
 
-/// The URL a click opens, for a browser that subscribed from `origin`. (No quick-tunnel rewrite yet: there is no
-/// tunnel until P10.)
-pub fn target_url(origin: &str, path: &str) -> String {
-    url::Url::parse(origin).and_then(|from| from.join(path)).map_or_else(|_| path.to_owned(), |u| u.to_string())
+/// The URL a click opens, for a browser that subscribed from `origin`.
+/// A quick tunnel (`*.trycloudflare.com`) gets a new hostname on every start, so subscriptions
+/// made through one are rewritten to today's active tunnel URL when it differs.
+pub fn target_url(origin: &str, path: &str, current_tunnel_url: Option<&str>) -> String {
+    let Ok(from) = url::Url::parse(origin) else {
+        return path.to_owned();
+    };
+    if from.host_str().is_some_and(|h| h.ends_with(".trycloudflare.com")) {
+        if let Some(current_str) = current_tunnel_url {
+            if let Ok(current) = url::Url::parse(current_str) {
+                if current.origin() != from.origin() {
+                    if let Ok(u) = current.join(path) {
+                        return u.to_string();
+                    }
+                }
+            }
+        }
+    }
+    from.join(path).map_or_else(|_| path.to_owned(), |u| u.to_string())
 }
 
 /// A device as the Settings pane sees it.
@@ -141,10 +156,11 @@ pub async fn send(s: &Server, message: &Message, only: Option<&str>) -> SendResu
             return SendResult::default();
         }
     };
+    let tunnel_url = s.network.tunnel_service.get_tunnel_url(&s.home);
     let outcomes = futures_util::future::join_all(targets.iter().map(|sub| async {
         match sub {
-            store::Sub::Fcm(f) => deliver_fcm(s, f, message, fcm_config.as_ref()).await,
-            store::Sub::Web(w) => deliver_web(s, w, message, &keys).await,
+            store::Sub::Fcm(f) => deliver_fcm(s, f, message, fcm_config.as_ref(), tunnel_url.as_deref()).await,
+            store::Sub::Web(w) => deliver_web(s, w, message, &keys, tunnel_url.as_deref()).await,
         }
     }))
     .await;
@@ -186,8 +202,8 @@ fn warn_changed(label: &str, id: &str, before: Option<&str>, now: &str, what: &s
     }
 }
 
-async fn deliver_fcm(s: &Server, sub: &store::Fcm, message: &Message, config: Option<&fcm::Config>) -> Outcome {
-    let url = if sub.origin.is_empty() { message.path.clone() } else { target_url(&sub.origin, &message.path) };
+async fn deliver_fcm(s: &Server, sub: &store::Fcm, message: &Message, config: Option<&fcm::Config>, tunnel_url: Option<&str>) -> Outcome {
+    let url = if sub.origin.is_empty() { message.path.clone() } else { target_url(&sub.origin, &message.path, tunnel_url) };
     match fcm::send(config, &sub.token, &payload_for(message, &url)).await {
         fcm::Sent::Removed(status) => {
             forget(s, &sub.id).await;
@@ -206,7 +222,7 @@ async fn deliver_fcm(s: &Server, sub: &store::Fcm, message: &Message, config: Op
     }
 }
 
-async fn deliver_web(s: &Server, sub: &store::Web, message: &Message, keys: &crypto::VapidKeys) -> Outcome {
+async fn deliver_web(s: &Server, sub: &store::Web, message: &Message, keys: &crypto::VapidKeys, tunnel_url: Option<&str>) -> Outcome {
     if sub.vapid_key != keys.public_key {
         // The push service would refuse it (403). Opening PPM on that device subscribes it again.
         let error = "Subscribed with an old key — turn push on again on that device";
@@ -220,7 +236,7 @@ async fn deliver_web(s: &Server, sub: &store::Web, message: &Message, keys: &cry
         warn_changed(&sub.label, &sub.id, sub.last_error.as_deref(), &error, &error);
         Outcome::Failed
     };
-    let plaintext = payload_for(message, &target_url(&sub.origin, &message.path)).to_string();
+    let plaintext = payload_for(message, &target_url(&sub.origin, &message.path, tunnel_url)).to_string();
     let body = match crypto::encrypt(plaintext.as_bytes(), &crypto::b64_decode(&sub.p256dh), &crypto::b64_decode(&sub.auth), None, None) {
         Ok(b) => b,
         Err(e) => return failed(e).await,
@@ -296,8 +312,21 @@ mod tests {
     }
     #[test]
     fn a_click_opens_the_path_on_the_origin_the_device_subscribed_from() {
-        assert_eq!(target_url("https://ppm.example", "/project/a?openChat=b"), "https://ppm.example/project/a?openChat=b");
-        assert_eq!(target_url("not a url", "/p"), "/p");
+        assert_eq!(target_url("https://ppm.example", "/project/a?openChat=b", None), "https://ppm.example/project/a?openChat=b");
+        assert_eq!(target_url("not a url", "/p", None), "/p");
+        // Quick tunnel origin rewrites to current active tunnel; stable origins never rewrite.
+        assert_eq!(
+            target_url("https://old-host.trycloudflare.com", "/project/a", Some("https://new-host.trycloudflare.com")),
+            "https://new-host.trycloudflare.com/project/a"
+        );
+        assert_eq!(
+            target_url("https://ppm.example", "/project/a", Some("https://new-host.trycloudflare.com")),
+            "https://ppm.example/project/a"
+        );
+        assert_eq!(
+            target_url("https://old-host.trycloudflare.com", "/project/a", None),
+            "https://old-host.trycloudflare.com/project/a"
+        );
     }
     #[test]
     fn clip_counts_utf16_units_without_splitting_a_character() {

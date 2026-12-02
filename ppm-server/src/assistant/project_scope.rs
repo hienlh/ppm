@@ -1,7 +1,12 @@
 //! What the Assistant's tools may point at: a registered project by its name. The Assistant's own virtual project is never a
 //! target, and a name that is merely a path inside a project is not a name (`assistant-project-scope.ts`).
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Listed {
@@ -12,6 +17,153 @@ impl Listed {
     pub(crate) fn from_json(v: &Value) -> Option<Self> {
         Some(Self { name: v["name"].as_str()?.to_owned(), path: v["path"].as_str()?.to_owned() })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionTarget {
+    pub session_id: String,
+    pub provider_id: &'static str,
+}
+
+pub(crate) fn valid_session_id(id: &str) -> bool {
+    (8..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn claude_projects_root() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+        .map(|base| base.join("projects"))
+}
+
+fn encode_claude_slug_ts(path: &str) -> String {
+    path.chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '.') { '-' } else { c })
+        .collect()
+}
+
+fn encode_claude_slug_rs(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn realpath_contained(file: &Path, root: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(file) else { return false };
+    let Ok(real_root) = std::fs::canonicalize(root) else { return false };
+    real == real_root || real.starts_with(&real_root)
+}
+
+fn has_claude_transcript(session_id: &str, project_path: &str) -> bool {
+    let Some(root) = claude_projects_root() else { return false };
+    let mut paths = vec![project_path.to_owned()];
+    if let Ok(canon) = std::fs::canonicalize(project_path) {
+        let s = canon.to_string_lossy().into_owned();
+        if !paths.contains(&s) {
+            paths.push(s);
+        }
+    }
+    for p in paths {
+        for slug in [encode_claude_slug_ts(&p), encode_claude_slug_rs(&p)] {
+            let file = root.join(slug).join(format!("{session_id}.jsonl"));
+            if file.is_file() && realpath_contained(&file, &root) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_codex_rollout(session_id: &str, project_path: &str) -> bool {
+    let Some(file_path) = crate::chat::rollout::find(session_id) else {
+        return false;
+    };
+    let Ok(file) = File::open(&file_path) else { return false };
+    let mut line = String::new();
+    if BufReader::new(file.take(1024 * 1024)).read_line(&mut line).is_err() {
+        return false;
+    }
+    let Ok(first) = serde_json::from_str::<Value>(&line) else { return false };
+    if first["type"] != "session_meta" || first["payload"]["id"].as_str() != Some(session_id) {
+        return false;
+    }
+    let Some(cwd) = first["payload"]["cwd"].as_str() else { return false };
+    if cwd == project_path {
+        return true;
+    }
+    match (std::fs::canonicalize(cwd), std::fs::canonicalize(project_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Resolves `session_id` (and optional `provider_id`) and proves it belongs to `project` via its
+/// provider transcript/rollout, matching TS `resolveAssistantSessionTarget`.
+pub(crate) fn resolve_session_target(
+    db: &Connection,
+    project: &Listed,
+    session_id: &Value,
+    provider_id: Option<&Value>,
+) -> Result<SessionTarget, String> {
+    let Some(raw_id) = session_id.as_str().filter(|s| valid_session_id(s)) else {
+        return Err("`sessionId` is not a valid session id; take one from chat_list_sessions or chat_search.".into());
+    };
+    let explicit_provider: Option<&'static str> = match provider_id {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some("claude") => Some("claude"),
+            Some("codex") => Some("codex"),
+            _ => return Err("`providerId` must be \"claude\" or \"codex\".".into()),
+        },
+    };
+    let migrated: Option<String> = db
+        .query_row(
+            "SELECT thread_id FROM codex_sessions WHERE id = ?1 AND thread_id IS NOT NULL",
+            [raw_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let id = migrated.as_deref().unwrap_or(raw_id);
+    let is_assistant: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id IN (?1,?2) OR c.thread_id IN (?1,?2))",
+            rusqlite::params![raw_id, id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if is_assistant {
+        return Err("That is a PPM Assistant chat, not one of the project's chats.".into());
+    }
+    let recorded_codex: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id = ?1 OR thread_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let candidates: Vec<&'static str> = match explicit_provider {
+        Some(p) => vec![p],
+        None if recorded_codex => vec!["codex"],
+        None => vec!["claude", "codex"],
+    };
+    for cand in candidates {
+        let ok = match cand {
+            "claude" => has_claude_transcript(id, &project.path),
+            "codex" => has_codex_rollout(id, &project.path),
+            _ => false,
+        };
+        if ok {
+            return Ok(SessionTarget {
+                session_id: id.to_owned(),
+                provider_id: cand,
+            });
+        }
+    }
+    Err(format!("Session {raw_id} is not a chat of project \"{}\".", project.name))
 }
 
 /// The registered project named `name`; anything else is refused with a reason the agent can act on.
