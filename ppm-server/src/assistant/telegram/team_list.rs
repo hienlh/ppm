@@ -112,117 +112,108 @@ struct ProjectWalker<'a> {
     project_name: &'a str,
     manager: Option<&'a Value>,
     manager_id: Option<&'a str>,
-    rest: Vec<&'a Value>,
     by_id: HashMap<&'a str, &'a Value>,
     departments: HashMap<&'a str, &'a str>,
-    collator: Option<&'a icu_collator::CollatorBorrowed<'a>>,
+    children_by_parent: HashMap<&'a str, Vec<&'a Value>>,
+}
+
+fn department_name_of<'a>(departments: &HashMap<&'a str, &'a str>, m: &Value) -> Option<&'a str> {
+    m["departmentId"].as_str().and_then(|id| departments.get(id).copied())
+}
+
+fn sort_members<'a>(
+    list: &mut [&'a Value],
+    departments: &HashMap<&'a str, &'a str>,
+    collator: Option<&icu_collator::CollatorBorrowed<'_>>,
+) {
+    list.sort_by(|a, b| match (department_name_of(departments, a), department_name_of(departments, b)) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(da), Some(db)) => {
+            if da == db {
+                std::cmp::Ordering::Equal
+            } else if let Some(c) = collator {
+                c.compare(da, db)
+            } else {
+                da.cmp(db)
+            }
+        }
+    });
 }
 
 impl<'a> ProjectWalker<'a> {
-    fn department_name(&self, m: &Value) -> Option<&'a str> {
-        m["departmentId"].as_str().and_then(|id| self.departments.get(id).copied())
-    }
-
-    /// Who hangs under whom: a member under the member it reports to, anyone else under the manager.
-    fn parent_of(&self, m: &'a Value) -> Option<&'a str> {
-        let to = &m["reportsTo"];
-        if to["kind"].as_str() == Some("member") {
-            if let Some(to_id) = to["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                if Some(to_id) != m["sessionId"].as_str() && self.by_id.contains_key(to_id) {
-                    return Some(to_id);
-                }
-            }
-        }
-        self.manager_id
-    }
-
-    fn sorted(&self, mut list: Vec<&'a Value>) -> Vec<&'a Value> {
-        list.sort_by(|a, b| match (self.department_name(a), self.department_name(b)) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (Some(da), Some(db)) => {
-                if da == db {
-                    std::cmp::Ordering::Equal
-                } else if let Some(c) = self.collator {
-                    c.compare(da, db)
-                } else {
-                    da.cmp(db)
-                }
-            }
-        });
-        list
-    }
-
     fn emit(
         &self,
-        session_id: &str,
-        member: Option<&'a Value>,
-        depth: usize,
+        root_id: &'a str,
+        root_member: Option<&'a Value>,
+        root_depth: usize,
         seen: &mut HashSet<String>,
         out: &mut Vec<TeamRow>,
     ) {
-        if !seen.insert(session_id.to_owned()) {
-            return;
-        }
-        let Some(info) = member.or(self.manager) else {
-            return;
-        };
-        let is_manager = self.manager_id == Some(session_id);
-        let role = if is_manager && member.is_none() {
-            "Manager".to_owned()
-        } else {
-            member
-                .and_then(|m| m["title"].as_str())
-                .unwrap_or("Manager")
-                .to_owned()
-        };
-        let reports_to = if is_manager {
-            "PPM Assistant".to_owned()
-        } else {
-            let to = &member.unwrap()["reportsTo"];
-            match to["kind"].as_str() {
-                Some("assistant") => "PPM Assistant".to_owned(),
-                Some("manager") => "Manager".to_owned(),
-                _ => to["sessionId"]
-                    .as_str()
-                    .and_then(|id| self.by_id.get(id))
-                    .and_then(|m| m["title"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("another agent")
-                    .to_owned(),
+        let mut stack: Vec<(&'a str, Option<&'a Value>, usize)> =
+            vec![(root_id, root_member, root_depth)];
+        while let Some((session_id, member, depth)) = stack.pop() {
+            if !seen.insert(session_id.to_owned()) {
+                continue;
             }
-        };
-        let provider_id = member
-            .and_then(|m| m["providerId"].as_str())
-            .or_else(|| info["providerId"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let chat_title = info["chatTitle"].as_str().map(str::to_owned);
-        out.push(TeamRow {
-            session_id: session_id.to_owned(),
-            provider_id,
-            project_name: self.project_name.to_owned(),
-            is_manager,
-            role,
-            chat_title,
-            state: OrgChatState::from_str(info["state"].as_str()),
-            depth,
-            child_chats: self.project["childCounts"][session_id].as_u64().unwrap_or(0),
-            schedules: info["schedules"].as_u64().unwrap_or(0),
-            current_task: current_task_of(info),
-            department_name: member.and_then(|m| self.department_name(m)).map(str::to_owned),
-            reports_to,
-        });
-        let children: Vec<&'a Value> = self
-            .rest
-            .iter()
-            .copied()
-            .filter(|r| self.parent_of(r) == Some(session_id))
-            .collect();
-        for child in self.sorted(children) {
-            if let Some(cid) = child["sessionId"].as_str() {
-                self.emit(cid, Some(child), depth + 1, seen, out);
+            let Some(info) = member.or(self.manager) else {
+                continue;
+            };
+            let is_manager = self.manager_id == Some(session_id);
+            let role = if is_manager && member.is_none() {
+                "Manager".to_owned()
+            } else {
+                member
+                    .and_then(|m| m["title"].as_str())
+                    .unwrap_or("Manager")
+                    .to_owned()
+            };
+            let reports_to = if is_manager {
+                "PPM Assistant".to_owned()
+            } else {
+                let to = &member.unwrap()["reportsTo"];
+                match to["kind"].as_str() {
+                    Some("assistant") => "PPM Assistant".to_owned(),
+                    Some("manager") => "Manager".to_owned(),
+                    _ => to["sessionId"]
+                        .as_str()
+                        .and_then(|id| self.by_id.get(id))
+                        .and_then(|m| m["title"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("another agent")
+                        .to_owned(),
+                }
+            };
+            let provider_id = member
+                .and_then(|m| m["providerId"].as_str())
+                .or_else(|| info["providerId"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let chat_title = info["chatTitle"].as_str().map(str::to_owned);
+            out.push(TeamRow {
+                session_id: session_id.to_owned(),
+                provider_id,
+                project_name: self.project_name.to_owned(),
+                is_manager,
+                role,
+                chat_title,
+                state: OrgChatState::from_str(info["state"].as_str()),
+                depth,
+                child_chats: self.project["childCounts"][session_id].as_u64().unwrap_or(0),
+                schedules: info["schedules"].as_u64().unwrap_or(0),
+                current_task: current_task_of(info),
+                department_name: member
+                    .and_then(|m| department_name_of(&self.departments, m))
+                    .map(str::to_owned),
+                reports_to,
+            });
+            if let Some(children) = self.children_by_parent.get(session_id) {
+                for &child in children.iter().rev() {
+                    if let Some(cid) = child["sessionId"].as_str() {
+                        stack.push((cid, Some(child), depth + 1));
+                    }
+                }
             }
         }
     }
@@ -256,39 +247,60 @@ fn project_rows<'a>(
     if let Some(mid) = manager_id {
         nodes.push((mid, by_id.get(mid).copied()));
     }
-    let rest: Vec<&Value> = members
+    let mut rest: Vec<&Value> = members
         .iter()
         .copied()
         .filter(|m| m["sessionId"].as_str() != manager_id)
         .collect();
+
+    // Who hangs under whom: a member under the member it reports to, anyone else under the manager.
+    let mut children_by_parent: HashMap<&str, Vec<&Value>> = HashMap::new();
+    let mut orphans: Vec<&Value> = Vec::new();
+    for &m in &rest {
+        let to = &m["reportsTo"];
+        let parent = if to["kind"].as_str() == Some("member") {
+            to["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty() && Some(*s) != m["sessionId"].as_str() && by_id.contains_key(*s))
+                .or(manager_id)
+        } else {
+            manager_id
+        };
+        match parent {
+            Some(pid) => children_by_parent.entry(pid).or_default().push(m),
+            None => orphans.push(m),
+        }
+    }
+    for list in children_by_parent.values_mut() {
+        sort_members(list, &departments, collator);
+    }
+    sort_members(&mut orphans, &departments, collator);
+    sort_members(&mut rest, &departments, collator);
 
     let walker = ProjectWalker {
         project,
         project_name,
         manager,
         manager_id,
-        rest,
         by_id,
         departments,
-        collator,
+        children_by_parent,
     };
 
-    let mut out: Vec<TeamRow> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<TeamRow> = Vec::with_capacity(members.len() + usize::from(manager_id.is_some()));
+    let mut seen: HashSet<String> = HashSet::with_capacity(members.len() + 1);
 
     for (sid, m) in nodes {
         walker.emit(sid, m, 0, &mut seen, &mut out);
     }
     // With no manager the agents hang from the top; a cycle among them is cut where it closes.
     let top = usize::from(manager_id.is_some());
-    let orphans: Vec<&Value> =
-        walker.rest.iter().copied().filter(|r| walker.parent_of(r).is_none()).collect();
-    for m in walker.sorted(orphans) {
+    for m in orphans {
         if let Some(sid) = m["sessionId"].as_str() {
             walker.emit(sid, Some(m), top, &mut seen, &mut out);
         }
     }
-    for m in walker.sorted(walker.rest.clone()) {
+    for m in rest {
         if let Some(sid) = m["sessionId"].as_str() {
             walker.emit(sid, Some(m), top, &mut seen, &mut out);
         }
@@ -380,5 +392,64 @@ mod tests {
 
         let p = page_of(&(1..=12).collect::<Vec<_>>(), 99);
         assert_eq!((p.page, p.pages, p.rows.len()), (1, 2, 2));
+    }
+
+    #[test]
+    fn deep_reporting_chain_traverses_without_stack_overflow_and_pages_last_row() {
+        const DEPTH: usize = 15_000;
+        let members: Vec<Value> = (0..DEPTH)
+            .map(|i| {
+                let reports_to = if i == 0 {
+                    json!({"kind": "assistant", "sessionId": null})
+                } else {
+                    json!({"kind": "member", "sessionId": format!("n-{}", i - 1)})
+                };
+                json!({
+                    "sessionId": format!("n-{i}"),
+                    "providerId": "claude",
+                    "title": format!("Agent {i}"),
+                    "chatTitle": null,
+                    "state": "idle",
+                    "schedules": 0,
+                    "departmentId": null,
+                    "archivedAt": null,
+                    "reportsTo": reports_to
+                })
+            })
+            .collect();
+        let view = json!({
+            "enabled": true,
+            "projects": [{
+                "name": "deep",
+                "path": "/p/deep",
+                "departments": [],
+                "manager": null,
+                "members": members,
+                "childCounts": {}
+            }]
+        });
+
+        // Run on a 512 KiB stack so any recursive traversal would overflow immediately.
+        let handle = std::thread::Builder::new()
+            .name("deep-team-chain".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let rows = team_rows(&view, Some("deep"));
+                assert_eq!(rows.len(), DEPTH);
+                assert_eq!(rows[0].session_id, "n-0");
+                assert_eq!(rows[0].depth, 0);
+                let last = rows.last().unwrap();
+                assert_eq!(last.session_id, format!("n-{}", DEPTH - 1));
+                assert_eq!(last.depth, DEPTH - 1);
+                assert_eq!(last.reports_to, format!("Agent {}", DEPTH - 2));
+
+                let last_page = page_of(&rows, usize::MAX);
+                assert_eq!(last_page.pages, DEPTH / TEAM_PAGE_SIZE);
+                assert_eq!(last_page.page, last_page.pages - 1);
+                assert_eq!(last_page.rows.len(), TEAM_PAGE_SIZE);
+                assert_eq!(last_page.rows.last().unwrap().session_id, format!("n-{}", DEPTH - 1));
+            })
+            .expect("spawn deep chain thread");
+        handle.join().expect("deep chain traversal succeeded without stack overflow");
     }
 }
