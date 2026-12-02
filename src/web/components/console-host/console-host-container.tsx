@@ -97,7 +97,11 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
       <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
         {bar}
         <div className="min-h-0 flex-1">
-          <ConsoleHostRelayView onClose={onClose} files={{ onSendFiles: (f) => void sendFilesToMachine(f, setNote), onPullCopiedFiles: () => setFilesOpen(true) }} />
+          <ConsoleHostRelayView
+            onClose={onClose}
+            directOrigin={state.status?.directOrigin}
+            files={{ onSendFiles: (f) => void sendFilesToMachine(f, setNote), onPullCopiedFiles: () => setFilesOpen(true) }}
+          />
         </div>
       </div>
     );

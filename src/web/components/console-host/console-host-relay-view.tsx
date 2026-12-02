@@ -12,7 +12,12 @@ import { consoleHostRelayUrl } from "./console-host-relay-url";
 
 export interface RelayFileHandlers { onSendFiles: (files: File[]) => void; onPullCopiedFiles: () => void }
 
-export function ConsoleHostRelayView({ onClose, files }: { onClose?: () => void; files?: RelayFileHandlers }) {
+export function ConsoleHostRelayView({ onClose, files, directOrigin }: {
+  onClose?: () => void;
+  files?: RelayFileHandlers;
+  /** The service's own page over Tailscale, offered when the relay refuses something that needs it. */
+  directOrigin?: string;
+}) {
   const base = usePpmRemoteViewerSettings();
   const setQualityChoice = useSettingsStore((s) => s.setRemoteDesktopQuality);
   const setCustomQuality = useSettingsStore((s) => s.setRemoteDesktopCustomQuality);
@@ -22,9 +27,10 @@ export function ConsoleHostRelayView({ onClose, files }: { onClose?: () => void;
     [base, setQualityChoice, setCustomQuality],
   );
   const url = useMemo(() => consoleHostRelayUrl(window.location), []);
+  const escapeRoutes = useMemo(() => ({ directOrigin }), [directOrigin]);
   return (
     <div className="h-full w-full" data-testid="console-host-relay-view">
-      <ConsoleHostViewer url={url} path="relay" settings={settings} embedded={false} onClose={onClose} files={files} />
+      <ConsoleHostViewer url={url} path="relay" settings={settings} embedded={false} onClose={onClose} files={files} escapeRoutes={escapeRoutes} />
     </div>
   );
 }
