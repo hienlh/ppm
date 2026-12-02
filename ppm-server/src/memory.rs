@@ -1,15 +1,28 @@
 mod embedding;
 pub(crate) mod status;
 mod bounded;
-mod index;
+pub(crate) mod index;
 pub(crate) mod store;
 pub(crate) mod search;
-mod sync;
+pub(crate) mod sync;
 mod redact;
 pub mod install;
 use crate::{api, chat::prepare, Server};
 use axum::{body::Bytes, extract::State, routing::put, Router};
 use serde_json::{json, Value};
+
+/// Whether PPM memory is enabled for `ai` (`memoryEnabled` in `memory-settings.ts`).
+pub(crate) fn enabled(ai: &Value) -> bool {
+    if ai["share_provider_context"] == false {
+        return false;
+    }
+    if let Some(flag) = ai["memory"]["enabled"].as_bool() {
+        return flag;
+    }
+    ["memory_search", "memory_read", "memory_write", "memory_forget"]
+        .iter()
+        .any(|tool| crate::assistant::settings_entries::ppm_tool_on(ai, tool))
+}
 
 /// Text with anything shaped like a credential replaced (`redactSecrets`), for the other stores PPM writes chat text into.
 pub(crate) fn redact_secrets(text: &str) -> String {

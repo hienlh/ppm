@@ -50,12 +50,16 @@ fn redirect(location: String) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
 }
 fn issue(s: &Server, redirect: &str, manual: bool) -> Result<(String, String), api::Failure> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
     let mut bytes = [0u8; 96];
-    openssl::rand::rand_bytes(&mut bytes).map_err(|e| api::bad(e.to_string()))?;
+    rng.fill(&mut bytes)
+        .map_err(|_| api::bad("Random generation failed"))?;
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let mut nonce = [0; 16];
-    openssl::rand::rand_bytes(&mut nonce).map_err(|e| api::bad(e.to_string()))?;
+    rng.fill(&mut nonce)
+        .map_err(|_| api::bad("Random generation failed"))?;
     let state = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let mut url = Url::parse("https://claude.ai/oauth/authorize").unwrap();
     url.query_pairs_mut().extend_pairs([

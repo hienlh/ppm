@@ -5,7 +5,7 @@ mod history;
 mod input;
 mod lifecycle;
 mod list;
-mod wake;
+pub(crate) mod wake;
 pub(crate) mod wake_budget;
 mod write;
 use crate::{api, Server};

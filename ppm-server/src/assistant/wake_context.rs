@@ -173,6 +173,18 @@ fn p(value: Option<&Value>, max: usize) -> String {
     plain(&clean(value, max))
 }
 
+/// `cleanEventText(value, max)` as a Rust string (shared with notebook and managers context entries).
+pub(crate) fn clean_event_text(value: &str, max: usize) -> String {
+    let v = Value::String(value.to_owned());
+    plain(&clean(Some(&v), max))
+}
+
+/// `JSON.stringify(cleanEventText(value, max))`, preserving lone surrogates on mid-pair cuts.
+pub(crate) fn clean_event_text_json(value: &str, max: usize) -> String {
+    let v = Value::String(value.to_owned());
+    quote(&clean(Some(&v), max))
+}
+
 fn f<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v.get(key)
 }

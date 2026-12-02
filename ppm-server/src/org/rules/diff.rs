@@ -106,7 +106,7 @@ fn is_heading(key: &str) -> bool {
     (1..=6).contains(&(key.len() - rest.len())) && rest.starts_with(' ') && rest.len() > 1
 }
 
-pub(super) fn changes(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+pub(in crate::org) fn changes(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
     let (added, removed, _) = annotated(before, after);
     (added, removed)
 }

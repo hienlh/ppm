@@ -287,7 +287,7 @@ fn codex_summary(copies: &mut Copies<'_>) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
+pub(crate) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
     let path = root.join("sync-status.json");
     let mut file = match fs::symlink_metadata(&path) {
         Ok(_) => serde_json::from_str(&read(&path)?)?,

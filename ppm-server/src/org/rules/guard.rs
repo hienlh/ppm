@@ -58,7 +58,7 @@ pub(crate) struct RulesTarget {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct StoredRules {
+pub(in crate::org) struct StoredRules {
     pub approved: Option<String>,
     pub accepted: Option<String>,
     pub proposed: Option<String>,
@@ -159,7 +159,7 @@ pub(super) fn held_change_payload(diff: Option<&[(&str, String)]>) -> Value {
     }
 }
 
-pub(super) fn template(db: &Connection) -> String {
+pub(in crate::org) fn template(db: &Connection) -> String {
     let own = db
         .query_row(
             "SELECT json_extract(value,'$.manager_template') FROM settings WHERE key='assistant'",
@@ -181,7 +181,7 @@ pub(super) fn template(db: &Connection) -> String {
     }
 }
 
-pub(super) fn read_project_rules(db: &Connection, project_key: &str) -> Result<Option<StoredRules>, Failure> {
+pub(in crate::org) fn read_project_rules(db: &Connection, project_key: &str) -> Result<Option<StoredRules>, Failure> {
     let has_manager: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",
         [project_key],

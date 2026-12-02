@@ -113,6 +113,7 @@ pub struct Server {
     terminals:terminal::Sessions,
     chats:chat::socket::Chats,
     chat_approval_rules:chat::approval_rules::ChatRules,
+    shared_context:chat::shared_context::Snapshots,
     devices:std::sync::Arc<assistant::requesting_device::Devices>,
     usage:chat::usage::Usage,
     players:files::media::Players,
@@ -141,7 +142,17 @@ pub struct Server {
     pub(crate) instance_id: String,
     pub(crate) port: u16,
 }
+static PROCESS_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub(crate) fn process_uptime_secs() -> f64 {
+    PROCESS_STARTED
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+}
+
 fn main() -> storage::Result<()> {
+    let _ = PROCESS_STARTED.set(std::time::Instant::now());
     if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
         return memory::status::worker();
     }
@@ -258,6 +269,7 @@ async fn run() -> storage::Result<()> {
         downloads:Default::default(),
         indexes: Default::default(),
         chat_approval_rules: Default::default(),
+        shared_context: Default::default(),
         watches: Default::default(),
         leases: Default::default(),
         vault: Default::default(),
@@ -532,6 +544,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         extension_changes: Default::default(),
         collab_approvals: Default::default(),
         chat_approval_rules: Default::default(),
+        shared_context: Default::default(),
         collab_unread: Default::default(),
         collab_waits: Default::default(),
         spawn_slots: Default::default(),

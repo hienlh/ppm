@@ -537,6 +537,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
         events.vault.scrubber.release(sid);
         events.vault.redactor.forget(sid);
+        events.shared_context.forget_session_all_providers(sid);
     }
     if !manager_projects.is_empty() {
         crate::assistant::announce_managers_for(&events, &manager_projects).await;
@@ -620,6 +621,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
         events.vault.scrubber.release(sid);
         events.vault.redactor.forget(sid);
+        events.shared_context.forget_session_all_providers(sid);
     }
     if removed_schedules > 0 {
         crate::schedules::announce(&events);

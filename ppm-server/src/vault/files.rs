@@ -1,5 +1,5 @@
 //! Encrypted attachment file storage and magic-byte sniffing.
-use openssl::rand::rand_bytes;
+use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
@@ -85,7 +85,9 @@ pub fn vault_file_name(file_id: &str) -> Result<String, String> {
 
 pub fn new_vault_file_id() -> Result<String, String> {
     let mut raw = [0u8; 16];
-    rand_bytes(&mut raw).map_err(|_| "Random generation failed".to_string())?;
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| "Random generation failed".to_string())?;
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -100,7 +102,9 @@ pub fn write_vault_file(file_id: &str, bytes: &[u8], dir: &Path) -> Result<(), S
     ensure_dir(dir).map_err(|_| "Could not create vault files directory".to_string())?;
     let target = dir.join(vault_file_name(file_id)?);
     let mut suffix = [0u8; 4];
-    rand_bytes(&mut suffix).map_err(|_| "Random generation failed".to_string())?;
+    SystemRandom::new()
+        .fill(&mut suffix)
+        .map_err(|_| "Random generation failed".to_string())?;
     let hex_suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
     let tmp = dir.join(format!("{file_id}.bin.{hex_suffix}.tmp"));
     let mut file = OpenOptions::new()

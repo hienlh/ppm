@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, path::Path};
 
-pub(super) fn project_key(path: &str) -> String {
+pub(crate) fn project_key(path: &str) -> String {
     format!("{:x}", Sha256::digest(path.as_bytes()))[..16].to_owned()
 }
 fn unavailable(e: impl std::fmt::Display) -> api::Failure {
