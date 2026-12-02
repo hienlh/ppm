@@ -261,7 +261,7 @@ impl ConnectHub {
 
     fn prune_retiring(hub: &mut HubState) {
         hub.retiring.retain(|_, list| {
-            list.retain(|rx| !*rx.borrow());
+            list.retain(|rx| !*rx.borrow() && rx.has_changed().is_ok());
             !list.is_empty()
         });
     }
@@ -313,13 +313,14 @@ impl ConnectHub {
             let poller_id = hub.next_poller_id;
             let prior_retiring = hub.retiring.get(&bot_id).cloned().unwrap_or_default();
             let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+            let exit_signal = ExitSignal(done_tx);
             let hub_arc = Arc::clone(self);
             let ops_arc = Arc::clone(&ops);
             let b_id = bot_id.clone();
             let tok = token.clone();
             let handle = tokio::spawn(async move {
                 hub_arc
-                    .run_poller(ops_arc, b_id, poller_id, tok, prior_retiring, done_tx)
+                    .run_poller(ops_arc, b_id, poller_id, tok, prior_retiring, exit_signal)
                     .await;
             });
             hub.pollers.insert(bot_id, PollerEntry { id: poller_id, token, handle, done_rx });
@@ -452,9 +453,9 @@ impl ConnectHub {
         poller_id: u64,
         token: String,
         prior_retiring: Vec<tokio::sync::watch::Receiver<bool>>,
-        done_tx: tokio::sync::watch::Sender<bool>,
+        exit_signal: ExitSignal,
     ) {
-        let _exit = ExitSignal(done_tx);
+        let _exit = exit_signal;
         for mut rx in prior_retiring {
             let _ = rx.wait_for(|done| *done).await;
         }
@@ -1075,5 +1076,37 @@ mod tests {
         assert_eq!(ops_raw.max_concurrency_for("111111"), 1);
         hub.bridge_reading_wait_ops(Arc::clone(&ops), Some(BOT_A)).await;
         assert_eq!(ops_raw.active_for("111111"), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborted_before_first_poll_prunes_retiring_list() {
+        let hub = Arc::new(ConnectHub::default());
+        let ops_raw = FakeOps::new(BOT_A, BOT_A);
+        let ops: Arc<dyn ConnectOps> = Arc::new(FakeOpsRef(Arc::clone(&ops_raw)));
+        let exp = crate::notifications::now_ms() + TTL_MS;
+
+        // Open and immediately cancel without yielding: on a current_thread runtime the spawned
+        // poller has not been polled yet when `cancel_link` aborts it.
+        hub.open_link(Arc::clone(&ops), LinkKind::Notifications, "no_yield_cancel_12".into(), exp);
+        hub.cancel_link(Arc::clone(&ops), LinkKind::Notifications);
+
+        // `bridge_reading_wait_ops` waits until the aborted task drops its watch sender, then prunes.
+        hub.bridge_reading_wait_ops(Arc::clone(&ops), Some(BOT_A)).await;
+        assert!(
+            hub.state.lock().unwrap().retiring.is_empty(),
+            "retiring list must be empty after cleanup of a poller aborted before first poll"
+        );
+
+        // Release bridge, repeat open + immediate cancel + replacement open without yielding:
+        // replacement must not accumulate stale retiring receivers.
+        hub.bridge_reading_wait_ops(Arc::clone(&ops), None).await;
+        hub.open_link(Arc::clone(&ops), LinkKind::Notifications, "no_yield_cancel_34".into(), exp);
+        hub.cancel_link(Arc::clone(&ops), LinkKind::Notifications);
+        hub.open_link(Arc::clone(&ops), LinkKind::Notifications, "no_yield_replace56".into(), exp);
+        hub.bridge_reading_wait_ops(Arc::clone(&ops), Some(BOT_A)).await;
+        assert!(
+            hub.state.lock().unwrap().retiring.is_empty(),
+            "retiring list must stay empty after replacement + handoff"
+        );
     }
 }
