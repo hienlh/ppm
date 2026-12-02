@@ -83,13 +83,17 @@ export function useRemoteInputCapture(
     let pasteWithShift = false;
     // Both halves of the paste combo are dropped: the keydown so the browser still fires
     // `paste`, the keyup so the host never sees a V release it was never given a press for.
+    // Keys go to the machine only: stopPropagation keeps every window-level listener of the page
+    // (PPM's shortcuts among them) from acting on them too. The paste combo keeps its default.
     const onKeyDown = (e: KeyboardEvent) => {
+      e.stopPropagation();
       if (clipboard && isPasteCombo(e)) { pasteWithShift = e.shiftKey; return; }
       e.preventDefault();
       sendMessage({ type: "key", code: e.code, down: true });
       if (clipboard && isCopyCombo(e)) clipboard.onCopyCombo();
     };
     const onKeyUp = (e: KeyboardEvent) => {
+      e.stopPropagation();
       if (clipboard && isPasteCombo(e)) return;
       e.preventDefault();
       sendMessage({ type: "key", code: e.code, down: false });

@@ -123,7 +123,7 @@ export function RemoteViewerMobile({
   const { left: cursorLeft, top: cursorTop } = stagePosition(virtualCursor ?? { xFrac: 0.5, yFrac: 0.5 });
 
   return (
-    <div className="relative h-full w-full bg-black" data-testid="remote-desktop-mobile-view" data-conn-state={connState}>
+    <div className="relative h-full w-full bg-black" data-testid="remote-desktop-mobile-view" data-conn-state={connState} data-keyboard-owner="remote-viewer">
       {/* Shrinks to the space above the on-screen keyboard (`bottom: keyboardInset`) so the
           whole desktop stays visible, just smaller — `object-contain` on the canvas then
           refits the video into whatever's left. `top:0` + explicit `bottom` (not `inset-0`) is
