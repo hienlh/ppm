@@ -81,18 +81,17 @@ fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<(), api::Fai
     }
     save(db, "ai", &value)
 }
-/// Records "decided in Settings" for every unanswered feature whose switches are already set: the user chose
-/// there, so the tour never asks. True when anything was written.
-pub(crate) fn settle_decided_in_settings(db: &mut rusqlite::Connection) -> Result<bool, api::Failure> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut states = read(&tx, "feature_intros")?;
+/// Records "decided in Settings" inside a caller-owned `BEGIN IMMEDIATE` transaction so a settings write
+/// and its feature-intro settlement commit or roll back atomically. True when anything was written.
+pub(crate) fn settle_decided_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<bool, api::Failure> {
+    let mut states = read(tx, "feature_intros")?;
     let mut changed = false;
     for item in catalog() {
         let id = item["id"].as_str().unwrap();
         if !states[id]["answer"].is_null() {
             continue;
         }
-        if let Some(on) = effective(&tx, &item)? {
+        if let Some(on) = effective(tx, &item)? {
             let state = states.as_object_mut().unwrap().entry(id).or_insert_with(|| json!({"skips":0}));
             state["via"] = json!("settings");
             state["answeredAt"] = json!(format!("{:.3}", jiff::Timestamp::now()));
@@ -101,8 +100,15 @@ pub(crate) fn settle_decided_in_settings(db: &mut rusqlite::Connection) -> Resul
         }
     }
     if changed {
-        save(&tx, "feature_intros", &states)?;
+        save(tx, "feature_intros", &states)?;
     }
+    Ok(changed)
+}
+/// Records "decided in Settings" for every unanswered feature whose switches are already set: the user chose
+/// there, so the tour never asks. True when anything was written.
+pub(crate) fn settle_decided_in_settings(db: &mut rusqlite::Connection) -> Result<bool, api::Failure> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = settle_decided_in_tx(&tx)?;
     tx.commit()?;
     Ok(changed)
 }
