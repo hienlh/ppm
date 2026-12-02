@@ -16,7 +16,14 @@ Each item was checked against live production wiring to separate **real active g
 |---|---|---|---|---|---|
 | `basic/appearance.rs:309,313,332` | **Yes** (deferred) | `src/services/theme-import/{import-service,fetch-url,unzip-vsix}.ts` (328 lines) | Imports VS Code themes from `source: "url"` and `"vsix"` via SSRF-safe HTTPS fetch + bounded zip extraction; Rust rejects both after DNS check. | Small–medium (~330 lines TS) | **Yes** (`docs/deviations.md:47`, Themes) |
 | `assistant/full_mode.rs:12-14` | **Partial** (non-`git_sync` tools) | `src/services/assistant/assistant-full-mode.ts:79-105` | `git_sync { action: "push" }` IS enforced in `assistant/git_remote_tools.rs:15,106` (`PUSH_HARD_LIMIT`), and tunnels in `tunnel_tools.rs:250-254`. The remaining 4 hard-limit tool families (`db_query`, `db_connection_save`, `ui_run_command`, private-folder checks) are not yet on `/api/assistant-mcp`. | Medium–large (unported Assistant MCP tool families) | No |
-| `assistant/schedule_tools.rs:10-12,56,653,724,781` | **Yes** (deferred) | `src/services/schedule-proposals/*.ts` (5 files, 585 lines) + `assistant-schedule-write-tools.ts` (221 lines) | Supports `schedule_propose_script`, editing/running script schedules with stored script shown on the approval card, and pausing without a card in clean (trusted) turns; Rust omits `schedule_propose_script`, restricts script schedules to pause/rename only, and always asks on pause. | Medium (~600–800 lines TS) | No (noted in `docs/p8-assistant-families.md`) |
+
+### Resolved on `p15-propose-script`
+
+| Rust file | TS counterpart (`b22b8718`) | What was closed on `p15-propose-script` |
+|---|---|---|
+| `schedules/proposals.rs` | `src/services/schedule-proposals/{script-proposal-file,script-proposal,script-proposal-card,script-proposal-create,schedule-toggle}.ts` | Shared script-proposal parser, `.ppm-schedule.json` template reader with confinement + SHA-256 + vault leak check, `withStoredScript` / `scriptProposalSummary` / `scheduleToggleSummary` (`reviewInPpm`), and atomic DB create + mismatch rollback. |
+| `assistant/schedule_tools.rs`, `assistant/schedule-tools.json`, `assistant/approval_broker.rs`, `assistant/chat_control.rs`, `assistant/mcp.rs` | `src/services/assistant-mcp/assistant-schedule-{propose-tool,tool-definitions,write-tools}.ts` | `schedule_propose_script` on `/api/assistant-mcp`, stored-script cards (`reviewInPpm`) on script `schedule_save` / `schedule_run_now`, clean-turn pause without a card, and server-side `reviewInPpm` Allow blocking outside browser WS. |
+| `collab/schedules.rs`, `collab/approvals.rs`, `collab/tools.json`, `specs/mcp.rs`, `chat/socket.rs` | `src/services/session-collab/{collab-schedules,collab-schedule-proposals,collab-schedule-claim,collab-schedule-tool-definitions,collab-schedule-created-notice,collab-schedule-notice-limit}.ts` + `src/shared/cron-in-words.ts` | All 6 `session_schedule_*` tools on `/api/sessions-mcp` (hidden from Assistant sessions), project-confined `.ppm-schedule.json` proposals, unattended-turn refusal, per-chat notification rate limit, and paired TS==Rust coverage. |
 
 ### Resolved on `p15-gaps`
 
