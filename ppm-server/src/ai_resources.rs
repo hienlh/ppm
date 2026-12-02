@@ -226,19 +226,31 @@ fn delete(root: &Path, path: &Path, kind: &str) -> Result<(), Failure> {
     let kind = crate::platform::entry_kind_at(&parent, entry_name)
         .map_err(|_| bad("Resource not found"))?;
     if subtree {
-        if kind != crate::platform::DirEntryKind::Dir {
-            return Err(bad("Resource not found"));
+        match kind {
+            crate::platform::DirEntryKind::Dir => {
+                let sub = crate::platform::openat_dir_nofollow(&parent, entry_name)
+                    .map_err(|_| bad("Resource not found"))?;
+                let has_skill = crate::platform::openat_file_nofollow(&sub, "SKILL.md")
+                    .and_then(|f| f.metadata())
+                    .is_ok_and(|m| m.is_file())
+                    || crate::platform::fd_access_path(&sub)
+                        .is_ok_and(|p| p.join("SKILL.md").is_file());
+                drop(sub);
+                if !has_skill {
+                    return Err(bad("Resource not found"));
+                }
+                crate::platform::remove_dir_all_at(&parent, entry_name)
+            }
+            crate::platform::DirEntryKind::Symlink => {
+                let has_skill = crate::platform::fd_access_path(&parent)
+                    .is_ok_and(|p| p.join(entry_name).join("SKILL.md").is_file());
+                if !has_skill {
+                    return Err(bad("Resource not found"));
+                }
+                crate::platform::unlinkat_file(&parent, entry_name)
+            }
+            _ => return Err(bad("Resource not found")),
         }
-        let sub = crate::platform::openat_dir_nofollow(&parent, entry_name)
-            .map_err(|_| bad("Resource not found"))?;
-        let skill = crate::platform::openat_file_nofollow(&sub, "SKILL.md")
-            .map_err(|_| bad("Resource not found"))?;
-        if !skill.metadata().is_ok_and(|m| m.is_file()) {
-            return Err(bad("Resource not found"));
-        }
-        drop(skill);
-        drop(sub);
-        crate::platform::remove_dir_all_at(&parent, entry_name)
     } else {
         crate::platform::unlinkat_file(&parent, entry_name)
     }
