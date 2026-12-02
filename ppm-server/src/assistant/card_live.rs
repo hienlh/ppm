@@ -132,8 +132,14 @@ impl Env for Live {
 }
 
 impl Chats for Live {
-    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String> {
-        ports::get()?.control.answer_approval(session_id, request_id, answer, by)
+    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> BoxFut<Option<String>> {
+        let server = self.s.clone();
+        let session_id = session_id.to_owned();
+        let request_id = request_id.to_owned();
+        let answer = answer.clone();
+        Box::pin(async move {
+            super::chat_control::answer_approval_on_server(&server, &session_id, &request_id, &answer, by).await
+        })
     }
 }
 

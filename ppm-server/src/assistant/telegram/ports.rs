@@ -68,10 +68,12 @@ pub trait ChatControl: Send + Sync {
     fn deliver_user_words(&self, _words: DeliverWords) -> BoxFut<Result<Delivered, String>> {
         Box::pin(async { Err("PPM's chat service is not running".into()) })
     }
-    /// An answer to an approval or question a chat waits on, for a card that mirrors it: `answered`, or any other word
-    /// when nothing waits on that request any more. `None` when this process has no chats.
-    fn answer_approval(&self, _session_id: &str, _request_id: &str, _answer: &Value, _by: &'static str) -> Option<String> {
-        None
+    /// An answer to an approval or question a chat waits on, for a card that mirrors it:
+    /// `Some("answered")` once the provider actually received it, `Some("stale")` when nothing waits
+    /// on that request any more, `Some("failed")` when delivery failed (broken write, actor exit, or
+    /// session deleted mid-handoff), or `None` when this process has no chats.
+    fn answer_approval(&self, _session_id: &str, _request_id: &str, _answer: &Value, _by: &'static str) -> BoxFut<Option<String>> {
+        Box::pin(async { None })
     }
     /// The user wrote to this chat: its pair counts and send guards start again.
     fn user_wrote(&self, _session_id: &str) {}

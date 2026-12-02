@@ -493,3 +493,88 @@ async fn minimal_mode_guard(
     }
     next.run(req).await
 }
+
+#[cfg(test)]
+pub(crate) fn test_server(home: std::path::PathBuf) -> Server {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::create_dir_all(&home).unwrap();
+    let db = storage::open(&home).unwrap();
+    drop(db);
+    let m = std::fs::metadata(home.join("ppm-rs.db")).unwrap();
+    let protected = std::sync::Arc::new(protected::Protected::new(&home, &home).unwrap());
+    let root = std::sync::Arc::new_cyclic(|weak| Server {
+        network: network::NetworkState::with_port(0),
+        schedules: Default::default(),
+        group_runs: Default::default(),
+        memory_install: Default::default(),
+        team_outbound: Default::default(),
+        weak: weak.clone(),
+        journal_schedule: tokio::sync::watch::channel(()).0,
+        journal_runs: Default::default(),
+        headless: Default::default(),
+        lsp_install: Default::default(),
+        languages: Default::default(),
+        extension_changes: Default::default(),
+        collab_approvals: Default::default(),
+        collab_unread: Default::default(),
+        collab_waits: Default::default(),
+        spawn_slots: Default::default(),
+        collab_slots: Default::default(),
+        collab_calls: Default::default(),
+        collab_send_guards: Default::default(),
+        sessions_tokens: Default::default(),
+        tab_tokens: Default::default(),
+        assistant_tokens: Default::default(),
+        assistant_approvals: Default::default(),
+        full_mode: Default::default(),
+        assistant_saves: Default::default(),
+        rules_guard: Default::default(),
+        design_checks: Default::default(),
+        db_approvals: Default::default(),
+        account_oauth: Default::default(),
+        account_codex: Default::default(),
+        account_retries: Default::default(),
+        db_tokens: Default::default(),
+        spec_tokens: Default::default(),
+        spec_runs: Default::default(),
+        spec_schedulers: Default::default(),
+        ext_tokens: Default::default(),
+        extensions: Default::default(),
+        extension_browser: Default::default(),
+        presence: Default::default(),
+        notify_budget: Default::default(),
+        protected,
+        discards: Default::default(),
+        db_id: (m.dev(), m.ino()),
+        terminals: Default::default(),
+        chats: Default::default(),
+        devices: Default::default(),
+        usage: Default::default(),
+        players: Default::default(),
+        previews: Default::default(),
+        design_previews: Default::default(),
+        design_comments: Default::default(),
+        uploads: Default::default(),
+        impexp_jobs: Default::default(),
+        table_opens: Default::default(),
+        share_limits: Default::default(),
+        downloads: Default::default(),
+        indexes: Default::default(),
+        watches: Default::default(),
+        leases: Default::default(),
+        vault: Default::default(),
+        proxy: Default::default(),
+        web_browser: Default::default(),
+        jira: Default::default(),
+        android: Default::default(),
+        speech: Default::default(),
+        remote_desktop: Default::default(),
+        home: home.into(),
+        token: api::LiveToken::new("test-token".into()),
+        events: tokio::sync::broadcast::channel(128).0,
+        minimal_mode: false,
+        instance_id: "test-instance".into(),
+        port: 0,
+    });
+    (*root).clone()
+}

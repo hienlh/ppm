@@ -141,9 +141,10 @@ pub trait Forward: Send + Sync {
 
 /// What the chats said to an answer sent to one of their requests.
 pub trait Chats: Send + Sync {
-    /// `None` when chats are not available in this process; otherwise the outcome (`answered`, or anything else when
-    /// nothing waits on that request any more).
-    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String>;
+    /// `None` when chats are not available in this process; `Some("answered")` once the provider
+    /// actually received the decision, `Some("failed")` on delivery failure (card stays open),
+    /// or `Some("stale")` when nothing waits on that request any more.
+    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> BoxFut<Option<String>>;
 }
 
 fn is_object_str(v: &Value, key: &str) -> bool {
@@ -347,7 +348,7 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
         }
         json!({"approved": true, "answersById": b["answersById"]})
     };
-    let Some(outcome) = chats.answer_approval(session_id, request_id, &answer, "assistant_card") else {
+    let Some(outcome) = chats.answer_approval(session_id, request_id, &answer, "assistant_card").await else {
         return Err(fail(503, "Chats are not available in this PPM process"));
     };
     let at = env.now();
@@ -359,7 +360,12 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
             moved => Err(conflict(moved)),
         };
     }
-    // Nothing waits on that request any more: the card says so, and nothing ran.
+    if outcome == "failed" {
+        // Provider write failed or the session was deleted/closed before the actor could write:
+        // keep the DB card open and emit no card-change event.
+        return Err(fail(502, "Could not deliver the answer to the chat; the card is still open."));
+    }
+    // Definitive stale: nothing waits on that request any more: the card says so, and nothing ran.
     let moved = cards.transition(id, "resolved", Some(json!({"by":"ppm","channel":"ppm","at":at,"note":"No longer waiting"}))).await;
     match moved {
         Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: true }),
@@ -737,13 +743,15 @@ mod tests {
     }
 
     impl Chats for Rig {
-        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String> {
+        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> BoxFut<Option<String>> {
             let mut chats = self.chats.lock().unwrap();
-            if !chats.available {
-                return None;
-            }
-            chats.calls.push(json!({"chat":"answerApproval","sessionId":session_id,"requestId":request_id,"answer":answer,"by":by}));
-            Some(chats.outcomes.pop_front().unwrap_or_else(|| "answered".into()))
+            let result = if !chats.available {
+                None
+            } else {
+                chats.calls.push(json!({"chat":"answerApproval","sessionId":session_id,"requestId":request_id,"answer":answer,"by":by}));
+                Some(chats.outcomes.pop_front().unwrap_or_else(|| "answered".into()))
+            };
+            Box::pin(async move { result })
         }
     }
 

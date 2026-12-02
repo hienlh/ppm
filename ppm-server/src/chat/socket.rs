@@ -188,6 +188,11 @@ impl Chats {
         };
         let Some(handle) = handle else { return };
         handle.deleted.send_replace(true);
+        // Fail every in-flight approval ack immediately so HTTP/Telegram waiters never mistake a
+        // dropped queued decision for answered or hang waiting on a dying actor.
+        for (_, tx) in handle.acks.lock().unwrap().drain() {
+            let _ = tx.send(ApprovalAck::Failed);
+        }
         {
             let mut state = handle.state.lock().unwrap();
             handle.cards.lock().unwrap().clear_all(&mut state, &handle.events, "cancelled", true);
@@ -260,7 +265,16 @@ impl Chats {
         None
     }
     /// Answers a pending provider approval or question in any live chat (called by Telegram and Assistant cards).
-    pub(crate) fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &str) -> Option<String> {
+    /// Awaits actor acknowledgement so HTTP/Telegram only report `"answered"` once the actor actually wrote
+    /// the decision to the provider; returns `"failed"` on write/delivery failure or session deletion while
+    /// queued, and `"stale"` only when the request is definitively no longer waiting.
+    pub(crate) async fn answer_approval(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answer: &Value,
+        by: &str,
+    ) -> Option<String> {
         let handle = {
             let map = self.0.lock().unwrap();
             if let Some(h) = map.get(&format!("__assistant__/{session_id}")) {
@@ -285,11 +299,16 @@ impl Chats {
         if !claimed {
             return Some("stale".into());
         }
+        static NEXT_ACK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ack_id = NEXT_ACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        handle.acks.lock().unwrap().insert(ack_id, ack_tx);
         let mut cmd = json!({
             "type": "approval_response",
             "requestId": request_id,
             "approved": answer["approved"] == true,
             "_answerBy": by,
+            "_ackId": ack_id,
         });
         if let Some(a) = answer.get("answers").filter(|v| !v.is_null()) {
             cmd["answers"] = a.clone();
@@ -297,11 +316,28 @@ impl Chats {
         if let Some(a) = answer.get("answersById").filter(|v| !v.is_null()) {
             cmd["answersById"] = a.clone();
         }
-        if handle.commands.try_send(cmd).is_ok() {
-            Some("answered".into())
-        } else {
+        let mut del_rx = handle.deleted.subscribe();
+        let sent = tokio::select! {
+            biased;
+            _ = del_rx.wait_for(|&d| d) => false,
+            res = tokio::time::timeout(std::time::Duration::from_millis(500), handle.commands.send(cmd)) => {
+                matches!(res, Ok(Ok(()))) && !*handle.deleted.borrow()
+            }
+        };
+        if !sent {
+            handle.acks.lock().unwrap().remove(&ack_id);
             handle.cards.lock().unwrap().unclaim(request_id);
-            Some("stale".into())
+            return Some("failed".into());
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), ack_rx).await {
+            Ok(Ok(ApprovalAck::Answered)) => Some("answered".into()),
+            Ok(Ok(ApprovalAck::Stale)) => Some("stale".into()),
+            Ok(Ok(ApprovalAck::Failed)) => Some("failed".into()),
+            Ok(Err(_)) | Err(_) => {
+                handle.acks.lock().unwrap().remove(&ack_id);
+                handle.cards.lock().unwrap().unclaim(request_id);
+                Some("failed".into())
+            }
         }
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
@@ -501,30 +537,65 @@ struct WakeRequest {
     message: Value,
     accepted: tokio::sync::oneshot::Sender<bool>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalAck {
+    Answered,
+    Stale,
+    Failed,
+}
+
+type AckMap = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<ApprovalAck>>>>;
+
+fn take_ack_from(acks: &AckMap, cmd: &Value) -> Option<tokio::sync::oneshot::Sender<ApprovalAck>> {
+    let id = cmd["_ackId"].as_u64()?;
+    acks.lock().unwrap().remove(&id)
+}
+
+fn send_ack(ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>, result: ApprovalAck) {
+    if let Some(tx) = ack {
+        let _ = tx.send(result);
+    }
+}
+
 struct CommandInbox {
     commands: mpsc::Receiver<Value>,
     wakes: mpsc::Receiver<WakeRequest>,
     deleted: tokio::sync::watch::Receiver<bool>,
+    acks: AckMap,
     deleted_open: bool,
     delete_cancel_sent: bool,
+}
+impl Drop for CommandInbox {
+    fn drop(&mut self) {
+        self.fail_all_acks();
+    }
 }
 impl CommandInbox {
     fn new(
         commands: mpsc::Receiver<Value>,
         wakes: mpsc::Receiver<WakeRequest>,
         deleted: tokio::sync::watch::Receiver<bool>,
+        acks: AckMap,
     ) -> Self {
-        Self { commands, wakes, deleted, deleted_open: true, delete_cancel_sent: false }
+        Self { commands, wakes, deleted, acks, deleted_open: true, delete_cancel_sent: false }
     }
     fn is_deleted(&self) -> bool {
         *self.deleted.borrow()
+    }
+    fn fail_all_acks(&self) {
+        for (_, tx) in self.acks.lock().unwrap().drain() {
+            let _ = tx.send(ApprovalAck::Failed);
+        }
     }
     async fn recv(&mut self, idle: bool) -> Option<Value> {
         loop {
             if self.is_deleted() {
                 // Drain/invalidate every stale command and wake queued before deletion (e.g. an
                 // `approval_response` sitting in a saturated mailbox) so none reaches the provider.
-                while self.commands.try_recv().is_ok() {}
+                while let Ok(dropped) = self.commands.try_recv() {
+                    send_ack(take_ack_from(&self.acks, &dropped), ApprovalAck::Failed);
+                }
+                self.fail_all_acks();
                 while let Ok(wake) = self.wakes.try_recv() {
                     let _ = wake.accepted.send(false);
                 }
@@ -548,6 +619,7 @@ impl CommandInbox {
                 command = self.commands.recv() => {
                     let mut command = command?;
                     if self.is_deleted() {
+                        send_ack(take_ack_from(&self.acks, &command), ApprovalAck::Failed);
                         continue;
                     }
                     if let Some(object) = command.as_object_mut() {
@@ -575,7 +647,7 @@ async fn a_wake_yields_to_user_commands_and_is_refused_during_their_turn() {
     let (commands, commands_rx) = mpsc::channel(2);
     let (wakes, wakes_rx) = mpsc::channel(1);
     let (_deleted_tx, deleted_rx) = tokio::sync::watch::channel(false);
-    let mut inbox = CommandInbox::new(commands_rx, wakes_rx, deleted_rx);
+    let mut inbox = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, Default::default());
     let (accepted, result) = tokio::sync::oneshot::channel();
     wakes.send(WakeRequest { message: json!({"type":"message"}), accepted }).await.unwrap();
     commands.send(json!({"type":"message","_watchTurn":true,"_wakeContext":"forged"})).await.unwrap();
@@ -791,6 +863,7 @@ pub(super) struct Handle {
     commands: mpsc::Sender<Value>,
     wakes: mpsc::Sender<WakeRequest>,
     deleted: tokio::sync::watch::Sender<bool>,
+    acks: AckMap,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
 }
@@ -984,9 +1057,9 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     .await?;
     let (path,title,started,stop,id,provider,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
-        let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let(deleted,deleted_rx)=tokio::sync::watch::channel(false);let rx=CommandInbox::new(commands_rx,wakes_rx,deleted_rx);let(events,_)=broadcast::channel(512);
-        let h=Handle{provider,wakes,deleted,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,provider,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
+        let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let(deleted,deleted_rx)=tokio::sync::watch::channel(false);let acks:AckMap=Default::default();let rx=CommandInbox::new(commands_rx,wakes_rx,deleted_rx,acks.clone());let(events,_)=broadcast::channel(512);
+        let h=Handle{provider,wakes,deleted,acks:acks.clone(),cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        tokio::spawn(run(s.clone(),project_name,started,provider,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone(),acks)); h
     }).clone();
     Ok(handle)
 }
@@ -1264,6 +1337,7 @@ struct Turn {
     cancel_origin:Option<String>,
     last_error:Option<String>,
     cards:Arc<Mutex<Cards>>,
+    acks: AckMap,
     preview:Arc<Mutex<Preview>>,
     project:String,
     server: Server,
@@ -1351,6 +1425,9 @@ impl Turn {
                 project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
         }
+    }
+    fn take_ack(&self, cmd: &Value) -> Option<tokio::sync::oneshot::Sender<ApprovalAck>> {
+        take_ack_from(&self.acks, cmd)
     }
     fn session_ids(&self) -> Vec<String> {
         let mut ids = vec![self.id.clone()];
@@ -1845,39 +1922,59 @@ impl Turn {
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
                     Some("approval_response")=>{
+                        let ack = self.take_ack(&v);
                         if rx.is_deleted() {
                             pending.clear();
+                            send_ack(ack, ApprovalAck::Failed);
                             continue;
                         }
                         if let Some(id)=v["requestId"].as_str(){
-                        let by = v["_answerBy"].as_str().map(str::to_owned)
-                            .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
-                            .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
-                        if self.answer_held_card(id,v["approved"]==true,by.clone()).await{continue;}
-                        if let Some((hook,tool_name,mut input))=pending.remove(id){
-                            let approved = v["approved"] == true;
-                            let answers = v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned();
-                            let answer = if hook {
-                                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if approved{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})
-                            } else if tool_name == "AskUserQuestion" {
-                                if approved && answers.is_some() {
-                                    if let (Some(obj), Some(ans)) = (input.as_object_mut(), answers.as_ref()) {
-                                        obj.insert("answers".into(), ans.clone());
+                            let by = v["_answerBy"].as_str().map(str::to_owned)
+                                .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
+                                .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                            if self.answer_held_card(id,v["approved"]==true,by.clone()).await{
+                                send_ack(ack, ApprovalAck::Answered);
+                                continue;
+                            }
+                            if let Some((hook,tool_name,mut input))=pending.remove(id){
+                                let approved = v["approved"] == true;
+                                let answers = v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned();
+                                let answer = if hook {
+                                    json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if approved{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})
+                                } else if tool_name == "AskUserQuestion" {
+                                    if approved && answers.is_some() {
+                                        if let (Some(obj), Some(ans)) = (input.as_object_mut(), answers.as_ref()) {
+                                            obj.insert("answers".into(), ans.clone());
+                                        }
+                                        json!({"behavior":"allow","updatedInput":input})
+                                    } else {
+                                        json!({"behavior":"deny","message":"User skipped the question"})
                                     }
+                                } else if approved {
                                     json!({"behavior":"allow","updatedInput":input})
                                 } else {
-                                    json!({"behavior":"deny","message":"User skipped the question"})
+                                    json!({"behavior":"deny","message":"Denied by user"})
+                                };
+                                match conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await {
+                                    Ok(()) => {
+                                        self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
+                                        self.resolve_and_finish_provider_card(id,Some(ResolvedCard::answered(approved,by,answers))).await;
+                                        send_ack(ack, ApprovalAck::Answered);
+                                    }
+                                    Err(e) => {
+                                        pending.insert(id.to_owned(), (hook, tool_name, input));
+                                        self.cards.lock().unwrap().unclaim(id);
+                                        send_ack(ack, ApprovalAck::Failed);
+                                        return Err(e);
+                                    }
                                 }
-                            } else if approved {
-                                json!({"behavior":"allow","updatedInput":input})
                             } else {
-                                json!({"behavior":"deny","message":"Denied by user"})
-                            };
-                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
-                            self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
-                            self.resolve_and_finish_provider_card(id,Some(ResolvedCard::answered(approved,by,answers))).await;
+                                send_ack(ack, ApprovalAck::Stale);
+                            }
+                        } else {
+                            send_ack(ack, ApprovalAck::Stale);
                         }
-                    }}
+                    }
                     Some("message"|"queue_send_now")=>{
                         use crate::assistant::full_mode::{MessagePriority, TurnOrigin};
                         let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
@@ -2187,6 +2284,7 @@ async fn run(
     state: Arc<Mutex<Value>>,
     preview:Arc<Mutex<Preview>>,
     cards:Arc<Mutex<Cards>>,
+    acks: AckMap,
 ) {
     let (trace_home,trace_session,names_home,names_db,trace_scrubber)=((*server.home).clone(),id.clone(),server.home.clone(),server.db_id,server.vault.scrubber.clone());
     let mut turn = Turn {
@@ -2195,6 +2293,7 @@ async fn run(
         cancel_origin:None,
         last_error:None,
         cards,
+        acks,
         preview,
         id,
         cwd,
@@ -2237,9 +2336,20 @@ async fn run(
         if msg["_providerContinue"] == true { accepted = true; }
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
         if msg["type"]=="approval_response" {
+            let ack = turn.take_ack(&msg);
+            if rx.is_deleted() {
+                send_ack(ack, ApprovalAck::Failed);
+                continue;
+            }
             if let Some(id)=msg["requestId"].as_str(){
                 let by = msg["_answerBy"].as_str().map(str::to_owned).or_else(|| (msg["_fromUserSocket"] == true).then(|| "ws".into()));
-                turn.answer_held_card(id,msg["approved"]==true,by).await;
+                if turn.answer_held_card(id,msg["approved"]==true,by).await {
+                    send_ack(ack, ApprovalAck::Answered);
+                } else {
+                    send_ack(ack, ApprovalAck::Stale);
+                }
+            } else {
+                send_ack(ack, ApprovalAck::Stale);
             }
             continue;
         }
@@ -2677,17 +2787,34 @@ impl Turn {
                             let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
                             steer_calls.insert(call,(next,false));
                         }}
-                    Some("approval_response")=>if rx.is_deleted(){
-                        pending.clear();
-                    }else if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
-                        let approved=cmd["approved"]==true;
-                        let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
-                        rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
-                        self.trace.lock().unwrap().approval(cmd["requestId"].as_str().unwrap_or(""),approved,cmd.get("data"));
-                        let by = cmd["_answerBy"].as_str().map(str::to_owned)
-                            .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
-                            .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
-                        self.resolve_and_finish_provider_card(cmd["requestId"].as_str().unwrap(),Some(ResolvedCard::answered(approved,by,None))).await;
+                    Some("approval_response")=>{
+                        let ack = self.take_ack(&cmd);
+                        if rx.is_deleted(){
+                            pending.clear();
+                            send_ack(ack, ApprovalAck::Failed);
+                        }else if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
+                            let req_id = cmd["requestId"].as_str().unwrap();
+                            let approved=cmd["approved"]==true;
+                            let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
+                            match rpc.send(&json!({"id":key,"result":{"decision":decision}})).await {
+                                Ok(()) => {
+                                    self.trace.lock().unwrap().approval(req_id,approved,cmd.get("data"));
+                                    let by = cmd["_answerBy"].as_str().map(str::to_owned)
+                                        .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
+                                        .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                                    self.resolve_and_finish_provider_card(req_id,Some(ResolvedCard::answered(approved,by,None))).await;
+                                    send_ack(ack, ApprovalAck::Answered);
+                                }
+                                Err(e) => {
+                                    pending.insert(req_id.to_owned(), (key, method));
+                                    self.cards.lock().unwrap().unclaim(req_id);
+                                    send_ack(ack, ApprovalAck::Failed);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            send_ack(ack, ApprovalAck::Stale);
+                        }
                     },_=>{}
                 }},
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
@@ -3547,8 +3674,10 @@ impl Turn {
                     };
                     match v["type"].as_str() {
                         Some("approval_response") => {
+                            let ack = self.take_ack(&v);
                             if rx.is_deleted() {
                                 pending_perms.clear();
+                                send_ack(ack, ApprovalAck::Failed);
                                 continue;
                             }
                             if let Some(req_id) = v["requestId"].as_str() {
@@ -3567,12 +3696,18 @@ impl Turn {
                                             .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
                                             .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
                                         self.resolve_and_finish_provider_card(req_id, Some(ResolvedCard::answered(approved, by, None))).await;
+                                        send_ack(ack, ApprovalAck::Answered);
                                     }
-                                    Ok(false) => {}
+                                    Ok(false) => {
+                                        send_ack(ack, ApprovalAck::Stale);
+                                    }
                                     Err(_) => {
                                         keep_alive = false;
+                                        send_ack(ack, ApprovalAck::Failed);
                                     }
                                 }
+                            } else {
+                                send_ack(ack, ApprovalAck::Stale);
                             }
                         }
                         Some("cancel") => {
@@ -4000,7 +4135,7 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     let (wakes, _wakes_rx) = mpsc::channel(1);
     let preview:Arc<Mutex<Preview>>=Default::default();
     preview.lock().unwrap().canonical=Some("thread".into());
-    let handle=Handle{provider:Provider::Codex,wakes,deleted:tokio::sync::watch::channel(false).0,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+    let handle=Handle{provider:Provider::Codex,wakes,deleted:tokio::sync::watch::channel(false).0,acks:Default::default(),cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
         state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
     let chats=Chats::default();
     chats.0.lock().unwrap().insert("app/start".into(),handle);
@@ -4018,14 +4153,15 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
 }
 
 #[cfg(test)]
-#[test]
-fn answer_provider_approval_matches_canonical_id_and_answers_once() {
+#[tokio::test]
+async fn answer_provider_approval_matches_canonical_id_and_answers_once() {
     let (commands, mut commands_rx) = mpsc::channel(4);
     let (wakes, _wakes_rx) = mpsc::channel(1);
     let preview: Arc<Mutex<Preview>> = Default::default();
     preview.lock().unwrap().canonical = Some("canonical-thread".into());
     let events = broadcast::channel(8).0;
     let cards: Arc<Mutex<Cards>> = Default::default();
+    let acks: AckMap = Default::default();
     let state = Arc::new(Mutex::new(json!({"sessionId":"orig-id","phase":"waiting_approval","pendingApproval":null})));
     {
         let mut s = state.lock().unwrap();
@@ -4039,6 +4175,7 @@ fn answer_provider_approval_matches_canonical_id_and_answers_once() {
         provider: Provider::Codex,
         wakes,
         deleted: tokio::sync::watch::channel(false).0,
+        acks: acks.clone(),
         cards,
         tab_results: broadcast::channel(1).0,
         preview,
@@ -4054,16 +4191,22 @@ fn answer_provider_approval_matches_canonical_id_and_answers_once() {
     assert_eq!(found.unwrap()["tool"], "Bash");
     assert!(chats.find_pending_card("absent", "req-1").is_none());
 
+    let acks_actor = acks.clone();
+    let actor = tokio::spawn(async move {
+        let dispatched = commands_rx.recv().await.unwrap();
+        send_ack(take_ack_from(&acks_actor, &dispatched), ApprovalAck::Answered);
+        (dispatched, commands_rx)
+    });
     assert_eq!(
-        chats.answer_approval("canonical-thread", "req-1", &json!({"approved": true}), "assistant_card"),
+        chats.answer_approval("canonical-thread", "req-1", &json!({"approved": true}), "assistant_card").await,
         Some("answered".into())
     );
     // Second answer for the same pending provider request is refused atomically.
     assert_eq!(
-        chats.answer_approval("orig-id", "req-1", &json!({"approved": false}), "assistant_card"),
+        chats.answer_approval("orig-id", "req-1", &json!({"approved": false}), "assistant_card").await,
         Some("stale".into())
     );
-    let dispatched = commands_rx.try_recv().unwrap();
+    let (dispatched, mut commands_rx) = actor.await.unwrap();
     assert_eq!(dispatched["type"], "approval_response");
     assert_eq!(dispatched["requestId"], "req-1");
     assert_eq!(dispatched["approved"], true);
@@ -4072,15 +4215,16 @@ fn answer_provider_approval_matches_canonical_id_and_answers_once() {
 }
 
 #[cfg(test)]
-#[test]
-fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command() {
-    use std::sync::Barrier;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command() {
+    let barrier_arc = Arc::new(tokio::sync::Barrier::new(2));
     for trial in 0..32 {
         let (commands, mut commands_rx) = mpsc::channel(8);
         let (wakes, _wakes_rx) = mpsc::channel(1);
         let preview: Arc<Mutex<Preview>> = Default::default();
         let events = broadcast::channel(8).0;
         let cards: Arc<Mutex<Cards>> = Default::default();
+        let acks: AckMap = Default::default();
         let state = Arc::new(Mutex::new(json!({"sessionId":"race-sess","phase":"waiting_approval","pendingApproval":null})));
         cards.lock().unwrap().offer(
             &mut state.lock().unwrap(),
@@ -4091,6 +4235,7 @@ fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command() {
             provider: Provider::Codex,
             wakes,
             deleted: tokio::sync::watch::channel(false).0,
+            acks: acks.clone(),
             cards: cards.clone(),
             tab_results: broadcast::channel(1).0,
             preview,
@@ -4101,40 +4246,46 @@ fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command() {
         let chats = Arc::new(Chats::default());
         chats.0.lock().unwrap().insert("app/race-sess".into(), handle);
 
-        let barrier = Arc::new(Barrier::new(2));
-        let b_ws = barrier.clone();
+        let acks_actor = acks.clone();
+        let actor = tokio::spawn(async move {
+            let delivered = commands_rx.recv().await.expect("winner must enqueue exactly one decision");
+            send_ack(take_ack_from(&acks_actor, &delivered), ApprovalAck::Answered);
+            (delivered, commands_rx)
+        });
+
+        let b_ws = barrier_arc.clone();
         let ws_state = state.clone();
         let ws_cards = cards.clone();
         let ws_cmd = commands.clone();
         let ws_approved = trial % 2 == 0;
-        let ws_thread = std::thread::spawn(move || {
-            b_ws.wait();
+        let ws_task = tokio::spawn(async move {
+            b_ws.wait().await;
             let claimed = {
                 let st = ws_state.lock().unwrap();
                 ws_cards.lock().unwrap().claim_provider(&st, "req-race")
             };
             if claimed {
-                ws_cmd.try_send(json!({"type":"approval_response","requestId":"req-race","approved":ws_approved,"_fromUserSocket":true})).unwrap();
+                ws_cmd.send(json!({"type":"approval_response","requestId":"req-race","approved":ws_approved,"_fromUserSocket":true})).await.unwrap();
             }
             claimed
         });
 
-        let b_http = barrier.clone();
+        let b_http = barrier_arc.clone();
         let http_chats = chats.clone();
         let http_approved = !ws_approved;
-        let http_thread = std::thread::spawn(move || {
-            b_http.wait();
-            http_chats.answer_approval("race-sess", "req-race", &json!({"approved": http_approved}), "assistant_card")
+        let http_task = tokio::spawn(async move {
+            b_http.wait().await;
+            http_chats.answer_approval("race-sess", "req-race", &json!({"approved": http_approved}), "assistant_card").await
         });
 
-        let ws_won = ws_thread.join().unwrap();
-        let http_outcome = http_thread.join().unwrap();
+        let ws_won = ws_task.await.unwrap();
+        let http_outcome = http_task.await.unwrap();
         let http_won = http_outcome.as_deref() == Some("answered");
         assert_ne!(ws_won, http_won, "exactly one of WS or HTTP must claim req-race (trial {trial})");
         if !http_won {
             assert_eq!(http_outcome.as_deref(), Some("stale"));
         }
-        let delivered = commands_rx.try_recv().expect("winner must enqueue exactly one decision");
+        let (delivered, mut commands_rx) = actor.await.unwrap();
         assert!(commands_rx.try_recv().is_err(), "loser must never enqueue a second decision");
         assert_eq!(delivered["approved"], if http_won { http_approved } else { ws_approved });
     }
@@ -4310,6 +4461,7 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
     let (commands, commands_rx) = mpsc::channel(1);
     let (wakes, wakes_rx) = mpsc::channel(1);
     let (deleted, deleted_rx) = tokio::sync::watch::channel(false);
+    let acks: AckMap = Default::default();
     let events = broadcast::channel(8).0;
     let cards: Arc<Mutex<Cards>> = Default::default();
     let state = Arc::new(Mutex::new(json!({"sessionId":"sess-sat","phase":"waiting_approval","pendingApproval":null})));
@@ -4323,6 +4475,7 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
         provider: Provider::Codex,
         wakes,
         deleted,
+        acks: acks.clone(),
         cards: cards.clone(),
         tab_results: broadcast::channel(1).0,
         preview: Default::default(),
@@ -4333,21 +4486,12 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
     let chats = Arc::new(Chats::default());
     chats.0.lock().unwrap().insert("proj/sess-sat".into(), handle);
 
-    // Saturate the 1-slot mailbox with an `allow` decision BEFORE deletion happens.
-    assert_eq!(
-        chats.answer_approval("sess-sat", "req-sat", &json!({"approved": true}), "assistant_card"),
-        Some("answered".into())
-    );
-    assert!(
-        matches!(commands.try_send(json!({"type":"cancel"})), Err(mpsc::error::TrySendError::Full(_))),
-        "mailbox must be completely saturated before delete_session"
-    );
-
     // Spawn a live actor that is busy until released, then reads from CommandInbox like the real provider loops.
     let gate = Arc::new(tokio::sync::Notify::new());
     let actor_gate = gate.clone();
+    let actor_acks = acks.clone();
     let actor_task = tokio::spawn(async move {
-        let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx);
+        let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, actor_acks);
         actor_gate.notified().await;
         let mut received = Vec::new();
         // Active turn loop (`idle = false`)
@@ -4363,6 +4507,22 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
         received
     });
 
+    // Saturate the 1-slot mailbox with an `allow` decision awaiting actor ack BEFORE deletion happens.
+    let chats_ans = chats.clone();
+    let answer_task = tokio::spawn(async move {
+        chats_ans.answer_approval("sess-sat", "req-sat", &json!({"approved": true}), "assistant_card").await
+    });
+    for _ in 0..50 {
+        if commands.capacity() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        matches!(commands.try_send(json!({"type":"cancel"})), Err(mpsc::error::TrySendError::Full(_))),
+        "mailbox must be completely saturated before delete_session"
+    );
+
     // Start deletion while the mailbox is 100% saturated and the actor has not drained it yet.
     let chats_del = chats.clone();
     let delete_task = tokio::spawn(async move {
@@ -4376,6 +4536,8 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
         .await
         .expect("delete_session must coordinate shutdown without stalling")
         .unwrap();
+    // The caller awaiting actor ack MUST see delivery failure (`"failed"`), NEVER `"answered"`.
+    assert_eq!(answer_task.await.unwrap(), Some("failed".into()));
     let received = actor_task.await.unwrap();
 
     // The pre-queued `allow` decision must NEVER reach the actor/provider; only delete-cancel does.
@@ -4387,15 +4549,343 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
     assert!(commands.is_closed(), "actor must exit and drop its command receiver");
     assert!(chats.find_pending_card("sess-sat", "req-sat").is_none());
     assert_eq!(
-        chats.answer_approval("sess-sat", "req-sat", &json!({"approved": true}), "assistant_card"),
+        chats.answer_approval("sess-sat", "req-sat", &json!({"approved": true}), "assistant_card").await,
         Some("stale".into())
     );
     assert!(state.lock().unwrap()["pendingApproval"].is_null());
 }
 
 #[cfg(test)]
-#[test]
-fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids() {
+#[tokio::test]
+async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale_and_success() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use axum::Router;
+    use std::process::Stdio;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let app = crate::assistant::cards::routes().with_state(server.clone());
+
+    let insert_card = |id: &str, session_id: &str, request_id: &str| {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+             VALUES(?1, 'approval', '/proj', ?2, 'Run command', 'Body', 'open', ?3, 100, 100)",
+            rusqlite::params![
+                id,
+                session_id,
+                json!({
+                    "projectName": "proj",
+                    "requestId": request_id,
+                    "deciding": { "kind": "command", "title": "Bash", "facts": [], "text": "printf ok", "complete": true }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+    };
+    let read_card = |id: &str| {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        crate::assistant::card_store::read(&db, id).unwrap().unwrap()
+    };
+    async fn post_answer(router: Router, card_id: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/assistant/cards/{card_id}/answer"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+    let drain_events = |rx: &mut broadcast::Receiver<String>| -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(s) = rx.try_recv() {
+            if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                out.push(v);
+            }
+        }
+        out
+    };
+    let options = vec![
+        json!({"optionId":"allow-once","kind":"allow_once"}),
+        json!({"optionId":"reject-once","kind":"reject_once"}),
+    ];
+
+    // 1. Real HTTP + broken-pipe ACP write: HTTP returns 502 (not 200 answered or 200 stale),
+    //    DB card remains open with null answer, and zero server/chat events are emitted.
+    {
+        let cid = "00000000-0000-4000-8000-000000009001";
+        insert_card(cid, "sess-http-acp", "req-http-acp");
+        let (commands, commands_rx) = mpsc::channel(4);
+        let (wakes, wakes_rx) = mpsc::channel(1);
+        let (deleted, deleted_rx) = tokio::sync::watch::channel(false);
+        let acks: AckMap = Default::default();
+        let chat_events = broadcast::channel(8).0;
+        let mut chat_events_rx = chat_events.subscribe();
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":"sess-http-acp","phase":"waiting_approval","pendingApproval":null})));
+        cards.lock().unwrap().offer(
+            &mut state.lock().unwrap(),
+            &chat_events,
+            json!({"type":"approval_request","requestId":"req-http-acp","tool":"Bash","input":{"command":"printf ok"}}),
+        );
+        let _ = chat_events_rx.try_recv();
+
+        server.chats.0.lock().unwrap().insert(
+            "proj/sess-http-acp".into(),
+            Handle {
+                provider: Provider::Antigravity,
+                wakes,
+                deleted,
+                acks: acks.clone(),
+                cards: cards.clone(),
+                tab_results: broadcast::channel(1).0,
+                preview: Default::default(),
+                commands,
+                events: chat_events,
+                state: state.clone(),
+            },
+        );
+
+        let mut exited_child = tokio::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let broken_stdin = exited_child.stdin.take().unwrap();
+        let _ = exited_child.wait().await;
+        let broken_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(Some(broken_stdin), false);
+
+        let cards_actor = cards.clone();
+        let acks_actor = acks.clone();
+        let opts_actor = options.clone();
+        let actor = tokio::spawn(async move {
+            let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, acks_actor.clone());
+            let mut pending_perms = HashMap::new();
+            pending_perms.insert("req-http-acp".to_owned(), (json!(11), opts_actor));
+            let cmd = rx.recv(false).await.unwrap();
+            let ack = take_ack_from(&acks_actor, &cmd);
+            let res = dispatch_acp_permission_response(&broken_rpc, &cards_actor, &mut pending_perms, "req-http-acp", true).await;
+            assert!(res.is_err());
+            send_ack(ack, ApprovalAck::Failed);
+            pending_perms
+        });
+
+        let mut srv_events = server.events.subscribe();
+        let (status, body) = post_answer(app.clone(), cid, json!({"decision":"allow"})).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "failed ACP write must return 502: {body}");
+        assert_eq!(body["ok"], false);
+        let persisted = read_card(cid);
+        assert_eq!(persisted["status"], "open", "failed ACP write must keep DB card open");
+        assert!(persisted["answer"].is_null());
+        assert!(drain_events(&mut srv_events).is_empty(), "failed ACP write must emit zero server card events");
+        assert!(chat_events_rx.try_recv().is_err(), "failed ACP write must emit zero approval_resolved events");
+        let pending_perms = actor.await.unwrap();
+        assert!(pending_perms.contains_key("req-http-acp"));
+        assert!(cards.lock().unwrap().claim_provider(&state.lock().unwrap(), "req-http-acp"), "claim must be released for retry");
+    }
+
+    // 2. Real HTTP + queued allow in saturated mailbox, then session deleted before actor writes:
+    //    HTTP returns 502 (never 200 answered), DB card stays open, zero server card events emitted,
+    //    and the actor never receives the queued `allow` decision.
+    {
+        let cid = "00000000-0000-4000-8000-000000009002";
+        insert_card(cid, "sess-http-del", "req-http-del");
+        let (commands, commands_rx) = mpsc::channel(1);
+        let (wakes, wakes_rx) = mpsc::channel(1);
+        let (deleted, deleted_rx) = tokio::sync::watch::channel(false);
+        let acks: AckMap = Default::default();
+        let chat_events = broadcast::channel(8).0;
+        let mut chat_events_rx = chat_events.subscribe();
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":"sess-http-del","phase":"waiting_approval","pendingApproval":null})));
+        cards.lock().unwrap().offer(
+            &mut state.lock().unwrap(),
+            &chat_events,
+            json!({"type":"approval_request","requestId":"req-http-del","tool":"Bash","input":{"command":"printf ok"}}),
+        );
+        let _ = chat_events_rx.try_recv();
+
+        server.chats.0.lock().unwrap().insert(
+            "proj/sess-http-del".into(),
+            Handle {
+                provider: Provider::Codex,
+                wakes,
+                deleted,
+                acks: acks.clone(),
+                cards: cards.clone(),
+                tab_results: broadcast::channel(1).0,
+                preview: Default::default(),
+                commands: commands.clone(),
+                events: chat_events,
+                state: state.clone(),
+            },
+        );
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let actor_gate = gate.clone();
+        let actor_acks = acks.clone();
+        let actor = tokio::spawn(async move {
+            let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, actor_acks);
+            actor_gate.notified().await;
+            let mut seen = Vec::new();
+            while let Some(cmd) = rx.recv(false).await {
+                let kind = cmd["type"].as_str().unwrap_or("").to_owned();
+                seen.push(cmd);
+                if kind == "cancel" {
+                    break;
+                }
+            }
+            assert!(rx.recv(true).await.is_none());
+            seen
+        });
+
+        let mut srv_events = server.events.subscribe();
+        let app_req = app.clone();
+        let http_task = tokio::spawn(async move { post_answer(app_req, cid, json!({"decision":"allow"})).await });
+        for _ in 0..200 {
+            if commands.capacity() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(commands.capacity(), 0, "HTTP allow must be queued in the saturated mailbox");
+
+        let srv_del = server.clone();
+        let del_task = tokio::spawn(async move { srv_del.chats.delete_session("proj", "sess-http-del").await });
+        tokio::task::yield_now().await;
+        gate.notify_one();
+
+        del_task.await.unwrap();
+        let (status, body) = http_task.await.unwrap();
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "deleted-while-queued HTTP answer must return 502: {body}");
+        assert_eq!(body["ok"], false);
+        let persisted = read_card(cid);
+        assert_eq!(persisted["status"], "open", "deleted-while-queued HTTP answer must not mark card answered");
+        assert!(persisted["answer"].is_null());
+        assert!(drain_events(&mut srv_events).is_empty(), "failed HTTP delivery must emit zero server card events");
+        let seen = actor.await.unwrap();
+        assert!(!seen.iter().any(|c| c["type"] == "approval_response"), "queued allow must never reach actor: {seen:?}");
+        assert_eq!(seen, vec![json!({"type": "cancel", "_cancelBy": "delete"})]);
+        // Any chat WS event from deletion must never carry approved=true.
+        while let Ok(ev) = chat_events_rx.try_recv() {
+            assert_ne!(ev["approved"], true, "deleted session must never announce approved=true: {ev}");
+        }
+    }
+
+    // 3. Real HTTP definitive stale: no live chat waiting -> 200 stale:true, DB card closed as resolved,
+    //    and server emits assistant:card (status: resolved) + assistant:waiting_changed.
+    {
+        let cid = "00000000-0000-4000-8000-000000009003";
+        insert_card(cid, "sess-missing", "req-missing");
+        let mut srv_events = server.events.subscribe();
+        let (status, body) = post_answer(app.clone(), cid, json!({"decision":"allow"})).await;
+        assert_eq!(status, StatusCode::OK, "definitive stale must return 200 stale:true: {body}");
+        assert_eq!(body["data"]["stale"], true);
+        assert_eq!(body["data"]["card"]["status"], "resolved");
+        assert_eq!(body["data"]["card"]["answer"]["note"], "No longer waiting");
+        let persisted = read_card(cid);
+        assert_eq!(persisted["status"], "resolved");
+        let evs = drain_events(&mut srv_events);
+        assert!(evs.iter().any(|e| e["type"] == "assistant:card" && e["card"]["id"] == cid && e["card"]["status"] == "resolved"));
+    }
+
+    // 4. Real HTTP + live ACP write success: HTTP returns 200 answered ONLY AFTER child receives JSON-RPC line,
+    //    DB card becomes answered, and server emits assistant:card (status: answered).
+    {
+        let cid = "00000000-0000-4000-8000-000000009004";
+        insert_card(cid, "sess-http-ok", "req-http-ok");
+        let (commands, commands_rx) = mpsc::channel(4);
+        let (wakes, wakes_rx) = mpsc::channel(1);
+        let (deleted, deleted_rx) = tokio::sync::watch::channel(false);
+        let acks: AckMap = Default::default();
+        let chat_events = broadcast::channel(8).0;
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":"sess-http-ok","phase":"waiting_approval","pendingApproval":null})));
+        cards.lock().unwrap().offer(
+            &mut state.lock().unwrap(),
+            &chat_events,
+            json!({"type":"approval_request","requestId":"req-http-ok","tool":"Bash","input":{"command":"printf ok"}}),
+        );
+        server.chats.0.lock().unwrap().insert(
+            "proj/sess-http-ok".into(),
+            Handle {
+                provider: Provider::Antigravity,
+                wakes,
+                deleted,
+                acks: acks.clone(),
+                cards: cards.clone(),
+                tab_results: broadcast::channel(1).0,
+                preview: Default::default(),
+                commands,
+                events: chat_events.clone(),
+                state: state.clone(),
+            },
+        );
+
+        let mut live_child = tokio::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let live_stdin = live_child.stdin.take().unwrap();
+        let live_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(Some(live_stdin), false);
+
+        let cards_actor = cards.clone();
+        let state_actor = state.clone();
+        let acks_actor = acks.clone();
+        let opts_actor = options.clone();
+        let actor = tokio::spawn(async move {
+            let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, acks_actor.clone());
+            let mut pending_perms = HashMap::new();
+            pending_perms.insert("req-http-ok".to_owned(), (json!(19), opts_actor));
+            let cmd = rx.recv(false).await.unwrap();
+            let ack = take_ack_from(&acks_actor, &cmd);
+            let ok = dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-http-ok", true)
+                .await
+                .unwrap();
+            assert!(ok);
+            cards_actor.lock().unwrap().finish(
+                &mut state_actor.lock().unwrap(),
+                &chat_events,
+                "req-http-ok",
+                Some(ResolvedCard::answered(true, Some("assistant_card".into()), None)),
+            );
+            send_ack(ack, ApprovalAck::Answered);
+            live_rpc.close_stdin().await;
+            live_child.wait_with_output().await.unwrap()
+        });
+
+        let mut srv_events = server.events.subscribe();
+        let (status, body) = post_answer(app.clone(), cid, json!({"decision":"allow"})).await;
+        assert_eq!(status, StatusCode::OK, "live ACP write must return 200 answered: {body}");
+        assert!(body["data"].get("stale").is_none());
+        assert_eq!(body["data"]["card"]["status"], "answered");
+        assert_eq!(body["data"]["card"]["answer"]["approved"], true);
+        let persisted = read_card(cid);
+        assert_eq!(persisted["status"], "answered");
+        assert_eq!(persisted["answer"]["approved"], true);
+        let evs = drain_events(&mut srv_events);
+        assert!(evs.iter().any(|e| e["type"] == "assistant:card" && e["card"]["id"] == cid && e["card"]["status"] == "answered"));
+        let output = actor.await.unwrap();
+        let written: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(written["id"], json!(19));
+        assert_eq!(written["result"]["outcome"]["optionId"], "allow-once");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids() {
     use crate::assistant::full_mode::TurnOrigin;
     let (commands, mut commands_rx) = mpsc::channel(8);
     let (wakes, _wakes_rx) = mpsc::channel(1);
@@ -4406,6 +4896,7 @@ fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids(
         p.origin = Some(TurnOrigin::Telegram);
     }
     let cards: Arc<Mutex<Cards>> = Default::default();
+    let acks: AckMap = Default::default();
     let events = broadcast::channel(8).0;
     let state = Arc::new(Mutex::new(json!({"sessionId":"orig-1","phase":"thinking","pendingApproval":null})));
     cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1","tool":"Bash"}));
@@ -4414,6 +4905,7 @@ fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids(
         provider: Provider::Codex,
         wakes,
         deleted: tokio::sync::watch::channel(false).0,
+        acks: acks.clone(),
         cards,
         tab_results: broadcast::channel(1).0,
         preview,
@@ -4430,9 +4922,15 @@ fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids(
     assert_eq!(chats.any_turn_origin("missing"), None);
 
     // answer_approval accepts visible and queued cards via migrated id and rejects stale requests.
-    assert_eq!(chats.answer_approval("thread-99", "stale-req", &json!({"approved":true}), "telegram"), Some("stale".into()));
-    assert_eq!(chats.answer_approval("thread-99", "req-2", &json!({"approved":false}), "telegram"), Some("answered".into()));
-    let cmd = commands_rx.try_recv().unwrap();
+    assert_eq!(chats.answer_approval("thread-99", "stale-req", &json!({"approved":true}), "telegram").await, Some("stale".into()));
+    let acks_actor = acks.clone();
+    let actor = tokio::spawn(async move {
+        let cmd = commands_rx.recv().await.unwrap();
+        send_ack(take_ack_from(&acks_actor, &cmd), ApprovalAck::Answered);
+        (cmd, commands_rx)
+    });
+    assert_eq!(chats.answer_approval("thread-99", "req-2", &json!({"approved":false}), "telegram").await, Some("answered".into()));
+    let (cmd, mut commands_rx) = actor.await.unwrap();
     assert_eq!(cmd["type"], "approval_response");
     assert_eq!(cmd["requestId"], "req-2");
     assert_eq!(cmd["approved"], false);
