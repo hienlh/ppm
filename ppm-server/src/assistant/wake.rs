@@ -266,14 +266,23 @@ impl WakeQueue {
     pub async fn pump(&self, session_id: &str) {
         let d = &self.0.deps;
         let id = (d.canon)(session_id);
-        let (batch, now) = {
-            let mut st = self.0.st.lock().unwrap();
+        let sources = {
+            let st = self.0.st.lock().unwrap();
             if !st.running || st.turns.contains_key(&id) {
                 return;
             }
-            let mut batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)> =
-                st.sources.iter().map(|s| (s.clone(), s.pending(&id))).filter(|(_, i)| !i.is_empty()).collect();
-            if batch.is_empty() {
+            st.sources.clone()
+        };
+        // Sources are asked with the queue's lock released, as `tick` does: they answer from the chats' locks, and a chat
+        // ending a turn asks `reporting` while it holds its own state, so asking them under this lock closed a cycle.
+        let mut batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)> =
+            sources.iter().map(|s| (s.clone(), s.pending(&id))).filter(|(_, i)| !i.is_empty()).collect();
+        if batch.is_empty() {
+            return;
+        }
+        let (batch, now) = {
+            let mut st = self.0.st.lock().unwrap();
+            if !st.running || st.turns.contains_key(&id) {
                 return;
             }
             let now = (d.now)();
@@ -615,6 +624,41 @@ pub mod tests {
         r.source.items.lock().unwrap().push(FakeSource::item("w2", true, false));
         r.queue.pump("a1").await;
         assert_eq!(r.control.sent.lock().unwrap()[0].2, 2, "the held news goes with the urgent one");
+    }
+
+    /// A chat ending its turn asks `reporting` while it holds its own state, and a source answers from the chats' locks,
+    /// so the queue must not hold its lock while it asks a source. This source asks `reporting` itself: under the old
+    /// `pump` that is the queue's lock taken twice on one thread.
+    #[tokio::test]
+    async fn sources_are_asked_with_the_queue_lock_released() {
+        struct Asks(std::sync::OnceLock<WakeQueue>);
+        impl WakeSource for Asks {
+            fn name(&self) -> &'static str {
+                "asks"
+            }
+            fn sessions(&self) -> Vec<String> {
+                vec![]
+            }
+            fn pending(&self, id: &str) -> Vec<WakeItem> {
+                let _ = self.0.get().unwrap().reporting(id);
+                vec![]
+            }
+            fn delivered(&self, _: &str, _: &[WakeItem], _: &str) {}
+            fn failed(&self, _: &str, _: &[WakeItem], _: &str) -> bool {
+                false
+            }
+            fn ended(&self, _: &str, _: &[WakeItem], _: &str) {}
+        }
+        let r = rig();
+        let asks = Arc::new(Asks(Default::default()));
+        let _ = asks.0.set(r.queue.clone());
+        r.queue.add_source(asks);
+        let (queue, (tx, rx)) = (r.queue.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(queue.pump("a1"));
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "pump asked a source while holding the queue's lock");
     }
 
     #[tokio::test]
