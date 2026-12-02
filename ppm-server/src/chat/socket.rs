@@ -623,6 +623,29 @@ impl Chats {
         }
         None
     }
+    #[cfg(test)]
+    pub(crate) fn set_test_origin(&self, project: &str, session_id: &str, origin: Option<crate::assistant::full_mode::TurnOrigin>) {
+        let (commands, _) = mpsc::channel(4);
+        let (wakes, _) = mpsc::channel(1);
+        let preview: Arc<Mutex<Preview>> = Default::default();
+        preview.lock().unwrap().origin = origin;
+        let handle = Handle {
+            server: std::sync::Weak::new(),
+            project: project.to_owned(),
+            project_path: PathBuf::from("/tmp/test-project"),
+            provider: Provider::Claude,
+            wakes,
+            cards: Default::default(),
+            tab_results: broadcast::channel(1).0,
+            preview,
+            commands,
+            events: broadcast::channel(4).0,
+            state: Arc::new(Mutex::new(json!({"sessionId": session_id, "phase": "thinking", "pendingApproval": null}))),
+            deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            delete_scope: self.begin_scope(),
+        };
+        self.0.lock().unwrap().insert(format!("{project}/{session_id}"), handle);
+    }
     /// Who opened the running turn of any live chat matching `id` (original or canonical).
     pub(crate) fn any_turn_origin(&self, id: &str) -> Option<crate::assistant::full_mode::TurnOrigin> {
         if let Some(origin) = self.turn_origin("__assistant__", id) {
@@ -2430,7 +2453,10 @@ impl Turn {
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let is_manager = crate::assistant::report_tools::is_reporting_manager(db, &id).unwrap_or(false);
-            let sessions_on = is_manager || crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound);
+            let sessions_on = is_manager
+                || crate::collab::any_enabled(&ai)
+                || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound)
+                || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, ext_bound);
             let assistant_cfg = if project == "__assistant__" {
                 crate::assistant::settings::current(db)?
             } else {
@@ -3574,8 +3600,10 @@ impl Turn {
                 thread,
                 design,
                 extension,
-                // The session tools also carry the vault's, as a Claude chat's do.
-                crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project=="__assistant__", extension),
+                // The session tools also carry the vault's and task-create's, as a Claude chat's do.
+                crate::collab::any_enabled(&ai)
+                    || crate::vault::tools::any_enabled(&ai, project=="__assistant__", extension)
+                    || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension),
                 crate::tab_tools::any_on(&ai),
                 assistant_cfg,
             ))

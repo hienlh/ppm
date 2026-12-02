@@ -167,15 +167,80 @@ fn snooze(values: &mut Values, current: &Value, closed: bool) -> R<()> {
     }
     Ok(())
 }
+pub(crate) struct WriteActor<'a> {
+    pub kind: &'a str,
+    pub session_id: Option<&'a str>,
+    pub label: &'a str,
+    pub via: &'a str,
+    pub unattended: bool,
+    pub reason: Option<&'a str>,
+}
+
+impl<'a> WriteActor<'a> {
+    pub fn ppm_user() -> Self {
+        Self {
+            kind: "user",
+            session_id: None,
+            label: "You",
+            via: "ppm",
+            unattended: false,
+            reason: None,
+        }
+    }
+
+    pub fn telegram_user(reason: Option<&'a str>) -> Self {
+        Self {
+            kind: "user",
+            session_id: None,
+            label: "You",
+            via: "telegram",
+            unattended: false,
+            reason,
+        }
+    }
+}
+
 fn rank(db: &Connection, key: &str, urgency: &str, importance: &str, id: &str) -> R<f64> {
     let top:f64=db.query_row("SELECT coalesce(max(rank),0) FROM tasks WHERE project_key=? AND urgency=? AND importance=? AND id<>? AND deleted_at IS NULL",params![key,urgency,importance,id],|r|r.get(0))?;
     Ok(top.floor() + 1.)
 }
-fn record(db: &Connection, id: &str, key: &str, kind: &str, changes: &[Value], now: i64) -> R<()> {
-    db.execute("INSERT INTO task_history(task_id,project_key,at,actor_kind,actor_label,via,kind,changes_json) VALUES(?,?,?,'user','You','ppm',?,?)",params![id,key,now,kind,json!(changes).to_string()])?;
-    Ok(())
+pub(super) fn record_with(
+    db: &Connection,
+    id: &str,
+    key: &str,
+    kind: &str,
+    changes: &[Value],
+    now: i64,
+    actor: &WriteActor<'_>,
+) -> R<i64> {
+    db.execute(
+        "INSERT INTO task_history(task_id,project_key,at,actor_kind,actor_session_id,actor_label,via,unattended,kind,changes_json,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            id,
+            key,
+            now,
+            actor.kind,
+            actor.session_id,
+            actor.label,
+            actor.via,
+            actor.unattended as i64,
+            kind,
+            json!(changes).to_string(),
+            actor.reason
+        ],
+    )?;
+    Ok(db.last_insert_rowid())
 }
-fn create_row(db: &Connection, key: &str, b: &Value, now: i64) -> R<String> {
+fn record(db: &Connection, id: &str, key: &str, kind: &str, changes: &[Value], now: i64) -> R<i64> {
+    record_with(db, id, key, kind, changes, now, &WriteActor::ppm_user())
+}
+pub(crate) fn create_row_with(
+    db: &Connection,
+    key: &str,
+    b: &Value,
+    now: i64,
+    actor: &WriteActor<'_>,
+) -> R<(String, i64)> {
     let mut values = super::input::normalize(db, key, b, &Value::Null, now)?;
     let title = get(&values, &Value::Null, "title")
         .as_str()
@@ -214,8 +279,8 @@ fn create_row(db: &Connection, key: &str, b: &Value, now: i64) -> R<String> {
         .filter(|(_, v)| !v.is_null())
         .map(|(k, v)| json!({"field":k,"before":null,"after":v}))
         .collect::<Vec<_>>();
-    record(db, &id, key, "created", &changes, now)?;
-    Ok(id)
+    let history_id = record_with(db, &id, key, "created", &changes, now, actor)?;
+    Ok((id, history_id))
 }
 
 pub(super) async fn create(State(s): State<Server>, bytes: Bytes) -> Reply {
@@ -241,18 +306,26 @@ pub(super) async fn create(State(s): State<Server>, bytes: Bytes) -> Reply {
         let project=tx.query_row("SELECT p.path,coalesce(t.enabled,0) FROM projects p LEFT JOIN task_projects t ON t.project_key=p.path WHERE p.name=?",[name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
         let Some((key,enabled))=project else{return Ok(config::fail(StatusCode::NOT_FOUND,"project_not_found",if name.is_empty(){"Name a project".into()}else{format!("No PPM project named {name}")}));};
         if !enabled{return Ok(config::fail(StatusCode::NOT_FOUND,"tasks_off",format!("Tasks are switched off for {name}")));}
-        let id=match create_row(&tx,&key,&b,jiff::Timestamp::now().as_millisecond()){
+        let (id, history_id)=match create_row_with(&tx,&key,&b,jiff::Timestamp::now().as_millisecond(),&WriteActor::ppm_user()){
             Err(e) if e.0==StatusCode::BAD_REQUEST=>return Ok(config::fail(e.0,"invalid",e.1)),rest=>rest?
         };
         let task=list::one(&tx,&chats,&id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        let manager:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[key],|r|r.get(0))?;
+        let manager:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[&key],|r|r.get(0))?;
         tx.commit()?;
         let _=events.send(json!({"type":"tasks:changed","project":name,"taskIds":[id]}).to_string());
+        super::store::emit_task_created(super::store::TaskCreatedEvent {
+            task_id: id,
+            history_id: Some(history_id),
+            actor_kind: "user".into(),
+            actor_session_id: None,
+            via: "ppm".into(),
+            unattended: false,
+        });
         Ok((StatusCode::OK,api::ok(json!({"task":task,"managerPrompt":manager}))))
     }).await
 }
 
-pub(super) fn apply_revision(
+pub(super) fn apply_revision_with(
     db: &Connection,
     key: &str,
     id: &str,
@@ -260,10 +333,11 @@ pub(super) fn apply_revision(
     current: &Value,
     now: i64,
     kind: Option<&str>,
-) -> R<bool> {
+    actor: &WriteActor<'_>,
+) -> R<Option<i64>> {
     let changes = apply(db, key, id, values, current, now)?;
     if changes.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let kind = if let Some(kind) = kind {
         kind
@@ -294,18 +368,31 @@ pub(super) fn apply_revision(
         "UPDATE tasks SET revision=revision+1,updated_at=? WHERE id=?",
         params![now, id],
     )?;
-    record(db, id, key, kind, &changes, now)?;
-    Ok(true)
+    let history_id = record_with(db, id, key, kind, &changes, now, actor)?;
+    Ok(Some(history_id))
 }
 
-fn patch_row(
+pub(super) fn apply_revision(
+    db: &Connection,
+    key: &str,
+    id: &str,
+    values: &Values,
+    current: &Value,
+    now: i64,
+    kind: Option<&str>,
+) -> R<bool> {
+    Ok(apply_revision_with(db, key, id, values, current, now, kind, &WriteActor::ppm_user())?.is_some())
+}
+
+pub(crate) fn patch_row_with(
     db: &Connection,
     chats: &crate::chat::socket::Chats,
     id: &str,
     b: &Value,
     current: &Value,
-) -> R<bool> {
-    let now = jiff::Timestamp::now().as_millisecond();
+    actor: &WriteActor<'_>,
+    now: i64,
+) -> R<Option<i64>> {
     let key = current["projectKey"].as_str().unwrap();
     let mut values = super::input::normalize(db, key, b, current, now)?;
     let urgency = get(&values, current, "urgency").as_str().unwrap();
@@ -321,10 +408,10 @@ fn patch_row(
         |r| r.get(0),
     )?;
     snooze(&mut values, current, closed)?;
-    let mut changed = apply_revision(db, key, id, &values, current, now, None)?;
+    let mut history_id = apply_revision_with(db, key, id, &values, current, now, None, actor)?;
     if let Some(d) = decision(&b["decision"])? {
         let current = list::one(db, chats, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        changed |= apply_revision(
+        if let Some(hid) = apply_revision_with(
             db,
             key,
             id,
@@ -332,9 +419,23 @@ fn patch_row(
             &current,
             now,
             Some("decision"),
-        )?;
+            actor,
+        )? {
+            history_id = Some(hid);
+        }
     }
-    Ok(changed)
+    Ok(history_id)
+}
+
+fn patch_row(
+    db: &Connection,
+    chats: &crate::chat::socket::Chats,
+    id: &str,
+    b: &Value,
+    current: &Value,
+) -> R<bool> {
+    let now = jiff::Timestamp::now().as_millisecond();
+    Ok(patch_row_with(db, chats, id, b, current, &WriteActor::ppm_user(), now)?.is_some())
 }
 
 pub(super) async fn patch(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -> Reply {

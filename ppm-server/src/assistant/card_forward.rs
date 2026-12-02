@@ -149,6 +149,7 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
             voice: how.voice.clone(),
             user_words,
             card_context,
+            task_refs: Vec::new(),
             supersede: how.supersede,
             client_message_id,
         })

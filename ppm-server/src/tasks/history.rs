@@ -109,38 +109,76 @@ pub(super) async fn read(
     .await
 }
 
+pub(crate) fn undo_in_tx(
+    tx: &Connection,
+    chats: &crate::chat::socket::Chats,
+    history: i64,
+    via: &str,
+    now: i64,
+) -> Result<Result<(Value, bool), (StatusCode, &'static str, String)>, api::Failure> {
+    let Some(raw) = tx
+        .query_row(&format!("{ENTRY} WHERE id=?"), [history], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(Err((StatusCode::NOT_FOUND, "not_found", "History entry not found".into())));
+    };
+    let h: Value = serde_json::from_str(&raw)?;
+    let id = h["taskId"].as_str().unwrap_or("");
+    let key = h["projectKey"].as_str().unwrap();
+    let task = list::related(tx, chats, Some(id), None, true)?.pop().unwrap_or(Value::Null);
+    if let Some(reason) = refusal(tx, &task, &h, now)? {
+        return Ok(Err((StatusCode::FORBIDDEN, "forbidden", reason)));
+    }
+    let mut patch = json!({});
+    let mut values = Vec::new();
+    if h["kind"] == "created" {
+        values.push(("deletedAt".into(), json!(now)));
+    } else {
+        for c in h["changes"].as_array().into_iter().flatten() {
+            let field = c["field"].as_str().unwrap_or("");
+            let value = c["before"].clone();
+            if matches!(field, "statusId" | "parentId" | "assigneeMemberId" | "waitingOnMemberId" | "workingSessionId")
+                && !value.is_null()
+            {
+                patch[field] = value.clone();
+            }
+            values.push((field.to_string(), value));
+        }
+    }
+    if let Err(e) = input::normalize(tx, key, &patch, &task, now) {
+        return if e.0 == StatusCode::BAD_REQUEST {
+            Ok(Err((StatusCode::FORBIDDEN, "forbidden", format!("Cannot undo: {}", e.1))))
+        } else {
+            Err(e)
+        };
+    }
+    let changes = write::apply(tx, key, id, &values, &task, now)?;
+    tx.execute("UPDATE tasks SET revision=revision+1,updated_at=? WHERE id=?", rusqlite::params![now, id])?;
+    tx.execute(
+        "INSERT INTO task_history(task_id,project_key,at,actor_kind,actor_label,via,kind,changes_json,undo_of)
+            VALUES(?,?,?,'user','You',?,'undo',?,?)",
+        rusqlite::params![id, key, now, via, json!(changes).to_string(), history],
+    )?;
+    tx.execute("UPDATE task_history SET undone_by=? WHERE id=?", rusqlite::params![tx.last_insert_rowid(), history])?;
+    let task = list::related(tx, chats, Some(id), None, true)?.pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let manager: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)", [key], |r| r.get(0))?;
+    Ok(Ok((task, manager)))
+}
+
 pub(super) async fn undo(State(s): State<Server>, Path(history): Path<i64>) -> Reply {
     let events = s.events.clone();
     let chats = s.chats.clone();
-    api::db(s,move|db|{
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(raw)=tx.query_row(&format!("{ENTRY} WHERE id=?"),[history],|r|r.get::<_,String>(0)).optional()? else{return Ok(config::fail(StatusCode::NOT_FOUND,"not_found","History entry not found"));};
-        let h:Value=serde_json::from_str(&raw)?;
-        let id=h["taskId"].as_str().unwrap_or("");
-        let key=h["projectKey"].as_str().unwrap();
-        let task=list::related(&tx,&chats,Some(id),None,true)?.pop().unwrap_or(Value::Null);
-        let now=jiff::Timestamp::now().as_millisecond();
-        if let Some(reason)=refusal(&tx,&task,&h,now)?{return Ok(config::fail(StatusCode::FORBIDDEN,"forbidden",reason));}
-        let mut patch=json!({});let mut values=Vec::new();
-        if h["kind"]=="created"{values.push(("deletedAt".into(),json!(now)));}
-        else{
-            for c in h["changes"].as_array().into_iter().flatten(){
-                let field=c["field"].as_str().unwrap_or("");
-                let value=c["before"].clone();
-                if matches!(field,"statusId"|"parentId"|"assigneeMemberId"|"waitingOnMemberId"|"workingSessionId") && !value.is_null(){patch[field]=value.clone();}
-                values.push((field.to_string(),value));
-            }
-        }
-        if let Err(e)=input::normalize(&tx,key,&patch,&task,now){return if e.0==StatusCode::BAD_REQUEST{Ok(config::fail(StatusCode::FORBIDDEN,"forbidden",format!("Cannot undo: {}",e.1)))}else{Err(e)};}
-        let changes=write::apply(&tx,key,id,&values,&task,now)?;
-        tx.execute("UPDATE tasks SET revision=revision+1,updated_at=? WHERE id=?",rusqlite::params![now,id])?;
-        tx.execute("INSERT INTO task_history(task_id,project_key,at,actor_kind,actor_label,via,kind,changes_json,undo_of)
-            VALUES(?,?,?,'user','You','ppm','undo',?,?)",rusqlite::params![id,key,now,json!(changes).to_string(),history])?;
-        tx.execute("UPDATE task_history SET undone_by=? WHERE id=?",rusqlite::params![tx.last_insert_rowid(),history])?;
-        let task=list::related(&tx,&chats,Some(id),None,true)?.pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        let manager:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[key],|r|r.get(0))?;
+    api::db(s, move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = jiff::Timestamp::now().as_millisecond();
+        let (task, manager) = match undo_in_tx(&tx, &chats, history, "ppm", now)? {
+            Ok(v) => v,
+            Err((status, code, msg)) => return Ok(config::fail(status, code, msg)),
+        };
+        let id = task["id"].as_str().unwrap_or_default().to_owned();
         tx.commit()?;
-        let _=events.send(json!({"type":"tasks:changed","project":task["project"],"taskIds":[id]}).to_string());
-        Ok((StatusCode::OK,api::ok(json!({"task":task,"managerPrompt":manager}))))
-    }).await
+        let _ = events.send(json!({"type":"tasks:changed","project":task["project"],"taskIds":[id]}).to_string());
+        Ok((StatusCode::OK, api::ok(json!({"task":task,"managerPrompt":manager}))))
+    })
+    .await
 }

@@ -98,6 +98,8 @@ pub struct Ctx<'a> {
     pub switch_code: &'a (dyn Fn(&str) -> String + Sync),
     /// A button code that turns "quiet while at PPM" on or off when pressed.
     pub quiet_code: &'a (dyn Fn(bool) -> String + Sync),
+    /// Shows `/tasks` (the task deck) in this chat when available.
+    pub tasks: Option<&'a (dyn Fn(&str) + Sync)>,
 }
 
 /// What "quiet while at PPM" is, said the same way by `/quiet` and its button.
@@ -117,8 +119,11 @@ pub async fn run_command(cmd: &Parsed, ctx: &Ctx<'_>, backend: &dyn Backend) {
         "new" => new_session(&cmd.args, ctx, backend).await,
         "sessions" => list_sessions(ctx, backend),
         "status" => reply(backend.status_html().await),
-        // Gap: the task deck, team deck and card desk are not in Rust yet; these are the bridge's own fallbacks.
-        "tasks" => reply("Tasks are not available here.".into()),
+        "tasks" => match ctx.tasks {
+            Some(show) => show(&cmd.args),
+            None => reply("Tasks are not available here.".into()),
+        },
+        // Gap: the team deck and card desk are not in Rust yet; these are the bridge's own fallbacks.
         "team" => reply("The team view is not available here.".into()),
         "cards" => reply("The card list is not available here.".into()),
         "stop" => stop_turn(ctx, backend),
