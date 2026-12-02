@@ -12,6 +12,7 @@ mod journal;
 mod extensions;
 mod lsp;
 mod codex;
+mod provider_input;
 mod chat;
 mod claude;
 mod accounts;

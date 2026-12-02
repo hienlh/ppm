@@ -1286,6 +1286,72 @@ impl LiveCard {
         }
         self.server.chats.restart_if_idle(&self.server, &self.project, &self.chat);
     }
+
+    /// `Turn::hand_off_answer` on owned parts, so the task that wrote a decision to the provider hands it off whether
+    /// or not the actor is still there (Hold 11). Synchronous: nothing is awaited before the writer owns the answer.
+    #[allow(clippy::too_many_arguments)]
+    fn hand_off(
+        self,
+        id: &str,
+        approved: bool,
+        by: Option<String>,
+        answers: Option<Value>,
+        remember: Option<RememberAnswer>,
+        ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+        cmd: &Value,
+    ) -> AcceptedAnswer {
+        let session_ids = session_ids_of(&self.server, &self.preview, &self.chat);
+        let (server, cards) = (self.server.clone(), self.cards.clone());
+        let resolved = ResolvedCard::answered(approved, by.clone(), answers);
+        let finish: FinishLiveCard = Box::new(move |id| self.finish(id, Some(resolved)));
+        accept_provider_answer(&server, &cards, session_ids, id, approved, by, decision_of_command(cmd), remember, ack, finish)
+    }
+}
+
+/// Every id a chat's card may be filed under: the chat's, its provider's canonical id, and the id the chats map gives.
+fn session_ids_of(server: &Server, preview: &Mutex<Preview>, chat: &str) -> Vec<String> {
+    let mut ids = vec![chat.to_owned()];
+    if let Some(canon) = preview.lock().unwrap().canonical.clone() {
+        if !canon.is_empty() && !ids.contains(&canon) {
+            ids.push(canon);
+        }
+    }
+    let mapped = server.chats.canonical_of(chat);
+    if !mapped.is_empty() && !ids.contains(&mapped) {
+        ids.push(mapped);
+    }
+    ids
+}
+
+/// Hold 11: writes a card's decision to the provider and settles it on the write's real outcome, both in one spawned
+/// task, so the actor dropped anywhere in between changes nothing. `write` is the whole provider write, `write_all`
+/// and `flush` (on Windows the write is only queued until the flush returns, and the flush reports its failure). On
+/// success `accepted` runs at once with the ack (the hand-off; nothing is awaited before it) and the guard comes back
+/// with its result, kept as the arm always kept it; on failure the guard gives the request back and the caller hears
+/// `Failed`. The actor awaits the receiver only to learn which; a dropped receiver cancels nothing.
+fn send_decision<T, E>(
+    write: impl std::future::Future<Output = Result<(), E>> + Send + 'static,
+    dispatch: DispatchGuard,
+    ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+    accepted: impl FnOnce(Option<tokio::sync::oneshot::Sender<ApprovalAck>>) -> T + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<Result<(T, DispatchGuard), E>>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let outcome = match write.await {
+            Ok(()) => Ok((accepted(ack), dispatch)),
+            Err(err) => {
+                drop(dispatch);
+                let _ = send_ack(ack, ApprovalAck::Failed);
+                Err(err)
+            }
+        };
+        let _ = tx.send(outcome);
+    });
+    rx
 }
 
 /// A decision the provider took, already handed to its writer (`accept_provider_answer`), which owns everything that
@@ -2677,7 +2743,7 @@ async fn dispatch_ws_provider_approval(
     WsApprovalHandoff::Dispatched
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PendingAgyApproval {
     rpc_id: Value,
     options: Vec<Value>,
@@ -2686,38 +2752,52 @@ struct PendingAgyApproval {
 }
 
 #[derive(Debug)]
-enum AcpDispatch {
-    /// The decision went to `agy`; the guard keeps the request `Dispatching` until the caller has settled it.
-    Sent(PendingAgyApproval, DispatchGuard),
-    Cancelled,
-    Missing,
+enum AcpDispatch<T> {
+    /// The decision went to `agy` (written and flushed) and `accepted` ran on it; the guard is the arm's to drop.
+    Sent(PendingAgyApproval, T, DispatchGuard),
+    /// The claim was cancelled before dispatch; the ack is the caller's to answer.
+    Cancelled(Option<tokio::sync::oneshot::Sender<ApprovalAck>>),
+    /// The request is no longer pending; the ack is the caller's to answer.
+    Missing(Option<tokio::sync::oneshot::Sender<ApprovalAck>>),
 }
 
 /// Dispatches an Antigravity ACP permission decision after atomically claiming actor ownership
 /// (`Queued(token) -> Dispatching(token)`). If the caller cancelled before dispatch, returns
-/// `Ok(AcpDispatch::Cancelled)` without writing to `agy`. On write error, restores `pending_perms`
-/// and transitions `Dispatching(token) -> Open` so neither the UI nor the DB card is marked answered.
-async fn dispatch_acp_permission_response(
+/// `Ok(AcpDispatch::Cancelled)` without writing to `agy`. The write, its flush and `accepted` (the hand-off) run in
+/// one task through `send_decision`, so this future dropped anywhere settles nothing differently (Hold 11). On a write
+/// error that task gives the request back (`Dispatching(token) -> Open`) and acks `Failed`, so neither the UI nor the
+/// DB card is marked answered, and `pending_perms` gets the request back.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_acp_permission_response<T: Send + 'static>(
     rpc: &crate::antigravity::acp::AcpRpc,
     cards: &Arc<Mutex<Cards>>,
     pending_perms: &mut HashMap<String, PendingAgyApproval>,
     req_id: &str,
     token: u64,
     approved: bool,
-) -> Result<AcpDispatch, String> {
+    ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+    accepted: impl FnOnce(&PendingAgyApproval, Option<tokio::sync::oneshot::Sender<ApprovalAck>>) -> T + Send + 'static,
+) -> Result<AcpDispatch<T>, String> {
     let Some(dispatch) = DispatchGuard::begin(cards, req_id, token) else {
-        return Ok(AcpDispatch::Cancelled);
+        return Ok(AcpDispatch::Cancelled(ack));
     };
     let Some(entry) = pending_perms.remove(req_id) else {
-        return Ok(AcpDispatch::Missing);
+        return Ok(AcpDispatch::Missing(ack));
     };
     let outcome = crate::antigravity::acp::permission_outcome(&entry.options, approved);
-    if let Err(err) = rpc.respond(entry.rpc_id.clone(), outcome).await {
-        pending_perms.insert(req_id.to_owned(), entry);
-        // `dispatch` is dropped here: `Dispatching(token) -> Open`.
-        return Err(err);
+    let taken = entry.clone();
+    let decided = send_decision(rpc.respond_owned(entry.rpc_id.clone(), outcome), dispatch, ack, move |ack| accepted(&taken, ack));
+    match decided.await {
+        Ok(Ok((value, dispatch))) => Ok(AcpDispatch::Sent(entry, value, dispatch)),
+        Ok(Err(err)) => {
+            pending_perms.insert(req_id.to_owned(), entry);
+            Err(err)
+        }
+        Err(_) => {
+            pending_perms.insert(req_id.to_owned(), entry);
+            Err("the decision writer stopped".into())
+        }
     }
-    Ok(AcpDispatch::Sent(entry, dispatch))
 }
 
 fn provider_card(server: &Server, session: &str, event: &Value) {
@@ -2786,8 +2866,9 @@ struct Turn {
     /// read their answer, but the reference leaves them shown, past the turn's end, until the user
     /// answers one or sends a message (which refuses them).
     held_cards: Vec<String>,
-    /// What this chat's runs write into `session-trace.db`.
-    trace: Mutex<crate::session_trace::Recorder>,
+    /// What this chat's runs write into `session-trace.db`. Shared with the task that writes a card's decision to the
+    /// provider, which records the answer (Hold 11).
+    trace: Arc<Mutex<crate::session_trace::Recorder>>,
 }
 /// Which door a message came through, as the trace names it (`TraceOrigin`).
 fn trace_origin(msg: &Value) -> &'static str {
@@ -2924,17 +3005,7 @@ impl Turn {
         take_ack_from(&self.acks, cmd)
     }
     fn session_ids(&self) -> Vec<String> {
-        let mut ids = vec![self.id.clone()];
-        if let Some(canon) = self.preview.lock().unwrap().canonical.clone() {
-            if !canon.is_empty() && !ids.contains(&canon) {
-                ids.push(canon);
-            }
-        }
-        let mapped = self.server.chats.canonical_of(&self.id);
-        if !mapped.is_empty() && !ids.contains(&mapped) {
-            ids.push(mapped);
-        }
-        ids
+        session_ids_of(&self.server, &self.preview, &self.id)
     }
     /// A user message that reached a chat after it was deleted: nothing starts, and the sender hears why.
     fn refuse_deleted_message(&self, msg: &Value) {
@@ -2978,10 +3049,7 @@ impl Turn {
         ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
         cmd: &Value,
     ) -> AcceptedAnswer {
-        let resolved = ResolvedCard::answered(approved, by.clone(), answers);
-        let live = self.live_card();
-        let finish: FinishLiveCard = Box::new(move |id| live.finish(id, Some(resolved)));
-        accept_provider_answer(&self.server, &self.cards, self.session_ids(), id, approved, by, decision_of_command(cmd), remember, ack, finish)
+        self.live_card().hand_off(id, approved, by, answers, remember, ack, cmd)
     }
     async fn finish_handed_off(&self, accepted: AcceptedAnswer) {
         accepted.settle().await;
@@ -3683,50 +3751,58 @@ impl Turn {
                             } else {
                                 json!({"behavior":"deny","message":"Denied by user"})
                             };
-                            match conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await {
-                                Ok(()) => {
-                                    // PROVIDER-ACCEPTED: the provider took the decision; no await before `hand_off_answer` (source-checked).
-                                    if entry.hook && approved {
-                                        if let Some(ref rule) = entry.rule {
-                                            if v["_fromUserSocket"] == true && v["_recordRemember"] == true {
-                                                match choice.scope {
-                                                    Some(super::approval_rules::ApprovalScope::Chat) => {
-                                                        self.server.chat_approval_rules.allow_for_chat(&self.id, &rule.key);
-                                                    }
-                                                    Some(super::approval_rules::ApprovalScope::Project) if !cwd_str.is_empty() => {
-                                                        if let Err(err) = self.server.chat_approval_rules.allow_for_project(&self.server.home, &cwd_str, rule) {
-                                                            self.emit(json!({
-                                                                "type": "error",
-                                                                "message": format!("Approved this call, but could not save the project approval rule: {err}"),
-                                                            }));
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
+                            let save_rule = (entry.hook && approved && v["_fromUserSocket"] == true && v["_recordRemember"] == true)
+                                .then(|| entry.rule.clone())
+                                .flatten();
+                            let remember = (v["_recordRemember"] != false
+                                && !restricted
+                                && entry.tool != "AskUserQuestion")
+                                .then(|| RememberAnswer::new(
+                                    &entry.tool,
+                                    &entry.input,
+                                    &cwd_str,
+                                    &self.project,
+                                    approved,
+                                    v["_allowRemember"] == true,
+                                    by.as_deref().unwrap_or("extension"),
+                                ));
+                            let (server, chat, cwd, trace, handoff, req, cmd) =
+                                (self.server.clone(), self.id.clone(), cwd_str.clone(), self.trace.clone(), self.live_card(), id.to_owned(), v.clone());
+                            let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}});
+                            // The write, its flush and the hand-off run in one task the actor cannot cancel (Hold 11).
+                            let decided = send_decision(conn.send_owned(&frame), _dispatch, ack, move |ack| {
+                                // PROVIDER-ACCEPTED: the provider took the decision; no await before the hand-off (source-checked).
+                                let mut warning = None;
+                                if let Some(rule) = save_rule {
+                                    match choice.scope {
+                                        Some(super::approval_rules::ApprovalScope::Chat) => {
+                                            server.chat_approval_rules.allow_for_chat(&chat, &rule.key);
+                                        }
+                                        Some(super::approval_rules::ApprovalScope::Project) if !cwd.is_empty() => {
+                                            if let Err(err) = server.chat_approval_rules.allow_for_project(&server.home, &cwd, &rule) {
+                                                warning = Some(format!("Approved this call, but could not save the project approval rule: {err}"));
                                             }
                                         }
+                                        _ => {}
                                     }
-                                    self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
-                                    let remember = (v["_recordRemember"] != false
-                                        && !restricted
-                                        && entry.tool != "AskUserQuestion")
-                                        .then(|| RememberAnswer::new(
-                                            &entry.tool,
-                                            &entry.input,
-                                            &cwd_str,
-                                            &self.project,
-                                            approved,
-                                            v["_allowRemember"] == true,
-                                            by.as_deref().unwrap_or("extension"),
-                                        ));
-                                    let handed = self.hand_off_answer(id, approved, by.clone(), answers, remember, ack, &v);
+                                }
+                                trace.lock().unwrap().approval(&req, approved, answers.as_ref());
+                                (handoff.hand_off(&req, approved, by, answers, remember, ack, &cmd), warning)
+                            });
+                            match decided.await {
+                                Ok(Ok(((handed, warning), _dispatch))) => {
+                                    if let Some(message) = warning {
+                                        self.emit(json!({"type": "error", "message": message}));
+                                    }
                                     self.finish_handed_off(handed).await;
                                 }
-                                Err(e) => {
+                                Ok(Err(e)) => {
                                     pending.insert(id.to_owned(), entry);
-                                    drop(_dispatch);
-                                    let _ = send_ack(ack, ApprovalAck::Failed);
                                     return Err(e);
+                                }
+                                Err(_) => {
+                                    pending.insert(id.to_owned(), entry);
+                                    return Err(io::Error::other("the decision writer stopped"));
                                 }
                             }
                         } else {
@@ -4249,13 +4325,13 @@ async fn run(
         queue: Default::default(),
         queue_paused:false,
         held_cards:Vec::new(),
-        trace:Mutex::new(crate::session_trace::Recorder::new(trace_home,trace_session,provider.as_str(),trace_scrubber,Box::new(move||{
+        trace:Arc::new(Mutex::new(crate::session_trace::Recorder::new(trace_home,trace_session,provider.as_str(),trace_scrubber,Box::new(move||{
             crate::storage::open_known(&names_home,Some(names_db)).ok().and_then(|db|{
                 let mut q=db.prepare("SELECT name FROM vault_items").ok()?;
                 let names=q.query_map([],|r|r.get::<_,String>(0)).ok()?.filter_map(Result::ok).collect();
                 Some(names)
             }).unwrap_or_default()
-        }))),
+        })))),
     };
     loop {
         if rx.is_deleted() {
@@ -4829,31 +4905,38 @@ impl Turn {
                             } else if let Some(entry) = pending.remove(req_id) {
                                 let approved=cmd["approved"]==true;
                                 let decision=match (entry.legacy,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
-                                match rpc.send(&json!({"id":entry.rpc_id,"result":{"decision":decision}})).await {
-                                    Ok(()) => {
-                                        // PROVIDER-ACCEPTED: the provider took the decision; no await before `hand_off_answer` (source-checked).
-                                        self.trace.lock().unwrap().approval(req_id,approved,cmd.get("data"));
-                                        let by = cmd["_answerBy"].as_str().map(str::to_owned)
-                                            .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
-                                            .or_else(|| is_extension_turn.then(|| "extension".into()));
-                                        let remember = (cmd["_recordRemember"] != false && !is_assistant)
-                                            .then(|| RememberAnswer::new(
-                                                &entry.tool,
-                                                &entry.input,
-                                                &cwd_str,
-                                                &self.project,
-                                                approved,
-                                                cmd["_allowRemember"] == true,
-                                                by.as_deref().unwrap_or("extension"),
-                                            ));
-                                        let handed = self.hand_off_answer(req_id, approved, by.clone(), None, remember, ack, &cmd);
-                                        self.finish_handed_off(handed).await;
-                                    }
-                                    Err(e) => {
+                                let by = cmd["_answerBy"].as_str().map(str::to_owned)
+                                    .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
+                                    .or_else(|| is_extension_turn.then(|| "extension".into()));
+                                let remember = (cmd["_recordRemember"] != false && !is_assistant)
+                                    .then(|| RememberAnswer::new(
+                                        &entry.tool,
+                                        &entry.input,
+                                        &cwd_str,
+                                        &self.project,
+                                        approved,
+                                        cmd["_allowRemember"] == true,
+                                        by.as_deref().unwrap_or("extension"),
+                                    ));
+                                let (trace, handoff, req, answered, data) =
+                                    (self.trace.clone(), self.live_card(), req_id.to_owned(), cmd.clone(), cmd.get("data").cloned());
+                                let frame = json!({"id":entry.rpc_id,"result":{"decision":decision}});
+                                let dispatch = dispatch.expect("checked above");
+                                // The write, its flush and the hand-off run in one task the actor cannot cancel (Hold 11).
+                                let decided = send_decision(rpc.send_owned(&frame), dispatch, ack, move |ack| {
+                                    // PROVIDER-ACCEPTED: the provider took the decision; no await before the hand-off (source-checked).
+                                    trace.lock().unwrap().approval(&req, approved, data.as_ref());
+                                    handoff.hand_off(&req, approved, by, None, remember, ack, &answered)
+                                });
+                                match decided.await {
+                                    Ok(Ok((handed, _dispatch))) => self.finish_handed_off(handed).await,
+                                    Ok(Err(e)) => {
                                         pending.insert(req_id.to_owned(), entry);
-                                        drop(dispatch);
-                                        let _ = send_ack(ack, ApprovalAck::Failed);
                                         return Err(e);
+                                    }
+                                    Err(_) => {
+                                        pending.insert(req_id.to_owned(), entry);
+                                        return Err(io::Error::other("the decision writer stopped"));
                                     }
                                 }
                             } else {
@@ -5891,6 +5974,13 @@ impl Turn {
                             }
                             if let (Some(req_id), Some(token)) = (v["requestId"].as_str(), v["_claimToken"].as_u64()) {
                                 let approved = v["approved"] == true;
+                                let by = v["_answerBy"].as_str().map(str::to_owned)
+                                    .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
+                                    .or_else(|| is_extension_turn.then(|| "extension".into()));
+                                let record = v["_recordRemember"] != false && !is_assistant;
+                                let allow = v["_allowRemember"] == true;
+                                let (handoff, req, cwd, project, answered) =
+                                    (self.live_card(), req_id.to_owned(), cwd_str.clone(), self.project.clone(), v.clone());
                                 match dispatch_acp_permission_response(
                                     &live.client.rpc,
                                     &self.cards,
@@ -5898,40 +5988,33 @@ impl Turn {
                                     req_id,
                                     token,
                                     approved,
+                                    ack,
+                                    move |entry, ack| {
+                                        // PROVIDER-ACCEPTED: the provider took the decision; no await before the hand-off (source-checked).
+                                        let remember = (record && entry.tool != "AskUserQuestion").then(|| RememberAnswer::new(
+                                            &entry.tool,
+                                            &entry.input,
+                                            &cwd,
+                                            &project,
+                                            approved,
+                                            allow,
+                                            by.as_deref().unwrap_or("extension"),
+                                        ));
+                                        handoff.hand_off(&req, approved, by, None, remember, ack, &answered)
+                                    },
                                 )
                                 .await
                                 {
-                                    Ok(AcpDispatch::Sent(entry, _dispatch)) => {
-                                        // PROVIDER-ACCEPTED: the provider took the decision; no await before `hand_off_answer` (source-checked).
-                                        let by = v["_answerBy"].as_str().map(str::to_owned)
-                                            .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
-                                            .or_else(|| is_extension_turn.then(|| "extension".into()));
-                                        let remember = (v["_recordRemember"] != false
-                                            && !is_assistant
-                                            && entry.tool != "AskUserQuestion")
-                                            .then(|| RememberAnswer::new(
-                                                &entry.tool,
-                                                &entry.input,
-                                                &cwd_str,
-                                                &self.project,
-                                                approved,
-                                                v["_allowRemember"] == true,
-                                                by.as_deref().unwrap_or("extension"),
-                                            ));
-                                        let handed = self.hand_off_answer(req_id, approved, by.clone(), None, remember, ack, &v);
-                                        self.finish_handed_off(handed).await;
-                                    }
-                                    Ok(AcpDispatch::Cancelled) => {
+                                    Ok(AcpDispatch::Sent(_entry, handed, _dispatch)) => self.finish_handed_off(handed).await,
+                                    Ok(AcpDispatch::Cancelled(ack)) => {
                                         let _ = send_ack(ack, ApprovalAck::Failed);
                                     }
-                                    Ok(AcpDispatch::Missing) => {
+                                    Ok(AcpDispatch::Missing(ack)) => {
                                         self.finish_provider_card(req_id, Some(ResolvedCard::ended(false, "request_ended", true)));
                                         let _ = send_ack(ack, ApprovalAck::Stale);
                                     }
-                                    Err(_) => {
-                                        keep_alive = false;
-                                        let _ = send_ack(ack, ApprovalAck::Failed);
-                                    }
+                                    // The writer already acked `Failed`.
+                                    Err(_) => keep_alive = false,
                                 }
                             } else {
                                 let _ = send_ack(ack, ApprovalAck::Stale);
@@ -6761,7 +6844,7 @@ async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
         other => panic!("expected Claimed, got {other:?}"),
     };
     let closed_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(None, false);
-    let err = dispatch_acp_permission_response(&closed_rpc, &cards, &mut pending_perms, "req-acp", tok1, true)
+    let err = dispatch_acp_permission_response(&closed_rpc, &cards, &mut pending_perms, "req-acp", tok1, true, None, |_, _| ())
         .await
         .expect_err("closed ACP stdin must return Err");
     assert!(err.contains("not running"), "unexpected err: {err}");
@@ -6787,7 +6870,7 @@ async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
         other => panic!("expected Claimed after release_dispatch, got {other:?}"),
     };
     let broken_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(Some(broken_stdin), false);
-    let pipe_err = dispatch_acp_permission_response(&broken_rpc, &cards, &mut pending_perms, "req-acp", tok2, true)
+    let pipe_err = dispatch_acp_permission_response(&broken_rpc, &cards, &mut pending_perms, "req-acp", tok2, true, None, |_, _| ())
         .await
         .expect_err("broken pipe ACP write must return Err");
     assert!(pipe_err.contains("write failed"), "unexpected broken pipe err: {pipe_err}");
@@ -6811,7 +6894,7 @@ async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
         .unwrap();
     let live_stdin = live_child.stdin.take().unwrap();
     let live_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(Some(live_stdin), false);
-    let dispatched = dispatch_acp_permission_response(&live_rpc, &cards, &mut pending_perms, "req-acp", tok3, true)
+    let dispatched = dispatch_acp_permission_response(&live_rpc, &cards, &mut pending_perms, "req-acp", tok3, true, None, |_, _| ())
         .await
         .expect("live ACP pipe write must succeed");
     assert!(matches!(dispatched, AcpDispatch::Sent(..)));
@@ -7065,7 +7148,7 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
             let cmd = rx.recv(false).await.unwrap();
             let ack = take_ack_from(&acks_actor, &cmd);
             let tok = cmd["_claimToken"].as_u64().unwrap();
-            let res = dispatch_acp_permission_response(&broken_rpc, &cards_actor, &mut pending_perms, "req-http-acp", tok, true).await;
+            let res = dispatch_acp_permission_response(&broken_rpc, &cards_actor, &mut pending_perms, "req-http-acp", tok, true, None, |_, _| ()).await;
             assert!(res.is_err());
             let _ = send_ack(ack, ApprovalAck::Failed);
             pending_perms
@@ -7263,7 +7346,7 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
             let cmd = rx.recv(false).await.unwrap();
             let ack = take_ack_from(&acks_actor, &cmd);
             let tok = cmd["_claimToken"].as_u64().unwrap();
-            let ok = dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-http-ok", tok, true)
+            let ok = dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-http-ok", tok, true, None, |_, _| ())
                 .await
                 .unwrap();
             assert!(matches!(ok, AcpDispatch::Sent(..)));
@@ -7428,7 +7511,7 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 let ack = take_ack_from(&acks_actor, &cmd);
                 let tok = cmd["_claimToken"].as_u64().unwrap();
                 let approved = cmd["approved"] == true;
-                match dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-delay-pre", tok, approved).await.unwrap() {
+                match dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-delay-pre", tok, approved, None, |_, _| ()).await.unwrap() {
                     AcpDispatch::Sent(..) => {
                         {
                             let mut st = state_actor.lock().unwrap();
@@ -7442,11 +7525,11 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                         let _ = send_ack(ack, ApprovalAck::Answered);
                         outcomes.push(("sent", approved));
                     }
-                    AcpDispatch::Cancelled => {
+                    AcpDispatch::Cancelled(_) => {
                         let _ = send_ack(ack, ApprovalAck::Failed);
                         outcomes.push(("cancelled", approved));
                     }
-                    AcpDispatch::Missing => {
+                    AcpDispatch::Missing(_) => {
                         let _ = send_ack(ack, ApprovalAck::Stale);
                         outcomes.push(("missing", approved));
                     }
@@ -7818,7 +7901,7 @@ async fn http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open()
             let cmd1 = rx.recv(false).await.unwrap();
             let ack1 = take_ack_from(&acks_actor, &cmd1);
             let tok1 = cmd1["_claimToken"].as_u64().unwrap();
-            let err = dispatch_acp_permission_response(&broken_rpc, &cards_actor, &mut pending_perms, "req-loser-fail", tok1, true).await;
+            let err = dispatch_acp_permission_response(&broken_rpc, &cards_actor, &mut pending_perms, "req-loser-fail", tok1, true, None, |_, _| ()).await;
             assert!(err.is_err(), "winner broken-pipe write must fail");
             let _ = send_ack(ack1, ApprovalAck::Failed);
 
@@ -7827,7 +7910,7 @@ async fn http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open()
             let ack2 = take_ack_from(&acks_actor, &cmd2);
             let tok2 = cmd2["_claimToken"].as_u64().unwrap();
             let approved2 = cmd2["approved"] == true;
-            let ok = dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-loser-fail", tok2, approved2).await.unwrap();
+            let ok = dispatch_acp_permission_response(&live_rpc, &cards_actor, &mut pending_perms, "req-loser-fail", tok2, approved2, None, |_, _| ()).await.unwrap();
             assert!(matches!(ok, AcpDispatch::Sent(..)));
             {
                 let mut st = state_actor.lock().unwrap();
@@ -7959,7 +8042,7 @@ async fn http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open()
                 input: json!({"command":"printf ok"}),
             },
         );
-        assert!(dispatch_acp_permission_response(&closed_rpc, &cards, &mut pending_perms, "req-ws-loser", ws_tok, true).await.is_err());
+        assert!(dispatch_acp_permission_response(&closed_rpc, &cards, &mut pending_perms, "req-ws-loser", ws_tok, true, None, |_, _| ()).await.is_err());
 
         // Card is STILL open in DB and unclaimed in `Cards`!
         assert_eq!(read_card(cid)["status"], "open");
@@ -8662,8 +8745,10 @@ async fn a_retry_hears_answered_only_for_the_decision_the_provider_took() {
     assert_eq!(ask("req-question", json!({"approved": true, "answersById": picked})).await.unwrap(), "answered");
 }
 
-/// Hold 9: between the provider taking a decision and `hand_off_answer` there is no await in any provider arm, so the
-/// actor cannot be dropped there. Each arm marks that point; this reads the source and checks the span.
+/// Hold 9 and 11: between the provider taking a decision and its hand-off there is no await in any provider arm, and
+/// both run in the decision writer's task: each marked point sits in the `accepted` closure handed to `send_decision`
+/// (directly, or through `dispatch_acp_permission_response`), with no await between that call and the marker. This
+/// reads the source and checks both spans; the behaviour is pinned by `a_decision_write_settles_on_its_real_outcome`.
 #[cfg(test)]
 #[test]
 fn nothing_awaits_between_a_provider_success_and_its_hand_off() {
@@ -8673,9 +8758,236 @@ fn nothing_awaits_between_a_provider_success_and_its_hand_off() {
     assert_eq!(sites.len(), 3, "Claude, Codex and ACP each mark where the provider took the decision");
     for at in sites {
         let rest = &src[at..];
-        let end = rest.find("self.hand_off_answer(").expect("each marked arm hands the decision off");
+        let end = rest.find("handoff.hand_off(").expect("each marked arm hands the decision off");
         let span = &rest[..end];
         assert!(!span.contains(".await"), "an await between the provider's success and the hand-off:\n{span}");
+        let before = &src[..at];
+        let call = ["send_decision(", "dispatch_acp_permission_response("]
+            .iter()
+            .filter_map(|c| before.rfind(c))
+            .max()
+            .expect("each marked hand-off is passed to the decision writer");
+        let lead = &before[call..];
+        assert!(lead.len() < 2000 && !lead.contains(".await"), "the hand-off is not inside the decision writer's call:\n{lead}");
+    }
+}
+
+/// A provider stdin as Windows' `io::Blocking` behaves: `poll_write` takes the bytes at once (`Ready(n)`, the frame is
+/// delivered), and `poll_flush` waits at a gate the test opens, then reports the queued write's outcome.
+#[cfg(test)]
+struct GatedWriter {
+    delivered: Arc<Mutex<Vec<u8>>>,
+    flushing: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Semaphore>,
+    wait: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    outcome: GatedOutcome,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GatedOutcome {
+    Flushed,
+    /// The queued write failed underneath; the flush reports it.
+    FlushFails,
+    /// The write itself is refused; nothing is delivered.
+    WriteFails,
+}
+
+#[cfg(test)]
+impl tokio::io::AsyncWrite for GatedWriter {
+    fn poll_write(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<io::Result<usize>> {
+        if self.outcome == GatedOutcome::WriteFails {
+            return std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "write refused")));
+        }
+        self.delivered.lock().unwrap().extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        if self.wait.is_none() {
+            let gate = self.gate.clone();
+            self.flushing.notify_one();
+            self.wait = Some(Box::pin(async move { gate.acquire_owned().await.unwrap().forget() }));
+        }
+        std::task::ready!(self.wait.as_mut().unwrap().as_mut().poll(cx));
+        self.wait = None;
+        std::task::Poll::Ready(match self.outcome {
+            GatedOutcome::Flushed => Ok(()),
+            _ => Err(io::Error::new(io::ErrorKind::BrokenPipe, "the queued write failed")),
+        })
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Hold 11: a card's decision is settled on the provider write's real outcome, `write_all` *and* `flush`, whether or
+/// not the actor that wrote it is still there. For each provider's write (Claude's and Codex's `ProviderInput`, ACP's
+/// `respond` through `dispatch_acp_permission_response`), a gated writer delivers the frame at once and holds the flush;
+/// the actor is dropped there or kept, then the flush completes, fails underneath, or the write is refused outright:
+/// - flushed: the card is answered with the decision (live and stored), the request is gone, the caller hears `Answered`;
+/// - failed: nothing is answered, the request is open to a new claim, the stored card is still open, the caller hears
+///   `Failed`, and a live actor gets the error back with the request pending again.
+#[cfg(test)]
+#[tokio::test]
+async fn a_decision_write_settles_on_its_real_outcome() {
+    use std::future::Future;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let db = || crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    let mut case = 0;
+    for provider in ["claude", "codex", "acp"] {
+        for outcome in [GatedOutcome::Flushed, GatedOutcome::FlushFails, GatedOutcome::WriteFails] {
+            for drop_actor in [true, false] {
+                case += 1;
+                let what = format!("{provider}, {outcome:?}, actor dropped {drop_actor}");
+                let (sid, rid) = (format!("sess-h11-{case}"), format!("req-h11-{case}"));
+                let cid = format!("00000000-0000-4000-8000-{:012}", 11_000 + case);
+                db().execute(
+                    "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                     VALUES(?1, 'approval', '/proj', ?2, 'Run command', 'Body', 'open', ?3, 100, 100)",
+                    rusqlite::params![cid, sid, json!({
+                        "projectName": "proj", "requestId": rid,
+                        "deciding": { "kind": "command", "title": "Bash", "facts": [], "text": "printf ok", "complete": true }
+                    }).to_string()],
+                )
+                .unwrap();
+                let events = broadcast::channel(32).0;
+                let cards: Arc<Mutex<Cards>> = Default::default();
+                let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"waiting_approval","pendingApproval":null})));
+                let input = json!({"command":"printf ok"});
+                cards.lock().unwrap().offer(
+                    &mut state.lock().unwrap(),
+                    &events,
+                    json!({"type":"approval_request","requestId":rid,"tool":"Bash","input":input}),
+                );
+                let ClaimOutcome::Claimed { token, .. } = cards.lock().unwrap().claim(&state.lock().unwrap(), &rid) else {
+                    panic!("{what}: not claimed")
+                };
+                let (delivered, flushing, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+                let writer = crate::provider_input::ProviderInput::new(GatedWriter {
+                    delivered: delivered.clone(),
+                    flushing: flushing.clone(),
+                    gate: gate.clone(),
+                    wait: None,
+                    outcome,
+                });
+                let handoff = LiveCard {
+                    server: server.clone(),
+                    project: "proj".into(),
+                    chat: sid.clone(),
+                    provider: Provider::Claude,
+                    state: state.clone(),
+                    cards: cards.clone(),
+                    events: events.clone(),
+                    preview: Default::default(),
+                };
+                let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+                let cmd = json!({"approved": true});
+                let req = rid.clone();
+                // The arm, from the dispatch on: what each provider's arm runs, ending when the actor would move on.
+                let mut actor: std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>> = if provider == "acp" {
+                    let rpc = crate::antigravity::acp::AcpRpc::from_writer_for_test(writer, false);
+                    let (cards, req) = (cards.clone(), req.clone());
+                    Box::pin(async move {
+                        let mut pending = HashMap::from([(req.clone(), PendingAgyApproval {
+                            rpc_id: json!(7),
+                            options: vec![json!({"kind":"allow_once","optionId":"allow-once"})],
+                            tool: "Bash".into(),
+                            input: json!({"command":"printf ok"}),
+                        })]);
+                        let r = req.clone();
+                        match dispatch_acp_permission_response(&rpc, &cards, &mut pending, &req, token, true, Some(ack_tx), move |_, ack| {
+                            handoff.hand_off(&r, true, Some("ws".into()), None, None, ack, &cmd)
+                        })
+                        .await
+                        {
+                            Ok(AcpDispatch::Sent(_, handed, _dispatch)) => {
+                                handed.settle().await;
+                                Ok(())
+                            }
+                            Ok(_) => panic!("not dispatched"),
+                            Err(e) => {
+                                assert!(pending.contains_key(&req), "the request is pending again");
+                                Err(e)
+                            }
+                        }
+                    })
+                } else {
+                    let frame = if provider == "claude" {
+                        json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"behavior":"allow"}}})
+                    } else {
+                        json!({"id":7,"result":{"decision":"accept"}})
+                    };
+                    let dispatch = DispatchGuard::begin(&cards, &rid, token).unwrap();
+                    Box::pin(async move {
+                        let decided = send_decision(writer.send_owned(&frame), dispatch, Some(ack_tx), move |ack| {
+                            handoff.hand_off(&req, true, Some("ws".into()), None, None, ack, &cmd)
+                        });
+                        match decided.await.expect("the writer reports") {
+                            Ok((handed, _dispatch)) => {
+                                handed.settle().await;
+                                Ok(())
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    })
+                };
+
+                // Run the arm until its frame is delivered and the flush holds (a refused write ends at once).
+                let ended = if outcome == GatedOutcome::WriteFails {
+                    Some(actor.as_mut().await)
+                } else {
+                    tokio::select! {
+                        r = actor.as_mut() => panic!("{what}: the arm ended with the flush held: {r:?}"),
+                        _ = flushing.notified() => None,
+                    }
+                };
+                if outcome != GatedOutcome::WriteFails {
+                    assert!(!delivered.lock().unwrap().is_empty(), "{what}: the frame is delivered before the flush returns");
+                }
+                let result = if drop_actor || ended.is_some() {
+                    drop(actor);
+                    gate.add_permits(1);
+                    ended
+                } else {
+                    gate.add_permits(1);
+                    Some(tokio::time::timeout(std::time::Duration::from_secs(5), actor).await.expect("the arm ends"))
+                };
+
+                let heard = tokio::time::timeout(std::time::Duration::from_secs(5), &mut ack_rx).await;
+                if outcome == GatedOutcome::Flushed {
+                    assert!(matches!(heard, Ok(Ok(ApprovalAck::Answered))), "{what}: the caller hears {heard:?}");
+                    if let Some(r) = result {
+                        assert!(r.is_ok(), "{what}: the arm got {r:?}");
+                    }
+                    for _ in 0..400 {
+                        if !cards.lock().unwrap().persist_waiting(&rid) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    let card = crate::assistant::card_store::read(&db(), &cid).unwrap().unwrap();
+                    assert_eq!((card["status"].clone(), card["answer"]["approved"].clone()), (json!("answered"), json!(true)), "{what}");
+                    let st = state.lock().unwrap().clone();
+                    assert!(matches!(cards.lock().unwrap().claim(&st, &rid), ClaimOutcome::Missing), "{what}: the request is gone");
+                    assert!(st["pendingApproval"].is_null(), "{what}: the live card is gone");
+                } else {
+                    assert!(matches!(heard, Ok(Ok(ApprovalAck::Failed))), "{what}: the caller hears {heard:?}");
+                    if let Some(r) = result {
+                        assert!(r.is_err(), "{what}: the arm got {r:?}");
+                    }
+                    let card = crate::assistant::card_store::read(&db(), &cid).unwrap().unwrap();
+                    assert_eq!(card["status"], "open", "{what}: the stored card is untouched");
+                    assert!(card["answer"].is_null(), "{what}");
+                    let st = state.lock().unwrap().clone();
+                    assert_eq!(st["pendingApproval"]["requestId"], json!(rid), "{what}: the live card is still shown");
+                    assert!(
+                        matches!(cards.lock().unwrap().claim(&st, &rid), ClaimOutcome::Claimed { .. }),
+                        "{what}: the request is open to a new answer"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -8913,13 +9225,13 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
         queue: Default::default(),
         queue_paused: false,
         held_cards: Vec::new(),
-        trace: Mutex::new(crate::session_trace::Recorder::new(
+        trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
             (*server.home).clone(),
             sid.into(),
             "claude",
             server.vault.scrubber.clone(),
             Box::new(Vec::new),
-        )),
+        ))),
     };
 
     // Park a slow broadcast subscriber behind a barrier so it processes ZERO events while MCP runs.

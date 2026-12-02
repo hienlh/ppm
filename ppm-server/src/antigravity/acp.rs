@@ -4,6 +4,9 @@ use super::{
     models::AgyModels,
 };
 use crate::platform::{kill_pid, terminate_pid, ProcessId};
+use crate::provider_input::ProviderInput;
+#[cfg(test)]
+use tokio::process::ChildStdin;
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -18,9 +21,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin},
-    sync::{mpsc, oneshot, Mutex as AsyncMutex},
+    io::{AsyncBufReadExt, BufReader},
+    process::Child,
+    sync::{mpsc, oneshot},
 };
 
 pub const ACP_CONTROL_TIMEOUT_MS: u64 = 30_000;
@@ -92,7 +95,7 @@ pub enum AcpIncoming {
 
 #[derive(Clone)]
 pub struct AcpRpc {
-    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    stdin: ProviderInput,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>,
     next_id: Arc<AtomicI64>,
     closed: Arc<std::sync::atomic::AtomicBool>,
@@ -107,20 +110,14 @@ impl AcpRpc {
         if self.closed.load(Ordering::Relaxed) {
             return Err("agy is not running".into());
         }
-        let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-        line.push('\n');
-        let mut guard = self.stdin.lock().await;
-        let Some(ref mut stdin) = *guard else {
-            return Err("agy is not running".into());
-        };
-        stdin
-            .write_all(line.as_bytes())
+        // `write_all` and `flush` both: on Windows the flush is what waits for the bytes and reports their failure.
+        self.stdin
+            .send(msg)
             .await
-            .map_err(|e| format!("agy write failed: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("agy flush failed: {e}"))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotConnected => "agy is not running".to_owned(),
+                _ => format!("agy write failed: {e}"),
+            })
     }
 
     pub async fn request(
@@ -169,10 +166,21 @@ impl AcpRpc {
             .await
     }
 
+    /// `respond` as an owned future: a task that runs it finishes the write and the flush whoever started it.
+    pub(crate) fn respond_owned(&self, id: Value, result: Value) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+        let rpc = self.clone();
+        async move { rpc.respond(id, result).await }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_stdin_for_test(stdin: Option<ChildStdin>, closed: bool) -> Self {
+        Self::from_writer_for_test(stdin.map(ProviderInput::new).unwrap_or_else(ProviderInput::closed), closed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_writer_for_test(stdin: ProviderInput, closed: bool) -> Self {
         Self {
-            stdin: Arc::new(AsyncMutex::new(stdin)),
+            stdin,
             pending: Default::default(),
             next_id: Arc::new(AtomicI64::new(1)),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(closed)),
@@ -186,8 +194,7 @@ impl AcpRpc {
     }
 
     pub async fn close_stdin(&self) {
-        let mut guard = self.stdin.lock().await;
-        guard.take();
+        self.stdin.close().await;
     }
 }
 
@@ -306,7 +313,7 @@ impl AcpClient {
 
         Ok(Self {
             rpc: AcpRpc {
-                stdin: Arc::new(AsyncMutex::new(stdin)),
+                stdin: stdin.map(ProviderInput::new).unwrap_or_else(ProviderInput::closed),
                 pending,
                 next_id: Arc::new(AtomicI64::new(1)),
                 closed,
