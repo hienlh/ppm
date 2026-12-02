@@ -56,7 +56,7 @@
           "h264",
           "jpeg"
         ],
-        "confirm": true,
+        "confirm": false,
         "cursor": true,
         "enrollCode": false,
         "privacy": true,
@@ -83,6 +83,44 @@
         "tier": "balanced"
       },
       "sessionId": "c2Vzcw",
+      "t": "session",
+      "uiVersion": "1.0.0"
+    },
+    {
+      "capped": true,
+      "caps": {
+        "audio": true,
+        "clipboard": true,
+        "codecs": [
+          "h264"
+        ],
+        "confirm": false,
+        "cursor": true,
+        "enrollCode": false,
+        "privacy": true,
+        "sas": true
+      },
+      "control": false,
+      "coreVersion": "1.0.0",
+      "display": 0,
+      "displays": [
+        {
+          "height": 1080,
+          "id": "\\\\.\\DISPLAY1",
+          "label": "Generic Monitor",
+          "primary": true,
+          "width": 1920,
+          "x": 0,
+          "y": 0
+        }
+      ],
+      "expiresAt": 1764576000000,
+      "path": "tunnel",
+      "quality": {
+        "fps": 30,
+        "tier": "balanced"
+      },
+      "sessionId": "dHVubg",
       "t": "session",
       "uiVersion": "1.0.0"
     },

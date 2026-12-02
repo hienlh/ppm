@@ -43,6 +43,8 @@ export interface MockConsoleHostOptions {
   tunnelOrigin?: string;
   /** An administrator gave the tunnel door full rights; by default it acts as the signed-in user. */
   tunnelFull?: boolean;
+  /** The relay code a direct session gets for `enroll-code-request` (default: the relay's own). */
+  relayCodeForRequest?: string;
   /** The machine has sound to send (`caps.audio`); false answers `audio{on}` with `blocked{unsupported}`. */
   audio?: boolean;
   /** Codes accepted for each path, as the installer would have printed them. */
@@ -257,9 +259,7 @@ class Connection {
   /** The relay (unless it confirms each action) and the tunnel door by default act with the
    *  signed-in user's rights: sensitive surfaces, Ctrl+Alt+Del and privacy mode are refused. */
   private get capped(): boolean {
-    if (this.path === "relay") return this.host.opts.relayConfirm !== true;
-    if (this.path === "tunnel") return this.host.opts.tunnelFull !== true;
-    return false;
+    return this.path === "tunnel" && this.host.opts.tunnelFull !== true;
   }
 
   /** The RP the service names itself on this door; null on the relay. */
@@ -402,8 +402,13 @@ class Connection {
         return this.sendControl({ t: "clipboard", text: "copied on the mock host" });
       case "ping":
         return this.sendControl({ t: "pong", n: msg.n as number });
-      case "enroll-code-request":
-        return this.sendControl({ t: "enroll-code", code: "7K3M-9QXR-2ABP", path: "relay", expiresAt: Date.now() + 600_000 });
+      case "enroll-code-request": {
+        // Direct sessions only, as the service does; the code is the relay door's.
+        if (this.path !== "direct") throw new Error("enroll-code-request off the direct path");
+        const code = this.host.opts.relayCodeForRequest ?? this.host.opts.enrollCodes.relay ?? "4D8R-1ZXW-9HTN";
+        this.host.log(this.path, "relay-code");
+        return this.sendControl({ t: "enroll-code", code: code.replace(/-/g, ""), path: "relay", expiresAt: Date.now() + 600_000 });
+      }
       case "display": case "ack": case "keyframe":
         return;
       default:

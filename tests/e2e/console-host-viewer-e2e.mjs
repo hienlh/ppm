@@ -7,14 +7,20 @@
 //   embedded     — inside a page of another origin (PPM's role): `ready` to the parent within 3 s,
 //                  the embedding origin named beside the scan button, no input while the parent
 //                  covers the frame, files handed to the parent;
-//   relay path   — the same viewer pointed at the relay door: H.264 decoded by WebCodecs, every
-//                  surface visible, but sign-in, lock, UAC and admin surfaces refused with a notice
-//                  pointing to Tailscale or the machine's own address (needs-direct);
+//   relay path   — the same viewer pointed at the relay door: H.264 decoded by WebCodecs, with the
+//                  machine's full rights (UAC, the lock screen and Ctrl+Alt+Del can be used);
 //   tunnel door  — the page served with the service's ppm-console-door meta tag says hello with
 //                  path tunnel, enrols with the tunnel's own code, and with user rights is refused
-//                  on an administrator prompt with a notice pointing to Tailscale;
+//                  on UAC, admin windows, the lock and Ctrl+Alt+Del screens with a panel that says
+//                  why (worded per surface) and links to getting Tailscale;
 //   stats box    — the toolbar's quality monitor shows the machine's fps, send queue and the
 //                  measured round trip, and goes away when switched off;
+//   capped       — on a surface a capped session (capped:true, the tunnel door) can only watch,
+//                  Control and privacy mode are dimmed with what to do instead;
+//   relay code   — a direct session's menu ("Code for PPM (relay)") asks the machine for a relay
+//                  code, shows it with Copy and when it stops working, and that code enrols the
+//                  relay page; neither the relay's menu nor its enrolment screen offers what does
+//                  not apply there (no relay code, no scan without a relay passkey);
 //   button sizes — 28px with text on desktop, 26px on a phone.
 // Screenshots go to $PPM_CONSOLE_HOST_SHOTS (default plans/reports/console-host-B-261201).
 //
@@ -129,6 +135,30 @@ async function enrol(frame, code) {
   return until(() => frame.locator('[data-testid="console-host-viewer"]').count(), 15_000);
 }
 
+/** The way-out panel: its reason, title and the links it offers. */
+async function escapePanel(page) {
+  const panel = page.locator('[data-testid="console-host-escape"]');
+  if (!(await panel.count())) return null;
+  const href = async (id) => {
+    const l = page.locator(`[data-testid="console-host-escape-${id}"]`);
+    return (await l.count()) ? l.getAttribute("href") : null;
+  };
+  return {
+    reason: await panel.getAttribute("data-reason"),
+    title: await page.locator('[data-testid="console-host-escape-title"]').innerText(),
+    // count() first: innerText() on a missing element waits for it for 30 s.
+    extra: (await page.locator('[data-testid="console-host-escape-extra"]').count())
+      ? await page.locator('[data-testid="console-host-escape-extra"]').innerText() : null,
+    open: await href("open-tailscale"),
+    get: await href("get-tailscale"),
+  };
+}
+const escapeReason = (page, reason, ms = 5000) => until(async () => (await escapePanel(page))?.reason === reason, ms);
+const closeEscape = async (page) => {
+  await page.locator('[data-testid="console-host-escape-close"]').click();
+  return until(async () => (await page.locator('[data-testid="console-host-escape"]').count()) === 0, 3000);
+};
+
 async function height(frame, testid) {
   return frame.locator(`[data-testid="${testid}"]`).first().evaluate((el) => Math.round(el.getBoundingClientRect().height));
 }
@@ -173,6 +203,17 @@ try {
 
     await page.locator('[data-testid="console-host-sas"]').click();
     check("direct: Ctrl+Alt+Del is sent as a real one", !!(await until(async () => (await count("direct", "sas")) >= 1)));
+
+    // ---- the relay code item ----
+    await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+    check("direct: the settings menu offers Code for PPM (relay)",
+      (await page.locator('[data-testid="remote-desktop-action-relay-code"]').innerText().catch(() => "")).includes("Code for PPM (relay)"));
+    await page.locator('[data-testid="remote-desktop-action-relay-code"]').dispatchEvent("click");
+    const desktopCode = await until(() => page.locator('[data-testid="console-host-relay-code-value"]').innerText(), 8000);
+    check("direct: choosing it shows the relay code", desktopCode === CODES.relay, desktopCode ?? "");
+    await shot(page, "desktop-1440-direct-relay-code");
+    await page.locator('[data-testid="console-host-relay-code"]').getByRole("button", { name: "Done" }).click();
+    await page.keyboard.press("Escape").catch(() => {});
 
     // ---- the stats box ----
     const statsButton = page.getByRole("button", { name: "Toggle stats overlay" });
@@ -252,6 +293,44 @@ try {
     await page.mouse.click(720, 450);
     check("embedded: input flows again once uncovered", !!(await until(async () => (await count("direct", "input")) > beforeCover)));
 
+    // Chromium judges a cross-origin frame as a whole: a badge over its corner, far from the
+    // picture, still counts as covering. Beside the frame it does not.
+    await page.evaluate(() => window.__badge("over"));
+    check("embedded: a badge over the frame's corner counts as covering (the whole frame is judged)",
+      !!(await until(() => frame.locator('[data-testid="console-host-obscured"]').count(), 5000)));
+    await shot(page, "desktop-1440-embedded-badge-over-frame");
+    await page.evaluate(() => window.__badge("beside"));
+    await until(async () => (await frame.locator('[data-testid="console-host-obscured"]').count()) === 0, 5000);
+    const beforeBadge = await count("direct", "input");
+    await page.mouse.click(720, 450);
+    check("embedded: a badge beside the frame, not over it, does not stop input",
+      !!(await until(async () => (await count("direct", "input")) > beforeBadge, 3000))
+        && (await frame.locator('[data-testid="console-host-obscured"]').count()) === 0);
+    await page.evaluate(() => window.__badge(null));
+
+    await page.evaluate(() => window.__shift(-300));
+    await sleep(400);
+    const beforeShift = await count("direct", "input");
+    await page.mouse.click(400, 450);
+    check("embedded: a frame partly off screen still takes clicks on the part that shows",
+      !!(await until(async () => (await count("direct", "input")) > beforeShift, 3000))
+        && (await frame.locator('[data-testid="console-host-obscured"]').count()) === 0);
+    await page.evaluate(() => window.__shift(0));
+    await sleep(300);
+
+    await page.evaluate(() => window.__chip(true));
+    check("embedded: a small thing over the picture still stops input", !!(await until(() => frame.locator('[data-testid="console-host-obscured"]').count(), 5000)));
+    const beforeChip = await count("direct", "input");
+    await page.mouse.click(500, 300);
+    await sleep(600);
+    check("embedded: nothing is sent while the picture is covered", (await count("direct", "input")) === beforeChip);
+    const notice = await frame.locator('[data-testid="console-host-obscured"]').innerText().catch(() => "");
+    check("embedded: the notice says to close or move what is over it",
+      notice.includes("Close or move the window, menu or badge that is over it") && notice.includes("drag Remote Desktop clear of it"), notice);
+    await shot(page, "desktop-1440-embedded-chip-covering");
+    await page.evaluate(() => window.__chip(false));
+    await until(async () => (await frame.locator('[data-testid="console-host-obscured"]').count()) === 0, 5000);
+
     await frame.locator('[data-testid="console-host-file-input"]').setInputFiles({ name: "report.txt", mimeType: "text/plain", buffer: Buffer.from("hello") });
     check("embedded: a chosen file is handed to the parent", !!(await until(() => page.evaluate(() => window.__files.includes("report.txt")))));
     await frame.locator('[data-testid="console-host-pull-files"]').click();
@@ -261,25 +340,36 @@ try {
     // ---- relay ----
     await page.goto(`${ORIGIN}/relay/`);
     check("relay: a new device is asked for a relay code", !!(await gateState(page, "needs-enroll")));
+    check("relay: no scan is offered to a device with no relay passkey",
+      (await page.locator('[data-testid="console-host-scan-enrolled"]').count()) === 0 && (await page.locator('[data-testid="console-host-scan"]').count()) === 0);
     check("relay: enrolment with the relay code opens the session", !!(await enrol(page, CODES.relay)));
     await picture(page, "relay H.264 (WebCodecs)");
-    await page.locator('[data-testid="console-host-control-toggle"]').click();
-    await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
-    await surface("relay", "uac");
-    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
-    const relayInputs = await presses("relay");
-    await page.locator('[data-testid="remote-desktop-canvas"]').click();
-    const refused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000);
-    check("relay: an administrator prompt cannot be clicked through PPM", !!refused && (await presses("relay")) === relayInputs);
-    check("relay: the notice says to use Tailscale or the machine's own address",
-      refused ? (await page.locator('[data-testid="console-host-blocked"]').innerText()).includes("Through PPM you can only watch this screen") : false);
+
+    // The relay has the machine's full rights: nothing is dimmed and every surface can be used.
+    const control = page.locator('[data-testid="console-host-control-toggle"]');
+    await control.click();
+    await until(async () => (await control.getAttribute("aria-pressed")) === "true");
+    for (const kind of ["uac", "lock"]) {
+      await surface("relay", kind);
+      await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === kind);
+      check(`relay: Control is not dimmed on the ${kind} surface`,
+        (await control.getAttribute("aria-disabled")) === null && (await page.locator('[data-testid="console-host-control-hint"]').count()) === 0);
+      const before = await presses("relay");
+      await page.locator('[data-testid="remote-desktop-canvas"]').click();
+      check(`relay: a click on the ${kind} surface reaches the machine`, !!(await until(async () => (await presses("relay")) > before)));
+      check(`relay: no refusal panel on the ${kind} surface`, (await page.locator('[data-testid="console-host-escape"]').count()) === 0);
+    }
+    await shot(page, "desktop-1440-relay-lock-full-rights");
+    const sasBefore = await count("relay", "sas");
+    await page.locator('[data-testid="console-host-sas"]').click();
+    check("relay: Ctrl+Alt+Del reaches the machine", !!(await until(async () => (await count("relay", "sas")) > sasBefore)));
     check("relay: no fingerprint prompt (the service offers no confirmation)", (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0
       && (await page.locator('[data-testid="console-host-approve-action"]').count()) === 0);
-    await shot(page, "desktop-1440-relay-uac-needs-direct");
-    await page.locator('[data-testid="console-host-sas"]').click();
-    await sleep(500);
-    check("relay: Ctrl+Alt+Del on the administrator prompt is refused too", (await count("relay", "sas")) === 0);
     await surface("relay", "desktop");
+    await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+    check("relay: privacy mode is offered, not dimmed",
+      (await page.locator('[data-testid="remote-desktop-privacy-toggle"]').getAttribute("aria-disabled")) === null);
+    await page.keyboard.press("Escape").catch(() => {});
 
     // ---- tunnel door ----
     await page.goto(TUNNEL);
@@ -289,18 +379,69 @@ try {
     await picture(page, "tunnel JPEG");
     const badge = await page.locator('[data-testid="console-host-surface"]').innerText();
     check("tunnel: the badge names the machine's own address", badge.includes("Own address"), badge);
-    await page.locator('[data-testid="console-host-control-toggle"]').click();
-    await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
-    await surface("tunnel", "uac");
-    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+    const tControl = page.locator('[data-testid="console-host-control-toggle"]');
+    await tControl.click();
+    await until(async () => (await tControl.getAttribute("aria-pressed")) === "true");
+    const hint = () => page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "");
+    const onSurface = async (kind) => {
+      await surface("tunnel", kind);
+      await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === kind);
+    };
+
+    // UAC: dimmed, answered not closed.
+    await onSurface("uac");
+    check("tunnel (capped:true): Control is dimmed on the UAC prompt, answer it over Tailscale or at the machine",
+      !!(await until(async () => (await tControl.getAttribute("aria-disabled")) === "true", 3000)) && (await hint()) === "Answer it over Tailscale or at the machine");
+    // Dimmed by aria-disabled, which Playwright will not click; a person still can.
+    await tControl.click({ force: true });
+    check("tunnel: a click on the dimmed Control says why", !!(await escapeReason(page, "uac")));
+    const uacPanel = await escapePanel(page);
+    check("tunnel: the panel names the UAC prompt and that it can only be answered, not closed",
+      uacPanel?.title === "An administrator prompt (UAC) is waiting" && uacPanel?.extra === "Answer it over Tailscale or at the machine"
+        && !(await page.locator('[data-testid="console-host-escape"]').innerText()).toLowerCase().includes("close the admin window"), JSON.stringify(uacPanel));
+    check("tunnel: without the machine's Tailscale address, only Get Tailscale is offered",
+      uacPanel?.open === null && uacPanel?.get === "https://tailscale.com/download"
+        && (await page.locator('[data-testid="console-host-escape"] a').count()) === 1
+        && (await page.locator('[data-testid="console-host-escape"]').innerText()).includes("Through this address"));
+    check("buttons with text in the panel are 28px on desktop", (await height(page, "console-host-escape-get-tailscale")) === 28, `${await height(page, "console-host-escape-get-tailscale")}px`);
+    await shot(page, "desktop-1440-tunnel-uac-escape");
+    check("tunnel: the panel closes with its close button", !!(await closeEscape(page)));
+    check("tunnel: Control was not turned off by the panel", (await tControl.getAttribute("aria-pressed")) === "true");
     const tunnelInputs = await presses("tunnel");
     await page.locator('[data-testid="remote-desktop-canvas"]').click();
-    const tunnelRefused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000);
-    check("tunnel: with user rights, an administrator prompt cannot be clicked", !!tunnelRefused && (await presses("tunnel")) === tunnelInputs);
-    check("tunnel: the notice points to Tailscale",
-      tunnelRefused ? (await page.locator('[data-testid="console-host-blocked"]').innerText()).includes("Through this address you can only watch this screen. To click it, open Remote Desktop over Tailscale.") : false);
-    await shot(page, "desktop-1440-tunnel-uac-needs-direct");
-    await surface("tunnel", "desktop");
+    check("tunnel: a click on the UAC prompt is refused, and the panel says why",
+      !!(await escapeReason(page, "uac")) && (await presses("tunnel")) === tunnelInputs);
+    const sasAt = Date.now();
+    await page.locator('[data-testid="console-host-sas"]').click();
+    check("tunnel: Ctrl+Alt+Del is refused too, and the panel says it needs full rights",
+      !!(await escapeReason(page, "sas")) && (await count("tunnel", "sas")) === 0, `${Date.now() - sasAt} ms`);
+    await closeEscape(page);
+
+    // An administrator window can be closed; the Ctrl+Alt+Del screen only got past.
+    await onSurface("elevated");
+    check("tunnel: an administrator window: close it, or use Tailscale", (await hint()) === "Close the admin window, or use Tailscale");
+    await tControl.click({ force: true });
+    check("tunnel: its panel adds that closing the window also works", !!(await escapeReason(page, "admin"))
+      && (await escapePanel(page))?.title === "An administrator window is in front" && (await escapePanel(page))?.extra === "Or close the admin window");
+    await shot(page, "desktop-1440-tunnel-elevated-escape");
+    await closeEscape(page);
+    await onSurface("secure");
+    check("tunnel: the Ctrl+Alt+Del screen: unlock or sign in over Tailscale", (await hint()) === "Unlock or sign in over Tailscale");
+    await tControl.click({ force: true });
+    check("tunnel: its panel names the Ctrl+Alt+Del screen", !!(await escapeReason(page, "secure"))
+      && (await escapePanel(page))?.extra === "Unlock or sign in over Tailscale");
+    await closeEscape(page);
+
+    await onSurface("desktop");
+    check("tunnel: back on the desktop, Control can be used again",
+      !!(await until(async () => (await tControl.getAttribute("aria-disabled")) === null && (await page.locator('[data-testid="console-host-control-hint"]').count()) === 0, 3000)));
+    await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+    const privacyItem = page.locator('[data-testid="remote-desktop-privacy-toggle"]');
+    check("tunnel: privacy mode is dimmed in the menu", (await privacyItem.getAttribute("aria-disabled")) === "true");
+    await privacyItem.dispatchEvent("click");
+    check("tunnel: choosing it anyway says it needs full rights", !!(await escapeReason(page, "privacy")));
+    await page.keyboard.press("Escape").catch(() => {});
+    await closeEscape(page);
     await context.close();
   }
 
@@ -308,6 +449,7 @@ try {
   log("\n=== phone 390x844 (touch)");
   {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: ORIGIN });
     const page = await context.newPage();
     await authenticatorFor(context, page);
     await page.goto(`${ORIGIN}/`);
@@ -330,20 +472,109 @@ try {
     await page.locator('[data-testid="remote-desktop-mobile-key-bar"] button', { hasText: "Ctrl+Alt+Del" }).click();
     check("phone: the key bar's Ctrl+Alt+Del sends a real one", !!(await until(async () => (await count("direct", "sas")) > sasBefore)));
     await shot(page, "phone-390-direct-key-bar");
+    await page.getByRole("button", { name: "Keyboard" }).tap();
+
+    // ---- a relay code from the phone's direct session ----
+    await page.getByRole("button", { name: "More" }).tap();
+    const item = page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]');
+    check("phone: the More panel offers Code for PPM (relay)", !!(await until(() => item.count())) && (await item.innerText()).includes("Code for PPM (relay)"));
+    await shot(page, "phone-390-direct-more-relay-code");
+    const asked = await count("direct", "relay-code");
+    await item.tap();
+    const phoneCode = await until(() => page.locator('[data-testid="console-host-relay-code-value"]').innerText(), 8000);
+    check("phone: tapping it asks the machine once and shows the relay code", phoneCode === CODES.relay && (await count("direct", "relay-code")) === asked + 1, phoneCode ?? "");
+    check("phone: the More panel closes so nothing sits under the code", (await page.locator('[data-testid="remote-desktop-mobile-settings"]').count()) === 0);
+    const expiry = await page.locator('[data-testid="console-host-relay-code-expiry"]').innerText();
+    check("phone: the code says when it stops working", /^Works until \d{1,2}:\d{2}.* \(about 10 minutes\)$/.test(expiry.trim()), expiry);
+    await page.locator('[data-testid="console-host-relay-code-copy"]').tap();
+    check("phone: Copy puts the code on the clipboard",
+      (await until(async () => (await page.locator('[data-testid="console-host-relay-code-copy"]').getAttribute("data-copied")) === "yes", 3000))
+        && (await page.evaluate(() => navigator.clipboard.readText())) === phoneCode);
+    check("buttons with text in the relay code panel are 26px on a phone", (await height(page, "console-host-relay-code-copy")) === 26, `${await height(page, "console-host-relay-code-copy")}px`);
+    await shot(page, "phone-390-direct-relay-code");
 
     await page.goto(`${ORIGIN}/relay/`);
     await gateState(page, "needs-enroll");
-    check("phone relay: enrolment opens the session", !!(await enrol(page, CODES.relay)));
+    check("phone relay: no scan is offered to a device with no relay passkey",
+      (await page.locator('[data-testid="console-host-scan-enrolled"]').count()) === 0);
+    await shot(page, "phone-390-relay-enroll-no-scan");
+    check("phone relay: the copied code enrols the relay page", !!(await enrol(page, phoneCode ?? CODES.relay)));
+    await page.getByRole("button", { name: "More" }).tap();
+    await until(() => page.locator('[data-testid="remote-desktop-mobile-settings"]').count());
+    check("phone relay: the More panel has no relay code item", (await page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]').count()) === 0);
+    await page.getByRole("button", { name: "More" }).tap();
     await picture(page, "phone relay H.264");
     await page.locator('[data-testid="console-host-control-toggle"]').tap();
     await surface("relay", "lock");
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "lock");
+    check("phone relay: on the lock screen Control is not dimmed (the relay has full rights)",
+      (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-disabled")) === null
+        && (await page.locator('[data-testid="console-host-control-hint"]').count()) === 0);
     const relayBefore = await presses("relay");
     const b2 = await page.locator('[data-testid="remote-desktop-mobile-stage-container"]').boundingBox();
     await page.touchscreen.tap(b2.x + b2.width / 2, b2.y + b2.height / 2);
-    check("phone relay: a tap on the lock screen is refused with the notice",
-      !!(await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000)) && (await presses("relay")) === relayBefore);
-    await shot(page, "phone-390-relay-lock-needs-direct");
+    check("phone relay: a tap on the lock screen reaches the machine", !!(await until(async () => (await presses("relay")) > relayBefore))
+      && (await page.locator('[data-testid="console-host-escape"]').count()) === 0);
+    await page.getByRole("button", { name: "More" }).tap();
+    check("phone relay: privacy mode is offered, not dimmed",
+      (await page.locator('[data-testid="remote-desktop-mobile-privacy-toggle"]').getAttribute("aria-disabled")) === null);
+    await page.getByRole("button", { name: "More" }).tap();
+    await shot(page, "phone-390-relay-lock-full-rights");
+    await surface("relay", "desktop");
+
+    // ---- the tunnel door with user rights, on the phone ----
+    await page.goto(TUNNEL);
+    await gateState(page, "needs-enroll");
+    check("phone tunnel: enrolment opens the session", !!(await enrol(page, CODES.tunnel)));
+    const pControl = page.locator('[data-testid="console-host-control-toggle"]');
+    await pControl.tap();
+    await until(async () => (await pControl.getAttribute("aria-pressed")) === "true");
+    await surface("tunnel", "lock");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "lock");
+    check("phone tunnel: on the lock screen Control is dimmed: unlock or sign in over Tailscale",
+      !!(await until(async () => (await pControl.getAttribute("aria-disabled")) === "true", 3000))
+        && (await page.locator('[data-testid="console-host-control-hint"]').innerText().catch(() => "")) === "Unlock or sign in over Tailscale");
+    await page.getByRole("button", { name: "More" }).tap();
+    const phonePrivacy = page.locator('[data-testid="remote-desktop-mobile-privacy-toggle"]');
+    check("phone tunnel: privacy mode is dimmed too",
+      !!(await until(async () => (await phonePrivacy.getAttribute("aria-disabled")) === "true", 3000)));
+    await shot(page, "phone-390-tunnel-lock-control-dimmed");
+    await phonePrivacy.tap({ force: true });
+    check("phone tunnel: tapping it anyway says it needs full rights, and the More panel closes",
+      !!(await escapeReason(page, "privacy")) && (await page.locator('[data-testid="remote-desktop-mobile-settings"]').count()) === 0);
+    await closeEscape(page);
+    await pControl.tap({ force: true });
+    check("phone tunnel: tapping the dimmed Control says the machine is locked", !!(await escapeReason(page, "locked")));
+    await closeEscape(page);
+    const tunnelBefore = await presses("tunnel");
+    const b3 = await page.locator('[data-testid="remote-desktop-mobile-stage-container"]').boundingBox();
+    await page.touchscreen.tap(b3.x + b3.width / 2, b3.y + b3.height / 2);
+    check("phone tunnel: a tap on the lock screen is refused, and the panel says why",
+      !!(await escapeReason(page, "locked")) && (await presses("tunnel")) === tunnelBefore);
+    const phonePanel = await escapePanel(page);
+    check("phone tunnel: Get Tailscale is offered, with how to get past the lock screen",
+      phonePanel?.open === null && phonePanel?.get === "https://tailscale.com/download" && phonePanel?.extra === "Unlock or sign in over Tailscale", JSON.stringify(phonePanel));
+    check("buttons with text in the panel are 26px on a phone", (await height(page, "console-host-escape-get-tailscale")) === 26,
+      `${await height(page, "console-host-escape-get-tailscale")}px`);
+    await shot(page, "phone-390-tunnel-lock-escape");
+    // The panel sits over the middle of the picture; close it so the next tap reaches the machine.
+    await closeEscape(page);
+    await surface("tunnel", "uac");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+    await page.touchscreen.tap(b3.x + b3.width / 2, b3.y + b3.height / 2);
+    check("phone tunnel: on the UAC prompt the panel says to answer it, not close it", !!(await escapeReason(page, "uac"))
+      && (await escapePanel(page))?.title === "An administrator prompt (UAC) is waiting" && (await escapePanel(page))?.extra === "Answer it over Tailscale or at the machine"
+      && (await page.locator('[data-testid="console-host-control-hint"]').innerText()) === "Answer it over Tailscale or at the machine");
+    await shot(page, "phone-390-tunnel-uac-escape");
+    const overlap = await page.evaluate(() => {
+      const hint = document.querySelector('[data-testid="console-host-control-hint"]')?.getBoundingClientRect();
+      const others = [...document.querySelectorAll("button")].filter((b) => b.closest('[data-testid="console-host-session-bar"]') === null)
+        .map((b) => b.getBoundingClientRect()).filter((r) => r.top < 140);
+      return !!hint && others.some((r) => r.left < hint.right && r.right > hint.left && r.top < hint.bottom && r.bottom > hint.top);
+    });
+    check("phone tunnel: the note beside Control is not covered by the file buttons", !overlap);
+    await closeEscape(page);
+    await surface("tunnel", "desktop");
     await context.close();
   }
 } catch (e) {

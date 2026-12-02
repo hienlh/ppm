@@ -22,9 +22,34 @@ export const SURFACE_LABEL: Record<SurfaceKind, string> = {
   unknown: "Unknown screen",
 };
 
+/**
+ * Whether this session acts with the signed-in user's rights only: the service says so in
+ * `session.capped` (the tunnel door unless an administrator gave it full rights). The relay has
+ * the machine's full rights, so the door alone decides nothing.
+ */
+export function isCappedSession(session: { capped: boolean } | null | undefined): boolean {
+  return session?.capped === true;
+}
+
+/**
+ * What to do instead, shown beside a dimmed Control button, when a capped session faces a
+ * surface it can only watch. Null when Control is usable.
+ */
+export function cappedControlHint(capped: boolean, surface: SurfaceKind): string | null {
+  if (!capped) return null;
+  switch (surface) {
+    // An admin window can be closed; a UAC prompt can only be answered, and the lock, sign-in and
+    // secure (Ctrl+Alt+Del) screens only got past.
+    case "elevated": return "Close the admin window, or use Tailscale";
+    case "uac": return "Answer it over Tailscale or at the machine";
+    case "lock": case "login": case "secure": return "Unlock or sign in over Tailscale";
+    default: return null;
+  }
+}
+
 export function blockedText(b: ConsoleBlocked, path: Path = "direct"): string {
   switch (b.reason) {
-    // A capped session (PPM's relay, or the machine's own Cloudflare name with ordinary rights)
+    // A capped session (the machine's own Cloudflare name with ordinary rights)
     // can watch the sign-in, lock, UAC, secure and administrator surfaces but not use them, and
     // cannot turn on privacy mode on the desktop either.
     case "needs-direct": {
@@ -57,10 +82,14 @@ export interface ConsoleHostSessionBarProps {
   compact?: boolean;
   /** Offered on the relay when the console shows a surface that needs a fingerprint per action. */
   onApproveAction?: () => void;
+  /** Set when this session can only watch the surface in front: Control is dimmed and this says why. */
+  controlHint?: string | null;
+  /** A tap on the dimmed Control: shows where it can be done instead. */
+  onControlBlocked?: () => void;
 }
 
 export function ConsoleHostSessionBar({
-  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction,
+  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction, controlHint, onControlBlocked,
 }: ConsoleHostSessionBarProps) {
   const [showBlocked, setShowBlocked] = useState<ConsoleBlocked | null>(null);
   useEffect(() => {
@@ -96,14 +125,31 @@ export function ConsoleHostSessionBar({
         </span>
         <Button
           variant={controlEnabled ? "default" : "secondary"}
-          className={TEXT_BUTTON}
-          onClick={() => onSetControl(!controlEnabled)}
+          className={cn(TEXT_BUTTON, controlHint && "opacity-50")}
+          // Dimmed rather than disabled: a tap still answers, with where it can be done instead.
+          onClick={() => (controlHint ? onControlBlocked?.() : onSetControl(!controlEnabled))}
           aria-pressed={controlEnabled}
+          aria-disabled={controlHint ? true : undefined}
+          data-dimmed={controlHint ? "true" : undefined}
+          aria-describedby={controlHint ? "console-host-control-hint" : undefined}
           data-testid="console-host-control-toggle"
         >
           {controlEnabled ? <Hand className="size-3.5" /> : <Eye className="size-3.5" />}
           {controlEnabled ? "Control" : "View only"}
         </Button>
+        {controlHint && (
+          <span
+            id="console-host-control-hint"
+            className={cn(
+              "inline-flex items-center bg-black/70 text-[11.5px] text-white",
+              // On a phone the file buttons sit at the right of this row: wrap rather than run under them.
+              compact ? "max-w-[11.5rem] rounded-lg px-[5px] py-1 leading-tight" : "h-7 rounded-full px-2.5",
+            )}
+            data-testid="console-host-control-hint"
+          >
+            {controlHint}
+          </span>
+        )}
         {onApproveAction && (
           <Button className={TEXT_BUTTON} onClick={onApproveAction} data-testid="console-host-approve-action">
             <ShieldCheck className="size-3.5" /> Approve with fingerprint
@@ -134,7 +180,7 @@ export function ConsoleHostSessionBar({
       )}
       {obscured && (
         <div className="pointer-events-auto max-w-md rounded-lg bg-amber-500/95 px-3 py-2 text-xs text-black" data-testid="console-host-obscured">
-          Something is covering Remote Desktop, so clicks are not sent.
+          Something on the page is over Remote Desktop, so clicks are not sent. Close or move the window, menu or badge that is over it, or drag Remote Desktop clear of it.
         </div>
       )}
       {showBlocked && (

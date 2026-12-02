@@ -21,6 +21,7 @@ function RelayPage() {
     <ConsoleHostViewer
       url={`ws://${location.host}/ws/console-host-relay`}
       path="relay"
+      escapeRoutes={{ directOrigin: location.origin }}
       settings={settings}
       embedded={false}
       files={{

@@ -69,7 +69,7 @@ viewer                                                 service
    for the service's own page over Tailscale, `tunnel` for the service's own page on the owner's Cloudflare hostname,
    `relay` through PPM. A `hello.path` other than the door it arrived on is refused (`bye{protocol}`) before any key is made.
    The tunnel door has its own passkeys (enrolled under its hostname), codes, tickets and limits (section 2.4). By
-   default a tunnel session acts with the signed-in user's rights, like the relay: input on sign-in, lock, UAC, the secure
+   default a tunnel session acts with the signed-in user's rights (`session.capped: true`): input on sign-in, lock, UAC, the secure
    desktop and admin windows, Ctrl+Alt+Del and privacy mode get `blocked{needs-direct}`. An administrator can give the door
    full rights (`set-tunnel --full`, admin pipe); then it acts like the direct path.
    The tunnel door is served at `https://<hostname>/` through the owner's Cloudflare tunnel, which reaches the service
@@ -160,24 +160,30 @@ An administrator clears a lockout with `ppm-console-host.exe reopen <direct|rela
 and answers `blocked{reason:"view-only"}` until the viewer sends `control{enabled:true}`. Releases
 (key-up, button-up, `release-all`) always pass, so nothing stays held down.
 
-**The relay acts with the signed-in user's rights.** Both paths see every surface. On the relay, input
-and `sas` on a **sensitive** surface (`login`, `lock`, `uac`, `secure`, `elevated`) are dropped with
-`blocked{reason:"needs-direct", surface}`; on the normal desktop, a relay click or key that lands on an
-admin window is refused where it is injected and reported as `blocked{reason:"needs-direct",
-surface:"elevated"}`. Releases always pass. `confirm-begin` on the relay is answered
-`blocked{reason:"needs-direct"}` and `caps.confirm` is `false`. Acting on sensitive surfaces is the direct
-path's job: Tailscale, or the service's own address (D19). `capped` is always `false`.
+**The relay has the direct path's rights** (the owner's decision, security design D18.4): a relay session
+acts on every surface, sign-in, lock, UAC, the secure desktop and admin windows included, sends Ctrl+Alt+Del
+and may turn privacy mode on; `session.capped` is `false`, as on the direct path. Every path sees every
+surface.
 
-### 3.1 Confirming an action on the relay (not offered)
+**A capped session acts with the signed-in user's rights.** Only the tunnel door is capped, by default
+(`session.capped: true`; an administrator can give it full rights, section 2.4). On a capped session, input
+and `sas` on a **sensitive** surface (`login`, `lock`, `uac`, `secure`, `elevated`) are dropped with
+`blocked{reason:"needs-direct", surface}`; on the normal desktop, a click or key that lands on an admin
+window is refused where it is injected and reported as `blocked{reason:"needs-direct", surface:"elevated"}`.
+Releases always pass. `confirm-begin` on a capped session is answered `blocked{reason:"needs-direct"}` (on a
+session with full rights, `blocked{unsupported}`: there is nothing to confirm) and `caps.confirm` is `false`.
+Acting on sensitive surfaces is the job of a session with full rights: the direct path or the relay.
+
+### 3.1 Confirming an action on a capped session (not offered)
 
 Kept in the protocol and in the service, switched off (`caps.confirm: false`): no current service sends
 `confirm-challenge`. When a service offers it (`caps.confirm: true`), input and `sas` on a **sensitive** surface (`login`, `lock`, `uac`,
 `secure`, `elevated`) are dropped with `blocked{reason:"needs-confirm", surface}` unless a confirmation for
-that surface is open. Releases always pass. The direct path never asks.
+that surface is open. Releases always pass. A session with full rights never asks.
 
 1. Viewer → `confirm-begin` (no fields: the service picks what is confirmed, never the viewer). On a
    sensitive surface it confirms that surface. On the normal desktop it confirms `elevated`: there,
-   relay input is checked where it is injected, and a click aimed at an admin window that is not in
+   capped input is checked where it is injected, and a click aimed at an admin window that is not in
    front or under the pointer (or a key while one is in front) is refused and reported as
    `blocked{reason:"needs-confirm", surface:"elevated"}`. A confirmation for `elevated` holds across the
    normal desktop with or without an admin window in front.
@@ -196,37 +202,37 @@ that surface is open. Releases always pass. The direct path never asks.
    `confirmed{n, surface, untilMs}`: input on `surface` is accepted until `untilMs` (10 s) **or until the
    surface changes**, whichever comes first. It covers **one appearance** of the surface: one UAC prompt, one lock or
    sign-in screen, one admin process. A second prompt or another admin window needs a new confirmation, and a
-   resume drops any open one. A wrong confirmation is `bye{reason:"auth-failed"}` and counts
-   as a failed sign-in on the relay.
+   resume drops any open one. A wrong confirmation, or one nobody asked for, is `bye{reason:"auth-failed"}`
+   and counts as a failed sign-in on that path.
 
 ### Viewer → service (sealed control)
 
 | Message | Meaning / limits |
 |---|---|
 | `input{e}` | `e.k`: `pointer{x,y,button?,down?}` (x, y fractions 0..1 of the shown display; `button` ∈ left/right/middle, with `down`), `wheel{dy,dx?}` (\|v\| ≤ 12000), `key{code,down}` (`KeyboardEvent.code`, ASCII alnum ≤ 32), `text{text}` (1-256 chars, no control chars except `\n` `\t`), `release-all`. ≤ 120 events/s |
-| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, with full rights only (the direct path, or the tunnel door when an administrator gave it full rights); a capped session gets `blocked{needs-direct}` |
+| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, with full rights only (the direct path, the relay, or the tunnel door when an administrator gave it full rights); a capped session gets `blocked{needs-direct}` |
 | `control{enabled}` | Turn input on or off |
 | `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
 | `display{id}` | Choose a display by `displays[].id` |
 | `audio{on}` | Speaker loopback on/off: what the machine's speakers play, never a microphone. Off at the start of every session, a resume included; answered `audio{on}`, or `blocked{unsupported}` when `caps.audio` is false. No control needed. Nothing is sent while sign-in, lock, UAC or the secure desktop shows, for any session (Narrator reads a typed PIN aloud): sound stops as soon as the service sees the surface change, at most about a quarter of a second later (the console is observed every 250 ms), and what was captured meanwhile is skipped, never sent late. Audio frames (`0x12`) follow from that moment: Opus, stereo, 48 kHz, 20 ms, about 64 kbit/s, nothing while nothing plays |
-| `clipboard{text}` | Paste into the host, ≤ 1 MB. Needs control on (else `blocked{view-only}`), the normal desktop only (sign-in, lock, UAC: `blocked{not-desktop}`; an admin window in front on a capped session, the relay or the tunnel door by default: `blocked{needs-direct}`). One paste or pull per 250 ms (`blocked{rate-limited}`). Not answered |
+| `clipboard{text}` | Paste into the host, ≤ 1 MB. Needs control on (else `blocked{view-only}`), the normal desktop only (sign-in, lock, UAC: `blocked{not-desktop}`; an admin window in front on a capped session, i.e. the tunnel door by default: `blocked{needs-direct}`). One paste or pull per 250 ms (`blocked{rate-limited}`). Not answered |
 | `clipboard-pull` | Ask for the host clipboard, same rules as `clipboard`. Answered by `clipboard{text}`, or `blocked{unsupported}` when it holds no text, is over 1 MB, or the clipboard or the console does not answer in time |
-| `privacy{on}` | Black screen and blocked mouse and keyboard at the machine; the pictures still show the desktop. Full rights only (the relay, and the tunnel door by default: `blocked{needs-direct}`), control on, from the normal desktop (`blocked{not-desktop}`); `on: false` always passes. Answered `privacy{on}` with what actually happened (`on: false` if the machine could not do it, e.g. Windows older than 10 2004). Off at the start of every session, a resume included; turned off when the session that turned it on ends, when that session is no longer the open one, and by the machine itself after 10 s with nobody watching. Sign-in, lock and UAC are not covered: they show on their own desktop. Privacy mode ends (answered `privacy{on:false}`) when the console leaves the normal desktop: Ctrl+Alt+Del at the machine, locking, or a UAC prompt; Ctrl+Alt+Del also lifts the input block |
+| `privacy{on}` | Black screen and blocked mouse and keyboard at the machine; the pictures still show the desktop. Full rights only (the direct path or the relay; a capped session, i.e. the tunnel door by default: `blocked{needs-direct}`), control on, from the normal desktop (`blocked{not-desktop}`); `on: false` always passes. Answered `privacy{on}` with what actually happened (`on: false` if the machine could not do it, e.g. Windows older than 10 2004). Off at the start of every session, a resume included; turned off when the session that turned it on ends, when that session is no longer the open one, and by the machine itself after 10 s with nobody watching. Sign-in, lock and UAC are not covered: they show on their own desktop. Privacy mode ends (answered `privacy{on:false}`) when the console leaves the normal desktop: Ctrl+Alt+Del at the machine, locking, or a UAC prompt; Ctrl+Alt+Del also lifts the input block |
 | `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
 | `enroll-code-request` | Direct sessions only: get a relay enrollment code |
-| `confirm-begin` | Relay: ask for a confirmation of the current sensitive surface (section 3.1) |
-| `confirm{n, credId, authenticatorData, clientDataJSON, signature}` | Relay: the passkey assertion for confirmation `n` |
+| `confirm-begin` | A capped session: ask for a confirmation of the current sensitive surface (section 3.1, not offered) |
+| `confirm{n, credId, authenticatorData, clientDataJSON, signature}` | A capped session: the passkey assertion for confirmation `n` |
 
 ### Service → viewer (sealed control)
 
 | Message | Meaning |
 |---|---|
-| `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `expiresAt` = Unix ms of the 8-hour cap |
+| `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `capped`: `true` when the session acts with the signed-in user's rights only (the tunnel door unless an administrator gave it full rights), `false` on the direct path and the relay (section 3). `expiresAt` = Unix ms of the 8-hour cap |
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
-| `blocked{reason, surface}` | `reason` ∈ needs-direct (a capped session, the relay or the tunnel door by default, on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
+| `blocked{reason, surface}` | `reason` ∈ needs-direct (a capped session, i.e. the tunnel door by default, on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
 | `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}`, `cursor{on}` | State actually in force |
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
@@ -341,12 +347,12 @@ target\release\ppm-console-host.exe dev --state <empty temp folder> [options]
   - `{"event":"input","kind":"button|move|wheel|key|text|release-all","surface":"<protocol name>"}`: what
     would have reached the console.
   - `{"event":"sas"}`, `{"event":"log","line"}`, `{"event":"error","line"}`.
-- **stdin**: `surface <kind>` (switch, e.g. to `uac` to test `needs-confirm`), `code direct|relay`,
+- **stdin**: `surface <kind>` (switch, e.g. to `uac`), `code direct|relay`,
   `quit`. Closing stdin also stops it.
 - Proven by `cargo test --test dev_mode_smoke -- --ignored`. That test runs the binary and drives both
   doors from outside:
   - the direct path over a WebSocket (enroll, control, click);
-  - the relay over the pipe (enroll on localhost, `needs-confirm` on UAC, confirm, click).
+  - the relay over the pipe (enroll on localhost, control, a click on UAC that goes through).
 ## 6. Changing this protocol
 
 Change `PROTOCOL.md`, the Rust code and `console-host-protocol.ts` together, regenerate the vectors with
