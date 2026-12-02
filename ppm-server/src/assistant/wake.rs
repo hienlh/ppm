@@ -116,6 +116,9 @@ struct End {
 }
 
 struct Turn {
+    /// Which dispatch this is, so `pump` finds its own turn again after the send even if a migration moved it to another
+    /// key meanwhile, and never takes a turn some other dispatch put under the same key for its own.
+    dispatch: u64,
     batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)>,
     started_at: i64,
     sent: bool,
@@ -130,6 +133,7 @@ struct State {
     retry_at: HashMap<String, i64>,
     handles: Vec<tokio::task::JoinHandle<()>>,
     running: bool,
+    next_dispatch: u64,
 }
 
 struct Inner {
@@ -339,13 +343,16 @@ impl WakeQueue {
             NEWS_OPENER
         };
         let provider_id = (d.provider)(&id).or(live.and_then(|l| l.provider_id)).unwrap_or_else(|| "claude".into());
-        {
+        let dispatch = {
             let mut st = self.0.st.lock().unwrap();
             if st.turns.contains_key(&id) {
                 return;
             }
-            st.turns.insert(id.clone(), Turn { batch: batch.clone(), started_at: now, sent: false, early_end: None });
-        }
+            st.next_dispatch += 1;
+            let dispatch = st.next_dispatch;
+            st.turns.insert(id.clone(), Turn { dispatch, batch: batch.clone(), started_at: now, sent: false, early_end: None });
+            dispatch
+        };
         // The renamed id is looked up before the queue's state is taken again: `canon` reads the chats.
         let result = d
             .control
@@ -353,32 +360,35 @@ impl WakeQueue {
             .await
             .map(|current| (d.canon)(&current));
         let mut st = self.0.st.lock().unwrap();
-        if !st.turns.contains_key(&id) {
+        // This dispatch's turn, wherever it is now: a `Migrated` during the send or the `canon` above moved it to the new id.
+        let Some(key) = st.turns.iter().find(|(_, t)| t.dispatch == dispatch).map(|(k, _)| k.clone()) else {
             return; // stopped meanwhile
-        }
+        };
         match result {
             Err(WakeError::Busy) => {
                 // The turn or card in the way ends with an event that brings this back.
-                st.turns.remove(&id);
+                st.turns.remove(&key);
             }
             Err(WakeError::Other(e)) => {
-                st.turns.remove(&id);
+                st.turns.remove(&key);
                 drop(st);
-                self.record_failure(&id, &batch, &format!("the wake turn could not start: {e}"));
+                self.record_failure(&key, &batch, &format!("the wake turn could not start: {e}"));
             }
             Ok(current) => {
-                let mut turn = st.turns.remove(&id).unwrap();
+                let mut turn = st.turns.remove(&key).unwrap();
                 turn.sent = true;
-                st.times.as_mut().unwrap().entry(id.clone()).or_default().push(now);
+                // A migration seen while the lock was released is newer than what the send answered.
+                let target = if key != id { key.clone() } else { current };
+                if target != key {
+                    Self::move_keys(&mut st, &key, &target);
+                }
+                st.times.as_mut().unwrap().entry(target.clone()).or_default().push(now);
                 self.save_times(&mut st);
                 let early = turn.early_end.take();
-                st.turns.insert(current.clone(), turn);
-                if current != id {
-                    Self::move_keys(&mut st, &id, &current);
-                }
+                st.turns.insert(target.clone(), turn);
                 if let Some(end) = early {
                     drop(st);
-                    self.finish(&current, end);
+                    self.finish(&target, end);
                 }
             }
         }
@@ -692,6 +702,58 @@ pub mod tests {
         assert_eq!(control.sent.lock().unwrap().len(), 1, "the turn started");
         assert!(queue.reporting("a2") && !queue.reporting("a1"), "the turn is kept under the id the provider gave it");
         assert!(held.lock().unwrap().is_empty(), "called under the queue's state: {:?}", held.lock().unwrap());
+    }
+
+    /// The post-send `canon` runs with the queue's state released, so a `Migrated` can move the unsent turn meanwhile. `pump`
+    /// must find its own dispatch at the new key and mark it sent there: not take it for stopped, which left an unsent turn
+    /// at the new id that nothing ever ended (`reporting` false, `tick` expiring only sent turns, every later pump refused).
+    #[tokio::test]
+    async fn a_migration_during_the_post_send_canon_keeps_the_turn_it_moved() {
+        use std::sync::mpsc;
+        let control = Arc::new(FakeControl::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (reached_tx, reached) = mpsc::channel::<()>();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let (reached_tx, release_rx) = (Mutex::new(reached_tx), Mutex::new(release_rx));
+        let mut deps = WakeDeps::new(control.clone(), Arc::new(|| 1_000_000));
+        let c = calls.clone();
+        deps.canon = Arc::new(move |id| {
+            // The second call is `pump`'s own after the send answered "a1": it waits there until the test lets it go.
+            if c.fetch_add(1, Ordering::SeqCst) == 1 {
+                reached_tx.lock().unwrap().send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+            if id == "a1" && c.load(Ordering::SeqCst) > 1 { "a2".into() } else { id.to_owned() }
+        });
+        let queue = WakeQueue::new(deps);
+        let source = Arc::new(FakeSource::default());
+        queue.add_source(source.clone());
+        let (_tx, rx) = broadcast::channel(8);
+        queue.start(rx);
+        source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        let q = queue.clone();
+        let pumping = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(q.pump("a1"));
+        });
+        reached.recv_timeout(Duration::from_secs(10)).expect("pump reached its post-send canon");
+        queue.on_event(Lifecycle::Migrated { old_session_id: "a1".into(), new_session_id: "a2".into() });
+        release.send(()).unwrap();
+        pumping.join().unwrap();
+        assert_eq!(control.sent.lock().unwrap().len(), 1, "the turn started");
+        assert!(queue.reporting("a2"), "the moved turn is the one that was sent");
+        assert_eq!(queue.carried_items("a2", "fake").len(), 1);
+        let ended = |id: &str| Lifecycle::TurnEnded {
+            session_id: id.into(), outcome: Outcome::Done, final_text: Some("Noted.".into()), error: None, cancelled_by: None,
+            turn_still_running: false, origin: Some("watch".into()), stop: None,
+        };
+        queue.on_event(ended("a2"));
+        settle().await;
+        assert_eq!(*source.delivered.lock().unwrap(), [("a2".to_owned(), "Noted.".to_owned())], "its answer delivers the news");
+        assert!(!queue.reporting("a2"), "and ends it");
+        source.items.lock().unwrap().push(FakeSource::item("w2", false, false));
+        queue.pump("a2").await;
+        assert_eq!(control.sent.lock().unwrap().len(), 2, "the next news starts a turn: nothing is left in the way");
+        assert!(queue.reporting("a2"));
     }
 
     #[tokio::test]
