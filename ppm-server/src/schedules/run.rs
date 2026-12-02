@@ -395,162 +395,170 @@ async fn drive_codex(
     if !cwd.is_dir() {
         return Err(format!("Project folder not found: {}", cwd.display()));
     }
-    let (codex_model, codex_effort) = api::db(s.clone(), |db| {
-        let raw: Option<String> = db
-            .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
-            .optional()?;
-        let ai: Value = raw
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<Value>(v).ok())
-            .unwrap_or_else(|| json!({}));
-        let model = ai["providers"]["codex"]["model"]
-            .as_str()
-            .map(str::trim)
-            .filter(|m| !m.is_empty() && !m.to_ascii_lowercase().starts_with("claude"))
-            .map(str::to_owned);
-        let effort = ai["providers"]["codex"]["effort"]
-            .as_str()
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-            .map(str::to_owned);
-        Ok((model, effort))
-    })
-    .await
-    .map_err(|e| e.1)?;
-
-    let mut params = crate::codex::permission(
-        schedule.get("permission_mode").filter(|v| !v.is_null()),
-        None,
-        false,
-        false,
-    )
-    .map_err(|e| e.1)?;
-
-    let account = crate::accounts::session_login(s.clone(), target.session_id.clone(), "codex")
-        .await
-        .map_err(|e| e.1)?;
-    let home = account.as_ref().map(|(_, home)| home.clone());
-    if let (Some(dir), Some(thread_id)) = (&home, &target.codex_thread) {
-        let (server, dir, cwd_buf, tid) = (
-            s.clone(),
-            std::path::PathBuf::from(dir),
-            cwd.to_path_buf(),
-            thread_id.clone(),
-        );
-        tokio::task::spawn_blocking(move || crate::chat::rollout::localize(&server, &dir, &cwd_buf, &tid))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-    }
-
-    let mut rpc = crate::codex::Client::open_with_cli(
-        cli,
-        cwd,
-        home.as_deref().map(Path::new),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    params["cwd"] = json!(cwd);
-    if let Some(ref model) = codex_model {
-        params["model"] = json!(model);
-    }
-    let method = if let Some(ref thread_id) = target.codex_thread {
-        params["threadId"] = json!(thread_id);
-        "thread/resume"
-    } else {
-        "thread/start"
-    };
-    let response = match rpc.request(method, params).await {
-        Ok(r) => r,
-        Err(e) => {
-            rpc.close().await;
-            return Err(e.to_string());
-        }
-    };
-    let Some(canonical) = response["thread"]["id"].as_str().map(str::to_owned) else {
-        rpc.close().await;
-        return Err("Codex returned no thread id".into());
-    };
-    if target.codex_thread.is_none() {
-        let sched_id = schedule["id"].as_i64().unwrap_or(0);
-        let chat_id = target.session_id.clone();
-        let in_chat_sessions = target.in_chat_sessions;
-        let thread = canonical.clone();
-        api::db(s.clone(), move |db| {
-            let tx = db.transaction()?;
-            if in_chat_sessions {
-                tx.execute(
-                    "INSERT INTO codex_sessions(id, thread_id) VALUES (?1, ?2)
-                     ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id",
-                    rusqlite::params![chat_id, thread],
-                )?;
-            }
-            tx.execute(
-                "UPDATE schedules SET session_id=?2, updated_at=datetime('now') WHERE id=?1",
-                rusqlite::params![sched_id, thread],
-            )?;
-            tx.execute(
-                "UPDATE schedule_runs SET session_id=?2 WHERE id=?1",
-                rusqlite::params![run_id, thread],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.1)?;
-    }
-
     let timeout_ms = schedule["timeout_ms"].as_u64().unwrap_or(1_800_000);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let prompt = schedule["prompt"].as_str().unwrap_or("");
-    let mut turn_params = json!({
-        "threadId": canonical,
-        "input": [{"type": "text", "text": prompt, "text_elements": []}],
-    });
-    if let Some(ref model) = codex_model {
-        turn_params["model"] = json!(model);
-    }
-    if let Some(ref effort) = codex_effort {
-        turn_params["effort"] = json!(effort);
-    }
 
+    let mut rpc: Option<crate::codex::Client> = None;
+    let mut canonical: Option<String> = None;
     let mut buffer = Buffer::default();
     let mut errors: Vec<String> = Vec::new();
     let mut context_pct: Option<f64> = None;
     let mut turn_id = String::new();
     let mut saw_delta = false;
 
-    let drove = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        let start = rpc.request("turn/start", turn_params).await?;
+    let drove = tokio::time::timeout_at(deadline, async {
+        let (codex_model, codex_effort) = api::db(s.clone(), |db| {
+            let raw: Option<String> = db
+                .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
+                .optional()?;
+            let ai: Value = raw
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                .unwrap_or_else(|| json!({}));
+            let model = ai["providers"]["codex"]["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.to_ascii_lowercase().starts_with("claude"))
+                .map(str::to_owned);
+            let effort = ai["providers"]["codex"]["effort"]
+                .as_str()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(str::to_owned);
+            Ok((model, effort))
+        })
+        .await
+        .map_err(|e| e.1)?;
+
+        let mut params = crate::codex::permission(
+            schedule.get("permission_mode").filter(|v| !v.is_null()),
+            None,
+            false,
+            false,
+        )
+        .map_err(|e| e.1)?;
+
+        let account = crate::accounts::session_login(s.clone(), target.session_id.clone(), "codex")
+            .await
+            .map_err(|e| e.1)?;
+        let home = account.as_ref().map(|(_, home)| home.clone());
+        if let (Some(dir), Some(thread_id)) = (&home, &target.codex_thread) {
+            let (server, dir, cwd_buf, tid) = (
+                s.clone(),
+                std::path::PathBuf::from(dir),
+                cwd.to_path_buf(),
+                thread_id.clone(),
+            );
+            tokio::task::spawn_blocking(move || crate::chat::rollout::localize(&server, &dir, &cwd_buf, &tid))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+        }
+
+        let client = crate::codex::Client::open_with_cli(
+            cli,
+            cwd,
+            home.as_deref().map(Path::new),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let rpc = rpc.insert(client);
+
+        params["cwd"] = json!(cwd);
+        if let Some(ref model) = codex_model {
+            params["model"] = json!(model);
+        }
+        let method = if let Some(ref thread_id) = target.codex_thread {
+            params["threadId"] = json!(thread_id);
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        let response = rpc.request(method, params).await.map_err(|e| e.to_string())?;
+        let thread = response["thread"]["id"]
+            .as_str()
+            .ok_or_else(|| "Codex returned no thread id".to_owned())?
+            .to_owned();
+        canonical = Some(thread.clone());
+        if target.codex_thread.is_none() {
+            let sched_id = schedule["id"].as_i64().unwrap_or(0);
+            let chat_id = target.session_id.clone();
+            let in_chat_sessions = target.in_chat_sessions;
+            let mapped_thread = thread.clone();
+            api::db(s.clone(), move |db| {
+                let tx = db.transaction()?;
+                if in_chat_sessions {
+                    tx.execute(
+                        "INSERT INTO codex_sessions(id, thread_id) VALUES (?1, ?2)
+                         ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id",
+                        rusqlite::params![chat_id, mapped_thread],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE schedules SET session_id=?2, updated_at=datetime('now') WHERE id=?1",
+                    rusqlite::params![sched_id, mapped_thread],
+                )?;
+                tx.execute(
+                    "UPDATE schedule_runs SET session_id=?2 WHERE id=?1",
+                    rusqlite::params![run_id, mapped_thread],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.1)?;
+        }
+
+        let mut turn_params = json!({
+            "threadId": thread,
+            "input": [{"type": "text", "text": prompt, "text_elements": []}],
+        });
+        if let Some(ref model) = codex_model {
+            turn_params["model"] = json!(model);
+        }
+        if let Some(ref effort) = codex_effort {
+            turn_params["effort"] = json!(effort);
+        }
+
+        let start = rpc
+            .request("turn/start", turn_params)
+            .await
+            .map_err(|e| e.to_string())?;
         turn_id = start["turn"]["id"].as_str().unwrap_or("").to_owned();
         loop {
-            let f = rpc.read().await?;
+            let f = rpc.read().await.map_err(|e| e.to_string())?;
             let p = &f["params"];
             if f.get("id").is_some() {
                 let req_method = f["method"].as_str().unwrap_or("");
                 match req_method {
                     "execCommandApproval" | "applyPatchApproval" => {
-                        rpc.send(&json!({"id": f["id"], "result": {"decision": "denied"}})).await?;
+                        rpc.send(&json!({"id": f["id"], "result": {"decision": "denied"}}))
+                            .await
+                            .map_err(|e| e.to_string())?;
                     }
                     "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                        rpc.send(&json!({"id": f["id"], "result": {"decision": "decline"}})).await?;
+                        rpc.send(&json!({"id": f["id"], "result": {"decision": "decline"}}))
+                            .await
+                            .map_err(|e| e.to_string())?;
                     }
                     _ => {
                         rpc.send(&json!({
                             "id": f["id"],
                             "error": {"code": -32601, "message": "Unsupported schedule approval request"}
                         }))
-                        .await?;
+                        .await
+                        .map_err(|e| e.to_string())?;
                     }
                 }
                 continue;
             }
-            if p["threadId"].as_str().is_some_and(|tid| tid != canonical) {
+            if p["threadId"].as_str().is_some_and(|tid| tid != thread) {
                 continue;
             }
             match f["method"].as_str() {
@@ -592,7 +600,7 @@ async fn drive_codex(
                     } else if status != "completed" {
                         errors.push(format!("result: {status}"));
                     }
-                    return Ok::<(), std::io::Error>(());
+                    return Ok::<(), String>(());
                 }
                 _ => {}
             }
@@ -602,19 +610,26 @@ async fn drive_codex(
 
     match drove {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => errors.push(e.to_string()),
+        Ok(Err(e)) => errors.push(e),
         Err(_) => {
             errors.push(format!("Timed out after {timeout_ms}ms (aborted)"));
-            if !turn_id.is_empty() {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    rpc.request("turn/interrupt", json!({"threadId": canonical, "turnId": turn_id})),
-                )
-                .await;
+            if let Some(mut client) = rpc.take() {
+                if !turn_id.is_empty() {
+                    if let Some(ref tid) = canonical {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            client.request("turn/interrupt", json!({"threadId": tid, "turnId": turn_id})),
+                        )
+                        .await;
+                    }
+                }
+                client.close().await;
             }
         }
     }
-    rpc.close().await;
+    if let Some(client) = rpc.take() {
+        client.close().await;
+    }
 
     let error = (!errors.is_empty()).then(|| errors.join("\n"));
     Ok(Outcome {
@@ -622,7 +637,7 @@ async fn drive_codex(
         output: buffer.text(),
         cost: None,
         context_pct,
-        resolved_session_id: Some(canonical),
+        resolved_session_id: canonical,
     })
 }
 
@@ -897,5 +912,128 @@ for line in sys.stdin:
         let (status6, _, _, err6, _, _) = fetch_run(run6);
         assert_eq!(status6, "error");
         assert!(err6.as_deref().unwrap_or("").contains("unavailable for schedules"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_prompt_schedule_times_out_during_init_or_thread_start_without_turn_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let server = crate::test_server(&home);
+        let sched_id: i64 = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('slow-proj',?,0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Slow Codex','0 9 * * *','codex',?,'HI','bypassPermissions',300,1,'prompt')",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+
+        let mode_file = dir.path().join("delay-mode.txt");
+        let rpc_log = dir.path().join("slow-rpc.jsonl");
+        let fake_codex = dir.path().join("fake-codex-slow.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys, time
+log_path = {rpc_log:?}
+mode_path = {mode_file:?}
+mode = open(mode_path, encoding="utf-8").read().strip()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        if mode == "delay_init":
+            time.sleep(1.0)
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    elif method == "thread/start":
+        if mode == "delay_thread_start":
+            time.sleep(1.0)
+        print(json.dumps({{"id": mid, "result": {{"thread": {{"id": "slow-thr-1"}}}}}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({{"id": mid, "result": {{"turn": {{"id": "turn-unexpected"}}}}}}), flush=True)
+        print(json.dumps({{"method": "turn/completed", "params": {{"threadId": "slow-thr-1", "turn": {{"status": "completed"}}}}}}), flush=True)
+"#
+        );
+        std::fs::write(&fake_codex, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_codex, perms).unwrap();
+
+        let make_run = || {
+            let db = server._db_anchor.lock().unwrap();
+            let sched = super::super::store::get(&db, sched_id).unwrap().unwrap();
+            db.execute(
+                "INSERT INTO schedule_runs(schedule_id, status, session_id, started_at) VALUES(?1, 'running', ?2, ?3)",
+                rusqlite::params![sched_id, sched["session_id"].as_str(), super::super::store::iso_now()],
+            )
+            .unwrap();
+            (sched, db.last_insert_rowid())
+        };
+        let fetch = |run_id: i64| -> (String, Option<String>) {
+            let db = server._db_anchor.lock().unwrap();
+            db.query_row(
+                "SELECT status, error FROM schedule_runs WHERE id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        // 1. Delaying `initialize` past timeout_ms aborts with timeout status and zero thread/start or turn/start.
+        std::fs::write(&mode_file, "delay_init").unwrap();
+        let (sched1, run1) = make_run();
+        let t0 = std::time::Instant::now();
+        execute_with_clis(&server, &sched1, run1, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let elapsed1 = t0.elapsed();
+        let (status1, err1) = fetch(run1);
+        assert_eq!(status1, "error");
+        assert!(err1.as_deref().unwrap_or("").contains("Timed out after 300ms (aborted)"), "err={err1:?}");
+        assert!(elapsed1 < Duration::from_secs(3), "cleanup must stay bounded: {elapsed1:?}");
+        let frames1: Vec<Value> = std::fs::read_to_string(&rpc_log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(frames1.iter().any(|f| f["method"] == "initialize"), "expected initialize: {frames1:?}");
+        assert!(!frames1.iter().any(|f| f["method"] == "thread/start"), "unexpected thread/start: {frames1:?}");
+        assert!(!frames1.iter().any(|f| f["method"] == "turn/start"), "unexpected turn/start: {frames1:?}");
+
+        // 2. Delaying `thread/start` past timeout_ms aborts with timeout status and zero turn/start.
+        let _ = std::fs::remove_file(&rpc_log);
+        std::fs::write(&mode_file, "delay_thread_start").unwrap();
+        let (sched2, run2) = make_run();
+        let t1 = std::time::Instant::now();
+        execute_with_clis(&server, &sched2, run2, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let elapsed2 = t1.elapsed();
+        let (status2, err2) = fetch(run2);
+        assert_eq!(status2, "error");
+        assert!(err2.as_deref().unwrap_or("").contains("Timed out after 300ms (aborted)"), "err={err2:?}");
+        assert!(elapsed2 < Duration::from_secs(3), "cleanup must stay bounded: {elapsed2:?}");
+        let frames2: Vec<Value> = std::fs::read_to_string(&rpc_log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(frames2.iter().any(|f| f["method"] == "thread/start"), "expected thread/start: {frames2:?}");
+        assert!(!frames2.iter().any(|f| f["method"] == "turn/start"), "unexpected turn/start: {frames2:?}");
     }
 }
