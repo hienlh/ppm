@@ -1,12 +1,9 @@
 //! The Assistant's cards on Telegram (`assistant-telegram-manager-cards.ts`): every connected chat gets each card the
 //! outbound gate lets through (`card_outbound.rs`), formatted at the project's detail level, its buttons behind codes and
 //! its message ids recorded as (chat, message) pairs, which is how a reply to it is found. When a card stops waiting,
-//! every copy loses its buttons and says how it ended.
-//!
-//! Not in this build (each is a gap the manager's engine or a later phase fills): an approval or question card (the
-//! relay of the live request), a card's pictures and files, the link to its chat, the pinned card desk, the reminder for
-//! a decision sent silently, threading a card under the user's reply or the card it replaces, waiting notices, and the
-//! Approve / Revert buttons of a rules change. `Live*` are the production pieces on the server's database.
+//! every copy loses its buttons and says how it ended. Includes approval/question card relay, attachments, Open in PPM
+//! links, pinned card desk, silent-send reminders, reply threading, and Approve/Revert buttons for rules changes.
+//! `Live*` are the production pieces on the server's database.
 use super::{
     approval_cards::Relayed,
     buttons::Codes,

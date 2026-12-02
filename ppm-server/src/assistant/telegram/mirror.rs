@@ -24,6 +24,29 @@ use tokio::sync::broadcast;
 /// How long the chats bound to a session are remembered; a stream event asks every few milliseconds.
 const CHATS_TTL_MS: i64 = 2000;
 
+/// Whether the user is at PPM, so mirrored lines and turns go out without a sound (`assistant-telegram-silence.ts`).
+#[derive(Clone)]
+pub struct Silence {
+    /// The `quiet_while_in_ppm` switch is on.
+    pub enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The switch is on and the user typed in PPM or touched a PPM tab within the window.
+    pub in_ppm: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// Which messages of a turn go out without a sound, by who started it (`turnSilence` in `assistant-telegram-mirror.ts`).
+pub fn turn_silence(origin: Option<&str>, silence: Option<&Silence>) -> Option<Arc<dyn Fn(&str) -> bool + Send + Sync>> {
+    let s = silence?;
+    if origin == Some("telegram") {
+        return None;
+    }
+    if origin == Some("ws") {
+        let (enabled, in_ppm) = (s.enabled.clone(), s.in_ppm.clone());
+        return Some(Arc::new(move |phase| if phase == "draft" { enabled() } else { in_ppm() }));
+    }
+    let in_ppm = s.in_ppm.clone();
+    Some(Arc::new(move |_| in_ppm()))
+}
+
 pub struct Mirror(Arc<Inner>);
 
 struct Inner {
@@ -39,6 +62,8 @@ struct Inner {
     approvals: Mutex<Option<ApprovalCards>>,
     /// The pinned card desk; database approval notices leave it when their approval resolves.
     desk: Mutex<Option<Arc<CardsDesk>>>,
+    /// Whether the user is at PPM; none leaves every line and turn loud.
+    silence: Mutex<Option<Silence>>,
 }
 
 impl Mirror {
@@ -59,6 +84,7 @@ impl Mirror {
             turns: Mutex::default(),
             approvals: Mutex::default(),
             desk: Mutex::default(),
+            silence: Mutex::default(),
         }))
     }
 
@@ -70,6 +96,11 @@ impl Mirror {
     /// The pinned card desk, so database notices (`db:<requestId>`) leave when their approval resolves.
     pub fn set_desk(&self, desk: Arc<CardsDesk>) {
         *self.0.desk.lock().unwrap() = Some(desk);
+    }
+
+    /// Whether the user is at PPM, so mirrored lines and turns go out silently while they are.
+    pub fn set_silence(&self, silence: Silence) {
+        *self.0.silence.lock().unwrap() = Some(silence);
     }
 
     /// Reads the bus until it closes or the task is aborted.
@@ -118,9 +149,14 @@ impl Mirror {
                     // A message from Telegram is already on the phone; schedules and sessions speak through their answer.
                     _ => return,
                 };
+                let silence = inner.silence.lock().unwrap().clone();
+                let silent_flag: Option<Arc<dyn Fn() -> bool + Send + Sync>> = silence.map(|s| {
+                    if origin == "ws" { s.enabled } else { s.in_ppm }
+                });
                 for chat in inner.chats_for(&session_id) {
                     let mut opts = SendTaskOptions::new("PPM line");
                     opts.resend_once = false;
+                    opts.silent = silent_flag.clone();
                     let task = send_message_task(&inner.queue, &chat, Message { html: line.clone(), markup: None, fallback_html: None, reply_to: None }, opts);
                     inner.queue.enqueue(&chat, task);
                 }
@@ -223,14 +259,16 @@ impl Inner {
 
     fn renderer(&self, chat: &str, origin: Option<&str>) -> Renderer {
         let backend = self.backend.clone();
+        let silence = self.silence.lock().unwrap().clone();
         Renderer::new(RenderDeps {
             queue: self.queue.clone(),
             state: self.store.clone(),
             chat_id: chat.to_owned(),
-            origin: origin.unwrap_or("telegram").to_owned(),
+            origin: origin.unwrap_or("ws").to_owned(),
             show_tool_calls: Arc::new(move || backend.show_tool_calls()),
             on_delivered: None,
             now_ms: self.now_ms.clone(),
+            silent: turn_silence(origin, silence.as_ref()),
         })
     }
 
@@ -445,5 +483,61 @@ mod tests {
         assert_eq!(r.fake.texts(), ["via bus …"]);
         drop(tx);
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silence_follows_origin_for_mirrored_lines_and_turns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let r = rig();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let in_ppm = Arc::new(AtomicBool::new(false));
+        let (e_ref, p_ref) = (enabled.clone(), in_ppm.clone());
+        r.mirror.set_silence(Silence {
+            enabled: Arc::new(move || e_ref.load(Ordering::SeqCst)),
+            in_ppm: Arc::new(move || p_ref.load(Ordering::SeqCst)),
+        });
+
+        // ws line is silent whenever switch is on (even if in_ppm is false); watch line follows in_ppm.
+        r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), text: "from ppm".into(), origin: "ws".into(), trace_origin: None, image_count: 0 });
+        r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), text: "news".into(), origin: "watch".into(), trace_origin: None, image_count: 0 });
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage");
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[0]["disable_notification"], true, "ws mirrored line follows enabled()");
+        assert!(sends[1].get("disable_notification").is_none(), "watch line follows in_ppm()");
+
+        // ws turn: silent draft (enabled=true), then loud new final when user left PPM (in_ppm=false).
+        *r.control.0.lock().unwrap() = Some("ws".into());
+        r.mirror.handle(text("ws reply"));
+        r.queue.when_idle().await;
+        r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("ws")));
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage");
+        assert_eq!(sends.len(), 4);
+        assert_eq!(sends[2]["disable_notification"], true, "ws draft silent");
+        assert!(sends[3].get("disable_notification").is_none(), "ws final loud when away");
+        assert_eq!(r.fake.sent("deleteMessage").len(), 1);
+
+        // telegram turn stays loud even when enabled=true && in_ppm=true.
+        in_ppm.store(true, Ordering::SeqCst);
+        *r.control.0.lock().unwrap() = Some("telegram".into());
+        r.mirror.handle(text("tg reply"));
+        r.queue.when_idle().await;
+        r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("telegram")));
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage");
+        assert_eq!(sends.len(), 5);
+        assert!(sends[4].get("disable_notification").is_none(), "telegram turn is never silent");
+
+        // unknown origin (None) follows in_ppm(): silent while at PPM, edits in place.
+        *r.control.0.lock().unwrap() = None;
+        r.mirror.handle(text("unknown origin"));
+        r.queue.when_idle().await;
+        r.mirror.handle(ended(TurnOutcome::Done, None, false, None));
+        r.queue.when_idle().await;
+        let sends = r.fake.sent("sendMessage");
+        assert_eq!(sends.len(), 6);
+        assert_eq!(sends[5]["disable_notification"], true);
+        assert_eq!(r.fake.sent("deleteMessage").len(), 1, "silent unknown-origin turn edits in place");
     }
 }

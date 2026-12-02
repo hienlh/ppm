@@ -1410,24 +1410,40 @@ pub async fn upgrade(
     let client_id=q.get("clientId").filter(|s|(8..=64).contains(&s.len()) && s.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-')).cloned();
     let non_viewer=q.get("viewer").is_some_and(|s|s=="0");
     let has_query_origin=q.get("origin").is_some_and(|s|!s.is_empty());
-    match open_with_grant_scope(s,project,id,requested).await {
-        Ok((handle,scope))=>ws.on_upgrade(move |socket| attach(socket, handle, scope, server,assistant,client_id,non_viewer,has_query_origin)),
+    match open_upgrade_target(s,project,id,requested).await {
+        Ok(UpgradeTarget::Live(handle,scope))=>ws.on_upgrade(move |socket| attach(socket, handle, scope, server,assistant,client_id,non_viewer,has_query_origin)),
+        Ok(UpgradeTarget::IdleOnly(idle))=>ws.on_upgrade(move |socket| attach_idle_only(socket, idle, server)),
         Err(error)=>error.into_response(),
     }
 }
+enum UpgradeTarget {
+    Live(Handle, crate::tab_tools::GrantScope),
+    IdleOnly(IdleOnlySession),
+}
 /// What a socket may grant its chat's AI ends with a delete of that chat that came after the socket began, so the scope begins before
 /// the chat is opened: a delete that finishes between `open_session` and `attach` must still revoke this socket (`turn_grants`).
-async fn open_with_grant_scope(s:Server,project:String,session:String,requested:Provider)->Result<(Handle,crate::tab_tools::GrantScope),api::Failure>{
+async fn open_upgrade_target(s:Server,project:String,session:String,requested:Provider)->Result<UpgradeTarget,api::Failure>{
     let scope=crate::tab_tools::GrantScope::begin();
     #[cfg(test)]
     let watched=session.clone();
-    let handle=open_session(s,project,session,requested,OpenPolicy::Any).await?;
-    #[cfg(test)]
-    {
-        let gap=HANDOVER_GAP.lock().unwrap().clone();
-        if let Some((id,reached,release))=gap{if id==watched{reached.notify_one();release.notified().await;}}
+    match open_session_inner(s,project,session,requested,OpenPolicy::Upgrade).await? {
+        OpenResult::Live(handle) => {
+            #[cfg(test)]
+            {
+                let gap=HANDOVER_GAP.lock().unwrap().clone();
+                if let Some((id,reached,release))=gap{if id==watched{reached.notify_one();release.notified().await;}}
+            }
+            Ok(UpgradeTarget::Live(handle,scope))
+        }
+        OpenResult::IdleOnly(idle) => Ok(UpgradeTarget::IdleOnly(idle)),
     }
-    Ok((handle,scope))
+}
+#[cfg(test)]
+async fn open_with_grant_scope(s:Server,project:String,session:String,requested:Provider)->Result<(Handle,crate::tab_tools::GrantScope),api::Failure>{
+    match open_upgrade_target(s,project,session,requested).await? {
+        UpgradeTarget::Live(handle,scope) => Ok((handle,scope)),
+        UpgradeTarget::IdleOnly(idle) => Err(api::Failure(idle.reject_status,idle.reject_message.into())),
+    }
 }
 #[cfg(test)]
 static HANDOVER_GAP:std::sync::Mutex<Option<(String,Arc<tokio::sync::Notify>,Arc<tokio::sync::Notify>)>>=std::sync::Mutex::new(None);
@@ -1807,7 +1823,62 @@ pub(crate) fn transcript_exists(path: &str, id: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenPolicy {
     Any,
+    Upgrade,
     ExistingProject { allow_design: bool },
+}
+
+fn is_safe_segment(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+        && id != "."
+        && id != ".."
+}
+
+fn is_valid_provider_session_id(provider: Provider, id: &str) -> bool {
+    match provider {
+        Provider::Claude | Provider::Codex => uuid::Uuid::parse_str(id).is_ok(),
+        Provider::Antigravity => {
+            uuid::Uuid::parse_str(id).is_ok() || crate::antigravity::history::is_safe_session_id(id)
+        }
+        Provider::Cursor => is_safe_segment(id),
+    }
+}
+
+struct IdleOnlySession {
+    id: String,
+    provider: Provider,
+    title: Option<String>,
+    stop: Option<Value>,
+    stored: Option<String>,
+    reject_status: StatusCode,
+    reject_message: &'static str,
+}
+
+enum OpenResult {
+    Live(Handle),
+    IdleOnly(IdleOnlySession),
+}
+
+fn idle_session_state(
+    id: &str,
+    title: Option<&str>,
+    stop: Option<&Value>,
+    stored: Option<&str>,
+) -> Value {
+    json!({
+        "type": "session_state",
+        "sessionId": id,
+        "phase": "idle",
+        "streamSeq": 0,
+        "pendingApproval": null,
+        "sessionTitle": title,
+        "compactStatus": null,
+        "turnStop": stop,
+        "permissionMode": stored,
+        "boundPermissionMode": null,
+    })
 }
 
 /// Opens (or finds) an existing ordinary chat for scheduled delivery.
@@ -1840,15 +1911,28 @@ pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&s
     result
 }
 async fn open_session(s:Server,project:String,session:String,requested:Provider,policy:OpenPolicy)->Result<Handle,api::Failure>{
+    match open_session_inner(s,project,session,requested,policy).await? {
+        OpenResult::Live(handle) => Ok(handle),
+        OpenResult::IdleOnly(idle) => Err(api::Failure(idle.reject_status,idle.reject_message.into())),
+    }
+}
+async fn open_session_inner(s:Server,project:String,session:String,requested:Provider,policy:OpenPolicy)->Result<OpenResult,api::Failure>{
     let delete_scope = s.chats.begin_scope();
     let raw_session = session.clone();
     let project_name=project.clone();
     let assistant_path=s.home.join("assistant/ppm");
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
-        let valid_id = uuid::Uuid::parse_str(&session).is_ok()
-            || (requested == Provider::Antigravity && crate::antigravity::history::is_safe_session_id(&session))
-            || (requested == Provider::Cursor && !session.is_empty() && !session.contains('/') && !session.contains('\\') && session != "." && session != "..");
+        // Preserve strict per-provider session ID validation for all internal open policies.
+        // Only the WS upgrade path (`OpenPolicy::Upgrade`) permits arbitrary safe path segments
+        // so browser tabs / probes (e.g. `9371`) can receive an idle `session_state` greeting
+        // matching TS `src/server/index.ts` + `src/server/ws/chat.ts`, without creating live
+        // handles or writing DB rows for provider-invalid IDs.
+        let valid_id = if policy == OpenPolicy::Upgrade {
+            is_safe_segment(&session)
+        } else {
+            is_valid_provider_session_id(requested, &session)
+        };
         if !valid_id {
             return Err(api::bad("Invalid session id"));
         }
@@ -1865,10 +1949,18 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
         let assistant=db.query_row("SELECT provider,title FROM assistant_sessions WHERE id=?",[&session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
         let path=if project=="__assistant__"{
             if assistant.is_none(){return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
-            assistant_path.to_string_lossy().into_owned()
+            Some(assistant_path.to_string_lossy().into_owned())
         }else{
             if assistant.is_some(){return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
-            api::project_path(db,&project)?
+            match api::project_path(db,&project) {
+                Ok(p) => Some(p),
+                // Match TS `src/server/index.ts` + `src/server/ws/chat.ts` (`reportUnregisteredProject`):
+                // an authenticated browser chat socket for a deleted/unregistered project still upgrades
+                // and greets with an idle `session_state` rather than failing the HTTP handshake, while
+                // internal callers remain fail-closed and never run without a registered project path.
+                Err(api::Failure(StatusCode::NOT_FOUND, _)) if policy == OpenPolicy::Upgrade => None,
+                Err(e) => return Err(e),
+            }
         };
         let registered_codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let registered_ag=other_provider.as_deref() == Some("antigravity")
@@ -1902,16 +1994,52 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
         } else {
             Provider::Claude
         };
+        let provider_valid = is_valid_provider_session_id(provider, &session);
+        let has_owned_row = row.is_some();
         let title=assistant.or(row).map(|(_,t)|t);
-        let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[&session],|r| r.get::<_,bool>(0))?;
-        let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[&session],|r|r.get(0)).optional()?;
-        let stop:Option<Value>=stop.map(|v|serde_json::from_str(&v)).transpose()?;
-        let resume=provider==Provider::Claude && (started || super::history::transcript_path(&path,&session)?.symlink_metadata().is_ok_and(|m|m.is_file()));
-        let stored:Option<String>=db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?",[&session],|r|r.get(0)).optional()?;
-        Ok((path,title,resume,stop,session,provider,stored))
+        let started = if path.is_some() && provider_valid {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[&session],|r| r.get::<_,bool>(0))?
+        } else {
+            false
+        };
+        let (stop, stored) = if (path.is_some() && provider_valid) || has_owned_row {
+            let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[&session],|r|r.get(0)).optional()?;
+            let stop:Option<Value>=stop.map(|v|serde_json::from_str(&v)).transpose()?;
+            let stored:Option<String>=db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?",[&session],|r|r.get(0)).optional()?;
+            (stop, stored)
+        } else {
+            (None, None)
+        };
+        let resume=path.as_deref().is_some_and(|p| provider==Provider::Claude && provider_valid && (started || transcript_exists(p,&session)));
+        Ok((path,title,resume,stop,session,provider,stored,provider_valid))
     })
     .await?;
-    let (path,title,started,stop,id,provider,stored) = info;
+    let (path,title,started,stop,id,provider,stored,provider_valid) = info;
+    let idle_reason = if path.is_none() {
+        Some((StatusCode::NOT_FOUND, "Project not found"))
+    } else if !provider_valid {
+        Some((StatusCode::BAD_REQUEST, "Invalid session id"))
+    } else {
+        None
+    };
+    if let Some((reject_status, reject_message)) = idle_reason {
+        let epoch = delete_scope.epoch();
+        if s.chats.is_revoked_since_locked(&id, epoch)
+            || s.chats.is_revoked_since_locked(&raw_session, epoch)
+        {
+            return Err(api::Failure(StatusCode::NOT_FOUND, "Session not found".into()));
+        }
+        return Ok(OpenResult::IdleOnly(IdleOnlySession {
+            id,
+            provider,
+            title,
+            stop,
+            stored,
+            reject_status,
+            reject_message,
+        }));
+    }
+    let path = path.expect("checked above");
     let handle = {
         let mut map = s.chats.0.lock().unwrap();
         let epoch = delete_scope.epoch();
@@ -1924,11 +2052,12 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
             let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let rx=CommandInbox{commands:commands_rx,wakes:wakes_rx};let(events,_)=broadcast::channel(512);
             let cwd=PathBuf::from(path);
             let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let h=Handle{server:s.weak.clone(),project:project_name.clone(),project_path:cwd.clone(),provider,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null}))),deleted:deleted.clone(),delete_scope:delete_scope.clone()};
+            let initial = idle_session_state(&id, title.as_deref(), stop.as_ref(), stored.as_deref());
+            let h=Handle{server:s.weak.clone(),project:project_name.clone(),project_path:cwd.clone(),provider,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(initial)),deleted:deleted.clone(),delete_scope:delete_scope.clone()};
             tokio::spawn(run(s.clone(),project_name,started,provider,id,cwd,rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone(),deleted,delete_scope)); h
         }).clone()
     };
-    Ok(handle)
+    Ok(OpenResult::Live(handle))
 }
 struct DeviceSocket(mpsc::Sender<String>);
 impl crate::assistant::requesting_device::Socket for DeviceSocket{
@@ -1938,21 +2067,8 @@ struct DeviceRegistration(Server,String,u64);
 impl Drop for DeviceRegistration{
     fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
-async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::GrantScope, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
-    use crate::assistant::{device_broker,requesting_device::Client};
-    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
-    let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-    let (device_tx,mut device_rx)=mpsc::channel(16);
-    let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
-    // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
-    let _registration={
-        server.devices.connect(&server.chats.canonical_of(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
-        DeviceRegistration(server.clone(),session.clone(),socket_id)
-    };
-    let mut offered=std::collections::HashSet::<String>::new();
-    let mut rx = h.events.subscribe();
-    let mut initial = h.state.lock().unwrap().clone();
-    let prov_id = h.provider.as_str();
+async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Provider, assistant: bool) {
+    let prov_id = provider.as_str();
     if let Ok((def_model, def_effort)) = api::db(server.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let ai_raw: Option<String> = db
@@ -1990,6 +2106,64 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
             }
         }
     }
+}
+
+fn idle_only_frame_replies(text: &str, id: &str, greeting: &str, reject_message: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return vec![json!({"type":"error","message":"Invalid JSON"}).to_string()];
+    };
+    match v["type"].as_str() {
+        Some("ready" | "resync") => vec![greeting.to_owned()],
+        Some("message") => vec![
+            json!({"type":"error","message":reject_message}).to_string(),
+            json!({"type":"done","sessionId":id,"resultSubtype":"error"}).to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+async fn attach_idle_only(mut ws: WebSocket, session: IdleOnlySession, server: Server) {
+    let mut initial = idle_session_state(
+        &session.id,
+        session.title.as_deref(),
+        session.stop.as_ref(),
+        session.stored.as_deref(),
+    );
+    enrich_initial_state(&server, &mut initial, session.provider, false).await;
+    let greeting = initial.to_string();
+    if ws.send(Message::Text(greeting.clone().into())).await.is_err() {
+        return;
+    }
+    while let Some(frame) = ws.recv().await {
+        match frame {
+            Ok(Message::Text(t)) => {
+                for reply in idle_only_frame_replies(&t, &session.id, &greeting, session.reject_message) {
+                    if ws.send(Message::Text(reply.into())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(Message::Close(_)) | Err(_) => return,
+            _ => {}
+        }
+    }
+}
+
+async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::GrantScope, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
+    use crate::assistant::{device_broker,requesting_device::Client};
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    let (device_tx,mut device_rx)=mpsc::channel(16);
+    let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
+    // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
+    let _registration={
+        server.devices.connect(&server.chats.canonical_of(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
+        DeviceRegistration(server.clone(),session.clone(),socket_id)
+    };
+    let mut offered=std::collections::HashSet::<String>::new();
+    let mut rx = h.events.subscribe();
+    let mut initial = h.state.lock().unwrap().clone();
+    enrich_initial_state(&server, &mut initial, h.provider, assistant).await;
     if ws
         .send(Message::Text(initial.to_string().into()))
         .await
@@ -2566,6 +2740,9 @@ impl Turn {
         Ok(())
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
+        if !is_valid_provider_session_id(Provider::Claude, &self.id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
+        }
         let client = msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
@@ -3766,6 +3943,9 @@ impl Turn {
     }
 
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut CommandInbox)->io::Result<()> {
+        if !is_valid_provider_session_id(Provider::Codex, &self.id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
+        }
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
         let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
@@ -4210,6 +4390,9 @@ impl Turn {
         accepted: bool,
         rx: &mut CommandInbox,
     ) -> io::Result<()> {
+        if !is_valid_provider_session_id(Provider::Antigravity, &self.id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
+        }
         use crate::antigravity::{
             acp::{
                 acp_mode_for, acp_prompt_blocks, acp_system_prompt_append, acp_tool_card,
@@ -5248,6 +5431,9 @@ impl Turn {
         accepted: bool,
         rx: &mut CommandInbox,
     ) -> io::Result<()> {
+        if !is_valid_provider_session_id(Provider::Cursor, &self.id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
+        }
         use crate::cursor::{
             build_args, extract_session_id, find_store_db, map_cursor_event, resolve_cursor_exe,
         };
@@ -6047,4 +6233,405 @@ async fn submit_user_words_respects_supersede_when_approval_is_pending() {
         .unwrap();
     assert_eq!(d2, "inserted");
     assert_eq!(rx.try_recv().unwrap()["_supersedeApproval"], true);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unknown_non_uuid_chat_opens_idle_for_claude_and_codex_while_rejecting_unsafe_ids_and_non_uuid_claude_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let server = crate::test_server(tmp.path());
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",
+            [proj_dir.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    }
+
+    // Unknown non-UUID IDs (like `9371` in p1-p7-route-coverage) upgrade with an idle session_state
+    // greeting for claude, codex, and default (no providerId), without spawning a live Handle or
+    // writing a chat_sessions row.
+    for (sid, provider) in [
+        ("9371", Provider::Claude),
+        ("9372", Provider::Codex),
+        ("9373", Provider::from_param(None)),
+    ] {
+        let target = open_upgrade_target(server.clone(), "demo".into(), sid.into(), provider)
+            .await
+            .ok()
+            .expect("unknown non-UUID chat id should greet idle");
+        let UpgradeTarget::IdleOnly(idle) = target else {
+            panic!("provider-invalid non-UUID id must not spawn a live Handle");
+        };
+        let state = idle_session_state(&idle.id, idle.title.as_deref(), idle.stop.as_ref(), idle.stored.as_deref());
+        assert_eq!(state["type"], "session_state");
+        assert_eq!(state["sessionId"], sid);
+        assert_eq!(state["phase"], "idle");
+        assert_eq!(idle.reject_status, StatusCode::BAD_REQUEST);
+        assert_eq!(idle.reject_message, "Invalid session id");
+        assert!(server.chats.handle(&format!("demo/{sid}")).is_none());
+    }
+
+    // Unsafe path segments are still refused at upgrade/open time.
+    for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+        let err = open_upgrade_target(server.clone(), "demo".into(), bad.into(), Provider::Claude)
+            .await
+            .err()
+            .expect("unsafe id must be refused");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    // Internal open policies (Any and ExistingProject) still reject unknown non-UUID IDs with 400.
+    for policy in [OpenPolicy::Any, OpenPolicy::ExistingProject { allow_design: false }] {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let err = open_session(server.clone(), "demo".into(), "9371".into(), provider, policy)
+                .await
+                .err()
+                .expect("internal open_session must reject non-UUID id");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    // Defense in depth: even if Turn::execute / execute_codex is invoked directly with a non-UUID
+    // id, it fails cleanly with error + done(error) before acceptance and creates zero DB rows.
+    for (provider, sid) in [(Provider::Claude, "9371"), (Provider::Codex, "9372")] {
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (_wakes, wakes_rx) = mpsc::channel(1);
+        let inbox = CommandInbox { commands: commands_rx, wakes: wakes_rx };
+        let (events, mut rx) = broadcast::channel(32);
+        let state = Arc::new(Mutex::new(idle_session_state(sid, None, None, None)));
+        let preview = Arc::default();
+        let cards = Arc::default();
+        let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scope = server.chats.begin_scope();
+        let task = tokio::spawn(run(
+            server.clone(),
+            "demo".into(),
+            false,
+            provider,
+            sid.into(),
+            proj_dir.clone(),
+            inbox,
+            events,
+            state,
+            preview,
+            cards,
+            deleted,
+            scope,
+        ));
+        commands
+            .send(json!({"type": "message", "content": "hello", "clientMessageId": format!("c-{sid}")}))
+            .await
+            .unwrap();
+        let mut saw_error = false;
+        let mut saw_done = false;
+        let mut saw_accepted = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !(saw_error && saw_done) {
+            if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+                if ev["type"] == "message_accepted" {
+                    saw_accepted = true;
+                }
+                if ev["type"] == "error" && ev["message"] == "Invalid session id" {
+                    saw_error = true;
+                }
+                if ev["type"] == "done" && ev["resultSubtype"] == "error" {
+                    saw_done = true;
+                }
+            }
+        }
+        drop(commands);
+        let _ = task.await;
+        assert!(saw_error && saw_done, "non-UUID turn must fail cleanly with error + done(error)");
+        assert!(!saw_accepted, "non-UUID turn must be refused before acceptance");
+    }
+
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM chat_sessions WHERE id IN ('9371','9372','9373')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0, "opening or failing a non-UUID turn must not insert chat_sessions rows");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn antigravity_rejects_invalid_session_id_without_persisting_rows_while_accepting_valid_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("demo");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let server = crate::test_server(tmp.path());
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",
+            [proj_dir.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    }
+
+    // 1. Internal open policies preserve Antigravity's strict is_safe_session_id (8..=64 [A-Za-z0-9_-]).
+    for bad_id in ["9371", "short7", "bad!id!!123", "with space_1234"] {
+        for policy in [OpenPolicy::Any, OpenPolicy::ExistingProject { allow_design: false }] {
+            let err = open_session(server.clone(), "demo".into(), bad_id.into(), Provider::Antigravity, policy)
+                .await
+                .err()
+                .expect("internal open_session must reject invalid Antigravity id");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "expected 400 for {bad_id}");
+        }
+    }
+
+    // 2. WS upgrade on a registered project with an invalid Antigravity id greets idle without
+    //    spawning a live Handle or persisting any rows; sending a message fails closed.
+    for bad_id in ["9371", "bad!id!!123"] {
+        let target = open_upgrade_target(server.clone(), "demo".into(), bad_id.into(), Provider::Antigravity)
+            .await
+            .ok()
+            .expect("WS upgrade with invalid Antigravity id should greet idle");
+        let UpgradeTarget::IdleOnly(idle) = target else {
+            panic!("invalid Antigravity id {bad_id} must not open a live Handle");
+        };
+        assert_eq!(idle.id, bad_id);
+        assert_eq!(idle.reject_status, StatusCode::BAD_REQUEST);
+        assert_eq!(idle.reject_message, "Invalid session id");
+        let greeting = idle_session_state(&idle.id, None, None, None).to_string();
+        let replies = idle_only_frame_replies(r#"{"type":"message","content":"hi"}"#, bad_id, &greeting, idle.reject_message);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(serde_json::from_str::<Value>(&replies[0]).unwrap()["message"], "Invalid session id");
+        assert_eq!(serde_json::from_str::<Value>(&replies[1]).unwrap()["resultSubtype"], "error");
+        assert!(server.chats.handle(&format!("demo/{bad_id}")).is_none());
+    }
+
+    // 3. Defense in depth: Turn::execute_antigravity directly refuses invalid IDs before acceptance,
+    //    writes, or launch, leaving zero rows in chat_sessions, other_chat_providers, antigravity_sessions,
+    //    and chat_receipts.
+    {
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (_wakes, wakes_rx) = mpsc::channel(1);
+        let inbox = CommandInbox { commands: commands_rx, wakes: wakes_rx };
+        let (events, mut rx) = broadcast::channel(32);
+        let state = Arc::new(Mutex::new(idle_session_state("9371", None, None, None)));
+        let task = tokio::spawn(run(
+            server.clone(),
+            "demo".into(),
+            false,
+            Provider::Antigravity,
+            "9371".into(),
+            proj_dir.clone(),
+            inbox,
+            events,
+            state,
+            Arc::default(),
+            Arc::default(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            server.chats.begin_scope(),
+        ));
+        commands
+            .send(json!({"type": "message", "content": "hello", "clientMessageId": "ag-bad-1"}))
+            .await
+            .unwrap();
+        let mut saw_error = false;
+        let mut saw_done = false;
+        let mut saw_accepted = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !(saw_error && saw_done) {
+            if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+                if ev["type"] == "message_accepted" {
+                    saw_accepted = true;
+                }
+                if ev["type"] == "error" && ev["message"] == "Invalid session id" {
+                    saw_error = true;
+                }
+                if ev["type"] == "done" && ev["resultSubtype"] == "error" {
+                    saw_done = true;
+                }
+            }
+        }
+        drop(commands);
+        let _ = task.await;
+        assert!(saw_error && saw_done, "invalid Antigravity turn must emit Invalid session id + done(error)");
+        assert!(!saw_accepted, "invalid Antigravity turn must be refused before acceptance");
+    }
+
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        for table in ["chat_sessions", "other_chat_providers", "antigravity_sessions"] {
+            let n: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE id IN ('9371','bad!id!!123')"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table} must have zero rows for refused invalid Antigravity ids");
+        }
+        let receipts: i64 = db
+            .query_row("SELECT COUNT(*) FROM chat_receipts WHERE session IN ('9371','bad!id!!123')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(receipts, 0, "chat_receipts must have zero rows for refused invalid Antigravity ids");
+    }
+
+    // 4. Valid Antigravity IDs (8..=64 [A-Za-z0-9_-]) still open live under both OpenPolicy::Any and
+    //    WS upgrade, and pass execute_antigravity's ID check (reaching permissionMode validation).
+    let valid_ag_id = "ag_valid_session_01";
+    let _internal = open_session(server.clone(), "demo".into(), valid_ag_id.into(), Provider::Antigravity, OpenPolicy::Any)
+        .await
+        .ok()
+        .expect("valid Antigravity id should open under OpenPolicy::Any");
+    let target = open_upgrade_target(server.clone(), "demo".into(), valid_ag_id.into(), Provider::Antigravity)
+        .await
+        .ok()
+        .expect("valid Antigravity id should open live on WS upgrade");
+    let UpgradeTarget::Live(handle, _scope) = target else {
+        panic!("valid Antigravity id must open a live Handle");
+    };
+    let mut rx = handle.events.subscribe();
+    handle
+        .commands
+        .send(json!({"type": "message", "content": "hi", "permissionMode": "bogus-mode", "clientMessageId": "ag-valid-1"}))
+        .await
+        .unwrap();
+    let mut saw_perm_err = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_perm_err {
+        if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+            assert_ne!(ev["message"], "Invalid session id", "valid Antigravity id must pass ID check");
+            if ev["type"] == "error" && ev["message"] == "Invalid permission mode" {
+                saw_perm_err = true;
+            }
+        }
+    }
+    assert!(saw_perm_err, "valid Antigravity id should pass ID validation and reach execute_antigravity");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unregistered_project_chat_ws_upgrades_idle_without_leaking_cross_project_or_spawning_handles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("demo");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let server = crate::test_server(tmp.path());
+    let demo_sid = "11111111-1111-4111-8111-111111111111";
+    let asst_sid = "22222222-2222-4222-8222-222222222222";
+    let deleted_owned_sid = "33333333-3333-4333-8333-333333333333";
+    let deleted_dir = tmp.path().join("deleted");
+    std::fs::create_dir_all(&deleted_dir).unwrap();
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",
+            [proj_dir.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO projects(name,path,sort_order) VALUES('deleted-project',?1,1)",
+            [deleted_dir.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','Demo secret','2026-12-01T00:00:00Z')",
+            [demo_sid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'deleted-project','Former chat','2026-12-01T00:00:00Z')",
+            [deleted_owned_sid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Asst','2026-12-01T00:00:00Z')",
+            [asst_sid],
+        )
+        .unwrap();
+        // Simulate DELETE /api/projects/deleted-project before WS reconnect (as in p1-p7-route-coverage).
+        db.execute("DELETE FROM projects WHERE name='deleted-project'", []).unwrap();
+    }
+
+    // 1. Deleted/unregistered project + unknown non-UUID id upgrades as IdleOnly for
+    //    claude, codex, and default (no providerId), matching TS reportUnregisteredProject.
+    for provider in [Provider::Claude, Provider::Codex, Provider::from_param(None)] {
+        let target = open_upgrade_target(server.clone(), "deleted-project".into(), "9371".into(), provider)
+            .await
+            .ok()
+            .expect("unregistered project WS upgrade should greet idle");
+        let UpgradeTarget::IdleOnly(unreg) = target else {
+            panic!("unregistered project must not spawn a live Handle");
+        };
+        assert_eq!(unreg.id, "9371");
+        assert_eq!(unreg.provider, provider);
+        assert_eq!(unreg.title, None);
+        assert_eq!(unreg.reject_status, StatusCode::NOT_FOUND);
+        assert_eq!(unreg.reject_message, "Project not found");
+        let mut initial = idle_session_state(&unreg.id, unreg.title.as_deref(), unreg.stop.as_ref(), unreg.stored.as_deref());
+        enrich_initial_state(&server, &mut initial, unreg.provider, false).await;
+        let greeting = initial.to_string();
+        assert!(greeting.starts_with("{\"type\":\"session_state\","), "unexpected greeting prefix: {greeting}");
+        assert_eq!(initial["sessionId"], "9371");
+        assert_eq!(initial["phase"], "idle");
+
+        // Ready/resync replay greeting; message fails closed without spawning; invalid JSON returns error.
+        assert_eq!(idle_only_frame_replies(r#"{"type":"ready"}"#, "9371", &greeting, unreg.reject_message), vec![greeting.clone()]);
+        assert_eq!(idle_only_frame_replies(r#"{"type":"resync"}"#, "9371", &greeting, unreg.reject_message), vec![greeting.clone()]);
+        let msg_replies = idle_only_frame_replies(r#"{"type":"message","content":"hi"}"#, "9371", &greeting, unreg.reject_message);
+        assert_eq!(msg_replies.len(), 2);
+        let r0: Value = serde_json::from_str(&msg_replies[0]).unwrap();
+        let r1: Value = serde_json::from_str(&msg_replies[1]).unwrap();
+        assert_eq!(r0["type"], "error");
+        assert_eq!(r0["message"], "Project not found");
+        assert_eq!(r1["type"], "done");
+        assert_eq!(r1["sessionId"], "9371");
+        assert_eq!(r1["resultSubtype"], "error");
+        let bad_json = idle_only_frame_replies("{not-json", "9371", &greeting, unreg.reject_message);
+        assert_eq!(bad_json.len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&bad_json[0]).unwrap()["type"], "error");
+    }
+    assert!(
+        server.chats.handle("deleted-project/9371").is_none(),
+        "unregistered project upgrade must not insert into live Chats map"
+    );
+
+    // 2. A session that belonged to the deleted project (cascaded on project delete) still greets
+    //    idle as IdleOnly without spawning a live handle.
+    let owned = open_upgrade_target(server.clone(), "deleted-project".into(), deleted_owned_sid.into(), Provider::Claude)
+        .await
+        .ok()
+        .expect("deleted project's former chat should greet idle");
+    let UpgradeTarget::IdleOnly(owned) = owned else {
+        panic!("deleted project's former chat must not spawn a live Handle");
+    };
+    assert_eq!(owned.id, deleted_owned_sid);
+    assert_eq!(owned.title, None);
+
+    // 3. Cross-project and assistant sessions must NEVER leak through an unregistered project URL.
+    let cross_err = open_upgrade_target(server.clone(), "deleted-project".into(), demo_sid.into(), Provider::Claude)
+        .await
+        .err()
+        .expect("cross-project session must be rejected");
+    assert_eq!(cross_err.0, StatusCode::NOT_FOUND);
+    let asst_cross_err = open_upgrade_target(server.clone(), "deleted-project".into(), asst_sid.into(), Provider::Claude)
+        .await
+        .err()
+        .expect("assistant session via unregistered project must be rejected");
+    assert_eq!(asst_cross_err.0, StatusCode::NOT_FOUND);
+    let asst_unknown_err = open_upgrade_target(server.clone(), "__assistant__".into(), "9371".into(), Provider::Claude)
+        .await
+        .err()
+        .expect("unknown assistant session must remain 404");
+    assert_eq!(asst_unknown_err.0, StatusCode::NOT_FOUND);
+
+    // 4. Unsafe IDs are still rejected on unregistered projects.
+    for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+        let err = open_upgrade_target(server.clone(), "deleted-project".into(), bad.into(), Provider::Claude)
+            .await
+            .err()
+            .expect("unsafe id must be refused on unregistered project");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    // 5. Internal callers (OpenPolicy::Any / ExistingProject) remain fail-closed on unregistered projects.
+    for policy in [OpenPolicy::Any, OpenPolicy::ExistingProject { allow_design: false }] {
+        let err = open_session(server.clone(), "deleted-project".into(), deleted_owned_sid.into(), Provider::Claude, policy)
+            .await
+            .err()
+            .expect("internal open_session must reject unregistered project");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
 }

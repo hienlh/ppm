@@ -1,12 +1,8 @@
 //! The production voice pipeline behind the bridge's `VoiceDeps` (`voice-message.service.ts`, `voice-audio.ts`,
-//! `whisper-transcribe.service.ts`, `whisper-paths.ts`): the audio becomes a 16 kHz mono WAV (ffmpeg, for anything that
-//! is not one already), whisper.cpp's `whisper-cli` transcribes it on this host with the project's words as a hint,
-//! and the text goes on as Whisper heard it — the Telegram surface's default (`transcript_fix.telegram = "hints"`).
+//! `whisper-transcribe.service.ts`, `whisper-paths.ts`): `Speech` handles audio conversion (ffmpeg to 16 kHz mono WAV)
+//! and standalone `whisper-cli` invocation for unit tests, while `LiveVoice` delegates readiness and transcription
+//! (including Haiku cleanup, auto vocabulary, edit learning, and GPU/CPU fallback) to `crate::speech::voice`.
 //! The audio and the transcript go nowhere else.
-//!
-//! Not in this build: the Haiku clean-up (a surface set to "haiku" is treated as hints: `cleanup_skipped`), the words
-//! picked up from a project's own text (auto vocabulary), self-learning from edits (`learn` teaches nothing), and the
-//! GPU preference and CPU retry (`whisper-cli` runs with its own defaults).
 use super::{
     voice::{ProcessInput, ProcessResult, VoiceDeps},
     voice_card::VoiceError,
@@ -48,7 +44,9 @@ const FADE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const ASSISTANT_PROJECT: &str = "__assistant__";
 
 /// The model files PPM installs, best last-resort first as the catalog lists them (`whisper-catalog.ts`).
+#[cfg(test)]
 pub const MODEL_FILES: [&str; 3] = ["ggml-base-q5_1.bin", "ggml-small-q5_1.bin", "ggml-large-v3-turbo-q5_0.bin"];
+#[cfg(test)]
 pub const VAD_FILE: &str = "ggml-silero-v5.1.2.bin";
 
 fn err(code: &str, message: impl Into<String>) -> VoiceError {
@@ -271,6 +269,7 @@ pub struct Speech {
     pub home: PathBuf,
     pub ffmpeg: Option<PathBuf>,
     /// A `whisper-cli` outside the install (PPM's own wins), asked first by tests.
+    #[cfg(all(unix, test))]
     pub system_whisper: Option<PathBuf>,
 }
 
@@ -283,23 +282,31 @@ fn which(name: &str) -> Option<PathBuf> {
 
 impl Speech {
     pub fn new(home: &Path) -> Self {
-        Self { home: home.to_path_buf(), ffmpeg: None, system_whisper: None }
+        Self {
+            home: home.to_path_buf(),
+            ffmpeg: None,
+            #[cfg(all(unix, test))]
+            system_whisper: None,
+        }
     }
     fn dir(&self) -> PathBuf {
         self.home.join("whisper")
     }
+    #[cfg(all(unix, test))]
     fn model_dir(&self) -> PathBuf {
         self.dir().join("models")
     }
     fn tmp_dir(&self) -> PathBuf {
         self.dir().join("tmp")
     }
+    #[cfg(all(unix, test))]
     pub fn vad_model(&self) -> PathBuf {
         self.model_dir().join(VAD_FILE)
     }
 
     /// The installed `whisper-cli`: PPM's own (in `whisper/bin`, or one directory below, whose name carries the build
     /// tag), else the host's.
+    #[cfg(all(unix, test))]
     pub fn binary(&self) -> Option<PathBuf> {
         let root = self.dir().join("bin");
         let direct = root.join("whisper-cli");
@@ -317,11 +324,13 @@ impl Speech {
     }
 
     /// The installed model, found by which catalog file exists on disk.
+    #[cfg(all(unix, test))]
     pub fn model(&self) -> Option<PathBuf> {
         MODEL_FILES.iter().map(|f| self.model_dir().join(f)).find(|p| p.exists())
     }
 
     /// A binary, a model and the VAD model: what a message needs.
+    #[cfg(all(unix, test))]
     pub fn ready(&self) -> bool {
         self.binary().is_some() && self.model().is_some() && self.vad_model().exists()
     }
@@ -489,12 +498,11 @@ async fn run(program: &Path, args: &[String], limit: Duration) -> std::io::Resul
 /// The pipeline as Settings → Voice configures it, on the server's database and PPM folder.
 pub struct LiveVoice {
     pub s: Server,
-    pub speech: Speech,
 }
 
 impl LiveVoice {
     pub fn new(s: &Server) -> Self {
-        Self { s: s.clone(), speech: Speech::new(&s.home) }
+        Self { s: s.clone() }
     }
     fn config(&self) -> Value {
         crate::storage::open_known(&self.s.home, Some(self.s.db_id)).ok().and_then(|db| notifications::read(&db, "voice_message")).unwrap_or(Value::Null)
@@ -506,7 +514,7 @@ impl VoiceDeps for LiveVoice {
         self.config()["enabled"] == true
     }
     fn whisper_ready(&self) -> bool {
-        self.speech.ready()
+        crate::speech::voice::whisper_ready(&self.s.home)
     }
     fn enable(&self) -> Result<(), String> {
         let db = crate::storage::open_known(&self.s.home, Some(self.s.db_id)).map_err(|e| e.to_string())?;
@@ -794,5 +802,23 @@ mod tests {
         assert!(!speech.ready(), "no VAD model yet");
         std::fs::write(dir.path().join("whisper/models").join(VAD_FILE), b"v").unwrap();
         assert!(speech.ready() && speech.model().unwrap().ends_with(MODEL_FILES[2]));
+    }
+
+    #[test]
+    fn speech_whisper_ready_checks_catalog_binary_model_and_vad() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(!crate::speech::voice::whisper_ready(home));
+        let bin_dir = home.join("whisper/bin/whisper-bin-test");
+        let model_dir = home.join("whisper/models");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let cli = crate::speech::catalog::cli_name(crate::speech::catalog::current_platform());
+        std::fs::write(bin_dir.join(cli), b"bin").unwrap();
+        assert!(!crate::speech::voice::whisper_ready(home), "missing model + VAD");
+        std::fs::write(model_dir.join(MODEL_FILES[0]), b"model").unwrap();
+        assert!(!crate::speech::voice::whisper_ready(home), "missing VAD");
+        std::fs::write(model_dir.join(VAD_FILE), b"vad").unwrap();
+        assert!(crate::speech::voice::whisper_ready(home));
     }
 }
