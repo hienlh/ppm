@@ -1,5 +1,6 @@
 //! `/api/web-browser` (10 HTTP routes) and `/ws/web-browser` (`routes/web-browser.ts`,
 //! `ws/web-browser.ts`).
+pub mod ai_control;
 pub mod cdp;
 pub mod egress;
 pub mod files;

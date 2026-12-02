@@ -316,7 +316,9 @@ struct Inner {
     fps_cap: i64,
     jpeg_quality: i64,
     max_tabs: i64,
-    ai_held_by_user: bool,
+    ai_control: super::ai_control::AiControlLock,
+    ai_targets: HashSet<String>,
+    ai_refs_by_tab: HashMap<String, HashMap<String, i64>>,
     dialogs: HashMap<String, PendingDialog>,
     choosers: HashMap<String, PendingChooser>,
     bg_tasks: Vec<JoinHandle<()>>,
@@ -348,7 +350,9 @@ impl Default for Inner {
             fps_cap: 12,
             jpeg_quality: 55,
             max_tabs: 4,
-            ai_held_by_user: false,
+            ai_control: super::ai_control::AiControlLock::default(),
+            ai_targets: HashSet::new(),
+            ai_refs_by_tab: HashMap::new(),
             dialogs: HashMap::new(),
             choosers: HashMap::new(),
             bg_tasks: Vec::new(),
@@ -458,6 +462,123 @@ impl WebBrowserState {
         }
     }
 
+    pub fn touch_ai(&self) {
+        self.inner.lock().unwrap().last_ai_at = now_ms();
+    }
+
+    pub fn ai_is_granted(&self, session_id: &str) -> bool {
+        self.inner.lock().unwrap().ai_control.is_granted(session_id)
+    }
+
+    pub fn ai_grant(&self, session_id: &str) {
+        self.inner.lock().unwrap().ai_control.grant(session_id);
+    }
+
+    pub fn ai_is_held_by_user(&self) -> bool {
+        self.inner.lock().unwrap().ai_control.state().held_by_user
+    }
+
+    pub fn ai_control_message(&self) -> Value {
+        self.inner.lock().unwrap().ai_control.state().to_ws_message()
+    }
+
+    pub fn ai_begin(&self, session_id: &str, session_title: Option<String>) -> bool {
+        let changed_msg = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(msg) = g.ai_control.begin_at(session_id, session_title, now_ms()) else {
+                return false;
+            };
+            let me = self.clone();
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(
+                    (super::ai_control::AI_ACTIVE_WINDOW_MS + 50) as u64,
+                ))
+                .await;
+                let msg = me.ai_control_message();
+                me.broadcast(&msg);
+            });
+            g.ai_control.replace_timer(handle);
+            msg
+        };
+        if let Some(msg) = changed_msg {
+            self.broadcast(&msg);
+        }
+        true
+    }
+
+    fn take_back_if_ai_active(&self) {
+        let msg = {
+            let mut g = self.inner.lock().unwrap();
+            if g.ai_control.state().active {
+                g.ai_control.take_back()
+            } else {
+                None
+            }
+        };
+        if let Some(m) = msg {
+            self.broadcast(&m);
+        }
+    }
+
+    pub(crate) fn cdp_connection(&self) -> Option<Arc<CdpConnection>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .chrome
+            .as_ref()
+            .map(|c| c.cdp.clone())
+    }
+
+    pub(crate) fn newest_ai_tab(&self) -> Option<TabRecord> {
+        self.inner
+            .lock()
+            .unwrap()
+            .tabs
+            .iter()
+            .rfind(|t| t.info.ai)
+            .cloned()
+    }
+
+    pub(crate) fn tab_by_id(&self, tab_id: &str) -> Option<TabRecord> {
+        self.inner
+            .lock()
+            .unwrap()
+            .tabs
+            .iter()
+            .find(|t| t.info.id == tab_id)
+            .cloned()
+    }
+
+    pub(crate) fn active_tab_id(&self) -> Option<String> {
+        self.inner.lock().unwrap().active_tab_id.clone()
+    }
+
+    pub(crate) fn max_tabs(&self) -> i64 {
+        self.inner.lock().unwrap().max_tabs
+    }
+
+    pub(crate) fn ai_ref_node(&self, tab_id: &str, ref_name: &str) -> Option<i64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .ai_refs_by_tab
+            .get(tab_id)
+            .and_then(|m| m.get(ref_name))
+            .copied()
+    }
+
+    pub(crate) fn set_ai_refs(&self, tab_id: &str, refs: HashMap<String, i64>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .ai_refs_by_tab
+            .insert(tab_id.to_owned(), refs);
+    }
+
+    pub(crate) fn clear_ai_refs(&self, tab_id: &str) {
+        self.inner.lock().unwrap().ai_refs_by_tab.remove(tab_id);
+    }
+
     pub fn add_viewer(&self, viewer: ViewerHandle, settings: &WebBrowserSettings) {
         let (hello, status, ai, controllers) = {
             let mut g = self.inner.lock().unwrap();
@@ -478,12 +599,7 @@ impl WebBrowserState {
                     "audio": settings.audio,
                 }
             });
-            let ai = json!({
-                "type": "ai",
-                "active": false,
-                "sessionTitle": Value::Null,
-                "heldByUser": g.ai_held_by_user,
-            });
+            let ai = g.ai_control.state().to_ws_message();
             g.viewers.insert(viewer.id.clone(), viewer.clone());
             g.controller_id = Some(viewer.id.clone());
             let controllers: Vec<(ViewerHandle, bool)> = g
@@ -955,6 +1071,8 @@ impl WebBrowserState {
             g.pacer.reset(true);
             g.held_input = HeldInput::default();
             g.choosers.clear();
+            g.ai_targets.clear();
+            g.ai_refs_by_tab.clear();
             let dialogs: Vec<PendingDialog> = g.dialogs.drain().map(|(_, d)| d).collect();
             let tasks: Vec<JoinHandle<()>> = g.bg_tasks.drain(..).collect();
             (g.chrome.take(), g.egress.take(), tasks, dialogs)
@@ -992,6 +1110,7 @@ impl WebBrowserState {
                 }
                 let url = info["url"].as_str().unwrap_or("about:blank").to_string();
                 let title = info["title"].as_str().unwrap_or("").to_string();
+                let opener_id = info["openerId"].as_str().map(ToOwned::to_owned);
                 let over_limit = {
                     let g = self.inner.lock().unwrap();
                     !g.tabs.iter().any(|t| t.info.id == target_id)
@@ -1010,10 +1129,20 @@ impl WebBrowserState {
                 }
                 let vp = {
                     let mut g = self.inner.lock().unwrap();
+                    let is_ai = g.ai_targets.contains(&target_id)
+                        || opener_id
+                            .as_deref()
+                            .is_some_and(|op| g.tabs.iter().any(|t| t.info.id == op && t.info.ai));
+                    if is_ai {
+                        g.ai_targets.insert(target_id.clone());
+                    }
                     if let Some(existing) = g.tabs.iter_mut().find(|t| t.info.id == target_id) {
                         existing.session_id = session_id.clone();
                         existing.info.url = url;
                         existing.info.title = title;
+                        if is_ai {
+                            existing.info.ai = true;
+                        }
                     } else {
                         g.tabs.push(TabRecord {
                             info: TabInfo {
@@ -1023,7 +1152,7 @@ impl WebBrowserState {
                                 loading: false,
                                 can_back: false,
                                 can_forward: false,
-                                ai: false,
+                                ai: is_ai,
                             },
                             session_id: session_id.clone(),
                         });
@@ -1050,15 +1179,36 @@ impl WebBrowserState {
                 let msg = self.tabs_message();
                 self.broadcast(&msg);
             }
-            "Target.detachedFromTarget" if ev.session_id.is_none() => {
+            "Target.detachedFromTarget" | "Target.targetDestroyed" if ev.session_id.is_none() => {
                 let target_id = p["targetId"].as_str().unwrap_or("");
                 let sid = p["sessionId"].as_str().unwrap_or("");
                 let (changed, needs_restream) = {
                     let mut g = self.inner.lock().unwrap();
                     let before = g.tabs.len();
-                    g.tabs.retain(|t| t.info.id != target_id && t.session_id != sid);
+                    let matches = |t: &TabRecord| {
+                        (!target_id.is_empty() && t.info.id == target_id)
+                            || (!sid.is_empty() && t.session_id == sid)
+                    };
+                    let removed_ids: Vec<String> = g
+                        .tabs
+                        .iter()
+                        .filter(|t| matches(t))
+                        .map(|t| t.info.id.clone())
+                        .collect();
+                    g.tabs.retain(|t| !matches(t));
+                    if !target_id.is_empty() {
+                        g.ai_targets.remove(target_id);
+                        g.ai_refs_by_tab.remove(target_id);
+                    }
+                    for rid in &removed_ids {
+                        g.ai_targets.remove(rid);
+                        g.ai_refs_by_tab.remove(rid);
+                    }
                     let removed = g.tabs.len() != before;
-                    if g.active_tab_id.as_deref() == Some(target_id) {
+                    if g.active_tab_id
+                        .as_deref()
+                        .is_some_and(|a| a == target_id || removed_ids.iter().any(|r| r == a))
+                    {
                         g.active_tab_id = g.tabs.first().map(|t| t.info.id.clone());
                     }
                     let nr = g.controller_id.is_some() && g.active_tab_id != g.streamed_tab_id;
@@ -1094,6 +1244,54 @@ impl WebBrowserState {
                 if changed {
                     let msg = self.tabs_message();
                     self.broadcast(&msg);
+                }
+            }
+            "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+                if let Some(sid) = ev.session_id.as_deref() {
+                    let frame_id = p["frameId"].as_str().unwrap_or("");
+                    let started = ev.method == "Page.frameStartedLoading";
+                    let matched_tab = {
+                        let mut g = self.inner.lock().unwrap();
+                        if let Some(t) = g.tabs.iter_mut().find(|t| t.session_id == sid && t.info.id == frame_id) {
+                            t.info.loading = started;
+                            Some(t.info.id.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(tab_id) = matched_tab {
+                        if !started {
+                            if let Ok(ti) = cdp
+                                .send("Target.getTargetInfo", json!({"targetId": tab_id}), None)
+                                .await
+                            {
+                                let info = &ti["targetInfo"];
+                                let mut g = self.inner.lock().unwrap();
+                                if let Some(t) = g.tabs.iter_mut().find(|t| t.info.id == tab_id) {
+                                    if let Some(u) = info["url"].as_str() {
+                                        t.info.url = u.to_owned();
+                                    }
+                                    if let Some(title) = info["title"].as_str() {
+                                        t.info.title = title.to_owned();
+                                    }
+                                }
+                            }
+                            if let Ok(hist) = cdp
+                                .send("Page.getNavigationHistory", json!({}), Some(sid))
+                                .await
+                            {
+                                let idx = hist["currentIndex"].as_i64().unwrap_or(0);
+                                let len = hist["entries"].as_array().map(|a| a.len() as i64).unwrap_or(0);
+                                let mut g = self.inner.lock().unwrap();
+                                if let Some(t) = g.tabs.iter_mut().find(|t| t.info.id == tab_id) {
+                                    t.info.can_back = idx > 0;
+                                    t.info.can_forward = idx < len - 1;
+                                }
+                            }
+                        }
+                        let msg = self.tabs_message();
+                        self.broadcast(&msg);
+                    }
                 }
             }
             "Page.frameNavigated" | "Page.loadEventFired" => {
@@ -1333,6 +1531,15 @@ impl WebBrowserState {
     }
 
     async fn open_tab(&self, cdp: &Arc<CdpConnection>, url: &str) -> Option<String> {
+        self.open_tab_with_ai(cdp, url, false).await
+    }
+
+    pub(crate) async fn open_tab_with_ai(
+        &self,
+        cdp: &Arc<CdpConnection>,
+        url: &str,
+        ai: bool,
+    ) -> Option<String> {
         let at_limit = {
             let g = self.inner.lock().unwrap();
             (g.tabs.len() as i64) >= g.max_tabs
@@ -1350,6 +1557,9 @@ impl WebBrowserState {
             .await
             .ok()?;
         let target_id = res["targetId"].as_str()?.to_string();
+        if ai {
+            self.inner.lock().unwrap().ai_targets.insert(target_id.clone());
+        }
         for _ in 0..100 {
             if self
                 .inner
@@ -1363,10 +1573,35 @@ impl WebBrowserState {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        if ai {
+            let promoted = {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(t) = g.tabs.iter_mut().find(|t| t.info.id == target_id) {
+                    let was = t.info.ai;
+                    t.info.ai = true;
+                    !was
+                } else {
+                    false
+                }
+            };
+            if promoted {
+                let msg = self.tabs_message();
+                self.broadcast(&msg);
+            }
+        }
         if !url.is_empty() && url != "about:blank" {
             let _ = self.navigate_tab(cdp, &target_id, url).await;
         }
         Some(target_id)
+    }
+
+    pub(crate) async fn navigate_tab_pub(
+        &self,
+        cdp: &Arc<CdpConnection>,
+        tab_id: &str,
+        url: &str,
+    ) -> Result<(), String> {
+        self.navigate_tab(cdp, tab_id, url).await
     }
 
     async fn navigate_tab(&self, cdp: &Arc<CdpConnection>, tab_id: &str, url: &str) -> Result<(), String> {
@@ -1686,37 +1921,29 @@ impl WebBrowserState {
             return;
         }
 
+        if matches!(
+            msg,
+            ClientMessage::Pointer { .. }
+                | ClientMessage::Wheel { .. }
+                | ClientMessage::Key { .. }
+                | ClientMessage::Text { .. }
+                | ClientMessage::Compose { .. }
+                | ClientMessage::Touch { .. }
+        ) {
+            self.take_back_if_ai_active();
+        }
+
         match msg {
             ClientMessage::AiRelease => {
-                let changed = {
-                    let mut g = self.inner.lock().unwrap();
-                    let prev = g.ai_held_by_user;
-                    g.ai_held_by_user = true;
-                    !prev
-                };
-                if changed {
-                    self.broadcast(&json!({
-                        "type": "ai",
-                        "active": false,
-                        "sessionTitle": Value::Null,
-                        "heldByUser": true,
-                    }));
+                let changed = self.inner.lock().unwrap().ai_control.take_back();
+                if let Some(m) = changed {
+                    self.broadcast(&m);
                 }
             }
             ClientMessage::AiReturn => {
-                let changed = {
-                    let mut g = self.inner.lock().unwrap();
-                    let prev = g.ai_held_by_user;
-                    g.ai_held_by_user = false;
-                    prev
-                };
-                if changed {
-                    self.broadcast(&json!({
-                        "type": "ai",
-                        "active": false,
-                        "sessionTitle": Value::Null,
-                        "heldByUser": false,
-                    }));
+                let changed = self.inner.lock().unwrap().ai_control.give_back();
+                if let Some(m) = changed {
+                    self.broadcast(&m);
                 }
             }
             ClientMessage::Viewport {
@@ -2207,7 +2434,7 @@ fn button_bit(button: &str) -> u32 {
     }
 }
 
-fn key_text<'a>(key: &'a str, m: &super::protocol::KeyModifiers) -> Option<&'a str> {
+pub(crate) fn key_text<'a>(key: &'a str, m: &super::protocol::KeyModifiers) -> Option<&'a str> {
     if key == "Enter" {
         return Some("\r");
     }
