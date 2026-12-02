@@ -1,5 +1,5 @@
 use super::store;
-use crate::{api, chat::codex_usage, codex::Client, Server};
+use crate::{api, chat::codex_usage, codex::Client, storage::platform_win, Server};
 use axum::{
     body::Bytes,
     extract::{OriginalUri, Path, State},
@@ -10,7 +10,6 @@ use axum::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    os::unix::fs::DirBuilderExt,
     path::{Path as FsPath, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -78,11 +77,7 @@ fn create_home(s: &Server, id: &str) -> Result<PathBuf, api::Failure> {
         return Err(bad("Invalid account id"));
     }
     let path = s.home.join("codex-accounts").join(id);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&path)
-        .map_err(bad)?;
+    platform_win::create_private_dir_all(&path).map_err(bad)?;
     Ok(path)
 }
 pub(crate) async fn rpc(home: &FsPath) -> Result<Client, api::Failure> {

@@ -17,7 +17,6 @@ use axum::{
     Json, Router,
 };
 use rusqlite::OptionalExtension;
-use rustix::fs::{mkdirat, openat, Mode, OFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -92,14 +91,7 @@ fn slug(title: &str) -> String {
     }
 }
 fn directory(parent: &File, name: &str) -> Result<File, Failure> {
-    openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(internal)
+    crate::platform::openat_dir_nofollow(parent, name).map_err(internal)
 }
 fn reserve(parent: &File, base: &str) -> Result<(String, File), Failure> {
     for n in 1..=1000 {
@@ -109,12 +101,12 @@ fn reserve(parent: &File, base: &str) -> Result<(String, File), Failure> {
             format!("-{n}")
         };
         let candidate = format!("{}{}", &base[..base.len().min(63 - suffix.len())], suffix);
-        match mkdirat(parent, candidate.as_str(), Mode::from_raw_mode(0o755)) {
+        match crate::platform::mkdirat_mode(parent, candidate.as_str(), 0o755) {
             Ok(()) => {
                 let dir = directory(parent, &candidate)?;
                 return Ok((candidate, dir));
             }
-            Err(rustix::io::Errno::EXIST) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(internal(e)),
         }
     }
@@ -269,8 +261,9 @@ pub(crate) fn create_in_project(
 ) -> Result<Value, Failure> {
     let project = Project::open(PathBuf::from(&path), &s.home, &name, s.protected.clone())?;
     let project_fd = project.directory(".")?;
-    match mkdirat(&project_fd, "specs", Mode::from_raw_mode(0o755)) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+    match crate::platform::mkdirat_mode(&project_fd, "specs", 0o755) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(internal(e)),
     }
     let parent = directory(&project_fd, "specs").map_err(|_| {
@@ -318,7 +311,7 @@ pub(crate) fn create_in_project(
     let (slug, dir) = reserve(&parent, &base)?;
     let mut reservation = Reservation {
         parent: &parent,
-        dir: &dir,
+        dir: Some(dir),
         slug: &slug,
         created: Vec::new(),
         committed: false,
@@ -344,17 +337,14 @@ pub(crate) fn create_in_project(
                 _ => include_str!("tasks.md"),
             };
             let body = template.replace("${title}", &title);
-            let fd = openat(
-                &dir,
-                format!("{file}.md"),
-                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o644),
-            )
-            .map_err(internal)?;
-            reservation.created.push(format!("{file}.md"));
-            File::from(fd)
-                .write_all(body.as_bytes())
+            let dir_ref = reservation
+                .dir
+                .as_ref()
+                .ok_or_else(|| internal("missing reserved spec directory"))?;
+            let mut f = crate::platform::create_new_file_at(dir_ref, &format!("{file}.md"), 0o644)
                 .map_err(internal)?;
+            reservation.created.push(format!("{file}.md"));
+            f.write_all(body.as_bytes()).map_err(internal)?;
             Some(body)
         } else {
             None
@@ -383,7 +373,7 @@ pub(crate) fn create_in_project(
 
 struct Reservation<'a> {
     parent: &'a File,
-    dir: &'a File,
+    dir: Option<File>,
     slug: &'a str,
     created: Vec<String>,
     committed: bool,
@@ -393,10 +383,13 @@ impl Drop for Reservation<'_> {
         if self.committed {
             return;
         }
-        for file in &self.created {
-            let _ = rustix::fs::unlinkat(self.dir, file.as_str(), rustix::fs::AtFlags::empty());
+        if let Some(dir) = self.dir.take() {
+            for file in &self.created {
+                let _ = crate::platform::unlinkat_file(&dir, file.as_str());
+            }
+            drop(dir);
         }
-        let _ = rustix::fs::unlinkat(self.parent, self.slug, rustix::fs::AtFlags::REMOVEDIR);
+        let _ = crate::platform::unlinkat_dir(self.parent, self.slug);
     }
 }
 
@@ -404,4 +397,68 @@ fn state_dir(s: &Server, path: &str) -> PathBuf {
     s.home
         .join("specs")
         .join(&format!("{:x}", Sha256::digest(path.as_bytes()))[..16])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservation_create_and_rollback_stay_pinned_when_parent_is_swapped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orig_specs = tmp.path().join("specs");
+        let moved_specs = tmp.path().join("specs_moved");
+        fs::create_dir(&orig_specs).unwrap();
+
+        let parent = crate::platform::open_dir_readonly(&orig_specs).unwrap();
+        let (slug, dir) = reserve(&parent, "demo").unwrap();
+        assert_eq!(slug, "demo");
+        let mut reservation = Reservation {
+            parent: &parent,
+            dir: Some(dir),
+            slug: &slug,
+            created: Vec::new(),
+            committed: false,
+        };
+        let mut req = crate::platform::create_new_file_at(
+            reservation.dir.as_ref().unwrap(),
+            "requirements.md",
+            0o644,
+        )
+        .unwrap();
+        reservation.created.push("requirements.md".into());
+        req.write_all(b"# Spec\n").unwrap();
+        drop(req);
+
+        // Rename `specs` away and put a different `specs/demo/requirements.md` at the old path.
+        fs::rename(&orig_specs, &moved_specs).unwrap();
+        fs::create_dir_all(orig_specs.join("demo")).unwrap();
+        fs::write(orig_specs.join("demo/requirements.md"), b"innocent-victim").unwrap();
+        fs::write(orig_specs.join("demo/tasks.md"), b"innocent-tasks").unwrap();
+
+        // A second created file before rollback must land in the original moved directory.
+        let mut design = crate::platform::create_new_file_at(
+            reservation.dir.as_ref().unwrap(),
+            "design.md",
+            0o644,
+        )
+        .unwrap();
+        reservation.created.push("design.md".into());
+        design.write_all(b"# Design\n").unwrap();
+        drop(design);
+        assert!(moved_specs.join("demo/design.md").is_file());
+        assert!(!orig_specs.join("demo/design.md").exists());
+
+        // Dropping an uncommitted Reservation rolls back ONLY inside `specs_moved`, never `specs`.
+        drop(reservation);
+        assert!(!moved_specs.join("demo").exists());
+        assert_eq!(
+            fs::read(orig_specs.join("demo/requirements.md")).unwrap(),
+            b"innocent-victim"
+        );
+        assert_eq!(
+            fs::read(orig_specs.join("demo/tasks.md")).unwrap(),
+            b"innocent-tasks"
+        );
+    }
 }

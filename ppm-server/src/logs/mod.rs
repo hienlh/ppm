@@ -18,9 +18,8 @@ use crate::{
 };
 use axum::{
     body::Bytes,
-    extract::{OriginalUri, Path as UrlPath, RawQuery, State},
-    http::{HeaderMap, Method, StatusCode},
-    response::{IntoResponse, Response},
+    extract::{Path as UrlPath, RawQuery, State},
+    http::StatusCode,
     routing::{get, post},
     Router,
 };
@@ -28,17 +27,6 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::{Read, Seek, SeekFrom}, sync::LazyLock};
 use store::LogQuery;
-
-async fn unmatched(
-    method: Method,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    if method == Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
 
 pub fn routes() -> Router<Server> {
     let logs = Router::new()
@@ -56,8 +44,8 @@ pub fn routes() -> Router<Server> {
         .route("/environment", get(environment))
         .route("/github/labels", get(github_labels))
         .route("/github/duplicates", get(github_duplicates))
-        .fallback(unmatched)
-        .method_not_allowed_fallback(unmatched);
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/logs", logs)
 }
 

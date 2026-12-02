@@ -17,6 +17,8 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
         "annotations": {"readOnlyHint": true, "openWorldHint": false}
     })];
     tools.push(serde_json::from_str(include_str!("project-add-tool.json")).expect("project_add definition"));
+    let chat_read: Vec<Value> = serde_json::from_str(include_str!("chat-read-tools.json")).expect("chat read tool definitions");
+    tools.extend(chat_read);
     let ui: Vec<Value> = serde_json::from_str(include_str!("ui-tools.json")).expect("ui tool definitions");
     tools.extend(ui);
     let hub: Vec<Value> = serde_json::from_str(include_str!("hub-tools.json")).expect("hub tool definitions");
@@ -35,6 +37,8 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.extend(system);
     let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
     tools.extend(projects);
+    let chats: Vec<Value> = serde_json::from_str(include_str!("chat-tools.json")).expect("chat tool definitions");
+    tools.extend(chats);
     let managers: Vec<Value> = serde_json::from_str(include_str!("manager-tools.json")).expect("manager tool definitions");
     tools.extend(managers);
     if include_settings {
@@ -92,9 +96,11 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
     let msg=match message(req).await{Ok(v)=>v,Err(r)=>return r};
     let id=&msg["id"];
     let p=&msg["params"];
+    let mut clean_before_call = false;
     if msg["method"].as_str() == Some("tools/call") {
         if let Some(name) = p["name"].as_str() {
             let turn_session = s.chats.assistant_canonical(&caller);
+            clean_before_call = s.assistant_provenance.is_clean_user_turn(&turn_session);
             if own_tool_brings_outside_text(name) {
                 s.assistant_provenance.mark_untrusted(&turn_session, UntrustedReason::Read);
             }
@@ -153,6 +159,27 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             match super::org_tools::call(&s, &p["arguments"]).await {
                 Ok(text) => text_result(&text, false),
                 Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::chat_read_tools::TOOLS.contains(&n)) => {
+            match super::chat_read_tools::call(&s, p["name"].as_str().unwrap_or_default(), &p["arguments"]).await {
+                Ok((value, list_key)) => text_result(&bounded_json(value, list_key), false),
+                Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::chat_tools::TOOLS.contains(&n)) => {
+            match super::chat_tools::call(
+                &s,
+                &caller,
+                p["name"].as_str().unwrap_or_default(),
+                p["arguments"].clone(),
+                clean_before_call,
+            )
+            .await
+            {
+                Ok((value, list_key)) => text_result(&bounded_json(value, list_key), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
             }
         }
         Some("tools/call") if p["name"].as_str().is_some_and(|n| super::manager_tools::TOOLS.contains(&n)) => {

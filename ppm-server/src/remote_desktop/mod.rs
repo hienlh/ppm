@@ -14,7 +14,7 @@ use axum::{
         ws::{CloseFrame, Message, WebSocketUpgrade},
         Path as UrlPath, Query, State,
     },
-    http::{header, HeaderMap, Method, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -55,14 +55,6 @@ impl Default for RemoteDesktopState {
     }
 }
 
-/// Match Hono's route-fallthrough behavior: GET falls through to app shell, other methods answer 404.
-async fn unmatched(method: Method, uri: Uri, headers: HeaderMap) -> Response {
-    if method == Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
-
 pub fn routes() -> Router<Server> {
     let r = Router::new()
         .route("/capabilities", get(capabilities))
@@ -79,8 +71,8 @@ pub fn routes() -> Router<Server> {
         .route("/relay", get(get_relay))
         .route("/relay/install", post(post_relay_install))
         .route("/relay/uninstall", post(post_relay_uninstall))
-        .fallback(unmatched)
-        .method_not_allowed_fallback(unmatched);
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/remote-desktop", r)
 }
 
@@ -941,6 +933,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn write_fake_gst(dir: &std::path::Path, argv_log: &std::path::Path) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-gst-launch.sh");
@@ -1091,6 +1084,7 @@ mod tests {
         assert!((backend::mode_refresh(148_500_000, 2200, 1125, 0) - 60.0).abs() < 0.1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn disposable_backend_exercises_wayland_capture_input_privacy_and_resolution_transitions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1276,6 +1270,7 @@ mod tests {
         assert!(final_evs.contains(&BackendEvent::PortalStop { node_id: 78 }));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn capabilities_reflect_backend_wayland_and_x11_implementations() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1336,6 +1331,7 @@ mod tests {
         assert_eq!(caps_x11["displays"].as_array().unwrap().len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn portal_restore_token_writes_and_replaces_atomically_with_0600() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

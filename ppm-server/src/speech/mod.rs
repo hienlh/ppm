@@ -42,6 +42,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/speech/test", post(post_test))
         .route("/api/speech/transcribe", post(post_transcribe))
         .route("/api/speech/voice-message", post(voice::post_voice_message))
+        .method_not_allowed_fallback(crate::static_files::unmatched_req)
         .layer(DefaultBodyLimit::max(AUDIO_BODY_LIMIT));
 
     Router::new()

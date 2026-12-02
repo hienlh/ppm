@@ -39,18 +39,19 @@ async fn unmatched(
     if !authed {
         return with_null_origin(Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response());
     }
-    if method == Method::GET {
-        return with_null_origin(crate::app_shell(uri, headers).await);
-    }
-    with_null_origin((StatusCode::NOT_FOUND, "404 Not Found").into_response())
+    with_null_origin(crate::static_files::unmatched_for(&s, &method, &uri, &headers).await)
 }
 
 pub fn routes() -> Router<Server> {
     let cli = Router::new()
-        .route("/hello", get(hello))
+        .route("/hello", get(hello).fallback(unmatched))
+        .route("/", axum::routing::any(unmatched))
+        .route("/{*rest}", axum::routing::any(unmatched))
         .fallback(unmatched)
         .method_not_allowed_fallback(unmatched);
-    Router::new().nest("/api/cli", cli)
+    Router::new()
+        .nest("/api/cli", cli)
+        .route("/api/cli/", axum::routing::any(unmatched))
 }
 
 fn with_null_origin(mut res: Response) -> Response {

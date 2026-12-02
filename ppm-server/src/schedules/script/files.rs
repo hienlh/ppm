@@ -1,8 +1,9 @@
 //! Where a script schedule's files live: `<home>/schedule-runs/<db name>/<schedule id>/`
 //! (`script-files.ts`). The script is written as a module file the child imports, named by its
 //! content so a run never picks up an edit made while it starts.
+use crate::storage::platform_win;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}};
+use std::{fs, io::Write, path::{Path, PathBuf}};
 
 pub fn run_dir(home: &Path, id: i64) -> PathBuf {
     home.join("schedule-runs").join("ppm-rs").join(id.to_string())
@@ -16,16 +17,23 @@ fn is_script_file(name: &str) -> bool {
 /// before an edit can restart it.
 pub fn write_script(home: &Path, id: i64, source: &str) -> std::io::Result<PathBuf> {
     let dir = run_dir(home, id);
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    }
+    platform_win::create_private_dir_all(&dir)?;
     let digest = Sha256::digest(source.as_bytes());
     let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
     let name = format!("script-{hex}.mjs");
     let file = dir.join(&name);
     if !file.exists() {
-        fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&file)?.write_all(source.as_bytes())?;
+        let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+        let wrote = platform_win::open_private_create_new(&tmp)
+            .and_then(|mut f| f.write_all(source.as_bytes()));
+        if let Err(e) = wrote {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &file) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     for entry in fs::read_dir(&dir)?.flatten() {
         let old = entry.file_name().to_string_lossy().into_owned();

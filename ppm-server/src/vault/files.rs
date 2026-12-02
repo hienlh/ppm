@@ -1,10 +1,10 @@
 //! Encrypted attachment file storage and magic-byte sniffing.
+use crate::storage::platform_win;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -93,7 +93,7 @@ pub fn new_vault_file_id() -> Result<String, String> {
 
 fn ensure_dir(dir: &Path) -> std::io::Result<()> {
     if !dir.exists() {
-        fs::DirBuilder::new().mode(0o700).recursive(true).create(dir)?;
+        platform_win::create_private_dir_all(dir)?;
     }
     Ok(())
 }
@@ -107,11 +107,7 @@ pub fn write_vault_file(file_id: &str, bytes: &[u8], dir: &Path) -> Result<(), S
         .map_err(|_| "Random generation failed".to_string())?;
     let hex_suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
     let tmp = dir.join(format!("{file_id}.bin.{hex_suffix}.tmp"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
+    let mut file = platform_win::open_private_create_new(&tmp)
         .map_err(|_| "Could not open vault file".to_string())?;
     let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
@@ -149,12 +145,8 @@ pub fn retire_vault_file(file_id: &str, dir: &Path, now_ms: i64) {
         return;
     }
     if fs::rename(&from, retired.join(&name)).is_ok() {
-        if let Ok(mut f) = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(retired.join(format!("{file_id}.retired")))
+        if let Ok(mut f) =
+            platform_win::open_private_truncate(&retired.join(format!("{file_id}.retired")))
         {
             let _ = f.write_all(now_ms.to_string().as_bytes());
         }

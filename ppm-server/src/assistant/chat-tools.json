@@ -1,0 +1,203 @@
+[
+  {
+    "name": "chat_stop",
+    "title": "Stop a chat's running turn",
+    "description": "Stop the turn a project's chat is running, as PPM's Stop button does. What it already wrote stays; work in progress, and its background agents and shells, stop. Always asks the user first. Refused, before asking, when the chat is not running. Stops only the turn the card showed: if that turn ends while the card waits, nothing is stopped. The Assistant's own chats are not a target.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "The chat's session id, from chat_list_sessions, chat_search or chats_attention."
+        }
+      },
+      "required": ["project", "sessionId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_organize",
+    "title": "Rename, pin, tag or mark chats read",
+    "description": "Organise up to 20 of a project's chats in one call: a new `title`, `pinned` true or false, `tag` (a tag's name in that project, or null to remove it), `read` true or false. Give only what changes. Runs at once when the user started this turn and nothing they did not write has reached it yet (no chat titles, files, tabs or other outside text read in this turn); otherwise the user approves the whole call on one card. Refused in a turn PPM started on its own. Marking a chat read is refused while it waits for the user on a card. A manager chat can be renamed; it stays the manager. The result lists each chat's previous title, so a rename can be undone with another call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "changes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "properties": {
+              "sessionId": {
+                "type": "string",
+                "description": "The chat's session id, from chat_list_sessions, chat_search or chats_attention."
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "The new title."
+              },
+              "pinned": {
+                "type": "boolean",
+                "description": "Pin (true) or unpin (false)."
+              },
+              "tag": {
+                "type": ["string", "null"],
+                "description": "A tag's name in the project, or null to remove the chat's tag."
+              },
+              "read": {
+                "type": "boolean",
+                "description": "Mark read (true) or unread (false)."
+              }
+            },
+            "required": ["sessionId"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["project", "changes"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_delete",
+    "title": "Delete a chat",
+    "description": "Delete one of a project's chats: its transcript and PPM's records of it. This cannot be undone. Always asks the user first; the card says when the chat is pinned. A running chat is stopped first, and nothing is deleted if it does not stop. Refused for a project's manager chat and for a chat with edited versions branched from it. The Assistant's own chats are not a target.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "The chat's session id, from chat_list_sessions, chat_search or chats_attention."
+        }
+      },
+      "required": ["project", "sessionId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_changes",
+    "title": "Read the files a chat changed",
+    "description": "The files one of a project's chats changed on disk, as its Review tab lists them: each file's path, lines added and removed, how many of its change blocks are still open, and whether the user marked it reviewed; with the chat's newest 20 turns (number, time, the prompt's start, how many calls). Give `path` (one of the listed files) for that file's blocks — key, lines, the turns that wrote them — and its diff (at most 400 lines). Reads only; the file contents it returns are text the user did not write.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "The chat's session id, from chat_list_sessions, chat_search or chats_attention."
+        },
+        "path": {
+          "type": "string",
+          "description": "One file from this tool's list, as listed (absolute) or relative to the project."
+        }
+      },
+      "required": ["project", "sessionId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chat_changes_answer",
+    "title": "Keep, reopen, revert or undo a chat's file changes",
+    "description": "Answer a chat's file changes as its Review tab does. `keep` accepts the changes of `files` (all listed files when omitted); it runs at once when the user started this turn and no outside text has reached it, otherwise one card covers the call. `reopen` opens kept changes again, without a card. `revert` puts `files` (required) back as they were before the chat changed them; `revert_turn` puts back what turn `turn` changed (one of the newest 20 turns); `undo` takes back an earlier answer by its `undoId`. Those three write files and always ask. A file that changed since it was shown is left alone (stale). Every answer that did something returns an `undoId`. Refused in a turn PPM started on its own. Name blocks by the keys chat_changes gives.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Name of a registered PPM project, as projects_list gives it."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "The chat's session id, from chat_list_sessions, chat_search or chats_attention."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["keep", "reopen", "revert", "undo", "revert_turn"]
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "A file from chat_changes."
+              },
+              "blocks": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                },
+                "description": "Only these blocks (keys from chat_changes); every block when omitted."
+              }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+          }
+        },
+        "turn": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "revert_turn: the turn's number, from chat_changes."
+        },
+        "undoId": {
+          "type": "string",
+          "description": "undo: the undoId an earlier answer returned."
+        }
+      },
+      "required": ["project", "sessionId", "action"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  }
+]

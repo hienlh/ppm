@@ -7,13 +7,13 @@
 //! the rewrite without touching the original file and returns `RedactOutcome::Oversized`
 //! rather than a silent `Clean`.
 use super::scrubber::{js_len, loose_pattern, secret_fragments, HOLD_MS};
+use crate::storage::platform_win;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -201,12 +201,7 @@ pub(crate) fn redact_jsonl_file_with_limit(
     let Ok(src) = fs::File::open(path) else {
         return RedactOutcome::Missing;
     };
-    let Ok(mut dst) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-    else {
+    let Ok(mut dst) = platform_win::open_private_create_new(&tmp) else {
         return RedactOutcome::Busy;
     };
 

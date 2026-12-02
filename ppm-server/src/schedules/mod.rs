@@ -51,23 +51,20 @@ pub fn routes() -> Router<Server> {
         .route("/api/schedules/{id}/export", get(script_routes::export))
         .route("/api/schedules/{id}/logs", get(script_routes::logs))
         .route("/api/schedules/{id}/state", get(script_routes::get_state).put(script_routes::put_state))
+        .method_not_allowed_fallback(crate::static_files::unmatched_req)
         .layer(axum::middleware::from_fn(numeric_ids))
         // Bun's own limit is 128 MiB; a 1 MB script and a 2 MB state both fit and are refused by their own rules.
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
 }
 
-/// The reference's id routes match digits only, so any other id is no schedule route at all: a GET
-/// falls to the app shell and every other method to the router's plain 404.
+/// The reference's id routes match digits only, so any other id is no schedule route at all: GET/HEAD
+/// fall to the app shell and every other method to the router's plain 404.
 async fn numeric_ids(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    use axum::response::IntoResponse;
     let first = req.uri().path().strip_prefix("/api/schedules/").and_then(|rest| rest.split('/').next()).unwrap_or("");
     if first.is_empty() || matches!(first, "owners" | "import") || first.bytes().all(|b| b.is_ascii_digit()) {
         return next.run(req).await;
     }
-    if req.method() == axum::http::Method::GET {
-        return crate::app_shell(req.uri().clone(), req.headers().clone()).await;
-    }
-    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
+    crate::static_files::unmatched_default(req.method().clone(), req.uri().clone(), req.headers().clone()).await
 }
 
 pub(super) fn answer(status: StatusCode, v: Value) -> Out {

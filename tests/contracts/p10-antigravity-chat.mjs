@@ -602,6 +602,31 @@ const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
   assert.equal(tabsLoadProbe.rs, tabsLoadProbe.ts);
   assert.equal(tabsProbe.rs, "MCP_PROBE:ppm-tabs:200:open_file,open_preview");
   console.log("PASS paired ppm-tabs on session/new + session/load (tools/list through the chat's token)");
+  // 7d-2. Every tab tool on: the whole list a chat's token is offered. ppm-rs serves the tools below so far (the terminal and browser tools
+  // join this list when their branches land); the reference's list cut to those names must be the very same, and nothing else may be offered.
+  const TAB_SERVED = ["journal_append", "journal_read", "journal_write_section", "list_session_turns", "memory_forget", "memory_read", "memory_search", "memory_write", "open_branch_review", "open_file", "open_preview", "open_url", "read_session_turns", "search_sessions", "work_stats"];
+  await compare("every tab tool on", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches(TAB_ALL) }, { expectStatus: 200, normalize: (r) => r.status });
+  const tabsFull = {};
+  for (const side of ["ts", "rs"]) {
+    const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", { providerId: "antigravity", title: "MCP Tabs Full" });
+    assert.equal(created.status, 201);
+    const ws = openChatWs(side, created.body.data.id);
+    await waitSessionState(ws, `${side} mcp tabs full`);
+    const probeFrames = await runTurn(ws, { content: "PROBE_MCP ppm-tabs", permissionMode: "default" }, { label: `${side} PROBE_MCP ppm-tabs full` });
+    tabsFull[side] = probeFrames.filter((f) => f.type === "text").map((f) => f.content).join("");
+    ws.close();
+  }
+  const fullTools = (text) => {
+    const m = /^MCP_PROBE:[^:]*:([^:]*):(.*)$/.exec(text);
+    return { status: m?.[1], tools: m?.[2] ? m[2].split(",") : [] };
+  };
+  const fullRs = fullTools(tabsFull.rs);
+  const fullTs = fullTools(tabsFull.ts);
+  assert.equal(fullRs.status, "200", tabsFull.rs);
+  assert.equal(fullTs.status, "200", tabsFull.ts);
+  assert.deepEqual(fullRs.tools, TAB_SERVED, `ppm-rs offers what it serves, all of it: ${tabsFull.rs}`);
+  assert.deepEqual(fullTs.tools.filter((t) => TAB_SERVED.includes(t)), TAB_SERVED, `the reference offers every one of them too: ${tabsFull.ts}`);
+  console.log(`PASS paired ppm-tabs full tool list (${TAB_SERVED.length} tools through the chat's token)`);
   await compare("every tab tool off", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches([]) }, { expectStatus: 200, normalize: (r) => r.status });
   const tabsOff = {};
   for (const side of ["ts", "rs"]) {

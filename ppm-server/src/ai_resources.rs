@@ -12,9 +12,8 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -63,11 +62,7 @@ fn managed(s: &Server, b: &Value, edit: bool) -> Result<(PathBuf, PathBuf), Fail
     Ok((path, root))
 }
 fn checked(s: &Server, path: &Path, write: bool, missing: &str) -> Result<File, Failure> {
-    let f = OpenOptions::new()
-        .read(!write)
-        .write(write)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(path)
+    let f = crate::platform::open_nonblock(path, !write, write)
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 bad(missing)
@@ -145,7 +140,7 @@ async fn run(s: Server, b: Value, op: Op) -> Result<Response, Failure> {
                 return Err(bad("Invalid resource name"));
             }
             let base = if scope == "user" {
-                PathBuf::from(std::env::var_os("HOME").ok_or_else(|| bad("HOME missing"))?)
+                crate::platform::user_home_dir().ok_or_else(|| bad("HOME missing"))?
             } else {
                 if field(&b, "project").is_empty() {
                     return Err(bad("project scope requires an active project"));
@@ -215,30 +210,49 @@ fn delete(root: &Path, path: &Path, kind: &str) -> Result<(), Failure> {
     if !target.starts_with(root) || target == root {
         return Err(bad("Cannot delete a managed resource root"));
     }
-    let mut parent = File::open(root).map_err(io)?;
+    let mut parent = crate::platform::open_dir_readonly(root).map_err(io)?;
     let relative = target.strip_prefix(root).unwrap();
     for part in relative.parent().unwrap().iter() {
-        let fd = rustix::fs::openat(
-            &parent,
-            part,
-            rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|_| bad("Cannot delete through a symbolic link or missing directory"))?;
-        parent = File::from(fd);
+        let Some(part_str) = part.to_str() else {
+            return Err(bad("Cannot delete through a symbolic link or missing directory"));
+        };
+        parent = crate::platform::openat_dir_nofollow(&parent, part_str)
+            .map_err(|_| bad("Cannot delete through a symbolic link or missing directory"))?;
     }
-    let pinned = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
-        .join(relative.file_name().unwrap());
-    let meta = fs::symlink_metadata(&pinned).map_err(|_| bad("Resource not found"))?;
-    if subtree && !pinned.join("SKILL.md").is_file() {
-        return Err(bad("Resource not found"));
-    }
-    if subtree && meta.is_dir() {
-        fs::remove_dir_all(pinned)
+    let entry_name = relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| bad("Resource not found"))?;
+    let kind = crate::platform::entry_kind_at(&parent, entry_name)
+        .map_err(|_| bad("Resource not found"))?;
+    if subtree {
+        match kind {
+            crate::platform::DirEntryKind::Dir => {
+                let sub = crate::platform::openat_dir_nofollow(&parent, entry_name)
+                    .map_err(|_| bad("Resource not found"))?;
+                let has_skill = crate::platform::openat_file_nofollow(&sub, "SKILL.md")
+                    .and_then(|f| f.metadata())
+                    .is_ok_and(|m| m.is_file())
+                    || crate::platform::fd_access_path(&sub)
+                        .is_ok_and(|p| p.join("SKILL.md").is_file());
+                drop(sub);
+                if !has_skill {
+                    return Err(bad("Resource not found"));
+                }
+                crate::platform::remove_dir_all_at(&parent, entry_name)
+            }
+            crate::platform::DirEntryKind::Symlink => {
+                let has_skill = crate::platform::fd_access_path(&parent)
+                    .is_ok_and(|p| p.join(entry_name).join("SKILL.md").is_file());
+                if !has_skill {
+                    return Err(bad("Resource not found"));
+                }
+                crate::platform::unlinkat_file(&parent, entry_name)
+            }
+            _ => return Err(bad("Resource not found")),
+        }
     } else {
-        fs::remove_file(pinned)
+        crate::platform::unlinkat_file(&parent, entry_name)
     }
     .map_err(io)
 }

@@ -12,9 +12,95 @@ use super::turn_refs::{self, TurnRef};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex, MutexGuard},
 };
+
+/// What one ledger operation at a time protects, and which chats an already attached socket may no longer write for.
+///
+/// The reference runs on one thread, so its read–modify–write of a chat's file can never interleave and a frame is admitted or the chat
+/// is gone, never both. Here two tabs of one chat (two frames at once) could overwrite each other's grant, a frame admitted before a
+/// delete could take the lock after it and write the revoked ledger back, and a tab still attached to a deleted chat keeps sending
+/// messages. So every read-modify-write and every delete takes this lock, and a delete is stamped with a sequence number. A socket's
+/// [`GrantScope`] (taken when it attaches, held until it closes) remembers the number it began at, and writes nothing for a chat deleted
+/// after that: a socket that predates the delete is not proof that the chat was opened again, a socket attached after it is. A stamp is
+/// kept for exactly as long as some scope older than it is still live — never by how many other chats were deleted meanwhile — and a
+/// delete with no live scope leaves nothing behind.
+#[derive(Default)]
+struct Ledger {
+    /// Deletes so far.
+    seq: u64,
+    /// Chat id → the number of the delete that removed it, while a scope older than that delete is live.
+    revoked: HashMap<String, u64>,
+    /// Live scopes by the number they began at.
+    frames: BTreeMap<u64, usize>,
+}
+
+impl Ledger {
+    fn begin(&mut self) -> u64 {
+        *self.frames.entry(self.seq).or_default() += 1;
+        self.seq
+    }
+
+    fn end(&mut self, epoch: u64) {
+        if let Some(n) = self.frames.get_mut(&epoch) {
+            *n -= 1;
+            if *n == 0 {
+                self.frames.remove(&epoch);
+            }
+        }
+        self.prune();
+    }
+
+    fn revoke(&mut self, id: &str) {
+        self.seq += 1;
+        if !self.frames.is_empty() {
+            self.revoked.insert(id.to_owned(), self.seq);
+        }
+    }
+
+    /// Whether `id` was deleted after a scope that began at `epoch`.
+    fn revoked_since(&self, id: &str, epoch: u64) -> bool {
+        self.revoked.get(id).is_some_and(|at| *at > epoch)
+    }
+
+    /// Drops the stamps no live scope can still be affected by: a scope is affected only by deletes numbered after its own start.
+    fn prune(&mut self) {
+        match self.frames.keys().next().copied() {
+            Some(oldest) => self.revoked.retain(|_, at| *at > oldest),
+            None => self.revoked.clear(),
+        }
+    }
+}
+
+static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(Default::default);
+
+fn ledger() -> MutexGuard<'static, Ledger> {
+    LEDGER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// One chat socket's claim on the ledger, from the moment it attaches until it closes (clones share it; the last one ends it).
+#[derive(Clone)]
+pub(crate) struct GrantScope(std::sync::Arc<ScopeEpoch>);
+
+struct ScopeEpoch(u64);
+
+impl GrantScope {
+    pub(crate) fn begin() -> Self {
+        Self(std::sync::Arc::new(ScopeEpoch(ledger().begin())))
+    }
+
+    fn epoch(&self) -> u64 {
+        self.0 .0
+    }
+}
+
+impl Drop for ScopeEpoch {
+    fn drop(&mut self) {
+        ledger().end(self.0);
+    }
+}
 
 /// Most grants one chat keeps; the oldest go first.
 pub(crate) const MAX_GRANTS: usize = 500;
@@ -115,12 +201,35 @@ fn iso_now() -> String {
 
 /// Records the references a person just sent in `caller`'s chat as readable by that chat's AI. Only for a message that came from an
 /// authenticated browser and whose references were checked. A failure to write is logged, never raised: the message still goes out.
-pub(crate) fn record(db: &Connection, home: &Path, caller: &str, refs: &[TurnRef]) {
+pub(crate) fn record(db: &Connection, home: &Path, caller: &str, refs: &[TurnRef], scope: &GrantScope) {
+    record_after(db, home, caller, refs, scope, || {});
+}
+
+/// For the socket's handover test: one grant by `caller`, and whether its ledger file exists.
+#[cfg(test)]
+pub(crate) fn record_sample(db: &Connection, home: &Path, caller: &str, scope: &GrantScope) {
+    let sample = TurnRef { project: "other".into(), provider: "claude".into(), session: "sess-bbbbbbbb".into(), turn: "turn-0001".into(), n: 1, title: "t".into(), prompt: "p".into(), at: "2026-12-01T10:00:00.000Z".into() };
+    record(db, home, caller, &[sample], scope);
+}
+
+#[cfg(test)]
+pub(crate) fn ledger_exists(home: &Path, session: &str) -> bool {
+    file(home, session).exists()
+}
+
+/// [`record`], with `in_flight` run once the chat is resolved and before the ledger is taken: where a delete can slip in.
+fn record_after(db: &Connection, home: &Path, caller: &str, refs: &[TurnRef], scope: &GrantScope, in_flight: impl FnOnce()) {
     if refs.is_empty() {
         return;
     }
     let owner = canonical(db, caller);
     if !turn_refs::session_id_ok(&owner) {
+        return;
+    }
+    let ids = aliases_of(db, &owner);
+    in_flight();
+    let guard = ledger();
+    if std::iter::once(caller).chain(std::iter::once(owner.as_str())).chain(ids.iter().map(String::as_str)).any(|id| guard.revoked_since(id, scope.epoch())) {
         return;
     }
     let now = iso_now();
@@ -139,16 +248,16 @@ pub(crate) fn record(db: &Connection, home: &Path, caller: &str, refs: &[TurnRef
         .map(|(_, g)| json!({"projectName":g.project,"providerId":g.provider,"sessionId":g.session,"turnId":g.turn,"grantedAt":g.granted_at}))
         .collect();
     if let Err(e) = write_atomically(home, &owner, &json!({"version":1,"grants":list}).to_string()) {
-        tracing::warn!("could not record turn grants for session={owner}: {e}");
+        eprintln!("[ppm-tabs] could not record turn grants for session={owner}: {e}");
     }
 }
 
 fn write_atomically(home: &Path, owner: &str, body: &str) -> std::io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::io::Write;
     std::fs::create_dir_all(dir(home))?;
     let path = file(home, owner);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), jiff::Timestamp::now().as_nanosecond()));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::storage::platform_win::open_private_create_new(&tmp)?;
     let written = f.write_all(body.as_bytes()).and_then(|()| f.flush());
     drop(f);
     match written.and_then(|()| std::fs::rename(&tmp, &path)) {
@@ -183,13 +292,21 @@ pub(crate) fn find(db: &Connection, home: &Path, caller: &str, project: Option<&
     grants_for(db, home, caller).into_iter().find(|g| g.turn == turn && canonical(db, &g.session) == target && project.is_none_or(|p| g.project == p))
 }
 
+/// Whether the chat holds any grant for this session, ids compared after any rename.
+pub(crate) fn any_for_session(db: &Connection, home: &Path, caller: &str, session: &str) -> bool {
+    let target = canonical(db, session);
+    grants_for(db, home, caller).iter().any(|g| canonical(db, &g.session) == target)
+}
+
 /// Deletes the grants of a deleted chat, under every id it was known by (`ids` is what the deletion reports).
 pub(crate) fn delete(home: &Path, ids: &[String]) {
+    let mut guard = ledger();
     for id in ids {
+        guard.revoke(id);
         if turn_refs::session_id_ok(id) {
             if let Err(e) = std::fs::remove_file(file(home, id)) {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!("could not delete turn grants for session={id}: {e}");
+                    eprintln!("[ppm-tabs] could not delete turn grants for session={id}: {e}");
                 }
             }
         }
@@ -211,6 +328,11 @@ mod tests {
         c
     }
 
+    /// A grant from a socket that attaches, sends one message and closes.
+    fn rec(db: &Connection, home: &Path, caller: &str, refs: &[TurnRef]) {
+        record(db, home, caller, refs, &GrantScope::begin());
+    }
+
     fn home(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("tt-grants-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
@@ -219,21 +341,142 @@ mod tests {
     }
 
     fn turn(session: &str, turn: &str) -> TurnRef {
-        TurnRef { project: "other".into(), provider: "claude".into(), session: session.into(), turn: turn.into(), n: 1 }
+        TurnRef { project: "other".into(), provider: "claude".into(), session: session.into(), turn: turn.into(), n: 1, title: "t".into(), prompt: "p".into(), at: "2026-12-01T10:00:00.000Z".into() }
+    }
+
+    #[test]
+    fn messages_arriving_together_each_keep_their_grant() {
+        for round in 0..20 {
+            let h = home(&format!("race{round}"));
+            let threads: Vec<_> = (0..12)
+                .map(|n| {
+                    let h = h.clone();
+                    std::thread::spawn(move || rec(&db(), &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", &format!("turn-{n:04}"))]))
+                })
+                .collect();
+            threads.into_iter().for_each(|t| t.join().unwrap());
+            assert_eq!(grants_for(&db(), &h, "chat-aaaaaaaa").len(), 12, "round {round}: a write was lost to another tab's");
+        }
+    }
+
+    #[test]
+    fn a_write_and_a_delete_wait_for_each_other_so_a_revoked_ledger_is_not_written_back() {
+        let (c, h) = (db(), home("order"));
+        rec(&c, &h, "chat-ordered1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        let path = file(&h, "chat-ordered1");
+        let busy = ledger();
+        let (h1, h2) = (h.clone(), h.clone());
+        let deleting = std::thread::spawn(move || delete(&h1, &["chat-ordered1".to_owned()]));
+        let writing = std::thread::spawn(move || rec(&db(), &h2, "chat-ordered2", &[turn("sess-bbbbbbbb", "turn-0002")]));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(path.exists(), "the delete ran while another operation held the ledger");
+        assert!(!file(&h, "chat-ordered2").exists(), "the write ran while another operation held the ledger");
+        drop(busy);
+        deleting.join().unwrap();
+        writing.join().unwrap();
+        assert!(!path.exists());
+        assert!(file(&h, "chat-ordered2").exists());
+    }
+
+    #[test]
+    fn a_message_in_flight_when_its_chat_is_deleted_writes_nothing() {
+        let (c, h) = (db(), home("inflight"));
+        let scope = GrantScope::begin();
+        let mut hook_ran = false;
+        // The socket's frame has resolved its chat and is about to take the ledger; the delete completes first.
+        record_after(&c, &h, "chat-barrier1", &[turn("sess-bbbbbbbb", "turn-0001")], &scope, || {
+            delete(&h, &["chat-barrier1".to_owned()]);
+            hook_ran = true;
+        });
+        assert!(hook_ran);
+        assert!(!file(&h, "chat-barrier1").exists(), "a revoked ledger was written back");
+        // The socket is older than the delete for as long as it lives, however many messages it sends.
+        record(&c, &h, "chat-barrier1", &[turn("sess-bbbbbbbb", "turn-0002")], &scope);
+        assert!(!file(&h, "chat-barrier1").exists());
+        // Another chat is unaffected.
+        record(&c, &h, "chat-barrier2", &[turn("sess-bbbbbbbb", "turn-0001")], &scope);
+        assert!(file(&h, "chat-barrier2").is_file());
+    }
+
+    #[test]
+    fn a_socket_attached_before_the_delete_cannot_grant_but_one_attached_after_can() {
+        let (c, h) = (db(), home("socket"));
+        let old = GrantScope::begin();
+        record(&c, &h, "chat-socket1", &[turn("sess-bbbbbbbb", "turn-0001")], &old);
+        assert!(file(&h, "chat-socket1").is_file(), "before the delete the socket grants as usual");
+        delete(&h, &["chat-socket1".to_owned()]);
+        assert!(!file(&h, "chat-socket1").exists());
+        // A message on the old socket after the delete: it does not prove the chat was opened again.
+        record(&c, &h, "chat-socket1", &[turn("sess-bbbbbbbb", "turn-0002")], &old);
+        assert!(!file(&h, "chat-socket1").exists(), "an old socket wrote the revoked ledger back");
+        // A socket that attached after the delete is a chat opened again.
+        record(&c, &h, "chat-socket1", &[turn("sess-bbbbbbbb", "turn-0003")], &GrantScope::begin());
+        assert!(file(&h, "chat-socket1").is_file());
+        drop(old);
+    }
+
+    #[test]
+    fn a_socket_on_either_id_of_a_renamed_chat_writes_nothing_once_the_chat_is_deleted() {
+        for (n, use_thread) in [false, true].into_iter().enumerate() {
+            let (c, h) = (db(), home(&format!("alias{n}")));
+            let (ppm_id, thread) = (format!("chat-aliaspp{n}"), format!("thread-alias0{n}"));
+            c.execute("INSERT INTO codex_sessions VALUES (?1,?2)", [&ppm_id, &thread]).unwrap();
+            let caller = if use_thread { thread.clone() } else { ppm_id.clone() };
+            let scope = GrantScope::begin();
+            record_after(&c, &h, &caller, &[turn("sess-bbbbbbbb", "turn-0001")], &scope, || delete(&h, &[ppm_id.clone(), thread.clone()]));
+            assert!(!file(&h, &ppm_id).exists() && !file(&h, &thread).exists(), "caller {caller}: the ledger came back");
+        }
+    }
+
+    #[test]
+    fn deleting_many_other_chats_while_a_socket_is_attached_does_not_revive_the_ledger() {
+        let (c, h) = (db(), home("pressure"));
+        let scope = GrantScope::begin();
+        let mut hook_ran = false;
+        record_after(&c, &h, "chat-pressure1", &[turn("sess-bbbbbbbb", "turn-0001")], &scope, || {
+            delete(&h, &["chat-pressure1".to_owned()]);
+            // A bulk delete of unrelated chats, far past anything a count-capped memory would hold.
+            let others: Vec<String> = (0..20_000).map(|n| format!("chat-bulk{n:06}")).collect();
+            delete(&h, &others);
+            hook_ran = true;
+        });
+        assert!(hook_ran);
+        assert!(!file(&h, "chat-pressure1").exists(), "unrelated deletes pushed the stamp out");
+    }
+
+    #[test]
+    fn a_delete_is_remembered_exactly_while_an_older_socket_lives() {
+        let mut l = Ledger::default();
+        l.revoke("gone");
+        assert!(l.revoked.is_empty(), "no live socket: nothing to remember");
+        let (first, second) = (l.begin(), l.begin());
+        l.revoke("a");
+        assert!(l.revoked_since("a", first) && l.revoked_since("a", second));
+        let third = l.begin();
+        assert!(!l.revoked_since("a", third), "a socket that attached after the delete is not affected");
+        l.revoke("b");
+        l.end(first);
+        l.end(second);
+        assert!(l.revoked_since("b", third) && !l.revoked.contains_key("a"), "kept for the socket that is older than it, dropped when none is");
+        l.end(third);
+        assert!(l.revoked.is_empty() && l.frames.is_empty());
     }
 
     #[test]
     fn a_recorded_turn_is_found_only_by_its_chat_and_exactly() {
         let (c, h) = (db(), home("exact"));
-        record(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        rec(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-0001")]);
         assert!(find(&c, &h, "chat-aaaaaaaa", None, "sess-bbbbbbbb", "turn-0001").is_some());
         assert!(find(&c, &h, "chat-aaaaaaaa", Some("other"), "sess-bbbbbbbb", "turn-0001").is_some());
         assert!(find(&c, &h, "chat-aaaaaaaa", Some("elsewhere"), "sess-bbbbbbbb", "turn-0001").is_none(), "the project the AI names must be the granted one");
         assert!(find(&c, &h, "chat-aaaaaaaa", None, "sess-bbbbbbbb", "turn-0002").is_none(), "another turn of the same session is not granted");
         assert!(find(&c, &h, "chat-aaaaaaaa", None, "sess-cccccccc", "turn-0001").is_none());
         assert!(find(&c, &h, "chat-dddddddd", None, "sess-bbbbbbbb", "turn-0001").is_none(), "another chat holds nothing");
-        let mode = std::fs::metadata(file(&h, "chat-aaaaaaaa")).unwrap().permissions();
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(file(&h, "chat-aaaaaaaa")).unwrap().permissions();
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        }
     }
 
     #[test]
@@ -241,12 +484,12 @@ mod tests {
         let (c, h) = (db(), home("cap"));
         let refs: Vec<TurnRef> = (0..MAX_GRANTS + 5).map(|n| turn("sess-bbbbbbbb", &format!("turn-{n:05}"))).collect();
         for chunk in refs.chunks(10) {
-            record(&c, &h, "chat-aaaaaaaa", chunk);
+            rec(&c, &h, "chat-aaaaaaaa", chunk);
         }
         let held = grants_for(&c, &h, "chat-aaaaaaaa");
         assert_eq!(held.len(), MAX_GRANTS);
         assert_eq!(held[0].turn, "turn-00005", "the five oldest were dropped");
-        record(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-00005")]);
+        rec(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-00005")]);
         let held = grants_for(&c, &h, "chat-aaaaaaaa");
         assert_eq!(held.len(), MAX_GRANTS);
         assert_eq!(held.last().unwrap().turn, "turn-00005");
@@ -257,13 +500,13 @@ mod tests {
     fn a_renamed_chat_keeps_what_it_was_granted_and_a_renamed_target_is_the_same_session() {
         let (c, h) = (db(), home("rename"));
         // The chat is granted before its first turn renames it to its thread; the referenced session is later asked for by the thread.
-        record(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        rec(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-0001")]);
         c.execute("INSERT INTO codex_sessions VALUES ('chat-aaaaaaaa','thread-eeeeeeee')", []).unwrap();
         c.execute("INSERT INTO codex_sessions VALUES ('sess-bbbbbbbb','thread-ffffffff')", []).unwrap();
         assert!(find(&c, &h, "thread-eeeeeeee", None, "thread-ffffffff", "turn-0001").is_some());
         assert!(find(&c, &h, "chat-aaaaaaaa", None, "sess-bbbbbbbb", "turn-0001").is_some());
         // A grant written under the thread id afterwards lands in the file of the canonical id, and both ids read it.
-        record(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-0002")]);
+        rec(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-0002")]);
         assert!(file(&h, "thread-eeeeeeee").is_file());
         assert!(find(&c, &h, "chat-aaaaaaaa", None, "sess-bbbbbbbb", "turn-0002").is_some());
     }
@@ -271,15 +514,15 @@ mod tests {
     #[test]
     fn deleting_a_chat_deletes_its_grants_under_every_id_and_a_bad_id_touches_nothing() {
         let (c, h) = (db(), home("delete"));
-        record(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-0001")]);
-        c.execute("INSERT INTO codex_sessions VALUES ('chat-aaaaaaaa','thread-eeeeeeee')", []).unwrap();
-        record(&c, &h, "chat-aaaaaaaa", &[turn("sess-bbbbbbbb", "turn-0002")]);
-        assert!(file(&h, "chat-aaaaaaaa").is_file() && file(&h, "thread-eeeeeeee").is_file());
+        rec(&c, &h, "chat-deleted1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        c.execute("INSERT INTO codex_sessions VALUES ('chat-deleted1','thread-deleted1')", []).unwrap();
+        rec(&c, &h, "chat-deleted1", &[turn("sess-bbbbbbbb", "turn-0002")]);
+        assert!(file(&h, "chat-deleted1").is_file() && file(&h, "thread-deleted1").is_file());
         std::fs::write(h.join("keep.json"), "{}").unwrap();
-        delete(&h, &["chat-aaaaaaaa".into(), "thread-eeeeeeee".into(), "../keep".into()]);
-        assert!(!file(&h, "chat-aaaaaaaa").exists() && !file(&h, "thread-eeeeeeee").exists());
+        delete(&h, &["chat-deleted1".into(), "thread-deleted1".into(), "../keep".into()]);
+        assert!(!file(&h, "chat-deleted1").exists() && !file(&h, "thread-deleted1").exists());
         assert!(h.join("keep.json").is_file());
-        assert!(grants_for(&c, &h, "chat-aaaaaaaa").is_empty());
+        assert!(grants_for(&c, &h, "chat-deleted1").is_empty());
     }
 
     #[test]
@@ -292,5 +535,65 @@ mod tests {
         assert!(grants_for(&c, &h, "chat-aaaaaaaa").is_empty(), "another version is not read");
         std::fs::write(file(&h, "chat-aaaaaaaa"), r#"{"version":1,"grants":[{"projectName":"p","providerId":"gemini","sessionId":"sess-bbbbbbbb","turnId":"turn-0001","grantedAt":"x"},{"projectName":"p","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0001","grantedAt":"x"}]}"#).unwrap();
         assert_eq!(grants_for(&c, &h, "chat-aaaaaaaa").len(), 1, "an entry of an unknown provider is dropped");
+    }
+
+    #[test]
+    fn a_grant_belongs_to_the_requesting_chat_alone() {
+        let (c, h) = (db(), home("requester"));
+        rec(&c, &h, "chat-reqxxxx1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        // A chat of the same project, ids that merely start or end like the owner's, a path, and nothing.
+        for other in ["chat-reqyyyy1", "chat-reqxxxx", "chat-reqxxxx11", "../chat-reqxxxx1", "chat-reqxxxx1/", ""] {
+            assert!(find(&c, &h, other, None, "sess-bbbbbbbb", "turn-0001").is_none(), "{other:?}");
+            assert!(grants_for(&c, &h, other).is_empty(), "{other:?}");
+            assert!(!any_for_session(&c, &h, other, "sess-bbbbbbbb"), "{other:?}");
+        }
+        rec(&c, &h, "chat-reqyyyy1", &[turn("sess-cccccccc", "turn-0002")]);
+        assert_eq!(grants_for(&c, &h, "chat-reqxxxx1").len(), 1, "another chat's grant is not added to this one's");
+        assert!(find(&c, &h, "chat-reqxxxx1", None, "sess-cccccccc", "turn-0002").is_none());
+        assert!(find(&c, &h, "chat-reqyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_none());
+    }
+
+    #[test]
+    fn a_grant_does_not_expire() {
+        // The reference keeps a grant until its chat is deleted: no age limit. One written long ago is as good as one written now.
+        let (c, h) = (db(), home("no-expiry"));
+        write_atomically(&h, "chat-reqxxxx1", r#"{"version":1,"grants":[{"projectName":"other","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0001","grantedAt":"2001-01-01T00:00:00.000Z"}]}"#).unwrap();
+        assert!(find(&c, &h, "chat-reqxxxx1", None, "sess-bbbbbbbb", "turn-0001").is_some());
+        // Sending the link again moves the grant to the newest end and stamps it anew; nothing else about it changes.
+        rec(&c, &h, "chat-reqxxxx1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        let again = find(&c, &h, "chat-reqxxxx1", None, "sess-bbbbbbbb", "turn-0001").unwrap();
+        assert_eq!((again.project.as_str(), again.provider.as_str()), ("other", "claude"));
+        assert_ne!(again.granted_at, "2001-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn a_delete_takes_one_chats_grants_and_no_others() {
+        let (c, h) = (db(), home("revocation"));
+        rec(&c, &h, "chat-reqxxxx1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        rec(&c, &h, "chat-reqyyyy1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        delete(&h, &["chat-reqxxxx1".to_owned()]);
+        assert!(find(&c, &h, "chat-reqxxxx1", None, "sess-bbbbbbbb", "turn-0001").is_none());
+        assert!(!any_for_session(&c, &h, "chat-reqxxxx1", "sess-bbbbbbbb"));
+        assert!(find(&c, &h, "chat-reqyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_some(), "the other chat's grant stays");
+        delete(&h, &["chat-reqxxxx1".to_owned(), "chat-neverhad1".to_owned()]);
+        assert!(find(&c, &h, "chat-reqyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_some(), "deleting again, or an id with no ledger, changes nothing");
+    }
+
+    #[test]
+    fn a_ledger_entry_that_is_not_a_whole_grant_is_dropped_and_its_neighbours_kept() {
+        let (c, h) = (db(), home("shape"));
+        let good = r#"{"projectName":"other","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0001","grantedAt":"t"}"#;
+        let entries = [
+            r#"{"projectName":"other","providerId":"gemini","sessionId":"sess-bbbbbbbb","turnId":"turn-0002","grantedAt":"t"}"#,
+            r#"{"projectName":"other","providerId":"claude","sessionId":"../x","turnId":"turn-0003","grantedAt":"t"}"#,
+            r#"{"projectName":"other","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"not a turn","grantedAt":"t"}"#,
+            r#"{"providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0004","grantedAt":"t"}"#,
+            r#"{"projectName":"other","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0005"}"#,
+            "7",
+            "null",
+        ];
+        write_atomically(&h, "chat-reqxxxx1", &format!(r#"{{"version":1,"grants":[{good},{}]}}"#, entries.join(","))).unwrap();
+        let held = grants_for(&c, &h, "chat-reqxxxx1");
+        assert_eq!(held.iter().map(|g| g.turn.as_str()).collect::<Vec<_>>(), vec!["turn-0001"]);
     }
 }

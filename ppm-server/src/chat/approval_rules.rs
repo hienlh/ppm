@@ -206,16 +206,7 @@ fn validate_rules_file(value: &Value) -> std::io::Result<()> {
 fn read_rules_file_checked(ppm_home: &Path) -> std::io::Result<ReadRulesOutcome> {
     use std::io::Read;
     let path = rules_path(ppm_home);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-        );
-    }
-    let file = match opts.open(&path) {
+    let file = match crate::storage::platform_win::open_regular_nofollow(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ReadRulesOutcome::Missing),
         Err(e) => return Err(e),
@@ -262,26 +253,15 @@ fn write_rules_file(ppm_home: &Path, file: &Value) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp)?;
+    let mut f = crate::storage::platform_win::open_private_create_new(&tmp)?;
     if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     drop(f);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+    if let Err(e) = crate::storage::platform_win::set_owner_only_permissions(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);

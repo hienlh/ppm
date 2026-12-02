@@ -58,20 +58,9 @@ impl NetworkState {
     }
 }
 
-async fn unmatched(
-    method: axum::http::Method,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    headers: axum::http::HeaderMap,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    if method == axum::http::Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (axum::http::StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
-
 fn finish(r: Router<Server>) -> Router<Server> {
-    r.fallback(unmatched).method_not_allowed_fallback(unmatched)
+    r.fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req)
 }
 
 pub fn routes() -> Router<Server> {

@@ -6,7 +6,7 @@ fn required<'a>(body: &'a Value, key: &str) -> Result<&'a str, Failure> {
         .filter(|v| !v.is_empty())
         .ok_or_else(|| bad(format!("Missing: {key}")))
 }
-pub(super) fn reference<'a>(v: &'a str, key: &str, status: StatusCode) -> Result<&'a str, Failure> {
+pub(crate) fn reference<'a>(v: &'a str, key: &str, status: StatusCode) -> Result<&'a str, Failure> {
     let v = v.trim();
     if v.is_empty()
         || v.starts_with(['-', '+'])
@@ -120,6 +120,11 @@ pub(super) async fn compare(
     } else {
         "three-dot"
     };
+    Ok(api::ok(branch_diff(&path, base, head, mode).await?))
+}
+
+/// The comparison `GET /git/branch-diff` answers, for a caller that already holds a checked repository (the AI's `open_branch_review`).
+pub(crate) async fn branch_diff(path: &std::path::Path, base: &str, head: &str, mode: &str) -> Result<Value, Failure> {
     let merge_base = if mode == "three-dot" {
         git(&path, &["merge-base", base, head])
             .await
@@ -210,7 +215,5 @@ pub(super) async fn compare(
     });
     let omitted = rows.len().saturating_sub(2000);
     rows.truncate(2000);
-    Ok(api::ok(
-        json!({"base":base,"head":head,"mode":mode,"mergeBase":merge_base,"headCommit":head_commit,"omitted":omitted,"files":rows}),
-    ))
+    Ok(json!({"base":base,"head":head,"mode":mode,"mergeBase":merge_base,"headCommit":head_commit,"omitted":omitted,"files":rows}))
 }

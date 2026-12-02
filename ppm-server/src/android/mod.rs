@@ -10,9 +10,9 @@ use axum::{
     body::{Body, Bytes},
     extract::{
         ws::{CloseFrame, Message, WebSocketUpgrade},
-        OriginalUri, Path as UrlPath, Query, State,
+        Path as UrlPath, Query, State,
     },
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -53,17 +53,6 @@ impl Default for AndroidState {
     }
 }
 
-async fn unmatched(
-    method: Method,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    if method == Method::GET {
-        return crate::app_shell(uri, headers).await;
-    }
-    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
-}
-
 pub fn routes() -> Router<Server> {
     let r = Router::new()
         .route("/capabilities", get(capabilities))
@@ -87,8 +76,8 @@ pub fn routes() -> Router<Server> {
         .route("/avds", post(create_avd_route))
         .route("/avds/{avdId}/wipe", post(wipe_avd_route))
         .route("/avds/{avdId}", delete(delete_avd_route))
-        .fallback(unmatched)
-        .method_not_allowed_fallback(unmatched);
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/android", r)
 }
 

@@ -51,7 +51,7 @@ pub(crate) fn parse_tab_open_result(raw: &Value) -> Option<Value> {
 }
 
 /// What a device said went wrong; it may quote a page, which the page's scripts wrote.
-fn device_error(error: Option<&str>) -> String {
+pub(super) fn device_error(error: Option<&str>) -> String {
     match error.filter(|e| !e.is_empty()) {
         Some(e) => crate::design_mcp::neutralize_fences(&e.chars().map(|c| if c.is_ascii_control() { ' ' } else { c }).collect::<String>()),
         None => "it gave no reason".into(),

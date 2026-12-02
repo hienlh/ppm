@@ -299,16 +299,7 @@ pub(super) fn write_tasks(
 ) -> Result<(), Failure> {
     let project = Project::open(path.into(), &s.home, name, s.protected.clone())?;
     let dir = directory(&directory(&project.directory(".")?, "specs")?, slug)?;
-    let root = PathBuf::from(format!(
-        "/proc/self/fd/{}",
-        std::os::fd::AsRawFd::as_raw_fd(&dir)
-    ));
-    let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(internal)?;
-    let meta = fs::symlink_metadata(root.join("tasks.md")).map_err(internal)?;
-    temp.as_file()
-        .set_permissions(meta.permissions())
+    crate::platform::atomic_replace_file_at(&dir, "tasks.md", doc.as_bytes(), None, true)
         .map_err(internal)?;
-    temp.write_all(doc.as_bytes()).map_err(internal)?;
-    temp.persist(root.join("tasks.md")).map_err(internal)?;
     Ok(())
 }

@@ -7,9 +7,9 @@ pub(crate) mod restore;
 pub(crate) mod snapshots;
 use crate::Server;
 use axum::{
-    extract::{Path, Request, State},
-    http::StatusCode,
-    middleware::Next,
+    body::Body,
+    extract::{Path, State},
+    http::{header, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::any,
     Router,
@@ -30,6 +30,17 @@ pub(crate) async fn invalid_page() -> Response {
         Html(include_str!("invalid.html")),
     )
         .into_response()
+}
+
+pub(crate) async fn invalid_page_for(method: Method) -> Response {
+    let mut res = invalid_page().await;
+    if method == Method::HEAD {
+        let len = include_str!("invalid.html").len();
+        res.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        *res.body_mut() = Body::empty();
+    }
+    res
 }
 
 const GUEST_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'";
@@ -86,36 +97,18 @@ async fn page(
     response
 }
 
-pub(crate) async fn protect_shell(req: Request, next: Next) -> Response {
-    let decoded = percent_encoding::percent_decode_str(req.uri().path()).decode_utf8_lossy();
-    let first = std::path::Path::new(decoded.as_ref())
-        .components()
-        .find_map(|part| match part {
-            std::path::Component::Normal(value) => Some(value),
-            _ => None,
-        });
-    if first.is_some_and(|part| part.eq_ignore_ascii_case("design-share-page")) {
-        return (
-            StatusCode::NOT_FOUND,
-            [("content-type", "text/plain; charset=UTF-8")],
-            "Not found",
-        )
-            .into_response();
-    }
-    next.run(req).await
-}
-
 pub fn routes() -> Router<Server> {
     let guest = Router::new()
-        .route("/{code}", axum::routing::get(page).fallback(invalid_page))
-        .route("/{code}/info", axum::routing::get(info::get))
-        .route("/{code}/f/{*asset}", axum::routing::get(assets::get))
+        .route("/{code}", axum::routing::get(page).fallback(invalid_page_for))
+        .route("/{code}/info", axum::routing::get(info::get).fallback(invalid_page_for))
+        .route("/{code}/f/{*asset}", axum::routing::get(assets::get).fallback(invalid_page_for))
         .merge(crate::design_comments::guest::routes())
-        .route("/", any(invalid_page))
-        .fallback(invalid_page);
+        .route("/", any(invalid_page_for))
+        .fallback(invalid_page_for)
+        .method_not_allowed_fallback(invalid_page_for);
     Router::new()
         .nest("/s", guest)
-        .route("/s/", any(invalid_page))
+        .route("/s/", any(invalid_page_for))
 }
 
 fn read_limit(

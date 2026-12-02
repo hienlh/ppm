@@ -204,6 +204,7 @@ pub(crate) async fn remove(s: Server, id: String, raw: Option<String>) -> Reply 
         super::device_broker::forget_session(sid);
         events.shared_context.forget_session_all_providers(sid);
     }
+    crate::tab_tools::delete_turn_grants(&events.home, &deleted_ids);
     crate::basic::announce_list(&events, PROJECT, None);
     Ok(api::ok(json!({"deleted":requested})))
 }

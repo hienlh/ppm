@@ -78,36 +78,295 @@ fn hash53(text: &str) -> String {
     digits.into_iter().rev().collect()
 }
 
-fn blocks(change: &mut Value, before: &str, after: &str) {
-    let timeout = Duration::from_millis(200);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewRow {
+    pub k: char,
+    pub text: String,
+    pub o: Option<usize>,
+    pub n: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewBlock {
+    pub key: String,
+    pub old_from: usize,
+    pub old_to: usize,
+    pub new_from: usize,
+    pub new_to: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub rows: Vec<ReviewRow>,
+}
+
+fn strip_eol(line: &str) -> String {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+        .to_owned()
+}
+
+/// Computes the exact unified-diff review blocks matching `blocks()` and TS `computeBlocks()`,
+/// returning `None` if diffing exceeds `timeout_ms`.
+pub(crate) fn compute_review_blocks(before: &str, after: &str, timeout_ms: u64) -> Option<Vec<ReviewBlock>> {
+    let timeout = Duration::from_millis(timeout_ms);
     let start = Instant::now();
-    let diff = TextDiff::configure().timeout(timeout).diff_lines(before,after);
-    if start.elapsed() >= timeout { return; }
-    let (mut additions, mut deletions) = (0, 0);
-    let mut blocks = Vec::new();
+    let diff = TextDiff::configure().timeout(timeout).diff_lines(before, after);
+    if start.elapsed() >= timeout {
+        return None;
+    }
+    let mut out = Vec::new();
     for group in diff.grouped_ops(3) {
-        let offset = group[0].old_range().start;
-        let (mut added, mut removed) = (0,0);
+        let Some(first) = group.first() else { continue };
+        let Some(last) = group.last() else { continue };
+        let old_from = first.old_range().start;
+        let old_to = last.old_range().end;
+        let new_from = first.new_range().start;
+        let new_to = last.new_range().end;
+        let (mut added, mut removed) = (0usize, 0usize);
         let mut content = String::new();
+        let mut rows = Vec::new();
         for op in group {
             for line in diff.iter_changes(&op) {
                 let prefix = match line.tag() {
                     ChangeTag::Equal => ' ',
-                    ChangeTag::Delete => { removed += 1; '-' },
-                    ChangeTag::Insert => { added += 1; '+' },
+                    ChangeTag::Delete => { removed += 1; '-' }
+                    ChangeTag::Insert => { added += 1; '+' }
                 };
                 content.push(prefix);
                 content.push_str(line.value());
+                rows.push(ReviewRow {
+                    k: prefix,
+                    text: strip_eol(line.value()),
+                    o: line.old_index().map(|i| i + 1),
+                    n: line.new_index().map(|i| i + 1),
+                });
             }
         }
-        additions += added;
-        deletions += removed;
-        blocks.push(json!({"key":format!("{offset}.{}",hash53(&content)),"added":added,"removed":removed}));
+        out.push(ReviewBlock {
+            key: format!("{old_from}.{}", hash53(&content)),
+            old_from,
+            old_to,
+            new_from,
+            new_to,
+            added,
+            removed,
+            rows,
+        });
+    }
+    Some(out)
+}
+
+/// Replays `<home>/session-baselines/<id>/history/<stem>.jsonl` from `base_text` to `current_text`
+/// to attribute each review block to the tool call ids that wrote or deleted its lines
+/// (matching TS `session-file-blame.ts:blockCalls`).
+fn block_calls(
+    s: &Session,
+    path: &str,
+    base_text: &str,
+    current_text: &str,
+    blocks: &[ReviewBlock],
+    marked_at_ms: Option<i64>,
+) -> Option<Vec<Vec<String>>> {
+    use std::collections::{BTreeSet, HashMap};
+    use std::io::{BufRead, BufReader};
+    let stem = Path::new(&record_name(path)).file_stem()?.to_str()?.to_owned();
+    let hist_path = s.home.join("session-baselines").join(&s.id).join("history").join(format!("{stem}.jsonl"));
+    let file = fs::File::open(&hist_path).ok()?;
+    let mut reader = BufReader::new(file).lines();
+    let header: Value = serde_json::from_str(&reader.next()?.ok()?).ok()?;
+    if header["path"].as_str() != Some(path) {
+        return None;
+    }
+
+    let base_count = base_text.split_inclusive('\n').count();
+    let base: Vec<usize> = (0..base_count).collect();
+    let mut lines: Vec<usize> = base.clone();
+    let mut added_by: Vec<usize> = vec![0; base_count];
+    let mut removed_by: Vec<usize> = vec![0; base_count];
+    let mut calls: Vec<String> = vec![String::new()];
+    let mut call_labels: HashMap<String, usize> = HashMap::new();
+    let mut cur_text = base_text.to_owned();
+    let mut open_call: Option<String> = None;
+    let mut broken = false;
+    let mut waiting = marked_at_ms.is_some();
+
+    let mut log_text = Some(String::new());
+    let mut last_entry = Value::Null;
+
+    let advance = |lines: &mut Vec<usize>,
+                   added_by: &mut Vec<usize>,
+                   removed_by: &mut Vec<usize>,
+                   cur_text: &mut String,
+                   next: &str,
+                   label: usize| {
+        if next == cur_text.as_str() {
+            return;
+        }
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let diff = TextDiff::configure().timeout(timeout).diff_lines(cur_text.as_str(), next);
+        let mut next_lines = Vec::new();
+        if start.elapsed() >= timeout {
+            for &id in lines.iter() {
+                if removed_by[id] == 0 {
+                    removed_by[id] = label;
+                }
+            }
+            for _ in next.split_inclusive('\n') {
+                let id = added_by.len();
+                added_by.push(label);
+                removed_by.push(0);
+                next_lines.push(id);
+            }
+        } else {
+            let mut idx = 0usize;
+            for change in diff.iter_all_changes() {
+                match change.tag() {
+                    ChangeTag::Insert => {
+                        let id = added_by.len();
+                        added_by.push(label);
+                        removed_by.push(0);
+                        next_lines.push(id);
+                    }
+                    ChangeTag::Delete => {
+                        if let Some(&id) = lines.get(idx) {
+                            if removed_by[id] == 0 {
+                                removed_by[id] = label;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    ChangeTag::Equal => {
+                        if let Some(&id) = lines.get(idx) {
+                            next_lines.push(id);
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        *lines = next_lines;
+        *cur_text = next.to_owned();
+    };
+
+    for raw in reader.map_while(Result::ok) {
+        let Ok(e) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Some(call) = e["c"].as_str() else { continue };
+        let phase = e["p"].as_str().unwrap_or("");
+        if phase != "a" && phase != "b" {
+            continue;
+        }
+        let at_ms = e["at"].as_i64().unwrap_or(0);
+        let replayed = super::turn_revert::replay(log_text.as_deref(), &e, &last_entry["h"]);
+        if waiting {
+            if at_ms <= marked_at_ms.unwrap_or(0) {
+                open_call = (phase == "b").then(|| call.to_owned());
+                log_text = replayed;
+                last_entry = e;
+                continue;
+            }
+            waiting = false;
+        }
+        match replayed.as_deref() {
+            None => broken = true,
+            Some(next) => {
+                let own = phase == "a" && open_call.as_deref() == Some(call) && !broken;
+                let label = if own {
+                    *call_labels.entry(call.to_owned()).or_insert_with(|| {
+                        let l = calls.len();
+                        calls.push(call.to_owned());
+                        l
+                    })
+                } else {
+                    0
+                };
+                advance(&mut lines, &mut added_by, &mut removed_by, &mut cur_text, next, label);
+                broken = false;
+            }
+        }
+        open_call = (phase == "b").then(|| call.to_owned());
+        log_text = replayed;
+        last_entry = e;
+    }
+
+    let current_ids: Vec<Option<usize>> = if current_text == cur_text {
+        lines.iter().copied().map(Some).collect()
+    } else {
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let diff = TextDiff::configure().timeout(timeout).diff_lines(cur_text.as_str(), current_text);
+        if start.elapsed() >= timeout {
+            Vec::new()
+        } else {
+            let mut out_ids = Vec::new();
+            let mut idx = 0usize;
+            for change in diff.iter_all_changes() {
+                match change.tag() {
+                    ChangeTag::Insert => out_ids.push(None),
+                    ChangeTag::Delete => idx += 1,
+                    ChangeTag::Equal => {
+                        out_ids.push(lines.get(idx).copied());
+                        idx += 1;
+                    }
+                }
+            }
+            out_ids
+        }
+    };
+
+    Some(
+        blocks
+            .iter()
+            .map(|b| {
+                let mut labels = BTreeSet::new();
+                for row in &b.rows {
+                    if row.k == '+' {
+                        if let Some(n) = row.n {
+                            if let Some(Some(id)) = current_ids.get(n - 1) {
+                                if let Some(&l) = added_by.get(*id) {
+                                    if l > 0 {
+                                        labels.insert(l);
+                                    }
+                                }
+                            }
+                        }
+                    } else if row.k == '-' {
+                        if let Some(o) = row.o {
+                            if let Some(&id) = base.get(o - 1) {
+                                if let Some(&l) = removed_by.get(id) {
+                                    if l > 0 {
+                                        labels.insert(l);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                labels.into_iter().map(|l| calls[l].clone()).collect()
+            })
+            .collect(),
+    )
+}
+
+fn blocks(change: &mut Value, before: &str, after: &str, s: &Session, path: &str, marked_at_ms: Option<i64>) {
+    let Some(computed) = compute_review_blocks(before, after, 200) else { return };
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    let calls_per_block = block_calls(s, path, before, after, &computed, marked_at_ms);
+    let mut list = Vec::with_capacity(computed.len());
+    for (i, b) in computed.iter().enumerate() {
+        additions += b.added;
+        deletions += b.removed;
+        let mut entry = json!({"key": b.key, "added": b.added, "removed": b.removed});
+        if let Some(c) = calls_per_block.as_ref().and_then(|v| v.get(i)).filter(|c| !c.is_empty()) {
+            entry["calls"] = json!(c);
+        }
+        list.push(entry);
     }
     change["additions"] = json!(additions);
     change["deletions"] = json!(deletions);
-    change["base"] = json!(&format!("{:x}",Sha256::digest(before))[..16]);
-    change["blocks"] = json!(blocks);
+    change["base"] = json!(&format!("{:x}", Sha256::digest(before))[..16]);
+    change["blocks"] = json!(list);
 }
 
 pub(super) fn revert_text(before:&str, after:&str, blocks:&[Value], keys:&[Value]) -> Option<String> {
@@ -174,11 +433,19 @@ pub(super) fn evaluate(s: &Session, reader: &Project, path: &Path, include_text:
             _ => m["version"].as_str() == Some(&after.version),
         }
     });
-    let base = if let Some(m) = mark.as_ref().filter(|_| !marked) {
+    let (base, marked_at_ms) = if let Some(m) = mark.as_ref().filter(|_| !marked) {
         change["sinceReview"] = json!(true);
-        if m["existed"] == false { Some("") } else { m["content"].as_str() }
-    } else { before.lines() };
-    if let (Some(old), Some(new)) = (base,after.lines()) { blocks(&mut change,old,new); }
+        let at_ms = m["markedAt"]
+            .as_str()
+            .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+            .map(|t| t.as_millisecond());
+        (if m["existed"] == false { Some("") } else { m["content"].as_str() }, at_ms)
+    } else {
+        (before.lines(), None)
+    };
+    if let (Some(old), Some(new)) = (base, after.lines()) {
+        blocks(&mut change, old, new, s, &name, marked_at_ms);
+    }
     if marked {
         change["reviewed"] = json!(true);
         for block in change.get_mut("blocks").and_then(Value::as_array_mut).into_iter().flatten() {

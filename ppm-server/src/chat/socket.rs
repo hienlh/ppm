@@ -129,12 +129,217 @@ async fn decide_assistant_claude(
     Ok(decision)
 }
 
+const DELETE_IN_PROGRESS: u8 = 0;
+const DELETE_COMMITTED: u8 = 1;
+const DELETE_ABORTED: u8 = 2;
+
+struct DeleteSlot {
+    status: std::sync::atomic::AtomicU8,
+}
+
+impl DeleteSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            status: std::sync::atomic::AtomicU8::new(DELETE_IN_PROGRESS),
+        })
+    }
+    fn status(&self) -> u8 {
+        self.status.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn finish(&self, committed: bool) {
+        self.status.store(
+            if committed {
+                DELETE_COMMITTED
+            } else {
+                DELETE_ABORTED
+            },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+#[derive(Default)]
+struct GateInner {
+    /// Sessions currently inside an Assistant `chat_delete` critical section.
+    /// Any turn trying to start on a listed id blocks until the delete finishes.
+    deleting: HashMap<String, Arc<DeleteSlot>>,
+    /// Sessions currently executing a turn (active count per id).
+    active_turns: HashMap<String, usize>,
+    /// Monotonic count of committed Assistant deletes (same live-scope ledger pattern as
+    /// `turn_grants::Ledger`: delete stamps live for exactly as long as any older open/handle
+    /// scope is alive — never dropped by a wall-clock TTL or entry cap).
+    delete_seq: u64,
+    /// Session id → `delete_seq` of its deletion, retained while any scope older than that exists.
+    revoked: HashMap<String, u64>,
+    /// Live open/handle scopes grouped by the `delete_seq` they began at.
+    scopes: std::collections::BTreeMap<u64, usize>,
+}
+
+impl GateInner {
+    fn begin_scope(&mut self) -> u64 {
+        *self.scopes.entry(self.delete_seq).or_default() += 1;
+        self.delete_seq
+    }
+
+    fn end_scope(&mut self, epoch: u64) {
+        if let Some(count) = self.scopes.get_mut(&epoch) {
+            *count -= 1;
+            if *count == 0 {
+                self.scopes.remove(&epoch);
+            }
+        }
+        self.prune_revoked();
+    }
+
+    fn revoke_all(&mut self, ids: &[String]) {
+        self.delete_seq += 1;
+        if !self.scopes.is_empty() {
+            for id in ids {
+                self.revoked.insert(id.clone(), self.delete_seq);
+            }
+        }
+    }
+
+    fn revoked_since(&self, id: &str, epoch: u64) -> bool {
+        self.revoked.get(id).is_some_and(|at| *at > epoch)
+    }
+
+    fn prune_revoked(&mut self) {
+        match self.scopes.keys().next().copied() {
+            Some(oldest) => self.revoked.retain(|_, at| *at > oldest),
+            None => self.revoked.clear(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurnDeleteGate {
+    inner: Mutex<GateInner>,
+    notify: tokio::sync::Notify,
+}
+
+/// Lifetime claim held by an in-flight `open_session` and then by the resulting `Handle` (and its
+/// attached sockets / `run` task). Any chat deleted after this scope began stays revoked for this
+/// scope until the last clone drops — never expiring on a timer or entry cap.
+#[derive(Clone)]
+pub(crate) struct DeleteScope(Arc<DeleteScopeInner>);
+
+struct DeleteScopeInner {
+    gate: Arc<TurnDeleteGate>,
+    epoch: u64,
+}
+
+impl DeleteScope {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.0.epoch
+    }
+}
+
+impl Drop for DeleteScopeInner {
+    fn drop(&mut self) {
+        self.gate.inner.lock().unwrap().end_scope(self.epoch);
+    }
+}
+
+/// Active turn guard held for the full execution of a turn so Assistant `chat_delete`
+/// cannot race past turn start.
+pub(crate) struct TurnGuard {
+    gate: Arc<TurnDeleteGate>,
+    ids: Vec<String>,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.gate.inner.lock().unwrap();
+            for id in &self.ids {
+                if let Some(count) = inner.active_turns.get_mut(id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        inner.active_turns.remove(id);
+                    }
+                }
+            }
+        }
+        self.gate.notify.notify_waiters();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BeginDeleteError {
+    StartedWhileWaiting,
+    AlreadyDeleting,
+}
+
+/// Session-scoped delete lock held by Assistant `chat_delete` across pre-cancel guard check,
+/// optional cancel wait, `unread_order.enter().await`, and the final `BEGIN IMMEDIATE` delete.
+pub(crate) struct AssistantDeleteLock {
+    chats: Chats,
+    aliases: Vec<String>,
+    slot: Arc<DeleteSlot>,
+    finished: bool,
+    pub(crate) was_live_running: bool,
+}
+
+impl AssistantDeleteLock {
+    pub(crate) fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+    pub(crate) fn mark_deleted(mut self, extra_deleted_ids: &[String]) {
+        let mut all: Vec<String> = self.aliases.clone();
+        for id in extra_deleted_ids {
+            if !all.iter().any(|existing| existing == id) {
+                all.push(id.clone());
+            }
+        }
+        {
+            let mut map = self.chats.0.lock().unwrap();
+            map.retain(|_, handle| {
+                let sid = handle.state.lock().unwrap()["sessionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                let canon = handle.preview.lock().unwrap().canonical.clone();
+                let matched = all.iter().any(|d| d == &sid || canon.as_deref() == Some(d.as_str()));
+                if matched {
+                    handle.mark_deleted();
+                }
+                !matched
+            });
+            let mut inner = self.chats.1.inner.lock().unwrap();
+            inner.revoke_all(&all);
+            for id in &self.aliases {
+                inner.deleting.remove(id);
+            }
+            self.slot.finish(true);
+        }
+        self.finished = true;
+        self.chats.1.notify.notify_waiters();
+    }
+}
+
+impl Drop for AssistantDeleteLock {
+    fn drop(&mut self) {
+        if !self.finished {
+            {
+                let mut inner = self.chats.1.inner.lock().unwrap();
+                for id in &self.aliases {
+                    inner.deleting.remove(id);
+                }
+                self.slot.finish(false);
+            }
+            self.chats.1.notify.notify_waiters();
+        }
+    }
+}
+
 /// Lock order, outermost first: the chat map, then a handle's `state`, then its `preview` or `cards` (the last two are never held
-/// together). Take them in that order or one at a time, never the reverse: `collab_status`, `session_live`, `try_offer_card` and
-/// `emit` hold `state` while they wait for `preview` or `cards`, so a path that holds `preview` and waits for `state` can deadlock
-/// against them. Copy a handle out of the map before taking its locks when the map need not stay held (`canonical_of`).
+/// together), then the leaf `TurnDeleteGate` (`self.1.inner`). Take them in that order or one at a time, never the reverse:
+/// `collab_status`, `session_live`, `try_offer_card` and `emit` hold `state` while they wait for `preview` or `cards`, so a path
+/// that holds `preview` and waits for `state` can deadlock against them. Copy a handle out of the map before taking its locks when
+/// the map need not stay held (`canonical_of`).
 #[derive(Clone, Default)]
-pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
+pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>, Arc<TurnDeleteGate>);
 
 fn codex_turn_input(v: &Value, shared_context: Option<&str>) -> Value {
     let text = super::shared_context::with_shared_context(
@@ -285,6 +490,25 @@ impl Chats {
         }
         None
     }
+    /// Snapshot of one live chat for `chat_stop` / `chat_organize` (`chatControl().liveState(id)` + `hasBackgroundWork(id)`).
+    pub(crate) fn live_stop_info(&self, session_id: &str) -> Option<LiveStopInfo> {
+        let handles = self.0.lock().unwrap();
+        for handle in handles.values() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            if state["sessionId"] != session_id && preview.canonical.as_deref() != Some(session_id) {
+                continue;
+            }
+            return Some(LiveStopInfo {
+                running: state["phase"] != "idle",
+                turn_id: preview.turn_id.clone(),
+                running_since: preview.running_since,
+                has_background_work: !preview.running_tasks.is_empty(),
+                has_card: !state["pendingApproval"].is_null(),
+            });
+        }
+        None
+    }
     pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return false};
         let ticket = h.reserve_unread();
@@ -359,7 +583,7 @@ impl Chats {
             key.and_then(|k| map.remove(&k))
         };
         let Some(handle) = handle else { return };
-        handle.deleted.send_replace(true);
+        handle.mark_deleted();
         // Fail every in-flight approval ack immediately so HTTP/Telegram waiters never mistake a
         // dropped queued decision for answered or hang waiting on a dying actor.
         for (_, tx) in handle.acks.lock().unwrap().drain() {
@@ -483,7 +707,7 @@ impl Chats {
         answer: &Value,
         by: &'static str,
     ) -> String {
-        if *handle.deleted.borrow() {
+        if handle.is_deleted() {
             return "stale".into();
         }
         // The provider already decided this request and only its card's write is left. Its writer owns that write: this
@@ -534,12 +758,12 @@ impl Chats {
         if let Some(a) = answer.get("answersById").filter(|v| !v.is_null()) {
             cmd["answersById"] = a.clone();
         }
-        let mut del_rx = handle.deleted.subscribe();
+        let mut del_rx = handle.deleted_signal.subscribe();
         let sent = tokio::select! {
             biased;
             _ = del_rx.wait_for(|&d| d) => false,
             res = tokio::time::timeout(std::time::Duration::from_millis(500), handle.commands.send(cmd)) => {
-                matches!(res, Ok(Ok(()))) && !*handle.deleted.borrow()
+                matches!(res, Ok(Ok(()))) && !handle.is_deleted()
             }
         };
         if !sent {
@@ -619,7 +843,7 @@ impl Chats {
             }
         };
         let Some(handle) = handle else { return Some("stale".into()) };
-        if *handle.deleted.borrow() {
+        if handle.is_deleted() {
             return Some("stale".into());
         }
         let approved = answer["approved"] == true;
@@ -833,6 +1057,8 @@ pub(crate) struct CardPlace {
 struct Preview {
     canonical: Option<String>,
     turn_id: Option<String>,
+    /// When the phase last left idle (ms since epoch); cleared when it returns to idle.
+    running_since: Option<i64>,
     stream_start: Option<i64>,
     model: Option<String>,
     ended: Option<String>,
@@ -1358,6 +1584,7 @@ impl Preview {
     }
     fn finish(&mut self) {
         self.ended=Some(jiff::Timestamp::now().to_string());
+        self.running_since=None;
         if !self.current.is_empty() {
             self.last=Some(bounded_line(&self.current, 300));
         }
@@ -1451,17 +1678,29 @@ pub(super) struct Handle {
     tab_results:broadcast::Sender<Value>,
     commands: mpsc::Sender<Value>,
     wakes: mpsc::Sender<WakeRequest>,
-    deleted: tokio::sync::watch::Sender<bool>,
+    /// Wakes the actor's `CommandInbox` on delete; always set together with `deleted` (see `mark_deleted`).
+    deleted_signal: tokio::sync::watch::Sender<bool>,
     acks: AckMap,
     ack_timeout: std::time::Duration,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
+    deleted: Arc<std::sync::atomic::AtomicBool>,
+    delete_scope: DeleteScope,
 }
 
 impl Handle {
+    pub(super) fn is_deleted(&self) -> bool {
+        self.deleted.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Marks the handle deleted for both readers: the flag turn admission checks and the signal
+    /// the actor's inbox wakes on.
+    fn mark_deleted(&self) {
+        self.deleted.store(true, std::sync::atomic::Ordering::Release);
+        self.deleted_signal.send_replace(true);
+    }
     pub(super) fn submit(&self,msg:Value)->crate::storage::Result<bool>{
-        if *self.deleted.borrow() {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Session deleted").into());
+        if self.is_deleted() {
+            return Err("Session was deleted".into());
         }
         let queued=self.state.lock().unwrap()["phase"]!="idle" || self.commands.capacity()<self.commands.max_capacity();
         self.commands.try_send(msg)?;
@@ -1501,11 +1740,27 @@ pub async fn upgrade(
     let client_id=q.get("clientId").filter(|s|(8..=64).contains(&s.len()) && s.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-')).cloned();
     let non_viewer=q.get("viewer").is_some_and(|s|s=="0");
     let has_query_origin=q.get("origin").is_some_and(|s|!s.is_empty());
-    match open_session(s,project,id,requested,false).await {
-        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server,assistant,client_id,non_viewer,has_query_origin)),
+    match open_with_grant_scope(s,project,id,requested).await {
+        Ok((handle,scope))=>ws.on_upgrade(move |socket| attach(socket, handle, scope, server,assistant,client_id,non_viewer,has_query_origin)),
         Err(error)=>error.into_response(),
     }
 }
+/// What a socket may grant its chat's AI ends with a delete of that chat that came after the socket began, so the scope begins before
+/// the chat is opened: a delete that finishes between `open_session` and `attach` must still revoke this socket (`turn_grants`).
+async fn open_with_grant_scope(s:Server,project:String,session:String,requested:Provider)->Result<(Handle,crate::tab_tools::GrantScope),api::Failure>{
+    let scope=crate::tab_tools::GrantScope::begin();
+    #[cfg(test)]
+    let watched=session.clone();
+    let handle=open_session(s,project,session,requested,false).await?;
+    #[cfg(test)]
+    {
+        let gap=HANDOVER_GAP.lock().unwrap().clone();
+        if let Some((id,reached,release))=gap{if id==watched{reached.notify_one();release.notified().await;}}
+    }
+    Ok((handle,scope))
+}
+#[cfg(test)]
+static HANDOVER_GAP:std::sync::Mutex<Option<(String,Arc<tokio::sync::Notify>,Arc<tokio::sync::Notify>)>>=std::sync::Mutex::new(None);
 pub(super) async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
     open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },false).await
 }
@@ -1522,6 +1777,15 @@ pub(crate) struct LiveAttention {
     pub phase: String,
     pub card: Option<Value>,
     pub queued_cards: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveStopInfo {
+    pub running: bool,
+    pub turn_id: Option<String>,
+    pub running_since: Option<i64>,
+    pub has_background_work: bool,
+    pub has_card: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1559,12 +1823,273 @@ impl DeliveryChat {
     pub(crate) fn submit(&self, msg: Value) -> crate::storage::Result<bool> {
         self.0.submit(msg)
     }
+    #[cfg(test)]
+    pub(crate) fn raw_commands_sender(&self) -> mpsc::Sender<Value> {
+        self.0.commands.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn delete_state(&self) -> (Arc<std::sync::atomic::AtomicBool>, DeleteScope) {
+        (self.0.deleted.clone(), self.0.delete_scope.clone())
+    }
 }
 fn live_of(h: &Handle) -> LiveChat {
     let state = h.state.lock().unwrap();
     LiveChat { running: state["phase"].as_str().unwrap_or("idle") != "idle", card: !state["pendingApproval"].is_null() }
 }
 impl Chats {
+    /// Starts a lifetime scope before opening a chat handle (same epoch-ledger discipline as
+    /// `turn_grants::GrantScope`): any delete committed after this call stays revoked for as long
+    /// as this scope or the resulting `Handle`/socket lives, with no timer or entry cap.
+    pub(crate) fn begin_scope(&self) -> DeleteScope {
+        let epoch = self.1.inner.lock().unwrap().begin_scope();
+        DeleteScope(Arc::new(DeleteScopeInner {
+            gate: self.1.clone(),
+            epoch,
+        }))
+    }
+
+    /// Serializes turn start against Assistant `chat_delete` on the same session.
+    /// Returns `None` if the handle was invalidated or the session was deleted after `scope_epoch`
+    /// (or while waiting on an active delete), or `Some(TurnGuard)` once registered as running.
+    pub(crate) async fn begin_turn_for_handle(
+        &self,
+        id: &str,
+        canonical: Option<&str>,
+        handle_deleted: &std::sync::atomic::AtomicBool,
+        scope_epoch: u64,
+    ) -> Option<TurnGuard> {
+        let mut ids = vec![id.to_owned()];
+        if let Some(c) = canonical.filter(|s| !s.is_empty() && *s != id) {
+            ids.push(c.to_owned());
+        }
+        loop {
+            if handle_deleted.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let notified = self.1.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let wait_slot = {
+                let mut inner = self.1.inner.lock().unwrap();
+                if handle_deleted.load(std::sync::atomic::Ordering::Acquire)
+                    || ids.iter().any(|k| inner.revoked_since(k, scope_epoch))
+                {
+                    return None;
+                }
+                if let Some(slot) = ids.iter().find_map(|k| inner.deleting.get(k).cloned()) {
+                    Some(slot)
+                } else {
+                    for k in &ids {
+                        *inner.active_turns.entry(k.clone()).or_insert(0) += 1;
+                    }
+                    return Some(TurnGuard {
+                        gate: self.1.clone(),
+                        ids,
+                    });
+                }
+            };
+            if let Some(slot) = wait_slot {
+                loop {
+                    if handle_deleted.load(std::sync::atomic::Ordering::Acquire) {
+                        return None;
+                    }
+                    match slot.status() {
+                        DELETE_COMMITTED => return None,
+                        DELETE_ABORTED => break,
+                        _ => {
+                            notified.as_mut().await;
+                            let next = self.1.notify.notified();
+                            notified.set(next);
+                            notified.as_mut().enable();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn begin_turn(&self, id: &str, canonical: Option<&str>) -> Option<TurnGuard> {
+        let scope = self.begin_scope();
+        let deleted = std::sync::atomic::AtomicBool::new(false);
+        self.begin_turn_for_handle(id, canonical, &deleted, scope.epoch())
+            .await
+    }
+
+    /// Atomically checks whether any alias of a session is currently running (either active in
+    /// `TurnDeleteGate` or live `phase != "idle"`) and acquires an `AssistantDeleteLock` that
+    /// blocks new turns from starting until the delete commits or aborts.
+    pub(crate) fn try_begin_assistant_delete(
+        &self,
+        project: &str,
+        seed_aliases: &[String],
+        allow_running: bool,
+    ) -> Result<AssistantDeleteLock, BeginDeleteError> {
+        let map = self.0.lock().unwrap();
+        let mut all_aliases: Vec<String> = Vec::new();
+        for a in seed_aliases {
+            if !a.is_empty() && !all_aliases.iter().any(|x| x == a) {
+                all_aliases.push(a.clone());
+            }
+        }
+        let mut live_running = false;
+        for (key, handle) in map.iter() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            let sid = state["sessionId"].as_str().unwrap_or("");
+            let canon = preview.canonical.as_deref();
+            let matches = all_aliases.iter().any(|a| {
+                key == &format!("{project}/{a}") || sid == a || canon == Some(a.as_str())
+            });
+            if !matches {
+                continue;
+            }
+            if state["phase"] != "idle" {
+                live_running = true;
+            }
+            if !sid.is_empty() && !all_aliases.iter().any(|x| x == sid) {
+                all_aliases.push(sid.to_owned());
+            }
+            if let Some(c) = canon {
+                if !c.is_empty() && !all_aliases.iter().any(|x| x == c) {
+                    all_aliases.push(c.to_owned());
+                }
+            }
+        }
+        let mut inner = self.1.inner.lock().unwrap();
+        if all_aliases.iter().any(|a| inner.deleting.contains_key(a)) {
+            return Err(BeginDeleteError::AlreadyDeleting);
+        }
+        let active_turn = all_aliases
+            .iter()
+            .any(|a| inner.active_turns.get(a).copied().unwrap_or(0) > 0);
+        let running = live_running || active_turn;
+        if !allow_running && running {
+            return Err(BeginDeleteError::StartedWhileWaiting);
+        }
+        let slot = DeleteSlot::new();
+        for a in &all_aliases {
+            inner.deleting.insert(a.clone(), slot.clone());
+        }
+        Ok(AssistantDeleteLock {
+            chats: self.clone(),
+            aliases: all_aliases,
+            slot,
+            finished: false,
+            was_live_running: running,
+        })
+    }
+
+    /// True if any alias of the session still has a live non-idle phase or active `TurnGuard`.
+    pub(crate) fn is_any_running(&self, project: &str, aliases: &[String]) -> bool {
+        let map = self.0.lock().unwrap();
+        for (key, handle) in map.iter() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            let sid = state["sessionId"].as_str().unwrap_or("");
+            let canon = preview.canonical.as_deref();
+            let matches = aliases.iter().any(|a| {
+                key == &format!("{project}/{a}") || sid == a || canon == Some(a.as_str())
+            });
+            if matches && state["phase"] != "idle" {
+                return true;
+            }
+        }
+        let inner = self.1.inner.lock().unwrap();
+        aliases
+            .iter()
+            .any(|a| inner.active_turns.get(a).copied().unwrap_or(0) > 0)
+    }
+
+    /// Sends one cancel command to the live chat handle matching any of `aliases`.
+    pub(crate) fn cancel_any(&self, project: &str, aliases: &[String]) {
+        let handle = {
+            let map = self.0.lock().unwrap();
+            let mut found = None;
+            for (key, h) in map.iter() {
+                let state = h.state.lock().unwrap();
+                let preview = h.preview.lock().unwrap();
+                let sid = state["sessionId"].as_str().unwrap_or("");
+                let canon = preview.canonical.as_deref();
+                if aliases.iter().any(|a| {
+                    key == &format!("{project}/{a}") || sid == a || canon == Some(a.as_str())
+                }) {
+                    found = Some(h.clone());
+                    break;
+                }
+            }
+            found
+        };
+        if let Some(handle) = handle {
+            let _ = handle.commands.try_send(json!({"type": "cancel", "_cancelBy": "ppm"}));
+        }
+    }
+
+    fn is_revoked_since_locked(&self, id: &str, epoch: u64) -> bool {
+        self.1.inner.lock().unwrap().revoked_since(id, epoch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_deleting(&self, id: &str) -> bool {
+        self.1.inner.lock().unwrap().deleting.contains_key(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revoke_noise_sessions_for_test(&self, count: usize) {
+        let mut inner = self.1.inner.lock().unwrap();
+        for i in 0..count {
+            inner.revoke_all(&[format!("noise-deleted-{i}")]);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revoked_stamp_count(&self) -> usize {
+        self.1.inner.lock().unwrap().revoked.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_handle(
+        &self,
+        server: &Server,
+        project: &str,
+        project_path: PathBuf,
+        session_id: &str,
+        phase: &str,
+    ) -> (mpsc::Receiver<Value>, Arc<Mutex<Value>>) {
+        let delete_scope = self.begin_scope();
+        let (commands, commands_rx) = mpsc::channel(16);
+        let (wakes, _wakes_rx) = mpsc::channel(1);
+        let (events, _) = broadcast::channel(16);
+        let state = Arc::new(Mutex::new(json!({
+            "type": "session_state",
+            "sessionId": session_id,
+            "phase": phase,
+            "pendingApproval": null,
+        })));
+        self.0.lock().unwrap().insert(
+            format!("{project}/{session_id}"),
+            Handle {
+                server: server.weak.clone(),
+                project: project.to_owned(),
+                project_path,
+                provider: Provider::Claude,
+                wakes,
+                deleted_signal: tokio::sync::watch::channel(false).0,
+                acks: Default::default(),
+                ack_timeout: std::time::Duration::from_secs(10),
+                cards: Default::default(),
+                tab_results: broadcast::channel(4).0,
+                preview: Default::default(),
+                commands,
+                events,
+                state: state.clone(),
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope,
+            },
+        );
+        (commands_rx, state)
+    }
+
     /// The chat's live state without opening it: a chat nobody has opened runs nothing.
     pub(crate) fn live(&self, project: &str, id: &str) -> Option<LiveChat> {
         self.0.lock().unwrap().get(&format!("{project}/{id}")).map(live_of)
@@ -1610,6 +2135,8 @@ pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&s
     result
 }
 async fn open_session(s:Server,project:String,session:String,requested:Provider,ordinary_existing:bool)->Result<Handle,api::Failure>{
+    let delete_scope = s.chats.begin_scope();
+    let raw_session = session.clone();
     let project_name=project.clone();
     let assistant_path=s.home.join("assistant/ppm");
     let info = api::db(s.clone(), move |db| {
@@ -1676,12 +2203,22 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     })
     .await?;
     let (path,title,started,stop,id,provider,stored) = info;
-    let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
-        let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let(deleted,deleted_rx)=tokio::sync::watch::channel(false);let acks:AckMap=Default::default();let rx=CommandInbox::new(commands_rx,wakes_rx,deleted_rx,acks.clone());let(events,_)=broadcast::channel(512);
-        let cwd=PathBuf::from(path);
-        let h=Handle{server:s.weak.clone(),project:project_name.clone(),project_path:cwd.clone(),provider,wakes,deleted,acks:acks.clone(),ack_timeout:std::time::Duration::from_secs(10),cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,provider,id,cwd,rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone(),acks)); h
-    }).clone();
+    let handle = {
+        let mut map = s.chats.0.lock().unwrap();
+        let epoch = delete_scope.epoch();
+        if s.chats.is_revoked_since_locked(&id, epoch)
+            || s.chats.is_revoked_since_locked(&raw_session, epoch)
+        {
+            return Err(api::Failure(StatusCode::NOT_FOUND, "Session not found".into()));
+        }
+        map.entry(format!("{project_name}/{id}")).or_insert_with(||{
+            let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let(deleted_signal,deleted_rx)=tokio::sync::watch::channel(false);let acks:AckMap=Default::default();let rx=CommandInbox::new(commands_rx,wakes_rx,deleted_rx,acks.clone());let(events,_)=broadcast::channel(512);
+            let cwd=PathBuf::from(path);
+            let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let h=Handle{server:s.weak.clone(),project:project_name.clone(),project_path:cwd.clone(),provider,wakes,deleted_signal,acks:acks.clone(),ack_timeout:std::time::Duration::from_secs(10),cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null}))),deleted:deleted.clone(),delete_scope:delete_scope.clone()};
+            tokio::spawn(run(s.clone(),project_name,started,provider,id,cwd,rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone(),acks,deleted,delete_scope)); h
+        }).clone()
+    };
     Ok(handle)
 }
 struct DeviceSocket(mpsc::Sender<String>);
@@ -1692,7 +2229,7 @@ struct DeviceRegistration(Server,String,u64);
 impl Drop for DeviceRegistration{
     fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
-async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
+async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::GrantScope, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -1836,7 +2373,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                             // Provider approvals share the exact same atomic claim across WS, HTTP, Telegram, and extension timeouts.
                             // Never persist or announce card resolution here: only the actor loop persists it after the provider
                             // actually receives the decision (so actor exit while waiting on a full mailbox leaves the card open).
-                            match dispatch_ws_provider_approval(&h.state, &h.cards, &h.commands, &h.deleted, &id, v).await {
+                            match dispatch_ws_provider_approval(&h.state, &h.cards, &h.commands, &h.deleted_signal, &id, v).await {
                                 WsApprovalHandoff::Dispatched => continue,
                                 WsApprovalHandoff::Busy | WsApprovalHandoff::Stale => {
                                     let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
@@ -1846,10 +2383,17 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                                 WsApprovalHandoff::Closed => return,
                             }
                         }
-                        Some("message")=>{server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);}
+                        Some("message")=>{
+                            // Turn references the person attached: checked, written into the message and granted to this chat's AI (browser frames only).
+                            if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&session,&mut v,&grant_scope).await{
+                                if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
+                                continue;
+                            }
+                            server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);
+                        }
                         _=>{}
                     }
-                    if h.commands.send(v).await.is_err(){return}
+                    if h.is_deleted() || h.commands.send(v).await.is_err(){return}
                 },
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
@@ -2000,6 +2544,8 @@ struct Turn {
     cwd: PathBuf,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
+    deleted: Arc<std::sync::atomic::AtomicBool>,
+    delete_scope: DeleteScope,
 
     started: bool,
     queue: std::collections::VecDeque<(Value, Value)>,
@@ -2233,7 +2779,7 @@ impl Turn {
             let Some(handle)=handles.get(&format!("{}/{}",self.project,self.id)).cloned() else{return;};
             tokio::spawn(async move{
                 if !unattended {tokio::time::sleep(std::time::Duration::from_secs(120)).await;}
-                if *handle.deleted.borrow() {
+                if handle.is_deleted() {
                     return;
                 }
                 let Some(req) = id.as_str() else { return };
@@ -2248,12 +2794,12 @@ impl Turn {
                     }
                 };
                 let mut guard = ClaimGuard::new(handle.cards.clone(), None, None, req.to_owned(), token);
-                let mut del_rx = handle.deleted.subscribe();
+                let mut del_rx = handle.deleted_signal.subscribe();
                 let sent = tokio::select! {
                     biased;
                     _ = del_rx.wait_for(|&d| d) => false,
                     res = handle.commands.send(json!({"type":"approval_response","requestId":id,"approved":false,"_answerBy":"extension","_claimToken":token})) => {
-                        res.is_ok() && !*handle.deleted.borrow()
+                        res.is_ok() && !handle.is_deleted()
                     }
                 };
                 if sent {
@@ -2316,7 +2862,13 @@ impl Turn {
             Some("turn_started") => self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned),
             Some("phase_changed") => {
                 if s["phase"] == event["phase"] { return; }
+                let was_idle = s["phase"] == "idle";
                 s["phase"] = event["phase"].clone();
+                if s["phase"] == "idle" {
+                    self.preview.lock().unwrap().running_since = None;
+                } else if was_idle {
+                    self.preview.lock().unwrap().running_since = Some(jiff::Timestamp::now().as_millisecond());
+                }
             }
             Some("queue_state") => s["queue"] = event["queue"].clone(),
             Some("approval_request") => {
@@ -3361,6 +3913,8 @@ async fn run(
     preview:Arc<Mutex<Preview>>,
     cards:Arc<Mutex<Cards>>,
     acks: AckMap,
+    deleted: Arc<std::sync::atomic::AtomicBool>,
+    delete_scope: DeleteScope,
 ) {
     let (trace_home,trace_session,names_home,names_db,trace_scrubber)=((*server.home).clone(),id.clone(),server.home.clone(),server.db_id,server.vault.scrubber.clone());
     let mut turn = Turn {
@@ -3375,6 +3929,8 @@ async fn run(
         cwd,
         events,
         state,
+        deleted,
+        delete_scope,
         server,
         project,
         started,
@@ -3440,6 +3996,26 @@ async fn run(
         }
 
         if msg["type"] == "message" {
+            let canonical_at_start = turn.preview.lock().unwrap().canonical.clone();
+            let Some(_turn_guard) = turn
+                .server
+                .chats
+                .begin_turn_for_handle(
+                    &turn.id,
+                    canonical_at_start.as_deref(),
+                    &turn.deleted,
+                    turn.delete_scope.epoch(),
+                )
+                .await
+            else {
+                let delivery = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
+                turn.server.collab_unread.taken(&delivery);
+                if let Some(owner) = msg["_extension"].as_str() {
+                    turn.server.headless.release(owner, &turn.id);
+                }
+                turn.emit(json!({"type":"error","message":"Session was deleted"}));
+                break;
+            };
             if crate::assistant::full_mode::TurnOrigin::of_message(&msg).is_user() {
                 turn.release_held_cards();
             }
@@ -5504,9 +6080,11 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     let (wakes, _wakes_rx) = mpsc::channel(1);
     let preview:Arc<Mutex<Preview>>=Default::default();
     preview.lock().unwrap().canonical=Some("thread".into());
-    let handle=Handle{server:std::sync::Weak::new(),project:"app".into(),project_path:PathBuf::from("/tmp/app"),provider:Provider::Codex,wakes,deleted:tokio::sync::watch::channel(false).0,acks:Default::default(),ack_timeout:std::time::Duration::from_secs(10),cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
-        state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
     let chats=Chats::default();
+    let delete_scope=chats.begin_scope();
+    let handle=Handle{server:std::sync::Weak::new(),project:"app".into(),project_path:PathBuf::from("/tmp/app"),provider:Provider::Codex,wakes,deleted_signal:tokio::sync::watch::channel(false).0,acks:Default::default(),ack_timeout:std::time::Duration::from_secs(10),cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+        state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null}))),
+        deleted:Arc::new(std::sync::atomic::AtomicBool::new(false)),delete_scope};
     chats.0.lock().unwrap().insert("app/start".into(),handle);
     let (done,finished)=std::sync::mpsc::channel();
     // Four threads each ask for the chat's status (state, then preview) and for its canonical id, for a bounded number of rounds.
@@ -5548,7 +6126,9 @@ async fn answer_provider_approval_matches_canonical_id_and_answers_once() {
         project_path: PathBuf::from("/tmp/app"),
         provider: Provider::Codex,
         wakes,
-        deleted: tokio::sync::watch::channel(false).0,
+        deleted_signal: tokio::sync::watch::channel(false).0,
+        deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        delete_scope: Chats::default().begin_scope(),
         acks: acks.clone(),
         ack_timeout: std::time::Duration::from_secs(10),
         cards: cards.clone(),
@@ -5621,7 +6201,9 @@ async fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command(
             project_path: PathBuf::from("/tmp/app"),
             provider: Provider::Codex,
             wakes,
-            deleted: tokio::sync::watch::channel(false).0,
+            deleted_signal: tokio::sync::watch::channel(false).0,
+            deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            delete_scope: Chats::default().begin_scope(),
             acks: acks.clone(),
             ack_timeout: std::time::Duration::from_secs(10),
             cards: cards.clone(),
@@ -5899,7 +6481,9 @@ async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_can
         project_path: PathBuf::from("/tmp/proj"),
         provider: Provider::Codex,
         wakes,
-        deleted,
+        deleted_signal: deleted,
+        deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        delete_scope: server.chats.begin_scope(),
         acks: acks.clone(),
         ack_timeout: std::time::Duration::from_secs(10),
         cards: cards.clone(),
@@ -6072,7 +6656,9 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_secs(10),
                 cards: cards.clone(),
@@ -6162,7 +6748,9 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Codex,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_secs(10),
                 cards: cards.clone(),
@@ -6267,7 +6855,9 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_secs(10),
                 cards: cards.clone(),
@@ -6424,7 +7014,9 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_millis(60),
                 cards: cards.clone(),
@@ -6562,7 +7154,9 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_millis(60),
                 cards: cards.clone(),
@@ -6687,7 +7281,9 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_secs(10),
                 cards: cards.clone(),
@@ -6799,7 +7395,9 @@ async fn http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open()
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_secs(10),
                 cards: cards.clone(),
@@ -6947,7 +7545,9 @@ async fn http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open()
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted: deleted.clone(),
+                deleted_signal: deleted.clone(),
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks,
                 ack_timeout: std::time::Duration::from_secs(10),
                 cards: cards.clone(),
@@ -7090,7 +7690,9 @@ async fn http_card_answer_durable_success_is_owned_by_the_actor_after_provider_s
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_secs(10),
                 cards: cards.clone(),
@@ -7325,7 +7927,9 @@ async fn http_card_answer_survives_a_refused_card_write_after_provider_success()
                 project_path: PathBuf::from("/tmp/proj"),
                 provider: Provider::Antigravity,
                 wakes,
-                deleted,
+                deleted_signal: deleted,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: server.chats.begin_scope(),
                 acks: acks.clone(),
                 ack_timeout: std::time::Duration::from_secs(10),
                 cards: cards.clone(),
@@ -7642,13 +8246,15 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
     cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1b","tool":"Bash","input":{"command":"git status"}}));
     cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-2","tool":"Read","input":{"file_path":"/tmp/alpha/a.rs"}}));
     cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-db","tool":"ppm:db_execute","input":{"sql":"DELETE FROM t"}}));
+    let chats = Chats::default();
+    let delete_scope = chats.begin_scope();
     let handle = Handle {
         server: std::sync::Weak::new(),
         project: "alpha".into(),
         project_path: PathBuf::from("/tmp/alpha"),
         provider: Provider::Codex,
         wakes,
-        deleted: tokio::sync::watch::channel(false).0,
+        deleted_signal: tokio::sync::watch::channel(false).0,
         acks: acks.clone(),
         ack_timeout: std::time::Duration::from_secs(10),
         cards: cards.clone(),
@@ -7657,8 +8263,9 @@ async fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrate
         commands,
         events: events.clone(),
         state: state.clone(),
+        deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        delete_scope,
     };
-    let chats = Chats::default();
     chats.0.lock().unwrap().insert("alpha/orig-1".into(), handle.clone());
 
     // any_turn_origin resolves both original and migrated canonical id across non-assistant projects.
@@ -7809,6 +8416,8 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
     let cards: Arc<Mutex<Cards>> = Default::default();
     let (commands, _commands_rx) = mpsc::channel(4);
     let (wakes, _wakes_rx) = mpsc::channel(1);
+    let delete_scope = server.chats.begin_scope();
+    let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     server.chats.0.lock().unwrap().insert(
         format!("__assistant__/{sid}"),
         Handle {
@@ -7817,7 +8426,7 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
             project: "__assistant__".into(),
             provider: Provider::Claude,
             wakes,
-            deleted: tokio::sync::watch::channel(false).0,
+            deleted_signal: tokio::sync::watch::channel(false).0,
             acks: Default::default(),
             ack_timeout: std::time::Duration::from_secs(10),
             cards: cards.clone(),
@@ -7826,6 +8435,8 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
             commands,
             events: events.clone(),
             state: state.clone(),
+            deleted: deleted.clone(),
+            delete_scope: delete_scope.clone(),
         },
     );
 
@@ -7843,6 +8454,8 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
         cwd: tmp.path().to_path_buf(),
         events,
         state: state.clone(),
+        deleted,
+        delete_scope,
         started: true,
         queue: Default::default(),
         queue_paused: false,
@@ -7974,4 +8587,37 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
     .await
     .unwrap();
     assert_eq!(tainted_migrated["unverified"], true);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_delete_between_opening_the_chat_and_attaching_revokes_the_new_socket() {
+    use tokio::sync::Notify;
+    // A hang is a failure: the chat that never opens (a bad id) would otherwise leave this waiting for a gap it never reaches.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let sid = "0b6f5f26-6a0c-4a4e-8d0f-5e6f1f3c2a11";
+        {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            db.execute("INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Asst','2026-12-01T00:00:00Z')", [sid]).unwrap();
+        }
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *HANDOVER_GAP.lock().unwrap() = Some((sid.into(), reached.clone(), release.clone()));
+        let mut opening = tokio::spawn(open_with_grant_scope(server.clone(), "__assistant__".into(), sid.into(), Provider::Claude));
+        // The chat is open and the socket not yet attached: the delete finishes here.
+        tokio::select! {
+            _ = reached.notified() => {}
+            early = &mut opening => panic!("the chat did not open before the handover: {:?}", early.unwrap().err().map(|e| e.1)),
+        }
+        crate::tab_tools::delete_turn_grants(&server.home, &[sid.to_owned()]);
+        release.notify_one();
+        let (_handle, scope) = opening.await.unwrap().ok().expect("the chat opens");
+        *HANDOVER_GAP.lock().unwrap() = None;
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        crate::tab_tools::record_sample_turn_grant(&db, &server.home, sid, &scope);
+        assert!(!crate::tab_tools::turn_grant_ledger_exists(&server.home, sid), "a socket opened before the delete wrote the revoked ledger back");
+    })
+    .await
+    .expect("the handover test hung");
 }

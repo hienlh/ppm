@@ -1,7 +1,9 @@
+#[path = "platform_win.rs"]
+pub(crate) mod platform_win;
+
 use rusqlite::Connection;
 use std::{
     env, fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -14,28 +16,46 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn data_home() -> Result<PathBuf> {
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is required")?).canonicalize()?;
+    #[cfg(unix)]
+    let home_env = env::var_os("HOME").ok_or("HOME is required")?;
+    #[cfg(windows)]
+    let home_env = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .ok_or("HOME or USERPROFILE is required")?;
+    let home = PathBuf::from(home_env).canonicalize()?;
     let path = env::var_os("PPM_RS_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".ppm-rs"));
+    let same_as_home = {
+        #[cfg(windows)]
+        {
+            let norm = |p: &Path| {
+                let s = p.to_string_lossy();
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+            };
+            norm(&path) == norm(&home)
+        }
+        #[cfg(not(windows))]
+        {
+            path == home
+        }
+    };
     if !path.is_absolute()
         || path.components().any(|c| c == Component::ParentDir)
-        || path == home
-        || path == Path::new("/")
+        || same_as_home
+        || path.parent().is_none()
     {
         return Err("choose an absolute, dedicated PPM_RS_HOME".into());
     }
     for p in path.ancestors() {
         if p.file_name().is_some_and(|part| part == ".ppm")
-            || fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())
+            || fs::symlink_metadata(p).is_ok_and(|m| platform_win::is_symlink_or_reparse(&m))
         {
             return Err("live and symlinked data paths are forbidden".into());
         }
     }
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&path)?;
+    platform_win::create_private_dir_all(&path)?;
     Ok(path)
 }
 
@@ -51,12 +71,18 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
         "ppm-rs.db-shm",
         "ppm-rs.db-journal",
     ] {
-        match fs::symlink_metadata(home.join(name)) {
-            Ok(m) if !m.is_file() || (m.nlink() != 1 && !(name == "ppm-rs.db" && known == Some((m.dev(), m.ino())))) => {
-                return Err("unsafe database file".into());
-            }
-            Ok(m) if name == "ppm-rs.db" && known == Some((m.dev(), m.ino())) => {
-                known_match = true;
+        let candidate = home.join(name);
+        match platform_win::file_stat_nofollow(&candidate) {
+            Ok(st) => {
+                if !st.is_file || st.is_reparse {
+                    return Err("unsafe database file".into());
+                }
+                if st.nlink != 1 && !(name == "ppm-rs.db" && known == Some((st.dev, st.ino))) {
+                    return Err("unsafe database file".into());
+                }
+                if name == "ppm-rs.db" && known == Some((st.dev, st.ino)) {
+                    known_match = true;
+                }
             }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => (),
@@ -180,8 +206,8 @@ mod tests {
         let init = open(dir.path()).unwrap();
         let token: String = init.query_row("SELECT token FROM auth", [], |r| r.get(0)).unwrap();
         drop(init);
-        let meta = fs::metadata(dir.path().join("ppm-rs.db")).unwrap();
-        let db_id = (meta.dev(), meta.ino());
+        let (dev, ino, _) = platform_win::file_identity_path(&dir.path().join("ppm-rs.db"), true).unwrap();
+        let db_id = (dev, ino);
 
         // Hold an active WAL write transaction from an external connection (simulating a fixture seed).
         let writer = Connection::open(dir.path().join("ppm-rs.db")).unwrap();
@@ -241,8 +267,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let anchor = open(dir.path()).unwrap();
         let db_path = dir.path().join("ppm-rs.db");
-        let meta = fs::metadata(&db_path).unwrap();
-        let db_id = (meta.dev(), meta.ino());
+        let (dev, ino, _) = platform_win::file_identity_path(&db_path, true).unwrap();
+        let db_id = (dev, ino);
 
         // Short-lived write connections opening and closing must not trigger walClose()
         // unlink/exclusive lock while the server's idle anchor connection is held.
@@ -299,8 +325,8 @@ mod tests {
             )
             .unwrap();
         }
-        let meta = fs::metadata(&db_path).unwrap();
-        let db_id = (meta.dev(), meta.ino());
+        let (dev, ino, _) = platform_win::file_identity_path(&db_path, true).unwrap();
+        let db_id = (dev, ino);
 
         // Even with a matching (dev, ino), user_version < SCHEMA_VERSION must run full DDL + migrations.
         let upgraded = open_known(dir.path(), Some(db_id)).expect("upgrade older schema db");

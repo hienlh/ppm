@@ -635,15 +635,102 @@ fn results_page_limit(raw: Option<&String>) -> i64 {
     n.min(100)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ListedChat {
+    pub id: String,
+    pub provider_id: String,
+    pub title: String,
+    pub last_active: Option<String>,
+    pub activity_ms: i64,
+    pub pinned: bool,
+    pub manager: bool,
+    pub tag_name: Option<String>,
+    pub design_slug: Option<String>,
+}
+
+/// Every non-Assistant chat of project `name` enriched with pin/manager/tag/design, ordered by
+/// activity descending (`stale_key`). Used by the Assistant's `chat_list_sessions` tool.
+pub(crate) fn list_project_chats(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::Result<Vec<ListedChat>> {
+    let sessions = sessions_of(c, home, name)?;
+    let pinned: HashSet<String> = c
+        .prepare("SELECT session_id FROM session_pins")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    let managers: HashSet<String> = c
+        .prepare("SELECT session_id FROM manager_chats")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    let assistants: HashSet<String> = c
+        .prepare("SELECT id FROM assistant_sessions UNION SELECT c.thread_id FROM assistant_sessions a JOIN codex_sessions c ON c.id=a.id WHERE c.thread_id IS NOT NULL")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    let mut tags: HashMap<String, String> = HashMap::new();
+    let mut stmt = c.prepare("SELECT st.session_id, t.name FROM session_tags st JOIN project_tags t ON t.id=st.tag_id")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, tag_name) = row?;
+        tags.insert(id, tag_name);
+    }
+    let mut designs: HashMap<String, String> = HashMap::new();
+    let mut stmt = c.prepare("SELECT session_id, design_slug FROM session_designs")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, slug) = row?;
+        designs.insert(id, slug);
+    }
+    let mut out = Vec::with_capacity(sessions.len());
+    let mut seen = HashSet::new();
+    for info in sessions {
+        let canonical = super::sessions::live_id(c, &info.id);
+        if assistants.contains(&info.id) || assistants.contains(&canonical) {
+            continue;
+        }
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        let stored_canon: Option<String> = c
+            .query_row("SELECT title FROM session_titles WHERE session_id=?1", [&canonical], |r| r.get(0))
+            .optional()?;
+        let raw_title = stored_canon
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| info.title.clone().filter(|t| !t.trim().is_empty()))
+            .unwrap_or_default();
+        let title = super::turns::strip_shared_context(&raw_title);
+        let activity_ms = stale_key(&info);
+        let last_active = info.updated.clone().or_else(|| (!info.created.is_empty()).then_some(info.created.clone()));
+        let is_pinned = pinned.contains(&canonical) || pinned.contains(&info.id);
+        let is_manager = managers.contains(&canonical) || managers.contains(&info.id);
+        let tag_name = tags.get(&canonical).or_else(|| tags.get(&info.id)).cloned();
+        let design_slug = designs.get(&canonical).or_else(|| designs.get(&info.id)).cloned();
+        out.push(ListedChat {
+            id: canonical,
+            provider_id: info.provider,
+            title,
+            last_active,
+            activity_ms,
+            pinned: is_pinned,
+            manager: is_manager,
+            tag_name,
+            design_slug,
+        });
+    }
+    Ok(out)
+}
+
 async fn search(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw): RawQuery) -> Reply {
     let q = query_first(raw.as_deref());
     let query = js_trim(q.get("q").map(String::as_str).unwrap_or("")).to_string();
     let limit = results_page_limit(q.get("limit"));
+    let (results, indexing) = search_project_chats(&s, &name, &query, limit).await?;
+    Ok(ok(json!({"results": results, "indexing": indexing})))
+}
+
+pub(crate) async fn search_project_chats(s: &Server, name: &str, raw_query: &str, limit: i64) -> Result<(Vec<Value>, Value), crate::api::Failure> {
+    let query = js_trim(raw_query).to_string();
+    let name_owned = name.to_owned();
     let server = s.clone();
     let home = s.home.clone();
     let (project, sessions, pinned, tags, designs) = db(s.clone(), move |c| {
-        let path = chat_project_path(c, &home, &name)?;
-        let sessions = sessions_of(c, &home, &name)?;
+        let path = chat_project_path(c, &home, &name_owned)?;
+        let sessions = sessions_of(c, &home, &name_owned)?;
         let pinned: HashSet<String> = c.prepare("SELECT session_id FROM session_pins")?.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
         let mut tags: HashMap<String, Value> = HashMap::new();
         let mut stmt = c.prepare("SELECT st.session_id, t.id, t.name, t.color FROM session_tags st JOIN project_tags t ON t.id=st.tag_id")?;
@@ -670,7 +757,7 @@ async fn search(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw)
     };
     if query.is_empty() {
         let total = index.as_ref().map_or(0, |c| known_count(c, &project));
-        return Ok(ok(json!({"results": [], "indexing": status(total)})));
+        return Ok((vec![], status(total)));
     }
     enumerated().lock().unwrap().insert(project.clone(), sessions.len());
     let indexing = status(sessions.len() as i64);
@@ -741,7 +828,7 @@ async fn search(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw)
             _ => std::cmp::Ordering::Equal,
         }
     });
-    Ok(ok(json!({"results": results, "indexing": indexing})))
+    Ok((results, indexing))
 }
 
 #[cfg(test)]

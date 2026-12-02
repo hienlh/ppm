@@ -128,6 +128,7 @@ async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)
                 }
             }
             None if !is_uuid(&id) => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("Invalid sessionId: {id}"))),
+            None if crate::assistant::project_scope::has_claude_transcript(&id, &path) => {}
             None => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("Session {id} not found in project directory for {path}"))),
         }
         let renamed = json!({"sessionId":id,"title":title});
@@ -516,7 +517,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             return Err(Failure(StatusCode::CONFLICT, "Cannot delete: this session has edited versions branched from it".into()));
         }
         if stop {
-            let manager: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1)", [&id], |r| r.get(0)).unwrap_or(false);
+            let manager: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1)", [&id], |r| r.get(0))?;
             if manager {
                 return Err(Failure(StatusCode::CONFLICT, "This is the project's manager chat; delete it from PPM's session list, which ends that role".into()));
             }
@@ -529,8 +530,20 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
         Ok((ok(json!({"deleted":id})), deleted.ids, manager_projects, org_projects, deleted.removed_schedules))
     })
     .await?;
-    for sid in &deleted_ids {
-        events.chats.delete_session(&project, sid).await;
+    finish_delete_side_effects(&events, &project, &deleted_ids, &manager_projects, &org_projects, removed_schedules).await;
+    Ok(reply)
+}
+
+async fn finish_delete_side_effects(
+    events: &Server,
+    project: &str,
+    deleted_ids: &[String],
+    manager_projects: &[String],
+    org_projects: &[String],
+    removed_schedules: usize,
+) {
+    for sid in deleted_ids {
+        events.chats.delete_session(project, sid).await;
         events
             .vault
             .broker
@@ -539,18 +552,281 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
         events.vault.redactor.forget(sid);
         events.shared_context.forget_session_all_providers(sid);
     }
+    crate::tab_tools::delete_turn_grants(&events.home, &deleted_ids);
     if !manager_projects.is_empty() {
-        crate::assistant::announce_managers_for(&events, &manager_projects).await;
+        crate::assistant::announce_managers_for(events, manager_projects).await;
     }
     if !org_projects.is_empty() {
-        crate::org::announce_org_changed(&events, &org_projects);
+        crate::org::announce_org_changed(events, org_projects);
     }
     if removed_schedules > 0 {
-        crate::schedules::announce(&events);
+        crate::schedules::announce(events);
         events.schedules.rearm();
     }
-    announce_list(&events, &project, None);
-    Ok(reply)
+    announce_list(events, project, None);
+}
+
+/// Snapshot expectations verified inside the same `BEGIN IMMEDIATE` transaction that deletes a
+/// chat on behalf of the PPM Assistant (`chat_delete`). Direct user `DELETE` never goes through
+/// this guard, so user-initiated deletes keep their exact existing semantics.
+pub(crate) struct AssistantDeleteGuard<'a> {
+    pub project_name: &'a str,
+    pub expected_project_path: &'a str,
+    pub chat_name: &'a str,
+    pub expected_pinned: bool,
+}
+
+pub(crate) struct AssistantDeleted {
+    pub deleted: DeletedSession,
+    pub manager_projects: Vec<String>,
+    pub org_projects: Vec<String>,
+}
+
+fn session_aliases_in_db(c: &Connection, id: &str) -> Result<Vec<String>, Failure> {
+    let mut ids = vec![id.to_owned()];
+    for (table, column) in PROVIDER_ID_MAPS {
+        let forward: Option<String> = c
+            .query_row(
+                &format!("SELECT {column} FROM {table} WHERE id=?1 AND {column} IS NOT NULL"),
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(alias) = forward {
+            if !alias.is_empty() && !ids.iter().any(|x| x == &alias) {
+                ids.push(alias);
+            }
+        }
+        let reverse: Option<String> = c
+            .query_row(
+                &format!("SELECT id FROM {table} WHERE {column}=?1"),
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(alias) = reverse {
+            if !alias.is_empty() && !ids.iter().any(|x| x == &alias) {
+                ids.push(alias);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn verify_assistant_delete_guards_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    home: &std::path::Path,
+    id: &str,
+    guard: &AssistantDeleteGuard<'_>,
+) -> Result<String, Failure> {
+    let path = chat_project_path(tx, home, guard.project_name)
+        .map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
+    if path != guard.expected_project_path {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            format!(
+                "Project \"{}\" moved while the card waited. Ask again if it should still go.",
+                guard.project_name
+            ),
+        ));
+    }
+    let is_assistant: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if is_assistant {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            "That is a PPM Assistant chat, not one of the project's chats.".into(),
+        ));
+    }
+    if let Some((_, _, owner)) = row_id(tx, id)? {
+        if owner != guard.project_name {
+            return Err(not_found("Session not found"));
+        }
+    }
+    let is_manager: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id IN {ALIASES_OF_P1})"),
+        [id],
+        |r| r.get(0),
+    )?;
+    if is_manager {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            format!(
+                "\"{}\" is the project's manager chat. The user ends that role in PPM's session list; the Assistant does not delete it. Ask again if it should still go.",
+                guard.chat_name
+            ),
+        ));
+    }
+    let has_children: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM chat_branches WHERE parent IN {ALIASES_OF_P1})"),
+        [id],
+        |r| r.get(0),
+    )?;
+    if has_children {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            format!(
+                "\"{}\" has edited versions branched from it; deleting it would orphan them. Ask again if it should still go.",
+                guard.chat_name
+            ),
+        ));
+    }
+    let current_pinned: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM session_pins WHERE session_id IN {ALIASES_OF_P1})"),
+        [id],
+        |r| r.get(0),
+    )?;
+    if current_pinned != guard.expected_pinned {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            format!(
+                "\"{}\" was {} while the card waited. Ask again if it should still go.",
+                guard.chat_name,
+                if current_pinned { "pinned" } else { "unpinned" }
+            ),
+        ));
+    }
+    Ok(path)
+}
+
+/// Checks all Assistant DB guards inside a `BEGIN IMMEDIATE` transaction without modifying any
+/// row. Used before sending `cancel` on a running chat so a stale guard never stops a live turn.
+fn verify_assistant_delete_in_tx(
+    c: &mut Connection,
+    home: &std::path::Path,
+    id: &str,
+    guard: &AssistantDeleteGuard<'_>,
+) -> Result<(), Failure> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    verify_assistant_delete_guards_in_tx(&tx, home, id, guard)?;
+    Ok(())
+}
+
+/// Atomically verifies the Assistant's DB invariants (`projects.path`, non-Assistant, project
+/// ownership, not a manager chat, no branched children, unchanged pin state) and deletes the chat
+/// in one `BEGIN IMMEDIATE` transaction. Any SQL error propagates (fail closed) and rolls back.
+pub(crate) fn delete_session_for_assistant_in_tx(
+    c: &mut Connection,
+    home: &std::path::Path,
+    id: &str,
+    guard: &AssistantDeleteGuard<'_>,
+) -> Result<AssistantDeleted, Failure> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let path = verify_assistant_delete_guards_in_tx(&tx, home, id, guard)?;
+    let deleted = delete_session_in_tx(&tx, &path, &[id])?;
+    let manager_projects = crate::assistant::forget_manager_session_in_db(&tx, &deleted.ids)?;
+    let org_projects = crate::org::forget_session_in_db(&tx, &deleted.ids)?;
+    tx.commit()?;
+    Ok(AssistantDeleted { deleted, manager_projects, org_projects })
+}
+
+fn format_assistant_delete_failure(err: Failure) -> String {
+    match err {
+        Failure(StatusCode::CONFLICT, msg) => format!("Not deleted: {msg}"),
+        Failure(status, msg) => format!("Not deleted (PPM answered {}): {msg}", status.as_u16()),
+    }
+}
+
+/// Assistant-guarded chat deletion:
+/// 1. Coordinates with turn start (`Chats::try_begin_assistant_delete`) so no new turn can start
+///    on the session while delete waits on `unread_order` or SQLite (and refuses immediately if an
+///    idle-approved chat already started a turn).
+/// 2. When a running turn must be stopped (`was_running == true`), verifies all DB invariants
+///    BEFORE sending `cancel` so a stale manager/branch/pin/path guard never interrupts the turn.
+/// 3. Re-verifies all DB invariants and deletes inside a single `BEGIN IMMEDIATE` transaction
+///    while holding the session delete lock, committing the lock only after SQLite commits.
+pub(crate) async fn delete_session_for_assistant(
+    s: &Server,
+    project_name: &str,
+    expected_project_path: &str,
+    id: &str,
+    chat_name: &str,
+    expected_pinned: bool,
+    was_running: bool,
+) -> Result<(), String> {
+    let id_for_aliases = id.to_owned();
+    let aliases = db(s.clone(), move |c| session_aliases_in_db(c, &id_for_aliases))
+        .await
+        .map_err(format_assistant_delete_failure)?;
+
+    let delete_lock = match s
+        .chats
+        .try_begin_assistant_delete(project_name, &aliases, was_running)
+    {
+        Ok(lock) => lock,
+        Err(crate::chat::socket::BeginDeleteError::StartedWhileWaiting) => {
+            return Err(format!(
+                "Not deleted: \"{chat_name}\" started a turn while the card waited. Ask again if it should still go."
+            ));
+        }
+        Err(crate::chat::socket::BeginDeleteError::AlreadyDeleting) => {
+            return Err(format!("Not deleted: \"{chat_name}\" is already being deleted."));
+        }
+    };
+
+    if delete_lock.was_live_running {
+        // Verify DB guards BEFORE cancelling the running turn so stale manager/branch/pin/path
+        // state never stops a turn whose delete will be refused.
+        let home = s.home.clone();
+        let project_owned = project_name.to_owned();
+        let expected_path_owned = expected_project_path.to_owned();
+        let id_owned = id.to_owned();
+        let chat_name_owned = chat_name.to_owned();
+        db(s.clone(), move |c| {
+            let guard = AssistantDeleteGuard {
+                project_name: &project_owned,
+                expected_project_path: &expected_path_owned,
+                chat_name: &chat_name_owned,
+                expected_pinned,
+            };
+            verify_assistant_delete_in_tx(c, &home, &id_owned, &guard)
+        })
+        .await
+        .map_err(format_assistant_delete_failure)?;
+
+        s.chats.cancel_any(project_name, delete_lock.aliases());
+        let mut idle = false;
+        for _ in 0..100 {
+            if !s.chats.is_any_running(project_name, delete_lock.aliases()) {
+                idle = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !idle {
+            return Err(
+                "Not deleted (PPM answered 409): The turn did not stop, so the chat was not deleted".into(),
+            );
+        }
+    }
+
+    let _unread_guard = s.unread_order.enter().await;
+    let tabs = s.tab_tokens.clone();
+    let home = s.home.clone();
+    let project_owned = project_name.to_owned();
+    let expected_path_owned = expected_project_path.to_owned();
+    let id_owned = id.to_owned();
+    let chat_name_owned = chat_name.to_owned();
+    let outcome = db(s.clone(), move |c| {
+        let guard = AssistantDeleteGuard {
+            project_name: &project_owned,
+            expected_project_path: &expected_path_owned,
+            chat_name: &chat_name_owned,
+            expected_pinned,
+        };
+        let done = delete_session_for_assistant_in_tx(c, &home, &id_owned, &guard)?;
+        done.deleted.apply_side_effects(&tabs);
+        Ok((done.deleted.ids, done.manager_projects, done.org_projects, done.deleted.removed_schedules))
+    })
+    .await;
+    let (deleted_ids, manager_projects, org_projects, removed_schedules) =
+        outcome.map_err(format_assistant_delete_failure)?;
+    delete_lock.mark_deleted(&deleted_ids);
+    finish_delete_side_effects(s, project_name, &deleted_ids, &manager_projects, &org_projects, removed_schedules).await;
+    Ok(())
 }
 
 async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw): RawQuery) -> Reply {
@@ -623,6 +899,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
         events.vault.redactor.forget(sid);
         events.shared_context.forget_session_all_providers(sid);
     }
+    crate::tab_tools::delete_turn_grants(&events.home, &deleted_ids);
     if removed_schedules > 0 {
         crate::schedules::announce(&events);
         events.schedules.rearm();
