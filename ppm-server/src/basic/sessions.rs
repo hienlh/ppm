@@ -382,6 +382,16 @@ async fn running(State(s): State<Server>, Path(name): Path<String>) -> Reply {
 /// Every row PPM keeps about the chat, then its conversation file. The chat's own tables go with it by cascade.
 /// Returns every session ID (row id, mapped Codex/Antigravity/Cursor provider id, and requested id) that was deleted.
 pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, project: &str, path: &str, id: &str) -> Result<Vec<String>, Failure> {
+    Ok(delete_session_with_schedules(c, tabs, project, path, id)?.0)
+}
+
+fn delete_session_with_schedules(
+    c: &Connection,
+    tabs: &crate::tab_tools::Tokens,
+    project: &str,
+    path: &str,
+    id: &str,
+) -> Result<(Vec<String>, usize), Failure> {
     let row = row_id(c, id)?;
     let mut rows: Vec<String> = row.iter().map(|(r, _, _)| r.clone()).chain(std::iter::once(id.to_owned())).collect();
     if let Some((r, _, _)) = &row {
@@ -398,9 +408,16 @@ pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, pr
     rows.sort();
     rows.dedup();
     let transcript = super::transcript_of(path, id);
+    let mut removed_schedules = 0usize;
     for id in &rows {
         // The chat's tab-tools token stops working with it, and its tab calls' rate window goes.
         crate::tab_tools::forget_session(tabs, id);
+        // Remove session schedules targeting any alias of this chat before deleting chat_sessions
+        // so we know whether any schedule went with it and can broadcast `schedules:changed`.
+        removed_schedules += c.execute(
+            "DELETE FROM schedules WHERE kind='session' AND target_session_id=?1",
+            [id],
+        )?;
         c.execute("DELETE FROM chat_sessions WHERE id=?1", [id])?;
         c.execute("DELETE FROM session_pins WHERE session_id=?1", [id])?;
         c.execute("DELETE FROM session_archive WHERE session_id=?1", [id])?;
@@ -414,7 +431,7 @@ pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, pr
     if let Some(file) = transcript {
         let _ = std::fs::remove_file(file);
     }
-    Ok(rows)
+    Ok((rows, removed_schedules))
 }
 
 async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Reply {
@@ -442,7 +459,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
     let _unread_guard = s.unread_order.enter().await;
     let tabs = s.tab_tokens.clone();
     let home = s.home.clone();
-    let (reply, deleted_ids, manager_projects, org_projects) = db(s, move |c| {
+    let (reply, deleted_ids, manager_projects, org_projects, removed_schedules) = db(s, move |c| {
         let path = chat_project_path(c, &home, &name).map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
         if let Some((_, _, owner)) = row_id(c, &id)? {
             if owner != name {
@@ -459,10 +476,10 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
                 return Err(Failure(StatusCode::CONFLICT, "This is the project's manager chat; delete it from PPM's session list, which ends that role".into()));
             }
         }
-        let ids = delete_session(c, &tabs, &name, &path, &id)?;
+        let (ids, removed_schedules) = delete_session_with_schedules(c, &tabs, &name, &path, &id)?;
         let manager_projects = crate::assistant::forget_manager_session_in_db(c, &ids)?;
         let org_projects = crate::org::forget_session_in_db(c, &ids)?;
-        Ok((ok(json!({"deleted":id})), ids, manager_projects, org_projects))
+        Ok((ok(json!({"deleted":id})), ids, manager_projects, org_projects, removed_schedules))
     })
     .await?;
     for sid in &deleted_ids {
@@ -479,6 +496,10 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
     if !org_projects.is_empty() {
         crate::org::announce_org_changed(&events, &org_projects);
     }
+    if removed_schedules > 0 {
+        crate::schedules::announce(&events);
+        events.schedules.rearm();
+    }
     announce_list(&events, &project, None);
     Ok(reply)
 }
@@ -491,7 +512,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
     let _unread_guard = s.unread_order.enter().await;
     let tabs = s.tab_tokens.clone();
     let home = s.home.clone();
-    let (reply, deleted_ids) = db(s, move |c| {
+    let (reply, deleted_ids, removed_schedules) = db(s, move |c| {
         let path = chat_project_path(c, &home, &name)?;
         let provider = q.get("providerId").map(String::as_str).unwrap_or("claude").to_owned();
         let days = super::parse_int_prefix(q.get("olderThanDays").map(String::as_str).unwrap_or("0")).unwrap_or(0);
@@ -524,14 +545,19 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
             .collect::<Vec<_>>();
         let mut deleted = 0;
         let mut ids = Vec::new();
+        let mut removed_schedules = 0usize;
         for (row, shown) in &old {
-            if let (Ok(a), Ok(b)) = (delete_session(c, &tabs, &name, &path, shown), delete_session(c, &tabs, &name, &path, row)) {
+            if let (Ok((a, sa)), Ok((b, sb))) = (
+                delete_session_with_schedules(c, &tabs, &name, &path, shown),
+                delete_session_with_schedules(c, &tabs, &name, &path, row),
+            ) {
                 ids.extend(a);
                 ids.extend(b);
+                removed_schedules += sa + sb;
                 deleted += 1;
             }
         }
-        Ok((ok(json!({"deleted":deleted,"total":old.len()})), ids))
+        Ok((ok(json!({"deleted":deleted,"total":old.len()})), ids, removed_schedules))
     })
     .await?;
     for sid in &deleted_ids {
@@ -541,6 +567,10 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
         events.vault.scrubber.release(sid);
         events.vault.redactor.forget(sid);
+    }
+    if removed_schedules > 0 {
+        crate::schedules::announce(&events);
+        events.schedules.rearm();
     }
     announce_list(&events, &project, None);
     Ok(reply)
@@ -635,5 +665,31 @@ mod tests {
         assert!(redactor.values_for("thread-codex-99").is_empty());
         assert_eq!(scrubber.find("SYNTH-KEEP-4444", None).as_deref(), Some("ActiveKey"));
         assert!(!redactor.values_for("active-keep").is_empty());
+    }
+
+    #[test]
+    fn delete_session_removes_session_schedules_and_reports_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        let proj_path = dir.path().to_string_lossy().into_owned();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj_path]).unwrap();
+        db.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('orig-cx','demo','Codex','2026-12-02T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('orig-cx','thread-cx')", []).unwrap();
+        db.execute(
+            "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,kind,target_session_id,enabled)
+             VALUES('By thread','0 0 1 1 *','codex',?1,'hi','session','thread-cx',1)",
+            [&proj_path],
+        )
+        .unwrap();
+        let tabs = crate::tab_tools::Tokens::default();
+        let (ids, removed) = delete_session_with_schedules(&db, &tabs, "demo", &proj_path, "orig-cx").unwrap();
+        assert!(ids.contains(&"orig-cx".to_owned()) && ids.contains(&"thread-cx".to_owned()));
+        assert_eq!(removed, 1);
+        let left: i64 = db.query_row("SELECT COUNT(*) FROM schedules WHERE kind='session'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 }

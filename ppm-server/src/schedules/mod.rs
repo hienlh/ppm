@@ -1,6 +1,6 @@
 //! Scheduled agents (`/api/schedules`): the routes, the overview each schedule goes out as, and
-//! the scheduler in `scheduler.rs`. Prompt and script schedules are served; session schedules
-//! answer 501 until they are built (docs/p8-schedules.md lists every gap).
+//! the scheduler in `scheduler.rs` covering prompt, script, and session schedules (see
+//! `docs/p8-schedules.md`).
 pub(crate) mod cron;
 mod backfill;
 mod definition;
@@ -95,7 +95,7 @@ fn session_failure(e: session::Error) -> Out {
     }
 }
 pub use task_reminder::after_task_write;
-pub(super) fn announce(s: &Server) {
+pub(crate) fn announce(s: &Server) {
     let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
 }
 /// The schedule an id names; a non-numeric path segment is not a schedule route at all.
