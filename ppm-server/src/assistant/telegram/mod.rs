@@ -25,6 +25,7 @@ pub mod followup_format;
 pub mod inbound;
 pub mod markdown;
 pub mod mirror;
+pub mod path_links;
 pub mod photos;
 pub mod poller;
 pub mod ports;

@@ -1,7 +1,8 @@
 //! Markdown an AI wrote, as the HTML subset Telegram accepts, and HTML cut into messages that are each valid on their
 //! own (`telegram-html-format.ts`). Everything is escaped before a single tag is added, so text can never become markup.
-//! Gap against TS: a file path in prose or in a code span is not turned into a link into PPM's file browser (that
-//! needs a disk check and the path-link cache), and a vault value an AI read is not scrubbed (no vault in Rust yet).
+//! Absolute file/folder paths primed in `path_links` become `<a href="…/files?path=…">` links in both inline code spans
+//! and running prose (unprimed paths stay plain text or `<code>`).
+use super::path_links;
 use crate::notifications::escape_html;
 use regex::{Captures, Regex};
 use std::sync::LazyLock;
@@ -218,15 +219,49 @@ fn wrap(text: &str, rule: &Rule) -> String {
     out
 }
 
-/// One line of prose. Code spans, links and bare URLs are rendered first and parked behind placeholders, so the
-/// emphasis rules cannot reach into them (an `_` in a URL is not an italic marker).
+/// Checked paths in prose as links (a placeholder holds each), the rest left as it was.
+fn link_checked_paths(text: &str, hold: &mut impl FnMut(String) -> String) -> String {
+    let hits = path_links::find_paths_in_text(text);
+    if hits.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    for hit in hits {
+        let Some(link) = path_links::telegram_path_link(&hit.path) else {
+            continue;
+        };
+        out.push_str(&text[at..hit.start]);
+        out.push_str(&hold(format!(
+            "<a href=\"{}\">{}</a>",
+            escape_html(&link),
+            escape_html(&text[hit.start..hit.end])
+        )));
+        at = hit.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// One line of prose. Code spans, links, bare URLs and primed local paths are rendered first and parked behind
+/// placeholders, so the emphasis rules below cannot reach into them (an `_` in a URL or path is not an italic marker).
 fn format_inline(line: &str) -> String {
     let mut slots: Vec<String> = vec![];
     let mut hold = |html: String| {
         slots.push(html);
         format!("\0{}\0", slots.len() - 1)
     };
-    let s = CODE_SPAN.replace_all(line, |c: &Captures| hold(format!("<code>{}</code>", escape_html(&c[1])))).into_owned();
+    let s = CODE_SPAN
+        .replace_all(line, |c: &Captures| {
+            let code = &c[1];
+            // A checked path in a code span is a link instead: Telegram keeps no other entity inside code.
+            let link = path_links::inline_code_path(code).and_then(|(p, _)| path_links::telegram_path_link(&p));
+            hold(match link {
+                Some(href) => format!("<a href=\"{}\">{}</a>", escape_html(&href), escape_html(code)),
+                None => format!("<code>{}</code>", escape_html(code)),
+            })
+        })
+        .into_owned();
     let s = MD_LINK
         .replace_all(&s, |c: &Captures| {
             let text = c[1].replace("**", "").replace("__", "").replace("~~", "");
@@ -236,6 +271,7 @@ fn format_inline(line: &str) -> String {
         })
         .into_owned();
     let s = BARE_URL.replace_all(&s, |c: &Captures| hold(escape_html(&c[0]))).into_owned();
+    let s = link_checked_paths(&s, &mut hold);
     let mut s = escape_html(&s);
     for rule in [
         Rule { marker: "**", tag: "b", word_edge: false, single: false },
@@ -383,5 +419,33 @@ mod tests {
         assert_eq!(split_telegram_html("   ", 10), Vec::<String>::new());
         let multi = "é".repeat(5000);
         assert!(split_telegram_html(&multi, 4000).iter().all(|p| u16len(p) <= 4000));
+    }
+
+    #[test]
+    fn primed_paths_become_links_in_prose_and_inline_code_while_unprimed_stay_plain() {
+        let now = crate::notifications::now_ms();
+        let file = "/tmp/ppm-md-test/file_name.rs";
+        let spaced = "/tmp/ppm-md-test/my folder/a+b (1).txt";
+        let ampersand = "/tmp/ppm-md-test/a&b.txt";
+        let unprimed = "/tmp/ppm-md-test/not-primed.txt";
+        let href1 = path_links::file_browser_link("http://localhost:8303", file);
+        let href2 = path_links::file_browser_link("http://localhost:8303", spaced);
+        let href_amp = path_links::file_browser_link("http://localhost:8303", ampersand);
+        path_links::cache_set(file.into(), Some(href1.clone()), now);
+        path_links::cache_set(spaced.into(), Some(href2.clone()), now);
+        path_links::cache_set(ampersand.into(), Some(href_amp), now);
+
+        let md = format!(
+            "Check `{spaced}:12` and ({file}:42), skip `{ampersand}`, `{unprimed}` and {unprimed}."
+        );
+        let html = markdown_to_telegram_html(&md);
+        assert_eq!(
+            html,
+            format!(
+                "Check <a href=\"{}\">/tmp/ppm-md-test/my folder/a+b (1).txt:12</a> and (<a href=\"{}\">{file}:42</a>), skip <code>/tmp/ppm-md-test/a&amp;b.txt</code>, <code>{unprimed}</code> and {unprimed}.",
+                escape_html(&href2),
+                escape_html(&href1),
+            )
+        );
     }
 }
