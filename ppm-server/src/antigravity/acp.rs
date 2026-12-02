@@ -111,13 +111,11 @@ impl AcpRpc {
             return Err("agy is not running".into());
         }
         // `write_all` and `flush` both: on Windows the flush is what waits for the bytes and reports their failure.
-        self.stdin
-            .send(msg)
-            .await
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotConnected => "agy is not running".to_owned(),
-                _ => format!("agy write failed: {e}"),
-            })
+        self.stdin.send_detailed(msg).await.map_err(|e| match e {
+            crate::provider_input::WriteError::Closed => "agy is not running".to_owned(),
+            crate::provider_input::WriteError::Write(e) => format!("agy write failed: {e}"),
+            crate::provider_input::WriteError::Flush(e) => format!("agy flush failed: {e}"),
+        })
     }
 
     pub async fn request(

@@ -30,7 +30,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{broadcast, mpsc};
-use super::approval_queue::{Cards, ClaimOutcome, DispatchGuard, PersistWriter, ResolvedCard};
+use super::approval_queue::{Cards, ClaimOutcome, Closing, DispatchGuard, PersistWriter, ResolvedCard};
 
 const PPM_APPROVAL_SUPERSEDED: &str = "The user sent a message instead of approving, so nothing ran.";
 const SUPERSEDED_PROVIDER_REASON: &str = "The user sent another message instead of answering; not run.";
@@ -602,19 +602,24 @@ impl Chats {
     /// cancelling and drop its receiver.
     pub(crate) async fn delete_session(&self, project: &str, id: &str) {
         let handle = {
-            let mut map = self.0.lock().unwrap();
-            let key = if map.contains_key(&format!("{project}/{id}")) {
-                Some(format!("{project}/{id}"))
-            } else {
-                let prefix = format!("{project}/");
-                map.iter()
+            // A chat deleted by an alias is matched with the map released (lock order at the top of the file: the map is
+            // never held while a chat's state or preview is taken); `stable_entries` gives the map back only if no handle
+            // came or went meanwhile, so the key found is still the one removed.
+            let exact = format!("{project}/{id}");
+            let prefix = format!("{project}/");
+            let (mut map, key) = self.stable_entries(|entries| {
+                if entries.iter().any(|(k, _)| *k == exact) {
+                    return Some(exact.clone());
+                }
+                entries
+                    .iter()
                     .filter(|(k, _)| k.starts_with(&prefix))
                     .find(|(_, h)| {
-                        h.state.lock().unwrap()["sessionId"] == id
-                            || h.preview.lock().unwrap().canonical.as_deref() == Some(id)
+                        let sid_match = h.state.lock().unwrap()["sessionId"] == id;
+                        sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(id)
                     })
                     .map(|(k, _)| k.clone())
-            };
+            });
             key.and_then(|k| map.remove(&k))
         };
         let Some(handle) = handle else { return };
@@ -625,8 +630,10 @@ impl Chats {
             let _ = tx.send(ApprovalAck::Failed);
         }
         {
+            // A card whose decision is in flight is left to its owner, which says how it really ended (`Cards::close`).
+            let closing = Closing { state: handle.state.clone(), events: handle.events.clone(), reason: "cancelled" };
             let mut state = handle.state.lock().unwrap();
-            handle.cards.lock().unwrap().clear_all(&mut state, &handle.events, "cancelled", true);
+            handle.cards.lock().unwrap().close(&mut state, &handle.events, closing);
         }
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -1321,6 +1328,26 @@ fn session_ids_of(server: &Server, preview: &Mutex<Preview>, chat: &str) -> Vec<
         ids.push(mapped);
     }
     ids
+}
+
+/// A forced decline (Codex's superseded cards, Hold 12): the provider write, `write_all` and `flush`, and once it is
+/// flushed `then` (the card's end), in one spawned task. Codex's write was `write_all` alone, which returned at once;
+/// its flush is what can be pending after the frame is delivered (on Windows), and an actor dropped there would leave
+/// a card the provider was told to decline shown. On a failed write nothing is ended, as before; the actor gets the
+/// error back.
+fn write_then<E: Send + 'static>(
+    write: impl std::future::Future<Output = Result<(), E>> + Send + 'static,
+    then: impl FnOnce() + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<Result<(), E>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let outcome = write.await;
+        if outcome.is_ok() {
+            then();
+        }
+        let _ = tx.send(outcome);
+    });
+    rx
 }
 
 /// Hold 11: writes a card's decision to the provider and settles it on the write's real outcome, both in one spawned
@@ -3003,9 +3030,6 @@ impl Turn {
     }
     fn take_ack(&self, cmd: &Value) -> Option<tokio::sync::oneshot::Sender<ApprovalAck>> {
         take_ack_from(&self.acks, cmd)
-    }
-    fn session_ids(&self) -> Vec<String> {
-        session_ids_of(&self.server, &self.preview, &self.id)
     }
     /// A user message that reached a chat after it was deleted: nothing starts, and the sender hears why.
     fn refuse_deleted_message(&self, msg: &Value) {
@@ -4865,9 +4889,13 @@ impl Turn {
                                 self.release_held_cards();
                                 for (id, entry) in pending.drain() {
                                     let decision = if entry.legacy { "denied" } else { "decline" };
-                                    rpc.send(&json!({"id":entry.rpc_id,"result":{"decision":decision}})).await?;
-                                    self.trace.lock().unwrap().approval(&id, false, None);
-                                    self.finish_provider_card(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
+                                    let (trace, card) = (self.trace.clone(), self.live_card());
+                                    // The decline's flush and the card's end run in one task the actor cannot cancel.
+                                    let declined = write_then(rpc.send_owned(&json!({"id":entry.rpc_id,"result":{"decision":decision}})), move || {
+                                        trace.lock().unwrap().approval(&id, false, None);
+                                        card.finish(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
+                                    });
+                                    declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")))?;
                                 }
                                 let mut state = self.state.lock().unwrap();
                                 self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
@@ -6546,6 +6574,21 @@ fn chats_lookups_let_go_of_the_map_before_they_take_a_chats_state() {
         reader.join().unwrap();
         assert!(map_free,"{name} held the chats map while it took a chat's state");
     }
+    // `delete_session` by an alias (the canonical id, which the map's key does not name) finds the chat by its state and
+    // preview, taken one after the other. With the chat's state held here, the delete waits on it, and must do so with the
+    // map free: the old lookup held the map across that wait, which is the inversion a turn ending (state, then map) meets.
+    handle.preview.lock().unwrap().canonical=Some("thread".into());
+    let state=handle.state.lock().unwrap();
+    let deleter={let chats=chats.clone();std::thread::spawn(move||{
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(chats.delete_session("app","thread"));
+    })};
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let map_free=chats.0.try_lock().is_ok();
+    drop(state);
+    deleter.join().unwrap();
+    assert!(map_free,"delete_session held the chats map while it took a chat's state");
+    assert!(chats.0.lock().unwrap().is_empty(),"the chat deleted by its alias is gone");
+    assert!(handle.is_deleted());
 }
 
 #[cfg(test)]
@@ -8817,6 +8860,244 @@ impl tokio::io::AsyncWrite for GatedWriter {
     }
     fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
         std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Hold 12 (2): deleting a chat while one of its card's decisions is in flight leaves that card to its owner. The
+/// decision is written (frame delivered) and then either flushed, with its writer held at a barrier before its first
+/// persist, or the flush fails; the chat is deleted there, then the writer or the flush goes on. Whatever else the
+/// delete ended is `cancelled` at once, but the in-flight card is published exactly once and as it really ended:
+/// `answered` with the caller hearing `Answered` and the stored card answered, or `cancelled` with `Failed` and the
+/// stored card left open for the mirror. Nothing is shown in the deleted chat after it.
+#[cfg(test)]
+#[tokio::test]
+async fn deleting_a_chat_leaves_an_in_flight_decision_to_its_owner() {
+    use super::approval_queue::RESOLVED_LOG;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let db = || crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    let log = |id: &str| RESOLVED_LOG.lock().unwrap().get(id).cloned().unwrap_or_default();
+    let mut case = 0;
+    for flushed in [true, false] {
+        for drop_actor in [false, true] {
+            case += 1;
+            let what = format!("flushed {flushed}, actor dropped {drop_actor}");
+            let (sid, rid, next) = (format!("sess-h12-{case}"), format!("req-h12-{case}"), format!("req-h12-{case}-next"));
+            let cid = format!("00000000-0000-4000-8000-{:012}", 12_000 + case);
+            db().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                 VALUES(?1, 'approval', '/proj', ?2, 'Run command', 'Body', 'open', ?3, 100, 100)",
+                rusqlite::params![cid, sid, json!({
+                    "projectName": "proj", "requestId": rid,
+                    "deciding": { "kind": "command", "title": "Bash", "facts": [], "text": "printf ok", "complete": true }
+                }).to_string()],
+            )
+            .unwrap();
+            let chats = Chats::default();
+            let (commands, commands_rx) = mpsc::channel(4);
+            drop(commands_rx);
+            let (wakes, _wakes_rx) = mpsc::channel(1);
+            let events = broadcast::channel(32).0;
+            let cards: Arc<Mutex<Cards>> = Default::default();
+            let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"waiting_approval","pendingApproval":null})));
+            for request in [&rid, &next] {
+                cards.lock().unwrap().offer(
+                    &mut state.lock().unwrap(),
+                    &events,
+                    json!({"type":"approval_request","requestId":request,"tool":"Bash","input":{"command":"printf ok"}}),
+                );
+            }
+            let handle = Handle {
+                server: std::sync::Weak::new(),
+                project: "proj".into(),
+                project_path: PathBuf::from("/tmp/proj"),
+                provider: Provider::Claude,
+                wakes,
+                deleted_signal: tokio::sync::watch::channel(false).0,
+                deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_scope: chats.begin_scope(),
+                acks: Default::default(),
+                ack_timeout: std::time::Duration::from_secs(10),
+                cards: cards.clone(),
+                tab_results: broadcast::channel(1).0,
+                preview: Default::default(),
+                commands,
+                events: events.clone(),
+                state: state.clone(),
+            };
+            chats.0.lock().unwrap().insert(format!("proj/{sid}"), handle);
+            let ClaimOutcome::Claimed { token, .. } = cards.lock().unwrap().claim(&state.lock().unwrap(), &rid) else {
+                panic!("{what}: not claimed")
+            };
+            let (delivered, flushing, flush_gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+            let writer = crate::provider_input::ProviderInput::new(GatedWriter {
+                delivered: delivered.clone(),
+                flushing: flushing.clone(),
+                gate: flush_gate.clone(),
+                wait: None,
+                outcome: if flushed { GatedOutcome::Flushed } else { GatedOutcome::FlushFails },
+            });
+            let persist_gate = gate_writer(&rid);
+            if flushed {
+                flush_gate.add_permits(1);
+            }
+            let handoff = LiveCard {
+                server: server.clone(),
+                project: "proj".into(),
+                chat: sid.clone(),
+                provider: Provider::Claude,
+                state: state.clone(),
+                cards: cards.clone(),
+                events: events.clone(),
+                preview: Default::default(),
+            };
+            let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+            let dispatch = DispatchGuard::begin(&cards, &rid, token).unwrap();
+            let (req, cmd) = (rid.clone(), json!({"approved": true}));
+            let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"behavior":"allow"}}});
+            let actor = tokio::spawn(async move {
+                let decided = send_decision(writer.send_owned(&frame), dispatch, Some(ack_tx), move |ack| {
+                    handoff.hand_off(&req, true, Some("assistant_card".into()), None, None, ack, &cmd)
+                });
+                if let Ok(Ok((handed, _dispatch))) = decided.await {
+                    handed.settle().await;
+                }
+            });
+
+            // In flight: accepted with its writer held before the first persist, or delivered with the flush held.
+            if flushed {
+                for _ in 0..400 {
+                    if cards.lock().unwrap().persist_waiting(&rid) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert!(cards.lock().unwrap().persist_waiting(&rid), "{what}: the decision was accepted");
+            } else {
+                flushing.notified().await;
+                assert!(!delivered.lock().unwrap().is_empty(), "{what}: the frame is delivered");
+            }
+            chats.delete_session("proj", &sid).await;
+            if drop_actor {
+                actor.abort();
+            }
+            assert_eq!(log(&rid), vec![], "{what}: the in-flight card is not ended by the delete");
+            assert_eq!(log(&next), vec![("cancelled", false)], "{what}: the rest is cancelled at once");
+            assert!(state.lock().unwrap()["pendingApproval"]["requestId"] == json!(rid), "{what}: the in-flight card stays for its owner");
+
+            persist_gate.add_permits(1000);
+            flush_gate.add_permits(1);
+            let heard = tokio::time::timeout(std::time::Duration::from_secs(5), &mut ack_rx).await;
+            for _ in 0..400 {
+                if !log(&rid).is_empty() && !cards.lock().unwrap().persist_waiting(&rid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let card = crate::assistant::card_store::read(&db(), &cid).unwrap().unwrap();
+            if flushed {
+                assert!(matches!(heard, Ok(Ok(ApprovalAck::Answered))), "{what}: the caller hears {heard:?}");
+                assert_eq!(log(&rid), vec![("answered", true)], "{what}: published once, as answered");
+                assert_eq!((card["status"].clone(), card["answer"]["approved"].clone()), (json!("answered"), json!(true)), "{what}");
+            } else {
+                assert!(matches!(heard, Ok(Ok(ApprovalAck::Failed))), "{what}: the caller hears {heard:?}");
+                assert_eq!(log(&rid), vec![("cancelled", false)], "{what}: published once, as the delete ends cards");
+                assert_eq!(card["status"], "open", "{what}: no decision stored; the mirror follows the lifecycle");
+            }
+            let st = state.lock().unwrap().clone();
+            assert!(st["pendingApproval"].is_null(), "{what}: nothing is shown in the deleted chat");
+            assert!(matches!(cards.lock().unwrap().claim(&st, &rid), ClaimOutcome::Missing), "{what}: the request is gone");
+            assert_eq!(log(&next), vec![("cancelled", false)], "{what}: the queued card was never shown");
+        }
+    }
+}
+
+/// Hold 12 (3, Codex): a superseded card's forced decline is written and flushed, and its card ended as
+/// `superseded_by_message`, in one task: the actor dropped while the flush is held (the frame already delivered) still
+/// leaves the card ended once the flush returns. A failed flush ends nothing, as a failed write always did (the turn
+/// ends with the error).
+#[cfg(test)]
+#[tokio::test]
+async fn a_forced_decline_ends_its_card_once_flushed_whoever_waits() {
+    use super::approval_queue::RESOLVED_LOG;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let mut case = 0;
+    for flushed in [true, false] {
+        for drop_actor in [true, false] {
+            case += 1;
+            let what = format!("flushed {flushed}, actor dropped {drop_actor}");
+            let (sid, rid) = (format!("sess-h12d-{case}"), format!("req-h12d-{case}"));
+            let events = broadcast::channel(32).0;
+            let cards: Arc<Mutex<Cards>> = Default::default();
+            let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
+            cards.lock().unwrap().offer(
+                &mut state.lock().unwrap(),
+                &events,
+                json!({"type":"approval_request","requestId":rid,"tool":"Bash","input":{"command":"printf ok"}}),
+            );
+            let (delivered, flushing, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+            let writer = crate::provider_input::ProviderInput::new(GatedWriter {
+                delivered: delivered.clone(),
+                flushing: flushing.clone(),
+                gate: gate.clone(),
+                wait: None,
+                outcome: if flushed { GatedOutcome::Flushed } else { GatedOutcome::FlushFails },
+            });
+            let card = LiveCard {
+                server: server.clone(),
+                project: "proj".into(),
+                chat: sid.clone(),
+                provider: Provider::Codex,
+                state: state.clone(),
+                cards: cards.clone(),
+                events: events.clone(),
+                preview: Default::default(),
+            };
+            let id = rid.clone();
+            // The Codex supersede arm, from the decline on.
+            let mut actor = Box::pin(async move {
+                let declined = write_then(writer.send_owned(&json!({"id":7,"result":{"decision":"decline"}})), move || {
+                    card.finish(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
+                });
+                declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")))
+            });
+            tokio::select! {
+                r = actor.as_mut() => panic!("{what}: ended with the flush held: {r:?}"),
+                _ = flushing.notified() => {}
+            }
+            assert!(!delivered.lock().unwrap().is_empty(), "{what}: the decline is delivered");
+            let result = if drop_actor {
+                drop(actor);
+                gate.add_permits(1);
+                None
+            } else {
+                gate.add_permits(1);
+                Some(actor.await)
+            };
+            for _ in 0..200 {
+                if !flushed || RESOLVED_LOG.lock().unwrap().contains_key(&rid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let logged = RESOLVED_LOG.lock().unwrap().get(&rid).cloned().unwrap_or_default();
+            let st = state.lock().unwrap().clone();
+            if flushed {
+                assert_eq!(logged, vec![("superseded_by_message", false)], "{what}");
+                assert!(st["pendingApproval"].is_null(), "{what}: the declined card is gone");
+                if let Some(r) = result {
+                    assert!(r.is_ok(), "{what}: {r:?}");
+                }
+            } else {
+                assert_eq!(logged, vec![], "{what}: a failed decline ends nothing");
+                assert_eq!(st["pendingApproval"]["requestId"], json!(rid), "{what}");
+                if let Some(r) = result {
+                    assert!(r.is_err(), "{what}: {r:?}");
+                }
+            }
+        }
     }
 }
 

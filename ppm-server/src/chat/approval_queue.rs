@@ -8,6 +8,12 @@ use tokio::sync::{broadcast, watch, Notify};
 
 static NEXT_CLAIM_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// Every resolution published per request id (lifecycle reason, approved), for tests: the lifecycle port is one global
+/// that other tests replace, so a test reads what was published for its own request here.
+#[cfg(test)]
+pub(super) static RESOLVED_LOG: std::sync::LazyLock<Mutex<HashMap<String, Vec<(&'static str, bool)>>>> =
+    std::sync::LazyLock::new(Default::default);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClaimPhase {
     /// Claimed by a caller (WS / HTTP / Telegram / extension timeout); queued for the actor and
@@ -58,6 +64,17 @@ pub(super) struct Cards {
     /// `hold_persist` was called for; anyone else only nudges it and watches for the write, so nothing a caller
     /// holds can be left behind when the caller is dropped. They outlive the turn: the mirrored card waits on them.
     persists: HashMap<String, PersistEntry>,
+    /// Set once the chat is deleted (`close`): the cards whose decision was in flight were left for their owners, and
+    /// this is how a dispatch given back after the close ends its card.
+    closing: Option<Closing>,
+}
+
+/// What ending a closed chat's card needs, kept by `close` for a dispatch that is given back afterwards.
+#[derive(Clone)]
+pub(super) struct Closing {
+    pub(super) state: Arc<Mutex<Value>>,
+    pub(super) events: broadcast::Sender<Value>,
+    pub(super) reason: &'static str,
 }
 
 /// What callers see of a pending durable write: a nudge for its writer, and whether it has been stored.
@@ -98,8 +115,19 @@ impl std::fmt::Debug for DispatchGuard {
 }
 
 impl Drop for DispatchGuard {
+    /// On a chat closed while this dispatch was in flight, a dispatch given back with no decision taken (the write
+    /// failed, or nothing was written) ends its card as the close ended every other one; the cards lock is let go
+    /// before the chat's state is taken (state, then cards).
     fn drop(&mut self) {
-        self.cards.lock().unwrap().release_dispatch(&self.id, self.token);
+        let closing = {
+            let mut cards = self.cards.lock().unwrap();
+            let released = cards.release_dispatch(&self.id, self.token);
+            if released && !cards.persists.contains_key(&self.id) { cards.closing.clone() } else { None }
+        };
+        if let Some(closing) = closing {
+            let mut state = closing.state.lock().unwrap();
+            self.cards.lock().unwrap().finish(&mut state, &closing.events, &self.id, Some(ResolvedCard::ended(false, closing.reason, true)));
+        }
     }
 }
 
@@ -148,6 +176,8 @@ impl Cards {
 
     fn publish_resolved(state: &Value, events: &broadcast::Sender<Value>, request_id: &str, r: ResolvedCard) {
         use crate::assistant::telegram::ports::{self, Lifecycle};
+        #[cfg(test)]
+        RESOLVED_LOG.lock().unwrap().entry(request_id.to_owned()).or_default().push((r.reason, r.approved));
         let by = (r.reason == "answered").then_some(r.by).flatten();
         if let (Some(ports), Some(session)) = (ports::get(), state["sessionId"].as_str()) {
             let _ = ports.lifecycle.send(Lifecycle::ApprovalResolved {
@@ -332,12 +362,45 @@ impl Cards {
         if let Some(r) = resolved {
             Self::publish_resolved(state, events, id, r);
         }
-        let next = self.provider.pop_front().or_else(|| self.ppm.pop_front());
+        // A closed chat shows nothing more: what is left queued is in flight and ends on its own.
+        let next = if self.closing.is_some() { None } else { self.provider.pop_front().or_else(|| self.ppm.pop_front()) };
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
         if let Some(card) = &next {
             Self::publish_shown(state, events, card.clone());
         }
         next
+    }
+
+    /// A deleted chat's `clear_all`, except for the cards whose decision is in flight: a dispatch writing it to the
+    /// provider (`Dispatching`), or a decision the provider took whose writer still has to store it and end the card
+    /// (`persists`). Those stay for their owner, which publishes how each really ended (the writer `answered`, a
+    /// dispatch given back `closing.reason`), so a card the provider acted on is never announced as cancelled first.
+    pub(super) fn close(&mut self, state: &mut Value, events: &broadcast::Sender<Value>, closing: Closing) {
+        let reason = closing.reason;
+        self.claims.retain(|_, phase| matches!(phase, ClaimPhase::Dispatching(_)));
+        let (claims, persists) = (&self.claims, &self.persists);
+        let in_flight = |card: &Value| card["requestId"].as_str().is_some_and(|id| claims.contains_key(id) || persists.contains_key(id));
+        if !state["pendingApproval"].is_null() && !in_flight(&state["pendingApproval"]) {
+            let id = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
+            state["pendingApproval"] = Value::Null;
+            if let Some(id) = id {
+                Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, true));
+            }
+        }
+        let mut ended = Vec::new();
+        for queue in [&mut self.provider, &mut self.ppm] {
+            queue.retain(|card| {
+                let keep = in_flight(card);
+                if !keep {
+                    ended.extend(card["requestId"].as_str().map(str::to_owned));
+                }
+                keep
+            });
+        }
+        for id in ended {
+            Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, false));
+        }
+        self.closing = Some(closing);
     }
 
     /// Clears the visible card and every queued card, emitting `Lifecycle::ApprovalResolved` for each.

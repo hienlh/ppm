@@ -30,19 +30,32 @@ impl ProviderInput {
         Self(Arc::new(Mutex::new(None)))
     }
 
-    /// `write_all` then `flush`: the bytes count as written only once both returned.
-    pub(crate) async fn write(&self, bytes: &[u8]) -> io::Result<()> {
+    /// `write_all` then `flush`: the bytes count as written only once both returned. Says which step failed.
+    pub(crate) async fn write_detailed(&self, bytes: &[u8]) -> Result<(), WriteError> {
         let mut writer = self.0.lock().await;
         let Some(writer) = writer.as_mut() else {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "the provider's input is closed"));
+            return Err(WriteError::Closed);
         };
-        writer.write_all(bytes).await?;
-        writer.flush().await
+        writer.write_all(bytes).await.map_err(WriteError::Write)?;
+        writer.flush().await.map_err(WriteError::Flush)
+    }
+
+    /// `write_detailed` as one `io::Error` (a closed input is `NotConnected`).
+    pub(crate) async fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_detailed(bytes).await.map_err(|e| match e {
+            WriteError::Closed => io::Error::new(io::ErrorKind::NotConnected, "the provider's input is closed"),
+            WriteError::Write(e) | WriteError::Flush(e) => e,
+        })
     }
 
     /// One newline-delimited JSON frame through `write`.
     pub(crate) async fn send(&self, frame: &Value) -> io::Result<()> {
         self.write(&line(frame)?).await
+    }
+
+    /// One frame through `write_detailed`.
+    pub(crate) async fn send_detailed(&self, frame: &Value) -> Result<(), WriteError> {
+        self.write_detailed(&line(frame).map_err(WriteError::Write)?).await
     }
 
     /// `send` as an owned future, for a task that must finish the write whoever started it.
@@ -56,6 +69,15 @@ impl ProviderInput {
     pub(crate) async fn close(&self) {
         self.0.lock().await.take();
     }
+}
+
+/// Which step of a provider write failed.
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    /// No writer: the provider has no stdin, or it was closed.
+    Closed,
+    Write(io::Error),
+    Flush(io::Error),
 }
 
 fn line(frame: &Value) -> io::Result<Vec<u8>> {
