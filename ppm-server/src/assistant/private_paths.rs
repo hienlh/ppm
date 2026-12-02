@@ -27,7 +27,11 @@ pub(crate) struct Places {
 }
 impl Places {
     pub(crate) fn live(ppm_dir: &Path) -> Self {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = PathBuf::from(
+            std::env::var_os("HOME")
+                .or_else(|| cfg!(windows).then(|| std::env::var_os("USERPROFILE")).flatten())
+                .unwrap_or_default(),
+        );
         let env = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "GNUPGHOME"].into_iter().filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k.to_owned(), v))).collect();
         Self { backups: vec![home.join(".ppm-backups"), home.join(".ppm-rs-backups"), ppm_dir.join("backups")], home, ppm_dir: ppm_dir.to_owned(), env }
     }
@@ -35,7 +39,11 @@ impl Places {
     /// Live places carrying the full inherited environment (minus `RIPGREP_CONFIG_PATH` when the child
     /// CLI was spawned without it, matching TS `assistantContext`'s `cliEnv`).
     pub(crate) fn live_for_cli(ppm_dir: &Path, strip_ripgrep: bool) -> Self {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = PathBuf::from(
+            std::env::var_os("HOME")
+                .or_else(|| cfg!(windows).then(|| std::env::var_os("USERPROFILE")).flatten())
+                .unwrap_or_default(),
+        );
         let mut env: HashMap<String, String> = std::env::vars().filter(|(_, v)| !v.is_empty()).collect();
         if strip_ripgrep {
             env.remove("RIPGREP_CONFIG_PATH");
@@ -62,7 +70,7 @@ pub(crate) fn resolve(path: &Path) -> PathBuf {
 
 /// `child` is `parent` or somewhere inside it.
 pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
-    resolve(child).starts_with(resolve(parent))
+    crate::storage::platform_win::path_starts_with(&resolve(child), &resolve(parent))
 }
 
 /// Whether `target` exists as a filesystem entry (including a dangling symlink).
@@ -283,6 +291,7 @@ mod tests {
         assert!(refusal(Path::new("/dev"), &q).contains("is inside /dev"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_into_a_private_folder_is_judged_by_where_it_points() {
         let tmp = tempfile::tempdir().unwrap();
@@ -298,6 +307,7 @@ mod tests {
         assert!(roots.iter().any(|r| is_inside(&real, r)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_to_a_private_folder_or_home_is_refused_as_what_it_points_to() {
         let tmp = tempfile::tempdir().unwrap();
@@ -324,6 +334,7 @@ mod tests {
         assert!(!is_inside(Path::new("/a/b/../x"), Path::new("/a/b")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_path_resolves_through_its_existing_parent() {
         let tmp = tempfile::tempdir().unwrap();
@@ -333,6 +344,7 @@ mod tests {
         assert_eq!(got, tmp.path().canonicalize().unwrap().join("real/not/yet"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn canonical_path_fails_closed_on_dangling_symlinks_and_resolves_missing_tails() {
         let tmp = tempfile::tempdir().unwrap();

@@ -6,7 +6,6 @@ use std::{
     collections::HashSet,
     fs,
     io::{BufRead, BufReader, Read},
-    os::unix::fs::MetadataExt,
     path::Path,
     time::Duration,
 };
@@ -215,7 +214,7 @@ fn plan(reader: &Project, path: &str, runs: &[Run], log: &Path, calls: &HashSet<
                 version = format!(
                     "{}:{}",
                     m.len(),
-                    m.mtime() as f64 * 1000.0 + m.mtime_nsec() as f64 / 1e6
+                    crate::storage::platform_win::mtime_ms_f64(&m)
                 );
                 let mut buf = Vec::new();
                 if m.len() > 5 * 1024 * 1024 {

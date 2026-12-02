@@ -16,7 +16,6 @@ use std::{
     collections::HashMap,
     fs,
     io::Read,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -102,12 +101,20 @@ impl State {
 }
 
 pub(crate) fn private(s: &Server, p: &Path) -> bool {
-    p.starts_with(&*s.home)
+    crate::storage::platform_win::path_starts_with(p, &s.home)
         || p.components().any(|c| {
-            matches!(
-                c.as_os_str().to_str(),
-                Some(".ppm" | ".ppm-rs" | ".ppm-backups" | ".ppm-rs-backups" | ".cloudflared")
-            )
+            let s = c.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    ".ppm" | ".ppm-rs" | ".ppm-backups" | ".ppm-rs-backups" | ".cloudflared"
+                )
+            } else {
+                matches!(
+                    s.as_ref(),
+                    ".ppm" | ".ppm-rs" | ".ppm-backups" | ".ppm-rs-backups" | ".cloudflared"
+                )
+            }
         })
 }
 pub(crate) fn design_path_refusal(m: &str) -> Refusal {
@@ -116,7 +123,14 @@ pub(crate) fn design_path_refusal(m: &str) -> Refusal {
 pub(crate) fn lstat(p: &Path) -> Result<Option<fs::Metadata>, Refusal> {
     match fs::symlink_metadata(p) {
         Ok(m) => Ok(Some(m)),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound) || e.raw_os_error() == Some(20) => Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) || (cfg!(unix) && e.raw_os_error() == Some(20)) =>
+        {
+            Ok(None)
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -134,23 +148,25 @@ pub fn resolve_design_dir(s: &Server, project: &str, slug: &str) -> Result<PathB
     let missing = || refuse(404, "ENOENT", format!("Design not found: {slug}"));
     let root = project.join("designs");
     let st = lstat(&root)?.ok_or_else(missing)?;
-    if st.file_type().is_symlink() || !st.is_dir() {
+    if crate::storage::platform_win::is_symlink_or_reparse(&st) || !st.is_dir() {
         return Err(design_path_refusal("designs/ must be a real directory"));
     }
     let (real_project, real_root) = (fs::canonicalize(&project)?, fs::canonicalize(&root)?);
-    if !real_root.starts_with(&real_project) || private(s, &real_root) {
+    if !crate::storage::platform_win::path_starts_with(&real_root, &real_project)
+        || private(s, &real_root)
+    {
         return Err(design_path_refusal("designs/ resolves outside the project"));
     }
     let dir = real_root.join(slug);
     let st = lstat(&dir)?.ok_or_else(missing)?;
-    if st.file_type().is_symlink() {
+    if crate::storage::platform_win::is_symlink_or_reparse(&st) {
         return Err(design_path_refusal("A design folder may not be a symlink"));
     }
     if !st.is_dir() {
         return Err(missing());
     }
     let real = fs::canonicalize(&dir)?;
-    if real == real_root || !real.starts_with(&real_root) {
+    if real == real_root || !crate::storage::platform_win::path_starts_with(&real, &real_root) {
         return Err(design_path_refusal("Design folder resolves outside designs/"));
     }
     if private(s, &real) {
@@ -210,7 +226,7 @@ fn dot_design(s: &Server, dir: &Path) -> Result<Option<PathBuf>, Refusal> {
     let dot = dir.join(".design");
     match lstat(&dot)? {
         None => Ok(None),
-        Some(m) if m.file_type().is_symlink() || !m.is_dir() => {
+        Some(m) if crate::storage::platform_win::is_symlink_or_reparse(&m) || !m.is_dir() => {
             Err(design_path_refusal(".design must be a real directory"))
         }
         Some(_) => Ok(Some(dot)),
@@ -296,13 +312,25 @@ impl From<serde_json::Error> for Refusal {
 /// The file's stamp for ETag and cache decisions (`stat` only).
 pub fn stamp(s: &Server, project: &str, slug: &str, dir: &Path) -> Stamp {
     let revision = s.design_comments.revision(project, slug);
-    match fs::symlink_metadata(dir.join(".design").join(COMMENTS_FILE)) {
-        Ok(m) => Stamp {
-            mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
-            size: m.len() as i64,
-            ino: m.ino(),
-            revision,
-        },
+    let path = dir.join(".design").join(COMMENTS_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(m) => {
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                m.ino()
+            };
+            #[cfg(not(unix))]
+            let ino = crate::storage::platform_win::file_stat_nofollow(&path)
+                .map(|st| st.ino)
+                .unwrap_or(0);
+            Stamp {
+                mtime_ns: crate::storage::platform_win::mtime_ns_i128(&m),
+                size: m.len() as i64,
+                ino,
+                revision,
+            }
+        }
         Err(_) => Stamp { mtime_ns: 0, size: -1, ino: 0, revision },
     }
 }

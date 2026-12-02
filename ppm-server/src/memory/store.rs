@@ -418,14 +418,17 @@ mod tests {
         assert!(matches!(archive_tool(root.path(), "big", "global", None), Err(Error::Io(_))));
         assert_eq!(fs::metadata(global.join("big.md")).unwrap().len(), super::super::bounded::LIMIT + 1);
         // A link and a folder are no memory either; the link's target is not touched.
-        fs::write(root.path().join("outside.txt"), "secret").unwrap();
-        std::os::unix::fs::symlink(root.path().join("outside.txt"), global.join("link.md")).unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(root.path().join("outside.txt"), "secret").unwrap();
+            std::os::unix::fs::symlink(root.path().join("outside.txt"), global.join("link.md")).unwrap();
+            assert!(matches!(read(root.path(), "link", "global", None), Err(Error::Io(_))));
+            assert!(matches!(archive_tool(root.path(), "link", "global", None), Err(Error::Io(_))));
+            assert_eq!(fs::read_to_string(root.path().join("outside.txt")).unwrap(), "secret");
+        }
         fs::create_dir(global.join("dir.md")).unwrap();
-        assert!(matches!(read(root.path(), "link", "global", None), Err(Error::Io(_))));
-        assert!(matches!(archive_tool(root.path(), "link", "global", None), Err(Error::Io(_))));
         assert!(matches!(read(root.path(), "dir", "global", None), Ok(None)));
         assert!(matches!(archive_tool(root.path(), "dir", "global", None), Err(Error::NotFound(_))));
-        assert_eq!(fs::read_to_string(root.path().join("outside.txt")).unwrap(), "secret");
         // The store-wide lock was never kept: an ordinary memory still reads, updates and archives.
         let (b, ..) = write_tool(root.path(), &input(Some(&a.id), "Fine", "new"), Some(&a.revision)).unwrap();
         assert_eq!(b.body, "new");

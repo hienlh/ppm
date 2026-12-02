@@ -9,9 +9,10 @@
 //!   - Symlink / junction rejection via `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_ATTRIBUTE_REPARSE_POINT`.
 //!   - Real NTFS `(volume_serial, file_index, nlink)` via `GetFileInformationByHandle`.
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
@@ -127,6 +128,364 @@ pub(crate) fn file_stat_nofollow(path: &Path) -> io::Result<FileStat> {
 }
 
 #[cfg(unix)]
+pub(crate) fn file_stat_follow(path: &Path) -> io::Result<FileStat> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path)?;
+    Ok(FileStat {
+        dev: m.dev(),
+        ino: m.ino(),
+        nlink: m.nlink(),
+        is_file: m.is_file(),
+        is_reparse: m.file_type().is_symlink(),
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+pub(crate) fn mtime_ms_f64(meta: &fs::Metadata) -> f64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime() as f64 * 1000.0 + meta.mtime_nsec() as f64 / 1e6
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| {
+                d.as_secs() as f64 * 1000.0 + d.subsec_nanos() as f64 / 1e6
+            })
+    }
+}
+
+pub(crate) fn mtime_ms_i64(meta: &fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| {
+                d.as_secs() as i64 * 1000 + (d.subsec_nanos() / 1_000_000) as i64
+            })
+    }
+}
+
+pub(crate) fn mtime_ns_i128(meta: &fs::Metadata) -> i128 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i128)
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WinVolume {
+    Disk(u8),
+    Unc(String, String),
+    Device(String),
+    CurrentDriveRoot,
+    Relative,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone)]
+struct WinPath {
+    volume: WinVolume,
+    rooted: bool,
+    raw_components: Vec<String>,
+    folded_components: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+fn collect_win_segments<'a>(
+    segments: impl Iterator<Item = &'a str>,
+    is_verbatim: bool,
+    rooted: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut raw_components = Vec::new();
+    let mut folded_components = Vec::new();
+    for seg in segments {
+        if seg.is_empty() {
+            continue;
+        }
+        if !is_verbatim {
+            if seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if raw_components.last().is_some_and(|c: &String| c != "..") {
+                    raw_components.pop();
+                    folded_components.pop();
+                } else if !rooted {
+                    raw_components.push("..".to_owned());
+                    folded_components.push("..".to_owned());
+                }
+                continue;
+            }
+            let cleaned = seg.trim_end_matches(['.', ' ']);
+            if cleaned.is_empty() {
+                continue;
+            }
+            raw_components.push(cleaned.to_owned());
+            folded_components.push(cleaned.to_lowercase());
+        } else {
+            raw_components.push(seg.to_owned());
+            folded_components.push(seg.to_lowercase());
+        }
+    }
+    (raw_components, folded_components)
+}
+
+#[cfg(any(windows, test))]
+fn parse_win_path(raw: &str) -> WinPath {
+    let is_sep = |b: u8| b == b'\\' || b == b'/';
+    let bytes = raw.as_bytes();
+    let mut is_verbatim = false;
+    let (volume, rooted, tail) = if bytes.len() >= 4
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && (bytes[2] == b'?' || bytes[2] == b'.')
+        && is_sep(bytes[3])
+    {
+        is_verbatim = bytes[2] == b'?';
+        let rest = &raw[4..];
+        let rb = rest.as_bytes();
+        if rb
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC"))
+            && rb.get(3).copied().is_some_and(is_sep)
+        {
+            let after_unc = &rest[4..];
+            let mut parts = after_unc.split(['\\', '/']).filter(|s| !s.is_empty());
+            match (parts.next(), parts.next()) {
+                (Some(srv), Some(share)) => {
+                    let (raw_components, folded_components) =
+                        collect_win_segments(parts, is_verbatim, true);
+                    return WinPath {
+                        volume: WinVolume::Unc(srv.to_lowercase(), share.to_lowercase()),
+                        rooted: true,
+                        raw_components,
+                        folded_components,
+                    };
+                }
+                _ => (
+                    WinVolume::Device(format!("unc:{}", after_unc.to_lowercase())),
+                    true,
+                    "",
+                ),
+            }
+        } else if rb.len() >= 2
+            && rb[0].is_ascii_alphabetic()
+            && rb[1] == b':'
+            && (rb.len() == 2 || is_sep(rb[2]))
+        {
+            let drive = rb[0].to_ascii_uppercase();
+            if rb.len() > 2 {
+                (WinVolume::Disk(drive), true, &rest[3..])
+            } else {
+                (WinVolume::Disk(drive), false, "")
+            }
+        } else if let Some(idx) = rest.find(['\\', '/']) {
+            (
+                WinVolume::Device(rest[..idx].to_lowercase()),
+                true,
+                &rest[idx + 1..],
+            )
+        } else {
+            (WinVolume::Device(rest.to_lowercase()), false, "")
+        }
+    } else if bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]) {
+        let after = &raw[2..];
+        let mut parts = after.split(['\\', '/']).filter(|s| !s.is_empty());
+        match (parts.next(), parts.next()) {
+            (Some(srv), Some(share)) => {
+                let (raw_components, folded_components) =
+                    collect_win_segments(parts, false, true);
+                return WinPath {
+                    volume: WinVolume::Unc(srv.to_lowercase(), share.to_lowercase()),
+                    rooted: true,
+                    raw_components,
+                    folded_components,
+                };
+            }
+            _ => (WinVolume::CurrentDriveRoot, true, after),
+        }
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = bytes[0].to_ascii_uppercase();
+        if bytes.len() > 2 && is_sep(bytes[2]) {
+            (WinVolume::Disk(drive), true, &raw[3..])
+        } else {
+            (WinVolume::Disk(drive), false, &raw[2..])
+        }
+    } else if bytes.first().copied().is_some_and(is_sep) {
+        (WinVolume::CurrentDriveRoot, true, &raw[1..])
+    } else {
+        (WinVolume::Relative, false, raw)
+    };
+
+    let (raw_components, folded_components) =
+        collect_win_segments(tail.split(['\\', '/']), is_verbatim, rooted);
+    WinPath {
+        volume,
+        rooted,
+        raw_components,
+        folded_components,
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn win_path_starts_with_str(path: &str, root: &str) -> bool {
+    let p = parse_win_path(path);
+    let r = parse_win_path(root);
+    p.volume == r.volume
+        && p.rooted == r.rooted
+        && p.folded_components.starts_with(&r.folded_components)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn win_path_strip_prefix_str(path: &str, root: &str) -> Option<Vec<String>> {
+    let p = parse_win_path(path);
+    let r = parse_win_path(root);
+    if p.volume == r.volume
+        && p.rooted == r.rooted
+        && p.folded_components.starts_with(&r.folded_components)
+    {
+        Some(p.raw_components[r.folded_components.len()..].to_vec())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn path_starts_with(path: &Path, root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.starts_with(root)
+    }
+    #[cfg(windows)]
+    {
+        win_path_starts_with_str(&path.to_string_lossy(), &root.to_string_lossy())
+    }
+}
+
+pub(crate) fn path_strip_prefix_components(path: &Path, root: &Path) -> Option<Vec<String>> {
+    #[cfg(unix)]
+    {
+        path.strip_prefix(root).ok().map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
+    }
+    #[cfg(windows)]
+    {
+        win_path_strip_prefix_str(&path.to_string_lossy(), &root.to_string_lossy())
+    }
+}
+
+pub(crate) fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).is_ok_and(|m| m.is_file())
+    }
+}
+
+pub(crate) fn which_in_path(program: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = search_path
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+    #[cfg(unix)]
+    {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(program);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let has_ext = Path::new(program).extension().is_some();
+        let exts: Vec<String> = if has_ext {
+            Vec::new()
+        } else {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+            pathext
+                .split(';')
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        for dir in std::env::split_paths(&path_var) {
+            if has_ext {
+                let candidate = dir.join(program);
+                if is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            } else {
+                for ext in &exts {
+                    let candidate = dir.join(format!("{program}{ext}"));
+                    if is_executable(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+                let exact = dir.join(program);
+                if is_executable(&exact) {
+                    return Some(exact);
+                }
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn mtime_ns_u128(meta: &fs::Metadata) -> u128 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.mtime() as u128) * 1_000_000_000 + (meta.mtime_nsec() as u128)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos())
+    }
+}
+
+#[cfg(unix)]
 #[allow(dead_code)]
 pub(crate) fn file_identity_path(path: &Path, follow_symlinks: bool) -> io::Result<(u64, u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -239,6 +598,11 @@ mod win {
             lpFileInformation: *mut ByHandleFileInformation,
         ) -> i32;
         fn GetFileType(hFile: *mut c_void) -> u32;
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
     }
     #[link(name = "advapi32")]
     extern "system" {
@@ -721,6 +1085,19 @@ mod win {
         file_stat_path(path, false)
     }
 
+    pub(crate) fn file_stat_follow(path: &Path) -> io::Result<FileStat> {
+        file_stat_path(path, true)
+    }
+
+    pub(crate) fn move_file_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+        let from_w = wide(from);
+        let to_w = wide(to);
+        if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub(crate) fn file_identity_path(
         path: &Path,
         follow_symlinks: bool,
@@ -794,9 +1171,9 @@ mod win {
 
 #[cfg(windows)]
 pub(crate) use win::{
-    create_private_dir_all, file_identity_handle, file_identity_path, file_stat_nofollow,
-    open_private_create_new, open_private_truncate, open_regular_nofollow, set_executable,
-    set_owner_only_permissions,
+    create_private_dir_all, file_identity_handle, file_identity_path, file_stat_follow,
+    file_stat_nofollow, move_file_noreplace, open_private_create_new, open_private_truncate,
+    open_regular_nofollow, set_executable, set_owner_only_permissions,
 };
 
 #[cfg(test)]
@@ -889,5 +1266,107 @@ mod tests {
         assert!(set_owner_only_permissions(&link).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
         assert_eq!(read_perm_snapshot(&target), "644");
+    }
+
+    #[test]
+    fn win_path_starts_with_normalizes_verbatim_drives_unc_case_and_respects_siblings() {
+        // Same protected root under verbatim drive, device drive, case variants, slashes, trailing dots.
+        assert!(win_path_starts_with_str(
+            r"\\?\C:\Users\Alice\.ppm\unregistered.db",
+            r"C:\Users\Alice\.ppm"
+        ));
+        assert!(win_path_starts_with_str(
+            r"c:/users/ALICE/.PPM/sub/unregistered.db",
+            r"\\?\C:\Users\Alice\.ppm\"
+        ));
+        assert!(win_path_starts_with_str(
+            r"\\.\c:\Users\Alice\.ppm\unregistered.db",
+            r"C:\Users\Alice\.ppm"
+        ));
+        assert!(win_path_starts_with_str(
+            r"C:\Users\Alice\.ppm.\unregistered.db",
+            r"C:\Users\Alice\.ppm"
+        ));
+        assert!(win_path_starts_with_str(
+            r"C:\Users\Alice\safe\..\.ppm\unregistered.db",
+            r"C:\Users\Alice\.ppm"
+        ));
+        // Verbatim UNC vs standard UNC, case-insensitive server/share/components.
+        assert!(win_path_starts_with_str(
+            r"\\?\UNC\FileSrv\Share\.ppm\unregistered.db",
+            r"\\filesrv\SHARE\.ppm"
+        ));
+        assert!(win_path_starts_with_str(
+            r"\\FILESRV\share\.PPM\unregistered.db",
+            r"\\?\UNC\filesrv\Share\.ppm\"
+        ));
+        // Similarly named siblings MUST remain allowed (component boundary).
+        assert!(!win_path_starts_with_str(
+            r"C:\Users\Alice\.ppm-sibling\app.db",
+            r"C:\Users\Alice\.ppm"
+        ));
+        assert!(!win_path_starts_with_str(
+            r"\\?\C:\Users\Alice\.ppm2\app.db",
+            r"C:\Users\Alice\.ppm"
+        ));
+        assert!(!win_path_starts_with_str(
+            r"\\?\UNC\FileSrv\Share\.ppm-other\app.db",
+            r"\\filesrv\share\.ppm"
+        ));
+        // Different drive, different UNC share, or drive-relative vs rooted must not match.
+        assert!(!win_path_starts_with_str(
+            r"D:\Users\Alice\.ppm\app.db",
+            r"C:\Users\Alice\.ppm"
+        ));
+        assert!(!win_path_starts_with_str(
+            r"\\filesrv\other\.ppm\app.db",
+            r"\\filesrv\share\.ppm"
+        ));
+        assert!(!win_path_starts_with_str(
+            r"C:.ppm\app.db",
+            r"C:\.ppm"
+        ));
+        // Strip prefix returns preserved tail components across verbatim/case differences.
+        assert_eq!(
+            win_path_strip_prefix_str(
+                r"\\?\C:\Users\Alice\.ppm\codex-accounts\acct\generated_images\t\1.png",
+                r"c:\users\alice\.ppm\codex-accounts"
+            ),
+            Some(vec![
+                "acct".into(),
+                "generated_images".into(),
+                "t".into(),
+                "1.png".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_win_path_handles_non_ascii_device_namespace_without_panicking() {
+        // Byte index 3 falls inside a multi-byte UTF-8 character in each of these device names:
+        // "đề" (2+3 bytes), "a日" (1+3 bytes), and "éé" (2+2 bytes).
+        let rooted = parse_win_path(r"\\?\đề\sub\app.db");
+        assert_eq!(rooted.volume, WinVolume::Device("đề".to_owned()));
+        assert!(rooted.rooted);
+        assert_eq!(rooted.folded_components, vec!["sub", "app.db"]);
+
+        let dev_mixed = parse_win_path(r"\\.\a日\Sub\File.db");
+        assert_eq!(dev_mixed.volume, WinVolume::Device("a日".to_owned()));
+        assert!(dev_mixed.rooted);
+        assert_eq!(dev_mixed.folded_components, vec!["sub", "file.db"]);
+
+        let bare_device = parse_win_path(r"\\?\éé");
+        assert_eq!(bare_device.volume, WinVolume::Device("éé".to_owned()));
+        assert!(!bare_device.rooted);
+        assert!(bare_device.folded_components.is_empty());
+
+        assert!(win_path_starts_with_str(
+            r"\\?\ĐỀ\sub\app.db",
+            r"\\?\đề\sub"
+        ));
+        assert!(!win_path_starts_with_str(
+            r"\\?\đề\sub\app.db",
+            r"\\?\UNC\server\share"
+        ));
     }
 }

@@ -20,7 +20,6 @@ use axum::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
     fs::{self, File},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -101,7 +100,7 @@ impl Target {
         let full = system::resolve(self.written.trim()).map_err(|e| e)?;
         let file = File::open(&full).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?;
         let meta = file.metadata().map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?;
-        if !meta.is_file() || self.guard.refuses(&meta).unwrap_or(true) {
+        if !meta.is_file() || self.guard.refuses_file(&file).unwrap_or(true) {
             return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into()));
         }
         Ok(file)
@@ -172,18 +171,44 @@ fn open_error(e: &std::io::Error) -> String {
 
 /// `sqlitePathRefusal`: why `file` may not be opened as a database, or `None` when it may.
 pub(super) fn refusal(home: &Path, guard: &Protected, file: &str) -> Option<String> {
+    let user_home = std::env::var_os("HOME")
+        .or_else(|| cfg!(windows).then(|| std::env::var_os("USERPROFILE")).flatten())
+        .map(PathBuf::from);
+    refusal_with_user_home(home, user_home.as_deref(), guard, file)
+}
+
+fn refusal_with_user_home(
+    home: &Path,
+    user_home: Option<&Path>,
+    guard: &Protected,
+    file: &str,
+) -> Option<String> {
     let full = system::resolve(file.trim()).ok()?;
     let real = real_path(&full);
     let shown = if real == full { full.display().to_string() } else { format!("{} (really {})", full.display(), real.display()) };
-    let user_home = std::env::var_os("HOME").map(PathBuf::from);
-    let backups = user_home.as_ref().map(|h| h.join(".ppm-rs-backups"));
-    let cloudflared = user_home.as_ref().map(|h| h.join(".cloudflared"));
+    let home_real = real_path(home);
+    let backups = user_home.map(|h| h.join(".ppm-rs-backups"));
+    let backups_real = backups.as_deref().map(real_path);
+    let cloudflared = user_home.map(|h| h.join(".cloudflared"));
+    let cloudflared_real = cloudflared.as_deref().map(real_path);
+    let under = |p: &Path, raw: &Path, canon: &Path| {
+        crate::storage::platform_win::path_starts_with(p, raw)
+            || crate::storage::platform_win::path_starts_with(p, canon)
+    };
     let place = |p: &Path| -> Option<&'static str> {
-        if p.starts_with(home) {
+        if under(p, home, &home_real) {
             Some(PLACE_PPM)
-        } else if backups.as_ref().is_some_and(|b| p.starts_with(b)) {
+        } else if backups
+            .as_deref()
+            .zip(backups_real.as_deref())
+            .is_some_and(|(raw, canon)| under(p, raw, canon))
+        {
             Some(PLACE_BACKUPS)
-        } else if cloudflared.as_ref().is_some_and(|c| p.starts_with(c)) {
+        } else if cloudflared
+            .as_deref()
+            .zip(cloudflared_real.as_deref())
+            .is_some_and(|(raw, canon)| under(p, raw, canon))
+        {
             Some(PLACE_CLOUDFLARED)
         } else {
             None
@@ -199,7 +224,7 @@ pub(super) fn refusal(home: &Path, guard: &Protected, file: &str) -> Option<Stri
         ));
     }
     // The identity check of the filesystem door covers what the lists above cannot name (a copy of a rotated credential).
-    if fs::metadata(&real).is_ok_and(|m| m.is_file() && guard.refuses(&m).unwrap_or(true)) {
+    if fs::metadata(&real).is_ok_and(|m| m.is_file()) && guard.refuses_path(&real).unwrap_or(true) {
         return Some(format!("{shown} is in a protected location: {PLACE_PPM}. PPM does not open it as a database."));
     }
     None
@@ -230,7 +255,9 @@ fn files_under(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 
 /// `protectedFileLinkedAs`: the protected file `real` is another name for. Only a file with several links can be one.
 fn linked_as(home: &Path, backups: Option<&Path>, cloudflared: Option<&Path>, real: &Path) -> Option<(PathBuf, &'static str)> {
-    let meta = fs::metadata(real).ok().filter(|m| m.is_file() && m.nlink() > 1 && m.ino() != 0)?;
+    let st = crate::storage::platform_win::file_stat_follow(real)
+        .ok()
+        .filter(|s| s.is_file && s.nlink > 1 && s.ino != 0)?;
     let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
     let mut add = |dir: &Path, depth: u32, place: &'static str| {
         let mut found = Vec::new();
@@ -244,9 +271,10 @@ fn linked_as(home: &Path, backups: Option<&Path>, cloudflared: Option<&Path>, re
     if let Some(c) = cloudflared {
         add(c, 0, PLACE_CLOUDFLARED);
     }
-    candidates
-        .into_iter()
-        .find(|(p, _)| fs::metadata(p).is_ok_and(|o| o.dev() == meta.dev() && o.ino() == meta.ino()))
+    candidates.into_iter().find(|(p, _)| {
+        crate::storage::platform_win::file_stat_follow(p)
+            .is_ok_and(|o| o.dev == st.dev && o.ino == st.ino)
+    })
 }
 
 /// The target of `id` for a request, or `None` when `id` is not a SQLite connection at all (the server connections' routes
@@ -337,7 +365,7 @@ fn file_of(store: &Connection, s: &Server, q: &Params) -> Result<(String, File, 
         Some(project) => {
             let root = PathBuf::from(api::project_path(store, project)?);
             let full = system::resolve(&root.join(name).to_string_lossy())?;
-            if !full.starts_with(&root) {
+            if !crate::storage::platform_win::path_starts_with(&full, &root) {
                 return Err(Failure(StatusCode::FORBIDDEN, "Access denied: path outside project".into()));
             }
             (full, Some(root))
@@ -404,4 +432,97 @@ pub(super) async fn with_file<T: Send + 'static>(
 
 pub(super) fn refuse(status: StatusCode, message: &str) -> Response {
     super::server_routes::refuse(status, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_blocks_unregistered_db_under_protected_roots_and_allows_similar_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let user_home = root.join("home");
+        let ppm_home = user_home.join(".ppm");
+        let backups = user_home.join(".ppm-rs-backups");
+        let cloudflared = user_home.join(".cloudflared");
+        let ppm_sibling = user_home.join(".ppm-sibling");
+        let backups_sibling = user_home.join(".ppm-rs-backups-sibling");
+        let cloudflared_sibling = user_home.join(".cloudflared-sibling");
+        for d in [
+            &ppm_home,
+            &backups,
+            &cloudflared,
+            &ppm_sibling,
+            &backups_sibling,
+            &cloudflared_sibling,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        // Single-link, unregistered SQLite files: neither Protected nor linked_as covers them;
+        // only protected-root prefix refusal does.
+        let inside_ppm = ppm_home.join("unregistered-custom.db");
+        let inside_backups = backups.join("unregistered-snap.db");
+        let inside_cf = cloudflared.join("unregistered-cf.db");
+        let allowed_ppm_sib = ppm_sibling.join("app.db");
+        let allowed_backups_sib = backups_sibling.join("app.db");
+        let allowed_cf_sib = cloudflared_sibling.join("app.db");
+        for f in [
+            &inside_ppm,
+            &inside_backups,
+            &inside_cf,
+            &allowed_ppm_sib,
+            &allowed_backups_sib,
+            &allowed_cf_sib,
+        ] {
+            let conn = Connection::open(f).unwrap();
+            conn.execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(1);")
+                .unwrap();
+        }
+        let guard = Protected::new(&ppm_home, &user_home).unwrap();
+
+        let r_ppm = refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &inside_ppm.to_string_lossy());
+        assert!(r_ppm.as_deref().is_some_and(|m| m.contains(PLACE_PPM)), "got {r_ppm:?}");
+        let r_bak = refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &inside_backups.to_string_lossy());
+        assert!(r_bak.as_deref().is_some_and(|m| m.contains(PLACE_BACKUPS)), "got {r_bak:?}");
+        let r_cf = refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &inside_cf.to_string_lossy());
+        assert!(r_cf.as_deref().is_some_and(|m| m.contains(PLACE_CLOUDFLARED)), "got {r_cf:?}");
+
+        // Similarly named siblings must stay allowed.
+        assert_eq!(
+            refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &allowed_ppm_sib.to_string_lossy()),
+            None
+        );
+        assert_eq!(
+            refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &allowed_backups_sib.to_string_lossy()),
+            None
+        );
+        assert_eq!(
+            refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &allowed_cf_sib.to_string_lossy()),
+            None
+        );
+
+        #[cfg(windows)]
+        {
+            // Case variant + canonical \\?\ verbatim prefix must still refuse inside protected root
+            // and allow the sibling.
+            let upper_inside = inside_ppm.to_string_lossy().to_uppercase();
+            assert!(
+                refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &upper_inside)
+                    .as_deref()
+                    .is_some_and(|m| m.contains(PLACE_PPM))
+            );
+            let verbatim_inside = fs::canonicalize(&inside_ppm).unwrap();
+            assert!(
+                refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &verbatim_inside.to_string_lossy())
+                    .as_deref()
+                    .is_some_and(|m| m.contains(PLACE_PPM))
+            );
+            let verbatim_sib = fs::canonicalize(&allowed_ppm_sib).unwrap();
+            assert_eq!(
+                refusal_with_user_home(&ppm_home, Some(&user_home), &guard, &verbatim_sib.to_string_lossy()),
+                None
+            );
+        }
+    }
 }

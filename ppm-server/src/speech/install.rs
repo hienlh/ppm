@@ -784,6 +784,7 @@ mod tests {
         let _ = srv.await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_start_whisper_install_claims_atomically_and_blocks_uninstall() {
         let dir = tempfile::tempdir().unwrap();
