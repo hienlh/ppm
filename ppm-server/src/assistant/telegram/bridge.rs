@@ -12,11 +12,13 @@ use super::{
     buttons::Codes,
     card_followups::{live_chat_link, CardFollowups, Deps as FollowupDeps},
     card_relay::{live_detail, LiveActions, LiveDeps, LiveStore, Relay, SystemClock},
+    card_reminders::{card_reminder_settings, CardReminderSettings, CardReminders, CardRemindersDeps},
     card_replies::CardReplies,
     cards_desk::{card_desk_enabled, CardsDesk, CardsDeskDeps, ConfigDeskStore, DeskStore, MemoryDeskStore, DESK_TIMING},
     client::Client,
     commands::bot_commands,
     connect,
+    db_notices::{DbNotices, DbNoticesDeps, DescribedChat},
     inbound::{Deps, Inbound, TasksBridge},
     mirror::Mirror,
     poller::Poller,
@@ -62,7 +64,9 @@ struct Running {
     backend: Arc<dyn Backend>,
     approvals: ApprovalCards,
     desk: Arc<CardsDesk>,
+    reminders: Arc<CardReminders>,
     watch_relay: Option<(Arc<WatchRelay>, tokio::task::JoinHandle<()>)>,
+    db_notices: Option<(Arc<DbNotices>, tokio::task::JoinHandle<()>)>,
     state: state::Store,
     codes: Arc<Codes<super::inbound::Action>>,
     client: Arc<Client>,
@@ -135,6 +139,70 @@ fn recover_interrupted(queue: &SendQueue, store: &state::Store) {
             );
         }
     }
+}
+
+/// Describes a session for DB/Vault notices (`realDescribe` in `assistant-telegram-db-notices.ts`).
+fn describe_chat(s: &Server, session_id: &str) -> DescribedChat {
+    let place = s.chats.card_place(session_id);
+    let mut project = place.as_ref().map(|p| p.project_name.clone()).unwrap_or_default();
+    let mut provider_id = place.as_ref().map(|p| p.provider_id.clone());
+    let mut title = String::new();
+    if let Ok(db) = crate::storage::open_known(&s.home, Some(s.db_id)) {
+        if let Ok(Some(t)) = binding::session_title(&db, session_id) {
+            if !t.is_empty() {
+                title = t;
+            }
+        }
+        if let Ok(Some((p, t))) = db
+            .query_row(
+                "SELECT coalesce(project,''), title FROM chat_sessions WHERE id=?1",
+                [session_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+        {
+            if project.is_empty() {
+                project = p;
+            }
+            if title.is_empty() {
+                title = t;
+            }
+        }
+        if title.is_empty() {
+            if let Ok(Some(t)) = db
+                .query_row("SELECT title FROM assistant_sessions WHERE id=?1", [session_id], |r| r.get::<_, String>(0))
+                .optional()
+            {
+                title = t;
+            }
+        }
+        if provider_id.is_none() {
+            let from_other: Option<String> = db
+                .query_row("SELECT provider FROM other_chat_providers WHERE id=?1", [session_id], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten();
+            let from_asst: Option<String> = if from_other.is_none() {
+                db.query_row("SELECT provider FROM assistant_sessions WHERE id=?1", [session_id], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let is_codex = from_other.is_none()
+                && from_asst.is_none()
+                && db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
+                        [session_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false);
+            provider_id = from_other.or(from_asst).or_else(|| is_codex.then(|| "codex".into()));
+        }
+    }
+    DescribedChat { project, provider_id, title }
 }
 
 /// Start with these parts; tests pass their own backend and client.
@@ -222,6 +290,41 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         timing: DESK_TIMING,
         scrubber: s.map(|s| s.vault.scrubber.clone()),
     });
+    let quiet_end_fn: Arc<dyn Fn() -> Option<i64> + Send + Sync> = match s {
+        Some(s) => {
+            let quiet_s = s.clone();
+            Arc::new(move || {
+                let db = crate::storage::open_known(&quiet_s.home, Some(quiet_s.db_id)).ok()?;
+                let settings = notifications::read(&db, "assistant").unwrap_or(Value::Null);
+                window_end(
+                    jiff::Timestamp::now().as_millisecond(),
+                    &Quiet::from_settings(&settings),
+                    settings["timezone"].as_str(),
+                )
+            })
+        }
+        None => Arc::new(|| None),
+    };
+    let reminder_settings_fn: Arc<dyn Fn() -> CardReminderSettings + Send + Sync> = match s {
+        Some(s) => {
+            let rs = s.clone();
+            Arc::new(move || {
+                crate::storage::open_known(&rs.home, Some(rs.db_id))
+                    .map(|db| card_reminder_settings(&db))
+                    .unwrap_or_default()
+            })
+        }
+        None => Arc::new(CardReminderSettings::default),
+    };
+    let desk_for_rem = desk.clone();
+    let reminders = CardReminders::new(CardRemindersDeps {
+        queue: queue.clone(),
+        clock: Arc::new(SystemClock),
+        quiet_end: quiet_end_fn.clone(),
+        delay_ms: None,
+        settings: reminder_settings_fn,
+        desk_message: Some(Arc::new(move |chat| desk_for_rem.message_of(chat))),
+    });
     let approvals = ApprovalCards::for_backend_with(
         queue.clone(),
         codes.clone(),
@@ -230,6 +333,7 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         Arc::new(|| jiff::Timestamp::now().as_millisecond()),
         in_ppm_flag.clone(),
         Some(desk.clone()),
+        Some(reminders.clone()),
         chat_link_fn.clone(),
     );
     let tasks_bridge = s.map(|s| {
@@ -384,6 +488,7 @@ fn start_with(parts: Parts, s: Option<&Server>) {
                     Some(if is_codex { "codex".into() } else { "claude".into() })
                 })),
                 desk: Some(desk.clone()),
+                reminders: Some(reminders.clone()),
                 is_open: Some(Arc::new(move |id| {
                     crate::storage::open_known(&open_server.home, Some(open_server.db_id))
                         .ok()
@@ -444,7 +549,7 @@ fn start_with(parts: Parts, s: Option<&Server>) {
     let watch_relay = s.map(|s| {
         let approvals_watch = approvals.clone();
         let (b_bound, b_conn, b_can) = (backend.clone(), backend.clone(), backend.clone());
-        let (prov_s, quiet_s, wait_s) = (s.clone(), s.clone(), s.clone());
+        let (prov_s, wait_s) = (s.clone(), s.clone());
         let wr = WatchRelay::new(WatchRelayDeps {
             queue: queue.clone(),
             relay_card: Arc::new(move |chat, card| approvals_watch.relayed(chat, card)),
@@ -465,15 +570,7 @@ fn start_with(parts: Parts, s: Option<&Server>) {
             }),
             silent: in_ppm_flag.clone().unwrap(),
             clock: Arc::new(SystemClock),
-            quiet_end: Arc::new(move || {
-                let db = crate::storage::open_known(&quiet_s.home, Some(quiet_s.db_id)).ok()?;
-                let settings = notifications::read(&db, "assistant").unwrap_or(Value::Null);
-                window_end(
-                    jiff::Timestamp::now().as_millisecond(),
-                    &Quiet::from_settings(&settings),
-                    settings["timezone"].as_str(),
-                )
-            }),
+            quiet_end: quiet_end_fn.clone(),
             still_waiting: Arc::new(move |sid, req| {
                 wait_s
                     .chats
@@ -493,6 +590,63 @@ fn start_with(parts: Parts, s: Option<&Server>) {
             }
         });
         (wr, handle)
+    });
+    let db_notices = s.map(|s| {
+        let (b_conn, b_can) = (backend.clone(), backend.clone());
+        let (link_s, path_s, desc_s, canon_s, wait_s) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
+        let dn = DbNotices::new(DbNoticesDeps {
+            queue: queue.clone(),
+            chat_link: Arc::new(move |project, provider, sid| {
+                let s = link_s.clone();
+                let path = crate::notifications::format::notification_path(project, sid, provider, None);
+                Box::pin(async move {
+                    let base = notifications::public_base_url(&s)
+                        .await
+                        .unwrap_or_else(|| format!("http://localhost:{}", notifications::port()));
+                    Some(format!("{}{path}", base.trim_end_matches('/')))
+                })
+            }),
+            path_link: Arc::new(move |path| {
+                let s = path_s.clone();
+                let path = path.to_owned();
+                Box::pin(async move {
+                    let base = notifications::public_base_url(&s)
+                        .await
+                        .unwrap_or_else(|| format!("http://localhost:{}", notifications::port()));
+                    Some(format!("{}{path}", base.trim_end_matches('/')))
+                })
+            }),
+            connected_chats: Arc::new(move || b_conn.reachable_chat_ids()),
+            can_send: Arc::new(move |chat| b_can.can_send(chat)),
+            describe: Arc::new(move |sid| describe_chat(&desc_s, sid)),
+            canonical: Arc::new(move |sid| canon_s.chats.canonical_of(sid)),
+            clock: Arc::new(SystemClock),
+            quiet_end: quiet_end_fn.clone(),
+            still_waiting: Arc::new(move |_sid, req| wait_s.db_approvals.has(req)),
+            silent: in_ppm_flag.clone().unwrap(),
+            reminders: Some(reminders.clone()),
+            desk: Some(desk.clone()),
+        });
+        let dn_task = dn.clone();
+        let mut db_rx = s.db_approvals.subscribe_attention();
+        let mut vault_rx = s.vault.broker.subscribe_card_shown();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    ev = db_rx.recv() => match ev {
+                        Ok(ev) => dn_task.handle_db(ev),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    },
+                    ev = vault_rx.recv() => match ev {
+                        Ok(ev) => dn_task.handle_vault(ev),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    },
+                }
+            }
+        });
+        (dn, handle)
     });
     {
         let desk_start = desk.clone();
@@ -563,7 +717,9 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         backend,
         approvals,
         desk,
+        reminders,
         watch_relay,
+        db_notices,
         state: store,
         codes,
         client,
@@ -585,7 +741,12 @@ pub async fn stop() {
         handle.abort();
         wr.stop();
     }
+    if let Some((dn, handle)) = &run.db_notices {
+        handle.abort();
+        dn.stop();
+    }
     card_followup::detach_sink(run.followups.as_ref());
+    run.reminders.clear();
     run.desk.stop();
     task_words_followup::detach_sink(run.task_followups.as_ref());
     run.inbound.stop();

@@ -15,7 +15,15 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
+
+/// Emitted when a vault card (`read-secure`, `read-sealed`, `propose`) is shown in a chat
+/// (`onVaultCardShown` in `vault-unlock-broker.ts`).
+#[derive(Clone, Debug)]
+pub struct VaultCardShown {
+    pub session_id: String,
+    pub input: Value,
+}
 
 pub const VAULT_CARD_APPROVAL: &str = "ppm:vault";
 pub const VAULT_CARD_WAIT_MS: u64 = 10 * 60_000;
@@ -171,13 +179,26 @@ impl Drop for CardCleanup<'_> {
     }
 }
 
-#[derive(Default)]
 pub struct VaultUnlockBroker {
     pending: Mutex<HashMap<String, PendingCard>>,
     shown_at: Mutex<HashMap<String, Vec<(LockedTier, i64)>>>,
+    card_shown: broadcast::Sender<VaultCardShown>,
+}
+
+impl Default for VaultUnlockBroker {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::default(),
+            shown_at: Mutex::default(),
+            card_shown: broadcast::channel(64).0,
+        }
+    }
 }
 
 impl VaultUnlockBroker {
+    pub fn subscribe_card_shown(&self) -> broadcast::Receiver<VaultCardShown> {
+        self.card_shown.subscribe()
+    }
     pub fn has(&self, request_id: &str) -> bool {
         self.pending.lock().unwrap().contains_key(request_id)
     }
@@ -296,7 +317,7 @@ impl VaultUnlockBroker {
             "type": "approval_request",
             "requestId": request_id,
             "tool": VAULT_CARD_APPROVAL,
-            "input": input,
+            "input": input.clone(),
         });
         if !s.chats.offer_card(project, session_id, event) {
             return CardOutcome::Refused(
@@ -305,6 +326,10 @@ impl VaultUnlockBroker {
             );
         }
         guard.announced = true;
+        let _ = self.card_shown.send(VaultCardShown {
+            session_id: session_id.to_owned(),
+            input,
+        });
         if let Some(t) = rate_tier {
             self.record_shown(session_id, t);
         }

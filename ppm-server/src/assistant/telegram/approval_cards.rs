@@ -19,6 +19,7 @@ use super::{
     approval_format::*,
     buttons::Codes,
     card_format::{js_space, prefix, visible_length},
+    card_reminders::{CardReminders, ReminderRequest},
     cards_desk::{CardsDesk, DeskEntry},
     deciding_input::deciding_input,
     followup_format::{place_link, OPEN_IN_PPM},
@@ -67,6 +68,8 @@ pub struct Deps {
     pub silent: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// The pinned card desk, where every card shown here is listed while it waits.
     pub desk: Option<Arc<CardsDesk>>,
+    /// One reminder with a sound when a card sent silently while at PPM is left unanswered.
+    pub reminders: Option<Arc<CardReminders>>,
     /// Link that opens the card's chat in PPM (`(project, provider, session_id)`).
     pub chat_link: Option<Arc<dyn Fn(&str, Option<&str>, &str) -> Option<String> + Send + Sync>>,
 }
@@ -235,9 +238,10 @@ impl ApprovalCards {
     /// The cards of one running bridge: the chat engine from the installed ports, the name, zone and quiet hours from `backend`.
     #[cfg(test)]
     pub fn for_backend(queue: SendQueue, codes: Arc<Codes<Action>>, state: Store, backend: Arc<dyn super::backend::Backend>, now: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
-        Self::for_backend_with(queue, codes, state, backend, now, None, None, None)
+        Self::for_backend_with(queue, codes, state, backend, now, None, None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn for_backend_with(
         queue: SendQueue,
         codes: Arc<Codes<Action>>,
@@ -246,6 +250,7 @@ impl ApprovalCards {
         now: Arc<dyn Fn() -> i64 + Send + Sync>,
         silent: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         desk: Option<Arc<CardsDesk>>,
+        reminders: Option<Arc<CardReminders>>,
         chat_link: Option<Arc<dyn Fn(&str, Option<&str>, &str) -> Option<String> + Send + Sync>>,
     ) -> Self {
         let (name, zone, quiet) = (backend.clone(), backend.clone(), backend);
@@ -260,6 +265,7 @@ impl ApprovalCards {
             in_quiet: Arc::new(move || quiet.in_quiet_hours()),
             silent,
             desk,
+            reminders,
             chat_link,
         })
     }
@@ -413,9 +419,11 @@ impl ApprovalCards {
             shown.html += &format!("\n\n{}", expiry_line(at, (inner.deps.now)(), (inner.deps.zone)().as_deref()));
         }
         let mut fallback_html = None;
+        let mut link_url: Option<String> = None;
         if let Some(ref link_fn) = inner.deps.chat_link {
             let link_project = how.project.as_deref().unwrap_or(crate::assistant::sessions::PROJECT);
             if let Some(url) = link_fn(link_project, how.provider.as_deref(), session_id).filter(|u| !u.is_empty()) {
+                link_url = Some(url.clone());
                 let placed = place_link(&url, OPEN_IN_PPM);
                 if let Some(inline) = placed.inline {
                     let suffix = format!("\n\n{inline}");
@@ -436,6 +444,7 @@ impl ApprovalCards {
             vec![]
         };
         let d_project = how.project.clone();
+        let rem_headline = shown.headline.clone();
         let (first_html, first_rows) = shown.view();
         let card: Card = Arc::new(Mutex::new(shown));
         inner.cards.lock().unwrap().insert(key.clone(), card.clone());
@@ -448,12 +457,30 @@ impl ApprovalCards {
         }
         let (me, c, chat_s, on_sent, req_s, group_sent, key_sent) =
             (self.clone(), card.clone(), chat.to_owned(), how.on_sent.clone(), request_id.clone(), group.clone(), key.clone());
-        opts.on_sent = Some(Arc::new(move |message_id, _silent| {
+        opts.on_sent = Some(Arc::new(move |message_id, was_silent| {
             let (done, moved, is_q) = {
                 let mut s = c.lock().unwrap();
                 s.message_id = Some(message_id);
                 (s.done, s.wizard.is_some() && (s.wizard.as_ref().is_some_and(|w| w.step > 0) || !s.selection.is_empty()), s.is_question)
             };
+            // Every card here waits on a decision: sent silently, it gets one reminder if nobody answers.
+            if was_silent {
+                if let Some(ref rem) = me.0.deps.reminders {
+                    let (me_r, c_r, k_r) = (me.clone(), c.clone(), key_sent.clone());
+                    rem.schedule(ReminderRequest {
+                        chat_id: chat_s.clone(),
+                        message_id,
+                        still_waiting: Arc::new(move || {
+                            !c_r.lock().unwrap().done
+                                && me_r.0.cards.lock().unwrap().get(&k_r).is_some_and(|x| Arc::ptr_eq(x, &c_r))
+                        }),
+                        label: "approval card".into(),
+                        project: None,
+                        title: Some(rem_headline.clone()),
+                        url: link_url.clone(),
+                    });
+                }
+            }
             if let Some(f) = &on_sent {
                 f(message_id);
             }
@@ -1011,6 +1038,7 @@ mod tests {
             }),
             silent: None,
             desk: None,
+            reminders: None,
             chat_link: None,
         });
         Rig { fake, queue, cards, codes, control, now, quiet, engine }
