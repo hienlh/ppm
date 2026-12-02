@@ -361,8 +361,8 @@ pub fn kill_process_tree(root_pid: u32) {
         i += 1;
     }
     for pid in pids {
-        if let Some(raw) = rustix::process::Pid::from_raw(pid as i32) {
-            let _ = rustix::process::kill_process(raw, rustix::process::Signal::KILL);
+        if let Some(raw) = crate::platform::ProcessId::from_u32(pid) {
+            let _ = crate::platform::kill_pid(raw);
         }
     }
 }

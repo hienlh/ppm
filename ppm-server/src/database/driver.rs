@@ -337,13 +337,26 @@ async fn connect_pg(t: &Target, address: &str, readonly: bool) -> Result<(tokio_
         c.host(if p.host.is_empty() { "localhost" } else { &p.host });
         c.port(p.port.unwrap_or(5432));
     } else {
-        c.host_path(&p.socket);
-        c.port(p.port.unwrap_or(5432));
+        #[cfg(unix)]
+        {
+            c.host_path(&p.socket);
+            c.port(p.port.unwrap_or(5432));
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(DriverError::plain(
+                "PostgreSQL Unix domain socket paths are not supported on Windows",
+            ));
+        }
     }
     if !p.user.is_empty() {
         c.user(&p.user);
     } else {
-        c.user(&std::env::var("USER").unwrap_or_else(|_| "postgres".into()));
+        c.user(
+            &std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_else(|_| "postgres".into()),
+        );
     }
     if !p.password.is_empty() {
         c.password(&p.password);
@@ -440,18 +453,48 @@ pub(crate) async fn connect_my_session(cfg: &Cfg, readonly: bool) -> Result<mysq
 async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_async::Conn, DriverError> {
     let p = &t.parts;
     let mut b = mysql_async::OptsBuilder::default();
-    if let Some(ssh) = &t.ssh {
-        // mysql_async cannot be handed a stream: it dials a private unix socket that takes this one connection into the tunnel,
-        // and is told the socket is forwarded, so it negotiates TLS and protects the password as it would over TCP. The host
-        // stays the database's own: it is the name a certificate is checked against, never the tunnel's.
+    let tls_hostname_override: Option<String> = if let Some(ssh) = &t.ssh {
         let target = t.ssh_target();
-        let socket = ssh_tunnel::socket_bridge(ssh, &target).await.map_err(ssh_error)?;
-        b = b.ip_or_hostname(target.host).tcp_port(target.port).socket(Some(socket.to_string_lossy().into_owned())).socket_forwarded(true);
+        #[cfg(unix)]
+        {
+            // mysql_async cannot be handed a stream: it dials a private unix socket that takes this one connection into the tunnel,
+            // and is told the socket is forwarded, so it negotiates TLS and protects the password as it would over TCP. The host
+            // stays the database's own: it is the name a certificate is checked against, never the tunnel's.
+            let socket = ssh_tunnel::socket_bridge(ssh, &target).await.map_err(ssh_error)?;
+            b = b
+                .ip_or_hostname(target.host)
+                .tcp_port(target.port)
+                .socket(Some(socket.to_string_lossy().into_owned()))
+                .socket_forwarded(true);
+            None
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows has no Unix domain socket transport in mysql_async: forward this single connection over an
+            // ephemeral loopback TCP listener closed immediately on accept, and override TLS hostname verification
+            // to the remote database's own host rather than 127.0.0.1.
+            let local_port = ssh_tunnel::tcp_bridge(ssh, &target).await.map_err(ssh_error)?;
+            b = b.ip_or_hostname("127.0.0.1").tcp_port(local_port);
+            Some(target.host)
+        }
     } else if p.socket.is_empty() {
-        b = b.ip_or_hostname(if p.host.is_empty() { "localhost".to_string() } else { p.host.clone() }).tcp_port(p.port.unwrap_or(3306));
+        b = b
+            .ip_or_hostname(if p.host.is_empty() { "localhost".to_string() } else { p.host.clone() })
+            .tcp_port(p.port.unwrap_or(3306));
+        None
     } else {
-        b = b.socket(Some(p.socket.clone()));
-    }
+        #[cfg(unix)]
+        {
+            b = b.socket(Some(p.socket.clone()));
+            None
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(DriverError::plain(
+                "MySQL Unix domain socket paths are not supported on Windows",
+            ));
+        }
+    };
     if !p.user.is_empty() {
         b = b.user(Some(p.user.clone()));
     }
@@ -468,7 +511,10 @@ async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_a
     if let Some(verify) = mode {
         // The same verifier as PostgreSQL's (the vendored mysql_async takes a ready rustls config).
         let config = tls::client_config(verify, &t.files).map_err(|m| tls_config_error(&t.engine, m))?;
-        b = b.ssl_opts(Some(mysql_async::SslOpts::default().with_rustls_config(Some(Arc::new(config)))));
+        let ssl_opts = mysql_async::SslOpts::default()
+            .with_rustls_config(Some(Arc::new(config)))
+            .with_danger_tls_hostname_override(tls_hostname_override);
+        b = b.ssl_opts(Some(ssl_opts));
     }
     let mut init = vec!["SET NAMES utf8mb4".to_string()];
     if readonly {

@@ -114,11 +114,7 @@ pub(super) fn web_asset(path: &Path) -> bool {
 
 /// Read one regular file without following a link swapped in, up to `max` bytes.
 pub(super) fn read_bytes(abs: &Path, max: Option<u64>) -> Result<Vec<u8>, Refusal> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc_flags())
-        .open(abs)
+    let mut file = crate::platform::open_regular_nofollow(abs)
         .map_err(|e| io_error(&e, "open", abs))?;
     let meta = file.metadata().map_err(|e| io_error(&e, "fstat", abs))?;
     if !meta.is_file() {
@@ -130,11 +126,6 @@ pub(super) fn read_bytes(abs: &Path, max: Option<u64>) -> Result<Vec<u8>, Refusa
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut bytes).map_err(|e| io_error(&e, "read", abs))?;
     Ok(bytes)
-}
-
-/// `O_NOFOLLOW | O_NONBLOCK`: a link or FIFO swapped in after the walk is refused, not followed or waited on.
-fn libc_flags() -> i32 {
-    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32
 }
 
 /// The file as BOM-less text and its gen; not UTF-8 is a 422.

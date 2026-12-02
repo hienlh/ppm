@@ -14,7 +14,6 @@ use axum::{
     Json, Router,
 };
 use regex::Regex;
-use rustix::process::{kill_process, test_kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
@@ -319,26 +318,14 @@ fn vet(req: &Request, ai_chat: bool) -> Result<(String, Maps), (StatusCode, Json
     Ok((live.name, maps))
 }
 
-fn send(pid: i64, signal: Signal) -> Result<(), String> {
-    let target = Pid::from_raw(pid as i32).ok_or_else(|| format!("Invalid PID {pid}"))?;
-    kill_process(target, signal).map_err(|e| e.to_string())
+fn send(pid: i64, signal_name: &str) -> Result<(), String> {
+    let target =
+        crate::platform::ProcessId::from_i64(pid).ok_or_else(|| format!("Invalid PID {pid}"))?;
+    crate::platform::send_named_signal(target, signal_name).map_err(|e| e.to_string())
 }
 
 fn alive(pid: i64) -> bool {
-    Pid::from_raw(pid as i32).is_some_and(|p| test_kill_process(p).is_ok())
-}
-
-fn signal_of(name: &str) -> Signal {
-    match name {
-        "TERM" => Signal::TERM,
-        "KILL" => Signal::KILL,
-        "STOP" => Signal::STOP,
-        "CONT" => Signal::CONT,
-        "HUP" => Signal::HUP,
-        "INT" => Signal::INT,
-        "USR1" => Signal::USR1,
-        _ => Signal::USR2,
-    }
+    crate::platform::ProcessId::from_i64(pid).is_some_and(crate::platform::pid_is_alive)
 }
 
 /// Never init and never this server, whatever the caller passes.
@@ -363,18 +350,18 @@ async fn kill(headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
         let pids = tree_of(req.pid);
         let targets = killable(&pids);
         for p in targets.iter().rev() {
-            let _ = send(*p, Signal::TERM);
+            let _ = send(*p, "TERM");
         }
         let deadline = Instant::now() + GRACE;
         while Instant::now() < deadline && targets.iter().any(|p| alive(*p)) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         for p in targets.iter().rev() {
-            let _ = send(*p, Signal::KILL);
+            let _ = send(*p, "KILL");
         }
         json!({"pid": req.pid, "tree": true, "method": "signal", "killed": pids})
     } else {
-        if let Err(e) = send(req.pid, Signal::TERM) {
+        if let Err(e) = send(req.pid, "TERM") {
             return answer(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to end PID {}: {e}", req.pid));
         }
         let deadline = Instant::now() + GRACE;
@@ -382,7 +369,7 @@ async fn kill(headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if alive(req.pid) {
-            let _ = send(req.pid, Signal::KILL);
+            let _ = send(req.pid, "KILL");
         }
         json!({"pid": req.pid, "tree": false, "method": "signal", "killed": [req.pid]})
     };
@@ -402,19 +389,18 @@ async fn signal(headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
         return refused;
     }
     let name = req.signal.clone().unwrap_or_default();
-    let sig = signal_of(&name);
     let signalled: Vec<i64> = if req.tree {
         let mut sent = Vec::new();
         // Children first, so a parent cannot start a replacement during the sweep. A process that already went is simply not listed.
         for p in tree_of(req.pid).into_iter().rev() {
-            if p > 0 && send(p, sig).is_ok() {
+            if p > 0 && send(p, &name).is_ok() {
                 sent.push(p);
             }
         }
         sent.reverse();
         sent
     } else {
-        if let Err(e) = send(req.pid, sig) {
+        if let Err(e) = send(req.pid, &name) {
             return answer(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to signal PID {}: {e}", req.pid));
         }
         vec![req.pid]

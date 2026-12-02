@@ -28,6 +28,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -143,41 +144,88 @@ pub(crate) fn local_user() -> String {
             return v;
         }
     }
-    let uid = rustix::process::getuid().as_raw().to_string();
-    std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|t| t.lines().find_map(|l| {
-            let f: Vec<&str> = l.split(':').collect();
-            (f.len() > 2 && f[2] == uid).then(|| f[0].to_string())
-        }))
-        .unwrap_or_default()
+    #[cfg(windows)]
+    if let Some(v) = std::env::var("USERNAME").ok().filter(|v| !v.is_empty()) {
+        return v;
+    }
+    #[cfg(unix)]
+    {
+        let uid = crate::platform::current_uid()
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        if !uid.is_empty() {
+            return std::fs::read_to_string("/etc/passwd")
+                .ok()
+                .and_then(|t| {
+                    t.lines().find_map(|l| {
+                        let f: Vec<&str> = l.split(':').collect();
+                        (f.len() > 2 && f[2] == uid).then(|| f[0].to_string())
+                    })
+                })
+                .unwrap_or_default();
+        }
+    }
+    String::new()
 }
 
 /// Relative to the user's runtime directory: systemd's own agent unit, GNOME (gcr, then keyring), gpg-agent.
+#[cfg(unix)]
 const RUNTIME_SOCKETS: [&str; 4] = ["ssh-agent.socket", "gcr/ssh", "keyring/ssh", "gnupg/S.gpg-agent.ssh"];
 
+#[cfg(unix)]
 fn is_socket(p: &std::path::Path) -> bool {
     use std::os::unix::fs::FileTypeExt;
     std::fs::metadata(p).is_ok_and(|m| m.file_type().is_socket())
 }
 
-/// The agent socket to authenticate with, or None when the host has none. `SSH_AUTH_SOCK` is not enough: a PPM started
-/// by its service unit gets none even while the desktop beside it has an agent.
+/// The agent socket (Unix) or named pipe (Windows) to authenticate with, or None when the host has none.
+/// `SSH_AUTH_SOCK` is not enough on Linux: a PPM started by its service unit gets none even while the desktop
+/// beside it has an agent.
 pub(crate) fn find_agent() -> Option<PathBuf> {
-    if let Some(given) = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
-        if is_socket(&given) {
-            return Some(given);
+    #[cfg(unix)]
+    {
+        if let Some(given) = std::env::var_os("SSH_AUTH_SOCK")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if is_socket(&given) {
+                return Some(given);
+            }
         }
+        let mut dirs: Vec<PathBuf> = vec![];
+        if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
+            dirs.push(d.into());
+        }
+        if let Some(uid) = crate::platform::current_uid() {
+            let own = PathBuf::from(format!("/run/user/{uid}"));
+            if !dirs.contains(&own) {
+                dirs.push(own);
+            }
+        }
+        dirs.iter()
+            .flat_map(|d| RUNTIME_SOCKETS.iter().map(move |n| d.join(n)))
+            .find(|p| is_socket(p))
     }
-    let mut dirs: Vec<PathBuf> = vec![];
-    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
-        dirs.push(d.into());
+    #[cfg(windows)]
+    {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let pipe_exists = |p: &std::path::Path| -> bool {
+            match std::fs::metadata(p) {
+                Ok(_) => true,
+                Err(e) => e.raw_os_error() == Some(ERROR_PIPE_BUSY),
+            }
+        };
+        if let Some(given) = std::env::var_os("SSH_AUTH_SOCK")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if pipe_exists(&given) {
+                return Some(given);
+            }
+        }
+        let default_pipe = PathBuf::from(r"\\.\pipe\openssh-ssh-agent");
+        pipe_exists(&default_pipe).then_some(default_pipe)
     }
-    let own = PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()));
-    if !dirs.contains(&own) {
-        dirs.push(own);
-    }
-    dirs.iter().flat_map(|d| RUNTIME_SOCKETS.iter().map(move |n| d.join(n))).find(|p| is_socket(p))
 }
 
 // ---- known hosts --------------------------------------------------------------------------------------------------
@@ -226,7 +274,6 @@ fn fingerprint_of_blob(blob: &str) -> String {
 pub(crate) fn check_host_key(file: &std::path::Path, host: &str, port: u16, key: &PublicKey) -> io::Result<HostKeyCheck> {
     use base64::Engine;
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let name = known_host_name(host, port);
     let fingerprint = fingerprint_of(key);
     let blob = base64::engine::general_purpose::STANDARD.encode(key.to_bytes().map_err(|e| io::Error::other(e.to_string()))?);
@@ -254,9 +301,9 @@ pub(crate) fn check_host_key(file: &std::path::Path, host: &str, port: u16, key:
         });
     }
     if let Some(dir) = file.parent() {
-        std::fs::DirBuilder::new().mode(0o700).recursive(true).create(dir)?;
+        crate::platform::create_dir_all_private_0700(dir)?;
     }
-    let mut out = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(file)?;
+    let mut out = crate::platform::open_append_create_private_0600(file)?;
     writeln!(out, "{name} {} {blob}", key.algorithm().as_str())?;
     Ok(HostKeyCheck::Added(fingerprint))
 }
@@ -468,7 +515,14 @@ async fn login(handle: &mut Handle<HopHandler>, hop: &Hop, s: &Settings) -> Resu
                 ));
             };
             let agent_failed = |e: keys::Error| SshError::hinted(Kind::Agent, format!("The SSH agent failed: {e}"), "Check that the agent is running and holds a key (ssh-add -l).");
-            let mut agent = keys::agent::client::AgentClient::connect_uds(&socket).await.map_err(agent_failed)?;
+            #[cfg(unix)]
+            let mut agent = keys::agent::client::AgentClient::connect_uds(&socket)
+                .await
+                .map_err(agent_failed)?;
+            #[cfg(windows)]
+            let mut agent = keys::agent::client::AgentClient::connect_named_pipe(&socket)
+                .await
+                .map_err(agent_failed)?;
             let identities = agent.request_identities().await.map_err(agent_failed)?;
             let hash = handle.best_supported_rsa_hash().await.map_err(broken)?.flatten();
             for identity in identities {
@@ -843,6 +897,7 @@ pub(crate) fn open_count() -> usize {
 /// the database is plain TCP. Only the owner of this process can reach the socket (a 0700 directory, a 0600 socket) and the
 /// peer's uid is checked again on accept: a connection from anyone else is dropped and the wait goes on. The first accepted
 /// connection is the only one: the directory is removed at once and the listener closed (or after 30 s without a peer).
+#[cfg(unix)]
 pub(crate) async fn socket_bridge(settings: &Settings, target: &Target) -> Result<PathBuf, SshError> {
     // The login first, so its failure is reported as the tunnel's, not as a driver that found nothing at the socket.
     let stream = open(settings, target).await?;
@@ -870,6 +925,44 @@ pub(crate) async fn socket_bridge(settings: &Settings, target: &Target) -> Resul
         }
     });
     Ok(path)
+}
+
+/// One-shot loopback TCP bridge for non-Unix hosts (Windows), where `mysql_async` cannot dial a
+/// Unix domain socket. Binds `127.0.0.1:0`, accepts at most ONE connection within `accept_timeout`,
+/// drops the listener immediately on accept (or timeout) so no second local process can connect,
+/// and copies bidirectionally into the SSH tunnel stream.
+#[cfg(any(not(unix), test))]
+async fn spawn_one_shot_tcp_bridge<S>(mut stream: S, accept_timeout: Duration) -> io::Result<u16>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        let accepted = tokio::time::timeout(accept_timeout, listener.accept()).await;
+        // Close the listener immediately so no second connection can ride the tunnel.
+        drop(listener);
+        if let Ok(Ok((mut local, _))) = accepted {
+            let _ = local.set_nodelay(true);
+            let _ = tokio::io::copy_bidirectional(&mut local, &mut stream).await;
+        }
+    });
+    Ok(port)
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn tcp_bridge(settings: &Settings, target: &Target) -> Result<u16, SshError> {
+    // Authenticate the SSH hop first so SSH errors report as tunnel errors, not driver errors.
+    let stream = open(settings, target).await?;
+    let made = |e: io::Error| {
+        SshError::new(
+            Kind::Network,
+            format!("Cannot make the tunnel's loopback bridge: {e}"),
+        )
+    };
+    spawn_one_shot_tcp_bridge(stream, Duration::from_secs(30))
+        .await
+        .map_err(made)
 }
 
 /// Tests only: how long an unused session stays open.
@@ -908,5 +1001,43 @@ mod tests {
     fn port_22_is_written_bare() {
         assert_eq!(known_host_name("Host.Example", 22), "host.example");
         assert_eq!(known_host_name("host", 2200), "[host]:2200");
+    }
+
+    #[tokio::test]
+    async fn tcp_bridge_forwards_one_connection_and_refuses_second() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (bridge_stream, mut remote) = tokio::io::duplex(1024);
+        let port = spawn_one_shot_tcp_bridge(bridge_stream, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let mut client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        client.write_all(b"hello-tunnel").await.unwrap();
+        let mut received = [0u8; 12];
+        remote.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"hello-tunnel");
+
+        // While the first connection is still open, the listener must already be closed.
+        let second = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await;
+        assert!(second.is_err(), "second connection must be refused after first accept");
+
+        remote.write_all(b"reply-ok").await.unwrap();
+        let mut reply = [0u8; 8];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply-ok");
+    }
+
+    #[tokio::test]
+    async fn tcp_bridge_closes_listener_after_accept_timeout() {
+        let (bridge_stream, _remote) = tokio::io::duplex(64);
+        let port = spawn_one_shot_tcp_bridge(bridge_stream, Duration::from_millis(50))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let late = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await;
+        assert!(late.is_err(), "listener must close when no client connects before timeout");
     }
 }
