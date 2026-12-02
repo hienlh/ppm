@@ -30,6 +30,7 @@ use super::{
     task_created::TelegramTaskCreated,
     task_followups::{TaskFollowupDeps, TelegramTaskFollowups},
     task_message::TelegramTaskMessages,
+    team::TelegramTeam,
     watch_relay::{WatchRelay, WatchRelayDeps},
 };
 use crate::{
@@ -376,10 +377,12 @@ impl Bridge {
         created.attach();
         Arc::new(TasksBridge { server: s.clone(), tasks, created, messages })
     });
+    let team = s.map(|s| TelegramTeam::live(s.clone(), queue.clone(), codes.clone()));
     let inbound = Inbound::new(Deps {
         approvals: approvals.clone(),
         desk: Some(desk.clone()),
         tasks: tasks_bridge.clone(),
+        team,
         client: client.clone(),
         token: token.clone(),
         queue: queue.clone(),
@@ -919,6 +922,16 @@ fn saver(s: Server) -> Arc<dyn Fn(Value) + Send + Sync> {
     Arc::new(move |v| {
         let _ = tx.send(v);
     })
+}
+
+/// The agent org chart's switch moved: the bot's menu gains or loses `/team` now.
+pub fn refresh_commands() {
+    let target = BRIDGE.run.lock().unwrap().as_ref().map(|r| (r.client.clone(), r.backend.clone()));
+    if let Some((client, backend)) = target {
+        tokio::spawn(async move {
+            let _ = client.set_my_commands(&bot_commands(backend.org_enabled())).await;
+        });
+    }
 }
 
 /// The pinned card desk's switch moved (Settings, or the feature's question): applied now.

@@ -105,6 +105,8 @@ pub struct Ctx<'a> {
     pub cards: Option<&'a (dyn Fn() -> Option<String> + Sync)>,
     /// Shows `/tasks` (the task deck) in this chat when available.
     pub tasks: Option<&'a (dyn Fn(&str) + Sync)>,
+    /// Shows `/team` (the agent org chart deck) in this chat when available.
+    pub team: Option<&'a (dyn Fn(&str) + Sync)>,
 }
 
 /// What "quiet while at PPM" is, said the same way by `/quiet` and its button.
@@ -135,8 +137,10 @@ pub async fn run_command(cmd: &Parsed, ctx: &Ctx<'_>, backend: &dyn Backend) {
             Some(show) => show(&cmd.args),
             None => reply("Tasks are not available here.".into()),
         },
-        // Gap: the team deck is not in Rust yet; this is the bridge's own fallback.
-        "team" => reply("The team view is not available here.".into()),
+        "team" => match ctx.team {
+            Some(show) => show(&cmd.args),
+            None => reply("The team view is not available here.".into()),
+        },
         "cards" => match ctx.cards {
             Some(cards) => {
                 if let Some(said) = cards() {
