@@ -187,6 +187,23 @@ impl Chats {
         }
         None
     }
+    /// Where a live chat's cards belong (`cardPlace`): its project's name and folder, its provider, and the card in
+    /// front of it now.
+    pub(crate) fn card_place(&self,id:&str)->Option<CardPlace>{
+        let handles=self.0.lock().unwrap();
+        for handle in handles.values(){
+            let state=handle.state.lock().unwrap();
+            let preview=handle.preview.lock().unwrap();
+            if state["sessionId"]!=id && preview.canonical.as_deref()!=Some(id){continue}
+            return Some(CardPlace{
+                project_name:handle.project.clone(),project_path:handle.project_path.to_string_lossy().into_owned(),
+                provider_id:handle.provider.as_str().into(),
+                showing:state["pendingApproval"]["requestId"].as_str().map(str::to_owned),
+                extension_turn:preview.origin==Some(crate::assistant::full_mode::TurnOrigin::Extension),
+            });
+        }
+        None
+    }
     pub(crate) fn stream_predates(&self, project: &str, id: &str, assigned_at: i64) -> bool {
         self.0.lock().unwrap().get(&format!("{project}/{id}")).is_some_and(|handle| {
             handle.preview.lock().unwrap().stream_start.is_some_and(|at| at < assigned_at)
@@ -691,6 +708,16 @@ pub(crate) enum Offer {
     NoChat,
     Busy,
 }
+/// Where a live chat's cards belong, as the Assistant's mirror reads it.
+pub(crate) struct CardPlace {
+    pub(crate) project_name: String,
+    pub(crate) project_path: String,
+    pub(crate) provider_id: String,
+    /// The request of the card in front of the chat now.
+    pub(crate) showing: Option<String>,
+    pub(crate) extension_turn: bool,
+}
+
 #[derive(Default)]
 struct Preview {
     canonical: Option<String>,
@@ -724,6 +751,8 @@ struct Preview {
     running_tasks: std::collections::HashSet<String>,
     /// Set once a background task notification arrives after `done` until the follow-up turn ends.
     background_followup_active: bool,
+    /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
+    mcp_connected: Vec<String>,
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -1482,8 +1511,10 @@ impl Turn {
         super::shared_context::commit_turn(&self.server, &prepared).await;
         prepared.shared_context
     }
-    fn publish_end(&self,subtype:&str){
+    /// `stop`: how an error ended the turn (the state's `turnStop`, which the caller reads under its own state lock).
+    fn publish_end(&self,subtype:&str,stop:Option<Value>){
         use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
+        let stop=stop.filter(|s|s["message"].is_string());
         let preview=self.preview.lock().unwrap();
         let session_id=preview.canonical.clone().unwrap_or_else(||self.id.clone());
         let turn_still_running=!self.queue_paused && !self.queue.is_empty();
@@ -1499,6 +1530,7 @@ impl Turn {
                 turn_still_running,
                 origin:preview.origin.map(|o|o.channel().into()),
                 project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
+                stop,
             });
         }
     }
@@ -1668,7 +1700,7 @@ impl Turn {
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("tool_use") if event["parentToolUseId"].is_null() => self.preview.lock().unwrap().reset_answer(),
             Some("done") => {
-                self.publish_end(event["resultSubtype"].as_str().unwrap_or_default());
+                self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
                 let (canonical_id, final_text, is_extension, notify_on_done) = {
                     let mut preview = self.preview.lock().unwrap();
                     let sid = preview.canonical.clone().unwrap_or_else(|| self.id.clone());
@@ -2101,7 +2133,7 @@ impl Turn {
                                 notify_on_done,
                             );
                         }
-                        self.publish_end("stopped");
+                        self.publish_end("stopped",None);
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}
@@ -2357,6 +2389,24 @@ impl Turn {
                             .filter(|entry|entry["status"]=="needs-auth")
                             .filter_map(|entry|entry["name"].as_str()).collect();
                         self.emit(json!({"type":"mcp_status","needsAuth":needs_auth}));
+                        if let Some(servers)=f["mcp_servers"].as_array(){
+                            // A server that was connected and now needs a sign-in stopped working mid-session (`serversThatLostSignIn`).
+                            let mut connected:Vec<String>=Vec::new();
+                            for name in servers.iter().filter(|e|e["status"]=="connected").filter_map(|e|e["name"].as_str()).filter(|n|!n.is_empty()){
+                                if !connected.iter().any(|c|c==name){connected.push(name.to_owned());}
+                            }
+                            let (lost,session_id)={
+                                let mut preview=self.preview.lock().unwrap();
+                                let lost:Vec<String>=needs_auth.iter().filter(|n|preview.mcp_connected.iter().any(|c|c==*n)).map(|n|n.to_string()).collect();
+                                preview.mcp_connected=connected;
+                                (lost,preview.canonical.clone().unwrap_or_else(||self.id.clone()))
+                            };
+                            if !lost.is_empty(){
+                                if let Some(ports)=crate::assistant::telegram::ports::get(){
+                                    let _=ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::McpSignInNeeded{session_id,servers:lost});
+                                }
+                            }
+                        }
                         {
                             // The reference's SDK answers the CLI's prompt hook as soon as it reads it, ahead of the
                             // `init` message still queued for the stream's reader: the turn's id is written first.
@@ -4277,7 +4327,7 @@ impl Turn {
                                 notify_on_done,
                             );
                         }
-                        self.publish_end("stopped");
+                        self.publish_end("stopped",None);
                             {
                                 let id_c = self.id.clone();
                                 let _ = api::db(self.server.clone(), move |db| {
@@ -4643,7 +4693,7 @@ impl Turn {
                                 notify_on_done,
                             );
                         }
-                        self.publish_end("stopped");
+                        self.publish_end("stopped",None);
                             {
                                 let id_c = self.id.clone();
                                 let _ = api::db(self.server.clone(), move |db| {

@@ -181,6 +181,8 @@ impl Mirror {
                     cards.resolved(&request_id, approved, &reason, by.as_deref(), answers.as_ref());
                 }
             }
+            // The bound chats get only the cards in front of the session (`approval_shown`).
+            Lifecycle::ApprovalQueued { .. } | Lifecycle::PpmOnlyCardShown { .. } | Lifecycle::McpSignInNeeded { .. } => {}
         }
     }
 }
@@ -293,7 +295,7 @@ mod tests {
             turn_still_running: still,
             origin: origin.map(str::to_owned),
             project_name: "__assistant__".into(),
-            provider_id: "claude".into(),
+            provider_id: "claude".into(), stop: None,
         }
     }
     fn text(t: &str) -> Lifecycle {
@@ -361,7 +363,7 @@ mod tests {
             turn_still_running: false,
             origin: None,
             project_name: "__assistant__".into(),
-            provider_id: "claude".into(),
+            provider_id: "claude".into(), stop: None,
         });
         r.queue.when_idle().await;
         assert_eq!(r.fake.texts(), ["whole answer"]);

@@ -8,14 +8,23 @@
 //! replies are kept in memory, as in the reference: after a restart the answer is still in the manager chat, where
 //! `session_status` reads it.
 //!
-//! The rest of `manager-signals.ts` (cards mirroring other chats' approvals, the `failed` card after a manager turn
-//! fails) is not ported here: `docs/p8-startup.md` → Gaps.
+//! The cards every chat of a project waits on are mirrored for the Assistant (`onApprovalShown` and the other approval
+//! listeners of `manager-signals.ts`, built in `waiting_cards.rs`): a manager chat's as its manager's card, an ordinary
+//! chat's with `chat`. A card still in front of its chat after `APPROVAL_OVERDUE_MS` is marked overdue.
+//!
+//! A manager turn that failed becomes a `failed` card after `FAILED_CARD_GRACE_MS`, unless the manager reported in
+//! between. A turn the user stopped, or one cut short by a rate limit or an overloaded provider, gets none.
 use super::{
-    telegram::ports::Outcome,
+    telegram::ports::{Lifecycle, Outcome},
+    waiting_cards::{self, CardOps, CardOwner},
     wake::{WakeItem, WakeSource},
 };
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, RwLock,
+};
 
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_LATE_REPLIES: usize = 200;
@@ -137,10 +146,43 @@ impl WakeSource for LateReplySource {
     }
 }
 
+/// The reference's `APPROVAL_OVERDUE_MS`: a card in front of its chat this long is overdue.
+pub const APPROVAL_OVERDUE_MS: u64 = 3 * 60_000;
+/// The reference's `FAILED_CARD_GRACE_MS`: how long a failed manager turn waits for the manager's own report.
+pub const FAILED_CARD_GRACE_MS: u64 = 10 * 60_000;
+
+/// What a manager's turn end says, as the lifecycle's `TurnEnded` carries it.
+pub struct TurnEnd<'a> {
+    pub outcome: &'a Outcome,
+    pub final_text: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub cancelled_by: Option<&'a str>,
+    /// `TurnStop`: `message`, `subtype`, `at`.
+    pub stop: Option<&'a Value>,
+}
+
+/// Whether a stop was the provider being busy, not the work failing (`isTransientStop`).
+pub fn is_transient_stop(stop: Option<&Value>, error: Option<&str>) -> bool {
+    static TRANSIENT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)rate.?limit|overloaded|\b429\b|\b529\b|usage limit|too many requests").unwrap());
+    TRANSIENT.is_match(&format!("{} {}", stop.and_then(|s| s["message"].as_str()).unwrap_or(""), error.unwrap_or("")))
+}
+
 /// What the tracker needs from PPM.
 pub struct SignalDeps {
-    /// The project name of the manager chat this session is, if it is one (`managerChats.forSession`).
-    pub manager_for: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// The manager chat this session is, if it is one (`managerChats.forSession`), as the owner of its cards.
+    pub manager_for: Arc<dyn Fn(&str) -> Option<CardOwner> + Send + Sync>,
+    /// A chat that is not a manager, when its waiting cards are mirrored (`ordinaryChatFor`).
+    pub chat_for: Arc<dyn Fn(&str) -> Option<CardOwner> + Send + Sync>,
+    pub cards: Arc<dyn CardOps + Send + Sync>,
+    /// The request of the card in front of a live chat now.
+    pub showing: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// When a session tool's card gives up on its own (`collabApprovalBroker.expiresAt`).
+    pub expires_at: Arc<dyn Fn(&str) -> Option<i64> + Send + Sync>,
+    pub overdue_ms: u64,
+    /// The reports a manager chat made since a time (`reportsSince` over `REPORT_KINDS`).
+    pub reports_since: Arc<dyn Fn(&str, i64) -> i64 + Send + Sync>,
+    pub grace_ms: u64,
     /// The id a chat goes by now (`resolveMigratedSession`).
     pub canon: Canon,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -160,11 +202,93 @@ struct Owed {
 pub struct ManagerSignals {
     deps: SignalDeps,
     expected: Mutex<Vec<(String, Owed)>>,
+    /// Who sent each chat's latest message (`schedule` makes an overdue card a scheduled turn's).
+    origins: Mutex<HashMap<String, String>>,
+    stopped: AtomicBool,
 }
 
 impl ManagerSignals {
     pub fn new(deps: SignalDeps) -> Arc<Self> {
-        Arc::new(Self { deps, expected: Mutex::default() })
+        Arc::new(Self { deps, expected: Mutex::default(), origins: Mutex::default(), stopped: AtomicBool::new(false) })
+    }
+
+    /// Ends the timers still waiting; nothing is mirrored after this.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.expected.lock().unwrap().clear();
+    }
+
+    /// Where a waiting card of this chat goes: its manager's card, or the chat's own (`ownerOf`).
+    fn owner_of(&self, session_id: &str) -> Option<CardOwner> {
+        (self.deps.manager_for)(session_id).or_else(|| (self.deps.chat_for)(session_id))
+    }
+
+    /// The approval listeners of `manager-signals.ts`; a `TurnEnded` comes through `turn_ended`.
+    pub fn on_lifecycle(self: &Arc<Self>, event: &Lifecycle) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let cards = &*self.deps.cards;
+        match event {
+            Lifecycle::UserMessage { session_id, origin, .. } => {
+                let mut origins = self.origins.lock().unwrap();
+                if origins.len() > 1000 {
+                    origins.clear();
+                }
+                origins.insert((self.deps.canon)(session_id), origin.clone());
+            }
+            Lifecycle::ApprovalShown { session_id, request_id, card } => {
+                let card = self.live_card(card);
+                if !waiting_cards::promote_queued(&card, session_id, cards) {
+                    if let Some(owner) = self.owner_of(session_id) {
+                        cards.create(waiting_cards::mirror_card_input(&owner, &card, session_id, cards, Default::default()));
+                    }
+                }
+                self.arm_overdue(session_id, request_id);
+            }
+            Lifecycle::ApprovalQueued { session_id, card } => {
+                waiting_cards::mirror_queued(self.owner_of(session_id).as_ref(), &self.live_card(card), session_id, cards);
+            }
+            Lifecycle::PpmOnlyCardShown { session_id, request_id, kind } => {
+                waiting_cards::ppm_only_shown(self.owner_of(session_id).as_ref(), session_id, request_id, kind, cards);
+                self.arm_overdue(session_id, request_id);
+            }
+            Lifecycle::McpSignInNeeded { session_id, servers } => {
+                waiting_cards::raise_mcp_sign_in(self.owner_of(session_id).as_ref(), servers, cards);
+            }
+            Lifecycle::ApprovalResolved { session_id, request_id, approved, reason, by, .. } => {
+                waiting_cards::resolved(session_id, request_id, *approved, reason, by.as_deref(), (self.deps.now)(), cards);
+            }
+            _ => {}
+        }
+    }
+
+    /// The chat engine's card as listeners see it; a session tool's card carries when it gives up.
+    fn live_card(&self, ev: &Value) -> Value {
+        let mut card = waiting_cards::live_card(ev);
+        if card["tool"] == "ppm:session_collab" {
+            if let Some(at) = card["requestId"].as_str().and_then(|id| (self.deps.expires_at)(id)) {
+                card["expiresAt"] = json!(at);
+            }
+        }
+        card
+    }
+
+    /// Cards left in front of a chat for `overdue_ms` (`createApprovalOverdueTimers`): the mirror says since when.
+    fn arm_overdue(self: &Arc<Self>, session_id: &str, request_id: &str) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let (me, session, request, shown_at) = (Arc::downgrade(self), session_id.to_owned(), request_id.to_owned(), (self.deps.now)());
+        let wait = std::time::Duration::from_millis(self.deps.overdue_ms);
+        rt.spawn(async move {
+            tokio::time::sleep(wait).await;
+            let Some(me) = me.upgrade().filter(|m| !m.stopped.load(Ordering::SeqCst)) else { return };
+            if (me.deps.showing)(&session).as_deref() != Some(request.as_str()) {
+                return;
+            }
+            let scheduled = me.origins.lock().unwrap().get(&(me.deps.canon)(&session)).is_some_and(|o| o == "schedule");
+            eprintln!("[assistant-cards] session={session} card {request} unanswered for {}s{}", ((me.deps.now)() - shown_at) / 1000, if scheduled { " (scheduled turn)" } else { "" });
+            waiting_cards::mark_overdue(&session, &request, shown_at, scheduled, &*me.deps.cards);
+        });
     }
 
     /// The Assistant messaged a manager and nothing claimed the answer: its next turn end is news (`expectReply`).
@@ -183,34 +307,74 @@ impl ManagerSignals {
         }
     }
 
-    /// A chat's turn ended (`onTurnEnded`, the late-reply half).
-    pub fn turn_ended(&self, session_id: &str, outcome: &Outcome, final_text: Option<&str>) {
-        let Some(project) = (self.deps.manager_for)(session_id) else { return };
+    /// A chat's turn ended (`onTurnEnded`): a late reply when the Assistant was owed one, and a `failed` card after the
+    /// grace period when the turn failed and the manager did not report in between.
+    pub fn turn_end(self: &Arc<Self>, session_id: &str, end: &TurnEnd) {
+        let Some(manager) = (self.deps.manager_for)(session_id) else { return };
         let id = (self.deps.canon)(session_id);
-        let assistant = {
+        let owed = {
             let mut expected = self.expected.lock().unwrap();
-            let Some(pos) = expected.iter().position(|(k, _)| *k == id) else { return };
-            if expected[pos].1.skip > 0 {
-                expected[pos].1.skip -= 1;
+            match expected.iter().position(|(k, _)| *k == id) {
+                Some(pos) if expected[pos].1.skip > 0 => {
+                    expected[pos].1.skip -= 1;
+                    None
+                }
+                Some(pos) => Some(expected.remove(pos).1.assistant),
+                None => None,
+            }
+        };
+        if let Some(assistant) = owed {
+            let text = end.final_text.map(str::trim).unwrap_or("");
+            let answered_user = (self.deps.answers_card_reply)(&id);
+            if *end.outcome == Outcome::Done && !text.is_empty() {
+                if answered_user {
+                    eprintln!("[assistant-cards] session={id} the turn also answered the user's reply on a card; the Assistant is told not to repeat it");
+                }
+                (self.deps.late_reply)(LateReply {
+                    assistant_session_id: assistant,
+                    manager_session_id: id.clone(),
+                    project: manager.project_name.clone(),
+                    text: text.to_owned(),
+                    at: (self.deps.now)(),
+                    user_has_answer: answered_user,
+                });
+            }
+        }
+        if *end.outcome == Outcome::Done || end.cancelled_by.is_some() || is_transient_stop(end.stop, end.error) {
+            return;
+        }
+        let ended_at = (self.deps.now)();
+        let (title, detail) = end.stop.and_then(crate::notifications::chat_notify::describe_turn_stop).unwrap_or_else(|| ("Stopped by an error".into(), end.error.map(str::to_owned)));
+        let body = [detail, if *end.outcome == Outcome::Failed { end.error.map(str::to_owned) } else { None }]
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let card = waiting_cards::NewCard {
+            kind: "failed",
+            project_name: manager.project_name,
+            project_key: manager.project_key,
+            session_id: id.clone(),
+            title: super::report_tools::clean_card_title(&title, "The manager chat stopped"),
+            body: super::report_tools::clean_card_body(&body, 1000),
+            payload: json!({"detected": true}),
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let (me, wait) = (Arc::downgrade(self), std::time::Duration::from_millis(self.deps.grace_ms));
+        rt.spawn(async move {
+            tokio::time::sleep(wait).await;
+            let Some(me) = me.upgrade().filter(|m| !m.stopped.load(Ordering::SeqCst)) else { return };
+            if (me.deps.reports_since)(&id, ended_at) > 0 {
                 return;
             }
-            expected.remove(pos).1.assistant
-        };
-        let text = final_text.map(str::trim).unwrap_or("");
-        let answered_user = (self.deps.answers_card_reply)(&id);
-        if *outcome == Outcome::Done && !text.is_empty() {
-            if answered_user {
-                eprintln!("[assistant-cards] session={id} the turn also answered the user's reply on a card; the Assistant is told not to repeat it");
-            }
-            (self.deps.late_reply)(LateReply {
-                assistant_session_id: assistant,
-                manager_session_id: id,
-                project,
-                text: text.to_owned(),
-                at: (self.deps.now)(),
-                user_has_answer: answered_user,
-            });
-        }
+            me.deps.cards.create(card);
+        });
+    }
+
+    #[cfg(test)]
+    pub fn turn_ended(self: &Arc<Self>, session_id: &str, outcome: &Outcome, final_text: Option<&str>) {
+        self.turn_end(session_id, &TurnEnd { outcome, final_text, error: None, cancelled_by: None, stop: None });
     }
 
     #[cfg(test)]
@@ -221,9 +385,11 @@ impl ManagerSignals {
 
 static SIGNALS: RwLock<Option<Arc<ManagerSignals>>> = RwLock::new(None);
 
-/// The Assistant's startup installs the tracker; `None` uninstalls it (`setManagerAskedHook`).
+/// The Assistant's startup installs the tracker; `None` uninstalls it (`setManagerAskedHook`) and stops the old one.
 pub fn install(signals: Option<Arc<ManagerSignals>>) {
-    *SIGNALS.write().unwrap() = signals;
+    if let Some(old) = std::mem::replace(&mut *SIGNALS.write().unwrap(), signals) {
+        old.stop();
+    }
 }
 
 fn installed() -> Option<Arc<ManagerSignals>> {
@@ -239,9 +405,9 @@ pub fn note_manager_asked(assistant_session_id: &str, manager_session_id: &str, 
 
 /// Called by the card follow-ups' lifecycle listener before its own tracker sees the turn end, as the reference starts
 /// the manager signals before the follow-ups: the reply a turn answers is still known.
-pub fn turn_ended(session_id: &str, outcome: &Outcome, final_text: Option<&str>) {
+pub fn turn_ended(session_id: &str, end: &TurnEnd) {
     if let Some(s) = installed() {
-        s.turn_ended(session_id, outcome, final_text);
+        s.turn_end(session_id, end);
     }
 }
 
@@ -277,7 +443,16 @@ mod tests {
         let ans2 = ans.clone();
         let add = source.clone();
         let signals = ManagerSignals::new(SignalDeps {
-            manager_for: Arc::new(|id: &str| id.trim_start_matches("old-").starts_with("mgr").then(|| "app".to_owned())),
+            manager_for: Arc::new(|id: &str| id.trim_start_matches("old-").starts_with("mgr").then(|| CardOwner {
+                project_name: "app".into(), project_key: "/work/app".into(), session_id: id.trim_start_matches("old-").into(), chat: None, design: None,
+            })),
+            chat_for: Arc::new(|_| None),
+            cards: Arc::new(waiting_cards::tests::Store::default()),
+            showing: Arc::new(|_| None),
+            expires_at: Arc::new(|_| None),
+            overdue_ms: APPROVAL_OVERDUE_MS,
+            reports_since: Arc::new(|_, _| 0),
+            grace_ms: FAILED_CARD_GRACE_MS,
             canon,
             now: Arc::new(|| 1_000),
             answers_card_reply: Arc::new(move |_| *ans2.lock().unwrap()),
@@ -379,5 +554,105 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("queue freed: {}, source freed: {}", weak_queue.upgrade().is_none(), weak_source.upgrade().is_none());
+    }
+
+    /// Signals over an in-memory card store, with a short grace and a settable count of reports since the turn end.
+    fn failed_rig(reports: Arc<Mutex<i64>>) -> (Arc<ManagerSignals>, Arc<waiting_cards::tests::Store>) {
+        let store = Arc::new(waiting_cards::tests::Store::default());
+        let signals = ManagerSignals::new(SignalDeps {
+            manager_for: Arc::new(|id: &str| id.starts_with("mgr").then(|| CardOwner {
+                project_name: "app".into(), project_key: "/work/app".into(), session_id: id.into(), chat: None, design: None,
+            })),
+            chat_for: Arc::new(|_| None),
+            cards: store.clone(),
+            showing: Arc::new(|_| None),
+            expires_at: Arc::new(|_| None),
+            overdue_ms: APPROVAL_OVERDUE_MS,
+            reports_since: Arc::new(move |_, _| *reports.lock().unwrap()),
+            grace_ms: 30,
+            canon: Arc::new(|id: &str| id.to_owned()),
+            now: Arc::new(|| 1_000),
+            answers_card_reply: Arc::new(|_| false),
+            late_reply: Arc::new(|_| {}),
+        });
+        (signals, store)
+    }
+
+    #[tokio::test]
+    async fn a_failed_manager_turn_becomes_a_card_unless_stopped_busy_or_reported() {
+        let reports = Arc::new(Mutex::new(0));
+        let (signals, store) = failed_rig(reports.clone());
+        let max_turns = json!({"message": "Reached maximum number of turns (40)", "subtype": "error_max_turns", "at": 1});
+        let end = |outcome, error, cancelled_by, stop| TurnEnd { outcome, final_text: None, error, cancelled_by, stop };
+        signals.turn_end("mgr1", &end(&Outcome::Failed, Some("Claude Code exited with code 1"), None, Some(&max_turns)));
+        signals.turn_end("chat", &end(&Outcome::Failed, Some("boom"), None, None));
+        signals.turn_end("mgr2", &end(&Outcome::Done, None, None, None));
+        signals.turn_end("mgr3", &end(&Outcome::Stopped, None, Some("ws"), None));
+        signals.turn_end("mgr4", &end(&Outcome::Failed, Some("API Error: 529 Overloaded"), None, None));
+        signals.turn_end("mgr5", &end(&Outcome::Stopped, None, None, None));
+        assert!(store.cards.lock().unwrap().is_empty(), "nothing before the grace ends");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let cards = store.cards.lock().unwrap().clone();
+        let got: Vec<_> = cards.iter().map(|c| (c["sessionId"].as_str().unwrap(), c["kind"].as_str().unwrap(), c["title"].as_str().unwrap(), c["body"].as_str().unwrap())).collect();
+        assert_eq!(got, [
+            ("mgr1", "failed", "Stopped after 40 steps (Max Turns)", "That is the step limit for one message, set in Settings → AI Provider.\nClaude Code exited with code 1"),
+            ("mgr5", "failed", "Stopped by an error", ""),
+        ]);
+        assert_eq!(cards[0]["payload"], json!({"detected": true}));
+
+        *reports.lock().unwrap() = 1;
+        signals.turn_end("mgr6", &end(&Outcome::Failed, Some("boom"), None, None));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(store.cards.lock().unwrap().len(), 2, "the manager reported in between");
+        *reports.lock().unwrap() = 0;
+        signals.turn_end("mgr7", &end(&Outcome::Failed, Some("boom"), None, None));
+        signals.stop();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(store.cards.lock().unwrap().len(), 2, "a stopped tracker raises nothing");
+    }
+
+    #[tokio::test]
+    async fn approval_events_reach_the_owner_and_an_unanswered_card_turns_overdue() {
+        let store = Arc::new(waiting_cards::tests::Store::default());
+        let showing = Arc::new(Mutex::new(Some("r1".to_owned())));
+        let shown = showing.clone();
+        let signals = ManagerSignals::new(SignalDeps {
+            manager_for: Arc::new(|id: &str| id.starts_with("mgr").then(|| CardOwner {
+                project_name: "app".into(), project_key: "/work/app".into(), session_id: id.into(), chat: None, design: None,
+            })),
+            chat_for: Arc::new(|id: &str| (id == "chat").then(|| CardOwner { session_id: id.into(), ..waiting_cards::tests::owner(true) })),
+            cards: store.clone(),
+            showing: Arc::new(move |_| shown.lock().unwrap().clone()),
+            expires_at: Arc::new(|id: &str| (id == "c1").then_some(99)),
+            overdue_ms: 30,
+            reports_since: Arc::new(|_, _| 0),
+            grace_ms: FAILED_CARD_GRACE_MS,
+            canon: Arc::new(|id: &str| id.to_owned()),
+            now: Arc::new(|| 1_000),
+            answers_card_reply: Arc::new(|_| false),
+            late_reply: Arc::new(|_| {}),
+        });
+        let bash = |id: &str| json!({"type": "approval_request", "requestId": id, "tool": "Bash", "input": {"command": "make"}});
+        signals.on_lifecycle(&Lifecycle::UserMessage { session_id: "chat".into(), text: "x".into(), origin: "schedule".into(), trace_origin: None, image_count: 0, project_name: "app".into(), provider_id: "claude".into() });
+        signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "chat".into(), request_id: "r1".into(), card: bash("r1") });
+        signals.on_lifecycle(&Lifecycle::ApprovalQueued { session_id: "chat".into(), card: bash("r2") });
+        signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "mgr1".into(), request_id: "m1".into(), card: bash("m1") });
+        signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "other".into(), request_id: "o1".into(), card: bash("o1") });
+        signals.on_lifecycle(&Lifecycle::PpmOnlyCardShown { session_id: "chat".into(), request_id: "v1".into(), kind: "vault" });
+        signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "chat".into(), request_id: "c1".into(),
+            card: json!({"requestId": "c1", "tool": "ppm:session_collab", "input": {"action": "send", "message": "hi"}}) });
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let cards = store.cards.lock().unwrap().clone();
+        let ids: Vec<_> = cards.iter().map(|c| (c["payload"]["requestId"].as_str().unwrap(), c["sessionId"].as_str().unwrap(), c["payload"]["chat"].is_object())).collect();
+        assert_eq!(ids, [("r1", "chat", true), ("r2", "chat", true), ("m1", "mgr1", false), ("v1", "chat", true), ("c1", "chat", true)]);
+        assert_eq!(cards[1]["payload"]["queued"], true);
+        assert_eq!(cards[4]["payload"]["expiresAt"], 99);
+        // Only the card still in front of its chat is overdue, marked as a scheduled turn's.
+        assert_eq!((cards[0]["payload"]["waitingSince"].as_i64(), cards[0]["payload"]["scheduledTurn"].as_bool()), (Some(1_000), Some(true)));
+        assert!(cards[2]["payload"]["waitingSince"].is_null() && cards[3]["payload"]["waitingSince"].is_null());
+        signals.on_lifecycle(&Lifecycle::ApprovalShown { session_id: "chat".into(), request_id: "r2".into(), card: bash("r2") });
+        assert!(store.cards.lock().unwrap()[1]["payload"].get("queued").is_none());
+        assert_eq!(store.cards.lock().unwrap().len(), 5, "a promoted card is not mirrored twice");
+        *showing.lock().unwrap() = None;
     }
 }
