@@ -64,8 +64,12 @@ pub(super) struct Cards {
     /// `hold_persist` was called for; anyone else only nudges it and watches for the write, so nothing a caller
     /// holds can be left behind when the caller is dropped. They outlive the turn: the mirrored card waits on them.
     persists: HashMap<String, PersistEntry>,
-    /// Set once the chat is deleted (`close`): the cards whose decision was in flight were left for their owners, and
-    /// this is how a dispatch given back after the close ends its card.
+    /// Forced declines in flight (`DeclineGuard`): a superseded card whose decline is being written. Like a dispatch, its
+    /// card is left to the decline's owner by `close`.
+    declining: std::collections::HashSet<String>,
+    /// Set once the chat is deleted (`close`), and never unset: no card is admitted any more (`offer` refuses, `claim`
+    /// finds nothing to claim), nothing is shown, and the cards whose decision was in flight are left to their owners,
+    /// which end them (this is what a dispatch or decline given back ends its card with).
     closing: Option<Closing>,
 }
 
@@ -105,6 +109,39 @@ impl DispatchGuard {
     /// `begin_dispatch`, owned by the returned guard; `None` when the claim is not `Queued(token)`.
     pub(super) fn begin(cards: &Arc<Mutex<Cards>>, id: &str, token: u64) -> Option<Self> {
         cards.lock().unwrap().begin_dispatch(id, token).then(|| Self { cards: cards.clone(), id: id.to_owned(), token })
+    }
+}
+
+/// Owns a forced decline (a superseded card the provider is told to decline) while it is written: a chat closed
+/// meanwhile leaves the card to it (`Cards::close`). The decline's task ends the card on success; dropped without that
+/// (the write failed, or the task went away), the guard ends a card a close left as the close ends every card.
+pub(super) struct DeclineGuard {
+    cards: Arc<Mutex<Cards>>,
+    id: String,
+}
+
+impl DeclineGuard {
+    pub(super) fn begin(cards: &Arc<Mutex<Cards>>, id: &str) -> Self {
+        cards.lock().unwrap().declining.insert(id.to_owned());
+        Self { cards: cards.clone(), id: id.to_owned() }
+    }
+}
+
+impl Drop for DeclineGuard {
+    /// The cards lock is let go before the chat's state is taken (state, then cards).
+    fn drop(&mut self) {
+        let closing = {
+            let mut cards = self.cards.lock().unwrap();
+            cards.declining.remove(&self.id);
+            cards.closing.clone()
+        };
+        if let Some(closing) = closing {
+            let mut state = closing.state.lock().unwrap();
+            let mut cards = self.cards.lock().unwrap();
+            if cards.has(&state, &self.id) {
+                cards.finish(&mut state, &closing.events, &self.id, Some(ResolvedCard::ended(false, closing.reason, true)));
+            }
+        }
     }
 }
 
@@ -199,7 +236,6 @@ impl Cards {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn has(&self, state: &Value, id: &str) -> bool {
         state["pendingApproval"]["requestId"] == id
             || self.provider.iter().any(|c| c["requestId"] == id)
@@ -228,6 +264,10 @@ impl Cards {
         // The provider has decided; only the durable write is left, and only its writer writes it.
         if self.persists.contains_key(id) {
             return ClaimOutcome::Busy;
+        }
+        // A closed chat takes no answer: a card still here is its owner's.
+        if self.closing.is_some() {
+            return if self.find(state, id).is_some() { ClaimOutcome::Busy } else { ClaimOutcome::Missing };
         }
         let Some(card) = self.find(state, id) else {
             return ClaimOutcome::Missing;
@@ -318,6 +358,11 @@ impl Cards {
         events: &broadcast::Sender<Value>,
         card: Value,
     ) -> Option<Value> {
+        // Refused, with nothing published, once the chat is closed; callers that act before offering ask `is_closed`
+        // first, under the same state lock.
+        if self.closing.is_some() {
+            return None;
+        }
         let current = &mut state["pendingApproval"];
         if current.is_null() {
             *current = card.clone();
@@ -371,39 +416,25 @@ impl Cards {
         next
     }
 
-    /// A deleted chat's `clear_all`, except for the cards whose decision is in flight: a dispatch writing it to the
-    /// provider (`Dispatching`), or a decision the provider took whose writer still has to store it and end the card
-    /// (`persists`). Those stay for their owner, which publishes how each really ended (the writer `answered`, a
-    /// dispatch given back `closing.reason`), so a card the provider acted on is never announced as cancelled first.
-    pub(super) fn close(&mut self, state: &mut Value, events: &broadcast::Sender<Value>, closing: Closing) {
-        let reason = closing.reason;
-        self.claims.retain(|_, phase| matches!(phase, ClaimPhase::Dispatching(_)));
-        let (claims, persists) = (&self.claims, &self.persists);
-        let in_flight = |card: &Value| card["requestId"].as_str().is_some_and(|id| claims.contains_key(id) || persists.contains_key(id));
-        if !state["pendingApproval"].is_null() && !in_flight(&state["pendingApproval"]) {
-            let id = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
-            state["pendingApproval"] = Value::Null;
-            if let Some(id) = id {
-                Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, true));
-            }
-        }
-        let mut ended = Vec::new();
-        for queue in [&mut self.provider, &mut self.ppm] {
-            queue.retain(|card| {
-                let keep = in_flight(card);
-                if !keep {
-                    ended.extend(card["requestId"].as_str().map(str::to_owned));
-                }
-                keep
-            });
-        }
-        for id in ended {
-            Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, false));
-        }
-        self.closing = Some(closing);
+    /// Whether the chat is closed (`close`): checked under the chat's state lock before anything a card's admission does.
+    pub(super) fn is_closed(&self) -> bool {
+        self.closing.is_some()
     }
 
-    /// Clears the visible card and every queued card, emitting `Lifecycle::ApprovalResolved` for each.
+    /// A deleted chat's `clear_all`, except for the cards whose decision is in flight: a dispatch writing it to the
+    /// provider (`Dispatching`), a decision the provider took whose writer still has to store it and end the card
+    /// (`persists`), or a forced decline being written (`declining`). Those stay for their owner, which publishes how
+    /// each really ended (the writer `answered`, a decline `superseded_by_message`, a dispatch or decline given back
+    /// `closing.reason`), so every card ends once and a card the provider acted on is never announced as cancelled first.
+    /// From here the chat is closed for good.
+    pub(super) fn close(&mut self, state: &mut Value, events: &broadcast::Sender<Value>, closing: Closing) {
+        let reason = closing.reason;
+        self.closing = Some(closing);
+        self.end_all(state, events, reason, true);
+    }
+
+    /// Clears the visible card and every queued card, emitting `Lifecycle::ApprovalResolved` for each. On a closed chat
+    /// the cards whose owner still holds them stay for it, as `close` left them.
     pub(super) fn clear_all(
         &mut self,
         state: &mut Value,
@@ -411,19 +442,39 @@ impl Cards {
         reason: &'static str,
         announce_ws: bool,
     ) {
-        self.claims.clear();
-        let visible = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
-        state["pendingApproval"] = Value::Null;
-        let queued: Vec<String> = self
-            .provider
-            .drain(..)
-            .chain(self.ppm.drain(..))
-            .filter_map(|c| c["requestId"].as_str().map(str::to_owned))
-            .collect();
-        if let Some(id) = visible {
-            Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, announce_ws));
+        self.end_all(state, events, reason, announce_ws);
+    }
+
+    fn end_all(&mut self, state: &mut Value, events: &broadcast::Sender<Value>, reason: &'static str, announce_ws: bool) {
+        let closed = self.closing.is_some();
+        if closed {
+            self.claims.retain(|_, phase| matches!(phase, ClaimPhase::Dispatching(_)));
+        } else {
+            self.claims.clear();
         }
-        for id in queued {
+        let (claims, persists, declining) = (&self.claims, &self.persists, &self.declining);
+        let kept = |card: &Value| {
+            closed
+                && card["requestId"].as_str().is_some_and(|id| claims.contains_key(id) || persists.contains_key(id) || declining.contains(id))
+        };
+        if !state["pendingApproval"].is_null() && !kept(&state["pendingApproval"]) {
+            let id = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
+            state["pendingApproval"] = Value::Null;
+            if let Some(id) = id {
+                Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, announce_ws));
+            }
+        }
+        let mut ended = Vec::new();
+        for queue in [&mut self.provider, &mut self.ppm] {
+            queue.retain(|card| {
+                let keep = kept(card);
+                if !keep {
+                    ended.extend(card["requestId"].as_str().map(str::to_owned));
+                }
+                keep
+            });
+        }
+        for id in ended {
             Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, false));
         }
     }

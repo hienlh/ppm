@@ -30,7 +30,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{broadcast, mpsc};
-use super::approval_queue::{Cards, ClaimOutcome, Closing, DispatchGuard, PersistWriter, ResolvedCard};
+use super::approval_queue::{Cards, ClaimOutcome, Closing, DeclineGuard, DispatchGuard, PersistWriter, ResolvedCard};
 
 const PPM_APPROVAL_SUPERSEDED: &str = "The user sent a message instead of approving, so nothing ran.";
 const SUPERSEDED_PROVIDER_REASON: &str = "The user sent another message instead of answering; not run.";
@@ -555,7 +555,9 @@ impl Chats {
         let shown = {
             let mut state=h.state.lock().unwrap();
             if h.events.receiver_count()==0{return false;}
-            h.cards.lock().unwrap().offer(&mut state,&h.events,e)
+            let mut cards=h.cards.lock().unwrap();
+            if cards.is_closed(){return false;}
+            cards.offer(&mut state,&h.events,e)
         };
         if let Some(card) = shown {
             h.notify_approval(card, ticket);
@@ -657,8 +659,11 @@ impl Chats {
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return false};
         let ticket = h.reserve_unread();
         let shown = {
+            // A handle taken before its chat was deleted finds it closed here, under the state lock: refused.
             let mut state=h.state.lock().unwrap();
-            h.cards.lock().unwrap().offer(&mut state,&h.events,event)
+            let mut cards=h.cards.lock().unwrap();
+            if cards.is_closed(){return false;}
+            cards.offer(&mut state,&h.events,event)
         };
         if let Some(card) = shown {
             h.notify_approval(card, ticket);
@@ -671,8 +676,10 @@ impl Chats {
         let ticket = h.reserve_unread();
         let shown = {
             let mut state=h.state.lock().unwrap();
+            let mut cards=h.cards.lock().unwrap();
+            if cards.is_closed() {return Offer::NoChat}
             if !state["pendingApproval"].is_null() {return Offer::Busy}
-            h.cards.lock().unwrap().offer(&mut state,&h.events,event)
+            cards.offer(&mut state,&h.events,event)
         };
         if let Some(card) = shown {
             h.notify_approval(card, ticket);
@@ -3223,6 +3230,10 @@ impl Turn {
             }
             Some("queue_state") => s["queue"] = event["queue"].clone(),
             Some("approval_request") => {
+                // Admission under the state lock: a deleted chat's card does nothing at all, the collab target included.
+                if self.cards.lock().unwrap().is_closed() {
+                    return;
+                }
                 provider_card(&self.server,&self.id,&event);
                 let ticket = self.server.unread_order.reserve();
                 let shown = self.cards.lock().unwrap().offer(&mut s,&self.events,event);
@@ -4890,8 +4901,11 @@ impl Turn {
                                 for (id, entry) in pending.drain() {
                                     let decision = if entry.legacy { "denied" } else { "decline" };
                                     let (trace, card) = (self.trace.clone(), self.live_card());
-                                    // The decline's flush and the card's end run in one task the actor cannot cancel.
+                                    // The decline's flush and the card's end run in one task the actor cannot cancel; the
+                                    // guard owns the card meanwhile, so a delete leaves it to the decline (`Cards::close`).
+                                    let owner = DeclineGuard::begin(&self.cards, &id);
                                     let declined = write_then(rpc.send_owned(&json!({"id":entry.rpc_id,"result":{"decision":decision}})), move || {
+                                        let _owner = owner;
                                         trace.lock().unwrap().approval(&id, false, None);
                                         card.finish(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
                                     });
@@ -9097,6 +9111,244 @@ async fn a_forced_decline_ends_its_card_once_flushed_whoever_waits() {
                     assert!(r.is_err(), "{what}: {r:?}");
                 }
             }
+        }
+    }
+}
+
+/// Hold 13 (1): a forced decline owns its card while it is written (`DeclineGuard`), so a chat deleted while the
+/// decline's flush is held leaves the card to it: the card ends exactly once, as `superseded_by_message` once flushed,
+/// or as the delete ends cards (`cancelled`) when the flush fails, whether or not the actor waits on it.
+#[cfg(test)]
+#[tokio::test]
+async fn deleting_a_chat_during_a_forced_decline_ends_its_card_once() {
+    use super::approval_queue::RESOLVED_LOG;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let log = |id: &str| RESOLVED_LOG.lock().unwrap().get(id).cloned().unwrap_or_default();
+    let mut case = 0;
+    for flushed in [true, false] {
+        for drop_actor in [true, false] {
+            case += 1;
+            let what = format!("flushed {flushed}, actor dropped {drop_actor}");
+            let (sid, rid, other) = (format!("sess-h13d-{case}"), format!("req-h13d-{case}"), format!("req-h13d-{case}-other"));
+            let events = broadcast::channel(32).0;
+            let cards: Arc<Mutex<Cards>> = Default::default();
+            let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
+            for request in [&rid, &other] {
+                cards.lock().unwrap().offer(
+                    &mut state.lock().unwrap(),
+                    &events,
+                    json!({"type":"approval_request","requestId":request,"tool":"Bash","input":{"command":"printf ok"}}),
+                );
+            }
+            let (delivered, flushing, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+            let writer = crate::provider_input::ProviderInput::new(GatedWriter {
+                delivered: delivered.clone(),
+                flushing: flushing.clone(),
+                gate: gate.clone(),
+                wait: None,
+                outcome: if flushed { GatedOutcome::Flushed } else { GatedOutcome::FlushFails },
+            });
+            let card = LiveCard {
+                server: server.clone(),
+                project: "proj".into(),
+                chat: sid.clone(),
+                provider: Provider::Codex,
+                state: state.clone(),
+                cards: cards.clone(),
+                events: events.clone(),
+                preview: Default::default(),
+            };
+            let id = rid.clone();
+            // The Codex supersede arm, from the decline on (the other card is the one the arm's clear_all would end).
+            let owner = DeclineGuard::begin(&cards, &id);
+            let mut actor = Box::pin(async move {
+                let declined = write_then(writer.send_owned(&json!({"id":7,"result":{"decision":"decline"}})), move || {
+                    let _owner = owner;
+                    card.finish(&id, Some(ResolvedCard::ended(false, "superseded_by_message", true)));
+                });
+                declined.await.unwrap_or_else(|_| Err(io::Error::other("the decline writer stopped")))
+            });
+            tokio::select! {
+                r = actor.as_mut() => panic!("{what}: ended with the flush held: {r:?}"),
+                _ = flushing.notified() => {}
+            }
+            assert!(!delivered.lock().unwrap().is_empty(), "{what}: the decline is delivered");
+            // The delete, as `delete_session` closes the cards.
+            {
+                let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
+                let mut st = state.lock().unwrap();
+                cards.lock().unwrap().close(&mut st, &events, closing);
+            }
+            assert_eq!(log(&rid), vec![], "{what}: the declining card is left to its decline");
+            assert_eq!(log(&other), vec![("cancelled", false)], "{what}");
+            let result = if drop_actor {
+                drop(actor);
+                gate.add_permits(1);
+                None
+            } else {
+                gate.add_permits(1);
+                Some(actor.await)
+            };
+            for _ in 0..200 {
+                if !log(&rid).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let expected = if flushed { ("superseded_by_message", false) } else { ("cancelled", false) };
+            assert_eq!(log(&rid), vec![expected], "{what}: one terminal reason");
+            assert!(state.lock().unwrap()["pendingApproval"].is_null(), "{what}: nothing is shown in the closed chat");
+            if let Some(r) = result {
+                assert_eq!(r.is_ok(), flushed, "{what}: {r:?}");
+            }
+        }
+    }
+}
+
+/// Hold 13 (2): a closed chat (deleted) is closed at every way in, under its state lock. A handle taken before the
+/// delete gets a refusal from `offer_card`, `try_offer_card` and `show_db_card`, with nothing set, queued or published;
+/// a claim finds nothing to answer (`Busy` for a card its owner still holds, `Missing` otherwise); and cleanup
+/// (`clear_all`, as the actor's turn end or cancel runs it) ends no card an owner still holds, which its owner then ends
+/// once. Both with and without such an owner.
+#[cfg(test)]
+#[tokio::test]
+async fn a_closed_chat_admits_no_card_and_its_cleanup_leaves_owned_cards_to_their_owners() {
+    use super::approval_queue::RESOLVED_LOG;
+    let log = |id: &str| RESOLVED_LOG.lock().unwrap().get(id).cloned().unwrap_or_default();
+    for owned in [true, false] {
+        let what = format!("owner in flight {owned}");
+        let (sid, rid, late) = (format!("sess-h13c-{owned}"), format!("req-h13c-{owned}"), format!("req-h13c-{owned}-late"));
+        let chats = Chats::default();
+        let (commands, _commands_rx) = mpsc::channel(4);
+        let (wakes, _wakes_rx) = mpsc::channel(1);
+        let events = broadcast::channel(32).0;
+        let mut seen = events.subscribe();
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"waiting_approval","pendingApproval":null})));
+        cards.lock().unwrap().offer(
+            &mut state.lock().unwrap(),
+            &events,
+            json!({"type":"approval_request","requestId":rid,"tool":"Bash","input":{"command":"printf ok"}}),
+        );
+        let dispatch = owned.then(|| {
+            let ClaimOutcome::Claimed { token, .. } = cards.lock().unwrap().claim(&state.lock().unwrap(), &rid) else { panic!("not claimed") };
+            DispatchGuard::begin(&cards, &rid, token).unwrap()
+        });
+        // The handle stays in the map, as one taken before the delete removed it: only the closed cards say "deleted".
+        chats.0.lock().unwrap().insert(format!("proj/{sid}"), Handle {
+            server: std::sync::Weak::new(),
+            project: "proj".into(),
+            project_path: PathBuf::from("/tmp/proj"),
+            provider: Provider::Claude,
+            wakes,
+            deleted_signal: tokio::sync::watch::channel(false).0,
+            deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            delete_scope: chats.begin_scope(),
+            acks: Default::default(),
+            ack_timeout: std::time::Duration::from_secs(10),
+            cards: cards.clone(),
+            tab_results: broadcast::channel(1).0,
+            preview: Default::default(),
+            commands,
+            events: events.clone(),
+            state: state.clone(),
+        });
+        {
+            let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
+            let mut st = state.lock().unwrap();
+            cards.lock().unwrap().close(&mut st, &events, closing);
+        }
+        let held = if owned { vec![] } else { vec![("cancelled", false)] };
+        assert_eq!(log(&rid), held, "{what}: the close");
+        while seen.try_recv().is_ok() {}
+        let before = (state.lock().unwrap().clone(), cards.lock().unwrap().queued_count());
+
+        let card = json!({"type":"approval_request","requestId":late,"tool":"Bash","input":{"command":"ls"}});
+        assert!(!chats.offer_card("proj", &sid, card.clone()), "{what}: offer_card refuses");
+        assert!(matches!(chats.try_offer_card("proj", &sid, card.clone()), Offer::NoChat), "{what}: try_offer_card refuses");
+        assert!(!chats.show_db_card("proj", &sid, json!({"requestId":late,"tool":"ppm:db_execute"})), "{what}: show_db_card refuses");
+        assert_eq!((state.lock().unwrap().clone(), cards.lock().unwrap().queued_count()), before, "{what}: nothing set or queued");
+        assert!(seen.try_recv().is_err(), "{what}: nothing published to the chat");
+        assert_eq!(log(&late), vec![], "{what}: no lifecycle for a refused card");
+        let st = state.lock().unwrap().clone();
+        let claimed = cards.lock().unwrap().claim(&st, &rid);
+        assert_eq!(claimed, if owned { ClaimOutcome::Busy } else { ClaimOutcome::Missing }, "{what}: no answer is taken");
+        assert_eq!(cards.lock().unwrap().claim(&st, &late), ClaimOutcome::Missing, "{what}");
+
+        // The actor's cleanup on the closed queue.
+        {
+            let mut st = state.lock().unwrap();
+            cards.lock().unwrap().clear_all(&mut st, &events, "turn_ended", false);
+        }
+        assert_eq!(log(&rid), held, "{what}: cleanup ends no owned card");
+        if owned {
+            assert_eq!(state.lock().unwrap()["pendingApproval"]["requestId"], json!(rid), "{what}: still its owner's");
+        }
+        // The owner gives the dispatch back (its write failed): the card ends once, as the delete ends cards.
+        drop(dispatch);
+        assert_eq!(log(&rid), vec![("cancelled", false)], "{what}: one terminal reason");
+        assert!(state.lock().unwrap()["pendingApproval"].is_null(), "{what}");
+        assert_eq!(cards.lock().unwrap().queued_count(), 0, "{what}");
+    }
+}
+
+/// Hold 13 (2): `Turn::emit` admits a provider's card under the state lock before anything it does: on a closed chat
+/// the card is not shown and the collab side effect (`provider_card`: a waiting chat told this one waits on the user)
+/// does not happen. An open chat, as the control, does both.
+#[cfg(test)]
+#[tokio::test]
+async fn a_closed_chat_turn_emits_no_card_and_no_side_effect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    for closed in [true, false] {
+        let sid = format!("sess-h13e-{closed}");
+        let events = broadcast::channel(8).0;
+        let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"running","pendingApproval":null})));
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let turn = Turn {
+            provider: Provider::Claude,
+            acp: None,
+            cancel_origin: None,
+            last_error: None,
+            cards: cards.clone(),
+            acks: Default::default(),
+            preview: Default::default(),
+            project: "proj".into(),
+            server: server.clone(),
+            id: sid.clone(),
+            cwd: tmp.path().to_path_buf(),
+            events: events.clone(),
+            state: state.clone(),
+            deleted: Arc::new(std::sync::atomic::AtomicBool::new(closed)),
+            delete_scope: server.chats.begin_scope(),
+            started: true,
+            queue: Default::default(),
+            queue_paused: false,
+            held_cards: Vec::new(),
+            trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+                (*server.home).clone(),
+                sid.clone(),
+                "claude",
+                server.vault.scrubber.clone(),
+                Box::new(Vec::new),
+            ))),
+        };
+        if closed {
+            let closing = Closing { state: state.clone(), events: events.clone(), reason: "cancelled" };
+            let mut st = state.lock().unwrap();
+            cards.lock().unwrap().close(&mut st, &events, closing);
+        }
+        let wait = server.collab_waits.start("caller-h13", &sid, "hello").unwrap();
+        turn.emit(json!({"type":"approval_request","requestId":format!("req-{sid}"),"tool":"Bash","input":{"command":"ls"}}));
+        let outcome = wait.outcome(std::time::Duration::from_millis(100)).await;
+        if closed {
+            assert!(state.lock().unwrap()["pendingApproval"].is_null(), "a closed chat shows no card");
+            assert_eq!(outcome["reason"], "timeout", "no side effect on a closed chat: {outcome}");
+        } else {
+            assert_eq!(state.lock().unwrap()["pendingApproval"]["requestId"], json!(format!("req-{sid}")), "control: shown");
+            assert_eq!(outcome["reason"], "waiting_for_user", "control: the waiting chat is told");
         }
     }
 }
