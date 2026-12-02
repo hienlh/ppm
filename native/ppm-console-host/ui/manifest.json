@@ -7,7 +7,7 @@
     {
       "path": "index.html",
       "size": 1116,
-      "sha256": "a656d684c7ced086e9b73c4d802cfe292959ee5cf030c589109f0e85e6590417"
+      "sha256": "9f9234366f29f520577773d80e9f9eff3a4ec5e8640648bfb91e77a5d6b21f72"
     },
     {
       "path": "viewer-6IgcOCM7.woff2",
@@ -25,9 +25,9 @@
       "sha256": "19f9c92546aa300c312235e3125af1b81394d8db9a4bc4a425cd5b641d2d54e1"
     },
     {
-      "path": "viewer-CBeQ2Xz6.js",
-      "size": 516819,
-      "sha256": "cd9c24e34ee31a75009dbda22ff7a2a1fdeb77c1e1af745ec070bf90db69a724"
+      "path": "viewer-Bv8Fsyox.js",
+      "size": 517131,
+      "sha256": "e861f5707b24b3742e9c74f50396c404a161ba01ee502dfb57c1e8b0658f07cf"
     },
     {
       "path": "viewer-DC-KSUi6.woff2",
