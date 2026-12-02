@@ -1735,17 +1735,22 @@ pub(crate) fn open_append_create_private_0600(path: &Path) -> io::Result<File> {
     }
 }
 
-/// Atomically publishes `bytes` into `dir/target_name` with owner-only privacy (`0600` / protected
-/// DACL) ONLY if `target_name` does not already exist (first winner wins).
+/// Atomically publishes `bytes` into `target_name` directly beneath the already-opened directory
+/// handle `dir_handle` with owner-only privacy (`0600` / protected owner+SYSTEM DACL) ONLY if
+/// `target_name` does not already exist (first winner wins).
 ///
-/// - **Linux:** `create_new` (`0o600`, `O_NOFOLLOW`) + `sync_all` + `renameat2(RENAME_NOREPLACE)`
-///   + parent `sync_all`. Returns `Unsupported` if the filesystem rejects `RENAME_NOREPLACE`.
-/// - **Other Unix:** `create_new` (`0o600`, `O_NOFOLLOW`) + `sync_all` + `hard_link` + unlink temp
-///   + parent `sync_all`.
-/// - **Windows:** handle-relative `NtCreateFile(RootDirectory, FILE_CREATE, private_sd)` +
-///   `sync_all` + `NtSetInformationFile(FileRenameInformation, ReplaceIfExists=0, RootDirectory)`,
+/// - **Linux:** fd-relative `openat(O_CREAT | O_EXCL | O_NOFOLLOW, 0600)` + `sync_all` +
+///   `renameat2(RENAME_NOREPLACE)` relative to `dir_handle` + `dir_handle.sync_all()`.
+/// - **Other Unix:** fd-relative `openat(O_CREAT | O_EXCL | O_NOFOLLOW, 0600)` + `sync_all` +
+///   `linkat` + `unlinkat` relative to `dir_handle` + `dir_handle.sync_all()`.
+/// - **Windows:** handle-relative `NtCreateFile(RootDirectory = dir_handle, FILE_CREATE, private_sd)`
+///   + `sync_all` + `NtSetInformationFile(FileRenameInformation, ReplaceIfExists=0, RootDirectory)`,
 ///   deleting the temp via its open handle on race or failure.
-pub(crate) fn publish_noreplace_at(dir: &Path, target_name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn publish_noreplace_in_dir(
+    dir_handle: &File,
+    target_name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
     if !is_single_normal_component(target_name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1756,22 +1761,28 @@ pub(crate) fn publish_noreplace_at(dir: &Path, target_name: &str, bytes: &[u8]) 
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let tmp = dir.join(&tmp_name);
-        let target = dir.join(target_name);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&tmp)?;
+        use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
+        let fd = openat(
+            dir_handle,
+            &tmp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(io::Error::from)?;
+        let mut file = File::from(fd);
         let written = file.write_all(bytes).and_then(|_| file.sync_all());
         drop(file);
         let published = written.and_then(|_| {
             #[cfg(target_os = "linux")]
             {
-                use rustix::fs::{renameat_with, RenameFlags, CWD};
-                match renameat_with(CWD, &tmp, CWD, &target, RenameFlags::NOREPLACE) {
+                use rustix::fs::{renameat_with, RenameFlags};
+                match renameat_with(
+                    dir_handle,
+                    &tmp_name,
+                    dir_handle,
+                    target_name,
+                    RenameFlags::NOREPLACE,
+                ) {
                     Ok(()) => Ok(()),
                     Err(e) if e == rustix::io::Errno::EXIST => Ok(()),
                     Err(e)
@@ -1789,22 +1800,29 @@ pub(crate) fn publish_noreplace_at(dir: &Path, target_name: &str, bytes: &[u8]) 
             }
             #[cfg(not(target_os = "linux"))]
             {
-                match fs::hard_link(&tmp, &target) {
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                    other => other,
+                use rustix::fs::linkat;
+                match linkat(
+                    dir_handle,
+                    &tmp_name,
+                    dir_handle,
+                    target_name,
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e == rustix::io::Errno::EXIST => Ok(()),
+                    Err(e) => Err(e.into()),
                 }
             }
         });
-        let _ = fs::remove_file(&tmp);
+        let _ = unlinkat(dir_handle, &tmp_name, AtFlags::empty());
         published?;
-        File::open(dir).and_then(|d| d.sync_all())
+        dir_handle.sync_all()
     }
     #[cfg(windows)]
     {
-        let dir_handle = open_dir_nofollow(dir)?;
         let sd = windows_private_security_descriptor(false)?;
         let mut tmp = windows_nt_create_relative(
-            &dir_handle,
+            dir_handle,
             &tmp_name,
             NT_FILE_WRITE_DATA
                 | NT_FILE_APPEND_DATA
@@ -1823,7 +1841,7 @@ pub(crate) fn publish_noreplace_at(dir: &Path, target_name: &str, bytes: &[u8]) 
         )?;
         let written = tmp.write_all(bytes).and_then(|_| tmp.sync_all());
         let published = written.and_then(|_| {
-            match windows_rename_relative(&tmp, &dir_handle, target_name, false) {
+            match windows_rename_relative(&tmp, dir_handle, target_name, false) {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
                 Err(e) => Err(e),
@@ -1842,6 +1860,12 @@ pub(crate) fn publish_noreplace_at(dir: &Path, target_name: &str, bytes: &[u8]) 
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn publish_noreplace_at(dir: &Path, target_name: &str, bytes: &[u8]) -> io::Result<()> {
+    let dir_handle = open_dir_nofollow(dir)?;
+    publish_noreplace_in_dir(&dir_handle, target_name, bytes)
 }
 
 /// Applies a Unix mode (`0o755`, etc.) to `path`; on Windows clears readonly so staged files remain writable.

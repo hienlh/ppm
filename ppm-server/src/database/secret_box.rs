@@ -62,15 +62,10 @@ fn validate_windows_key_privacy(check: crate::platform::WindowsPrivacyCheck) -> 
     }
 }
 
-fn private_dir(dir: &Path) -> io::Result<()> {
+fn validate_dir_handle(dir_handle: &std::fs::File) -> io::Result<()> {
     #[cfg(unix)]
     {
-        match fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e),
-        }
-        let meta = fs::symlink_metadata(dir)?;
+        let meta = dir_handle.metadata()?;
         if !meta.is_dir() {
             return Err(refuse("The secrets folder is not a folder"));
         }
@@ -81,6 +76,40 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
+        validate_windows_dir_privacy(crate::platform::check_file_privacy(dir_handle)?)
+    }
+}
+
+/// Opens an existing `secrets/` directory without following symlinks/reparse points and validates
+/// ownership and privacy on the retained handle. Propagates `NotFound` when the folder is absent.
+fn open_existing_private_dir(dir: &Path) -> io::Result<std::fs::File> {
+    let dir_handle = match crate::platform::open_dir_nofollow(dir) {
+        Ok(h) => h,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+        Err(_) => return Err(refuse("The secrets folder is not a folder")),
+    };
+    validate_dir_handle(&dir_handle)?;
+    Ok(dir_handle)
+}
+
+/// Opens and validates `secrets/` first; creates it with private permissions/DACL only if absent,
+/// then opens and validates the retained directory handle.
+fn open_or_create_private_dir(dir: &Path) -> io::Result<std::fs::File> {
+    match open_existing_private_dir(dir) {
+        Ok(h) => return Ok(h),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        Err(_) => (),
+    }
+    #[cfg(unix)]
+    {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
         match crate::platform::create_dir_all_private_0700(dir) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -88,14 +117,12 @@ fn private_dir(dir: &Path) -> io::Result<()> {
             }
             Err(e) => return Err(e),
         }
-        let dir_handle = crate::platform::open_dir_nofollow(dir)
-            .map_err(|_| refuse("The secrets folder is not a folder"))?;
-        validate_windows_dir_privacy(crate::platform::check_file_privacy(&dir_handle)?)
     }
+    open_existing_private_dir(dir)
 }
 
-fn read_key(path: &Path) -> io::Result<[u8; 32]> {
-    let mut file = crate::platform::open_regular_nofollow(path)?;
+fn read_key_at(dir_handle: &std::fs::File) -> io::Result<[u8; 32]> {
+    let mut file = crate::platform::openat_file_nofollow(dir_handle, KEY_FILE)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(refuse("The database key is not a regular file"));
@@ -125,31 +152,36 @@ fn read_key(path: &Path) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 
-fn create_key(dir: &Path, path: &Path) -> io::Result<()> {
+#[cfg(test)]
+fn read_key(path: &Path) -> io::Result<[u8; 32]> {
+    let dir = path.parent().expect("key has a folder");
+    let dir_handle = open_existing_private_dir(dir)?;
+    read_key_at(&dir_handle)
+}
+
+fn create_key_at(dir_handle: &std::fs::File) -> io::Result<()> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| io::Error::other("no random bytes"))?;
-    let target_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid key path"))?;
-    crate::platform::publish_noreplace_at(dir, target_name, &bytes)
+    crate::platform::publish_noreplace_in_dir(dir_handle, KEY_FILE, &bytes)
 }
 
 /// Loads the key, creating it on first use. `guard` is refreshed after a creation so the new file is protected.
 pub(crate) fn load_key(data: &Path, guard: &Protected) -> io::Result<[u8; 32]> {
     let path = key_path(data);
     let dir = path.parent().expect("key has a folder");
-    match read_key(&path) {
+    // Validate and retain the secrets directory handle before any existing-key lookup so a
+    // widened parent DACL/mode or swapped symlink/reparse-point parent is always rejected.
+    let dir_handle = open_or_create_private_dir(dir)?;
+    match read_key_at(&dir_handle) {
         Ok(key) => return Ok(key),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         Err(_) => (),
     }
-    private_dir(dir)?;
-    create_key(dir, &path)?;
+    create_key_at(&dir_handle)?;
     guard.refresh()?;
-    read_key(&path)
+    read_key_at(&dir_handle)
 }
 
 pub(crate) fn seal(key: &[u8; 32], plain: &str) -> io::Result<String> {
@@ -358,6 +390,55 @@ mod tests {
         crate::platform::test_set_path_dacl_sddl(&dir, true, "(A;OICI;FR;;;WD)").unwrap();
         assert!(load_key(&data, &guard).is_err());
         assert!(!key_path(&data).exists());
+    }
+
+    #[test]
+    fn refuses_pre_existing_valid_private_key_when_parent_folder_dacl_or_kind_changes() {
+        let (_t, data, _home, guard) = setup();
+        let dir = data.join("secrets");
+        let path = key_path(&data);
+        let expected = load_key(&data, &guard).unwrap();
+
+        // Change ONLY the parent folder permissions/DACL while leaving the key itself valid & private.
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let err = load_key(&data, &guard).unwrap_err();
+            assert!(err.to_string().contains("private to this user"), "{err}");
+            assert!(read_key(&path).is_err());
+
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+            assert!(load_key(&data, &guard).is_err());
+
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(load_key(&data, &guard).unwrap(), expected);
+
+            // Replacing the parent folder with a symlink to a valid private folder must also be refused.
+            let real_dir = data.join("real-secrets");
+            fs::rename(&dir, &real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &dir).unwrap();
+            let err = load_key(&data, &guard).unwrap_err();
+            assert!(err.to_string().contains("not a folder"), "{err}");
+            assert!(read_key(&path).is_err());
+        }
+        #[cfg(windows)]
+        {
+            // Non-inheriting extra read or child-replace rights on ONLY the parent directory must
+            // refuse loading the pre-existing valid private key inside it.
+            crate::platform::test_set_path_dacl_sddl(&dir, true, "(A;;FR;;;WD)").unwrap();
+            let err = load_key(&data, &guard).unwrap_err();
+            assert!(err.to_string().contains("private to this user"), "{err}");
+            assert!(read_key(&path).is_err());
+
+            // Extra write/delete-child rights on ONLY the parent directory (Users full access on dir).
+            crate::platform::test_set_path_dacl_sddl(&dir, true, "(A;;FA;;;BU)").unwrap();
+            assert!(load_key(&data, &guard).is_err());
+            assert!(read_key(&path).is_err());
+
+            // Restoring protected owner+SYSTEM only allows loading the unchanged key again.
+            crate::platform::test_set_path_dacl_sddl(&dir, true, "").unwrap();
+            assert_eq!(load_key(&data, &guard).unwrap(), expected);
+        }
     }
 
     #[test]

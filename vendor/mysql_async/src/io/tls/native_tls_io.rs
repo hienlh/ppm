@@ -56,8 +56,14 @@ impl Endpoint {
             Endpoint::Secure(_) => unreachable!(),
             #[cfg(unix)]
             Endpoint::Socket(_) => unreachable!(),
-            // PPM-PATCH
-            Endpoint::Custom(_) => unreachable!(),
+            // PPM-PATCH: TLS upgrade on a caller-provided custom stream is only implemented for rustls-tls.
+            Endpoint::Custom(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "TLS over a custom stream requires the rustls-tls feature",
+                )
+                .into());
+            }
         };
 
         Ok(())
