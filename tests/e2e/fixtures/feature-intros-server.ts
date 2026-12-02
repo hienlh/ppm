@@ -118,14 +118,19 @@ async function testRoute(req: Request, path: string): Promise<Response> {
     return json({ ok: true });
   }
   if (path === "/later-day" && req.method === "POST") {
-    // The next app open comes after the skip window: the last counted skip is moved back past it.
+    // The next app open comes after the skip window: the last counted skip is moved back past it,
+    // for the feature named, or for every feature with one when none is (the one screen puts them
+    // all off together).
     const states = (configService.get("feature_intros") ?? {}) as Record<string, { lastSkipAt?: string }>;
-    const id = String(body.id);
-    const last = states[id]?.lastSkipAt;
-    if (!last) return json({ error: "no skip recorded yet" }, 409);
-    const lastSkipAt = new Date(Date.parse(last) - FEATURE_INTRO_SKIP_WINDOW_MS - 60_000).toISOString();
-    configService.set("feature_intros", { ...states, [id]: { ...states[id], lastSkipAt } } as never);
-    return json({ ok: true, lastSkipAt });
+    const ids = typeof body.id === "string" ? [body.id] : Object.keys(states).filter((id) => states[id]?.lastSkipAt);
+    if (ids.length === 0 || ids.some((id) => !states[id]?.lastSkipAt)) return json({ error: "no skip recorded yet" }, 409);
+    const next = { ...states };
+    for (const id of ids) {
+      const lastSkipAt = new Date(Date.parse(states[id]!.lastSkipAt!) - FEATURE_INTRO_SKIP_WINDOW_MS - 60_000).toISOString();
+      next[id] = { ...states[id], lastSkipAt };
+    }
+    configService.set("feature_intros", next as never);
+    return json({ ok: true, ids });
   }
   if (path === "/raw-switch" && req.method === "POST") {
     // `ppm config set` (or an older build) writing a switch with no route seeing it.

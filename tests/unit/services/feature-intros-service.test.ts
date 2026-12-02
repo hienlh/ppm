@@ -3,12 +3,13 @@ import "../../test-setup.ts";
 import { configService } from "../../../src/services/config.service.ts";
 import { getDb, setSessionMetadata } from "../../../src/services/db.service.ts";
 import {
-  answerFeatureIntro, featureIntrosView, isExistingUser, markFeatureIntroSeenInSettings, readFeatureIntroStates,
-  settleFeaturesDecidedInSettings, skipFeatureIntro,
+  answerFeatureIntro, answerFeatureIntros, featureIntrosView, isExistingUser, markFeatureIntroSeenInSettings, readFeatureIntroStates,
+  settleFeaturesDecidedInSettings, settleNewInstall, skipFeatureIntro, skipFeatureIntros,
 } from "../../../src/services/feature-intros.service.ts";
 import { FEATURE_INTROS, MAX_FEATURE_INTRO_SKIPS } from "../../../src/shared/feature-intros.ts";
 import { PPM_TOOLS, ppmToolOn } from "../../../src/shared/ppm-tools.ts";
 import type { ProjectConfig } from "../../../src/types/config.ts";
+import { forgetFeatureIntroSettings } from "../../helpers/forget-feature-intro-settings.ts";
 
 const INTRO = FEATURE_INTROS[0]!;
 /** The features introduced after this one, already answered, so only this one is asked here. */
@@ -140,14 +141,14 @@ describe("scheduled prompts in a chat", () => {
     // An install from before these questions: a new one starts with both switches on, which settles them.
     delete (configService as any).config.remembered_approvals;
     delete (configService as any).config.smart_approvals;
-    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([INTRO.id, SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([INTRO.id, SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
     answerFeatureIntro(INTRO.id, "on");
     for (const tool of THREE) expect(onTools()).not.toContain(tool);
-    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCHEDULES.id, SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
 
     answerFeatureIntro(SCHEDULES.id, "on");
     for (const tool of THREE) expect(onTools()).toContain(tool);
-    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual([SCRIPTS.id, "assistant-full-mode-2026-11", "voice-messages-2026-11", "voice-self-learning-2026-11", "assistant-settings-tools-2026-11", "remembered-approvals-2026-11", "web-browser-2026-11", "telegram-card-desk-2026-11", "agent-org-2026-11", "chat-mode-tool-2026-11", "smart-approvals-2026-11"]);
   });
 
   it("asks apart about script proposals: prompts turned on never agreed to code that runs on this machine", () => {
@@ -246,8 +247,13 @@ describe("Voice self-learning", () => {
   beforeEach(() => configService.set("feature_intros", {}));
   afterEach(() => configService.set("voice_message", { review_before_send: true, words: [], projects: {} }));
 
-  it("is asked only once voice messages are on: it means nothing without them", () => {
+  it("is asked only beside voice messages or once they are on: it means nothing without them", () => {
+    const VOICE = FEATURE_INTROS.find((i) => i.setting === "voice_messages")!;
     configService.set("voice_message", { review_before_send: true, words: [], projects: {} });
+    // Voice messages still open: both are on the one screen, self-learning's switch following voice's.
+    expect(featureIntrosView().pending.map((i) => i.id)).toEqual(expect.arrayContaining([VOICE.id, LEARN.id]));
+    // Voice messages decided off: nothing to learn for.
+    configService.set("feature_intros", { [VOICE.id]: { answer: "off", skips: 0, via: "tour" } });
     expect(featureIntrosView().pending.map((i) => i.id)).not.toContain(LEARN.id);
     configService.set("voice_message", { enabled: true, review_before_send: true, words: [], projects: {} });
     expect(featureIntrosView().pending.map((i) => i.id)).toContain(LEARN.id);
@@ -264,5 +270,81 @@ describe("Voice self-learning", () => {
     configService.set("voice_message", { enabled: true, self_learning: false, review_before_send: true, words: [], projects: {} });
     expect(settleFeaturesDecidedInSettings()).toBe(true);
     expect(readFeatureIntroStates()[LEARN.id]).toMatchObject({ answer: "off", via: "settings" });
+  });
+});
+
+describe("a new install (no chat yet)", () => {
+  beforeEach(() => { configService.set("feature_intros", {}); forgetFeatureIntroSettings(); });
+  afterEach(() => {
+    forgetFeatureIntroSettings();
+    configService.set("voice_message", { review_before_send: true, words: [], projects: {} });
+  });
+
+  it("is asked nothing: every feature takes its recommended answer, recorded as decided and marked NEW", () => {
+    expect(settleNewInstall()).toBe(true);
+    const states = readFeatureIntroStates();
+    for (const intro of FEATURE_INTROS) expect(states[intro.id]).toMatchObject({ answer: intro.recommended, via: "install" });
+    const view = featureIntrosView();
+    expect(view.pending).toEqual([]);
+    expect(view.newInSettings).toEqual(FEATURE_INTROS.map((i) => i.id));
+    // The tool switches say the same thing on every server path.
+    for (const intro of FEATURE_INTROS) {
+      for (const tool of intro.tools) expect(ppmToolOn(ai(), tool)).toBe(intro.recommended === "on");
+    }
+    // Seen once in Settings, the marker goes; settling again changes nothing.
+    for (const id of view.newInSettings) markFeatureIntroSeenInSettings(id);
+    expect(featureIntrosView().newInSettings).toEqual([]);
+    expect(settleNewInstall()).toBe(false);
+  });
+
+  it("turns nothing on that spends the account, sends data somewhere new, runs code or acts without a card", () => {
+    const off = ["session-tools-2026-11", "session-schedules-2026-11", "script-schedule-proposals-2026-11",
+      "assistant-full-mode-2026-11", "voice-messages-2026-11", "web-browser-2026-11", "smart-approvals-2026-11"];
+    for (const id of off) expect(FEATURE_INTROS.find((i) => i.id === id)?.recommended).toBe("off");
+  });
+
+  it("keeps a value already set (a new config's defaults), recorded as the install's and marked NEW", () => {
+    configService.set("ai", { ...ai(), ppm_tools: { create_session: true } });
+    configService.set("smart_approvals", { enabled: true });
+    settleNewInstall();
+    expect(readFeatureIntroStates()[INTRO.id]).toMatchObject({ answer: "on", via: "install" });
+    expect(readFeatureIntroStates()["smart-approvals-2026-11"]).toMatchObject({ answer: "on", via: "install" });
+    expect(ai().ppm_tools?.create_session).toBe(true);
+    expect(featureIntrosView().newInSettings).toContain("smart-approvals-2026-11");
+  });
+
+  it("leaves an install in use alone: its features are asked on one screen", () => {
+    setSessionMetadata("in-use");
+    expect(settleNewInstall()).toBe(false);
+    expect(featureIntrosView().pending.length).toBeGreaterThan(0);
+  });
+});
+
+describe("the one screen of an install in use", () => {
+  beforeEach(() => configService.set("feature_intros", {}));
+  afterEach(() => configService.set("voice_message", { review_before_send: true, words: [], projects: {} }));
+
+  it("saves voice messages before their self-learning, whatever order the switches came in", () => {
+    const VOICE = FEATURE_INTROS.find((i) => i.setting === "voice_messages")!;
+    const LEARN = FEATURE_INTROS.find((i) => i.setting === "voice_self_learning")!;
+    const result = answerFeatureIntros({ [LEARN.id]: "on", [VOICE.id]: "on" });
+    expect(result).toMatchObject({ ok: true, changed: [VOICE.id, LEARN.id] });
+    expect(configService.get("voice_message")).toMatchObject({ enabled: true, self_learning: true });
+  });
+
+  it("writes nothing when one id is unknown", () => {
+    expect(answerFeatureIntros({ [INTRO.id]: "on", nope: "on" })).toMatchObject({ ok: false, status: 404 });
+    expect(readFeatureIntroStates()[INTRO.id]).toBeUndefined();
+    expect(ai().ppm_tools).toBeUndefined();
+  });
+
+  it("puts every feature on it off once, and the third time off for good", () => {
+    const ids = FEATURE_INTROS.slice(0, 2).map((i) => i.id);
+    const day = 24 * 60 * 60 * 1000;
+    const start = Date.now();
+    for (let n = 0; n < MAX_FEATURE_INTRO_SKIPS; n++) {
+      expect(skipFeatureIntros(ids, new Date(start + n * day))).toMatchObject({ ok: true, changed: ids });
+    }
+    for (const id of ids) expect(readFeatureIntroStates()[id]).toMatchObject({ answer: "off", via: "skips" });
   });
 });

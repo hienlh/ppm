@@ -5,6 +5,7 @@ import { configService } from "../../../src/services/config.service.ts";
 import { getDb } from "../../../src/services/db.service.ts";
 import { createFeatureIntroRoutes } from "../../../src/server/routes/feature-intros.ts";
 import { settingsRoutes } from "../../../src/server/routes/settings.ts";
+import { forgetFeatureIntroSettings } from "../../helpers/forget-feature-intro-settings.ts";
 import {
   FEATURE_INTRO_SKIP_WINDOW_MS, FEATURE_INTROS, FEATURE_INTROS_CHANGED_EVENT, type FeatureIntroStates,
 } from "../../../src/shared/feature-intros.ts";
@@ -33,8 +34,13 @@ beforeEach(() => {
   const { ppm_tools: _drop, ...rest } = configService.get("ai");
   configService.set("ai", rest);
   getDb().run("DELETE FROM session_metadata");
+  // An install in use: a new one is given the recommended answers and never asked (tested below).
+  getDb().run("INSERT INTO session_metadata (session_id) VALUES ('in-use')");
 });
-afterEach(() => configService.set("feature_intros", {}));
+afterEach(() => {
+  configService.set("feature_intros", {});
+  getDb().run("DELETE FROM session_metadata");
+});
 
 describe("/api/feature-intros", () => {
   it("lists the pending feature with its copy and whether the install is in use", async () => {
@@ -124,6 +130,68 @@ describe("/api/feature-intros", () => {
 
   it("announces nothing on a read that changes nothing", async () => {
     await view();
+    expect(events).toEqual([]);
+  });
+});
+
+describe("/api/feature-intros on a new install (no chat yet)", () => {
+  beforeEach(() => {
+    getDb().run("DELETE FROM session_metadata");
+    configService.set("feature_intros", {});
+    forgetFeatureIntroSettings();
+  });
+  afterEach(forgetFeatureIntroSettings);
+
+  it("asks nothing: the first read gives every feature its recommended answer and tells every device once", async () => {
+    const data = await view();
+    expect(data.pending).toEqual([]);
+    expect(data.isExistingUser).toBe(false);
+    expect(events).toEqual([{ type: FEATURE_INTROS_CHANGED_EVENT, change: "install" }]);
+    const states = configService.get("feature_intros") as FeatureIntroStates;
+    for (const intro of FEATURE_INTROS) expect(states[intro.id]).toMatchObject({ answer: intro.recommended, via: "install" });
+    // Every feature is NEW in Settings, with the answer it was given, until Settings is opened.
+    expect(data.newInSettings).toEqual(FEATURE_INTROS.map((i) => i.id));
+    expect(data.newInSettingsAnswers).toEqual(Object.fromEntries(FEATURE_INTROS.map((i) => [i.id, i.recommended])));
+    await view();
+    expect(events).toHaveLength(1);
+  });
+});
+
+describe("/api/feature-intros: the one screen", () => {
+  const ids = () => FEATURE_INTROS.slice(0, 3).map((i) => i.id);
+  beforeEach(() => configService.set("feature_intros", {}));
+
+  it("saves every switch on the screen in one request and tells every device once", async () => {
+    const [a, b, c] = ids();
+    const res = await post("/api/feature-intros/answers", { answers: { [a!]: "on", [b!]: "off", [c!]: "on" } });
+    expect(res.status).toBe(200);
+    const states = configService.get("feature_intros") as FeatureIntroStates;
+    expect(states[a!]).toMatchObject({ answer: "on", via: "tour" });
+    expect(states[b!]).toMatchObject({ answer: "off", via: "tour" });
+    expect(states[c!]).toMatchObject({ answer: "on", via: "tour" });
+    expect(events).toEqual([{ type: FEATURE_INTROS_CHANGED_EVENT, change: "answer", ids: [a, b, c] }]);
+    expect(((await view()).pending as Array<{ id: string }>).map((i) => i.id)).not.toContain(a);
+  });
+
+  it("puts every feature on the screen off once, in one request", async () => {
+    const res = await post("/api/feature-intros/skip", { ids: ids() });
+    expect(res.status).toBe(200);
+    const states = configService.get("feature_intros") as FeatureIntroStates;
+    for (const id of ids()) expect(states[id]).toMatchObject({ answer: null, skips: 1 });
+    // A second "Later" in the same sitting counts nothing but still tells the other devices.
+    await post("/api/feature-intros/skip", { ids: ids() });
+    for (const id of ids()) expect((configService.get("feature_intros") as FeatureIntroStates)[id]).toMatchObject({ skips: 1 });
+    expect(events).toEqual(Array(2).fill({ type: FEATURE_INTROS_CHANGED_EVENT, change: "skip", ids: ids() }));
+  });
+
+  it("rejects a bad body or an unknown feature and writes nothing", async () => {
+    for (const body of [{}, { answers: {} }, { answers: [] }, { answers: { [ids()[0]!]: "yes" } }]) {
+      expect((await post("/api/feature-intros/answers", body)).status).toBe(400);
+    }
+    for (const body of [{}, { ids: [] }, { ids: [1] }]) expect((await post("/api/feature-intros/skip", body)).status).toBe(400);
+    expect((await post("/api/feature-intros/answers", { answers: { [ids()[0]!]: "on", nope: "on" } })).status).toBe(404);
+    expect((await post("/api/feature-intros/skip", { ids: [ids()[0], "nope"] })).status).toBe(404);
+    expect(configService.get("feature_intros")).toEqual({});
     expect(events).toEqual([]);
   });
 });

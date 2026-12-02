@@ -111,7 +111,9 @@ try {
   await mobile.getByRole("dialog").filter({ hasText: "Smart mode" }).waitFor({ timeout: 30000 });
   await mobile.waitForTimeout(400);
   await shot(mobile, "phone-390-upgrade-question");
-  await step.getByRole("button", { name: "Turn on" }).click();
+  // Smart is recommended off, so its switch starts off on the one "new features" screen.
+  await step.locator('[data-feature-intro-row="smart-approvals-2026-11"] [role="switch"]').click();
+  await step.getByRole("button", { name: "Save choices", exact: true }).click();
   // The upgrade moves the chats before it changes the default, so once the default is Smart the
   // chat is too; asking the route before that would raise the chat and wait on a card.
   await until("Smart is the default for new chats", async () => {

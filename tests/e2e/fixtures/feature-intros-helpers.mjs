@@ -1,6 +1,6 @@
 // Helpers for the new-feature introduction e2e (tests/e2e/feature-intros-e2e.mjs): a fresh install
 // per scenario (its own fixture server, PPM_HOME and port), seeding one that is already in use,
-// opening a desktop or phone page on it, the tour's feature step, chats and Settings → Tools.
+// opening a desktop or phone page on it, the "PPM has new features" screen, chats and Settings → Tools.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -12,6 +12,7 @@ import { COMPOSER } from "./session-turn-refs-helpers.mjs";
 /** The six tools the first introduced feature covers, as Settings → Tools names them. */
 export const INTRO_TOOLS = ["create_session", "list_session_turns", "read_session_turns", "search_sessions", "send_to_session", "session_status"];
 export const INTRO_TITLE = "Sessions that read and message each other";
+export const INTRO_ID = "session-tools-2026-11";
 export const PROJECT = "alpha";
 const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 };
 
@@ -87,13 +88,18 @@ export async function addProject(install) {
   await install.post("/api/projects", { name: PROJECT, path: alpha });
 }
 
-/** An install somebody already uses: a project and a chat recorded in it. */
+/**
+ * An install somebody already uses: a project and a chat recorded in it. The chat is recorded
+ * before anything reads `/api/feature-intros`: the first read on an install with no chat is what
+ * makes it a new install and gives every feature its recommended answer.
+ */
 export async function seedInUse(install) {
   await addProject(install);
-  assert.equal((await install.view()).isExistingUser, false, "a project alone is not use");
   const chat = await newChat(install, "Earlier chat");
   await install.post("/__intro-test/session-metadata", { sessionId: chat.id });
-  assert.equal((await install.view()).isExistingUser, true, "a recorded chat makes the install one in use");
+  const view = await install.view();
+  assert.equal(view.isExistingUser, true, "a recorded chat makes the install one in use");
+  assert(view.pending.length > 1, "an install in use is still asked");
   return chat;
 }
 
@@ -122,14 +128,19 @@ export async function gotoLoaded(page, url) {
   await asked;
 }
 
-/** The feature step: a dialog named after the feature's title, on desktop and in the phone's sheet. */
-export const featureStep = (page) => page.getByRole("dialog", { name: INTRO_TITLE });
-export const stepButton = (page, name) => featureStep(page).getByRole("button", { name, exact: true });
+/** The one "PPM has new features" screen, on desktop and in the phone's sheet. */
+export const featureScreen = (page) => page.getByRole("dialog", { name: "Choose what to turn on" });
+export const screenButton = (page, name) => featureScreen(page).getByRole("button", { name, exact: true });
+/** One feature's row on the screen, and its switch. */
+export const featureRow = (page, id = INTRO_ID) => featureScreen(page).locator(`[data-feature-intro-row="${id}"]`);
+export const rowSwitch = (page, id = INTRO_ID) => featureRow(page, id).getByRole("switch");
+export const screenRows = (page) => featureScreen(page).locator("[data-feature-intro-row]")
+  .evaluateAll((els) => els.map((e) => e.getAttribute("data-feature-intro-row")));
 
-/** Waits `ms` more after load and asserts the feature step never appeared. */
+/** Waits `ms` more after load and asserts the screen never appeared. */
 export async function assertNotAsked(page, ms = 2000) {
   await page.waitForTimeout(ms);
-  assert.equal(await page.getByText("PPM has new features").count(), 0, "the feature step is not shown");
+  assert.equal(await page.getByText("PPM has new features").count(), 0, "the new-features screen is not shown");
 }
 
 export const tourStatus = (page) => page.evaluate(() => JSON.parse(localStorage.getItem("ppm-onboarding-v1") ?? "null")?.status ?? null);
