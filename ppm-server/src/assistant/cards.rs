@@ -2,7 +2,7 @@ use super::*;
 use axum::extract::Query;
 use std::collections::HashMap;
 
-pub(super) fn routes() -> Router<Server> {
+pub(crate) fn routes() -> Router<Server> {
     use axum::routing::post;
     Router::new().route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
         .route("/api/assistant/cards/{id}/answer",post(answer))

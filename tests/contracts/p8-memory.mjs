@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { mkdirSync,writeFileSync,readFileSync,existsSync,unlinkSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
-// The harness picks the ports (PPM_RS_PORT for ppm-rs, two above for the reference); 8303 when it does not.
+// The harness picks the ports (PPM_RS_PORT for ppm-rs, PPM_TS_PORT/PPM_REF_PORT for the reference).
 const RS_PORT = Number(process.env.PPM_RS_PORT || 8303);
+const TS_PORT = Number(process.env.PPM_TS_PORT || process.env.PPM_REF_PORT || RS_PORT + 2);
 for (const [port, home, file, query] of [
-    [RS_PORT + 2, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+    [TS_PORT, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
     [RS_PORT, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ]) {
     assert.ok(home.startsWith("/scratch/"));
@@ -103,14 +104,75 @@ for (const [port, home, file, query] of [
     const remove = () => request("memory/embedding/install","DELETE");
     assert.deepEqual(await remove(),[200,{ok:true,data:{state:"not-installed"}}]);
     assert.equal(existsSync(localDir),false);
-    if(port===RS_PORT){
-        const started=await request("memory/embedding/install","POST");
-        assert.equal(started[1].data.state,"installing");
-        const deadline=Date.now()+10000;
-        while(!existsSync(localDir+"/installed.json") && Date.now()<deadline) await Bun.sleep(20);
-        assert.equal(JSON.parse(readFileSync(localDir+"/installed.json","utf8")).package,"@huggingface/transformers@4.3.2");
-        assert.equal(readFileSync("/scratch/memory-install-steps","utf8"),"packages\nwarm\n");
-        assert.deepEqual(await remove(),[200,{ok:true,data:{state:"not-installed"}}]);
+    // Pair POST /api/memory/embedding/install on BOTH servers:
+    // - TS spawns real `bun add @huggingface/transformers@4.3.2` + `embed-host.mjs --warm`,
+    //   satisfied offline by a loopback stub npm registry pointed to by `/scratch/home/.bunfig.toml`.
+    // - Rust spawns `/scratch/bin/bun` (`memory-fixture-bun.sh`), verifying exact step order (`packages\nwarm\n`).
+    {
+        const side = port === RS_PORT ? "rust" : "reference";
+        let regSrv = null;
+        let regHits = [];
+        const bunfigPath = "/scratch/home/.bunfig.toml";
+        if (port !== RS_PORT) {
+            const stage = "/scratch/memory-fake-pkg";
+            mkdirSync(stage + "/package", { recursive: true });
+            writeFileSync(stage + "/package/package.json", JSON.stringify({
+                name: "@huggingface/transformers",
+                version: "4.3.2",
+                type: "module",
+                main: "index.js",
+            }));
+            writeFileSync(stage + "/package/index.js", "export const env = {}; export async function pipeline() { return async (t) => ({ tolist: () => t.map(() => [0.1, 0.2, 0.3]) }); }\n");
+            const tarRes = Bun.spawnSync(["tar", "-czf", stage + "/pkg.tgz", "-C", stage, "package"]);
+            assert.equal(tarRes.exitCode, 0, "failed to pack stub @huggingface/transformers tarball");
+            const tgz = await Bun.file(stage + "/pkg.tgz").arrayBuffer();
+            regSrv = Bun.serve({
+                hostname: "127.0.0.1",
+                port: 0,
+                fetch(req) {
+                    const u = new URL(req.url);
+                    regHits.push(u.pathname);
+                    if (u.pathname.endsWith(".tgz")) {
+                        return new Response(tgz, { headers: { "content-type": "application/gzip" } });
+                    }
+                    return Response.json({
+                        name: "@huggingface/transformers",
+                        "dist-tags": { latest: "4.3.2" },
+                        versions: {
+                            "4.3.2": {
+                                name: "@huggingface/transformers",
+                                version: "4.3.2",
+                                type: "module",
+                                main: "index.js",
+                                dist: { tarball: `http://127.0.0.1:${regSrv.port}/transformers-4.3.2.tgz` },
+                            },
+                        },
+                    });
+                },
+            });
+            writeFileSync(bunfigPath, `[install]\nregistry = "http://127.0.0.1:${regSrv.port}/"\n`);
+        }
+        try {
+            const started = await request("memory/embedding/install","POST");
+            assert.equal(started[0],200,JSON.stringify(started));
+            assert.equal(started[1].data.state,"installing",JSON.stringify(started));
+            const deadline = Date.now()+10000;
+            while(!existsSync(localDir+"/installed.json") && Date.now()<deadline) await Bun.sleep(20);
+            assert.ok(existsSync(localDir+"/installed.json"),"installed.json missing on "+side);
+            assert.equal(JSON.parse(readFileSync(localDir+"/installed.json","utf8")).package,"@huggingface/transformers@4.3.2");
+            if (port === RS_PORT) {
+                assert.equal(readFileSync("/scratch/memory-install-steps","utf8"),"packages\nwarm\n");
+            } else {
+                assert.ok(regHits.some((p) => p.endsWith(".tgz")), "TS did not fetch stub package tarball: " + JSON.stringify(regHits));
+            }
+            const readyStatus = (await request("memory/status","GET"))[1].data.embedding.install;
+            assert.deepEqual(readyStatus,{state:"ready"});
+            assert.deepEqual(await remove(),[200,{ok:true,data:{state:"not-installed"}}]);
+            assert.equal(existsSync(localDir),false);
+        } finally {
+            if (regSrv) regSrv.stop(true);
+            if (existsSync(bunfigPath)) unlinkSync(bunfigPath);
+        }
     }
     const sync=()=>request("memory/sync","POST");
     assert.deepEqual(await sync(),[409,{ok:false,error:"PPM memory is off"}]);

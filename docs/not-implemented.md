@@ -1,6 +1,6 @@
 # Valid-request coverage for HTTP 501
 
-This inventory was taken at `66502256`. Reference paths and line numbers refer to the pinned TypeScript commit `b22b8718`. A sweep that supplies an unknown ID does not establish the outcome for an existing object.
+This inventory was audited on `p8-valid-requests` against pinned TypeScript commit `b22b8718` (`rg -n 'NOT_IMPLEMENTED' ppm-server/src` returns only `files/media.rs:191` and the deferred catch-all at `main.rs:352`). A sweep that supplies an unknown ID does not establish the outcome for an existing object; every P8 route's valid-request paired fixture is listed in [p8-route-coverage.md](p8-route-coverage.md).
 
 | Rust location in ppm-server/src | Condition | Evidence or work remaining |
 | --- | --- | --- |
@@ -15,6 +15,8 @@ This inventory was taken at `66502256`. Reference paths and line numbers refer t
 | main.rs:365 (removed) | Unknown API path or an unmounted feature | Removed temporary 501 catch-all and `ServeDir`. Replaced with `static_files.rs` + Hono-parity `/api`, `/s`, asset, and SPA fallbacks, paired against TS `b22b8718` in `tests/contracts/sweep-fallback.mjs` (387 checks, 0 failures), `basic-coverage-sweep`, `p9-guest`, `p9-preview`, `basic-tab-tools`, `p10-loopback`, `p10-cli`, `p10-debug`, `p8-route-coverage`, and `p9-route-coverage`. Only `files/media.rs:191` retains `StatusCode::NOT_IMPLEMENTED` (TS parity). |
 | metrics.rs:125 | Full process metrics requested | `basic-system-processes` pairs the full stream on disposable processes, including grouping, command redaction and subscription lifetime. Metrics implementation and fixture from `0af0ee1e`. The fixture does not compare GPU or per-device measurements. |
 
-The tab tools endpoint needs a valid chat capability fixture as well. Its guard-only checks cannot verify opening files and previews or calling memory, journal and session-turn tools.
+Paired live-capability MCP coverage:
+- `/api/tab-tools-mcp`: paired `p8-tab-tools` exercises real CLI calls with live chat capability tokens (`open_file`, `open_preview`, memory, journal, and session-turn tools); see [deviations.md](deviations.md) for the remaining unported tab tools (`work_stats`, `search_sessions`).
+- `/api/assistant-mcp`, `/api/sessions-mcp`, and `/api/specs-mcp`: paired `p8-valid-requests` exercises all 7 HTTP methods (`GET`, `POST`, `DELETE`, `PUT`, `PATCH`, `OPTIONS`, `HEAD`) both without a token (unauth, login-token refusal, malformed Bearer, Origin refusal, CORS preflight) and with live Codex capability tokens (ordinary and Assistant sessions), alongside `p8-spec-mcp`, `p6-controls`, `p8-schedules`, and `p8-assistant`.
 
 `basic-provider-file-capture` starts a chat on each server with a fixture CLI. Its Edit tool sends the registered pre-write callback, edits the scratch file, then sends the post-write callback. The fixture compares the captured snapshot, tool ID, phases, hashes and text, then applies turn revert and undo and checks the bytes on disk.

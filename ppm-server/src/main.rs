@@ -12,6 +12,7 @@ mod journal;
 mod extensions;
 mod lsp;
 mod codex;
+mod provider_input;
 mod chat;
 mod claude;
 mod accounts;
@@ -601,6 +602,7 @@ async fn minimal_mode_guard(
 #[cfg(test)]
 pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
     let home = home.as_ref().to_path_buf();
+    std::fs::create_dir_all(&home).expect("create test home");
     let db = storage::open(&home).expect("open test db");
     let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
     let db_id = platform::file_identity_from_path(&home.join("ppm-rs.db")).expect("stat test db");

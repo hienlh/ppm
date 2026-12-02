@@ -727,7 +727,7 @@ pub(crate) async fn call_answer_approval(s: &Server, caller: &str, args: Value) 
     if let Some(ref ans) = answers_by_id {
         answer["answersById"] = ans.clone();
     }
-    if !still_waiting || s.chats.answer_approval(s, &session_id, &request_id, &answer, "assistant").as_deref() != Some("answered") {
+    if !still_waiting || s.chats.answer_approval(s, &session_id, &request_id, &answer, "assistant").await.as_deref() != Some("answered") {
         return Err(Refusal::Text("Not answered: that card was already answered elsewhere, or is no longer waiting. Nothing was sent to it.".into()));
     }
 

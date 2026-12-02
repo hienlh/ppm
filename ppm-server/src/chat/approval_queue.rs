@@ -1,8 +1,40 @@
 //! Only the visible card goes in the reconnect snapshot. Provider requests take priority,
 //! while PPM requests can still be settled by their HTTP brokers while waiting.
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
-use tokio::sync::broadcast;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, watch, Notify};
+
+static NEXT_CLAIM_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Every resolution published per request id (lifecycle reason, approved), for tests: the lifecycle port is one global
+/// that other tests replace, so a test reads what was published for its own request here.
+#[cfg(test)]
+pub(super) static RESOLVED_LOG: std::sync::LazyLock<Mutex<HashMap<String, Vec<(&'static str, bool)>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimPhase {
+    /// Claimed by a caller (WS / HTTP / Telegram / extension timeout); queued for the actor and
+    /// not yet dispatched to the provider. May be atomically cancelled by its owner before dispatch.
+    Queued(u64),
+    /// Actor verified the claim token and is actively writing to the provider (or answering a held
+    /// card). Only the actor may move a request out of `Dispatching`.
+    Dispatching(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClaimOutcome {
+    /// Caller exclusively claimed the open provider card under `token`.
+    Claimed { card: Value, token: u64 },
+    /// Card is still pending in `Cards`, but another caller's claim (`Queued` or `Dispatching`) is
+    /// currently in flight. Callers must NOT treat this as definitive stale or close the DB card.
+    Busy,
+    /// Card is definitively absent (already finished/withdrawn/expired) or is a non-provider card
+    /// (`ppm:*` or `origin == "endpoint"`).
+    Missing,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct ResolvedCard {
@@ -26,7 +58,128 @@ impl ResolvedCard {
 pub(super) struct Cards {
     provider: VecDeque<Value>,
     ppm: VecDeque<Value>,
-    claimed: HashSet<String>,
+    /// Exclusive claim state for each in-flight provider approval request.
+    claims: HashMap<String, ClaimPhase>,
+    /// Decisions the provider took whose durable card write is not stored yet. Each has one writer, the task
+    /// `hold_persist` was called for; anyone else only nudges it and watches for the write, so nothing a caller
+    /// holds can be left behind when the caller is dropped. They outlive the turn: the mirrored card waits on them.
+    persists: HashMap<String, PersistEntry>,
+    /// Forced declines in flight (`DeclineGuard`): a superseded card whose decline is being written. Like a dispatch, its
+    /// card is left to the decline's owner by `close`.
+    declining: std::collections::HashSet<String>,
+    /// Set once the chat is deleted (`close`), and never unset: no card is admitted any more (`offer` refuses, `claim`
+    /// finds nothing to claim), nothing is shown, and the cards whose decision was in flight are left to their owners,
+    /// which end them (this is what a dispatch or decline given back ends its card with).
+    closing: Option<Closing>,
+}
+
+/// What ending a closed chat's card needs, kept by `close` for a dispatch that is given back afterwards.
+#[derive(Clone)]
+pub(super) struct Closing {
+    pub(super) state: Arc<Mutex<Value>>,
+    pub(super) events: broadcast::Sender<Value>,
+    pub(super) reason: &'static str,
+}
+
+/// What callers see of a pending durable write: a nudge for its writer, and whether it has been stored.
+struct PersistEntry {
+    nudge: Arc<Notify>,
+    written: watch::Receiver<bool>,
+    /// The decision the provider took (`socket::decision_key`), so a caller can tell its own from another's.
+    decision: Value,
+}
+
+/// The writer's side of a pending durable write (`Cards::hold_persist`).
+pub(super) struct PersistWriter {
+    pub(super) nudge: Arc<Notify>,
+    pub(super) written: watch::Sender<bool>,
+}
+
+/// Owns a request's `Dispatching(token)` while the actor writes the decision to the provider and settles it. Dropped
+/// at any point — the write failed, or the actor's future went away mid-await — it hands the request back
+/// (`Dispatching(token) -> Open`), unless the decision already moved it on (finished, or a newer claim): the release
+/// is checked against the token, so it never undoes anything but its own dispatch.
+pub(super) struct DispatchGuard {
+    cards: Arc<Mutex<Cards>>,
+    id: String,
+    token: u64,
+}
+
+impl DispatchGuard {
+    /// `begin_dispatch`, owned by the returned guard; `None` when the claim is not `Queued(token)`.
+    pub(super) fn begin(cards: &Arc<Mutex<Cards>>, id: &str, token: u64) -> Option<Self> {
+        cards.lock().unwrap().begin_dispatch(id, token).then(|| Self { cards: cards.clone(), id: id.to_owned(), token })
+    }
+}
+
+/// Owns a forced decline (a superseded card the provider is told to decline) while it is written: a chat closed
+/// meanwhile leaves the card to it (`Cards::close`). The decline's task ends the card on success; dropped without that
+/// (the write failed, or the task went away), the guard ends a card a close left as the close ends every card.
+pub(super) struct DeclineGuard {
+    cards: Arc<Mutex<Cards>>,
+    id: String,
+}
+
+impl DeclineGuard {
+    /// `None` once the chat is closed: the close ended the card, so no decline is to be written for it. The check and
+    /// the ownership are one critical section, so a close either finds the card owned or the decline never begins.
+    pub(super) fn begin(cards: &Arc<Mutex<Cards>>, id: &str) -> Option<Self> {
+        let mut guard = cards.lock().unwrap();
+        if guard.closing.is_some() {
+            return None;
+        }
+        guard.declining.insert(id.to_owned());
+        Some(Self { cards: cards.clone(), id: id.to_owned() })
+    }
+}
+
+impl Drop for DeclineGuard {
+    fn drop(&mut self) {
+        let id = self.id.clone();
+        give_back(&self.cards, &id, |cards| {
+            cards.declining.remove(&id);
+            true
+        });
+    }
+}
+
+/// An owner's give-back (`release`, which answers whether the card is now unowned) and, on a closed chat, the end of
+/// the card it leaves, as one critical section taken state then cards: no cleanup can see the card unowned before the
+/// close's reason is published for it, so it ends once, as the close ends every card (Hold 14). On an open chat the
+/// give-back needs only the cards lock, and the check that the chat is open is under that same lock.
+fn give_back(cards: &Arc<Mutex<Cards>>, id: &str, mut release: impl FnMut(&mut Cards) -> bool) {
+    let closing = {
+        let mut guard = cards.lock().unwrap();
+        match guard.closing.clone() {
+            None => {
+                release(&mut guard);
+                return;
+            }
+            Some(closing) => closing,
+        }
+    };
+    // Still the owner here: whatever ends cards meanwhile leaves this one alone.
+    let mut state = closing.state.lock().unwrap();
+    let mut guard = cards.lock().unwrap();
+    if release(&mut guard) && guard.has(&state, id) {
+        guard.finish(&mut state, &closing.events, id, Some(ResolvedCard::ended(false, closing.reason, true)));
+    }
+}
+
+impl std::fmt::Debug for DispatchGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DispatchGuard({}, {})", self.id, self.token)
+    }
+}
+
+impl Drop for DispatchGuard {
+    /// On a chat closed while this dispatch was in flight, a dispatch given back with no decision taken (the write
+    /// failed, or nothing was written) ends its card as the close ended every other one, in the give-back's own
+    /// critical section (`give_back`).
+    fn drop(&mut self) {
+        let (id, token) = (self.id.clone(), self.token);
+        give_back(&self.cards, &id, |cards| cards.release_dispatch(&id, token) && !cards.persists.contains_key(&id));
+    }
 }
 
 /// The kind of a card answered only with a password typed into PPM.
@@ -74,6 +227,8 @@ impl Cards {
 
     fn publish_resolved(state: &Value, events: &broadcast::Sender<Value>, request_id: &str, r: ResolvedCard) {
         use crate::assistant::telegram::ports::{self, Lifecycle};
+        #[cfg(test)]
+        RESOLVED_LOG.lock().unwrap().entry(request_id.to_owned()).or_default().push((r.reason, r.approved));
         let by = (r.reason == "answered").then_some(r.by).flatten();
         if let (Some(ports), Some(session)) = (ports::get(), state["sessionId"].as_str()) {
             let _ = ports.lifecycle.send(Lifecycle::ApprovalResolved {
@@ -95,7 +250,6 @@ impl Cards {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn has(&self, state: &Value, id: &str) -> bool {
         state["pendingApproval"]["requestId"] == id
             || self.provider.iter().any(|c| c["requestId"] == id)
@@ -117,22 +271,99 @@ impl Cards {
             .cloned()
     }
 
-    /// Claims one waiting non-password card for a single server-side settlement so two rapid
-    /// presses (e.g. Telegram + Assistant mirror) cannot double-settle or double-tally the card.
-    pub(super) fn claim(&mut self, state: &Value, id: &str) -> Option<Value> {
-        if self.claimed.contains(id) {
-            return None;
+    /// Atomically claims one waiting provider card (`Open -> Queued(token)`).
+    /// Distinguishes an in-flight claim (`Busy`, card still exists so callers must NOT mark the DB
+    /// card stale) from a definitively absent or non-provider card (`Missing`).
+    pub(super) fn claim(&mut self, state: &Value, id: &str) -> ClaimOutcome {
+        // The provider has decided; only the durable write is left, and only its writer writes it.
+        if self.persists.contains_key(id) {
+            return ClaimOutcome::Busy;
         }
-        let card = self.find(state, id)?;
-        if matches!(card["tool"].as_str(), Some("ppm:db_execute" | "ppm:vault")) {
-            return None;
+        // A closed chat takes no answer: a card still here is its owner's.
+        if self.closing.is_some() {
+            return if self.find(state, id).is_some() { ClaimOutcome::Busy } else { ClaimOutcome::Missing };
         }
-        self.claimed.insert(id.to_owned());
-        Some(card)
+        let Some(card) = self.find(state, id) else {
+            return ClaimOutcome::Missing;
+        };
+        if is_ppm(&card) || card["origin"] == "endpoint" {
+            return ClaimOutcome::Missing;
+        }
+        if self.claims.contains_key(id) {
+            return ClaimOutcome::Busy;
+        }
+        let token = NEXT_CLAIM_TOKEN.fetch_add(1, Ordering::Relaxed);
+        self.claims.insert(id.to_owned(), ClaimPhase::Queued(token));
+        ClaimOutcome::Claimed { card, token }
     }
 
-    pub(super) fn unclaim(&mut self, id: &str) {
-        self.claimed.remove(id);
+    /// Atomically cancels an owned claim ONLY if it is still `Queued(token)` (not yet popped and
+    /// dispatched by the actor). If the actor has already transitioned the claim to
+    /// `Dispatching(token)`, ownership remains with the actor and this returns `false`.
+    pub(super) fn cancel_queued(&mut self, id: &str, token: u64) -> bool {
+        if self.claims.get(id) == Some(&ClaimPhase::Queued(token)) {
+            self.claims.remove(id);
+            return true;
+        }
+        false
+    }
+
+    /// Actor-only transition `Queued(token) -> Dispatching(token)`. Returns `false` if the claim
+    /// was already cancelled before dispatch, belongs to a different token, or is already gone;
+    /// the actor MUST NOT write to the provider when this returns `false`.
+    pub(super) fn begin_dispatch(&mut self, id: &str, token: u64) -> bool {
+        if let Some(phase) = self.claims.get_mut(id) {
+            if *phase == ClaimPhase::Queued(token) {
+                *phase = ClaimPhase::Dispatching(token);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Actor-only rollback `Dispatching(token) -> Open` when writing the decision to the provider
+    /// fails, allowing a future caller to retry.
+    pub(super) fn release_dispatch(&mut self, id: &str, token: u64) -> bool {
+        if self.claims.get(id) == Some(&ClaimPhase::Dispatching(token)) {
+            self.claims.remove(id);
+            return true;
+        }
+        false
+    }
+
+    /// Records that the provider took a decision for `id` whose card is still to be written, before anything is
+    /// written: from here every claim on `id` is busy (no second provider write) and the returned writer is the
+    /// only one that writes it.
+    pub(super) fn hold_persist(&mut self, id: &str, decision: Value) -> PersistWriter {
+        let nudge = Arc::new(Notify::new());
+        let (tx, rx) = watch::channel(false);
+        self.persists.insert(id.to_owned(), PersistEntry { nudge: nudge.clone(), written: rx, decision });
+        PersistWriter { nudge, written: tx }
+    }
+
+    /// A pending durable write's nudge, its outcome and the decision it stores, for a caller that wants it written
+    /// now; nothing is held.
+    pub(super) fn persist_watch(&self, id: &str) -> Option<(Arc<Notify>, watch::Receiver<bool>, Value)> {
+        self.persists.get(id).map(|e| (e.nudge.clone(), e.written.clone(), e.decision.clone()))
+    }
+
+    /// The writer is done with `id`: stored, or given up.
+    pub(super) fn end_persist(&mut self, id: &str) {
+        self.persists.remove(id);
+    }
+
+    /// Whether a decision the provider took for `id` still waits for its durable write.
+    pub(super) fn persist_waiting(&self, id: &str) -> bool {
+        self.persists.contains_key(id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn claim_phase(&self, id: &str) -> Option<ClaimPhase> {
+        self.claims.get(id).copied()
+    }
+
+    pub(super) fn is_ppm_card(card: &Value) -> bool {
+        is_ppm(card)
     }
 
     pub(super) fn offer(
@@ -141,6 +372,11 @@ impl Cards {
         events: &broadcast::Sender<Value>,
         card: Value,
     ) -> Option<Value> {
+        // Refused, with nothing published, once the chat is closed; callers that act before offering ask `is_closed`
+        // first, under the same state lock.
+        if self.closing.is_some() {
+            return None;
+        }
         let current = &mut state["pendingApproval"];
         if current.is_null() {
             *current = card.clone();
@@ -167,7 +403,7 @@ impl Cards {
         id: &str,
         resolved: Option<ResolvedCard>,
     ) -> Option<Value> {
-        self.claimed.remove(id);
+        self.claims.remove(id);
         if state["pendingApproval"]["requestId"] != id {
             let before = self.ppm.len() + self.provider.len();
             self.ppm.retain(|card| card["requestId"] != id);
@@ -185,7 +421,8 @@ impl Cards {
         if let Some(r) = resolved {
             Self::publish_resolved(state, events, id, r);
         }
-        let next = self.provider.pop_front().or_else(|| self.ppm.pop_front());
+        // A closed chat shows nothing more: what is left queued is in flight and ends on its own.
+        let next = if self.closing.is_some() { None } else { self.provider.pop_front().or_else(|| self.ppm.pop_front()) };
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
         if let Some(card) = &next {
             Self::publish_shown(state, events, card.clone());
@@ -193,7 +430,25 @@ impl Cards {
         next
     }
 
-    /// Clears the visible card and every queued card, emitting `Lifecycle::ApprovalResolved` for each.
+    /// Whether the chat is closed (`close`): checked under the chat's state lock before anything a card's admission does.
+    pub(super) fn is_closed(&self) -> bool {
+        self.closing.is_some()
+    }
+
+    /// A deleted chat's `clear_all`, except for the cards whose decision is in flight: a dispatch writing it to the
+    /// provider (`Dispatching`), a decision the provider took whose writer still has to store it and end the card
+    /// (`persists`), or a forced decline being written (`declining`). Those stay for their owner, which publishes how
+    /// each really ended (the writer `answered`, a decline `superseded_by_message`, a dispatch or decline given back
+    /// `closing.reason`), so every card ends once and a card the provider acted on is never announced as cancelled first.
+    /// From here the chat is closed for good.
+    pub(super) fn close(&mut self, state: &mut Value, events: &broadcast::Sender<Value>, closing: Closing) {
+        let reason = closing.reason;
+        self.closing = Some(closing);
+        self.end_all(state, events, reason, true);
+    }
+
+    /// Clears the visible card and every queued card, emitting `Lifecycle::ApprovalResolved` for each. On a closed chat
+    /// the cards whose owner still holds them stay for it, as `close` left them.
     pub(super) fn clear_all(
         &mut self,
         state: &mut Value,
@@ -201,19 +456,39 @@ impl Cards {
         reason: &'static str,
         announce_ws: bool,
     ) {
-        self.claimed.clear();
-        let visible = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
-        state["pendingApproval"] = Value::Null;
-        let queued: Vec<String> = self
-            .provider
-            .drain(..)
-            .chain(self.ppm.drain(..))
-            .filter_map(|c| c["requestId"].as_str().map(str::to_owned))
-            .collect();
-        if let Some(id) = visible {
-            Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, announce_ws));
+        self.end_all(state, events, reason, announce_ws);
+    }
+
+    fn end_all(&mut self, state: &mut Value, events: &broadcast::Sender<Value>, reason: &'static str, announce_ws: bool) {
+        let closed = self.closing.is_some();
+        if closed {
+            self.claims.retain(|_, phase| matches!(phase, ClaimPhase::Dispatching(_)));
+        } else {
+            self.claims.clear();
         }
-        for id in queued {
+        let (claims, persists, declining) = (&self.claims, &self.persists, &self.declining);
+        let kept = |card: &Value| {
+            closed
+                && card["requestId"].as_str().is_some_and(|id| claims.contains_key(id) || persists.contains_key(id) || declining.contains(id))
+        };
+        if !state["pendingApproval"].is_null() && !kept(&state["pendingApproval"]) {
+            let id = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
+            state["pendingApproval"] = Value::Null;
+            if let Some(id) = id {
+                Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, announce_ws));
+            }
+        }
+        let mut ended = Vec::new();
+        for queue in [&mut self.provider, &mut self.ppm] {
+            queue.retain(|card| {
+                let keep = kept(card);
+                if !keep {
+                    ended.extend(card["requestId"].as_str().map(str::to_owned));
+                }
+                keep
+            });
+        }
+        for id in ended {
             Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, false));
         }
     }
@@ -259,6 +534,73 @@ mod tests {
         assert_eq!(resolved, json!({"type":"approval_resolved","requestId":"db","approved":false,"answers":null}));
         assert!(state["pendingApproval"].is_null());
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn claim_state_machine_enforces_ownership_busy_cancel_and_dispatch() {
+        let (events, _rx) = broadcast::channel(8);
+        let mut cards = Cards::default();
+        let mut state = json!({"pendingApproval": null});
+        cards.offer(&mut state, &events, json!({"requestId":"v1","tool":"ppm:vault"}));
+        cards.offer(&mut state, &events, json!({"requestId":"d1","tool":"ppm:db_execute"}));
+        cards.offer(&mut state, &events, json!({"requestId":"c1","tool":"ppm:session_collab"}));
+        cards.offer(&mut state, &events, json!({"requestId":"e1","tool":"Bash","origin":"endpoint"}));
+        cards.offer(&mut state, &events, json!({"requestId":"p1","tool":"Bash","input":{"command":"echo hi"}}));
+        assert!(cards.find(&state, "v1").is_some());
+        assert!(cards.find(&state, "p1").is_some());
+        assert_eq!(cards.claim(&state, "v1"), ClaimOutcome::Missing);
+        assert_eq!(cards.claim(&state, "d1"), ClaimOutcome::Missing);
+        assert_eq!(cards.claim(&state, "c1"), ClaimOutcome::Missing);
+        assert_eq!(cards.claim(&state, "e1"), ClaimOutcome::Missing);
+        assert_eq!(cards.claim(&state, "absent"), ClaimOutcome::Missing);
+
+        // Open -> Queued(t1); competing caller sees Busy (not Missing).
+        let t1 = match cards.claim(&state, "p1") {
+            ClaimOutcome::Claimed { token, .. } => token,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert_eq!(cards.claim_phase("p1"), Some(ClaimPhase::Queued(t1)));
+        assert_eq!(cards.claim(&state, "p1"), ClaimOutcome::Busy);
+
+        // Wrong token cannot cancel or begin_dispatch.
+        assert!(!cards.cancel_queued("p1", t1 + 999));
+        assert!(!cards.begin_dispatch("p1", t1 + 999));
+        assert_eq!(cards.claim_phase("p1"), Some(ClaimPhase::Queued(t1)));
+
+        // Owner cancels while Queued(t1) -> Open; delayed actor with t1 is refused by begin_dispatch.
+        assert!(cards.cancel_queued("p1", t1));
+        assert_eq!(cards.claim_phase("p1"), None);
+        assert!(!cards.begin_dispatch("p1", t1));
+
+        // Retry claims Open -> Queued(t2); actor moves Queued(t2) -> Dispatching(t2).
+        let t2 = match cards.claim(&state, "p1") {
+            ClaimOutcome::Claimed { token, .. } => token,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert_ne!(t1, t2);
+        assert!(cards.begin_dispatch("p1", t2));
+        assert_eq!(cards.claim_phase("p1"), Some(ClaimPhase::Dispatching(t2)));
+        assert_eq!(cards.claim(&state, "p1"), ClaimOutcome::Busy);
+
+        // Once Dispatching(t2), caller timeout/cancel CANNOT release ownership and begin_dispatch cannot run twice.
+        assert!(!cards.cancel_queued("p1", t2));
+        assert!(!cards.begin_dispatch("p1", t2));
+        assert_eq!(cards.claim_phase("p1"), Some(ClaimPhase::Dispatching(t2)));
+
+        // Actor rollback on write failure: Dispatching(t2) -> Open.
+        assert!(!cards.release_dispatch("p1", t1));
+        assert!(cards.release_dispatch("p1", t2));
+        assert_eq!(cards.claim_phase("p1"), None);
+
+        // Final claim -> Dispatching(t3) -> finish -> Missing.
+        let t3 = match cards.claim(&state, "p1") {
+            ClaimOutcome::Claimed { token, .. } => token,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert!(cards.begin_dispatch("p1", t3));
+        cards.finish(&mut state, &events, "p1", None);
+        assert_eq!(cards.claim_phase("p1"), None);
+        assert_eq!(cards.claim(&state, "p1"), ClaimOutcome::Missing);
     }
 
     #[test]

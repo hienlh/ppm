@@ -2,14 +2,15 @@ use crate::accounts::CliLogin;
 use serde_json::{json, Value};
 use std::{io, path::Path, process::Stdio};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, ChildStdout, Command},
 };
+use crate::provider_input::ProviderInput;
 
 /// Newline-delimited JSON on the pinned Claude CLI's stdio transport.
 pub struct Connection {
     child: Child,
-    input: ChildStdin,
+    input: ProviderInput,
     output: BufReader<ChildStdout>,
     partial_frame: Vec<u8>,
 }
@@ -56,7 +57,7 @@ impl Connection {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
-        let input = child.stdin.take().expect("piped stdin");
+        let input = ProviderInput::new(child.stdin.take().expect("piped stdin"));
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
         Ok(Self {
             child,
@@ -67,10 +68,12 @@ impl Connection {
     }
 
     pub async fn send(&mut self, frame: &Value) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(frame)?;
-        bytes.push(b'\n');
-        self.input.write_all(&bytes).await?;
-        self.input.flush().await
+        self.input.send(frame).await
+    }
+
+    /// `send` as an owned future: a task that runs it finishes the write and the flush whoever started it.
+    pub(crate) fn send_owned(&self, frame: &Value) -> impl std::future::Future<Output = io::Result<()>> + Send + 'static {
+        self.input.send_owned(frame)
     }
 
     pub async fn receive(&mut self) -> io::Result<Value> {
@@ -135,7 +138,7 @@ impl Connection {
     }
 
     pub async fn finish(mut self) -> io::Result<()> {
-        drop(self.input);
+        self.input.close().await;
         if self.child.wait().await?.success() {
             Ok(())
         } else {

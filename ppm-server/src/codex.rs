@@ -33,13 +33,14 @@ pub(crate) fn permission(
 
 use std::{io, path::Path, process::Stdio};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, ChildStdout, Command},
 };
+use crate::provider_input::ProviderInput;
 
 pub(crate) struct Client {
     child: Child,
-    input: ChildStdin,
+    input: ProviderInput,
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
     next: u64,
@@ -87,7 +88,7 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let input = child.stdin.take().unwrap();
+        let input = ProviderInput::new(child.stdin.take().unwrap());
         let output = BufReader::new(child.stdout.take().unwrap());
         let mut rpc = Self {
             child,
@@ -100,10 +101,13 @@ impl Client {
         rpc.send(&json!({"method":"initialized"})).await?;
         Ok(rpc)
     }
+    /// The frame is written once it is flushed too: on Windows `write_all` returns as soon as the write is queued.
     pub async fn send(&mut self, frame: &Value) -> io::Result<()> {
-        let mut data = serde_json::to_vec(frame)?;
-        data.push(b'\n');
-        self.input.write_all(&data).await
+        self.input.send(frame).await
+    }
+    /// `send` as an owned future: a task that runs it finishes the write and the flush whoever started it.
+    pub(crate) fn send_owned(&self, frame: &Value) -> impl std::future::Future<Output = io::Result<()>> + Send + 'static {
+        self.input.send_owned(frame)
     }
     pub async fn call(&mut self, method: &str, params: Value) -> io::Result<u64> {
         self.next += 1;
@@ -146,7 +150,7 @@ impl Client {
         }).await?
     }
     pub async fn close(mut self) {
-        drop(self.input);
+        self.input.close().await;
         if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
             .await
             .is_err()

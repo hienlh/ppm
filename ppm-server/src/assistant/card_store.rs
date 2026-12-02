@@ -155,10 +155,290 @@ pub async fn announce_screens(s: &Server, card: &Value, waiting_moved: bool) {
     }
 }
 
+const EXPIRED_REASON: &str = "expired";
+const EXPIRED_NOTE: &str = "Expired: nobody answered in time, so nothing was done";
+
+/// Collects every non-empty session identifier for `session_ids`, expanding `codex_sessions`
+/// row/thread aliases when the table is present.
+pub fn session_aliases(db: &Connection, session_ids: &[&str]) -> rusqlite::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for &id in session_ids {
+        if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+            out.push(id.to_owned());
+        }
+    }
+    let has_codex_sessions: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_sessions')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_codex_sessions {
+        let seed = out.clone();
+        for id in &seed {
+            let mut stmt = db.prepare_cached(
+                "SELECT id FROM codex_sessions WHERE thread_id = ?1 \
+                 UNION SELECT thread_id FROM codex_sessions WHERE id = ?1",
+            )?;
+            let rows = stmt.query_map([id], |r| r.get::<_, Option<String>>(0))?;
+            for row in rows {
+                if let Some(alias) = row? {
+                    if !alias.is_empty() && !out.contains(&alias) {
+                        out.push(alias);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Mirrors TS `manager-signals.ts:onApprovalResolved`, tightened to scope by the owning session
+/// (including canonical/row aliases) as well as `requestId` so coinciding provider-local IDs on
+/// two distinct chats never resolve the wrong chat's card.
+pub fn resolve_open_request_card_in_db(
+    db: &mut Connection,
+    session_ids: &[&str],
+    request_id: &str,
+    approved: bool,
+    reason: &str,
+    by: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Option<Moved>> {
+    if by == Some("assistant_card") || request_id.is_empty() {
+        return Ok(None);
+    }
+    let aliases = session_aliases(db, session_ids)?;
+    if aliases.is_empty() {
+        return Ok(None);
+    }
+    let placeholders = vec!["?"; aliases.len()].join(", ");
+    let sql = format!(
+        "SELECT id, payload_json FROM assistant_cards \
+         WHERE status = 'open' AND kind IN ('approval', 'question') \
+         AND session_id IN ({placeholders}) \
+         AND json_extract(payload_json, '$.requestId') = ? \
+         ORDER BY created_at DESC LIMIT 1"
+    );
+    let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(aliases.len() + 1);
+    for a in &aliases {
+        bind.push(a);
+    }
+    bind.push(&request_id);
+    let found: Option<(String, Option<String>)> = db
+        .query_row(&sql, bind.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((card_id, payload_json)) = found else {
+        return Ok(None);
+    };
+    let payload: Value = payload_json
+        .as_deref()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or(Value::Null);
+    let answered = reason == "answered";
+    let chat = if payload.get("chat").is_some_and(|v| !v.is_null()) {
+        "in the chat"
+    } else {
+        "in the manager chat"
+    };
+    let where_str = if by == Some("telegram") {
+        Some("on Telegram")
+    } else if answered {
+        Some(chat)
+    } else {
+        None
+    };
+    let note = match where_str {
+        Some(w) => format!("Answered {w}"),
+        None if reason == EXPIRED_REASON => EXPIRED_NOTE.to_owned(),
+        None => "No longer waiting".to_owned(),
+    };
+    let mut answer = json!({
+        "by": if answered { "user" } else { "ppm" },
+        "channel": if by == Some("telegram") { "telegram" } else { "chat" },
+        "at": now,
+        "note": note,
+    });
+    if answered {
+        answer["approved"] = json!(approved);
+    }
+    cas(db, &card_id, "open", "resolved", Some(&answer), now).map(Some)
+}
+
+pub async fn resolve_open_request_card(
+    s: &Server,
+    session_ids: &[String],
+    request_id: &str,
+    approved: bool,
+    reason: &str,
+    by: Option<&str>,
+) -> Result<bool, String> {
+    if by == Some("assistant_card") || request_id.is_empty() || session_ids.is_empty() {
+        return Ok(false);
+    }
+    let sids = session_ids.to_vec();
+    let req = request_id.to_owned();
+    let rsn = reason.to_owned();
+    let actor = by.map(str::to_owned);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let moved = crate::api::db(s.clone(), move |db| {
+        let refs: Vec<&str> = sids.iter().map(String::as_str).collect();
+        Ok(resolve_open_request_card_in_db(db, &refs, &req, approved, &rsn, actor.as_deref(), now)?)
+    })
+    .await
+    .map_err(|e| e.1)?;
+    announce_moved(s, moved).await
+}
+
+/// Announces a mirror the write moved; `Ok(false)` when no open mirror was there to move.
+async fn announce_moved(s: &Server, moved: Option<Moved>) -> Result<bool, String> {
+    match moved {
+        Some(Moved { ok: true, card: Some(card), waiting_moved }) => {
+            announce(s, &card, waiting_moved, "changed").await;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Persists an `open -> answered` transition for a mirrored HTTP `assistant_card` whose caller
+/// timed out or disconnected after the actor had already started writing to the provider.
+pub(crate) fn answer_open_request_card_in_db(
+    db: &mut Connection,
+    session_ids: &[&str],
+    request_id: &str,
+    approved: bool,
+    now: i64,
+) -> rusqlite::Result<Option<Moved>> {
+    if request_id.is_empty() || session_ids.is_empty() {
+        return Ok(None);
+    }
+    let aliases = session_aliases(db, session_ids)?;
+    if aliases.is_empty() {
+        return Ok(None);
+    }
+    let placeholders = std::iter::repeat_n("?", aliases.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT id FROM assistant_cards \
+         WHERE status='open' AND session_id IN ({placeholders}) \
+           AND json_extract(payload_json, '$.requestId')=? \
+         ORDER BY created_at DESC LIMIT 1"
+    );
+    let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(aliases.len() + 1);
+    for a in &aliases {
+        bind.push(a);
+    }
+    bind.push(&request_id);
+    let found: Option<String> = db.query_row(&sql, bind.as_slice(), |r| r.get(0)).optional()?;
+    let Some(card_id) = found else {
+        return Ok(None);
+    };
+    let answer = json!({
+        "by": "user",
+        "channel": "ppm",
+        "at": now,
+        "approved": approved,
+    });
+    cas(db, &card_id, "open", "answered", Some(&answer), now).map(Some)
+}
+
+pub async fn answer_open_request_card(
+    s: &Server,
+    session_ids: &[String],
+    request_id: &str,
+    approved: bool,
+) -> Result<bool, String> {
+    if request_id.is_empty() || session_ids.is_empty() {
+        return Ok(false);
+    }
+    let sids = session_ids.to_vec();
+    let req = request_id.to_owned();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let moved = crate::api::db(s.clone(), move |db| {
+        let refs: Vec<&str> = sids.iter().map(String::as_str).collect();
+        #[cfg(test)]
+        if tests::fail_request_card_write(&req) {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), Some("database is locked".into())).into());
+        }
+        Ok(answer_open_request_card_in_db(db, &refs, &req, approved, now)?)
+    })
+    .await
+    .map_err(|e| e.1)?;
+    announce_moved(s, moved).await
+}
+
 #[cfg(test)]
 pub(crate) fn memory_db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE projects(name TEXT, path TEXT);").unwrap();
     db.execute_batch(include_str!("schema.sql")).unwrap();
     db
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Request id → how many of its next `answer_open_request_card` writes fail as SQLite `database is locked`.
+    pub(crate) static FAIL_REQUEST_CARD_WRITES: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> =
+        std::sync::Mutex::new(None);
+
+    pub(crate) fn fail_request_card_writes(request_id: &str, times: u32) {
+        FAIL_REQUEST_CARD_WRITES.lock().unwrap().get_or_insert_with(Default::default).insert(request_id.to_owned(), times);
+    }
+
+    /// Request id → how many of its writes `fail_request_card_write` has refused so far.
+    static REFUSED_REQUEST_CARD_WRITES: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> = std::sync::Mutex::new(None);
+
+    pub(crate) fn fail_request_card_write(request_id: &str) -> bool {
+        let mut map = FAIL_REQUEST_CARD_WRITES.lock().unwrap();
+        let Some(left) = map.as_mut().and_then(|m| m.get_mut(request_id)).filter(|n| **n > 0) else { return false };
+        *left -= 1;
+        *REFUSED_REQUEST_CARD_WRITES.lock().unwrap().get_or_insert_with(Default::default).entry(request_id.to_owned()).or_default() += 1;
+        true
+    }
+
+    pub(crate) fn refused_request_card_writes(request_id: &str) -> u32 {
+        REFUSED_REQUEST_CARD_WRITES.lock().unwrap().as_ref().and_then(|m| m.get(request_id).copied()).unwrap_or(0)
+    }
+
+    #[test]
+    fn resolve_open_request_card_scopes_by_session_and_codex_alias() {
+        let mut db = memory_db();
+        db.execute_batch("CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT);").unwrap();
+        db.execute("INSERT INTO codex_sessions(id, thread_id) VALUES('sess-a', 'thread-a')", []).unwrap();
+        let insert = "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                      VALUES(?1, 'approval', '/proj', ?2, 'Run command', 'Body', 'open', ?3, ?4, ?4)";
+        // sess-a card is older (created_at=100); sess-b card shares the exact same requestId and is NEWER (created_at=200).
+        db.execute(insert, params!["card-a", "sess-a", json!({"requestId":"dup-req-42"}).to_string(), 100]).unwrap();
+        db.execute(insert, params!["card-b", "sess-b", json!({"requestId":"dup-req-42"}).to_string(), 200]).unwrap();
+
+        // Empty session scope resolves nothing.
+        assert!(resolve_open_request_card_in_db(&mut db, &[], "dup-req-42", false, "answered", Some("ws"), 300).unwrap().is_none());
+
+        // Resolving via sess-a's migrated canonical thread_id resolves ONLY card-a, leaving newer card-b untouched.
+        let moved_a = resolve_open_request_card_in_db(&mut db, &["thread-a"], "dup-req-42", false, "answered", Some("ws"), 500)
+            .unwrap()
+            .expect("card-a must resolve via thread-a alias");
+        assert!(moved_a.ok);
+        let card_a = read(&db, "card-a").unwrap().unwrap();
+        let card_b = read(&db, "card-b").unwrap().unwrap();
+        assert_eq!(card_a["status"], "resolved");
+        assert_eq!(card_a["answer"]["approved"], false);
+        assert_eq!(card_a["answer"]["note"], "Answered in the manager chat");
+        assert_eq!(card_b["status"], "open");
+        assert!(card_b["answer"].is_null());
+
+        // Resolving via sess-b resolves card-b with its own independent decision.
+        let moved_b = resolve_open_request_card_in_db(&mut db, &["sess-b"], "dup-req-42", true, "answered", Some("ws"), 600)
+            .unwrap()
+            .expect("card-b must resolve for sess-b");
+        assert!(moved_b.ok);
+        let card_b_after = read(&db, "card-b").unwrap().unwrap();
+        assert_eq!(card_b_after["status"], "resolved");
+        assert_eq!(card_b_after["answer"]["approved"], true);
+    }
 }

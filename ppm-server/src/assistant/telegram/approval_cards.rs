@@ -158,6 +158,8 @@ struct Shown {
     headline: String,
     message_id: Option<i64>,
     done: bool,
+    /// True while an `answer_approval` call is awaiting provider acknowledgement.
+    answering: bool,
     /// Why it is no longer waiting, shown under it once it is done.
     end_line: Option<String>,
     /// Its questions are shown whole with buttons, so words typed to it may answer them.
@@ -166,6 +168,14 @@ struct Shown {
     inline_link: String,
     /// Public https URL button row appended to every step/view when available.
     link_row: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerOutcome {
+    Answered,
+    Stale,
+    Busy,
+    Failed,
 }
 
 impl Shown {
@@ -343,6 +353,7 @@ impl ApprovalCards {
             headline: headline.clone(),
             message_id: None,
             done: false,
+            answering: false,
             end_line: None,
             takes_words: false,
             inline_link: String::new(),
@@ -578,7 +589,7 @@ impl ApprovalCards {
     }
 
     /// A press on a card button. Returns what to tell the user in the toast.
-    pub fn press(&self, chat: &str, p: &ApprovalPress, group: &str) -> String {
+    pub async fn press(&self, chat: &str, p: &ApprovalPress, group: &str) -> String {
         let deps = &self.0.deps;
         let card = self.get(chat, &p.request_id).filter(|c| {
             let s = c.lock().unwrap();
@@ -638,8 +649,11 @@ impl ApprovalCards {
                 json!({"approved": true, "answersById": by_id})
             }
         };
-        if !self.answer(&card, &answer) {
-            return "This card is no longer waiting.".into();
+        match self.answer(&card, &answer, WaitEnded::Ended).await {
+            AnswerOutcome::Stale => return "This card is no longer waiting.".into(),
+            AnswerOutcome::Busy => return "Already sending an answer for this request.".into(),
+            AnswerOutcome::Failed => return "Could not deliver the answer to the chat. Please try again.".into(),
+            AnswerOutcome::Answered => {}
         }
         match op {
             "deny" => "Denied.",
@@ -650,27 +664,73 @@ impl ApprovalCards {
         .into()
     }
 
-    /// Answers the chat the card waits on; false when nothing waits on it any more (the card then says so).
-    fn answer(&self, card: &Card, answer: &Value) -> bool {
-        let (chat, request, session, group) = {
-            let s = card.lock().unwrap();
-            (s.chat_id.clone(), s.request_id.clone(), s.session_id.clone(), s.group.clone())
-        };
-        self.0.deps.codes.drop_group(&group);
-        self.0.armed.end_card(&key_of(&chat, &request), WaitEnded::Ended);
-        let result = (self.0.deps.control)().and_then(|c| c.answer_approval(&session, &request, answer, "telegram"));
-        let stale = result.as_deref().is_none_or(|r| r == "stale");
-        if stale {
-            let mut s = card.lock().unwrap();
-            if !s.done {
-                s.done = true;
-                s.end_line = Some("<i>No longer waiting.</i>".into());
-                drop(s);
-                self.finish(card);
-                return false;
+    /// Answers the chat the card waits on, awaiting provider acknowledgement:
+    /// - `Answered`: drops button codes and ends the armed prompt with `answered_why` (`ApprovalResolved` closes the card).
+    /// - `Stale` (also `answered_elsewhere`: another answer was taken first): drops button codes and closes the card with
+    ///   "No longer waiting.".
+    /// - `Busy`: another caller's answer is already in flight; keeps button codes and the card open.
+    /// - `Failed`: keeps button codes and the card open so the user is told delivery failed and can retry.
+    ///
+    /// The whole answer, from marking the card `answering` to clearing it, runs in a task of its own that this only
+    /// awaits: a press or typed answer dropped mid-way (its update handler cancelled) leaves no card busy for good.
+    async fn answer(&self, card: &Card, answer: &Value, answered_why: WaitEnded) -> AnswerOutcome {
+        let (this, owned, answer) = (self.clone(), card.clone(), answer.clone());
+        match tokio::spawn(async move { this.answer_owned(&owned, &answer, answered_why).await }).await {
+            Ok(outcome) => outcome,
+            // Only a panic or a runtime shutting down ends that task early: tell the user it did not go through.
+            Err(_) => {
+                card.lock().unwrap().answering = false;
+                AnswerOutcome::Failed
             }
         }
-        true
+    }
+
+    async fn answer_owned(&self, card: &Card, answer: &Value, answered_why: WaitEnded) -> AnswerOutcome {
+        let (chat, request, session, group) = {
+            let mut s = card.lock().unwrap();
+            if s.done {
+                return AnswerOutcome::Stale;
+            }
+            if s.answering {
+                return AnswerOutcome::Busy;
+            }
+            s.answering = true;
+            (s.chat_id.clone(), s.request_id.clone(), s.session_id.clone(), s.group.clone())
+        };
+        let control = (self.0.deps.control)();
+        let result = match control {
+            Some(c) => c.answer_approval(&session, &request, answer, "telegram").await,
+            None => None,
+        };
+        match result.as_deref() {
+            Some("answered") => {
+                self.0.deps.codes.drop_group(&group);
+                self.0.armed.end_card(&key_of(&chat, &request), answered_why);
+                card.lock().unwrap().answering = false;
+                AnswerOutcome::Answered
+            }
+            Some("busy") => {
+                card.lock().unwrap().answering = false;
+                AnswerOutcome::Busy
+            }
+            Some("failed") => {
+                card.lock().unwrap().answering = false;
+                AnswerOutcome::Failed
+            }
+            _ => {
+                self.0.deps.codes.drop_group(&group);
+                self.0.armed.end_card(&key_of(&chat, &request), WaitEnded::Ended);
+                let mut s = card.lock().unwrap();
+                s.answering = false;
+                if !s.done {
+                    s.done = true;
+                    s.end_line = Some("<i>No longer waiting.</i>".into());
+                    drop(s);
+                    self.finish(card);
+                }
+                AnswerOutcome::Stale
+            }
+        }
     }
 
     /// "✏️ Other" on a question: the chat's next message answers it. Says so on a line of its own, under the card, with Cancel.
@@ -715,7 +775,7 @@ impl ApprovalCards {
     ///
     /// A plain reply the card cannot take as the answer (a photo, a question taking choices only, a card shown without buttons,
     /// the summary of a card asked step by step) is left alone. Only after Other is a message refused here.
-    pub fn typed(&self, chat: &str, m: &TypedMessage) -> Option<String> {
+    pub async fn typed(&self, chat: &str, m: &TypedMessage) -> Option<String> {
         if m.not_the_users {
             return None;
         }
@@ -756,10 +816,13 @@ impl ApprovalCards {
         if let Some(error) = answers_by_id_error(&questions, &by_id, true) {
             return Some(escape_html(prefix(&error, 180)));
         }
-        if via_other {
-            self.0.armed.end(chat, WaitEnded::Answered);
+        let why = if via_other { WaitEnded::Answered } else { WaitEnded::Ended };
+        match self.answer(&card, &json!({"approved": true, "answersById": by_id}), why).await {
+            AnswerOutcome::Answered => Some(typed::answer_sent_html(text)),
+            AnswerOutcome::Stale => Some("This card is no longer waiting.".into()),
+            AnswerOutcome::Busy => Some("Already sending an answer for this request.".into()),
+            AnswerOutcome::Failed => Some("Could not deliver the answer to the chat. Please try again.".into()),
         }
-        Some(if self.answer(&card, &json!({"approved": true, "answersById": by_id})) { typed::answer_sent_html(text) } else { "This card is no longer waiting.".into() })
     }
 
     /// Whether words in a message arriving now (a reply to `reply_to`, or the next message after Other) would be taken by a
@@ -978,6 +1041,8 @@ mod tests {
     struct Control {
         answered: Mutex<Vec<(String, String, Value, String)>>,
         result: Mutex<Option<String>>,
+        /// When set, each answer waits for a permit before it returns.
+        gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     }
     impl ChatControl for Control {
         fn send_user_message(&self, _: SendRequest) -> BoxFut<Result<Delivery, String>> {
@@ -989,9 +1054,16 @@ mod tests {
         fn is_running(&self, _: &str) -> bool {
             false
         }
-        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String> {
+        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> BoxFut<Option<String>> {
             self.answered.lock().unwrap().push((session_id.into(), request_id.into(), answer.clone(), by.into()));
-            self.result.lock().unwrap().clone()
+            let out = self.result.lock().unwrap().clone();
+            let gate = self.gate.lock().unwrap().clone();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                out
+            })
         }
     }
 
@@ -1076,14 +1148,14 @@ mod tests {
             self.fake.sent("editMessageText").last().unwrap().clone()
         }
         /// What the inbound router does with a pressed code: the code must be live in this chat, and the card checks the rest.
-        fn press_in(&self, chat: &str, data: &str) -> String {
+        async fn press_in(&self, chat: &str, data: &str) -> String {
             match self.codes.peek(Some(data), chat) {
-                Take::Ok { action: Action::Approval(p), group } => self.cards.press(chat, &p, &group),
+                Take::Ok { action: Action::Approval(p), group } => self.cards.press(chat, &p, &group).await,
                 _ => "This button is no longer valid.".into(),
             }
         }
-        fn press(&self, data: &str) -> String {
-            self.press_in("5", data)
+        async fn press(&self, data: &str) -> String {
+            self.press_in("5", data).await
         }
         fn code(buttons: &[(String, String)], text: &str) -> String {
             buttons.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("no {text} among {buttons:?}")).1.clone()
@@ -1102,11 +1174,11 @@ mod tests {
         assert!(text.starts_with("🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>"), "{text}");
         let buttons = r.sent_buttons(0);
         assert_eq!(buttons.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Allow", "Deny"]);
-        assert_eq!(r.press(&Rig::code(&buttons, "Allow")), "Allowed.");
+        assert_eq!(r.press(&Rig::code(&buttons, "Allow")).await, "Allowed.");
         assert_eq!(r.answered(), [("s1".into(), "r1".into(), json!({"approved": true}), "telegram".into())]);
         // Allow spent Deny with it: a second tap, or the other button, does nothing.
-        assert_eq!(r.press(&Rig::code(&buttons, "Allow")), "This button is no longer valid.");
-        assert_eq!(r.press(&Rig::code(&buttons, "Deny")), "This button is no longer valid.");
+        assert_eq!(r.press(&Rig::code(&buttons, "Allow")).await, "This button is no longer valid.");
+        assert_eq!(r.press(&Rig::code(&buttons, "Deny")).await, "This button is no longer valid.");
         assert_eq!(r.answered().len(), 1);
         r.cards.resolved("r1", true, "answered", Some("telegram"), None);
         r.settle().await;
@@ -1114,6 +1186,36 @@ mod tests {
         assert!(edit["text"].as_str().unwrap().ends_with("\n\n✅ <i>Allowed here.</i>"), "{edit}");
         assert!(edit.get("reply_markup").is_none(), "an edit without a keyboard takes the buttons away");
         assert!(!r.cards.is_showing("5", "r1"));
+    }
+
+    /// Hold 10: a press whose handler is dropped while the chat is still answering does not leave the card busy: the
+    /// answer finishes on its own, and the next press reaches the chat.
+    #[tokio::test]
+    async fn a_press_dropped_mid_answer_leaves_the_card_answerable() {
+        let r = rig();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *r.control.gate.lock().unwrap() = Some(gate.clone());
+        *r.control.result.lock().unwrap() = Some("failed".into());
+        r.cards.shown("5", "s1", &bash("r1", "git status"));
+        r.settle().await;
+        let allow = Rig::code(&r.sent_buttons(0), "Allow");
+        // The press reaches the chat, then its handler goes away while the chat has not answered yet.
+        assert!(tokio::time::timeout(Duration::from_millis(50), r.press(&allow)).await.is_err());
+        assert_eq!(r.answered().len(), 1);
+        assert_eq!(r.press(&allow).await, "Already sending an answer for this request.", "still answering");
+        // The chat answers the dropped press (delivery failed); the card is answerable again, and the retry goes through.
+        *r.control.result.lock().unwrap() = Some("answered".into());
+        gate.add_permits(1000);
+        let mut reply = String::new();
+        for _ in 0..200 {
+            reply = r.press(&allow).await;
+            if reply != "Already sending an answer for this request." {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(reply, "Allowed.");
+        assert_eq!(r.answered().len(), 2);
     }
 
     #[tokio::test]
@@ -1124,15 +1226,15 @@ mod tests {
         let buttons = r.sent_buttons(0);
         let allow = Rig::code(&buttons, "Allow");
         // A code is made for one chat: another chat's press is a dead button.
-        assert_eq!(r.press_in("6", &allow), "This button is no longer valid.");
+        assert_eq!(r.press_in("6", &allow).await, "This button is no longer valid.");
         // The card checks the press against itself: a group it was not made in, a session that is not its own, a request it
         // does not hold. Each drops the group, so even the real buttons stop working.
         let by = |session: &str, request: &str| ApprovalPress { session_id: session.into(), request_id: request.into(), press: Press::op("allow") };
-        assert_eq!(r.cards.press("5", &by("s1", "r1"), "card:5|other"), "This card is no longer waiting.");
-        assert_eq!(r.cards.press("5", &by("s2", "r1"), "card:5|r1"), "This card is no longer waiting.");
-        assert_eq!(r.cards.press("5", &by("s1", "r9"), "card:5|r9"), "This card is no longer waiting.");
+        assert_eq!(r.cards.press("5", &by("s1", "r1"), "card:5|other").await, "This card is no longer waiting.");
+        assert_eq!(r.cards.press("5", &by("s2", "r1"), "card:5|r1").await, "This card is no longer waiting.");
+        assert_eq!(r.cards.press("5", &by("s1", "r9"), "card:5|r9").await, "This card is no longer waiting.");
         assert!(r.answered().is_empty(), "nothing reached the chat");
-        assert_eq!(r.press(&allow), "This button is no longer valid.", "the forged press spent the real buttons too");
+        assert_eq!(r.press(&allow).await, "This button is no longer valid.", "the forged press spent the real buttons too");
     }
 
     #[tokio::test]
@@ -1143,7 +1245,7 @@ mod tests {
             r.cards.shown("5", "s1", &bash("r1", "ls"));
             r.settle().await;
             let allow = Rig::code(&r.sent_buttons(0), "Allow");
-            assert_eq!(r.press(&allow), "This card is no longer waiting.");
+            assert_eq!(r.press(&allow).await, "This card is no longer waiting.");
             r.settle().await;
             assert!(r.last_edit()["text"].as_str().unwrap().ends_with("\n\n<i>No longer waiting.</i>"));
             assert!(!r.cards.is_showing("5", "r1"));
@@ -1153,7 +1255,44 @@ mod tests {
         *r.engine.lock().unwrap() = false;
         r.cards.shown("5", "s1", &bash("r1", "ls"));
         r.settle().await;
-        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "Deny")), "This card is no longer waiting.");
+        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "Deny")).await, "This card is no longer waiting.");
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_keeps_the_telegram_card_and_buttons_open_for_retry() {
+        use super::super::typed_answers::TypedMessage;
+        let r = rig();
+        *r.control.result.lock().unwrap() = Some("failed".into());
+        r.cards.shown("5", "s1", &bash("r1", "ls"));
+        r.settle().await;
+        let allow = Rig::code(&r.sent_buttons(0), "Allow");
+        assert_eq!(r.press(&allow).await, "Could not deliver the answer to the chat. Please try again.");
+        r.settle().await;
+        assert!(r.fake.sent("editMessageText").is_empty(), "failed delivery must not close or edit the card");
+        assert!(r.cards.is_showing("5", "r1"), "card must stay showing after delivery failure");
+        // Busy (another answer is in flight): also keeps card & buttons open without closing as stale.
+        *r.control.result.lock().unwrap() = Some("busy".into());
+        assert_eq!(r.press(&allow).await, "Already sending an answer for this request.");
+        r.settle().await;
+        assert!(r.fake.sent("editMessageText").is_empty(), "busy must not close or edit the card");
+        assert!(r.cards.is_showing("5", "r1"), "card must stay showing while busy");
+        // Buttons stayed live: once delivery succeeds, retrying the same button answers the card.
+        *r.control.result.lock().unwrap() = Some("answered".into());
+        assert_eq!(r.press(&allow).await, "Allowed.");
+        assert_eq!(r.answered().len(), 3);
+
+        // Typed answer path also keeps the card and armed wait alive on delivery failure.
+        let r2 = rig();
+        *r2.control.result.lock().unwrap() = Some("failed".into());
+        r2.cards.shown("5", "s1", &question("q1", json!([q("id1", &["Yes"], false, true)])));
+        r2.settle().await;
+        let words = TypedMessage { text: "retry me".into(), reply_to_message_id: Some(101), not_the_users: false, has_photo: false };
+        assert_eq!(r2.cards.typed("5", &words).await.as_deref(), Some("Could not deliver the answer to the chat. Please try again."));
+        r2.settle().await;
+        assert!(r2.fake.sent("editMessageText").is_empty());
+        assert!(r2.cards.is_showing("5", "q1"));
+        *r2.control.result.lock().unwrap() = Some("answered".into());
+        assert_eq!(r2.cards.typed("5", &words).await.as_deref(), Some("✅ Answer sent: <b>retry me</b>"));
     }
 
     #[tokio::test]
@@ -1177,7 +1316,7 @@ mod tests {
         assert!(sent.lock().unwrap().is_some());
         let buttons = r.sent_buttons(0);
         assert_eq!(buttons.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Deny"]);
-        assert_eq!(r.press(&buttons[0].1), "Denied.");
+        assert_eq!(r.press(&buttons[0].1).await, "Denied.");
         assert_eq!(r.answered(), [("t1".into(), "r1".into(), json!({"approved": false}), "telegram".into())]);
     }
 
@@ -1205,7 +1344,7 @@ mod tests {
         let buttons = r.sent_buttons(0);
         assert_eq!(buttons.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Allow", "Deny", "Allow & remember"]);
         assert!(r.fake.texts()[0].contains("“Allow &amp; remember”") || r.fake.texts()[0].contains("“Allow & remember”"));
-        assert_eq!(r.press(&Rig::code(&buttons, "Allow & remember")), "Allowed. PPM will approve this kind by itself from now on.");
+        assert_eq!(r.press(&Rig::code(&buttons, "Allow & remember")).await, "Allowed. PPM will approve this kind by itself from now on.");
         assert_eq!(r.answered()[0].2, json!({"approved": true, "remember": true}));
     }
 
@@ -1242,7 +1381,7 @@ mod tests {
         r.settle().await;
         assert_eq!(r.fake.texts().len(), 1);
         assert!(r.last_edit()["text"].as_str().unwrap().ends_with("❌ <i>Denied in PPM.</i>"));
-        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "Allow")), "This button is no longer valid.");
+        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "Allow")).await, "This button is no longer valid.");
     }
 
     #[tokio::test]
@@ -1252,7 +1391,7 @@ mod tests {
         r.settle().await;
         let buttons = r.sent_buttons(0);
         assert_eq!(buttons.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Yes", "No"]);
-        assert_eq!(r.press(&Rig::code(&buttons, "No")), "Answer sent.");
+        assert_eq!(r.press(&Rig::code(&buttons, "No")).await, "Answer sent.");
         assert_eq!(r.answered()[0].2, json!({"approved": true, "answersById": {"q1": ["No"]}}));
         // A pick that is not one of the choices is refused by the same check the browser's form goes through.
         let r = rig();
@@ -1260,7 +1399,7 @@ mod tests {
         r.settle().await;
         let group = "card:5|r1";
         let forged = ApprovalPress { session_id: "s1".into(), request_id: "r1".into(), press: Press { op: "pick".into(), question_id: Some("q1".into()), option: Some("Maybe".into()), step: None } };
-        assert_eq!(r.cards.press("5", &forged, group), "\"Maybe\" is not an option of \"q1\" (options: Yes).");
+        assert_eq!(r.cards.press("5", &forged, group).await, "\"Maybe\" is not an option of \"q1\" (options: Yes).");
         assert!(r.answered().is_empty());
     }
 
@@ -1273,19 +1412,19 @@ mod tests {
         assert!(r.fake.texts()[0].contains("<b>Question 1/2</b>"));
         // Send before the summary is a button from an earlier step, whatever its code.
         let send_early = ApprovalPress { session_id: "s1".into(), request_id: "r1".into(), press: Press::op("send") };
-        assert_eq!(r.cards.press("5", &send_early, "card:5|r1"), EARLIER_STEP);
+        assert_eq!(r.cards.press("5", &send_early, "card:5|r1").await, EARLIER_STEP);
         assert!(r.answered().is_empty());
-        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "y")), "Next question.");
+        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "y")).await, "Next question.");
         r.settle().await;
         assert!(r.last_edit()["text"].as_str().unwrap().contains("<b>Question 2/2</b>"));
         let step2 = r.edit_buttons();
-        assert_eq!(r.press(&Rig::code(&step2, "p")), "Ticked.");
-        assert_eq!(r.press(&Rig::code(&step2, "Next »")), "Check your answers, then Send.");
+        assert_eq!(r.press(&Rig::code(&step2, "p")).await, "Ticked.");
+        assert_eq!(r.press(&Rig::code(&step2, "Next »")).await, "Check your answers, then Send.");
         r.settle().await;
         let summary = r.last_edit();
         assert!(summary["text"].as_str().unwrap().contains("→ <b>p</b>"), "{summary}");
         assert!(r.answered().is_empty(), "nothing is answered before Send");
-        assert_eq!(r.press(&Rig::code(&r.edit_buttons(), "Send")), "Answer sent.");
+        assert_eq!(r.press(&Rig::code(&r.edit_buttons(), "Send")).await, "Answer sent.");
         assert_eq!(r.answered()[0].2, json!({"approved": true, "answersById": {"q1": ["y"], "q2": ["p"]}}));
         r.cards.resolved("r1", true, "answered", Some("telegram"), Some(&json!({"Question q1?": "y", "Question q2?": "p"})));
         r.settle().await;
@@ -1303,24 +1442,24 @@ mod tests {
         let buttons = r.sent_buttons(0);
         assert_eq!(buttons.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Yes", "✏️ Other (type it)"]);
         // Nothing armed: a plain message is not for the card.
-        assert_eq!(r.cards.typed("5", &words("hello")), None);
-        assert_eq!(r.press(&Rig::code(&buttons, "✏️ Other (type it)")), "Type your answer and send it.");
+        assert_eq!(r.cards.typed("5", &words("hello")).await, None);
+        assert_eq!(r.press(&Rig::code(&buttons, "✏️ Other (type it)")).await, "Type your answer and send it.");
         r.settle().await;
         let prompt = r.fake.sent("sendMessage")[1].clone();
         assert!(prompt["text"].as_str().unwrap().starts_with("✏️ Type your answer to: <b>Question q1?</b>"));
         assert_eq!(prompt["reply_parameters"]["message_id"], 101);
         let cancel = Rig::code(&r.sent_buttons(1), "Cancel");
         // Someone else's words (a forward) and a photo are never the answer; a photo after Other is told so.
-        assert_eq!(r.cards.typed("5", &TypedMessage { not_the_users: true, ..words("x") }), None);
-        assert_eq!(r.cards.typed("5", &TypedMessage { has_photo: true, ..words("x") }).as_deref(), Some("Send your answer as text, without a photo."));
-        assert_eq!(r.press(&cancel), "Cancelled. Your next message goes to the Assistant.");
+        assert_eq!(r.cards.typed("5", &TypedMessage { not_the_users: true, ..words("x") }).await, None);
+        assert_eq!(r.cards.typed("5", &TypedMessage { has_photo: true, ..words("x") }).await.as_deref(), Some("Send your answer as text, without a photo."));
+        assert_eq!(r.press(&cancel).await, "Cancelled. Your next message goes to the Assistant.");
         r.settle().await;
         assert!(r.last_edit()["text"].as_str().unwrap().ends_with("<i>Cancelled. Your next message goes to the Assistant.</i>"));
-        assert_eq!(r.cards.typed("5", &words("hello")), None, "disarmed");
+        assert_eq!(r.cards.typed("5", &words("hello")).await, None, "disarmed");
         // Armed again: the next message answers the card.
-        assert_eq!(r.press(&Rig::code(&buttons, "✏️ Other (type it)")), "Type your answer and send it.");
+        assert_eq!(r.press(&Rig::code(&buttons, "✏️ Other (type it)")).await, "Type your answer and send it.");
         r.settle().await;
-        assert_eq!(r.cards.typed("5", &words("  maybe tomorrow ")).as_deref(), Some("✅ Answer sent: <b>maybe tomorrow</b>"));
+        assert_eq!(r.cards.typed("5", &words("  maybe tomorrow ")).await.as_deref(), Some("✅ Answer sent: <b>maybe tomorrow</b>"));
         assert_eq!(r.answered()[0].2, json!({"approved": true, "answersById": {"q1": ["maybe tomorrow"]}}));
         r.settle().await;
         assert!(r.last_edit()["text"].as_str().unwrap().ends_with("<i>Answer taken.</i>"));
@@ -1336,11 +1475,11 @@ mod tests {
         r.settle().await;
         // The second card takes its choices only: a reply to it goes on to the Assistant.
         assert!(!r.cards.wants_words("5", Some(102)));
-        assert_eq!(r.cards.typed("5", &reply("free words", 102)), None);
+        assert_eq!(r.cards.typed("5", &reply("free words", 102)).await, None);
         assert!(r.cards.wants_words("5", Some(101)));
-        assert_eq!(r.cards.typed("5", &reply("free words", 999)), None, "a reply to some other message");
-        assert_eq!(r.cards.typed("5", &reply("  ", 101)), None);
-        assert_eq!(r.cards.typed("5", &reply("free words", 101)).as_deref(), Some("✅ Answer sent: <b>free words</b>"));
+        assert_eq!(r.cards.typed("5", &reply("free words", 999)).await, None, "a reply to some other message");
+        assert_eq!(r.cards.typed("5", &reply("  ", 101)).await, None);
+        assert_eq!(r.cards.typed("5", &reply("free words", 101)).await.as_deref(), Some("✅ Answer sent: <b>free words</b>"));
         assert_eq!(r.answered().len(), 1);
         assert_eq!(r.answered()[0].1, "r1");
     }
@@ -1351,10 +1490,10 @@ mod tests {
         let r = rig();
         r.cards.shown("5", "s1", &question("r1", json!([q("q1", &[], false, true)])));
         r.settle().await;
-        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "✏️ Type your answer")), "Type your answer and send it.");
+        assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "✏️ Type your answer")).await, "Type your answer and send it.");
         r.settle().await;
         r.now.fetch_add(TYPED_ANSWER_WINDOW_MS + 1, Ordering::Relaxed);
-        assert_eq!(r.cards.typed("5", &TypedMessage { text: "late".into(), reply_to_message_id: None, not_the_users: false, has_photo: false }), None);
+        assert_eq!(r.cards.typed("5", &TypedMessage { text: "late".into(), reply_to_message_id: None, not_the_users: false, has_photo: false }).await, None);
         r.settle().await;
         assert!(r.last_edit()["text"].as_str().unwrap().ends_with("the time ran out. Your next message goes to the Assistant.</i>"));
         assert!(r.answered().is_empty());
@@ -1374,7 +1513,7 @@ mod tests {
         let r = rig();
         r.cards.shown("5", "s1", &question("r1", json!([q("q1", &[], false, true)])));
         r.settle().await;
-        r.press(&Rig::code(&r.sent_buttons(0), "✏️ Type your answer"));
+        r.press(&Rig::code(&r.sent_buttons(0), "✏️ Type your answer")).await;
         r.cards.forget_chat("5");
         assert!(!r.cards.is_showing("5", "r1"));
         assert!(!r.cards.wants_words("5", None));
@@ -1398,7 +1537,7 @@ mod tests {
         r.settle().await;
         assert!(r.fake.texts()[0].contains("Pick a label?"), "{}", r.fake.texts()[0]);
         assert!(r.cards.wants_words("5", Some(101)));
-        let reply = r.cards.typed("5", &TypedMessage { text: "custom".into(), reply_to_message_id: Some(101), not_the_users: false, has_photo: false });
+        let reply = r.cards.typed("5", &TypedMessage { text: "custom".into(), reply_to_message_id: Some(101), not_the_users: false, has_photo: false }).await;
         assert!(reply.as_deref().is_some_and(|s| s.contains("Answer sent")), "{reply:?}");
         assert_eq!(r.answered()[0].2, json!({"approved": true, "answersById": {"q1": ["custom"]}}));
     }

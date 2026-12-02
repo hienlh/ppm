@@ -141,9 +141,10 @@ pub trait Forward: Send + Sync {
 
 /// What the chats said to an answer sent to one of their requests.
 pub trait Chats: Send + Sync {
-    /// `None` when chats are not available in this process; otherwise the outcome (`answered`, or anything else when
-    /// nothing waits on that request any more).
-    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String>;
+    /// `None` when chats are not available in this process; `Some("answered")` once the provider
+    /// actually received the decision, `Some("failed")` on delivery failure (card stays open),
+    /// or `Some("stale")` when nothing waits on that request any more.
+    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> BoxFut<Option<String>>;
 }
 
 fn is_object_str(v: &Value, key: &str) -> bool {
@@ -347,7 +348,7 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
         }
         json!({"approved": true, "answersById": b["answersById"]})
     };
-    let Some(outcome) = chats.answer_approval(session_id, request_id, &answer, "assistant_card") else {
+    let Some(outcome) = chats.answer_approval(session_id, request_id, &answer, "assistant_card").await else {
         return Err(fail(503, "Chats are not available in this PPM process"));
     };
     let at = env.now();
@@ -356,10 +357,43 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
         let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":"ppm","at":at,"approved":answer["approved"]}))).await;
         return match moved {
             Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
+            // A live chat's actor writes the answer itself before it releases the request (it owns that durable
+            // success, even if this caller is gone by then); nothing else can answer the card while this caller held the
+            // request, so an answered card here is this answer.
+            Transition { card: Some(card), .. }
+                if card["status"] == "answered" && card["answer"]["approved"] == answer["approved"] =>
+            {
+                Ok(Changed { card, stale: false })
+            }
             moved => Err(conflict(moved)),
         };
     }
-    // Nothing waits on that request any more: the card says so, and nothing ran.
+    if outcome == "answered_elsewhere" {
+        // The provider took another caller's decision and its card is stored: this answer never ran.
+        return Err(conflict(Transition { ok: false, card: cards.get(id).await }));
+    }
+    if outcome == "busy" {
+        // Another caller's answer is currently queued or being written to the provider.
+        // Never mark the DB card stale/resolved: the in-flight winner may still fail.
+        let latest = cards.get(id).await;
+        // The winner's actor writes the card's durable answer before it releases the request: a card no longer open is
+        // already answered, whatever the claim still says.
+        if let Some(card) = latest.as_ref().filter(|c| c["status"] != "open") {
+            return Err(Fail { status: 409, error: "already_answered".into(), card: Some(card.clone()), question: None });
+        }
+        return Err(Fail {
+            status: 409,
+            error: "approval_in_progress".into(),
+            card: latest,
+            question: None,
+        });
+    }
+    if outcome == "failed" {
+        // Provider write failed, timed out, or the session was deleted/closed before completion:
+        // keep the DB card open and emit no card-change event.
+        return Err(fail(502, "Could not deliver the answer to the chat; the card is still open."));
+    }
+    // Definitive stale: nothing waits on that request any more: the card says so, and nothing ran.
     let moved = cards.transition(id, "resolved", Some(json!({"by":"ppm","channel":"ppm","at":at,"note":"No longer waiting"}))).await;
     match moved {
         Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: true }),
@@ -737,13 +771,26 @@ mod tests {
     }
 
     impl Chats for Rig {
-        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String> {
+        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> BoxFut<Option<String>> {
             let mut chats = self.chats.lock().unwrap();
-            if !chats.available {
-                return None;
-            }
-            chats.calls.push(json!({"chat":"answerApproval","sessionId":session_id,"requestId":request_id,"answer":answer,"by":by}));
-            Some(chats.outcomes.pop_front().unwrap_or_else(|| "answered".into()))
+            let result = if !chats.available {
+                None
+            } else {
+                chats.calls.push(json!({"chat":"answerApproval","sessionId":session_id,"requestId":request_id,"answer":answer,"by":by}));
+                let outcome = chats.outcomes.pop_front().unwrap_or_else(|| "answered".into());
+                // `actor-wrote:<approved>[:<outcome>]`: the chat's actor wrote the card's durable answer, then this caller
+                // got `<outcome>` (`answered` when it acked; `busy` while it still held the request).
+                match outcome.strip_prefix("actor-wrote:") {
+                    Some(rest) => {
+                        let (approved, then) = rest.split_once(':').unwrap_or((rest, "answered"));
+                        let now = self.now.load(Ordering::SeqCst);
+                        super::super::card_store::answer_open_request_card_in_db(&mut self.db.lock().unwrap(), &[session_id], request_id, approved == "true", now).unwrap();
+                        Some(then.into())
+                    }
+                    None => Some(outcome),
+                }
+            };
+            Box::pin(async move { result })
         }
     }
 
@@ -996,6 +1043,107 @@ mod tests {
     scenario!(card_actions_trace_answer, "answer-cards");
     scenario!(card_actions_trace_press, "press-cards");
     scenario!(card_actions_trace_reply, "reply-cards");
+
+    #[tokio::test]
+    async fn answer_card_distinguishes_busy_and_failed_from_definitive_stale() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState {
+                available: true,
+                outcomes: VecDeque::new(),
+                calls: Vec::new(),
+            })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let cid = "00000000-0000-4000-8000-000000007777";
+        rig.db.lock().unwrap().execute(
+            "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+             VALUES(?1, 'approval', '/p', 's1', 'Run', 'Body', 'open', ?2, 100, 100)",
+            rusqlite::params![
+                cid,
+                json!({"requestId":"r1","deciding":{"complete":true}}).to_string()
+            ],
+        ).unwrap();
+
+        // Busy (another answer is in flight): 409 approval_in_progress, DB card stays open.
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["busy".into()]);
+        let Err(busy_err) = answer_card(cid, &json!({"decision":"deny"}), &rig, &rig, &rig).await else {
+            panic!("busy must return Err");
+        };
+        assert_eq!(busy_err.status, 409);
+        assert_eq!(busy_err.error, "approval_in_progress");
+        assert_eq!(busy_err.card.as_ref().unwrap()["status"], "open");
+        assert_eq!(read(&rig.db.lock().unwrap(), cid).unwrap().unwrap()["status"], "open");
+
+        // Delivery failure: 502, DB card stays open.
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["failed".into()]);
+        let Err(fail_err) = answer_card(cid, &json!({"decision":"allow"}), &rig, &rig, &rig).await else {
+            panic!("failed must return Err");
+        };
+        assert_eq!(fail_err.status, 502);
+        assert_eq!(read(&rig.db.lock().unwrap(), cid).unwrap().unwrap()["status"], "open");
+
+        // Definitive stale: 200 stale:true, DB card moves to resolved "No longer waiting".
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["stale".into()]);
+        let Ok(stale_ok) = answer_card(cid, &json!({"decision":"allow"}), &rig, &rig, &rig).await else {
+            panic!("definitive stale must return Ok");
+        };
+        assert!(stale_ok.stale);
+        assert_eq!(stale_ok.card["status"], "resolved");
+        assert_eq!(stale_ok.card["answer"]["note"], "No longer waiting");
+    }
+
+    /// The chat's actor owns the durable answer of a card it answered the provider for: the HTTP caller then finds the
+    /// card already answered with its own decision, and that is still its normal 200. A card answered otherwise is not.
+    #[tokio::test]
+    async fn answer_card_reports_the_actor_written_answer_as_its_own_success() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: Vec::new() })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let insert = |cid: &str, req: &str| {
+            rig.db.lock().unwrap().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                 VALUES(?1, 'approval', '/p', 's1', 'Run', 'Body', 'open', ?2, 100, 100)",
+                rusqlite::params![cid, json!({"requestId":req,"deciding":{"complete":true}}).to_string()],
+            ).unwrap();
+        };
+        let (same, other) = ("00000000-0000-4000-8000-000000007778", "00000000-0000-4000-8000-000000007779");
+        insert(same, "r-same");
+        insert(other, "r-other");
+
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["actor-wrote:true".into()]);
+        let Ok(ok) = answer_card(same, &json!({"decision":"allow"}), &rig, &rig, &rig).await else {
+            panic!("the actor's answer is this caller's success");
+        };
+        assert!(!ok.stale);
+        assert_eq!(ok.card["status"], "answered");
+        assert_eq!(ok.card["answer"]["approved"], true);
+
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["actor-wrote:false".into()]);
+        let Err(err) = answer_card(other, &json!({"decision":"allow"}), &rig, &rig, &rig).await else {
+            panic!("a card answered with another decision is not this caller's success");
+        };
+        assert_eq!(err.status, 409);
+        assert_eq!(err.error, "already_answered");
+        assert_eq!(err.card.as_ref().unwrap()["answer"]["approved"], false);
+
+        // A loser that finds the request still held after the winner's actor already wrote the card: the card is no
+        // longer open, so it is already answered, never "in progress" beside an answered card.
+        let late = "00000000-0000-4000-8000-000000007780";
+        insert(late, "r-late");
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["actor-wrote:true:busy".into()]);
+        let Err(err) = answer_card(late, &json!({"decision":"deny"}), &rig, &rig, &rig).await else {
+            panic!("a loser never succeeds");
+        };
+        assert_eq!((err.status, err.error.as_str()), (409, "already_answered"));
+        assert_eq!(err.card.as_ref().unwrap()["status"], "answered");
+    }
     scenario!(card_actions_trace_dismiss_restore, "dismiss-restore");
 
     #[test]

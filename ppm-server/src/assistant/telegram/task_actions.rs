@@ -739,9 +739,9 @@ mod tests {
             self.delivered.lock().unwrap().push(words);
             Box::pin(async move { Ok(Delivered { session_id: sid, delivered: "started".into(), client_message_id: cid }) })
         }
-        fn answer_approval(&self, sid: &str, rid: &str, ans: &Value, _: &'static str) -> Option<String> {
+        fn answer_approval(&self, sid: &str, rid: &str, ans: &Value, _: &'static str) -> BoxFut<Option<String>> {
             self.answered.lock().unwrap().push((sid.into(), rid.into(), ans.clone()));
-            Some("answered".into())
+            Box::pin(async { Some("answered".into()) })
         }
         fn user_wrote(&self, sid: &str) {
             self.wrote.lock().unwrap().push(sid.into());

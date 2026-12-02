@@ -160,23 +160,25 @@ impl ChatControl for Control {
     fn is_running(&self, id: &str) -> bool {
         self.0.chats.session_live(id).is_some_and(|c| c.running)
     }
-    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String> {
-        let approved = answer["approved"] == true;
-        let canonical = self.0.chats.canonical_of(session_id);
-        if self.0.assistant_approvals.settle_from_server(session_id, request_id, approved, by)
-            || (canonical != session_id && self.0.assistant_approvals.settle_from_server(&canonical, request_id, approved, by))
-        {
-            return Some("answered".into());
-        }
-        if self.0.assistant_approvals.has(request_id) {
-            return Some("stale".into());
-        }
-        self.0.chats.answer_approval(&self.0, session_id, request_id, answer, by)
-    }
     fn user_wrote(&self, session_id: &str) {
         let canonical = self.0.chats.canonical_of(session_id);
         self.0.collab_send_guards.user_wrote(&self.0, &[session_id, &canonical]);
         crate::tasks::wake_budget::on_user_wrote(&self.0, &[session_id, &canonical]);
+    }
+    fn answer_approval(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answer: &Value,
+        by: &'static str,
+    ) -> BoxFut<Option<String>> {
+        let server = self.0.clone();
+        let session_id = session_id.to_owned();
+        let request_id = request_id.to_owned();
+        let answer = answer.clone();
+        Box::pin(async move {
+            answer_approval_on_server(&server, &session_id, &request_id, &answer, by).await
+        })
     }
     fn deliver_user_words(&self, request: DeliverWords) -> BoxFut<Result<Delivered, String>> {
         let server = self.0.clone();
@@ -238,4 +240,56 @@ impl ChatControl for Control {
             })
         })
     }
+}
+
+/// Shared approval-answer path for both HTTP (`POST /api/assistant/cards/:id/answer`) and Telegram:
+/// applies TS guards (`ppm_ui`, vault, db_execute, incomplete `deciding_input`), handles in-process
+/// collab/assistant brokers synchronously, and awaits actor write acknowledgement for live provider
+/// approvals (`"answered"`, definitive `"stale"`, or delivery `"failed"`).
+pub(crate) async fn answer_approval_on_server(
+    server: &Server,
+    session_id: &str,
+    request_id: &str,
+    answer: &Value,
+    by: &'static str,
+) -> Option<String> {
+    if by == "ppm_ui" || request_id.is_empty() {
+        return Some("stale".into());
+    }
+    let approved = answer["approved"] == true;
+    // Vault and db_execute cards always require typing a password into PPM.
+    if server.vault.broker.has(request_id) || server.db_approvals.has(request_id) {
+        return Some("stale".into());
+    }
+    if let Some((canonical, card)) = server.chats.find_pending_card(session_id, request_id) {
+        if let Some(card) = &card {
+            if matches!(card["tool"].as_str(), Some("ppm:vault" | "ppm:db_execute")) {
+                return Some("stale".into());
+            }
+            // Mirrors TS `chat.ts:3111`: away from PPM's own chat, an incomplete approval card may be
+            // denied but never allowed.
+            if approved
+                && card["questions"].is_null()
+                && card["tool"].is_string()
+                && !super::telegram::deciding_input::deciding_input(card).complete
+            {
+                return Some("stale".into());
+            }
+        }
+        // Main's rule (`settle_from_server`): a `reviewInPpm` card (a script schedule) is allowed only in PPM itself.
+        if server.assistant_approvals.has(request_id) {
+            let settled = server.assistant_approvals.settle_from_server(&canonical, request_id, approved, by)
+                || (canonical != session_id
+                    && server.assistant_approvals.settle_from_server(session_id, request_id, approved, by));
+            return Some(if settled { "answered" } else { "stale" }.into());
+        }
+        return server.chats.answer_approval(server, session_id, request_id, answer, by).await;
+    }
+    let canonical = server.chats.canonical_of(session_id);
+    if server.assistant_approvals.settle_from_server(session_id, request_id, approved, by)
+        || (canonical != session_id && server.assistant_approvals.settle_from_server(&canonical, request_id, approved, by))
+    {
+        return Some("answered".into());
+    }
+    Some("stale".into())
 }

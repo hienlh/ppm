@@ -64,7 +64,7 @@ pub(crate) mod git_remote_tools;
 pub(crate) mod git_history_tools;
 /// The reserved project the Assistant's own chats live in; never a target of a tool.
 pub(crate) const ASSISTANT_PROJECT: &str = "__assistant__";
-mod cards;
+pub(crate) mod cards;
 mod card_ok;
 pub(crate) mod card_actions;
 pub(crate) mod card_forward;

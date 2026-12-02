@@ -379,7 +379,7 @@ impl Inbound {
                 not_the_users: false,
                 has_photo: false,
             },
-        ) {
+        ).await {
             if !voice.path.is_empty() {
                 let _ = std::fs::remove_file(&voice.path);
             }
@@ -724,7 +724,7 @@ impl Inbound {
             let said = self.deps.approvals.typed(
                 chat,
                 &TypedMessage { text: text.to_owned(), reply_to_message_id: m["reply_to_message"]["message_id"].as_i64(), not_the_users: from.is_some(), has_photo },
-            );
+            ).await;
             if let Some(said) = said {
                 self.flush(chat).await;
                 self.reply(chat, said, None);
@@ -1270,7 +1270,7 @@ impl Inbound {
         // An approval or question card's buttons: the card checks the press against the request it still waits on, spends its
         // own codes and rewrites its own message.
         if let Action::Approval(press) = &action {
-            let toast = self.deps.approvals.press(chat, press, &group);
+            let toast = self.deps.approvals.press(chat, press, &group).await;
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }
@@ -1513,9 +1513,9 @@ pub mod tests {
         pub answered: Mutex<Vec<(String, String, Value)>>,
     }
     impl ChatControl for FakeControl {
-        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, _: &'static str) -> Option<String> {
+        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, _: &'static str) -> BoxFut<Option<String>> {
             self.answered.lock().unwrap().push((session_id.into(), request_id.into(), answer.clone()));
-            Some("answered".into())
+            Box::pin(async { Some("answered".into()) })
         }
         fn send_user_message(&self, r: SendRequest) -> BoxFut<Result<Delivery, String>> {
             self.images.lock().unwrap().push(r.images);

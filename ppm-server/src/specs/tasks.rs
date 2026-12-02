@@ -4,6 +4,7 @@ pub(super) async fn run(
     State(s): State<Server>,
     Path((name, slug, id)): Path<(String, String, String)>,
 ) -> api::Reply {
+    ensure_project(&s, &name).await?;
     if !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(api::bad("Unknown task"));
     }
@@ -49,6 +50,7 @@ pub(super) async fn reset(
     State(s): State<Server>,
     Path((name, slug, id)): Path<(String, String, String)>,
 ) -> api::Reply {
+    ensure_project(&s, &name).await?;
     if !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(api::bad("Unknown task"));
     }
@@ -125,6 +127,7 @@ pub(super) async fn start(
     Path((name, slug, id)): Path<(String, String, String)>,
     raw: Bytes,
 ) -> api::Reply {
+    ensure_project(&s, &name).await?;
     if !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(api::bad("Unknown task"));
     }
@@ -211,6 +214,7 @@ pub(super) async fn done(
     Path((name, slug, id)): Path<(String, String, String)>,
     raw: Bytes,
 ) -> api::Reply {
+    ensure_project(&s, &name).await?;
     if !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(api::bad("Unknown task"));
     }

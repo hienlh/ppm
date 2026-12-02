@@ -545,6 +545,7 @@ async fn finish_delete_side_effects(
     removed_schedules: usize,
 ) {
     for sid in deleted_ids {
+        events.chats.delete_session(project, sid).await;
         events
             .vault
             .broker
@@ -891,6 +892,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
     })
     .await?;
     for sid in &deleted_ids {
+        events.chats.delete_session(&project, sid).await;
         events
             .vault
             .broker
