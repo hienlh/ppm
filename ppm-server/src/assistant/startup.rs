@@ -677,7 +677,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                     if !canonical.is_empty() && !ids.contains(&canonical) {
                         ids.push(canonical);
                     }
-                    super::card_store::resolve_open_request_card(
+                    if let Err(e) = super::card_store::resolve_open_request_card(
                         &card_server,
                         &ids,
                         &request_id,
@@ -685,7 +685,10 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                         &reason,
                         by.as_deref(),
                     )
-                    .await;
+                    .await
+                    {
+                        eprintln!("[approvals] the card of {request_id} could not be resolved: {e}");
+                    }
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

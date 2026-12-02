@@ -29,6 +29,23 @@ pub(super) enum ClaimOutcome {
     Missing,
 }
 
+/// `take_persist`: the caller now owns one persistence-only retry of a decision the provider already
+/// took (never a second provider write) and hands it back with `settle_persist`; or another retry
+/// holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PersistTake {
+    Taken(PendingPersist),
+    Busy,
+}
+
+/// A decision the provider took whose mirrored DB card is still to be written (the write failed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingPersist {
+    pub(super) approved: bool,
+    pub(super) by: Option<String>,
+    pub(super) session_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ResolvedCard {
     pub(super) approved: bool,
@@ -53,6 +70,9 @@ pub(super) struct Cards {
     ppm: VecDeque<Value>,
     /// Exclusive claim state for each in-flight provider approval request.
     claims: HashMap<String, ClaimPhase>,
+    /// Decisions the provider took whose durable card write failed, and whether a retry holds one.
+    /// They outlive the turn: the mirrored card waits on them, not on the chat.
+    persists: HashMap<String, (PendingPersist, bool)>,
 }
 
 fn is_ppm(card: &Value) -> bool {
@@ -125,6 +145,10 @@ impl Cards {
     /// Distinguishes an in-flight claim (`Busy`, card still exists so callers must NOT mark the DB
     /// card stale) from a definitively absent or non-provider card (`Missing`).
     pub(super) fn claim(&mut self, state: &Value, id: &str) -> ClaimOutcome {
+        // The provider has decided; only the durable write is left, and only `take_persist` retries it.
+        if self.persists.contains_key(id) {
+            return ClaimOutcome::Busy;
+        }
         let Some(card) = self.find(state, id) else {
             return ClaimOutcome::Missing;
         };
@@ -171,6 +195,35 @@ impl Cards {
             return true;
         }
         false
+    }
+
+    /// Keeps a decision the provider took for a persistence-only retry, held by nobody yet.
+    pub(super) fn hold_persist(&mut self, id: &str, pending: PendingPersist) {
+        self.persists.insert(id.to_owned(), (pending, false));
+    }
+
+    /// Takes the one retry of a pending durable write; `None` when nothing is pending for `id`.
+    pub(super) fn take_persist(&mut self, id: &str) -> Option<PersistTake> {
+        let (pending, held) = self.persists.get_mut(id)?;
+        if *held {
+            return Some(PersistTake::Busy);
+        }
+        *held = true;
+        Some(PersistTake::Taken(pending.clone()))
+    }
+
+    /// Hands a taken retry back: `written` drops the pending write, otherwise it waits for the next.
+    pub(super) fn settle_persist(&mut self, id: &str, written: bool) {
+        if written {
+            self.persists.remove(id);
+        } else if let Some((_, held)) = self.persists.get_mut(id) {
+            *held = false;
+        }
+    }
+
+    /// Whether a decision the provider took for `id` still waits for its durable write.
+    pub(super) fn persist_waiting(&self, id: &str) -> bool {
+        self.persists.contains_key(id)
     }
 
     #[cfg(test)]

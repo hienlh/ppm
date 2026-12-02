@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{broadcast, mpsc};
-use super::approval_queue::{Cards, ClaimOutcome, ResolvedCard};
+use super::approval_queue::{Cards, ClaimOutcome, PendingPersist, PersistTake, ResolvedCard};
 
 async fn load_assistant_policy_inputs(
     server: &Server,
@@ -469,6 +469,21 @@ impl Chats {
         if *handle.deleted.borrow() {
             return "stale".into();
         }
+        // The provider already decided this request and only its card's write failed: this call retries
+        // that write alone. The card then shows the provider's decision, whatever this caller asked.
+        let taken = handle.cards.lock().unwrap().take_persist(request_id);
+        match taken {
+            None => {}
+            Some(PersistTake::Busy) => return "busy".into(),
+            Some(PersistTake::Taken(pending)) => {
+                let written = match handle.server.upgrade() {
+                    Some(server) => persist_answered_card(&server, &pending.session_ids, request_id, pending.approved, pending.by.as_deref()).await,
+                    None => Err("PPM is shutting down".into()),
+                };
+                handle.cards.lock().unwrap().settle_persist(request_id, written.is_ok());
+                return if written.is_ok() { "answered" } else { "busy" }.into();
+            }
+        }
         let token = {
             let state = handle.state.lock().unwrap();
             match handle.cards.lock().unwrap().claim(&state, request_id) {
@@ -551,8 +566,13 @@ impl Chats {
             None => {
                 // Timeout or dropped sender without ack: `guard` drop removes `ack_id`, closes
                 // `ack_rx`, and atomically cancels ONLY if still `Queued(token)`. If the actor
-                // already moved to `Dispatching(token)`, ownership stays with the actor.
-                "failed".into()
+                // already moved to `Dispatching(token)`, ownership stays with the actor. A decision the
+                // provider took whose card is still being written is in progress, not failed.
+                if handle.cards.lock().unwrap().persist_waiting(request_id) {
+                    "busy".into()
+                } else {
+                    "failed".into()
+                }
             }
         }
     }
@@ -843,12 +863,88 @@ fn take_ack_from(acks: &AckMap, cmd: &Value) -> Option<tokio::sync::oneshot::Sen
 
 /// The durable answer of the DB card mirroring a request the provider just took: an Assistant card answered over HTTP
 /// is answered by the user from PPM, any other answer resolves the mirror as answered where it came from.
-async fn persist_answered_card(server: &Server, session_ids: &[String], request_id: &str, approved: bool, by: Option<&str>) {
+/// `Err` only when the database refused the write; no open mirror to move is `Ok`.
+async fn persist_answered_card(server: &Server, session_ids: &[String], request_id: &str, approved: bool, by: Option<&str>) -> Result<(), String> {
     if by == Some("assistant_card") {
-        crate::assistant::card_store::answer_open_request_card(server, session_ids, request_id, approved).await;
+        crate::assistant::card_store::answer_open_request_card(server, session_ids, request_id, approved).await?;
     } else {
-        crate::assistant::card_store::resolve_open_request_card(server, session_ids, request_id, approved, "answered", by).await;
+        crate::assistant::card_store::resolve_open_request_card(server, session_ids, request_id, approved, "answered", by).await?;
     }
+    Ok(())
+}
+
+/// What follows the provider taking a decision (`Turn::finish_answered_provider_card`): the mirrored card's durable
+/// answer, then `finish` (the live card and its claim go), then the ack. A write the database refuses does not undo the
+/// provider's decision: it is kept for a persistence-only retry before the claim goes (every caller meanwhile is busy, and
+/// none can mark the card stale), the live card goes as usual, and a retry writes it and acks whoever still waits.
+#[allow(clippy::too_many_arguments)]
+async fn settle_provider_answer(
+    server: &Server,
+    cards: &Arc<Mutex<Cards>>,
+    session_ids: Vec<String>,
+    id: &str,
+    approved: bool,
+    by: Option<String>,
+    ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+    finish: impl FnOnce(&str),
+) {
+    match persist_answered_card(server, &session_ids, id, approved, by.as_deref()).await {
+        Ok(()) => {
+            finish(id);
+            let _ = send_ack(ack, ApprovalAck::Answered);
+        }
+        Err(e) => {
+            eprintln!("[approvals] the card write for {id} failed after the provider took the answer: {e}");
+            cards.lock().unwrap().hold_persist(id, PendingPersist { approved, by, session_ids });
+            finish(id);
+            spawn_persist_retry(server.clone(), cards.clone(), id.to_owned(), ack);
+        }
+    }
+}
+
+/// One persistence-only retry of a decision the provider already took: `Ok(true)` once the card's
+/// durable answer is written (by this retry or another), `Ok(false)` while another retry holds it.
+async fn retry_persist(server: &Server, cards: &Arc<Mutex<Cards>>, request_id: &str) -> Result<bool, String> {
+    let taken = cards.lock().unwrap().take_persist(request_id);
+    let pending = match taken {
+        None => return Ok(true),
+        Some(PersistTake::Busy) => return Ok(false),
+        Some(PersistTake::Taken(p)) => p,
+    };
+    let written = persist_answered_card(server, &pending.session_ids, request_id, pending.approved, pending.by.as_deref()).await;
+    cards.lock().unwrap().settle_persist(request_id, written.is_ok());
+    written.map(|()| true)
+}
+
+/// Keeps writing a decision the provider took until its card's durable answer is stored, then acks
+/// the caller still waiting for it. Gives up after an hour: the decision stays with the provider,
+/// and the card with whatever a later answer or the turn's end makes of it.
+fn spawn_persist_retry(
+    server: Server,
+    cards: Arc<Mutex<Cards>>,
+    request_id: String,
+    ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+) {
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let mut wait = std::time::Duration::from_millis(50);
+        loop {
+            match retry_persist(&server, &cards, &request_id).await {
+                Ok(true) => {
+                    let _ = send_ack(ack, ApprovalAck::Answered);
+                    return;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("[approvals] the card write for {request_id} failed again: {e}"),
+            }
+            if started.elapsed() > std::time::Duration::from_secs(3600) {
+                eprintln!("[approvals] gave up writing the approval card for {request_id}, which the provider already answered");
+                return;
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(std::time::Duration::from_secs(5));
+        }
+    });
 }
 
 fn send_ack(ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>, result: ApprovalAck) -> bool {
@@ -1583,7 +1679,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                                     if let Some(c) = canonical.filter(|c| !c.is_empty() && c != &session) {
                                         ids.push(c);
                                     }
-                                    crate::assistant::card_store::resolve_open_request_card(&server, &ids, &id, approved, "answered", Some("ws")).await;
+                                    if let Err(e) = crate::assistant::card_store::resolve_open_request_card(&server, &ids, &id, approved, "answered", Some("ws")).await { eprintln!("[approvals] the card of {id} could not be resolved: {e}"); }
                                 } else {
                                     let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
                                     if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
@@ -1951,9 +2047,11 @@ impl Turn {
         answers: Option<Value>,
         ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
     ) {
-        persist_answered_card(&self.server, &self.session_ids(), id, approved, by.as_deref()).await;
-        self.finish_provider_card(id, Some(ResolvedCard::answered(approved, by, answers)));
-        let _ = send_ack(ack, ApprovalAck::Answered);
+        let resolved = ResolvedCard::answered(approved, by.clone(), answers);
+        settle_provider_answer(&self.server, &self.cards, self.session_ids(), id, approved, by, ack, |id| {
+            self.finish_provider_card(id, Some(resolved))
+        })
+        .await;
     }
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
@@ -6350,7 +6448,7 @@ async fn http_card_answer_delayed_actor_timeout_cancel_and_retry_never_double_di
                 .await
                 .unwrap();
             // Mirror `Turn::finish_answered_provider_card`: durable answer, then the claim, then the (closed) ack.
-            persist_answered_card(&srv_actor, &["sess-delay-mid".to_owned()], "req-delay-mid", approved, Some("assistant_card")).await;
+            persist_answered_card(&srv_actor, &["sess-delay-mid".to_owned()], "req-delay-mid", approved, Some("assistant_card")).await.unwrap();
             {
                 let mut st = state_actor.lock().unwrap();
                 cards_actor.lock().unwrap().finish(
@@ -6873,7 +6971,7 @@ async fn http_card_answer_durable_success_is_owned_by_the_actor_after_provider_s
             live_rpc.respond(json!(7), crate::antigravity::acp::permission_outcome(&opts, approved)).await.unwrap();
             provider_done.notify_one();
             go_persist.notified().await;
-            persist_answered_card(&srv, &[session_id.to_owned()], request_id, approved, cmd["_answerBy"].as_str()).await;
+            persist_answered_card(&srv, &[session_id.to_owned()], request_id, approved, cmd["_answerBy"].as_str()).await.unwrap();
             persisted.notify_one();
             go_finish.notified().await;
             {
@@ -6991,6 +7089,193 @@ async fn http_card_answer_durable_success_is_owned_by_the_actor_after_provider_s
         let (s2, b2) = post_answer(app.clone(), cid, json!({"decision":"deny"})).await;
         assert_eq!(s2, StatusCode::CONFLICT, "{b2}");
         assert_eq!(b2["error"], "already_answered");
+        one_allow(&output);
+    }
+}
+
+/// Hold 7: a card write the database refuses after the provider took the answer. The decision is kept for a
+/// persistence-only retry, so the provider gets exactly one write and the card ends answered with that decision:
+/// whether the caller still waits (it then gets its normal 200), is gone, or retries while the database still refuses.
+#[cfg(test)]
+#[tokio::test]
+async fn http_card_answer_survives_a_refused_card_write_after_provider_success() {
+    use super::approval_queue::ClaimPhase;
+    use crate::assistant::card_store::tests::fail_request_card_writes;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use axum::Router;
+    use std::process::Stdio;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().to_path_buf());
+    let app = crate::assistant::cards::routes().with_state(server.clone());
+    let insert_card = |id: &str, session_id: &str, request_id: &str| {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+             VALUES(?1, 'approval', '/proj', ?2, 'Run command', 'Body', 'open', ?3, 100, 100)",
+            rusqlite::params![id, session_id, json!({
+                "projectName": "proj", "requestId": request_id,
+                "deciding": { "kind": "command", "title": "Bash", "facts": [], "text": "printf ok", "complete": true }
+            }).to_string()],
+        )
+        .unwrap();
+    };
+    let read_card = |id: &str| {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        crate::assistant::card_store::read(&db, id).unwrap().unwrap()
+    };
+    async fn post_answer(router: Router, card_id: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/assistant/cards/{card_id}/answer"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    let options = vec![
+        json!({"optionId":"allow-once","kind":"allow_once"}),
+        json!({"optionId":"reject-once","kind":"reject_once"}),
+    ];
+    // One live chat waiting on `request_id`, whose actor answers the provider, signals `provider_done`, waits for `go`,
+    // then settles the answer the way the Turn does. Answers the provider's output.
+    let live_chat = |session_id: &'static str, request_id: &'static str, provider_done: Arc<Notify>, go: Arc<Notify>| {
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (wakes, wakes_rx) = mpsc::channel(1);
+        let (deleted, deleted_rx) = tokio::sync::watch::channel(false);
+        let acks: AckMap = Default::default();
+        let chat_events = broadcast::channel(8).0;
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let state = Arc::new(Mutex::new(json!({"sessionId":session_id,"phase":"waiting_approval","pendingApproval":null})));
+        cards.lock().unwrap().offer(
+            &mut state.lock().unwrap(),
+            &chat_events,
+            json!({"type":"approval_request","requestId":request_id,"tool":"Bash","input":{"command":"printf ok"}}),
+        );
+        server.chats.0.lock().unwrap().insert(
+            format!("proj/{session_id}"),
+            Handle {
+                server: server.weak.clone(),
+                project: "proj".into(),
+                project_path: PathBuf::from("/tmp/proj"),
+                provider: Provider::Antigravity,
+                wakes,
+                deleted,
+                acks: acks.clone(),
+                ack_timeout: std::time::Duration::from_secs(10),
+                cards: cards.clone(),
+                tab_results: broadcast::channel(1).0,
+                preview: Default::default(),
+                commands,
+                events: chat_events.clone(),
+                state: state.clone(),
+            },
+        );
+        let (srv, cards_actor, opts) = (server.clone(), cards.clone(), options.clone());
+        let actor = tokio::spawn(async move {
+            let mut live_child = tokio::process::Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let live_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(live_child.stdin.take(), false);
+            let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx, acks.clone());
+            let cmd = rx.recv(false).await.unwrap();
+            let ack = take_ack_from(&acks, &cmd);
+            let approved = cmd["approved"] == true;
+            let by = cmd["_answerBy"].as_str().map(str::to_owned);
+            assert!(cards_actor.lock().unwrap().begin_dispatch(request_id, cmd["_claimToken"].as_u64().unwrap()));
+            live_rpc.respond(json!(7), crate::antigravity::acp::permission_outcome(&opts, approved)).await.unwrap();
+            provider_done.notify_one();
+            go.notified().await;
+            let resolved = ResolvedCard::answered(approved, by.clone(), None);
+            settle_provider_answer(&srv, &cards_actor, vec![session_id.to_owned()], request_id, approved, by, ack, |id| {
+                let mut st = state.lock().unwrap();
+                cards_actor.lock().unwrap().finish(&mut st, &chat_events, id, Some(resolved));
+            })
+            .await;
+            live_rpc.close_stdin().await;
+            live_child.wait_with_output().await.unwrap()
+        });
+        (cards, actor)
+    };
+    let one_allow = |output: &std::process::Output| {
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "the provider must take exactly one answer: {stdout}");
+        let written: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(written["result"]["outcome"]["optionId"], "allow-once");
+    };
+    let answered_true = |card: &Value| card["status"] == "answered" && card["answer"]["approved"] == true;
+    async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("{what}");
+    }
+
+    // (a) The caller still waits: the actor's write is refused once, the retry writes it and acks, and the caller gets
+    //     its normal 200 with the card answered by its decision.
+    {
+        let cid = "00000000-0000-4000-8000-000000009401";
+        insert_card(cid, "sess-hold7-waits", "req-hold7-waits");
+        fail_request_card_writes("req-hold7-waits", 1);
+        let (provider_done, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (_cards, actor) = live_chat("sess-hold7-waits", "req-hold7-waits", provider_done.clone(), go.clone());
+        let app1 = app.clone();
+        let first = tokio::spawn(async move { post_answer(app1, cid, json!({"decision":"allow"})).await });
+        provider_done.notified().await;
+        go.notify_one();
+        let (s1, b1) = first.await.unwrap();
+        assert_eq!(s1, StatusCode::OK, "{b1}");
+        assert!(answered_true(&b1["data"]["card"]), "{b1}");
+        assert!(answered_true(&read_card(cid)));
+        one_allow(&actor.await.unwrap());
+    }
+
+    // (b) The caller is gone when the write is refused, and the database keeps refusing for a while: the decision is
+    //     kept (the live card and its claim are gone, nothing is stale), a retry meanwhile is 409 approval_in_progress
+    //     with the card open and sends the provider nothing, and once the database takes writes again the card is
+    //     answered with the provider's decision without any caller.
+    {
+        let cid = "00000000-0000-4000-8000-000000009402";
+        insert_card(cid, "sess-hold7-gone", "req-hold7-gone");
+        fail_request_card_writes("req-hold7-gone", u32::MAX);
+        let (provider_done, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (cards, actor) = live_chat("sess-hold7-gone", "req-hold7-gone", provider_done.clone(), go.clone());
+        let app1 = app.clone();
+        let first = tokio::spawn(async move { post_answer(app1, cid, json!({"decision":"allow"})).await });
+        provider_done.notified().await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        go.notify_one();
+        let output = actor.await.unwrap();
+        assert!(cards.lock().unwrap().persist_waiting("req-hold7-gone"), "the provider's decision must be kept");
+        assert_eq!(cards.lock().unwrap().claim_phase("req-hold7-gone"), None::<ClaimPhase>);
+        assert_eq!(read_card(cid)["status"], "open");
+
+        let (s2, b2) = post_answer(app.clone(), cid, json!({"decision":"deny"})).await;
+        assert_eq!(s2, StatusCode::CONFLICT, "{b2}");
+        assert_eq!(b2["error"], "approval_in_progress", "a retry never marks the card stale: {b2}");
+        assert_eq!(read_card(cid)["status"], "open");
+
+        fail_request_card_writes("req-hold7-gone", 0);
+        eventually("the retry must write the provider's decision once the database recovers", || answered_true(&read_card(cid))).await;
+        eventually("the kept decision must go once written", || !cards.lock().unwrap().persist_waiting("req-hold7-gone")).await;
+        let (s3, b3) = post_answer(app.clone(), cid, json!({"decision":"deny"})).await;
+        assert_eq!(s3, StatusCode::CONFLICT, "{b3}");
+        assert_eq!(b3["error"], "already_answered");
+        assert_eq!(b3["data"]["card"]["answer"]["approved"], true);
         one_allow(&output);
     }
 }

@@ -277,9 +277,9 @@ pub async fn resolve_open_request_card(
     approved: bool,
     reason: &str,
     by: Option<&str>,
-) {
+) -> Result<bool, String> {
     if by == Some("assistant_card") || request_id.is_empty() || session_ids.is_empty() {
-        return;
+        return Ok(false);
     }
     let sids = session_ids.to_vec();
     let req = request_id.to_owned();
@@ -290,9 +290,19 @@ pub async fn resolve_open_request_card(
         let refs: Vec<&str> = sids.iter().map(String::as_str).collect();
         Ok(resolve_open_request_card_in_db(db, &refs, &req, approved, &rsn, actor.as_deref(), now)?)
     })
-    .await;
-    if let Ok(Some(Moved { ok: true, card: Some(card), waiting_moved })) = moved {
-        announce(s, &card, waiting_moved, "changed").await;
+    .await
+    .map_err(|e| e.1)?;
+    announce_moved(s, moved).await
+}
+
+/// Announces a mirror the write moved; `Ok(false)` when no open mirror was there to move.
+async fn announce_moved(s: &Server, moved: Option<Moved>) -> Result<bool, String> {
+    match moved {
+        Some(Moved { ok: true, card: Some(card), waiting_moved }) => {
+            announce(s, &card, waiting_moved, "changed").await;
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -344,21 +354,24 @@ pub async fn answer_open_request_card(
     session_ids: &[String],
     request_id: &str,
     approved: bool,
-) {
+) -> Result<bool, String> {
     if request_id.is_empty() || session_ids.is_empty() {
-        return;
+        return Ok(false);
     }
     let sids = session_ids.to_vec();
     let req = request_id.to_owned();
     let now = jiff::Timestamp::now().as_millisecond();
     let moved = crate::api::db(s.clone(), move |db| {
         let refs: Vec<&str> = sids.iter().map(String::as_str).collect();
+        #[cfg(test)]
+        if tests::fail_request_card_write(&req) {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), Some("database is locked".into())).into());
+        }
         Ok(answer_open_request_card_in_db(db, &refs, &req, approved, now)?)
     })
-    .await;
-    if let Ok(Some(Moved { ok: true, card: Some(card), waiting_moved })) = moved {
-        announce(s, &card, waiting_moved, "changed").await;
-    }
+    .await
+    .map_err(|e| e.1)?;
+    announce_moved(s, moved).await
 }
 
 #[cfg(test)]
@@ -370,8 +383,23 @@ pub(crate) fn memory_db() -> Connection {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Request id → how many of its next `answer_open_request_card` writes fail as SQLite `database is locked`.
+    pub(crate) static FAIL_REQUEST_CARD_WRITES: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> =
+        std::sync::Mutex::new(None);
+
+    pub(crate) fn fail_request_card_writes(request_id: &str, times: u32) {
+        FAIL_REQUEST_CARD_WRITES.lock().unwrap().get_or_insert_with(Default::default).insert(request_id.to_owned(), times);
+    }
+
+    pub(crate) fn fail_request_card_write(request_id: &str) -> bool {
+        let mut map = FAIL_REQUEST_CARD_WRITES.lock().unwrap();
+        let Some(left) = map.as_mut().and_then(|m| m.get_mut(request_id)).filter(|n| **n > 0) else { return false };
+        *left -= 1;
+        true
+    }
 
     #[test]
     fn resolve_open_request_card_scopes_by_session_and_codex_alias() {
