@@ -417,6 +417,13 @@ pub(crate) async fn call(
         ),
         None => None,
     };
+    // A manager's answer nobody waited for (or that came after the wait gave up) comes back to the Assistant later, as
+    // news in a turn PPM starts.
+    if is_manager && delivered != "inserted" {
+        if let Some(queued) = crate::assistant::manager_signals::unclaimed_send(delivered, reply.as_ref(), s.collab_unread.was_taken(&delivery)) {
+            crate::assistant::manager_signals::note_manager_asked(&from.original, &to.original, queued);
+        }
+    }
     let view = super::status(s.clone(), project.clone(), from.original.clone(), json!({"session_ids":[to.id]}),reply.is_some()).await?;
     let status: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
     super::note_ai_text_read(&s, &project, &from.original, &[status["sessions"][0].clone()], reply.as_ref());

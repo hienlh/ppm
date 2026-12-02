@@ -28,6 +28,8 @@ export interface ScriptedRequest {
   results: ScriptedToolResult[];
   /** The call this request was answered with, if any. */
   answeredWith?: { name: string; input: Record<string, unknown> };
+  /** The text of the request's last message, when the user sent it (what a turn PPM starts carries). */
+  prompt?: string;
 }
 export interface BashScriptApi {
   url: string;
@@ -153,6 +155,7 @@ export function startBashScriptApi(): BashScriptApi {
           .filter((b: any) => b?.type === "tool_result")
           .map((b: any) => ({ toolUseId: String(b.tool_use_id ?? ""), isError: b.is_error === true, text: resultText(b.content) })),
       };
+      if (messages.at(-1)?.role === "user") record.prompt = textOf(messages.at(-1)?.content);
       requests.push(record);
       if (textOf(messages.at(-1)?.content).includes("wait for extension cancel fixture")) {
         await Bun.sleep(8000);

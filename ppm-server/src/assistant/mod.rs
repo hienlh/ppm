@@ -76,6 +76,7 @@ pub(crate) mod report_tools;
 pub(crate) mod quiet_hours;
 pub(crate) mod sessions;
 pub(crate) mod managers;
+pub(crate) mod manager_signals;
 pub(crate) use managers::{
     announce_if_manager, announce_managers_for, current_or_retired_project as manager_project_key,
     forget_session_in_db as forget_manager_session_in_db,

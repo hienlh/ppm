@@ -125,6 +125,9 @@ pub(crate) fn parse_transcript(s:&Server,path:&std::path::Path,id:&str)->Result<
                 .cloned()
                 .unwrap_or_else(|| json!(format!("u:{uuid}")));
         }
+        // The shared-context block (a wake turn's news, the Assistant's card notes) is transport, not the user's words:
+        // the reference takes it off every user message it reads back (`parseSessionMessage`, `chatService.getMessages`).
+        let content = if role == "user" { crate::basic::turns::strip_shared_context(&content) } else { content };
         let mut m = json!({"id":uuid,"sdkUuid":uuid,"role":role,"content":content,"timestamp":record["timestamp"]});
         if ordinal > 0 {
             m["turnN"] = json!(ordinal);

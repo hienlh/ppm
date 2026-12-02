@@ -10,7 +10,8 @@
 use super::{
     card_store,
     digest::{self, AskOut, Cancel, Deps as DigestDeps, Digest, DigestSettings, Manager, RowState},
-    digest_cards, digest_sections, forward_blocks,
+    card_followup, digest_cards, digest_sections, forward_blocks,
+    manager_signals::{self, ManagerSignals, SignalDeps},
     restart_news::{self, RowStore, Scans, SourceDeps},
     restart_scan,
     sessions,
@@ -83,6 +84,22 @@ fn row(s: &Server, key: &'static str) -> Row {
 fn assistant_settings(s: &Server) -> Result<Value, String> {
     let stored: Option<String> = open(s)?.query_row("SELECT value FROM settings WHERE key='assistant'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     Ok(stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or(Value::Null))
+}
+
+/// The project name of the manager chat `id` is, if it is one (`managerChats.forSession`: the id or the one it goes by now).
+fn manager_project(s: &Server, id: &str) -> Option<String> {
+    let db = open(s).ok()?;
+    let now = s.chats.canonical_of(id);
+    let (name, path): (String, String) = db
+        .query_row(
+            "SELECT coalesce(p.name,''),m.project_path FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
+              WHERE m.session_id IN (?1,?2) LIMIT 1",
+            [id, now.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()??;
+    Some(if name.is_empty() { path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned() } else { name })
 }
 
 fn main_session(s: &Server) -> Option<String> {
@@ -545,6 +562,7 @@ pub struct Started {
     /// What this run's start was recorded as, when it was recorded.
     pub start: Option<restart_news::ServerStart>,
     save_listener: Mutex<Option<super::save_listeners::Subscription>>,
+    card_news: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 static STARTED: Mutex<Option<Arc<Started>>> = Mutex::new(None);
@@ -603,7 +621,39 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         enabled: Some(Arc::new(enabled)),
     }));
     queue.add_source(CardWakeSource::new(s.clone()));
+    // Late replies (`createLateReplySource`): a manager answering a message nobody waited for, news for the asker.
+    let late = {
+        let cl = s.clone();
+        manager_signals::LateReplySource::for_queue(Arc::new(move |id| cl.chats.assistant_canonical(id)), &queue)
+    };
+    queue.add_source(late.clone());
+    let (mp, cm) = (s.clone(), s.clone());
+    manager_signals::install(Some(ManagerSignals::new(SignalDeps {
+        manager_for: Arc::new(move |id| manager_project(&mp, id)),
+        canon: Arc::new(move |id| cm.chats.canonical_of(id)),
+        now: Arc::new(now_ms),
+        answers_card_reply: Arc::new(|id| card_followup::tracker().is_some_and(|t| !t.answering(Some(id)).is_empty())),
+        late_reply: Arc::new(move |reply| late.add(reply)),
+    })));
     queue.start(lifecycle.subscribe());
+    // A new card may carry news: the main session hears of it as soon as the queue lets it.
+    let card_news = {
+        let (s, queue) = (s.clone(), queue.clone());
+        let mut changes = super::card_store::changes().subscribe();
+        tokio::spawn(async move {
+            loop {
+                match changes.recv().await {
+                    Ok(c) if c.change == "created" => {
+                        if let Some(main) = main_session(&s) {
+                            queue.schedule(&main);
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+    };
     queue.tick();
 
     let digest = Digest::new(digest_deps(&s, queue.clone()));
@@ -616,7 +666,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     });
 
     stop_on_signals(s.clone());
-    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)) });
+    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
 }
@@ -625,6 +675,10 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
 pub fn stop() {
     let Some(started) = STARTED.lock().unwrap().take() else { return };
     started.save_listener.lock().unwrap().take();
+    if let Some(task) = started.card_news.lock().unwrap().take() {
+        task.abort();
+    }
+    manager_signals::install(None);
     started.digest.stop();
     started.queue.stop();
     started.watch.stop();
