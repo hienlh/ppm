@@ -1,3 +1,18 @@
+//! Live chats: one `Handle` per open chat, its turn loop, and the sockets attached to it.
+//!
+//! Lock order, the same for the whole crate, outermost first:
+//! 0. the card follow-up trackers: `assistant::card_followup_tracker`'s state, then `task_words_followup`'s followed list.
+//!    They are only entered from lifecycle listener tasks and from async sends, never under a lock below, so they may read
+//!    the chats (canonical id, turn id, idle) while held;
+//! 1. a chat handle's `state`, then its `preview` or `cards` (never those two together);
+//! 2. the Assistant wake queue's state (`assistant::wake`);
+//! 3. the chats map (`Chats.0`), then the `TurnDeleteGate`'s inner lock.
+//!
+//! A lock is only taken while holding locks above it. Two rules follow. The map is never held while a handle's lock is
+//! taken: copy the handles out (`Chats::entries`) and drop the map first, or re-check a snapshot under the map
+//! (`Chats::stable_entries`) when the map must stay held for what comes next. And nothing that reads the wake queue or the
+//! chats (`canon`, `reporting`, `done_suppressed`, a `Chats` lookup) runs under a chat's state or the wake queue's state where it
+//! can be looked up before or after: `emit` samples the done suppressors before it takes the chat's state.
 use crate::{accounts::CliLogin, api, claude::Connection, Server};
 use axum::{
     extract::{
@@ -296,19 +311,24 @@ impl AssistantDeleteLock {
             }
         }
         {
-            let mut map = self.chats.0.lock().unwrap();
-            map.retain(|_, handle| {
-                let sid = handle.state.lock().unwrap()["sessionId"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned();
-                let canon = handle.preview.lock().unwrap().canonical.clone();
-                let matched = all.iter().any(|d| d == &sid || canon.as_deref() == Some(d.as_str()));
-                if matched {
+            // The handles are matched with the map released (lock order at the top of the file); the map is then held from the
+            // removal to the revocation, so no chat reopens under a deleted id in between.
+            let (mut map, gone) = self.chats.stable_entries(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, handle)| {
+                        let sid = handle.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
+                        let canon = handle.preview.lock().unwrap().canonical.clone();
+                        all.iter().any(|d| d == &sid || canon.as_deref() == Some(d.as_str()))
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>()
+            });
+            for key in gone {
+                if let Some(handle) = map.remove(&key) {
                     handle.deleted.store(true, std::sync::atomic::Ordering::Release);
                 }
-                !matched
-            });
+            }
             let mut inner = self.chats.1.inner.lock().unwrap();
             inner.revoke_all(&all);
             for id in &self.aliases {
@@ -336,11 +356,8 @@ impl Drop for AssistantDeleteLock {
     }
 }
 
-/// Lock order, outermost first: the chat map, then a handle's `state`, then its `preview` or `cards` (the last two are never held
-/// together), then the leaf `TurnDeleteGate` (`self.1.inner`). Take them in that order or one at a time, never the reverse:
-/// `collab_status`, `session_live`, `try_offer_card` and `emit` hold `state` while they wait for `preview` or `cards`, so a path
-/// that holds `preview` and waits for `state` can deadlock against them. Copy a handle out of the map before taking its locks when
-/// the map need not stay held (`canonical_of`).
+/// The live chats by `{project}/{id}`. The map is taken after every handle lock (lock order at the top of the file), so it is
+/// never held while a handle's `state`, `preview` or `cards` is taken: `entries` and `handle` copy handles out first.
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>, Arc<TurnDeleteGate>);
 
@@ -363,17 +380,41 @@ fn codex_turn_input(v: &Value, shared_context: Option<&str>) -> Value {
     json!(items)
 }
 impl Chats {
+    /// Every live handle with its key, copied out: the map is released before the caller takes any handle lock.
+    fn entries(&self) -> Vec<(String, Handle)> {
+        self.0.lock().unwrap().iter().map(|(k, h)| (k.clone(), h.clone())).collect()
+    }
+    fn handles(&self) -> Vec<Handle> {
+        self.0.lock().unwrap().values().cloned().collect()
+    }
+    fn handle(&self, key: &str) -> Option<Handle> {
+        self.0.lock().unwrap().get(key).cloned()
+    }
+    /// Runs `read` over the handles with the map released, then takes the map and returns it with what `read` found, provided no
+    /// chat was opened or closed meanwhile (otherwise it reads again). For a caller that must act on the map, or keep chats from
+    /// opening, in step with what it read.
+    fn stable_entries<R>(&self, mut read: impl FnMut(&[(String, Handle)]) -> R) -> (std::sync::MutexGuard<'_, HashMap<String, Handle>>, R) {
+        loop {
+            let snapshot = self.entries();
+            let found = read(&snapshot);
+            let map = self.0.lock().unwrap();
+            let same = map.len() == snapshot.len()
+                && snapshot.iter().all(|(k, h)| map.get(k).is_some_and(|m| Arc::ptr_eq(&m.state, &h.state)));
+            if same {
+                return (map, found);
+            }
+        }
+    }
     pub(crate) fn assistant_canonical(&self,id:&str)->String{
-        self.0.lock().unwrap().get(&format!("__assistant__/{id}"))
+        self.handle(&format!("__assistant__/{id}"))
             .and_then(|h|h.preview.lock().unwrap().canonical.clone()).unwrap_or_else(||id.to_owned())
     }
     /// The id a chat goes by now, whatever project it is in: a provider renames a new chat during its first turn (a Codex thread id, an
     /// Antigravity session id), after a tool's token was issued under the old one.
     pub(crate) fn canonical_of(&self,id:&str)->String{
-        // Handles are copied out so the map is not held, and a handle's two locks are taken one after the other, never nested:
-        // `collab_status` holds `state` while it waits for `preview`, so holding `preview` while waiting for `state` could deadlock.
-        let handles:Vec<Handle>=self.0.lock().unwrap().values().cloned().collect();
-        for handle in handles{
+        // A handle's two locks are taken one after the other, never nested: `collab_status` holds `state` while it waits for
+        // `preview`, so holding `preview` while waiting for `state` could deadlock.
+        for handle in self.handles(){
             let session_id=handle.state.lock().unwrap()["sessionId"].clone();
             let canonical=handle.preview.lock().unwrap().canonical.clone();
             if session_id==id {return canonical.unwrap_or_else(||id.to_owned());}
@@ -382,8 +423,7 @@ impl Chats {
         id.to_owned()
     }
     pub(crate) fn session_live(&self,id:&str)->Option<crate::assistant::telegram::ports::Live>{
-        let handles=self.0.lock().unwrap();
-        for handle in handles.values(){
+        for handle in &self.handles(){
             let state=handle.state.lock().unwrap();
             let preview=handle.preview.lock().unwrap();
             if state["sessionId"]!=id && preview.canonical.as_deref()!=Some(id){continue}
@@ -398,8 +438,7 @@ impl Chats {
     /// Where a live chat's cards belong (`cardPlace`): its project's name and folder, its provider, and the card in
     /// front of it now.
     pub(crate) fn card_place(&self,id:&str)->Option<CardPlace>{
-        let handles=self.0.lock().unwrap();
-        for handle in handles.values(){
+        for handle in &self.handles(){
             let state=handle.state.lock().unwrap();
             let preview=handle.preview.lock().unwrap();
             if state["sessionId"]!=id && preview.canonical.as_deref()!=Some(id){continue}
@@ -413,15 +452,14 @@ impl Chats {
         None
     }
     pub(crate) fn stream_predates(&self, project: &str, id: &str, assigned_at: i64) -> bool {
-        self.0.lock().unwrap().get(&format!("{project}/{id}")).is_some_and(|handle| {
+        self.handle(&format!("{project}/{id}")).is_some_and(|handle| {
             handle.preview.lock().unwrap().stream_start.is_some_and(|at| at < assigned_at)
         })
     }
     /// Chats with a turn in flight, as `{sessionId, phase, projectName}`, in session order.
     pub(crate) fn running(&self, project:Option<&str>)->Vec<Value>{
-        let map=self.0.lock().unwrap();
         let mut out=Vec::new();
-        for (key,handle) in map.iter(){
+        for (key,handle) in &self.entries(){
             let Some((chat_project,id))=key.rsplit_once('/') else{continue};
             if project.is_some_and(|p|p!=chat_project){continue}
             let state=handle.state.lock().unwrap();
@@ -478,8 +516,7 @@ impl Chats {
     }
     /// Snapshot of one live chat for `chat_stop` / `chat_organize` (`chatControl().liveState(id)` + `hasBackgroundWork(id)`).
     pub(crate) fn live_stop_info(&self, session_id: &str) -> Option<LiveStopInfo> {
-        let handles = self.0.lock().unwrap();
-        for handle in handles.values() {
+        for handle in &self.handles() {
             let state = handle.state.lock().unwrap();
             let preview = handle.preview.lock().unwrap();
             if state["sessionId"] != session_id && preview.canonical.as_deref() != Some(session_id) {
@@ -520,8 +557,7 @@ impl Chats {
         }
     }
     pub(crate) fn open_query_tab(&self,p:&str,id:&str,e:Value)->Option<broadcast::Receiver<Value>>{
-        let map=self.0.lock().unwrap();
-        let h=map.get(&format!("{p}/{id}"))?;
+        let h=self.handle(&format!("{p}/{id}"))?;
         let rx=h.tab_results.subscribe();
         h.events.send(e).ok()?;
         Some(rx)
@@ -530,18 +566,14 @@ impl Chats {
         self.cancel_by(project, id, "ppm")
     }
     pub(crate) fn cancel_by(&self, project: &str, id: &str, by: &str) -> crate::storage::Result<()> {
-        let handle = {
-            let map = self.0.lock().unwrap();
-            if let Some(h) = map.get(&format!("{project}/{id}")) {
-                Some(h.clone())
-            } else {
-                let prefix = format!("{project}/");
-                map.iter()
-                    .filter(|(k, _)| k.starts_with(&prefix))
-                    .find(|(_, h)| h.preview.lock().unwrap().canonical.as_deref() == Some(id))
-                    .map(|(_, h)| h.clone())
-            }
-        };
+        let handle = self.handle(&format!("{project}/{id}")).or_else(|| {
+            let prefix = format!("{project}/");
+            self.entries()
+                .into_iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .find(|(_, h)| h.preview.lock().unwrap().canonical.as_deref() == Some(id))
+                .map(|(_, h)| h)
+        });
         if let Some(handle) = handle {
             handle.commands.try_send(json!({"type": "cancel", "_cancelBy": by}))?;
         }
@@ -549,19 +581,12 @@ impl Chats {
     }
     /// Stops whichever live chat owns `id` (original or canonical) on behalf of `by`; false when idle or unknown.
     pub(crate) fn cancel_session_by(&self, id: &str, by: &str) -> bool {
-        let handle = {
-            let map = self.0.lock().unwrap();
-            if let Some(h) = map.get(&format!("__assistant__/{id}")) {
-                Some(h.clone())
-            } else {
-                map.values()
-                    .find(|h| {
-                        let sid_match = h.state.lock().unwrap()["sessionId"] == id;
-                        sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(id)
-                    })
-                    .cloned()
-            }
-        };
+        let handle = self.handle(&format!("__assistant__/{id}")).or_else(|| {
+            self.handles().into_iter().find(|h| {
+                let sid_match = h.state.lock().unwrap()["sessionId"] == id;
+                sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(id)
+            })
+        });
         let Some(handle) = handle else { return false };
         let running = handle.state.lock().unwrap()["phase"] != "idle";
         running && handle.commands.try_send(json!({"type": "cancel", "_cancelBy": by})).is_ok()
@@ -594,12 +619,11 @@ impl Chats {
     }
     /// Who opened the chat's running turn, as the server saw its first message; `None` when no turn runs.
     pub(crate) fn turn_origin(&self,project:&str,id:&str)->Option<crate::assistant::full_mode::TurnOrigin>{
-        if let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned(){
+        if let Some(h)=self.handle(&format!("{project}/{id}")){
             return h.preview.lock().unwrap().origin;
         }
         let prefix=format!("{project}/");
-        let handles:Vec<Handle>=self.0.lock().unwrap().iter().filter(|(k,_)|k.starts_with(&prefix)).map(|(_,h)|h.clone()).collect();
-        for h in handles{
+        for (_,h) in self.entries().into_iter().filter(|(k,_)|k.starts_with(&prefix)){
             let p=h.preview.lock().unwrap();
             if p.canonical.as_deref()==Some(id){return p.origin;}
         }
@@ -651,16 +675,14 @@ impl Chats {
         tool: &str,
         rule: &super::remembered_approvals::MatchedRule,
     ) {
-        let handle = {
-            let map = self.0.lock().unwrap();
-            map.get(&format!("{project}/{id}")).cloned().or_else(|| {
-                let prefix = format!("{project}/");
-                map.iter()
-                    .filter(|(k, _)| k.starts_with(&prefix))
-                    .find(|(_, h)| h.preview.lock().unwrap().canonical.as_deref() == Some(id))
-                    .map(|(_, h)| h.clone())
-            })
-        };
+        let handle = self.handle(&format!("{project}/{id}")).or_else(|| {
+            let prefix = format!("{project}/");
+            self.entries()
+                .into_iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .find(|(_, h)| h.preview.lock().unwrap().canonical.as_deref() == Some(id))
+                .map(|(_, h)| h)
+        });
         if let Some(h) = handle {
             let _ = h.events.send(json!({
                 "type": "auto_approved",
@@ -734,19 +756,12 @@ impl Chats {
         if server.vault.broker.has(request_id) || server.db_approvals.has(request_id) {
             return Some("stale".into());
         }
-        let handle = {
-            let map = self.0.lock().unwrap();
-            if let Some(h) = map.get(&format!("__assistant__/{session_id}")) {
-                Some(h.clone())
-            } else {
-                map.values()
-                    .find(|h| {
-                        let sid_match = h.state.lock().unwrap()["sessionId"] == session_id;
-                        sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(session_id)
-                    })
-                    .cloned()
-            }
-        };
+        let handle = self.handle(&format!("__assistant__/{session_id}")).or_else(|| {
+            self.handles().into_iter().find(|h| {
+                let sid_match = h.state.lock().unwrap()["sessionId"] == session_id;
+                sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(session_id)
+            })
+        });
         let Some(handle) = handle else { return Some("stale".into()) };
         let approved = answer["approved"] == true;
         let remember = answer["remember"] == true;
@@ -1601,37 +1616,41 @@ impl Chats {
         seed_aliases: &[String],
         allow_running: bool,
     ) -> Result<AssistantDeleteLock, BeginDeleteError> {
-        let map = self.0.lock().unwrap();
-        let mut all_aliases: Vec<String> = Vec::new();
-        for a in seed_aliases {
-            if !a.is_empty() && !all_aliases.iter().any(|x| x == a) {
-                all_aliases.push(a.clone());
-            }
-        }
-        let mut live_running = false;
-        for (key, handle) in map.iter() {
-            let state = handle.state.lock().unwrap();
-            let preview = handle.preview.lock().unwrap();
-            let sid = state["sessionId"].as_str().unwrap_or("");
-            let canon = preview.canonical.as_deref();
-            let matches = all_aliases.iter().any(|a| {
-                key == &format!("{project}/{a}") || sid == a || canon == Some(a.as_str())
-            });
-            if !matches {
-                continue;
-            }
-            if state["phase"] != "idle" {
-                live_running = true;
-            }
-            if !sid.is_empty() && !all_aliases.iter().any(|x| x == sid) {
-                all_aliases.push(sid.to_owned());
-            }
-            if let Some(c) = canon {
-                if !c.is_empty() && !all_aliases.iter().any(|x| x == c) {
-                    all_aliases.push(c.to_owned());
+        // The map stays held from the check to the `deleting` entries, so no chat opens in between; the handles are read with
+        // it released (lock order at the top of the file).
+        let (_map, (all_aliases, live_running)) = self.stable_entries(|entries| {
+            let mut all_aliases: Vec<String> = Vec::new();
+            for a in seed_aliases {
+                if !a.is_empty() && !all_aliases.iter().any(|x| x == a) {
+                    all_aliases.push(a.clone());
                 }
             }
-        }
+            let mut live_running = false;
+            for (key, handle) in entries {
+                let state = handle.state.lock().unwrap();
+                let preview = handle.preview.lock().unwrap();
+                let sid = state["sessionId"].as_str().unwrap_or("");
+                let canon = preview.canonical.as_deref();
+                let matches = all_aliases.iter().any(|a| {
+                    key == &format!("{project}/{a}") || sid == a || canon == Some(a.as_str())
+                });
+                if !matches {
+                    continue;
+                }
+                if state["phase"] != "idle" {
+                    live_running = true;
+                }
+                if !sid.is_empty() && !all_aliases.iter().any(|x| x == sid) {
+                    all_aliases.push(sid.to_owned());
+                }
+                if let Some(c) = canon {
+                    if !c.is_empty() && !all_aliases.iter().any(|x| x == c) {
+                        all_aliases.push(c.to_owned());
+                    }
+                }
+            }
+            (all_aliases, live_running)
+        });
         let mut inner = self.1.inner.lock().unwrap();
         if all_aliases.iter().any(|a| inner.deleting.contains_key(a)) {
             return Err(BeginDeleteError::AlreadyDeleting);
@@ -1658,8 +1677,7 @@ impl Chats {
 
     /// True if any alias of the session still has a live non-idle phase or active `TurnGuard`.
     pub(crate) fn is_any_running(&self, project: &str, aliases: &[String]) -> bool {
-        let map = self.0.lock().unwrap();
-        for (key, handle) in map.iter() {
+        for (key, handle) in &self.entries() {
             let state = handle.state.lock().unwrap();
             let preview = handle.preview.lock().unwrap();
             let sid = state["sessionId"].as_str().unwrap_or("");
@@ -1680,9 +1698,8 @@ impl Chats {
     /// Sends one cancel command to the live chat handle matching any of `aliases`.
     pub(crate) fn cancel_any(&self, project: &str, aliases: &[String]) {
         let handle = {
-            let map = self.0.lock().unwrap();
             let mut found = None;
-            for (key, h) in map.iter() {
+            for (key, h) in &self.entries() {
                 let state = h.state.lock().unwrap();
                 let preview = h.preview.lock().unwrap();
                 let sid = state["sessionId"].as_str().unwrap_or("");
@@ -1765,18 +1782,11 @@ impl Chats {
 
     /// The chat's live state without opening it: a chat nobody has opened runs nothing.
     pub(crate) fn live(&self, project: &str, id: &str) -> Option<LiveChat> {
-        let handles: Vec<Handle> = {
-            let map = self.0.lock().unwrap();
-            if let Some(h) = map.get(&format!("{project}/{id}")) {
-                return Some(live_of(h));
-            }
-            let prefix = format!("{project}/");
-            map.iter()
-                .filter(|(k, _)| k.starts_with(&prefix))
-                .map(|(_, h)| h.clone())
-                .collect()
-        };
-        for h in handles {
+        if let Some(h) = self.handle(&format!("{project}/{id}")) {
+            return Some(live_of(&h));
+        }
+        let prefix = format!("{project}/");
+        for (_, h) in self.entries().into_iter().filter(|(k, _)| k.starts_with(&prefix)) {
             if h.preview.lock().unwrap().canonical.as_deref() == Some(id) {
                 return Some(live_of(&h));
             }
@@ -2318,8 +2328,7 @@ impl Turn {
         let id=event["requestId"].clone();
         self.emit(event);
         if extension {
-            let handles=self.server.chats.0.lock().unwrap();
-            let Some(handle)=handles.get(&format!("{}/{}",self.project,self.id)).cloned() else{return;};
+            let Some(handle)=self.server.chats.handle(&format!("{}/{}",self.project,self.id)) else{return;};
             tokio::spawn(async move{
                 if !unattended {tokio::time::sleep(std::time::Duration::from_secs(120)).await;}
                 if handle.state.lock().unwrap()["pendingApproval"]["requestId"]==id{
@@ -2377,6 +2386,12 @@ impl Turn {
             }
             self.trace.lock().unwrap().observe(&traced);
         }
+        // Whether this chat's "Chat completed" is held back reads the wake queue and the chats map, so it is sampled before
+        // the chat's state is taken (lock order at the top of the file).
+        let done_suppressed = (event["type"] == "done").then(|| {
+            let id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+            crate::notifications::chat_notify::done_suppressed(&id)
+        });
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
             Some("turn_started") => self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned),
@@ -2423,9 +2438,9 @@ impl Turn {
                     )
                 };
                 let turn_stop = s.get("turnStop").filter(|v| !v.is_null()).cloned();
-                // Reserve unread order and sample done-notification suppressors BEFORE `publish_end`
-                // emits `Lifecycle::TurnEnded` (matching TS `ws/chat.ts:2212`).
-                crate::notifications::chat_notify::on_chat_done(
+                // Reserve unread order before `publish_end` emits `Lifecycle::TurnEnded` (matching TS `ws/chat.ts:2212`); the
+                // suppressors were sampled before this chat's state was taken (`done_suppressed` above).
+                crate::notifications::chat_notify::on_chat_done_sampled(
                     self.server.clone(),
                     self.project.clone(),
                     canonical_id,
@@ -2434,6 +2449,7 @@ impl Turn {
                     turn_stop,
                     is_extension,
                     notify_on_done,
+                    done_suppressed.unwrap_or(false),
                 );
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
                 let cancelled = self.cancel_origin.is_some() || event["resultSubtype"] == "interrupted";
@@ -5588,6 +5604,41 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     for _ in 0..4{finished.recv_timeout(std::time::Duration::from_secs(20)).expect("a status read and canonical_of deadlocked");}
     for t in threads{t.join().unwrap();}
     assert_eq!(chats.canonical_of("nobody"),"nobody");
+}
+
+/// The lookups that hold a chat's `state` while they take its `preview` let go of the chats map first (lock order at the top of
+/// the file): a turn ending holds its state and then reads the map (`done_suppressed` → `assistant_canonical`), so a lookup
+/// waiting on that state with the map held deadlocks against it. Each lookup runs on a thread while this one holds the chat's
+/// `preview`; once the lookup holds the state (so `try_lock` on it fails) it waits for the preview, and the map must be free.
+#[cfg(test)]
+#[test]
+fn chats_lookups_let_go_of_the_map_before_they_take_a_chats_state() {
+    let (commands, _commands_rx) = mpsc::channel(4);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    let chats=Chats::default();
+    let delete_scope=chats.begin_scope();
+    let handle=Handle{server:std::sync::Weak::new(),project:"app".into(),project_path:PathBuf::from("/tmp/app"),provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview:Default::default(),commands,events:broadcast::channel(1).0,
+        state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"running","pendingApproval":null}))),
+        deleted:Arc::new(std::sync::atomic::AtomicBool::new(false)),delete_scope};
+    chats.0.lock().unwrap().insert("app/start".into(),handle.clone());
+    type Lookup=Box<dyn Fn(&Chats)+Send>;
+    let lookups:Vec<(&str,Lookup)>=vec![
+        ("card_place",Box::new(|c|{c.card_place("start");})),
+        ("session_live",Box::new(|c|{c.session_live("start");})),
+        ("live_stop_info",Box::new(|c|{c.live_stop_info("start");})),
+        ("is_any_running",Box::new(|c|{c.is_any_running("app",&["start".to_owned()]);})),
+        ("cancel_any",Box::new(|c|c.cancel_any("app",&["start".to_owned()]))),
+        ("try_begin_assistant_delete",Box::new(|c|{let _=c.try_begin_assistant_delete("app",&["start".to_owned()],true);})),
+    ];
+    for (name,lookup) in lookups{
+        let preview=handle.preview.lock().unwrap();
+        let reader={let chats=chats.clone();std::thread::spawn(move||lookup(&chats))};
+        while handle.state.try_lock().is_ok(){std::thread::yield_now();}
+        let map_free=chats.0.try_lock().is_ok();
+        drop(preview);
+        reader.join().unwrap();
+        assert!(map_free,"{name} held the chats map while it took a chat's state");
+    }
 }
 
 #[cfg(test)]

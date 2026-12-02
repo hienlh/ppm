@@ -129,6 +129,11 @@ if [ "$suite" = p10-settings ]; then
     printf '127.0.0.1 localhost registry.npmjs.org\n' > "$scratch/settings-hosts"
     set -- "$@" --ro-bind "$scratch/settings-hosts" /etc/hosts
 fi
+if [ "$suite" = basic-settings-appearance ]; then
+    printf '127.0.0.1 localhost blocked-host.example.test\n198.51.100.10 themes.example.test wrong-cert.example.test\n198.51.100.20 themes-cdn.example.test\n' > "$scratch/theme-hosts"
+    printf 'passwd: files\ngroup: files\nhosts: files\n' > "$scratch/theme-nsswitch.conf"
+    set -- "$@" --ro-bind "$scratch/theme-hosts" /etc/hosts --ro-bind "$scratch/theme-nsswitch.conf" /etc/nsswitch.conf
+fi
 if [ "$suite" = p10-speech ]; then
     mkdir -p "$scratch/speech-bin"
     printf '127.0.0.1 localhost github.com huggingface.co\n' > "$scratch/speech-hosts"
@@ -341,6 +346,19 @@ fi
       bun /contracts/settings-fake-peer.mjs &
       peer_fake=$!
       for i in $(seq 1 100); do curl -fs https://registry.npmjs.org/health >/dev/null && break; sleep .05; done
+    fi
+    if [ "$PPM_CONTRACT" = basic-settings-appearance ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=themes.example.test -addext "subjectAltName=DNS:themes.example.test,DNS:themes-cdn.example.test" -keyout /scratch/theme-peer.key -out /scratch/theme-peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/theme-peer.pem NODE_EXTRA_CA_CERTS=/scratch/theme-peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18484 https_proxy=http://127.0.0.1:18484 NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+      bun /contracts/theme-import-fake-peer.mjs &
+      peer_fake=$!
+      peer_ok=0
+      for i in $(seq 1 100); do
+        if curl -fs https://themes.example.test/health >/dev/null 2>&1; then peer_ok=1; break; fi
+        sleep .05
+      done
+      if [ "$peer_ok" -ne 1 ]; then echo "theme-import-fake-peer failed to become ready" >&2; exit 1; fi
     fi
     if [ "$PPM_CONTRACT" = p10-speech ]; then
       openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=huggingface.co -addext subjectAltName=DNS:huggingface.co,DNS:github.com -keyout /scratch/speech-peer.key -out /scratch/speech-peer.pem 2>/dev/null
