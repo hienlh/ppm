@@ -42,43 +42,119 @@ pub(crate) enum DirEntryKind {
     Other,
 }
 
-/// Strips a Windows extended-length prefix (`\\?\UNC\server\share` -> `\\server\share`,
-/// `\\?\C:\foo` -> `C:\foo`). No-op on Unix paths.
+/// True when a single path segment names a Windows reserved DOS device (`CON`, `PRN`, `AUX`,
+/// `NUL`, `COM1`..=`COM9`, `COM¹`..=`COM³`, `LPT1`..=`LPT9`, `LPT¹`..=`LPT³`),
+/// case-insensitively, including with any extension (`CON.txt`, `COM¹.txt`), spaces before `.`/`:`
+/// (`CON .txt`), NTFS alternate data stream (`CON:stream`), or trailing dots/spaces (`NUL. `).
+pub(crate) fn is_windows_reserved_device_name(component: &str) -> bool {
+    let trimmed = component.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
+/// True when any component after a Windows root would change meaning under ordinary Win32 path
+/// parsing if `\\?\` were stripped (`.`/`..`, trailing dot/space such as `repo.`, or a reserved
+/// DOS device name).
+fn has_win32_verbatim_only_component(tail: &str) -> bool {
+    tail.split(['\\', '/']).any(|seg| {
+        !seg.is_empty()
+            && (seg == "."
+                || seg == ".."
+                || seg.ends_with(['.', ' '])
+                || is_windows_reserved_device_name(seg))
+    })
+}
+
+/// Converts recognized Windows extended-length prefixes to ordinary Win32 paths when the ordinary
+/// Win32 spelling has identical semantics:
+/// - `\\?\UNC\<server>\<share>...` (ASCII case-insensitive `UNC\`) -> `\\<server>\<share>...`
+/// - `\\?\<drive>:\...` or `\\?\<drive>:/...` (ASCII drive letter) -> `<drive>:\...` or `<drive>:/...`
+///
+/// Unrecognized namespaces (`\\?\Volume{GUID}\...`, `\\?\GLOBALROOT\...`, bare `\\?\C:`), paths
+/// with verbatim-only components (trailing dot/space such as `repo.`, `.`/`..`, reserved DOS
+/// device names), and Unix paths are preserved unchanged so paths never become relative or collide
+/// with distinct ordinary Win32 paths.
 pub(crate) fn strip_windows_verbatim(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
+    let Some(after) = raw.strip_prefix(r"\\?\") else {
+        return raw.to_owned();
+    };
+    let bytes = after.as_bytes();
+    if bytes.len() > 4 && bytes[..4].eq_ignore_ascii_case(br"unc\") {
+        // Safe: bytes[..4] are ASCII (`unc\`), so byte index 4 is always a UTF-8 char boundary.
+        let rest = &after[4..];
+        if !has_win32_verbatim_only_component(rest) {
+            return format!(r"\\{rest}");
+        }
+        return raw.to_owned();
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        if !has_win32_verbatim_only_component(&after[3..]) {
+            return after.to_owned();
+        }
+        return raw.to_owned();
+    }
+    raw.to_owned()
+}
+
+/// Strips a Windows extended-length prefix from a `Path` (e.g. from `std::fs::canonicalize`).
+pub(crate) fn strip_windows_verbatim_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = strip_windows_verbatim(&raw);
+    if stripped == raw {
+        path.to_path_buf()
     } else {
-        raw.to_owned()
+        PathBuf::from(stripped)
     }
 }
 
 /// Case-insensitive, component-wise containment check for Windows paths.
-/// Rejects prefix collisions (`C:\proj` vs `C:\proj2`), `..` segments, and UNC/drive cross-matches.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Rejects prefix collisions (`C:\proj` vs `C:\proj2`), `..` segments, and UNC/drive cross-matches,
+/// while preserving verbatim trailing-dot/space distinctions (`\\?\C:\proj\repo.` vs `C:\proj\repo`).
+#[cfg(any(windows, test))]
 pub(crate) fn windows_path_starts_with(real: &str, root: &str) -> bool {
-    let norm = |s: &str| -> Option<Vec<String>> {
-        let stripped = strip_windows_verbatim(s);
-        let trimmed = stripped.trim_end_matches(['\\', '/']);
-        let parts: Vec<String> = trimmed
-            .split(['\\', '/'])
-            .filter(|p| !p.is_empty())
-            .map(|p| p.to_ascii_lowercase())
-            .collect();
-        if parts.is_empty() || parts.iter().any(|p| p == "..") {
-            return None;
-        }
-        let is_unc = stripped.starts_with(r"\\");
-        let mut keyed = Vec::with_capacity(parts.len() + 1);
-        keyed.push(if is_unc { r"\\unc".into() } else { "local".into() });
-        keyed.extend(parts);
-        Some(keyed)
-    };
-    let (Some(r), Some(b)) = (norm(real), norm(root)) else {
+    let has_parent = |s: &str| s.split(['\\', '/']).any(|seg| seg == "..");
+    if real.is_empty() || root.is_empty() || has_parent(real) || has_parent(root) {
         return false;
-    };
-    r.len() >= b.len() && r[..b.len()] == b[..]
+    }
+    crate::storage::platform_win::win_path_starts_with_str(real, root)
 }
 
 /// Checks whether `path` is equal to or strictly beneath `root`.
@@ -106,6 +182,29 @@ pub(crate) fn is_single_normal_component(name: &str) -> bool {
     }
     let mut comps = Path::new(name).components();
     matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Pure helper for `claude_config_dir()` (testable without mutating process env).
+pub(crate) fn resolve_claude_config_dir(
+    claude_config_dir: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = claude_config_dir.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    home.filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .map(|h| PathBuf::from(h).join(".claude"))
+}
+
+/// Claude Code's config folder (`CLAUDE_CONFIG_DIR`, else `<HOME or USERPROFILE>/.claude`),
+/// matching TS `claudeConfigDir()` (`os.homedir()`).
+pub(crate) fn claude_config_dir() -> Option<PathBuf> {
+    let cfg = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let home = std::env::var_os("HOME");
+    let userprofile = std::env::var_os("USERPROFILE");
+    resolve_claude_config_dir(cfg.as_deref(), home.as_deref(), userprofile.as_deref())
 }
 
 /// Returns the user's home directory (`HOME`, falling back to `USERPROFILE` on Windows).
@@ -3681,8 +3780,34 @@ mod tests {
     #[test]
     fn windows_path_prefix_and_component_checks_block_escapes() {
         assert_eq!(strip_windows_verbatim(r"\\?\C:\repo\a.txt"), r"C:\repo\a.txt");
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\"), r"C:\");
+        // Non-ASCII character right at byte offset 3 (where naive `after[..4]` would slice inside `Đ`).
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\Đồ án\file.txt"), r"C:\Đồ án\file.txt");
+        assert_eq!(strip_windows_verbatim(r"\\?\c:\đ"), r"c:\đ");
         assert_eq!(strip_windows_verbatim(r"\\?\UNC\srv\share\a"), r"\\srv\share\a");
+        assert_eq!(strip_windows_verbatim(r"\\?\unc\srv\Đồ án"), r"\\srv\Đồ án");
+        // Unrecognized verbatim namespaces and verbatim-only Win32 components stay intact so
+        // paths never become relative or collide with distinct ordinary Win32 targets.
+        let vol_root = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\";
+        let vol_repo = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo";
+        assert_eq!(strip_windows_verbatim(vol_root), vol_root);
+        assert_eq!(strip_windows_verbatim(vol_repo), vol_repo);
+        assert_eq!(strip_windows_verbatim(r"\\?\GLOBALROOT\Device\HarddiskVolume1\a"), r"\\?\GLOBALROOT\Device\HarddiskVolume1\a");
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\proj\repo."), r"\\?\C:\proj\repo.");
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\proj\repo "), r"\\?\C:\proj\repo ");
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\proj\CON"), r"\\?\C:\proj\CON");
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\srv\share\repo."), r"\\?\UNC\srv\share\repo.");
+        assert_eq!(strip_windows_verbatim(r"\\?\C:"), r"\\?\C:");
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\"), r"\\?\UNC\");
+        assert_eq!(strip_windows_verbatim("/tmp/proj"), "/tmp/proj");
+
         assert!(windows_path_starts_with(r"\\?\C:\Repo\Sub\a.txt", r"c:\repo"));
+        assert!(windows_path_starts_with(r"\\?\C:\Đồ án\Sub\a.txt", r"C:\Đồ án"));
+        assert!(windows_path_starts_with(r"\\?\C:\proj\repo.", r"C:\proj"));
+        assert!(!windows_path_starts_with(r"\\?\C:\proj\repo.", r"\\?\C:\proj\repo"));
+        assert!(!windows_path_starts_with(r"\\?\C:\proj\repo", r"\\?\C:\proj\repo."));
+        assert!(windows_path_starts_with(vol_repo, vol_root));
+        assert!(!windows_path_starts_with(vol_repo, r"\\srv\share"));
         assert!(!windows_path_starts_with(r"\\?\C:\Repo2\a.txt", r"C:\Repo"));
         assert!(!windows_path_starts_with(r"C:\Repo\..\Other", r"C:\Repo"));
         assert!(!windows_path_starts_with(r"\\?\UNC\srv\share\a", r"C:\srv\share"));

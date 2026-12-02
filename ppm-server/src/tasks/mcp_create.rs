@@ -538,6 +538,8 @@ pub(crate) async fn call(
     let now = jiff::Timestamp::now().as_millisecond();
 
     api::db(s, move |db| {
+        #[cfg(test)]
+        tx_barrier::pause_before_begin(&session);
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // 1. Re-enforce tool availability, design/extension exclusion, and Tasks switch inside tx.
@@ -764,6 +766,84 @@ pub(crate) async fn call(
 }
 
 #[cfg(test)]
+mod tx_barrier {
+    use std::{
+        collections::HashMap,
+        sync::{mpsc, Mutex, OnceLock},
+        time::Duration,
+    };
+    use tokio::sync::oneshot;
+
+    struct Slot {
+        entered: oneshot::Sender<()>,
+        proceed: mpsc::Receiver<()>,
+    }
+
+    static SLOTS: OnceLock<Mutex<HashMap<String, Slot>>> = OnceLock::new();
+
+    fn slots() -> &'static Mutex<HashMap<String, Slot>> {
+        SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) struct Gate {
+        key: String,
+        entered: Option<oneshot::Receiver<()>>,
+        proceed: Option<mpsc::SyncSender<()>>,
+    }
+
+    impl Gate {
+        pub(super) fn arm(session: &str) -> Self {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (proceed_tx, proceed_rx) = mpsc::sync_channel(1);
+            let prev = slots().lock().unwrap().insert(
+                session.to_owned(),
+                Slot { entered: entered_tx, proceed: proceed_rx },
+            );
+            assert!(prev.is_none(), "duplicate tx barrier for session {session}");
+            Self {
+                key: session.to_owned(),
+                entered: Some(entered_rx),
+                proceed: Some(proceed_tx),
+            }
+        }
+
+        /// Blocks until `specs/mcp.rs` preflight has completed and `mcp_create::call` is paused
+        /// strictly before `BEGIN IMMEDIATE`.
+        pub(super) async fn wait_entered(&mut self) {
+            let rx = self.entered.take().expect("wait_entered called once");
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("timed out waiting for mcp_create::call to reach BEGIN IMMEDIATE")
+                .expect("tx barrier sender dropped before entering BEGIN IMMEDIATE");
+        }
+
+        /// Releases `mcp_create::call` to execute `BEGIN IMMEDIATE`.
+        pub(super) fn release(mut self) {
+            if let Some(tx) = self.proceed.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            slots().lock().unwrap().remove(&self.key);
+            if let Some(tx) = self.proceed.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    pub(super) fn pause_before_begin(session: &str) {
+        let slot = slots().lock().unwrap().remove(session);
+        if let Some(slot) = slot {
+            let _ = slot.entered.send(());
+            let _ = slot.proceed.recv();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -772,7 +852,6 @@ mod tests {
         tasks,
     };
     use axum::{body::{to_bytes, Body}, http::Request, routing::post, Router};
-    use std::time::Duration;
     use tokio::sync::broadcast;
     use tower::ServiceExt;
 
@@ -1313,23 +1392,19 @@ mod tests {
             .route("/api/sessions-mcp", post(mcp::sessions))
             .with_state(server.clone());
 
-        // Helper: hold a WAL write lock with an uncommitted mutation so HTTP preflight sees the OLD
-        // snapshot and passes, then mcp_create::call blocks at BEGIN IMMEDIATE until we COMMIT.
+        // Helper: arm a deterministic barrier right before `BEGIN IMMEDIATE` in `mcp_create::call`.
+        // `wait_entered` proves HTTP preflight completed on the old state and dispatched into `call`;
+        // we then commit the mutation and release `call` into `BEGIN IMMEDIATE`.
         async fn race_between_preflight_and_write(
             server: &Server,
             app: &Router,
+            sid: &str,
             tok: &str,
             args: Value,
             mutation_sql: &str,
             mutation_param: &str,
         ) -> Value {
-            let blocker = store::open_db(server).unwrap();
-            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-            if mutation_param.is_empty() {
-                blocker.execute_batch(mutation_sql).unwrap();
-            } else {
-                blocker.execute(mutation_sql, [mutation_param]).unwrap();
-            }
+            let mut gate = tx_barrier::Gate::arm(sid);
             let app_bg = app.clone();
             let tok_bg = tok.to_owned();
             let handle = tokio::spawn(async move {
@@ -1343,14 +1418,20 @@ mod tests {
                 )
                 .await
             });
-            // Let preflight finish reading the old WAL snapshot and block at BEGIN IMMEDIATE.
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            gate.wait_entered().await;
             assert!(
                 !handle.is_finished(),
-                "request should have passed preflight and blocked waiting for BEGIN IMMEDIATE"
+                "request must be paused strictly at the BEGIN IMMEDIATE boundary"
             );
-            blocker.execute_batch("COMMIT").unwrap();
-            drop(blocker);
+            {
+                let db = store::open_db(server).unwrap();
+                if mutation_param.is_empty() {
+                    db.execute_batch(mutation_sql).unwrap();
+                } else {
+                    db.execute(mutation_sql, [mutation_param]).unwrap();
+                }
+            }
+            gate.release();
             let (status, body) = handle.await.unwrap();
             assert_eq!(status, StatusCode::OK);
             body
@@ -1361,6 +1442,7 @@ mod tests {
         let reassigned_res = race_between_preflight_and_write(
             &server,
             &app,
+            mgr1_sid,
             mgr1_tok,
             json!({"title":"Stale manager closed","status":"Done"}),
             "UPDATE manager_chats SET session_id='chat-mgr-race-2' WHERE project_key=?",
@@ -1382,6 +1464,7 @@ mod tests {
         let cleared_res = race_between_preflight_and_write(
             &server,
             &app,
+            mgr2_sid,
             mgr2_tok,
             json!({"title":"Stale manager handoff","working_session":worker_sid}),
             "DELETE FROM manager_chats WHERE project_key=?",
@@ -1403,6 +1486,7 @@ mod tests {
         let tool_off_res = race_between_preflight_and_write(
             &server,
             &app,
+            mgr1_sid,
             mgr1_tok,
             json!({"title":"Tool turned off mid-call"}),
             "INSERT OR REPLACE INTO settings(key,value) VALUES('ai','{\"ppm_tools\":{\"ppm_task_create\":false}}')",
@@ -1430,6 +1514,7 @@ mod tests {
         let design_race_res = race_between_preflight_and_write(
             &server,
             &app,
+            mgr1_sid,
             mgr1_tok,
             json!({"title":"Became design chat mid-call"}),
             "INSERT INTO session_designs(session_id,design_slug) VALUES(?,'hero')",
@@ -1451,6 +1536,7 @@ mod tests {
         let ext_race_res = race_between_preflight_and_write(
             &server,
             &app,
+            mgr2_sid,
             mgr2_tok,
             json!({"title":"Became extension chat mid-call"}),
             "INSERT INTO extension_sessions(id,owner,bindable,binding,closed) VALUES(?,'ext-1',1,'{}',0)",

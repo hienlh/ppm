@@ -207,10 +207,13 @@ pub struct SentExtras<'a> {
     /// Given only when no card was shown (review off): otherwise the card already said them.
     pub fixes: Option<&'a [Fix]>,
     pub timing: Option<Timing>,
+    /// It answers a card or a task: whether it went there is said in the line after this note.
+    pub answers: bool,
 }
 
 pub fn voice_sent_html(transcript: &str, extras: &SentExtras) -> String {
-    let mut lines = vec!["✅ <b>Sent</b>".to_owned(), quote(transcript)];
+    let head = if extras.answers { "🎙 <b>Transcript</b>" } else { "✅ <b>Sent</b>" };
+    let mut lines = vec![head.to_owned(), quote(transcript)];
     if let Some(f) = extras.fixes.and_then(voice_fixes_html) {
         lines.push(f);
     }

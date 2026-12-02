@@ -5,16 +5,25 @@ use super::transcribe::transcribe_wav;
 use crate::assistant::telegram::voice_live::{
     looks_like_prompt_echo, wav_duration_sec, Speech, MAX_VOICE_AUDIO_BYTES, VOICE_MAX_SECONDS,
 };
+use crate::chat::shared_context::provider::{claude_project_memory_rel, confine};
+use crate::protected::Protected;
 use crate::{api, notifications, voice_settings, Server};
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use icu_normalizer::ComposingNormalizer;
+use regex::Regex;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::path::Path;
-use std::time::Instant;
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const DURATION_SLACK_SEC: f64 = 5.0;
 const MAX_TEXT_CHARS: usize = 10_000;
@@ -29,6 +38,31 @@ const REWRITE_MIN_ADDED_ALLOWED: usize = 6;
 const CLEANUP_TIMEOUT_MS: u64 = 45_000;
 const LEARN_TIMEOUT_MS: u64 = 20_000;
 const HAIKU_MODEL: &str = "claude-haiku-4-5";
+
+const SESSION_READ_MS: u64 = 3_000;
+const FILE_INDEX_MS: u64 = 1_000;
+const MAX_DOC_BYTES: usize = 512 * 1024;
+const DOC_READ_CHUNK_BYTES: usize = 32 * 1024;
+const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 1024 * 1024;
+const MAX_TRANSCRIPT_RECORD_BYTES: usize = 128 * 1024;
+const MAX_TRANSCRIPT_RECORDS: usize = 4_000;
+const TRANSCRIPT_READ_CHUNK_BYTES: usize = 16 * 1024;
+const MAX_ACCUMULATED_CONTEXT_BYTES: usize = 32 * 1024;
+const MAX_CODEX_DISCOVERY_DIRS: usize = 256;
+const MAX_CODEX_DISCOVERY_ENTRIES: usize = 2_000;
+const MAX_CODEX_DISCOVERY_DEPTH: usize = 6;
+const MAX_CODEX_HEADER_PROBES: usize = 64;
+const MAX_CODEX_HEADER_BYTES: u64 = 128 * 1024;
+const MAX_CODEX_DISCOVERY_BYTES: u64 = 2 * 1024 * 1024;
+const CONTEXT_MESSAGES: usize = 8;
+const CONTEXT_MESSAGE_CHARS: usize = 400;
+const CONTEXT_TYPED_CHARS: usize = 2_000;
+const CONTEXT_INSTRUCTIONS_CHARS: usize = 3_000;
+const CONTEXT_MEMORY_CHARS: usize = 3_000;
+const CONTEXT_FILE_NAMES: usize = 400;
+const CONTEXT_NOTEBOOK_CHARS: usize = 3_000;
+const CONTEXT_PROJECT_NAMES: usize = 200;
+const ASSISTANT_PROJECT: &str = "__assistant__";
 
 const CLEANUP_RULES: &[&str] = &[
     "You clean a speech-to-text transcript of a user talking to an AI coding assistant.",
@@ -568,222 +602,1891 @@ async fn ask_claude_haiku(
     }
 }
 
-pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Response {
-    let handler_started = Instant::now();
+// ---- voice context gathering (`voice-context.ts`, `voice-context-sources.ts`, `voice-cleanup.ts`) ----------------
 
-    let enabled = match api::db(s.clone(), |db| {
-        Ok(voice_settings::read_config(db)["enabled"] == true)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
+#[derive(Default, Debug, Clone)]
+pub struct VoiceContext {
+    pub recent_messages: Vec<String>,
+    pub typed: String,
+    pub instructions: String,
+    pub memory: String,
+    pub file_names: Vec<String>,
+    pub words: Vec<String>,
+    pub project_names: Vec<String>,
+    pub notebook: String,
+    pub corrections: Vec<(String, String)>,
+}
+
+fn flat_text(text: &str, max: usize) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > max {
+        let head: String = one.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    } else {
+        one
+    }
+}
+
+fn cut_block(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_owned();
+    }
+    let cut: String = trimmed.chars().take(max).collect();
+    let chosen = match cut.rfind('\n') {
+        Some(pos) if cut[..pos].chars().count() * 10 > max * 6 => &cut[..pos],
+        _ => &cut,
     };
-    if !enabled {
-        return fail(
-            StatusCode::CONFLICT,
-            "Voice messages are turned off",
-            Some("voice_messages_off"),
-        );
+    chosen.trim().to_owned()
+}
+
+fn join_within(items: &[String], sep: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut out_len = 0usize;
+    let sep_len = sep.chars().count();
+    for item in items {
+        let item_len = item.chars().count();
+        let added = if out.is_empty() { item_len } else { sep_len + item_len };
+        if out_len + added > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str(sep);
+        }
+        out.push_str(item);
+        out_len += added;
+    }
+    out
+}
+
+fn split_voice_message(text: &str) -> (String, Option<String>) {
+    const PREFIX: &str = "[Voice message (";
+    const VOICE_NOTE: &str = "(Transcribed from voice — some words may be misheard.)";
+    let lines: Vec<&str> = text.split('\n').collect();
+    for i in (0..lines.len()).rev() {
+        let line = lines[i].trim_end_matches('\r');
+        if !line.starts_with(PREFIX) || !line.ends_with(']') {
+            continue;
+        }
+        let inner = &line[PREFIX.len()..line.len() - 1];
+        let Some((dur, rest)) = inner.split_once("): ") else {
+            continue;
+        };
+        let Some((mm, ss)) = dur.split_once(':') else {
+            continue;
+        };
+        if mm.is_empty()
+            || !mm.bytes().all(|b| b.is_ascii_digit())
+            || ss.len() != 2
+            || !ss.bytes().all(|b| b.is_ascii_digit())
+            || rest.is_empty()
+        {
+            continue;
+        }
+        let mut below = &lines[i + 1..];
+        if below.first().is_some_and(|l| l.trim_end_matches('\r') == VOICE_NOTE) {
+            below = &below[1..];
+        }
+        let before = lines[..i].join("\n").trim().to_owned();
+        let transcript = below.join("\n").trim().to_owned();
+        return (before, Some(transcript));
+    }
+    (text.to_owned(), None)
+}
+
+pub fn context_line_of(msg: &Value) -> Option<String> {
+    if msg["synthetic"] == true {
+        return None;
+    }
+    let role = msg["role"].as_str()?;
+    if role == "user" {
+        let raw = msg["content"].as_str().unwrap_or("");
+        let prompt = crate::basic::turns::prompt_text_of(raw)?;
+        let (before, voice) = split_voice_message(&prompt);
+        let mut parts = Vec::new();
+        if !before.is_empty() {
+            parts.push(before);
+        }
+        if let Some(t) = voice.filter(|t| !t.is_empty()) {
+            parts.push(t);
+        }
+        let said = parts.join("\n");
+        let trimmed = said.trim();
+        return (!trimmed.is_empty()).then(|| format!("User: {}", flat_text(trimmed, CONTEXT_MESSAGE_CHARS)));
+    }
+    if role == "assistant" {
+        let events = msg["events"].as_array();
+        let text = if let Some(evs) = events {
+            let top: Vec<&Value> = evs
+                .iter()
+                .filter(|ev| ev.get("parentToolUseId").is_none_or(Value::is_null))
+                .collect();
+            if top.iter().any(|ev| matches!(ev["type"].as_str(), Some("text" | "tool_use"))) {
+                top.iter()
+                    .filter(|ev| ev["type"] == "text")
+                    .filter_map(|ev| ev["content"].as_str())
+                    .collect::<String>()
+            } else {
+                msg["content"].as_str().unwrap_or("").to_owned()
+            }
+        } else {
+            msg["content"].as_str().unwrap_or("").to_owned()
+        };
+        let trimmed = text.trim();
+        return (!trimmed.is_empty())
+            .then(|| format!("Assistant: {}", flat_text(trimmed, CONTEXT_MESSAGE_CHARS)));
+    }
+    None
+}
+
+pub fn instructions_digest(markdown: &str, max: usize) -> String {
+    let mut headings: Vec<String> = Vec::new();
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |list: &mut Vec<String>, raw: &str| {
+        let value = raw.trim();
+        if value.is_empty() || value.chars().count() > 80 {
+            return;
+        }
+        let key = value.to_lowercase();
+        if seen.insert(key) {
+            list.push(value.to_owned());
+        }
+    };
+    let mut in_fence = false;
+    for line in markdown.split('\n') {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = line.bytes().take_while(|b| *b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &line[hashes..];
+            if rest.starts_with(|c: char| c.is_whitespace()) {
+                let heading = rest.trim().trim_end_matches('#').trim().replace('`', "");
+                add(&mut headings, &heading);
+            }
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut p = 0;
+        while p < chars.len() {
+            if chars[p] == '`' {
+                let mut q = p + 1;
+                while q < chars.len() && chars[q] != '`' && q - p - 1 <= 80 {
+                    q += 1;
+                }
+                if q > p + 1 && q < chars.len() && chars[q] == '`' && q - p - 1 <= 80 {
+                    let inside: String = chars[p + 1..q].iter().collect();
+                    add(&mut terms, &inside);
+                    p = q + 1;
+                    continue;
+                }
+            }
+            p += 1;
+        }
+    }
+    let heading_part = if headings.is_empty() {
+        String::new()
+    } else {
+        format!("Headings: {}", join_within(&headings, "; ", max))
+    };
+    let room = max.saturating_sub(heading_part.chars().count() + 1);
+    let term_part = if !terms.is_empty() && room > 20 {
+        format!("Terms: {}", join_within(&terms, ", ", room.saturating_sub(7)))
+    } else {
+        String::new()
+    };
+    match (heading_part.is_empty(), term_part.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => heading_part,
+        (true, false) => term_part,
+        (false, false) => format!("{heading_part}\n{term_part}"),
+    }
+}
+
+pub fn cleanup_prompt(raw: &str, ctx: &VoiceContext) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |label: &str, value: &Value| {
+        parts.push(format!("{label} (JSON): {}", serde_json::to_string(value).unwrap_or_default()));
+    };
+    if !ctx.words.is_empty() {
+        add("Vocabulary the user often says", &json!(ctx.words));
+    }
+    if !ctx.corrections.is_empty() {
+        let corr: Vec<Value> = ctx
+            .corrections
+            .iter()
+            .map(|(heard, meant)| json!({ "heard": heard, "meant": meant }))
+            .collect();
+        add("Words this user's speech was misheard as before (heard -> meant)", &Value::Array(corr));
+    }
+    if !ctx.file_names.is_empty() {
+        add("File names in the project", &json!(ctx.file_names));
+    }
+    if !ctx.instructions.is_empty() {
+        add("The project's CLAUDE.md headings and terms", &json!(ctx.instructions));
+    }
+    if !ctx.memory.is_empty() {
+        add("The project's memory notes", &json!(ctx.memory));
+    }
+    if !ctx.project_names.is_empty() {
+        add("Projects registered in PPM", &json!(ctx.project_names));
+    }
+    if !ctx.notebook.is_empty() {
+        add("The assistant's notebook", &json!(ctx.notebook));
+    }
+    if !ctx.recent_messages.is_empty() {
+        add("The last messages of the chat, oldest first", &json!(ctx.recent_messages));
+    }
+    if !ctx.typed.is_empty() {
+        add("Text the user already typed into this same message", &json!(ctx.typed));
+    }
+    add("Transcript to clean", &json!(raw));
+    parts.push(
+        "Answer with the cleaned transcript only, in the transcript's own language, as {\"text\": \"...\"}."
+            .to_owned(),
+    );
+    parts.join("\n\n")
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn read_confined_file_head(
+    file: &mut File,
+    protected: &Protected,
+    max_bytes: usize,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if protected.refuses_file(file).unwrap_or(true) {
+        return None;
+    }
+    let cap = max_bytes.min(meta.len().min(max_bytes as u64) as usize);
+    let mut buf = Vec::with_capacity(cap);
+    let mut chunk = [0u8; DOC_READ_CHUNK_BYTES];
+    while buf.len() < max_bytes {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return None;
+        }
+        let want = chunk.len().min(max_bytes - buf.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if chunk[..n].contains(&0) {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn open_confined_no_symlinks_file(root: &Path, rel: &Path, protected: &Protected) -> Option<File> {
+    let confined = confine::ConfinedRoot::open(root)?;
+    open_confined_no_symlinks_file_from_root(&confined, rel, protected)
+}
+
+fn read_project_voice_docs(
+    project_path: &Path,
+    claude_home: Option<&Path>,
+    protected: &Protected,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> (String, String) {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return (String::new(), String::new());
+    }
+    let Some(project_root) = confine::ConfinedRoot::open(project_path) else {
+        return (String::new(), String::new());
+    };
+    let claude_md = project_root
+        .open_source_file(Path::new("CLAUDE.md"))
+        .and_then(|mut opened| {
+            read_confined_file_head(&mut opened.file, protected, MAX_DOC_BYTES, deadline, cancel)
+        })
+        .unwrap_or_default();
+
+    let canonical_project = ComposingNormalizer::new_nfc()
+        .normalize(&project_root.canonical.to_string_lossy())
+        .into_owned();
+    let memory_md = claude_home
+        .and_then(|home| {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return None;
+            }
+            let claude_root = confine::ConfinedRoot::open(home)?;
+            let mut dir = claude_root.open_root_dir()?;
+            for comp in claude_project_memory_rel(&canonical_project).components() {
+                let Component::Normal(name) = comp else {
+                    return None;
+                };
+                dir = dir.open_child_dir_no_symlinks(name.to_str()?)?;
+            }
+            let mut opened = dir.open_index_file("MEMORY.md")?;
+            read_confined_file_head(&mut opened.file, protected, MAX_DOC_BYTES, deadline, cancel)
+        })
+        .unwrap_or_default();
+
+    (
+        instructions_digest(&claude_md, CONTEXT_INSTRUCTIONS_CHARS),
+        cut_block(&memory_md, CONTEXT_MEMORY_CHARS),
+    )
+}
+
+fn claude_home_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".claude"))
+}
+
+fn claude_project_slug(canonical_project: &str) -> String {
+    canonical_project
+        .encode_utf16()
+        .map(|u| {
+            if u < 128 && (u as u8).is_ascii_alphanumeric() {
+                u as u8 as char
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn open_claude_transcript(
+    project_path: &str,
+    claude_home: &Path,
+    session_id: &str,
+    protected: &Protected,
+) -> Option<File> {
+    let canonical = confine::ConfinedRoot::open(Path::new(project_path))
+        .map(|r| r.canonical.clone())
+        .or_else(|| std::fs::canonicalize(project_path).ok())
+        .unwrap_or_else(|| PathBuf::from(project_path));
+    let canonical_nfc = ComposingNormalizer::new_nfc()
+        .normalize(&canonical.to_string_lossy())
+        .into_owned();
+    let rel = PathBuf::from("projects")
+        .join(claude_project_slug(&canonical_nfc))
+        .join(format!("{session_id}.jsonl"));
+    open_confined_no_symlinks_file(claude_home, &rel, protected)
+}
+
+fn open_confined_no_symlinks_dir(
+    confined: &Arc<confine::ConfinedRoot>,
+    rel: &Path,
+) -> Option<confine::OpenedDir> {
+    let mut dir = confined.open_root_dir()?;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(name) => dir = dir.open_child_dir_no_symlinks(name.to_str()?)?,
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(dir)
+}
+
+fn open_confined_no_symlinks_file_from_root(
+    confined: &Arc<confine::ConfinedRoot>,
+    rel: &Path,
+    protected: &Protected,
+) -> Option<File> {
+    let mut comps = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(name) => comps.push(name.to_str()?),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let (file_name, parent_dirs) = comps.split_last()?;
+    let mut dir = confined.open_root_dir()?;
+    for sub in parent_dirs {
+        dir = dir.open_child_dir_no_symlinks(sub)?;
+    }
+    let opened = match dir.open_child_file_no_symlinks_checked(file_name) {
+        confine::ConfinedOpen::Opened(f) => f,
+        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => return None,
+    };
+    if !opened.file.metadata().ok()?.is_file() {
+        return None;
+    }
+    if protected.refuses_file(&opened.file).unwrap_or(true) {
+        return None;
+    }
+    Some(opened.file)
+}
+
+fn codex_resolved_dir(p: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in Path::new(p).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn codex_same_dir(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let norm = |s: &str| {
+            let p = codex_resolved_dir(s);
+            let raw = p.to_string_lossy();
+            let stripped = raw
+                .strip_prefix(r"\\?\UNC\")
+                .map(|r| format!(r"\\{r}"))
+                .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+                .unwrap_or_else(|| raw.into_owned());
+            stripped.replace('/', r"\").trim_end_matches('\\').to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        codex_resolved_dir(a) == codex_resolved_dir(b)
+    }
+}
+
+struct CodexSessionMeta {
+    id: Option<String>,
+    cwd: Option<String>,
+}
+
+enum HeaderProbe {
+    Found(CodexSessionMeta),
+    NoMatch,
+    Exhausted,
+}
+
+fn read_codex_session_meta_from_handle(
+    file: &mut File,
+    max_header_bytes: u64,
+    remaining_discovery_bytes: &mut u64,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> HeaderProbe {
+    const MAX_HEADER_LINES: usize = 8;
+    if cancel.load(Ordering::Relaxed)
+        || Instant::now() >= deadline
+        || *remaining_discovery_bytes == 0
+    {
+        return HeaderProbe::Exhausted;
+    }
+    if max_header_bytes == 0 || file.seek(SeekFrom::Start(0)).is_err() {
+        return HeaderProbe::NoMatch;
+    }
+    let file_limit = max_header_bytes.min(*remaining_discovery_bytes);
+    let mut read_this_file: u64 = 0;
+    let mut lines_checked: usize = 0;
+    let mut chunk = [0u8; TRANSCRIPT_READ_CHUNK_BYTES];
+    let mut line_buf = Vec::<u8>::with_capacity((file_limit as usize).min(4096));
+
+    loop {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return HeaderProbe::Exhausted;
+        }
+        let rem_file = file_limit.saturating_sub(read_this_file);
+        if rem_file == 0 {
+            return if *remaining_discovery_bytes == 0 {
+                HeaderProbe::Exhausted
+            } else {
+                HeaderProbe::NoMatch
+            };
+        }
+        let want = (chunk.len() as u64).min(rem_file) as usize;
+        let n = match file.read(&mut chunk[..want]) {
+            Ok(0) => return HeaderProbe::NoMatch,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return HeaderProbe::NoMatch,
+        };
+        read_this_file = read_this_file.saturating_add(n as u64);
+        *remaining_discovery_bytes = remaining_discovery_bytes.saturating_sub(n as u64);
+
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return HeaderProbe::Exhausted;
+            }
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let part = &slice[..nl];
+                slice = &slice[nl + 1..];
+                if !append_bounded(&mut line_buf, part, file_limit as usize) {
+                    return if *remaining_discovery_bytes == 0 {
+                        HeaderProbe::Exhausted
+                    } else {
+                        HeaderProbe::NoMatch
+                    };
+                }
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+                lines_checked += 1;
+                if contains_bytes(&line_buf, b"\"session_meta\"") {
+                    if let Ok(rec) = serde_json::from_slice::<Value>(&line_buf) {
+                        if rec["type"] == "session_meta" {
+                            let id = rec["payload"]["id"].as_str().map(str::to_owned);
+                            let cwd = rec["payload"]["cwd"].as_str().map(str::to_owned);
+                            return HeaderProbe::Found(CodexSessionMeta { id, cwd });
+                        }
+                    }
+                }
+                line_buf.clear();
+                if lines_checked >= MAX_HEADER_LINES {
+                    return HeaderProbe::NoMatch;
+                }
+            } else {
+                if !append_bounded(&mut line_buf, slice, file_limit as usize) {
+                    return if *remaining_discovery_bytes == 0 {
+                        HeaderProbe::Exhausted
+                    } else {
+                        HeaderProbe::NoMatch
+                    };
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodexDiscoveryStats {
+    #[cfg(test)]
+    dirs_visited: usize,
+    #[cfg(test)]
+    entries_seen: usize,
+    #[cfg(test)]
+    header_probes: usize,
+    #[cfg(test)]
+    header_bytes_read: u64,
+    #[cfg(test)]
+    exhausted: bool,
+}
+
+impl CodexDiscoveryStats {
+    fn exhausted() -> Self {
+        #[cfg(test)]
+        {
+            Self { exhausted: true, ..Self::default() }
+        }
+        #[cfg(not(test))]
+        {
+            Self::default()
+        }
+    }
+}
+
+fn open_codex_transcript_with_hooks(
+    home: &Path,
+    default_root: Option<PathBuf>,
+    project_path: &str,
+    session_id: &str,
+    protected: &Protected,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    bounds: TranscriptBounds,
+    on_before_open: &mut dyn FnMut(&Path),
+    on_after_verify: &mut dyn FnMut(&Path),
+) -> (Option<File>, CodexDiscoveryStats) {
+    let mut stats = CodexDiscoveryStats::default();
+    let mark_exhausted = |_stats: &mut CodexDiscoveryStats| {
+        #[cfg(test)]
+        {
+            _stats.exhausted = true;
+        }
+    };
+    if uuid::Uuid::parse_str(session_id).is_err() {
+        return (None, stats);
+    }
+    if cancel.load(Ordering::Relaxed)
+        || Instant::now() >= deadline
+        || bounds.max_discovery_dirs == 0
+        || bounds.max_discovery_entries == 0
+        || bounds.max_header_probes == 0
+        || bounds.max_discovery_bytes == 0
+    {
+        mark_exhausted(&mut stats);
+        return (None, stats);
     }
 
-    if let Some(cl) = req
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        if cl > MAX_VOICE_AUDIO_BYTES + 64 * 1024 {
-            return fail(
-                StatusCode::BAD_REQUEST,
-                "The recording is too large",
-                Some("too_long"),
-            );
+    let canonical_project = confine::ConfinedRoot::open(Path::new(project_path))
+        .map(|r| r.canonical.to_string_lossy().into_owned());
+    let matches_project = |cwd: &str| {
+        codex_same_dir(cwd, project_path)
+            || canonical_project
+                .as_deref()
+                .is_some_and(|c| codex_same_dir(cwd, c))
+    };
+
+    let raw_roots = crate::tab_tools::codex_turns::sessions_roots(home, default_root);
+    let mut roots: Vec<(PathBuf, Arc<confine::ConfinedRoot>)> = Vec::new();
+    for raw in raw_roots {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            mark_exhausted(&mut stats);
+            return (None, stats);
+        }
+        if let Some(confined) = confine::ConfinedRoot::open(&raw) {
+            roots.push((raw, confined));
+        }
+    }
+    if roots.is_empty() {
+        return (None, stats);
+    }
+
+    let named_suffix = format!("-{session_id}.jsonl");
+    let mut dirs_visited: usize = 0;
+    let mut entries_seen: usize = 0;
+    let mut probes_used: usize = 0;
+    let mut remaining_discovery_bytes = bounds.max_discovery_bytes;
+    let mut fallback_candidates: Vec<(usize, PathBuf)> = Vec::new();
+
+    for (root_idx, (raw_root, confined)) in roots.iter().enumerate() {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::new(), 0)];
+        while let Some((rel_dir, depth)) = stack.pop() {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                mark_exhausted(&mut stats);
+                return (None, stats);
+            }
+            if dirs_visited >= bounds.max_discovery_dirs {
+                mark_exhausted(&mut stats);
+                return (None, stats);
+            }
+            let Some(dir) = open_confined_no_symlinks_dir(confined, &rel_dir) else {
+                continue;
+            };
+            dirs_visited += 1;
+            #[cfg(test)]
+            {
+                stats.dirs_visited = dirs_visited;
+            }
+            let remaining_entries = bounds.max_discovery_entries.saturating_sub(entries_seen);
+            let Some((mut entries, truncated)) = dir.read_entries_bounded(remaining_entries) else {
+                continue;
+            };
+            entries_seen = entries_seen.saturating_add(entries.len());
+            #[cfg(test)]
+            {
+                stats.entries_seen = entries_seen;
+            }
+            if truncated {
+                mark_exhausted(&mut stats);
+                return (None, stats);
+            }
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+            // Push subdirectories in ascending order so LIFO stack visits newest YYYY/MM/DD first.
+            if depth < bounds.max_discovery_depth {
+                for entry in &entries {
+                    if entry.kind == confine::EntryKind::Dir {
+                        stack.push((rel_dir.join(&entry.name), depth + 1));
+                    }
+                }
+            }
+
+            // Check newest rollout files first; named matches are validated immediately on a held handle.
+            for entry in entries.iter().rev() {
+                if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    mark_exhausted(&mut stats);
+                    return (None, stats);
+                }
+                if entry.kind != confine::EntryKind::File
+                    || !entry.name.starts_with("rollout-")
+                    || !entry.name.ends_with(".jsonl")
+                {
+                    continue;
+                }
+                let rel_file = rel_dir.join(&entry.name);
+                if entry.name.ends_with(&named_suffix) {
+                    if probes_used >= bounds.max_header_probes || remaining_discovery_bytes == 0 {
+                        mark_exhausted(&mut stats);
+                        return (None, stats);
+                    }
+                    let disk_path = raw_root.join(&rel_file);
+                    on_before_open(&disk_path);
+                    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        mark_exhausted(&mut stats);
+                        return (None, stats);
+                    }
+                    let mut file = match dir.open_child_file_no_symlinks_checked(&entry.name) {
+                        confine::ConfinedOpen::Opened(opened) => opened.file,
+                        confine::ConfinedOpen::NotFound | confine::ConfinedOpen::Refused => continue,
+                    };
+                    if !file.metadata().ok().is_some_and(|m| m.is_file()) {
+                        continue;
+                    }
+                    if protected.refuses_file(&file).unwrap_or(true) {
+                        continue;
+                    }
+                    probes_used += 1;
+                    #[cfg(test)]
+                    {
+                        stats.header_probes = probes_used;
+                    }
+                    let before_rem = remaining_discovery_bytes;
+                    let probe = read_codex_session_meta_from_handle(
+                        &mut file,
+                        bounds.max_header_bytes,
+                        &mut remaining_discovery_bytes,
+                        deadline,
+                        cancel,
+                    );
+                    #[cfg(test)]
+                    {
+                        stats.header_bytes_read = stats
+                            .header_bytes_read
+                            .saturating_add(before_rem.saturating_sub(remaining_discovery_bytes));
+                    }
+                    let _ = before_rem;
+                    match probe {
+                        HeaderProbe::Found(meta) => {
+                            if meta.id.as_deref() == Some(session_id)
+                                && meta.cwd.as_deref().is_some_and(&matches_project)
+                            {
+                                on_after_verify(&disk_path);
+                                return (Some(file), stats);
+                            }
+                        }
+                        HeaderProbe::NoMatch => {}
+                        HeaderProbe::Exhausted => {
+                            mark_exhausted(&mut stats);
+                            return (None, stats);
+                        }
+                    }
+                } else {
+                    fallback_candidates.push((root_idx, rel_file));
+                }
+            }
         }
     }
 
-    let is_multipart = req
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
-    if !is_multipart {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "audio must be a file",
-            Some("empty_audio"),
+    // Fallback for misnamed rollouts whose `session_meta.id` matches `session_id`, strictly bounded.
+    for (root_idx, rel_file) in fallback_candidates {
+        if cancel.load(Ordering::Relaxed)
+            || Instant::now() >= deadline
+            || probes_used >= bounds.max_header_probes
+            || remaining_discovery_bytes == 0
+        {
+            mark_exhausted(&mut stats);
+            return (None, stats);
+        }
+        let (raw_root, confined) = &roots[root_idx];
+        let disk_path = raw_root.join(&rel_file);
+        on_before_open(&disk_path);
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            mark_exhausted(&mut stats);
+            return (None, stats);
+        }
+        let Some(mut file) = open_confined_no_symlinks_file_from_root(confined, &rel_file, protected)
+        else {
+            continue;
+        };
+        probes_used += 1;
+        #[cfg(test)]
+        {
+            stats.header_probes = probes_used;
+        }
+        let before_rem = remaining_discovery_bytes;
+        let probe = read_codex_session_meta_from_handle(
+            &mut file,
+            bounds.max_header_bytes,
+            &mut remaining_discovery_bytes,
+            deadline,
+            cancel,
         );
+        #[cfg(test)]
+        {
+            stats.header_bytes_read = stats
+                .header_bytes_read
+                .saturating_add(before_rem.saturating_sub(remaining_discovery_bytes));
+        }
+        let _ = before_rem;
+        match probe {
+            HeaderProbe::Found(meta) => {
+                if meta.id.as_deref() == Some(session_id)
+                    && meta.cwd.as_deref().is_some_and(&matches_project)
+                {
+                    on_after_verify(&disk_path);
+                    return (Some(file), stats);
+                }
+            }
+            HeaderProbe::NoMatch => {}
+            HeaderProbe::Exhausted => {
+                mark_exhausted(&mut stats);
+                return (None, stats);
+            }
+        }
     }
 
-    let Ok(mut multipart) = Multipart::from_request(req, &s).await else {
-        return fail(StatusCode::BAD_REQUEST, "Expected a multipart form", None);
+    (None, stats)
+}
+
+#[derive(Clone, Copy)]
+struct TranscriptBounds {
+    max_scan_bytes: u64,
+    max_record_bytes: usize,
+    max_records: usize,
+    max_discovery_dirs: usize,
+    max_discovery_entries: usize,
+    max_discovery_depth: usize,
+    max_header_probes: usize,
+    max_header_bytes: u64,
+    max_discovery_bytes: u64,
+}
+
+impl Default for TranscriptBounds {
+    fn default() -> Self {
+        Self {
+            max_scan_bytes: MAX_TRANSCRIPT_SCAN_BYTES,
+            max_record_bytes: MAX_TRANSCRIPT_RECORD_BYTES,
+            max_records: MAX_TRANSCRIPT_RECORDS,
+            max_discovery_dirs: MAX_CODEX_DISCOVERY_DIRS,
+            max_discovery_entries: MAX_CODEX_DISCOVERY_ENTRIES,
+            max_discovery_depth: MAX_CODEX_DISCOVERY_DEPTH,
+            max_header_probes: MAX_CODEX_HEADER_PROBES,
+            max_header_bytes: MAX_CODEX_HEADER_BYTES,
+            max_discovery_bytes: MAX_CODEX_DISCOVERY_BYTES,
+        }
+    }
+}
+
+struct TranscriptScan {
+    messages: Vec<String>,
+    #[cfg(test)]
+    bytes_scanned: u64,
+    #[cfg(test)]
+    oversized_skipped: usize,
+    #[cfg(test)]
+    max_line_buf_cap: usize,
+    #[cfg(test)]
+    exhausted: bool,
+}
+
+impl TranscriptScan {
+    fn exhausted(_bytes_scanned: u64, _oversized_skipped: usize, _max_line_buf_cap: usize) -> Self {
+        Self {
+            messages: vec![],
+            #[cfg(test)]
+            bytes_scanned: _bytes_scanned,
+            #[cfg(test)]
+            oversized_skipped: _oversized_skipped,
+            #[cfg(test)]
+            max_line_buf_cap: _max_line_buf_cap,
+            #[cfg(test)]
+            exhausted: true,
+        }
+    }
+}
+
+fn append_bounded(buf: &mut Vec<u8>, src: &[u8], limit: usize) -> bool {
+    let Some(needed) = buf.len().checked_add(src.len()) else {
+        return false;
     };
+    if needed > limit {
+        return false;
+    }
+    if needed > buf.capacity() {
+        let target = needed.max(buf.capacity().saturating_mul(2)).min(limit);
+        buf.reserve_exact(target - buf.len());
+    }
+    buf.extend_from_slice(src);
+    true
+}
 
-    let mut audio_bytes: Option<Vec<u8>> = None;
-    let mut project: Option<String> = None;
-    let mut typed: Option<String> = None;
-    let mut lang_opt: Option<String> = None;
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
 
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) => {
-                let name = field.name().unwrap_or("").to_string();
-                let is_file = field.file_name().is_some();
-                if name == "audio" {
-                    if is_file {
-                        match field.bytes().await {
-                            Ok(b) => audio_bytes = Some(b.to_vec()),
-                            Err(_) => {
-                                return fail(
-                                    StatusCode::BAD_REQUEST,
-                                    "Expected a multipart form",
-                                    None,
-                                )
-                            }
-                        }
-                    } else {
-                        let _ = field.bytes().await;
+fn strip_teammate_xml(text: &str) -> String {
+    static BLOCK: OnceLock<Regex> = OnceLock::new();
+    static BLANKS: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("<teammate-message") {
+        return text.to_owned();
+    }
+    let block = BLOCK
+        .get_or_init(|| Regex::new(r"(?s)<teammate-message[^>]*>.*?</teammate-message>").expect("regex"));
+    let blanks = BLANKS.get_or_init(|| Regex::new(r"\n{3,}").expect("regex"));
+    let without = block.replace_all(text, "");
+    let squeezed = blanks.replace_all(&without, "\n\n");
+    squeezed.trim().to_owned()
+}
+
+fn is_claude_error_or_noop(role: &str, entry: &Value, message: &Value) -> bool {
+    static BAD: OnceLock<Regex> = OnceLock::new();
+    if entry["isApiErrorMessage"] == true || entry["error"].is_string() {
+        return true;
+    }
+    if message["model"] == "<synthetic>"
+        && message["content"].as_array().is_some_and(|blocks| {
+            let bad = BAD.get_or_init(|| {
+                Regex::new(r"(?i)Failed to authenticate|API Error: 40[13]|hit your limit|rate.?limit")
+                    .expect("regex")
+            });
+            blocks
+                .iter()
+                .any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| bad.is_match(t)))
+        })
+    {
+        return true;
+    }
+    role == "assistant"
+        && message["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks.iter().all(|b| {
+                    b["type"] == "text"
+                        && b["text"].as_str().is_some_and(|t| t.trim() == "No response requested.")
+                })
+        })
+}
+
+fn claude_context_line(line: &[u8]) -> Option<String> {
+    if line.is_empty()
+        || (!contains_bytes(line, b"\"user\"") && !contains_bytes(line, b"\"assistant\""))
+    {
+        return None;
+    }
+    let entry: Value = serde_json::from_slice(line).ok()?;
+    let role = entry["type"].as_str()?;
+    if role != "user" && role != "assistant" {
+        return None;
+    }
+    if !entry["uuid"].as_str().is_some_and(|u| !u.is_empty()) {
+        return None;
+    }
+    if entry["isCompactSummary"] == true
+        || entry["isSidechain"] == true
+        || entry["parent_tool_use_id"].as_str().is_some_and(|p| !p.is_empty())
+    {
+        return None;
+    }
+    let message = &entry["message"];
+    if matches!(message, Value::Null | Value::Bool(false))
+        || message.as_str().is_some_and(str::is_empty)
+        || message.as_f64().is_some_and(|f| f == 0.0 || f.is_nan())
+    {
+        return None;
+    }
+    if is_claude_error_or_noop(role, &entry, message) {
+        return None;
+    }
+    if role == "user" {
+        let mut text = String::new();
+        match &message["content"] {
+            Value::String(s) => text.push_str(s),
+            Value::Array(blocks) => {
+                for block in blocks {
+                    if block["type"] == "tool_result" {
+                        return None;
                     }
-                } else if let Ok(txt) = field.text().await {
-                    if !txt.is_empty() {
-                        match name.as_str() {
-                            "project" => project = Some(txt.chars().take(300).collect()),
-                            "typed" => typed = Some(txt.chars().take(MAX_TEXT_CHARS).collect()),
-                            "lang" => lang_opt = Some(txt.chars().take(8).collect()),
-                            _ => {}
+                    if block["type"] == "text" {
+                        if let Some(t) = block["text"].as_str() {
+                            text.push_str(t);
                         }
                     }
                 }
             }
-            Ok(None) => break,
-            Err(_) => return fail(StatusCode::BAD_REQUEST, "Expected a multipart form", None),
+            _ => return None,
+        }
+        if text.contains("<teammate-message") {
+            return None;
+        }
+        let stripped = crate::basic::turns::strip_shared_context(&text);
+        return context_line_of(&json!({ "role": "user", "content": stripped }));
+    }
+    let mut text = String::new();
+    match &message["content"] {
+        Value::String(s) => text.push_str(s),
+        Value::Array(blocks) => {
+            for block in blocks {
+                if block["type"] == "text" {
+                    if let Some(t) = block["text"].as_str() {
+                        text.push_str(&strip_teammate_xml(t));
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    context_line_of(&json!({ "role": "assistant", "content": text }))
+}
+
+fn codex_text_from(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|c| c["text"].as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+fn codex_plain_path(cwd: &Value) -> Option<String> {
+    let cwd = cwd.as_str().filter(|c| !c.is_empty())?;
+    let Some(rest) = cwd.strip_prefix("file://") else {
+        return Some(cwd.to_owned());
+    };
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+        return Some(cwd.to_owned());
+    };
+    let decoded = decoded.into_owned();
+    let drive = decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && decoded.starts_with('/')
+        && decoded.as_bytes().get(2) == Some(&b':');
+    Some(if drive { decoded[1..].to_owned() } else { decoded })
+}
+
+#[derive(Default)]
+struct CodexMiniTracker {
+    turns: VecDeque<String>,
+    current: Option<(String, bool, usize)>,
+}
+
+enum CodexRollback {
+    None,
+    All,
+    Some(HashSet<String>),
+}
+
+impl CodexMiniTracker {
+    const MAX_TRACKED_TURNS: usize = 256;
+
+    fn open(&mut self, raw: String, explicit: bool) {
+        if self.turns.len() >= Self::MAX_TRACKED_TURNS {
+            self.turns.pop_front();
+        }
+        self.turns.push_back(raw.clone());
+        self.current = Some((raw, explicit, 0));
+    }
+
+    fn finish(&mut self) {
+        let Some((raw, explicit, items)) = self.current.take() else {
+            return;
+        };
+        if explicit || items > 0 {
+            return;
+        }
+        if let Some(pos) = self.turns.iter().rposition(|t| *t == raw) {
+            self.turns.remove(pos);
         }
     }
 
-    let receive_ms = handler_started.elapsed().as_millis() as u64;
-    let Some(audio) = audio_bytes else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "audio must be a file",
-            Some("empty_audio"),
-        );
-    };
-    if audio.len() > MAX_VOICE_AUDIO_BYTES {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "The recording is too large",
-            Some("too_long"),
-        );
-    }
-    let Some(project) = project else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "project is required",
-            Some("invalid_project"),
-        );
-    };
-    if !whisper_ready(&s.home) {
-        return fail(
-            StatusCode::CONFLICT,
-            "Whisper is not installed on this host",
-            Some("whisper_missing"),
-        );
+    fn task_started(&mut self, raw: &str) {
+        self.finish();
+        self.open(raw.to_owned(), true);
     }
 
-    // Load project check + settings + vocabulary
-    let proj_c = project.clone();
+    fn task_ended(&mut self, raw: Option<&str>) {
+        let raw = raw.filter(|r| !r.is_empty());
+        if self.current.as_ref().is_some_and(|(cur, _, _)| raw.is_none_or(|r| cur == r)) {
+            self.finish();
+        }
+    }
+
+    fn user_message(&mut self, line_no: usize) -> String {
+        if self.current.as_ref().is_some_and(|(_, explicit, _)| !*explicit) {
+            self.finish();
+        }
+        self.item(line_no)
+    }
+
+    fn item(&mut self, line_no: usize) -> String {
+        if self.current.is_none() {
+            self.open(format!("u:L{line_no:07}"), false);
+        }
+        let cur = self.current.as_mut().unwrap();
+        cur.2 += 1;
+        cur.0.clone()
+    }
+
+    fn rollback(&mut self, n: i64) -> CodexRollback {
+        self.finish();
+        if n <= 0 {
+            return CodexRollback::None;
+        }
+        let count = n as usize;
+        if count >= self.turns.len() {
+            self.turns.clear();
+            return CodexRollback::All;
+        }
+        let mut removed = HashSet::with_capacity(count);
+        for _ in 0..count {
+            if let Some(t) = self.turns.pop_back() {
+                removed.insert(t);
+            }
+        }
+        CodexRollback::Some(removed)
+    }
+}
+
+#[derive(Default)]
+struct CodexTailState {
+    tracker: CodexMiniTracker,
+    items: VecDeque<(String, String)>,
+    accumulated_bytes: usize,
+}
+
+impl CodexTailState {
+    const MAX_ITEMS: usize = CONTEXT_MESSAGES * 4;
+
+    fn push_clipped(&mut self, turn: String, line: String) {
+        let entry_bytes = turn.len().saturating_add(line.len());
+        while self.items.len() >= Self::MAX_ITEMS
+            || self.accumulated_bytes.saturating_add(entry_bytes) > MAX_ACCUMULATED_CONTEXT_BYTES
+        {
+            let Some((old_t, old_l)) = self.items.pop_front() else {
+                break;
+            };
+            self.accumulated_bytes = self
+                .accumulated_bytes
+                .saturating_sub(old_t.len().saturating_add(old_l.len()));
+        }
+        if entry_bytes <= MAX_ACCUMULATED_CONTEXT_BYTES {
+            self.accumulated_bytes = self.accumulated_bytes.saturating_add(entry_bytes);
+            self.items.push_back((turn, line));
+        }
+    }
+
+    fn apply_line(&mut self, line: &[u8], line_no: usize) {
+        if !contains_bytes(line, b"\"event_msg\"") {
+            return;
+        }
+        let maybe_relevant = contains_bytes(line, b"user_message")
+            || contains_bytes(line, b"agent_message")
+            || contains_bytes(line, b"UserMessage")
+            || contains_bytes(line, b"AgentMessage")
+            || contains_bytes(line, b"task_started")
+            || contains_bytes(line, b"task_complete")
+            || contains_bytes(line, b"turn_aborted")
+            || contains_bytes(line, b"thread_rolled_back");
+        if !maybe_relevant {
+            return;
+        }
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        if rec["type"] != "event_msg" {
+            return;
+        }
+        let p = &rec["payload"];
+        match p["type"].as_str() {
+            Some("task_started") => {
+                if let Some(id) = p["turn_id"].as_str() {
+                    self.tracker.task_started(id);
+                }
+            }
+            Some("task_complete" | "turn_aborted") => {
+                self.tracker.task_ended(p["turn_id"].as_str());
+            }
+            Some("user_message") => {
+                if let Some(msg) = p["message"].as_str() {
+                    let turn = self.tracker.user_message(line_no);
+                    let stripped = crate::basic::turns::strip_shared_context(msg);
+                    if let Some(line) = context_line_of(&json!({ "role": "user", "content": stripped })) {
+                        self.push_clipped(turn, line);
+                    }
+                }
+            }
+            Some("agent_message") => {
+                if let Some(msg) = p["message"].as_str() {
+                    let turn = self.tracker.item(line_no);
+                    if let Some(line) = context_line_of(&json!({ "role": "assistant", "content": msg })) {
+                        self.push_clipped(turn, line);
+                    }
+                }
+            }
+            Some("item_completed") => {
+                let item = &p["item"];
+                match item["type"].as_str() {
+                    Some("UserMessage") => {
+                        let mut text =
+                            crate::basic::turns::strip_shared_context(&codex_text_from(&item["content"]));
+                        let mut paths: Vec<String> = Vec::new();
+                        for part in item["content"].as_array().into_iter().flatten() {
+                            if !matches!(part["type"].as_str(), Some("local_image" | "localImage")) {
+                                continue;
+                            }
+                            let Some(path) = codex_plain_path(&part["path"]) else {
+                                continue;
+                            };
+                            if !text.contains(&format!(": {path}]"))
+                                && !text.contains(&format!("\n{path}\n"))
+                                && !paths.contains(&path)
+                            {
+                                paths.push(path);
+                            }
+                        }
+                        if !paths.is_empty() {
+                            let marks = paths
+                                .iter()
+                                .map(|p| format!("[Attached image (contents included in this message): {p}]"))
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            text = if text.is_empty() {
+                                marks
+                            } else {
+                                format!("{marks}\n\n{text}")
+                            };
+                        }
+                        if !text.is_empty() {
+                            let turn = self.tracker.user_message(line_no);
+                            if let Some(line) = context_line_of(&json!({ "role": "user", "content": text })) {
+                                self.push_clipped(turn, line);
+                            }
+                        }
+                    }
+                    Some("AgentMessage") => {
+                        let is_async_q = item["id"].is_string()
+                            && item["questions"].as_array().is_some_and(|qs| {
+                                qs.iter().any(|q| {
+                                    q.is_object()
+                                        && q["question"]
+                                            .as_str()
+                                            .or_else(|| q["title"].as_str())
+                                            .is_some_and(|t| !t.trim().is_empty())
+                                })
+                            });
+                        if !is_async_q {
+                            let text = codex_text_from(&item["content"]);
+                            if !text.is_empty() {
+                                let turn = self.tracker.item(line_no);
+                                if let Some(line) =
+                                    context_line_of(&json!({ "role": "assistant", "content": text }))
+                                {
+                                    self.push_clipped(turn, line);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("thread_rolled_back") => {
+                let n = p["num_turns"].as_f64().map(|n| n as i64).unwrap_or(0);
+                match self.tracker.rollback(n) {
+                    CodexRollback::None => {}
+                    CodexRollback::All => {
+                        self.items.clear();
+                        self.accumulated_bytes = 0;
+                    }
+                    CodexRollback::Some(removed) => {
+                        self.items.retain(|(t, _)| !removed.contains(t));
+                        self.accumulated_bytes = self
+                            .items
+                            .iter()
+                            .map(|(t, l)| t.len().saturating_add(l.len()))
+                            .sum();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Vec<String> {
+        let len = self.items.len();
+        let skip = len.saturating_sub(CONTEXT_MESSAGES);
+        self.items.into_iter().skip(skip).map(|(_, l)| l).collect()
+    }
+}
+
+fn read_bounded_transcript_messages(
+    file: &mut File,
+    provider_id: &str,
+    bounds: TranscriptBounds,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> TranscriptScan {
+    if bounds.max_scan_bytes == 0
+        || bounds.max_record_bytes == 0
+        || cancel.load(Ordering::Relaxed)
+        || Instant::now() >= deadline
+    {
+        return TranscriptScan::exhausted(0, 0, 0);
+    }
+    let Ok(meta) = file.metadata() else {
+        return TranscriptScan::exhausted(0, 0, 0);
+    };
+    if !meta.is_file() {
+        return TranscriptScan::exhausted(0, 0, 0);
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return TranscriptScan {
+            messages: vec![],
+            #[cfg(test)]
+            bytes_scanned: 0,
+            #[cfg(test)]
+            oversized_skipped: 0,
+            #[cfg(test)]
+            max_line_buf_cap: 0,
+            #[cfg(test)]
+            exhausted: false,
+        };
+    }
+
+    let mut bytes_scanned: u64 = 0;
+    let mut discarding_line = false;
+    if file_len > bounds.max_scan_bytes {
+        let tail_bytes = bounds.max_scan_bytes.saturating_sub(1);
+        let start_offset = file_len.saturating_sub(tail_bytes);
+        if start_offset > 0 {
+            if file.seek(SeekFrom::Start(start_offset - 1)).is_err() {
+                return TranscriptScan::exhausted(0, 0, 0);
+            }
+            let mut prev = [0u8; 1];
+            match file.read(&mut prev) {
+                Ok(1) => {
+                    bytes_scanned = 1;
+                    discarding_line = prev[0] != b'\n';
+                }
+                _ => return TranscriptScan::exhausted(0, 0, 0),
+            }
+        } else if file.seek(SeekFrom::Start(0)).is_err() {
+            return TranscriptScan::exhausted(0, 0, 0);
+        }
+    } else if file.seek(SeekFrom::Start(0)).is_err() {
+        return TranscriptScan::exhausted(0, 0, 0);
+    }
+
+    let mut chunk = [0u8; TRANSCRIPT_READ_CHUNK_BYTES];
+    let mut line_buf = Vec::<u8>::with_capacity(bounds.max_record_bytes.min(4096));
+    let mut max_line_buf_cap = line_buf.capacity();
+    let mut oversized_current = false;
+    let mut records_seen: usize = 0;
+    let mut oversized_skipped: usize = 0;
+
+    let mut claude_out: VecDeque<String> = VecDeque::with_capacity(CONTEXT_MESSAGES);
+    let mut claude_acc_bytes: usize = 0;
+    let mut codex_state = CodexTailState::default();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return TranscriptScan::exhausted(bytes_scanned, oversized_skipped, max_line_buf_cap);
+        }
+        let remaining_budget = bounds.max_scan_bytes.saturating_sub(bytes_scanned);
+        let want = (chunk.len() as u64).min(remaining_budget.saturating_add(1)) as usize;
+        let n = match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return TranscriptScan::exhausted(bytes_scanned, oversized_skipped, max_line_buf_cap);
+            }
+        };
+        bytes_scanned = bytes_scanned.saturating_add(n as u64);
+        if bytes_scanned > bounds.max_scan_bytes {
+            return TranscriptScan::exhausted(bytes_scanned, oversized_skipped, max_line_buf_cap);
+        }
+
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return TranscriptScan::exhausted(bytes_scanned, oversized_skipped, max_line_buf_cap);
+            }
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let part = &slice[..nl];
+                slice = &slice[nl + 1..];
+
+                if discarding_line {
+                    let was_oversized = oversized_current;
+                    discarding_line = false;
+                    oversized_current = false;
+                    line_buf.clear();
+                    if was_oversized {
+                        oversized_skipped += 1;
+                        records_seen += 1;
+                        if records_seen > bounds.max_records {
+                            return TranscriptScan::exhausted(
+                                bytes_scanned,
+                                oversized_skipped,
+                                max_line_buf_cap,
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                records_seen += 1;
+                if records_seen > bounds.max_records {
+                    return TranscriptScan::exhausted(
+                        bytes_scanned,
+                        oversized_skipped,
+                        max_line_buf_cap,
+                    );
+                }
+
+                if !append_bounded(&mut line_buf, part, bounds.max_record_bytes) {
+                    line_buf.clear();
+                    oversized_skipped += 1;
+                    continue;
+                }
+                max_line_buf_cap = max_line_buf_cap.max(line_buf.capacity());
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+
+                if provider_id == "claude" {
+                    if let Some(line) = claude_context_line(&line_buf) {
+                        while claude_out.len() >= CONTEXT_MESSAGES
+                            || claude_acc_bytes.saturating_add(line.len()) > MAX_ACCUMULATED_CONTEXT_BYTES
+                        {
+                            let Some(old) = claude_out.pop_front() else {
+                                break;
+                            };
+                            claude_acc_bytes = claude_acc_bytes.saturating_sub(old.len());
+                        }
+                        if line.len() <= MAX_ACCUMULATED_CONTEXT_BYTES {
+                            claude_acc_bytes = claude_acc_bytes.saturating_add(line.len());
+                            claude_out.push_back(line);
+                        }
+                    }
+                } else if provider_id == "codex" {
+                    codex_state.apply_line(&line_buf, records_seen - 1);
+                }
+                line_buf.clear();
+            } else {
+                if !discarding_line {
+                    if !append_bounded(&mut line_buf, slice, bounds.max_record_bytes) {
+                        line_buf.clear();
+                        discarding_line = true;
+                        oversized_current = true;
+                    } else {
+                        max_line_buf_cap = max_line_buf_cap.max(line_buf.capacity());
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let messages = if provider_id == "codex" {
+        codex_state.finish()
+    } else {
+        claude_out.into_iter().collect()
+    };
+    TranscriptScan {
+        messages,
+        #[cfg(test)]
+        bytes_scanned,
+        #[cfg(test)]
+        oversized_skipped,
+        #[cfg(test)]
+        max_line_buf_cap,
+        #[cfg(test)]
+        exhausted: false,
+    }
+}
+
+fn read_recent_messages_with_hooks(
+    home: &Path,
+    claude_home: Option<&Path>,
+    codex_default_root: Option<PathBuf>,
+    project_path: &str,
+    session_id: &str,
+    provider_id: &str,
+    protected: &Protected,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    bounds: TranscriptBounds,
+    on_before_open: &mut dyn FnMut(&Path),
+    on_after_verify: &mut dyn FnMut(&Path),
+) -> (Vec<String>, CodexDiscoveryStats) {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return (vec![], CodexDiscoveryStats::exhausted());
+    }
+    let (mut file, stats) = if provider_id == "claude" {
+        let Some(ch) = claude_home else {
+            return (vec![], CodexDiscoveryStats::default());
+        };
+        let Some(f) = open_claude_transcript(project_path, ch, session_id, protected) else {
+            return (vec![], CodexDiscoveryStats::default());
+        };
+        (f, CodexDiscoveryStats::default())
+    } else if provider_id == "codex" {
+        let (file_opt, stats) = open_codex_transcript_with_hooks(
+            home,
+            codex_default_root,
+            project_path,
+            session_id,
+            protected,
+            deadline,
+            cancel,
+            bounds,
+            on_before_open,
+            on_after_verify,
+        );
+        let Some(f) = file_opt else {
+            return (vec![], stats);
+        };
+        (f, stats)
+    } else {
+        return (vec![], CodexDiscoveryStats::default());
+    };
+
+    let msgs =
+        read_bounded_transcript_messages(&mut file, provider_id, bounds, deadline, cancel).messages;
+    (msgs, stats)
+}
+
+fn read_recent_messages_sync(
+    home: &Path,
+    claude_home: Option<&Path>,
+    codex_default_root: Option<PathBuf>,
+    project_path: &str,
+    session_id: &str,
+    provider_id: &str,
+    protected: &Protected,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    bounds: TranscriptBounds,
+) -> Vec<String> {
+    read_recent_messages_with_hooks(
+        home,
+        claude_home,
+        codex_default_root,
+        project_path,
+        session_id,
+        provider_id,
+        protected,
+        deadline,
+        cancel,
+        bounds,
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .0
+}
+
+async fn session_recent_messages(
+    s: &Server,
+    project_path: &str,
+    session_id: Option<&str>,
+    provider_id: Option<&str>,
+) -> Vec<String> {
+    let (Some(sid), Some(prov)) = (session_id, provider_id) else {
+        return vec![];
+    };
+    if !crate::tab_tools::session_id_ok(sid) || (prov != "claude" && prov != "codex") {
+        return vec![];
+    }
+    let canonical = if prov == "codex" {
+        let asked = sid.to_owned();
+        api::db(s.clone(), move |db| {
+            let thread: Option<String> = db
+                .query_row("SELECT thread_id FROM codex_sessions WHERE id=?1", [&asked], |r| r.get(0))
+                .optional()?
+                .flatten();
+            Ok(thread.unwrap_or(asked))
+        })
+        .await
+        .unwrap_or_else(|_| sid.to_owned())
+    } else {
+        sid.to_owned()
+    };
+    let home = (*s.home).clone();
+    let proj = project_path.to_owned();
+    let provider = prov.to_owned();
+    let protected = Arc::clone(&s.protected);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let cancel_worker = Arc::clone(&cancel);
+    let deadline = Instant::now() + Duration::from_millis(SESSION_READ_MS);
+    let work = tokio::task::spawn_blocking(move || {
+        let claude_home = claude_home_dir();
+        let codex_default = crate::tab_tools::codex_turns::default_sessions_root();
+        read_recent_messages_sync(
+            &home,
+            claude_home.as_deref(),
+            codex_default,
+            &proj,
+            &canonical,
+            &provider,
+            &protected,
+            deadline,
+            &cancel_worker,
+            TranscriptBounds::default(),
+        )
+    });
+    match tokio::time::timeout(Duration::from_millis(SESSION_READ_MS), work).await {
+        Ok(Ok(msgs)) => msgs,
+        _ => {
+            cancel.store(true, Ordering::Relaxed);
+            vec![]
+        }
+    }
+}
+
+pub async fn gather_voice_context(
+    s: &Server,
+    project: &str,
+    project_path: &str,
+    session_id: Option<&str>,
+    provider_id: Option<&str>,
+    typed: Option<&str>,
+    words: Vec<String>,
+    corrections: Vec<(String, String)>,
+) -> VoiceContext {
+    let typed = cut_block(typed.unwrap_or(""), CONTEXT_TYPED_CHARS);
+    if project == ASSISTANT_PROJECT {
+        let recent_messages = session_recent_messages(s, project_path, session_id, provider_id).await;
+        let (project_names, notebook) = api::db(s.clone(), |db| {
+            let names: Vec<String> = db
+                .prepare("SELECT name FROM projects WHERE name != '__assistant__' ORDER BY sort_order, rowid LIMIT ?1")?
+                .query_map([CONTEXT_PROJECT_NAMES as i64], |r| r.get(0))?
+                .filter_map(Result::ok)
+                .collect();
+            let notes: Vec<String> = db
+                .prepare("SELECT text FROM assistant_notes ORDER BY id")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .map(|t| flat_text(&t, 300))
+                .collect();
+            let nb = join_within(&notes, "\n", CONTEXT_NOTEBOOK_CHARS);
+            Ok((names, nb))
+        })
+        .await
+        .unwrap_or_default();
+        return VoiceContext {
+            recent_messages,
+            typed,
+            instructions: String::new(),
+            memory: String::new(),
+            file_names: vec![],
+            words,
+            project_names,
+            notebook,
+            corrections,
+        };
+    }
+
+    let proj_path = project_path.to_owned();
+    let protected = Arc::clone(&s.protected);
+    let docs_cancel = Arc::new(AtomicBool::new(false));
+    let _docs_cancel_guard = CancelOnDrop(Arc::clone(&docs_cancel));
+    let docs_cancel_worker = Arc::clone(&docs_cancel);
+    let docs_deadline = Instant::now() + Duration::from_millis(SESSION_READ_MS);
+    let docs_fut = async {
+        let work = tokio::task::spawn_blocking(move || {
+            let claude_home = claude_home_dir();
+            read_project_voice_docs(
+                Path::new(&proj_path),
+                claude_home.as_deref(),
+                &protected,
+                docs_deadline,
+                &docs_cancel_worker,
+            )
+        });
+        match tokio::time::timeout(Duration::from_millis(SESSION_READ_MS), work).await {
+            Ok(Ok(pair)) => pair,
+            _ => {
+                docs_cancel.store(true, Ordering::Relaxed);
+                (String::new(), String::new())
+            }
+        }
+    };
+    let names_fut = tokio::time::timeout(
+        Duration::from_millis(FILE_INDEX_MS),
+        crate::files::index::file_names(s.clone(), project.to_owned(), CONTEXT_FILE_NAMES),
+    );
+    let msgs_fut = session_recent_messages(s, project_path, session_id, provider_id);
+
+    let (recent_messages, (instructions, memory), names_res) = tokio::join!(msgs_fut, docs_fut, names_fut);
+    let file_names = names_res.unwrap_or_default();
+    VoiceContext {
+        recent_messages,
+        typed,
+        instructions,
+        memory,
+        file_names,
+        words,
+        project_names: vec![],
+        notebook: String::new(),
+        corrections,
+    }
+}
+
+pub struct VoiceMessageInput {
+    pub audio: Vec<u8>,
+    pub project: String,
+    pub surface: &'static str,
+    pub session_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub typed: Option<String>,
+    pub lang: Option<String>,
+}
+
+pub struct VoiceMessageOutput {
+    pub raw: String,
+    pub text: String,
+    pub cleaned: bool,
+    pub cleanup_error: Option<String>,
+    pub cleanup_skipped: bool,
+    pub fixes: Vec<Value>,
+    pub learned: Vec<Value>,
+    pub convert_ms: u64,
+    pub transcribe_ms: u64,
+    pub cleanup_ms: u64,
+    pub review_before_send: bool,
+}
+
+pub struct VoiceMessageError {
+    pub status: StatusCode,
+    pub code: Option<&'static str>,
+    pub message: String,
+}
+
+pub async fn process_voice_message(
+    s: &Server,
+    input: VoiceMessageInput,
+) -> Result<VoiceMessageOutput, VoiceMessageError> {
+    if input.audio.is_empty() {
+        return Err(VoiceMessageError {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("empty_audio"),
+            message: "The recording is empty".into(),
+        });
+    }
+    if input.audio.len() > MAX_VOICE_AUDIO_BYTES {
+        return Err(VoiceMessageError {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("too_long"),
+            message: "The recording is too large".into(),
+        });
+    }
+    if !whisper_ready(&s.home) {
+        return Err(VoiceMessageError {
+            status: StatusCode::CONFLICT,
+            code: Some("whisper_missing"),
+            message: "Whisper is not installed on this host".into(),
+        });
+    }
+
+    let proj_c = input.project.clone();
     let s_c = s.clone();
-    let loaded = match api::db(s.clone(), move |db| {
-        let known = voice_settings::project_known(db, &proj_c);
+    let loaded = api::db(s.clone(), move |db| {
+        let project_path: Option<String> = if proj_c == ASSISTANT_PROJECT {
+            Some(api::assistant_work_dir(&s_c.home).to_string_lossy().into_owned())
+        } else {
+            db.query_row("SELECT path FROM projects WHERE name=?", [&proj_c], |r| r.get(0))
+                .optional()?
+        };
         let cfg = voice_settings::read_config(db);
         let now_ms = jiff::Timestamp::now().as_millisecond();
         let self_learning = cfg["enabled"] == true && cfg["self_learning"] == true;
-        let auto = if known && self_learning && cfg["learn_auto_vocabulary"] != false {
+        let auto = if project_path.is_some() && self_learning && cfg["learn_auto_vocabulary"] != false {
             voice_settings::auto_vocabulary(&s_c, db, &proj_c, now_ms)
         } else {
             vec![]
         };
-        let hint_words = voice_settings::whisper_words(&cfg, &proj_c, self_learning, &auto, now_ms);
-        let own = voice_settings::project_words(&cfg, &proj_c);
-        let mut known_terms: HashSet<String> = HashSet::new();
-        for list_val in [&own["words"], &cfg["words"]] {
-            if let Some(arr) = list_val.as_array() {
-                for w in arr.iter().filter_map(Value::as_str) {
-                    known_terms.insert(w.to_lowercase());
-                }
-            }
-        }
-        if self_learning {
-            for t in &auto {
-                known_terms.insert(t.term.to_lowercase());
-            }
-        }
-        Ok((known, cfg, self_learning, hint_words, known_terms))
+        let lists = voice_settings::compose_voice_words(&cfg, &proj_c, self_learning, &auto, now_ms);
+        Ok((project_path, cfg, self_learning, lists))
     })
     .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
+    .map_err(|e| VoiceMessageError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: None,
+        message: e.1,
+    })?;
 
-    let (known, cfg, self_learning, hint_words, known_terms) = loaded;
-    if !known {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            format!("No project named \"{project}\""),
-            Some("invalid_project"),
-        );
-    }
-    if audio.is_empty() {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "The recording is empty",
-            Some("empty_audio"),
-        );
-    }
+    let (project_path, cfg, self_learning, lists) = loaded;
+    let Some(project_path) = project_path else {
+        return Err(VoiceMessageError {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("invalid_project"),
+            message: format!("No project named \"{}\"", input.project),
+        });
+    };
 
     let convert_started = Instant::now();
     let speech = Speech::new(&s.home);
-    let wav = match speech.to_wav(&audio).await {
-        Ok(w) => w,
-        Err(ve) => {
-            let status = match ve.code.as_deref() {
-                Some("ffmpeg_missing" | "unreadable_audio") => StatusCode::UNPROCESSABLE_ENTITY,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            return fail(status, ve.message, ve.code.as_deref());
-        }
-    };
+    let wav = speech.to_wav(&input.audio).await.map_err(|ve| {
+        let (status, code) = match ve.code.as_deref() {
+            Some("ffmpeg_missing") => (StatusCode::UNPROCESSABLE_ENTITY, Some("ffmpeg_missing")),
+            Some("unreadable_audio") => (StatusCode::UNPROCESSABLE_ENTITY, Some("unreadable_audio")),
+            _ => (StatusCode::BAD_REQUEST, Some("unreadable_audio")),
+        };
+        VoiceMessageError { status, code, message: ve.message }
+    })?;
     let convert_ms = convert_started.elapsed().as_millis() as u64;
 
     if let Some(secs) = wav_duration_sec(&wav) {
         if secs > VOICE_MAX_SECONDS + DURATION_SLACK_SEC {
-            return fail(
-                StatusCode::BAD_REQUEST,
-                format!("A voice message can be at most {} minutes long", (VOICE_MAX_SECONDS / 60.0) as u64),
-                Some("too_long"),
-            );
+            return Err(VoiceMessageError {
+                status: StatusCode::BAD_REQUEST,
+                code: Some("too_long"),
+                message: format!(
+                    "A voice message can be at most {} minutes long",
+                    (VOICE_MAX_SECONDS / 60.0) as u64
+                ),
+            });
         }
     }
 
-    let lang = lang_opt
+    let lang = input
+        .lang
         .as_deref()
         .filter(|l| valid_lang(l))
         .unwrap_or("vi");
-    let prompt_list = voice_settings::prompt_words(&hint_words);
+    let prompt_list = voice_settings::prompt_words(&lists.whisper);
     let prompt_str = prompt_list.join(", ");
+    let cleanup_on = cfg["transcript_fix"][input.surface] == "haiku";
+    let review_before_send = cfg["review_before_send"] != false;
 
-    let transcript = match transcribe_wav(&s.home, &wav, lang, Some(&prompt_str)).await {
-        Ok(t) => t,
-        Err(msg) => {
-            let (status, code) = if !whisper_ready(&s.home) {
-                (StatusCode::CONFLICT, "whisper_missing")
-            } else {
-                (StatusCode::INTERNAL_SERVER_ERROR, "transcribe_failed")
-            };
-            return fail(status, msg, Some(code));
-        }
+    let (transcript_res, context_opt) = if cleanup_on {
+        let (t, c) = tokio::join!(
+            transcribe_wav(&s.home, &wav, lang, Some(&prompt_str)),
+            gather_voice_context(
+                s,
+                &input.project,
+                &project_path,
+                input.session_id.as_deref(),
+                input.provider_id.as_deref(),
+                input.typed.as_deref(),
+                lists.cleanup,
+                lists.corrections,
+            )
+        );
+        (t, Some(c))
+    } else {
+        (transcribe_wav(&s.home, &wav, lang, Some(&prompt_str)).await, None)
     };
+
+    let transcript = transcript_res.map_err(|msg| {
+        let (status, code) = if !whisper_ready(&s.home) {
+            (StatusCode::CONFLICT, "whisper_missing")
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, "transcribe_failed")
+        };
+        VoiceMessageError { status, code: Some(code), message: msg }
+    })?;
 
     let heard = transcript.text.trim();
     let raw = if !heard.is_empty() && looks_like_prompt_echo(heard, &prompt_list) {
@@ -792,26 +2495,25 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
         heard.to_string()
     };
 
-    let review_before_send = cfg["review_before_send"] != false;
     if raw.is_empty() {
-        return api::ok(json!({
-            "raw": "",
-            "text": "",
-            "cleaned": false,
-            "convertMs": convert_ms,
-            "transcribeMs": transcript.ms,
-            "cleanupMs": 0,
-            "reviewBeforeSend": review_before_send,
-            "receiveMs": receive_ms,
-            "serverMs": handler_started.elapsed().as_millis() as u64,
-        }))
-        .into_response();
+        return Ok(VoiceMessageOutput {
+            raw: String::new(),
+            text: String::new(),
+            cleaned: false,
+            cleanup_error: None,
+            cleanup_skipped: false,
+            fixes: vec![],
+            learned: vec![],
+            convert_ms,
+            transcribe_ms: transcript.ms,
+            cleanup_ms: 0,
+            review_before_send,
+        });
     }
 
-    let cleanup_on = cfg["transcript_fix"]["composer"] == "haiku";
-    if !cleanup_on {
+    let Some(ctx) = context_opt else {
         if self_learning {
-            let proj_u = project.clone();
+            let proj_u = input.project.clone();
             let raw_u = raw.clone();
             let _ = api::db(s.clone(), move |db| {
                 mark_learned_use(db, &proj_u, &[&raw_u]);
@@ -819,22 +2521,21 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
             })
             .await;
         }
-        return api::ok(json!({
-            "raw": raw,
-            "text": raw,
-            "cleaned": false,
-            "cleanupSkipped": true,
-            "convertMs": convert_ms,
-            "transcribeMs": transcript.ms,
-            "cleanupMs": 0,
-            "reviewBeforeSend": review_before_send,
-            "receiveMs": receive_ms,
-            "serverMs": handler_started.elapsed().as_millis() as u64,
-        }))
-        .into_response();
-    }
+        return Ok(VoiceMessageOutput {
+            text: raw.clone(),
+            raw,
+            cleaned: false,
+            cleanup_error: None,
+            cleanup_skipped: true,
+            fixes: vec![],
+            learned: vec![],
+            convert_ms,
+            transcribe_ms: transcript.ms,
+            cleanup_ms: 0,
+            review_before_send,
+        });
+    };
 
-    // Haiku clean-up pass
     let cleanup_started = Instant::now();
     let viet_fixes = cfg["vietnamese_fixes"] != false;
     let sys_prompt = if viet_fixes {
@@ -845,30 +2546,8 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
     } else {
         CLEANUP_RULES.join(" ")
     };
-    let mut user_parts = Vec::new();
-    if !hint_words.is_empty() {
-        user_parts.push(format!(
-            "Vocabulary the user often says (JSON): {}",
-            serde_json::to_string(&hint_words).unwrap_or_default()
-        ));
-    }
-    if let Some(ref t) = typed {
-        user_parts.push(format!(
-            "Text the user already typed into this same message (JSON): {}",
-            serde_json::to_string(t).unwrap_or_default()
-        ));
-    }
-    user_parts.push(format!(
-        "Transcript to clean (JSON): {}",
-        serde_json::to_string(&raw).unwrap_or_default()
-    ));
-    user_parts.push(
-        "Answer with the cleaned transcript only, in the transcript's own language, as {\"text\": \"...\"}."
-            .to_string(),
-    );
-    let cleanup_prompt = user_parts.join("\n\n");
-
-    let cleanup_res = ask_claude_haiku(&s, &sys_prompt, &cleanup_prompt, CLEANUP_TIMEOUT_MS).await;
+    let prompt = cleanup_prompt(&raw, &ctx);
+    let cleanup_res = ask_claude_haiku(s, &sys_prompt, &prompt, CLEANUP_TIMEOUT_MS).await;
     let cleanup_ms = cleanup_started.elapsed().as_millis() as u64;
 
     let cleaned_out: Result<String, String> = match cleanup_res {
@@ -891,13 +2570,14 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
                 && cfg["learn_from_cleanup"] != false
                 && !holds_secret(&raw)
                 && !holds_secret(&text);
+            let known_terms = lists.known;
             let found = if learn_from_cleanup {
                 replacements(&raw, &text, &known_terms)
             } else {
                 vec![]
             };
             let learned = if learn_from_cleanup || self_learning {
-                let proj_l = project.clone();
+                let proj_l = input.project.clone();
                 let raw_l = raw.clone();
                 let text_l = text.clone();
                 api::db(s.clone(), move |db| {
@@ -916,28 +2596,23 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
             } else {
                 vec![]
             };
-            let server_ms = handler_started.elapsed().as_millis() as u64;
-            let mut map = serde_json::Map::new();
-            map.insert("raw".into(), json!(raw));
-            map.insert("text".into(), json!(text));
-            map.insert("cleaned".into(), json!(true));
-            map.insert("convertMs".into(), json!(convert_ms));
-            map.insert("transcribeMs".into(), json!(transcript.ms));
-            map.insert("cleanupMs".into(), json!(cleanup_ms));
-            if !fixes.is_empty() {
-                map.insert("fixes".into(), json!(fixes));
-            }
-            if !learned.is_empty() {
-                map.insert("learned".into(), json!(learned));
-            }
-            map.insert("reviewBeforeSend".into(), json!(review_before_send));
-            map.insert("receiveMs".into(), json!(receive_ms));
-            map.insert("serverMs".into(), json!(server_ms));
-            api::ok(Value::Object(map)).into_response()
+            Ok(VoiceMessageOutput {
+                raw,
+                text,
+                cleaned: true,
+                cleanup_error: None,
+                cleanup_skipped: false,
+                fixes,
+                learned,
+                convert_ms,
+                transcribe_ms: transcript.ms,
+                cleanup_ms,
+                review_before_send,
+            })
         }
         Err(err_msg) => {
             if self_learning {
-                let proj_u = project.clone();
+                let proj_u = input.project.clone();
                 let raw_u = raw.clone();
                 let _ = api::db(s.clone(), move |db| {
                     mark_learned_use(db, &proj_u, &[&raw_u]);
@@ -945,88 +2620,49 @@ pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Respon
                 })
                 .await;
             }
-            let server_ms = handler_started.elapsed().as_millis() as u64;
-            api::ok(json!({
-                "raw": raw,
-                "text": raw,
-                "cleaned": false,
-                "cleanupError": err_msg,
-                "convertMs": convert_ms,
-                "transcribeMs": transcript.ms,
-                "cleanupMs": cleanup_ms,
-                "reviewBeforeSend": review_before_send,
-                "receiveMs": receive_ms,
-                "serverMs": server_ms,
-            }))
-            .into_response()
+            Ok(VoiceMessageOutput {
+                text: raw.clone(),
+                raw,
+                cleaned: false,
+                cleanup_error: Some(err_msg),
+                cleanup_skipped: false,
+                fixes: vec![],
+                learned: vec![],
+                convert_ms,
+                transcribe_ms: transcript.ms,
+                cleanup_ms,
+                review_before_send,
+            })
         }
     }
 }
 
-pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response {
-    let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-    let enabled = match api::db(s.clone(), |db| {
-        Ok(voice_settings::read_config(db)["enabled"] == true)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
-    if !enabled {
-        return fail(
-            StatusCode::CONFLICT,
-            "Voice messages are turned off",
-            Some("voice_messages_off"),
-        );
-    }
-
-    let Some(project) = parsed.get("project").and_then(Value::as_str) else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "Unknown project",
-            Some("invalid_project"),
-        );
-    };
+pub async fn learn_from_edit(
+    s: &Server,
+    project: &str,
+    before: &str,
+    after: &str,
+) -> Result<Vec<Value>, VoiceMessageError> {
     let proj_c = project.to_string();
-    let known = match api::db(s.clone(), move |db| {
-        Ok(voice_settings::project_known(db, &proj_c))
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
+    let known = api::db(s.clone(), move |db| Ok(voice_settings::project_known(db, &proj_c)))
+        .await
+        .map_err(|e| VoiceMessageError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: None,
+            message: e.1,
+        })?;
     if !known {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "Unknown project",
-            Some("invalid_project"),
-        );
+        return Err(VoiceMessageError {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("invalid_project"),
+            message: "Unknown project".into(),
+        });
     }
-
-    let (Some(before), Some(after)) = (
-        parsed.get("before").and_then(Value::as_str),
-        parsed.get("after").and_then(Value::as_str),
-    ) else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "before and after must be text",
-            None,
-        );
-    };
-    if before.encode_utf16().count() > MAX_TEXT_CHARS
-        || after.encode_utf16().count() > MAX_TEXT_CHARS
-    {
-        return fail(StatusCode::BAD_REQUEST, "The text is too long", None);
-    }
-
     if !is_learnable_edit(before, after) {
-        return api::ok(json!({ "learned": [] })).into_response();
+        return Ok(vec![]);
     }
-
     let proj_c = project.to_string();
-    let known_words: Vec<String> = match api::db(s.clone(), move |db| {
+    let known_words: Vec<String> = api::db(s.clone(), move |db| {
         let cfg = voice_settings::read_config(db);
         let own = voice_settings::project_words(&cfg, &proj_c);
         let mut all = Vec::new();
@@ -1048,36 +2684,35 @@ pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response 
         Ok(all)
     })
     .await
-    {
-        Ok(v) => v,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
-    };
+    .map_err(|e| VoiceMessageError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: None,
+        message: e.1,
+    })?;
 
     let prompt = format!(
         "Transcript as recognised (JSON string): {}\n\nTranscript as the user sent it (JSON string): {}",
         serde_json::to_string(before).unwrap_or_default(),
         serde_json::to_string(after).unwrap_or_default()
     );
-    let answer = match ask_claude_haiku(&s, LEARN_SYSTEM_PROMPT, &prompt, LEARN_TIMEOUT_MS).await {
+    let answer = match ask_claude_haiku(s, LEARN_SYSTEM_PROMPT, &prompt, LEARN_TIMEOUT_MS).await {
         Ok(text) => text,
-        Err(_) => return api::ok(json!({ "learned": [] })).into_response(),
+        Err(_) => return Ok(vec![]),
     };
     let Some(json_ans) = extract_json(&answer) else {
-        return api::ok(json!({ "learned": [] })).into_response();
+        return Ok(vec![]);
     };
     let pairs = valid_pairs(&json_ans, before, after, &known_words);
     if pairs.is_empty() {
-        return api::ok(json!({ "learned": [] })).into_response();
+        return Ok(vec![]);
     }
-
     let at = now_iso();
     let entries: Vec<Value> = pairs
         .into_iter()
         .map(|(from, word)| json!({ "word": word, "from": from, "at": at, "source": "edit" }))
         .collect();
-
     let proj_c = project.to_string();
-    let added = match api::db(s.clone(), move |db| {
+    api::db(s.clone(), move |db| {
         let mut cfg = voice_settings::read_config(db);
         let own = voice_settings::project_words(&cfg, &proj_c);
         let mut seen: HashSet<String> = own["words"]
@@ -1147,10 +2782,1276 @@ pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response 
         Ok(added)
     })
     .await
+    .map_err(|e| VoiceMessageError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: None,
+        message: e.1,
+    })
+}
+
+pub async fn post_voice_message(State(s): State<Server>, req: Request) -> Response {
+    let handler_started = Instant::now();
+
+    let enabled = match api::db(s.clone(), |db| {
+        Ok(voice_settings::read_config(db)["enabled"] == true)
+    })
+    .await
     {
         Ok(v) => v,
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
     };
+    if !enabled {
+        return fail(
+            StatusCode::CONFLICT,
+            "Voice messages are turned off",
+            Some("voice_messages_off"),
+        );
+    }
 
-    api::ok(json!({ "learned": added })).into_response()
+    if let Some(cl) = req
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if cl > MAX_VOICE_AUDIO_BYTES + 64 * 1024 {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "The recording is too large",
+                Some("too_long"),
+            );
+        }
+    }
+
+    let is_multipart = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+    if !is_multipart {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "audio must be a file",
+            Some("empty_audio"),
+        );
+    }
+
+    let Ok(mut multipart) = Multipart::from_request(req, &s).await else {
+        return fail(StatusCode::BAD_REQUEST, "Expected a multipart form", None);
+    };
+
+    let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut project: Option<String> = None;
+    let mut session_id: Option<String> = None;
+    let mut provider_id: Option<String> = None;
+    let mut typed: Option<String> = None;
+    let mut lang_opt: Option<String> = None;
+
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                let name = field.name().unwrap_or("").to_string();
+                let is_file = field.file_name().is_some();
+                if name == "audio" {
+                    if is_file {
+                        match field.bytes().await {
+                            Ok(b) => audio_bytes = Some(b.to_vec()),
+                            Err(_) => {
+                                return fail(
+                                    StatusCode::BAD_REQUEST,
+                                    "Expected a multipart form",
+                                    None,
+                                )
+                            }
+                        }
+                    } else {
+                        let _ = field.bytes().await;
+                    }
+                } else if let Ok(txt) = field.text().await {
+                    if !txt.is_empty() {
+                        match name.as_str() {
+                            "project" => project = Some(txt.chars().take(300).collect()),
+                            "sessionId" => session_id = Some(txt.chars().take(200).collect()),
+                            "providerId" => provider_id = Some(txt.chars().take(40).collect()),
+                            "typed" => typed = Some(txt.chars().take(MAX_TEXT_CHARS).collect()),
+                            "lang" => lang_opt = Some(txt.chars().take(8).collect()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "Expected a multipart form", None),
+        }
+    }
+
+    let receive_ms = handler_started.elapsed().as_millis() as u64;
+    let Some(audio) = audio_bytes else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "audio must be a file",
+            Some("empty_audio"),
+        );
+    };
+    if audio.len() > MAX_VOICE_AUDIO_BYTES {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "The recording is too large",
+            Some("too_long"),
+        );
+    }
+    let Some(project) = project else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "project is required",
+            Some("invalid_project"),
+        );
+    };
+    if !whisper_ready(&s.home) {
+        return fail(
+            StatusCode::CONFLICT,
+            "Whisper is not installed on this host",
+            Some("whisper_missing"),
+        );
+    }
+
+    match process_voice_message(
+        &s,
+        VoiceMessageInput {
+            audio,
+            project,
+            surface: "composer",
+            session_id,
+            provider_id,
+            typed,
+            lang: lang_opt,
+        },
+    )
+    .await
+    {
+        Ok(out) => {
+            let server_ms = handler_started.elapsed().as_millis() as u64;
+            let mut map = serde_json::Map::new();
+            map.insert("raw".into(), json!(out.raw));
+            map.insert("text".into(), json!(out.text));
+            map.insert("cleaned".into(), json!(out.cleaned));
+            if let Some(err) = out.cleanup_error {
+                map.insert("cleanupError".into(), json!(err));
+            }
+            if out.cleanup_skipped {
+                map.insert("cleanupSkipped".into(), json!(true));
+            }
+            map.insert("convertMs".into(), json!(out.convert_ms));
+            map.insert("transcribeMs".into(), json!(out.transcribe_ms));
+            map.insert("cleanupMs".into(), json!(out.cleanup_ms));
+            if !out.fixes.is_empty() {
+                map.insert("fixes".into(), json!(out.fixes));
+            }
+            if !out.learned.is_empty() {
+                map.insert("learned".into(), json!(out.learned));
+            }
+            map.insert("reviewBeforeSend".into(), json!(out.review_before_send));
+            map.insert("receiveMs".into(), json!(receive_ms));
+            map.insert("serverMs".into(), json!(server_ms));
+            api::ok(Value::Object(map)).into_response()
+        }
+        Err(err) => fail(err.status, err.message, err.code),
+    }
+}
+
+pub async fn post_voice_learn(State(s): State<Server>, body: Bytes) -> Response {
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let enabled = match api::db(s.clone(), |db| {
+        Ok(voice_settings::read_config(db)["enabled"] == true)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.1, None),
+    };
+    if !enabled {
+        return fail(
+            StatusCode::CONFLICT,
+            "Voice messages are turned off",
+            Some("voice_messages_off"),
+        );
+    }
+
+    let Some(project) = parsed.get("project").and_then(Value::as_str) else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Unknown project",
+            Some("invalid_project"),
+        );
+    };
+    let (Some(before), Some(after)) = (
+        parsed.get("before").and_then(Value::as_str),
+        parsed.get("after").and_then(Value::as_str),
+    ) else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "before and after must be text",
+            None,
+        );
+    };
+    if before.encode_utf16().count() > MAX_TEXT_CHARS
+        || after.encode_utf16().count() > MAX_TEXT_CHARS
+    {
+        return fail(StatusCode::BAD_REQUEST, "The text is too long", None);
+    }
+
+    match learn_from_edit(&s, project, before, after).await {
+        Ok(added) => api::ok(json!({ "learned": added })).into_response(),
+        Err(err) => fail(err.status, err.message, err.code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instructions_digest_and_cleanup_prompt_include_context_and_recent_messages() {
+        let md = "# Architecture\nUses `NimbusQueue` and `ZephyrGateway`.\n```\n# ignored fence\n`NotATerm`\n```\n## Routing\nCalls `handle_turn`.";
+        let digest = instructions_digest(md, CONTEXT_INSTRUCTIONS_CHARS);
+        assert!(digest.contains("Headings: Architecture; Routing"), "{digest}");
+        assert!(digest.contains("NimbusQueue") && digest.contains("ZephyrGateway") && digest.contains("handle_turn"), "{digest}");
+        assert!(!digest.contains("NotATerm") && !digest.contains("ignored fence"), "{digest}");
+
+        let user_voice = json!({
+            "role": "user",
+            "content": "[Voice message (0:12): /tmp/uploads/a.ogg]\n(Transcribed from voice — some words may be misheard.)\nCheck ZephyrGateway"
+        });
+        assert_eq!(context_line_of(&user_voice).as_deref(), Some("User: Check ZephyrGateway"));
+
+        let asst_msg = json!({
+            "role": "assistant",
+            "events": [
+                {"type": "text", "content": "Inspecting ZephyrGateway"},
+                {"type": "text", "content": "subagent ignored", "parentToolUseId": "t1"}
+            ]
+        });
+        assert_eq!(context_line_of(&asst_msg).as_deref(), Some("Assistant: Inspecting ZephyrGateway"));
+
+        let ctx = VoiceContext {
+            recent_messages: vec!["User: Check ZephyrGateway".into()],
+            typed: "prefix".into(),
+            instructions: digest,
+            memory: "Remember Hono".into(),
+            file_names: vec!["router.rs".into()],
+            words: vec!["Hono".into()],
+            project_names: vec!["ppm".into()],
+            notebook: "Note 1".into(),
+            corrections: vec![("hồ nô".into(), "Hono".into())],
+        };
+        let prompt = cleanup_prompt("fix hồ nô", &ctx);
+        assert!(prompt.contains("Vocabulary the user often says (JSON): [\"Hono\"]"), "{prompt}");
+        assert!(prompt.contains("Words this user's speech was misheard as before (heard -> meant) (JSON): [{\"heard\":\"hồ nô\",\"meant\":\"Hono\"}]"), "{prompt}");
+        assert!(prompt.contains("File names in the project (JSON): [\"router.rs\"]"), "{prompt}");
+        assert!(prompt.contains("The project's CLAUDE.md headings and terms (JSON):"), "{prompt}");
+        assert!(prompt.contains("The project's memory notes (JSON): \"Remember Hono\""), "{prompt}");
+        assert!(prompt.contains("Projects registered in PPM (JSON): [\"ppm\"]"), "{prompt}");
+        assert!(prompt.contains("The assistant's notebook (JSON): \"Note 1\""), "{prompt}");
+        assert!(prompt.contains("The last messages of the chat, oldest first (JSON): [\"User: Check ZephyrGateway\"]"), "{prompt}");
+        assert!(prompt.contains("Text the user already typed into this same message (JSON): \"prefix\""), "{prompt}");
+        assert!(prompt.contains("Transcript to clean (JSON): \"fix hồ nô\""), "{prompt}");
+    }
+
+    fn make_protected(root: &Path) -> (PathBuf, PathBuf, Protected) {
+        let data = root.join("ppm-data");
+        let home = root.join("user-home");
+        std::fs::create_dir_all(data.join("secrets")).unwrap();
+        std::fs::create_dir_all(home.join(".ppm")).unwrap();
+        std::fs::write(data.join("ppm-rs.db"), b"# SecretHeading\nUses `SecretDbToken`.\n").unwrap();
+        std::fs::write(data.join("secrets/token"), b"# SecretToken\nUses `VaultSecret`.\n").unwrap();
+        let protected = Protected::new(&data, &home).unwrap();
+        (data, home, protected)
+    }
+
+    fn memory_dir_for(claude_home: &Path, proj: &Path) -> PathBuf {
+        let canon = confine::ConfinedRoot::open(proj).unwrap().canonical.clone();
+        let nfc = ComposingNormalizer::new_nfc().normalize(&canon.to_string_lossy()).into_owned();
+        claude_home.join(claude_project_memory_rel(&nfc))
+    }
+
+    #[test]
+    fn voice_docs_reads_valid_docs_and_rejects_protected_and_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        let claude_home = tmp.path().join("claude-home");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&claude_home).unwrap();
+
+        let mem_dir = memory_dir_for(&claude_home, &proj);
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        std::fs::write(proj.join("CLAUDE.md"), "# Stack\nUses `NimbusQueue`.\n").unwrap();
+        std::fs::write(mem_dir.join("MEMORY.md"), "Remember `ZephyrGateway` conventions.\n").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.contains("Headings: Stack"), "{instructions}");
+        assert!(instructions.contains("NimbusQueue"), "{instructions}");
+        assert!(memory.contains("ZephyrGateway"), "{memory}");
+
+        // Hard-linked protected files at CLAUDE.md and MEMORY.md must be rejected and omitted.
+        std::fs::remove_file(proj.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(mem_dir.join("MEMORY.md")).unwrap();
+        std::fs::hard_link(data.join("ppm-rs.db"), proj.join("CLAUDE.md")).unwrap();
+        std::fs::hard_link(data.join("secrets/token"), mem_dir.join("MEMORY.md")).unwrap();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.is_empty(), "protected CLAUDE.md leaked: {instructions}");
+        assert!(memory.is_empty(), "protected MEMORY.md leaked: {memory}");
+
+        // Directory at CLAUDE.md and NUL-containing binary file at MEMORY.md are omitted cleanly.
+        std::fs::remove_file(proj.join("CLAUDE.md")).unwrap();
+        std::fs::create_dir_all(proj.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(mem_dir.join("MEMORY.md")).unwrap();
+        std::fs::write(mem_dir.join("MEMORY.md"), b"ok\0binary-payload").unwrap();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.is_empty(), "dir CLAUDE.md should be empty: {instructions}");
+        assert!(memory.is_empty(), "binary MEMORY.md should be empty: {memory}");
+
+        // Cancelled / expired deadline skips reads cleanly.
+        std::fs::remove_dir_all(proj.join("CLAUDE.md")).unwrap();
+        std::fs::write(proj.join("CLAUDE.md"), "# Valid\nUses `ValidTerm`.\n").unwrap();
+        let cancelled = AtomicBool::new(true);
+        let (i1, m1) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancelled);
+        assert!(i1.is_empty() && m1.is_empty());
+        let expired = Instant::now() - Duration::from_secs(1);
+        let (i2, m2) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, expired, &cancel);
+        assert!(i2.is_empty() && m2.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_docs_blocks_escaping_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, _, protected) = make_protected(tmp.path());
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("private.md"), "# Private\nUses `LeakedPrivateToken`.\n").unwrap();
+
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join("docs")).unwrap();
+        std::fs::write(proj.join("docs/guide.md"), "# InProject\nUses `InRootTerm`.\n").unwrap();
+        let claude_home = tmp.path().join("claude-home");
+        let other_mem = claude_home.join("projects/other-proj/memory");
+        std::fs::create_dir_all(&other_mem).unwrap();
+        std::fs::write(other_mem.join("MEMORY.md"), "OTHER_PROJECT_MEMORY_SECRET\n").unwrap();
+
+        let mem_dir = memory_dir_for(&claude_home, &proj);
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        std::fs::write(mem_dir.join("notes.md"), "IN_MEMORY_NOTE_OK\n").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // In-root symlinks stay confined and readable.
+        symlink("docs/guide.md", proj.join("CLAUDE.md")).unwrap();
+        symlink("notes.md", mem_dir.join("MEMORY.md")).unwrap();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.contains("InRootTerm"), "{instructions}");
+        assert!(memory.contains("IN_MEMORY_NOTE_OK"), "{memory}");
+
+        // Escaping file symlinks (outside root and sideways into another project's memory) are blocked.
+        std::fs::remove_file(proj.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(mem_dir.join("MEMORY.md")).unwrap();
+        symlink(outside.join("private.md"), proj.join("CLAUDE.md")).unwrap();
+        symlink(other_mem.join("MEMORY.md"), mem_dir.join("MEMORY.md")).unwrap();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(instructions.is_empty(), "escaping CLAUDE.md leaked: {instructions}");
+        assert!(memory.is_empty(), "sideways MEMORY.md leaked: {memory}");
+
+        // Escaping symlink at MEMORY.md pointing outside claude_home is blocked.
+        std::fs::remove_file(mem_dir.join("MEMORY.md")).unwrap();
+        symlink(outside.join("private.md"), mem_dir.join("MEMORY.md")).unwrap();
+        let (_, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(memory.is_empty(), "outside MEMORY.md leaked: {memory}");
+
+        // Symlinked `memory` directory pointing outside or sideways is blocked.
+        std::fs::remove_dir_all(&mem_dir).unwrap();
+        symlink(&other_mem, &mem_dir).unwrap();
+        let (_, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(memory.is_empty(), "symlinked memory dir leaked: {memory}");
+
+        // FIFOs (special files) at CLAUDE.md and MEMORY.md must be rejected immediately without blocking.
+        std::fs::remove_file(proj.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(&mem_dir).unwrap();
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let claude_fifo = proj.join("CLAUDE.md");
+        let mem_fifo = mem_dir.join("MEMORY.md");
+        for fifo in [&claude_fifo, &mem_fifo] {
+            let st = std::process::Command::new("mkfifo").arg(fifo).status().unwrap();
+            assert!(st.success(), "mkfifo failed for {}", fifo.display());
+        }
+        let started = Instant::now();
+        let (instructions, memory) =
+            read_project_voice_docs(&proj, Some(&claude_home), &protected, deadline, &cancel);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FIFO doc read blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(instructions.is_empty(), "FIFO CLAUDE.md should be omitted");
+        assert!(memory.is_empty(), "FIFO MEMORY.md should be omitted");
+    }
+
+    #[test]
+    fn voice_transcript_reads_claude_and_codex_and_bounds_large_turns() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let claude_home = tmp.path().join("claude-home");
+        let canon = confine::ConfinedRoot::open(&proj).unwrap().canonical.clone();
+        let canon_str = ComposingNormalizer::new_nfc().normalize(&canon.to_string_lossy()).into_owned();
+        let claude_proj_dir = claude_home.join("projects").join(claude_project_slug(&canon_str));
+        std::fs::create_dir_all(&claude_proj_dir).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // 1. Valid Claude session: keeps last CONTEXT_MESSAGES, ignores tool_result, subagent, compact summary.
+        let sid = "11111111-1111-4111-8111-111111111111";
+        let claude_file = claude_proj_dir.join(format!("{sid}.jsonl"));
+        {
+            let mut f = File::create(&claude_file).unwrap();
+            for i in 1..=6 {
+                writeln!(
+                    f,
+                    "{}",
+                    json!({
+                        "type": "user",
+                        "uuid": format!("u-{i}"),
+                        "message": { "role": "user", "content": format!("<ppm-shared-context>\nignored\n</ppm-shared-context>\n\nPrompt {i}") }
+                    })
+                )
+                .unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    json!({
+                        "type": "user",
+                        "uuid": format!("tr-{i}"),
+                        "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "tool noise" }] }
+                    })
+                )
+                .unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    json!({
+                        "type": "assistant",
+                        "uuid": format!("sub-{i}"),
+                        "parent_tool_use_id": "agent-1",
+                        "message": { "role": "assistant", "content": [{ "type": "text", "text": "subagent noise" }] }
+                    })
+                )
+                .unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    json!({
+                        "type": "assistant",
+                        "uuid": format!("a-{i}"),
+                        "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("Reply {i}") }] }
+                    })
+                )
+                .unwrap();
+            }
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "user",
+                    "uuid": "cmp-1",
+                    "isCompactSummary": true,
+                    "message": { "role": "user", "content": "Compacted summary" }
+                })
+            )
+            .unwrap();
+        }
+        let msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            None,
+            &proj.to_string_lossy(),
+            sid,
+            "claude",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert_eq!(msgs.len(), CONTEXT_MESSAGES, "{msgs:?}");
+        assert_eq!(msgs.first().map(String::as_str), Some("User: Prompt 3"));
+        assert_eq!(msgs.last().map(String::as_str), Some("Assistant: Reply 6"));
+        assert!(!msgs.iter().any(|m| m.contains("tool noise") || m.contains("subagent noise") || m.contains("Compacted")));
+
+        // 2. Large ordinary Claude tool-output turn (~8 MiB tool_result): bounded scan bytes & line buffer, completes fast.
+        let large_file = tmp.path().join("large-claude-turn.jsonl");
+        let big_payload = "x".repeat(8 * 1024 * 1024);
+        {
+            let mut f = File::create(&large_file).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "user",
+                    "uuid": "u-big",
+                    "message": { "role": "user", "content": "Run full benchmark" }
+                })
+            )
+            .unwrap();
+            write!(
+                f,
+                "{{\"type\":\"user\",\"uuid\":\"tr-big\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{big_payload}\"}}]}}}}\n"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "assistant",
+                    "uuid": "a-big",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Benchmark finished cleanly." }] }
+                })
+            )
+            .unwrap();
+        }
+        let started = Instant::now();
+        let mut lf = File::open(&large_file).unwrap();
+        let scan = read_bounded_transcript_messages(
+            &mut lf,
+            "claude",
+            TranscriptBounds::default(),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "large turn took {:?}", started.elapsed());
+        assert!(!scan.exhausted);
+        assert!(scan.bytes_scanned <= MAX_TRANSCRIPT_SCAN_BYTES, "scanned {} bytes", scan.bytes_scanned);
+        assert!(scan.max_line_buf_cap <= MAX_TRANSCRIPT_RECORD_BYTES, "line cap {}", scan.max_line_buf_cap);
+        assert_eq!(scan.messages, vec!["Assistant: Benchmark finished cleanly."]);
+
+        // 2b. Oversized tool_result (300 KiB > 128 KiB record cap, within 1 MiB scan cap) is skipped without over-allocating.
+        let mid_file = tmp.path().join("mid-claude-turn.jsonl");
+        let med_payload = "y".repeat(300 * 1024);
+        {
+            let mut f = File::create(&mid_file).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "user", "uuid": "u-m", "message": { "role": "user", "content": "Check ZephyrGateway" } })
+            )
+            .unwrap();
+            write!(
+                f,
+                "{{\"type\":\"user\",\"uuid\":\"tr-m\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{med_payload}\"}}]}}}}\n"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "assistant", "uuid": "a-m", "message": { "role": "assistant", "content": [{ "type": "text", "text": "ZephyrGateway looks good." }] } })
+            )
+            .unwrap();
+        }
+        let mut mf = File::open(&mid_file).unwrap();
+        let mid_scan = read_bounded_transcript_messages(
+            &mut mf,
+            "claude",
+            TranscriptBounds::default(),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(!mid_scan.exhausted);
+        assert_eq!(mid_scan.oversized_skipped, 1);
+        assert!(mid_scan.max_line_buf_cap <= MAX_TRANSCRIPT_RECORD_BYTES);
+        assert_eq!(
+            mid_scan.messages,
+            vec!["User: Check ZephyrGateway", "Assistant: ZephyrGateway looks good."]
+        );
+
+        // 2c. Giant tool_result as the trailing record leaves tail window with no usable text -> context skipped cleanly.
+        let tail_only = tmp.path().join("tail-only-giant.jsonl");
+        {
+            let mut f = File::create(&tail_only).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "user", "uuid": "u-t", "message": { "role": "user", "content": "Old prompt" } })
+            )
+            .unwrap();
+            write!(
+                f,
+                "{{\"type\":\"user\",\"uuid\":\"tr-t\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{big_payload}\"}}]}}}}\n"
+            )
+            .unwrap();
+        }
+        let mut tf = File::open(&tail_only).unwrap();
+        let tail_scan = read_bounded_transcript_messages(
+            &mut tf,
+            "claude",
+            TranscriptBounds::default(),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(tail_scan.bytes_scanned <= MAX_TRANSCRIPT_SCAN_BYTES);
+        assert!(tail_scan.max_line_buf_cap <= MAX_TRANSCRIPT_RECORD_BYTES);
+        assert!(tail_scan.messages.is_empty(), "{:?}", tail_scan.messages);
+
+        // 3. Codex rollout: rollback drops rolled-back turn, and 8 MiB tool output completes bounded.
+        let codex_sessions = tmp.path().join("codex-sessions");
+        let thread_id = "22222222-2222-4222-8222-222222222222";
+        let rollout_path = codex_sessions
+            .join("2026/12/01")
+            .join(format!("rollout-2026-12-01T10-00-00-{thread_id}.jsonl"));
+        std::fs::create_dir_all(rollout_path.parent().unwrap()).unwrap();
+        {
+            let mut f = File::create(&rollout_path).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "session_meta", "payload": { "id": thread_id, "cwd": proj.to_string_lossy() } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "task_started", "turn_id": "t1" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "user_message", "message": "Keep NimbusQueue" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "agent_message", "message": "Kept NimbusQueue." } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "task_complete", "turn_id": "t1" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "task_started", "turn_id": "t2" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "user_message", "message": "Rolled back prompt" } })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "thread_rolled_back", "num_turns": 1 } })
+            )
+            .unwrap();
+        }
+        let codex_msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            Some(codex_sessions.clone()),
+            &proj.to_string_lossy(),
+            thread_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert_eq!(codex_msgs, vec!["User: Keep NimbusQueue", "Assistant: Kept NimbusQueue."]);
+
+        let codex_large = tmp.path().join("large-codex-turn.jsonl");
+        {
+            let mut f = File::create(&codex_large).unwrap();
+            write!(
+                f,
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"{big_payload}\"}}}}\n"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({ "type": "event_msg", "payload": { "type": "item_completed", "item": { "type": "AgentMessage", "content": [{ "text": "Codex finished large command." }] } } })
+            )
+            .unwrap();
+        }
+        let mut cf = File::open(&codex_large).unwrap();
+        let codex_scan = read_bounded_transcript_messages(
+            &mut cf,
+            "codex",
+            TranscriptBounds::default(),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(!codex_scan.exhausted);
+        assert!(codex_scan.bytes_scanned <= MAX_TRANSCRIPT_SCAN_BYTES);
+        assert!(codex_scan.max_line_buf_cap <= MAX_TRANSCRIPT_RECORD_BYTES);
+        assert_eq!(codex_scan.messages, vec!["Assistant: Codex finished large command."]);
+
+        // 4. Exhaustion (max_records), pre-expired deadline, cancellation, and protected transcript skip context cleanly.
+        let mut mf2 = File::open(&claude_file).unwrap();
+        let exhausted = read_bounded_transcript_messages(
+            &mut mf2,
+            "claude",
+            TranscriptBounds {
+                max_records: 3,
+                ..TranscriptBounds::default()
+            },
+            deadline,
+            &cancel,
+        );
+        assert!(exhausted.exhausted && exhausted.messages.is_empty());
+
+        let expired = read_bounded_transcript_messages(
+            &mut mf2,
+            "claude",
+            TranscriptBounds::default(),
+            Instant::now() - Duration::from_secs(1),
+            &cancel,
+        );
+        assert!(expired.exhausted && expired.bytes_scanned == 0 && expired.messages.is_empty());
+
+        let cancelled_flag = AtomicBool::new(true);
+        let cancelled = read_bounded_transcript_messages(
+            &mut mf2,
+            "claude",
+            TranscriptBounds::default(),
+            deadline,
+            &cancelled_flag,
+        );
+        assert!(cancelled.exhausted && cancelled.bytes_scanned == 0 && cancelled.messages.is_empty());
+
+        let prot_sid = "33333333-3333-4333-8333-333333333333";
+        std::fs::hard_link(data.join("ppm-rs.db"), claude_proj_dir.join(format!("{prot_sid}.jsonl"))).unwrap();
+        let prot_msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            None,
+            &proj.to_string_lossy(),
+            prot_sid,
+            "claude",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(prot_msgs.is_empty(), "protected transcript should be rejected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_transcript_rejects_escaping_symlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_jsonl = outside.join("secret.jsonl");
+        std::fs::write(
+            &outside_jsonl,
+            format!(
+                "{}\n",
+                json!({ "type": "user", "uuid": "u1", "message": { "role": "user", "content": "LEAKED_TRANSCRIPT" } })
+            ),
+        )
+        .unwrap();
+
+        let claude_home = tmp.path().join("claude-home");
+        let canon = confine::ConfinedRoot::open(&proj).unwrap().canonical.clone();
+        let canon_str = ComposingNormalizer::new_nfc().normalize(&canon.to_string_lossy()).into_owned();
+        let claude_proj_dir = claude_home.join("projects").join(claude_project_slug(&canon_str));
+        std::fs::create_dir_all(&claude_proj_dir).unwrap();
+
+        let link_sid = "44444444-4444-4444-8444-444444444444";
+        symlink(&outside_jsonl, claude_proj_dir.join(format!("{link_sid}.jsonl"))).unwrap();
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            None,
+            &proj.to_string_lossy(),
+            link_sid,
+            "claude",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "escaping transcript symlink leaked: {msgs:?}");
+
+        let fifo_sid = "55555555-5555-4555-8555-555555555555";
+        let fifo_path = claude_proj_dir.join(format!("{fifo_sid}.jsonl"));
+        let st = std::process::Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(st.success(), "mkfifo failed");
+        let started = Instant::now();
+        let msgs = read_recent_messages_sync(
+            &data,
+            Some(&claude_home),
+            None,
+            &proj.to_string_lossy(),
+            fifo_sid,
+            "claude",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "FIFO transcript blocked for {:?}", started.elapsed());
+        assert!(msgs.is_empty(), "FIFO transcript should be omitted");
+    }
+
+    fn write_codex_rollout(path: &Path, id: &str, cwd: &str, user_msg: &str, pad_bytes: usize) {
+        use std::io::Write;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = File::create(path).unwrap();
+        let pad = "p".repeat(pad_bytes);
+        writeln!(
+            f,
+            "{}",
+            json!({ "type": "session_meta", "payload": { "id": id, "cwd": cwd, "pad": pad } })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({ "type": "event_msg", "payload": { "type": "user_message", "message": user_msg } })
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn codex_voice_discovery_validates_same_handle_and_rejects_replaced_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        let other_proj = tmp.path().join("other-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&other_proj).unwrap();
+
+        let sessions = tmp.path().join("codex-sessions");
+        let target_id = "66666666-6666-4666-8666-666666666666";
+        let other_id = "77777777-7777-4777-8777-777777777777";
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // 1. Named rollout replaced on disk with another chat's rollout in the SAME project -> rejected via production entry.
+        let named = sessions
+            .join("2026/12/01")
+            .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        write_codex_rollout(&named, other_id, &proj.to_string_lossy(), "OTHER_CHAT_SECRET", 0);
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "mismatched session_meta.id leaked: {msgs:?}");
+
+        // 2. Named rollout with matching id but ANOTHER project's cwd -> rejected via production entry.
+        write_codex_rollout(&named, target_id, &other_proj.to_string_lossy(), "OTHER_PROJECT_SECRET", 0);
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "mismatched session_meta.cwd leaked: {msgs:?}");
+
+        // 3. Misnamed rollout (filename carries another UUID, session_meta.id/cwd match) -> discovered & validated.
+        std::fs::remove_file(&named).unwrap();
+        let misnamed = sessions
+            .join("2026/12/01")
+            .join(format!("rollout-2026-12-01T10-00-00-{other_id}.jsonl"));
+        write_codex_rollout(&misnamed, target_id, &proj.to_string_lossy(), "Misnamed match works", 0);
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert_eq!(msgs, vec!["User: Misnamed match works"]);
+        std::fs::remove_file(&misnamed).unwrap();
+
+        // 4. Mid-flight swap BEFORE open: candidate replaced with another chat's regular rollout between discovery and open.
+        write_codex_rollout(&named, target_id, &proj.to_string_lossy(), "Original before swap", 0);
+        let replacement = tmp.path().join("replacement-other-chat.jsonl");
+        write_codex_rollout(&replacement, other_id, &proj.to_string_lossy(), "STOLEN_BEFORE_OPEN", 0);
+        let mut swapped = false;
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+            &mut |candidate| {
+                if !swapped && candidate == named {
+                    swapped = true;
+                    #[cfg(windows)]
+                    let _ = std::fs::remove_file(candidate);
+                    std::fs::rename(&replacement, candidate).unwrap();
+                }
+            },
+            &mut |_| {},
+        );
+        assert!(swapped, "hook should have fired for discovered candidate");
+        assert_eq!(stats.header_probes, 1);
+        assert!(msgs.is_empty(), "replaced candidate before open leaked: {msgs:?}");
+
+        // 5. Mid-flight swap AFTER header verify, BEFORE tail read (POSIX rename over open fd):
+        //    tail MUST still read the SAME held File handle.
+        #[cfg(unix)]
+        {
+            write_codex_rollout(&named, target_id, &proj.to_string_lossy(), "Original target message", 0);
+            let replacement2 = tmp.path().join("replacement-after-verify.jsonl");
+            write_codex_rollout(&replacement2, other_id, &proj.to_string_lossy(), "STOLEN_AFTER_OPEN", 0);
+            let mut swapped_after = false;
+            let (msgs, _) = read_recent_messages_with_hooks(
+                &data,
+                None,
+                Some(sessions.clone()),
+                &proj.to_string_lossy(),
+                target_id,
+                "codex",
+                &protected,
+                deadline,
+                &cancel,
+                TranscriptBounds::default(),
+                &mut |_| {},
+                &mut |verified_path| {
+                    if !swapped_after && verified_path == named {
+                        swapped_after = true;
+                        std::fs::rename(&replacement2, verified_path).unwrap();
+                    }
+                },
+            );
+            assert!(swapped_after, "after-verify hook should have fired");
+            assert_eq!(msgs, vec!["User: Original target message"]);
+            assert!(!msgs.iter().any(|m| m.contains("STOLEN_AFTER_OPEN")));
+        }
+
+        // 6. Hard-linked protected file at named rollout path is rejected.
+        std::fs::remove_file(&named).unwrap();
+        std::fs::hard_link(data.join("ppm-rs.db"), &named).unwrap();
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "protected codex rollout should be rejected");
+    }
+
+    #[test]
+    fn codex_voice_discovery_enforces_budgets_and_cancellation_through_production_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let target_id = "88888888-8888-4888-8888-888888888888";
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // 1. Default production header probe budget (MAX_CODEX_HEADER_PROBES = 64):
+        //    70 misnamed rollouts with the matching one oldest -> stops at 64 probes and skips context via production entry.
+        let sessions_probes = tmp.path().join("codex-probes");
+        let oldest = sessions_probes
+            .join("2026/12/01")
+            .join("rollout-2026-12-01T00-00-00-00000000-0000-4000-8000-000000000000.jsonl");
+        write_codex_rollout(&oldest, target_id, &proj.to_string_lossy(), "Should not be reached", 0);
+        for i in 1..=70u32 {
+            let p = sessions_probes
+                .join("2026/12/01")
+                .join(format!("rollout-2026-12-01T10-00-{i:02}-00000000-0000-4000-8000-{i:012}.jsonl"));
+            write_codex_rollout(&p, &format!("00000000-0000-4000-8000-{i:012}"), &proj.to_string_lossy(), "noise", 0);
+        }
+        let prod_msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions_probes.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(prod_msgs.is_empty(), "production probe cap should skip context: {prod_msgs:?}");
+
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_probes.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty());
+        assert!(stats.exhausted);
+        assert_eq!(stats.header_probes, MAX_CODEX_HEADER_PROBES);
+
+        // 2. Flat-dir entry budget exhaustion (`read_entries_bounded` truncates before loading all entries).
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_probes.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_entries: 10,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert!(stats.entries_seen <= 10, "entries_seen={}", stats.entries_seen);
+        assert_eq!(stats.header_probes, 0);
+
+        // 3. Directory-count budget exhaustion across date subdirs.
+        let sessions_dirs = tmp.path().join("codex-dirs");
+        for day in 1..=8u32 {
+            let p = sessions_dirs
+                .join(format!("2026/12/{day:02}"))
+                .join(format!("rollout-2026-12-{day:02}T10-00-00-00000000-0000-4000-8000-{day:012}.jsonl"));
+            let id = if day == 1 { target_id.to_owned() } else { format!("00000000-0000-4000-8000-{day:012}") };
+            write_codex_rollout(&p, &id, &proj.to_string_lossy(), "dir test", 0);
+        }
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_dirs),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_dirs: 4,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert!(stats.dirs_visited <= 4, "dirs_visited={}", stats.dirs_visited);
+
+        // 4. Total discovery header-bytes budget exhaustion.
+        let sessions_bytes = tmp.path().join("codex-bytes");
+        let oldest_b = sessions_bytes
+            .join("2026/12/01")
+            .join("rollout-2026-12-01T00-00-00-00000000-0000-4000-8000-000000000000.jsonl");
+        write_codex_rollout(&oldest_b, target_id, &proj.to_string_lossy(), "Too far in bytes", 18 * 1024);
+        for i in 1..=5u32 {
+            let p = sessions_bytes
+                .join("2026/12/01")
+                .join(format!("rollout-2026-12-01T10-00-{i:02}-00000000-0000-4000-8000-{i:012}.jsonl"));
+            write_codex_rollout(&p, &format!("00000000-0000-4000-8000-{i:012}"), &proj.to_string_lossy(), "noise", 18 * 1024);
+        }
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_bytes),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds {
+                max_discovery_bytes: 32 * 1024,
+                ..TranscriptBounds::default()
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert!(stats.header_bytes_read <= 32 * 1024, "header_bytes_read={}", stats.header_bytes_read);
+
+        // 5. Pre-expired deadline, pre-set cancel, and mid-discovery cancel halt immediately.
+        let expired_msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions_probes.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            Instant::now() - Duration::from_secs(1),
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(expired_msgs.is_empty());
+
+        let mid_cancel = AtomicBool::new(false);
+        let (msgs, stats) = read_recent_messages_with_hooks(
+            &data,
+            None,
+            Some(sessions_probes),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &mid_cancel,
+            TranscriptBounds::default(),
+            &mut |_| {
+                mid_cancel.store(true, Ordering::Relaxed);
+            },
+            &mut |_| {},
+        );
+        assert!(msgs.is_empty() && stats.exhausted);
+        assert_eq!(stats.header_probes, 0, "mid-discovery cancel should prevent opening/probing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_voice_discovery_rejects_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, _, protected) = make_protected(tmp.path());
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let outside = tmp.path().join("outside");
+        let target_id = "99999999-9999-4999-8999-999999999999";
+        let outside_rollout = outside.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        write_codex_rollout(&outside_rollout, target_id, &proj.to_string_lossy(), "LEAKED_CODEX_SYMLINK", 0);
+
+        let sessions = tmp.path().join("codex-sessions");
+        let day_dir = sessions.join("2026/12/01");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Escaping file symlink
+        let linked_file = day_dir.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        symlink(&outside_rollout, &linked_file).unwrap();
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "escaping codex symlink leaked: {msgs:?}");
+
+        // Escaping directory symlink
+        std::fs::remove_dir_all(&day_dir).unwrap();
+        symlink(&outside, &day_dir).unwrap();
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions.clone()),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(msgs.is_empty(), "escaping codex dir symlink leaked: {msgs:?}");
+
+        // FIFO named as a Codex rollout
+        std::fs::remove_file(&day_dir).unwrap();
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let fifo_rollout = day_dir.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl"));
+        let st = std::process::Command::new("mkfifo").arg(&fifo_rollout).status().unwrap();
+        assert!(st.success(), "mkfifo failed");
+        let started = Instant::now();
+        let msgs = read_recent_messages_sync(
+            &data,
+            None,
+            Some(sessions),
+            &proj.to_string_lossy(),
+            target_id,
+            "codex",
+            &protected,
+            deadline,
+            &cancel,
+            TranscriptBounds::default(),
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "FIFO codex rollout blocked for {:?}", started.elapsed());
+        assert!(msgs.is_empty(), "FIFO codex rollout should be omitted");
+    }
 }

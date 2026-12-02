@@ -129,10 +129,7 @@ pub(super) async fn list(
     Path(name): Path<String>,
     Query(q): Query<Params>,
 ) -> Reply {
-    let path = repo(s.clone(), name, &q)
-        .await?
-        .to_string_lossy()
-        .into_owned();
+    let path = repo_key(&repo(s.clone(), name, &q).await?);
     api::db(s, move |db| {
         db.execute(
             "DELETE FROM git_discards WHERE repo=? AND at<?",
@@ -179,10 +176,12 @@ pub(super) async fn discard(
     OriginalUri(uri): OriginalUri,
     crate::body::Body(b, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Result<Response, Failure> {
-    let path = repo(s.clone(), name.clone(), &q)
+    let native = repo(s.clone(), name.clone(), &q)
         .await?
         .canonicalize()
         .map_err(failure)?;
+    let _ = subprocess_cwd(&native)?;
+    let display = repo_display(&native);
     let _lock = s.discards.lock().await;
     let by_hunk = uri.path().ends_with("/discard-hunks");
     let files = if by_hunk {
@@ -202,7 +201,7 @@ pub(super) async fn discard(
     let result=async{
         let mut entries=vec![];let mut skipped=vec![];let mut total=0usize;
         for file in &files{
-            let (before,data)=snapshot(&path,file)?;
+            let (before,data)=snapshot(&native,file)?;
             if before.is_null() || data.as_ref().is_some_and(|v|v.len()+total>100*1024*1024){skipped.push(*file);continue}
             total+=data.as_ref().map_or(0,Vec::len);
             entries.push(json!({"path":file,"before":before,"bytes":data.map(|d|STANDARD.encode(d))}));
@@ -211,23 +210,23 @@ pub(super) async fn discard(
         let sum=json!({"id":id,"kind":if by_hunk{"hunks"}else{"files"},"createdAt":now(),"paths":entries.iter().map(|r|&r["path"]).collect::<Vec<_>>()});
         let mut entry=json!({"summary":sum,"files":entries});
         if !skipped.is_empty(){entry["summary"]["skipped"]=json!(skipped)}
-        let patch=if by_hunk{let (bytes,lines)=hunks::discard_patch(&path,files[0],&b).await?;entry["hunks"]=lines;Some(bytes)}else{None};
-        save(s.clone(),&path,&entry).await?;
-        let outcome=if let Some(bytes)=patch{hunks::apply_bytes(&path,&bytes,false,true).await}else{discard_files(&path,&files).await};
+        let patch=if by_hunk{let (bytes,lines)=hunks::discard_patch(&native,files[0],&b).await?;entry["hunks"]=lines;Some(bytes)}else{None};
+        save(s.clone(),&display,&entry).await?;
+        let outcome=if let Some(bytes)=patch{hunks::apply_bytes(&native,&bytes,false,true).await}else{discard_files(&native,&files).await};
         let mut changed=false;
         for f in entry["files"].as_array_mut().unwrap(){
-            let (after,_)=snapshot(&path,f["path"].as_str().unwrap())?;changed|=after!=f["before"];f["after"]=after;
+            let (after,_)=snapshot(&native,f["path"].as_str().unwrap())?;changed|=after!=f["before"];f["after"]=after;
         }
         if let Err(e)=outcome{
-            if changed{save(s.clone(),&path,&entry).await?}else{forget(s.clone(),&path,&id).await?}
+            if changed{save(s.clone(),&display,&entry).await?}else{forget(s.clone(),&display,&id).await?}
             return Ok((e.0,Json(json!({"ok":false,"error":e.1,"undo":if changed{summary(&entry)}else{Value::Null}}))).into_response())
         }
-        save(s.clone(),&path,&entry).await?;
+        save(s.clone(),&display,&entry).await?;
         Ok(api::ok(json!({"discarded":if by_hunk{json!(files[0])}else{json!(files)},"undo":summary(&entry)})).into_response())
     }.await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":display}).to_string());
     result
 }
 pub(super) async fn undo(
@@ -236,10 +235,12 @@ pub(super) async fn undo(
     Query(q): Query<Params>,
     crate::body::Body(b, _): crate::body::Body<Value, crate::body::AsEmpty>,
 ) -> Reply {
-    let path = repo(s.clone(), name.clone(), &q)
+    let native = repo(s.clone(), name.clone(), &q)
         .await?
         .canonicalize()
         .map_err(failure)?;
+    let _ = subprocess_cwd(&native)?;
+    let display = repo_display(&native);
     let _lock = s.discards.lock().await;
     let id = b["id"]
         .as_str()
@@ -248,7 +249,7 @@ pub(super) async fn undo(
     if uuid::Uuid::parse_str(id).is_err() {
         return Err(conflict("Unknown discard."));
     }
-    let key = path.to_string_lossy().into_owned();
+    let key = display.to_string_lossy().into_owned();
     let key_id = id.to_owned();
     let entry = api::db(s.clone(), move |db| {
         Ok(db
@@ -265,16 +266,16 @@ pub(super) async fn undo(
     let result=async{
         let mut restore=vec![];
         for f in entry["files"].as_array().unwrap(){
-            let file=f["path"].as_str().unwrap();let (current,_)=snapshot(&path,file)?;
+            let file=f["path"].as_str().unwrap();let (current,_)=snapshot(&native,file)?;
             if current==f["before"] && (!entry["summary"]["kind"].eq("hunks")){continue}
             let safe=if let Some(after)=f.get("after"){!current.is_null() && *after==current}else{
-                current["kind"]=="missing" || git(&path,&["--literal-pathspecs","status","--porcelain","--untracked-files=all","--ignored","--",file]).await?.lines().all(|l|l.as_bytes().get(1)==Some(&b' '))
+                current["kind"]=="missing" || git(&native,&["--literal-pathspecs","status","--porcelain","--untracked-files=all","--ignored","--",file]).await?.lines().all(|l|l.as_bytes().get(1)==Some(&b' '))
             };
             if !safe{return Err(conflict(if entry["summary"]["kind"]=="hunks"{format!("{file} was edited after this change was discarded, so it cannot be put back.")}else{format!("{file} changed after it was discarded, so Undo would overwrite that. Nothing was restored.")}))}
             restore.push((file,f));
         }
         for (file,f) in restore{
-            let slot=target(&path,file)?.ok_or_else(||conflict(format!("Parent of {file} is missing.")))?;
+            let slot=target(&native,file)?.ok_or_else(||conflict(format!("Parent of {file} is missing.")))?;
             match f["before"]["kind"].as_str(){
                 Some("missing")=>{if let Err(e)=crate::platform::unlinkat_file(&slot.parent,&slot.name){if e.kind()!=std::io::ErrorKind::NotFound{return Err(failure(e))}}}
                 Some("file")=>{
@@ -288,11 +289,11 @@ pub(super) async fn undo(
                 _=>return Err(failure("Invalid discard record"))
             }
         }
-        forget(s.clone(),&path,id).await?;
+        forget(s.clone(),&display,id).await?;
         Ok(api::ok(json!({"paths":entry["summary"]["paths"]})))
     }.await;
     let _ = s
         .events
-        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+        .send(json!({"type":"git:changed","projectName":name,"repo":display}).to_string());
     result
 }

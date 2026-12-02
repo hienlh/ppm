@@ -36,11 +36,12 @@ pub fn list(root: &Path) -> Value {
 }
 
 pub(crate) fn list_with_limit(root:&Path,mut remaining:usize)->Value {
+    let display_root = crate::platform::strip_windows_verbatim_path(root);
     let mut repos = Vec::new();
     let is_repo = root.join(".git").exists();
 
     if is_repo {
-        repos.push(json!({"path":root,"name":root.file_name().unwrap_or(root.as_os_str()).to_string_lossy(),"relative":"."}));
+        repos.push(json!({"path":&display_root,"name":display_root.file_name().unwrap_or(display_root.as_os_str()).to_string_lossy(),"relative":"."}));
     } else {
         walk(root, root, 1, &mut remaining, &mut repos);
         repos.sort_by_key(|v| {
@@ -48,7 +49,7 @@ pub(crate) fn list_with_limit(root:&Path,mut remaining:usize)->Value {
             (rel.matches('/').count(), rel.to_lowercase())
         });
     }
-    let mut result = json!({"root":root,"rootIsRepo":is_repo,"repos":repos});
+    let mut result = json!({"root":display_root,"rootIsRepo":is_repo,"repos":repos});
     if remaining == 0 {
         result["truncated"] = json!(true);
     }
@@ -74,9 +75,29 @@ fn walk(root: &Path, dir: &Path, depth: u8, remaining: &mut usize, repos: &mut V
         }
         let path = entry.path();
         if path.join(".git").exists() {
-            repos.push(json!({"path":path,"name":name,"relative":path.strip_prefix(root).unwrap_or(&path)}));
+            let display_path = crate::platform::strip_windows_verbatim_path(&path);
+            let rel = path.strip_prefix(root).unwrap_or(&display_path);
+            repos.push(json!({"path":display_path,"name":name,"relative":rel}));
         } else {
             walk(root, &path, depth + 1, remaining, repos);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn list_strips_windows_verbatim_prefix_from_root() {
+        let out = list(Path::new(r"\\?\C:\Users\ppm\proj"));
+        assert_eq!(out["root"], r"C:\Users\ppm\proj");
+        let unicode = list(Path::new(r"\\?\C:\Đồ án\proj"));
+        assert_eq!(unicode["root"], r"C:\Đồ án\proj");
+        let unc = list(Path::new(r"\\?\UNC\srv\share\proj"));
+        assert_eq!(unc["root"], r"\\srv\share\proj");
+        let vol = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\";
+        assert_eq!(list(Path::new(vol))["root"], vol);
     }
 }

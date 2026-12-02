@@ -399,6 +399,33 @@ impl Client {
         self.call("setMyCommands", json!({"commands":list}), self.options.request_timeout_s).await
     }
 
+    pub async fn pin_chat_message(&self, chat_id: &str, message_id: i64) -> Reply {
+        self.call(
+            "pinChatMessage",
+            json!({"chat_id":chat_id,"message_id":message_id,"disable_notification":true}),
+            self.options.request_timeout_s,
+        )
+        .await
+    }
+
+    /// Take one message off the chat's pinned list; one already unpinned or gone counts as done.
+    pub async fn unpin_chat_message(&self, chat_id: &str, message_id: i64) -> Reply {
+        match self
+            .call("unpinChatMessage", json!({"chat_id":chat_id,"message_id":message_id}), self.options.request_timeout_s)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(f) if {
+                let d = f.description.to_ascii_lowercase();
+                d.contains("message to unpin not found") || d.contains("message not found") || d.contains("chat not found")
+            } =>
+            {
+                Ok(json!(true))
+            }
+            Err(f) => Err(f),
+        }
+    }
+
     pub async fn send_document(
         &self,
         chat_id: &str,

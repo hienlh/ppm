@@ -149,7 +149,9 @@ fn load(home: &Path, project: &str, copies: &mut Copies<'_>) -> Result<()> {
     Ok(())
 }
 pub(super) fn project(copies: &mut Copies<'_>, project: &str) -> Result<()> {
-    let canonical = fs::canonicalize(project).unwrap_or_else(|_| PathBuf::from(project));
+    let canonical = fs::canonicalize(project)
+        .map(|p| crate::platform::strip_windows_verbatim_path(&p))
+        .unwrap_or_else(|_| PathBuf::from(project));
     let mut errors = Vec::new();
     for home in codex_homes()? {
         if let Err(e) = load(

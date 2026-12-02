@@ -677,7 +677,7 @@ async fn run_approval_shown_inner(
         })
         .to_string(),
     );
-    if crate::assistant::telegram::bridge::suppresses_notification(&session_id) {
+    if crate::assistant::telegram::bridge::suppresses_notification(&session_id, "approval") {
         return Outcome::Off;
     }
     let (kind, payload) = approval_payload(
@@ -716,7 +716,7 @@ async fn run_approval_shown_inner(
 /// Whether the chat's own "Chat completed" is held back now. It reads the wake queue and the chats, so a caller holding a
 /// chat's `state` samples it before taking that lock (`chat::socket`'s lock order) and passes it to `on_chat_done_sampled`.
 pub(crate) fn done_suppressed(session_id: &str) -> bool {
-    crate::assistant::telegram::bridge::suppresses_notification(session_id)
+    crate::assistant::telegram::bridge::suppresses_notification(session_id, "done")
         || crate::assistant::startup::suppresses_done_notification(session_id)
 }
 
