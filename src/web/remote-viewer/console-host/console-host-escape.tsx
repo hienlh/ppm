@@ -1,5 +1,5 @@
 /**
- * What a capped session (PPM's relay, or the machine's own Cloudflare name with ordinary rights)
+ * What a capped session (the machine's own Cloudflare name with ordinary rights)
  * shows when the service refuses something only the machine's full rights can do: why, and a way
  * there that actually works. Every action is a real link; nothing here is offered that does not
  * exist yet.

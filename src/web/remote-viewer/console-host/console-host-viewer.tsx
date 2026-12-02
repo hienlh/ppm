@@ -103,7 +103,7 @@ export function ConsoleHostViewer({
   };
 
   const caps = ch.session?.caps;
-  const capped = isCappedSession(ch.session, path);
+  const capped = isCappedSession(ch.session);
   const host: RemoteViewerHost = {
     display: ch.display,
     codecs: [],

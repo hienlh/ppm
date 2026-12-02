@@ -43,9 +43,6 @@ export interface MockConsoleHostOptions {
   tunnelOrigin?: string;
   /** An administrator gave the tunnel door full rights; by default it acts as the signed-in user. */
   tunnelFull?: boolean;
-  /** Report `capped: false` in `session` whatever the rights, as the service did before it sent
-   *  the real value; the rights themselves stay capped. */
-  reportUncapped?: boolean;
   /** The relay code a direct session gets for `enroll-code-request` (default: the relay's own). */
   relayCodeForRequest?: string;
   /** The machine has sound to send (`caps.audio`); false answers `audio{on}` with `blocked{unsupported}`. */
@@ -262,9 +259,7 @@ class Connection {
   /** The relay (unless it confirms each action) and the tunnel door by default act with the
    *  signed-in user's rights: sensitive surfaces, Ctrl+Alt+Del and privacy mode are refused. */
   private get capped(): boolean {
-    if (this.path === "relay") return this.host.opts.relayConfirm !== true;
-    if (this.path === "tunnel") return this.host.opts.tunnelFull !== true;
-    return false;
+    return this.path === "tunnel" && this.host.opts.tunnelFull !== true;
   }
 
   /** The RP the service names itself on this door; null on the relay. */
@@ -288,7 +283,7 @@ class Connection {
     this.sessionId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
     const displays = this.host.opts.displays ?? [{ id: "\\\\.\\DISPLAY1", label: "Mock Monitor", primary: true, x: 0, y: 0, width: this.host.opts.width, height: this.host.opts.height }];
     await this.sendControl({
-      t: "session", sessionId: this.sessionId, path: this.path, capped: this.host.opts.reportUncapped ? false : this.capped,
+      t: "session", sessionId: this.sessionId, path: this.path, capped: this.capped,
       control: false, displays, display: 0, caps, quality: { tier: "balanced", fps: this.host.opts.fps ?? 15 },
       expiresAt: Date.now() + 8 * 3600_000, coreVersion: "0.0.0-mock", uiVersion: null,
     });

@@ -23,13 +23,12 @@ export const SURFACE_LABEL: Record<SurfaceKind, string> = {
 };
 
 /**
- * Whether this session acts with the signed-in user's rights only. The relay always does; the
- * tunnel door does unless an administrator gave it full rights. A service that reports
- * `capped: false` for every session still caps the relay inside, so the relay counts as capped
- * whatever the flag says.
+ * Whether this session acts with the signed-in user's rights only: the service says so in
+ * `session.capped` (the tunnel door unless an administrator gave it full rights). The relay has
+ * the machine's full rights, so the door alone decides nothing.
  */
-export function isCappedSession(session: { capped: boolean } | null | undefined, path: Path): boolean {
-  return session?.capped === true || path === "relay";
+export function isCappedSession(session: { capped: boolean } | null | undefined): boolean {
+  return session?.capped === true;
 }
 
 /**
@@ -50,7 +49,7 @@ export function cappedControlHint(capped: boolean, surface: SurfaceKind): string
 
 export function blockedText(b: ConsoleBlocked, path: Path = "direct"): string {
   switch (b.reason) {
-    // A capped session (PPM's relay, or the machine's own Cloudflare name with ordinary rights)
+    // A capped session (the machine's own Cloudflare name with ordinary rights)
     // can watch the sign-in, lock, UAC, secure and administrator surfaces but not use them, and
     // cannot turn on privacy mode on the desktop either.
     case "needs-direct": {
@@ -181,7 +180,7 @@ export function ConsoleHostSessionBar({
       )}
       {obscured && (
         <div className="pointer-events-auto max-w-md rounded-lg bg-amber-500/95 px-3 py-2 text-xs text-black" data-testid="console-host-obscured">
-          Something is covering Remote Desktop, so clicks are not sent.
+          Something on the page is over Remote Desktop, so clicks are not sent. Close or move the window, menu or badge that is over it, or drag Remote Desktop clear of it.
         </div>
       )}
       {showBlocked && (

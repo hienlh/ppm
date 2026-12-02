@@ -90,8 +90,8 @@ describe("service transport against the mock console host", () => {
       await t.enroll("7k3m 9qxr 2abp", "Test phone");
       expect(t.currentState).toBe("session");
       expect(s.session()!.path).toBe(path);
-      // Only an address of the machine's own with full rights is uncapped by default.
-      expect(s.session()!.capped).toBe(path !== "direct");
+      // The relay has the machine's full rights; only the tunnel door is capped by default.
+      expect(s.session()!.capped).toBe(path === "tunnel");
       expect(s.host.events.some((e) => e.kind === "enrolled")).toBe(true);
       await until(() => s.videos() > 2);
       t.close();
@@ -160,7 +160,7 @@ describe("service transport against the mock console host", () => {
     expect(ok.surface).toBe("elevated");
   });
 
-  test("without confirmation, the relay can watch a sensitive surface but not use it", async () => {
+  test("the relay uses sensitive surfaces with the machine's full rights, no confirmation", async () => {
     const s = await setup("relay");
     const t = s.make();
     await t.connect();
@@ -172,8 +172,22 @@ describe("service transport against the mock console host", () => {
     await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "uac"));
     await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
     await t.send({ t: "sas" });
-    await until(() => s.messages.filter((m) => m.t === "blocked" && m.reason === "needs-direct").length >= 2);
-    expect(s.host.events.some((e) => e.kind === "input" || e.kind === "sas")).toBe(false);
+    await until(() => s.host.events.some((e) => e.kind === "input") && s.host.events.some((e) => e.kind === "sas"));
+    expect(s.messages.some((m) => m.t === "blocked")).toBe(false);
+  });
+
+  test("the tunnel door with user rights watches a sensitive surface but cannot use it", async () => {
+    const s = await setup("tunnel");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await t.send({ t: "control", enabled: true });
+    s.host.setSurface("uac");
+    await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "uac"));
+    await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
+    await until(() => s.messages.some((m) => m.t === "blocked" && m.reason === "needs-direct"));
+    expect(s.host.events.some((e) => e.kind === "input")).toBe(false);
     const before = s.videos();
     await until(() => s.videos() > before + 2);
   });
@@ -218,10 +232,9 @@ describe("service transport against the mock console host", () => {
     await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
     await until(() => s.host.events.some((e) => e.kind === "input"));
     expect(s.messages.some((m) => m.t === "blocked")).toBe(false);
-    // Ctrl+Alt+Del takes the machine's full rights, which the relay does not have.
     await t.send({ t: "sas" });
-    await until(() => s.messages.some((m) => m.t === "blocked" && m.reason === "needs-direct"));
-    expect(s.host.events.some((e) => e.kind === "sas")).toBe(false);
+    await until(() => s.host.events.some((e) => e.kind === "sas"));
+    expect(s.messages.some((m) => m.t === "blocked")).toBe(false);
   });
 
   test("a dropped connection resumes with its ticket, without a scan", async () => {

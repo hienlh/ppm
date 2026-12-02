@@ -2,20 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { cappedControlHint, isCappedSession } from "../../../../src/web/remote-viewer/console-host/console-host-session-bar";
 
 describe("which sessions act with the signed-in user's rights only", () => {
-  test("a service that reports capped:false for everything: the relay still counts as capped", () => {
-    expect(isCappedSession({ capped: false }, "relay")).toBe(true);
-    expect(isCappedSession({ capped: false }, "tunnel")).toBe(false);
-    expect(isCappedSession({ capped: false }, "direct")).toBe(false);
+  test("only what the service says: capped:true", () => {
+    expect(isCappedSession({ capped: true })).toBe(true);
+    expect(isCappedSession({ capped: false })).toBe(false);
   });
 
-  test("a service that reports the real value: capped:true is believed on any door", () => {
-    expect(isCappedSession({ capped: true }, "relay")).toBe(true);
-    expect(isCappedSession({ capped: true }, "tunnel")).toBe(true);
-  });
-
-  test("before the session opens, only the relay is assumed capped", () => {
-    expect(isCappedSession(null, "relay")).toBe(true);
-    expect(isCappedSession(null, "direct")).toBe(false);
+  test("no session yet is not capped, whichever door", () => {
+    expect(isCappedSession(null)).toBe(false);
+    expect(isCappedSession(undefined)).toBe(false);
   });
 });
 
