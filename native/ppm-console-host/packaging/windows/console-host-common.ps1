@@ -345,6 +345,6 @@ function Show-Commands {
   Write-Host  '  Start (elevated):          Start-Service PPMConsoleHost'
   Write-Host ('  New code (elevated):       & "' + $ExePath + '" enroll-code direct|relay')
   Write-Host ('  Reopen a locked path:      & "' + $ExePath + '" reopen direct|relay')
-  Write-Host ('  Update (elevated):         powershell -ExecutionPolicy Bypass -File "' + (Join-Path $here 'update.ps1') + '" -Source <folder> -Sha256 <hash>')
+  Write-Host ('  Update (elevated):         powershell -ExecutionPolicy Bypass -File "' + (Join-Path $here 'update.ps1') + '" -Source <folder> -Sha256 <hash> [-Ui <folder>\ui]')
   Write-Host ('  Uninstall (elevated):      powershell -ExecutionPolicy Bypass -File "' + (Join-Path $here 'uninstall.ps1') + '"')
 }

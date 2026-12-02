@@ -59,18 +59,27 @@ dates and the page it was enrolled on; look at it now and then and remove any yo
 
 ```powershell
 .\update.ps1 -Source <folder with the new exe> -Sha256 <hash from the card>
+.\update.ps1 -Source <folder> -Sha256 <hash> -Ui <folder>\ui   # new build and new viewer page together
+.\update.ps1 -Ui <folder>\ui  # new viewer page only, on the installed build
 .\update.ps1 -Codec jpeg      # no new build: switch the installed one to JPEG and restart it
 .\update.ps1 -Relay off       # no new build: turn the path through PPM off (on again: -Relay on)
 ```
 
 `-Relay off` keeps the passkeys; the relay then refuses every viewer until `-Relay on`. Not combined
-with `-Sha256`: run it on its own, before or after an update.
+with `-Sha256` or `-Ui`: run it on its own, before or after an update.
 
-Refuses if the hash differs or a test install has expired. Holds off restart-after-failure during the
-swap, keeps the running build as `.prev`, starts the new one, and waits up to 120 s for it to run,
+Refuses if the hash differs, the viewer package does not match its own manifest, or a test install has
+expired. Holds off restart-after-failure during the swap, keeps the running build as `.prev` (and with
+`-Ui` the installed page as `ui.prev`), starts the new one, and waits up to 120 s for it to run,
 answer on its control pipe and (if it answered before the update) on port 8444, and stay that way for
-10 s. If anything after the swap fails, it puts `.prev` back, starts it, keeps the failed build as
-`.failed`, and exits 1. A service that was stopped before the update is stopped again after it.
+10 s; with `-Ui` it must also report the new page's version, because the service checks `ui\` only
+when it starts and serves no page if it fails. If anything after the swap fails, it puts back both
+`.prev` and `ui.prev`, starts it, keeps the failed ones as `.failed` and `ui.failed`, and exits 1. A
+service that was stopped before the update is stopped again after it.
+
+The service keeps no hash of the page in `config.json`; `install-record.json` records the installed
+page's version and manifest hash. A signed page staged through the control pipe (`ui-staged\current`)
+is served instead of `ui\`, so `-Ui` refuses while one is there.
 
 ## Remove
 
