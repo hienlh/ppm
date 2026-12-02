@@ -1,19 +1,26 @@
 // Paired contract for the Assistant's schedule tools (schedules_list, schedule_get, schedule_save, schedule_delete,
-// schedule_run_now) against the pinned TypeScript. Regression assertions, each also compared step by step with the reference:
+// schedule_run_now, schedule_propose_script) and project-chat session_schedule_* tools against the pinned TypeScript.
+// Regression assertions, each also compared step by step with the reference:
 //  - path confinement / private data: a schedule is changed only when its folder IS a registered project (never a folder
 //    inside one, never the Assistant's own project); reads name the project or null and never ask;
-//  - matching approvals: the card shows the whole prompt, the cron with its next runs and zone, the mode (with a warning in
-//    bypass) and exactly the values that will be stored; only an Allow changes anything; a Deny or a stopped turn leaves
-//    every schedule as it was; a schedule edited while the card waited stops the call (`stale`);
-//  - chat schedules and script schedules are not changed or run from here;
+//  - matching approvals: the card shows the whole prompt or stored script, the cron with its next runs and zone, the mode
+//    (with a warning in bypass / unattended script) and exactly the values that will be stored; only an Allow changes
+//    anything; a Deny or a stopped turn leaves every schedule as it was; a schedule or template file edited while the card
+//    waited stops the call (`stale`);
+//  - clean-turn pause runs without a card; untrusted-turn pause asks;
+//  - script schedules show the stored script with `reviewInPpm` (never allowed via `chat_answer_approval`);
+//  - project-chat `session_schedule_*` tools stay confined to their own chat/project and are hidden from Assistant chats;
 //  - Full mode: a user-started turn needs no card, the eleventh action of a turn asks again.
 import assert from "node:assert/strict";
-import {mkdirSync} from "node:fs";
-import {assertNoCard,runPaired} from "./p8-assistant-tools-lib.mjs";
+import {mkdirSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
+import {assertNoCard,runPaired,toolText} from "./p8-assistant-tools-lib.mjs";
 
 const H=process.env.HOME;
 const P=H+"/proj-sched";
 const CRON="0 7 * * 1-5";
+const SCRIPT_CRON="0 0 8 * * *";
+const SAMPLE_SCRIPT="export default async function main(ctx) {\n  ctx.log('tick', ctx.inputs.env);\n}\n";
+const sessionCall=(name,input={})=>`TOOL: ${JSON.stringify({name:`mcp__ppm-sessions__${name}`,input})}`;
 
 await runPaired("Assistant schedule tools",async kit=>{
   const {call,rec,mode,turn,tool,refusals}=kit;
@@ -122,15 +129,16 @@ await runPaired("Assistant schedule tools",async kit=>{
   assert.deepEqual(rename.cards[0].input,{id:id("Morning"),project:"alpha",name:"Early"});
   rec("edit: rename",rename);
   rec("edit: after rename",await schedules());
-  // Deliberate difference: the reference pauses without a card in a turn that has read nothing untrusted (`isCleanTurn`); this
-  // build has no such tracking, so a pause always asks. Both end paused.
   const pause=await save({id:id("Morning"),enabled:false});
-  if(kit.label==="rust"){
-    assert.equal(pause.cards.length,1);
-    assert.equal(pause.cards[0].summary.headline,'Pause the schedule "Early" in "alpha"');
-  }else assertNoCard(pause,"pause in a clean turn");
+  assertNoCard(pause,"pause in a clean turn");
+  rec("edit: pause in clean turn",pause);
   rec("edit: after a pause",await schedules());
   rec("edit: turn on",await save({id:id("Morning"),enabled:true}));
+  // Reading an outside-text tool taints the turn, so a subsequent pause must ask on a card.
+  const untrustedPause=await turn("seq "+JSON.stringify([["schedules_list",{}],["schedule_save",{id:id("Morning"),enabled:false}]]),()=>false);
+  assert.equal(untrustedPause.cards.length,1,"pause after untrusted read must ask");
+  assert.equal(untrustedPause.cards[0].summary.headline,'Pause the schedule "Early" in "alpha"');
+  rec("edit: pause after untrusted read asks",untrustedPause);
   rec("edit: cron",await save({id:id("Morning"),cron:"30 6 * * *"}));
   rec("edit: prompt",await save({id:id("Morning"),prompt:"A different prompt."}));
   rec("edit: mode and limits",await save({id:id("Morning"),permissionMode:"acceptEdits",maxTurns:3,timeoutMinutes:10}));
@@ -154,19 +162,24 @@ await runPaired("Assistant schedule tools",async kit=>{
     ["a folder inside a project",{id:id("Inside"),name:"x"}],
     ["a chat schedule",{id:id("Chat"),name:"x"}],
   ],schedules);
-  // Deliberate difference: the reference puts the stored script on a card only PPM itself may allow (`reviewInPpm`); this build
-  // has no such card, so it refuses to change a script beyond pausing or renaming it, and to run one, before anyone is asked.
-  if(kit.label==="rust"){
-    const out=await turn("seq "+JSON.stringify([
-      ["schedule_save",{id:id("Script"),cron:"0 9 * * *"}],["schedule_save",{id:id("Script"),enabled:true}],
-      ["schedule_save",{id:id("Script"),project:"beta"}],["schedule_run_now",{id:id("Script")}],
-    ]));
-    assertNoCard(out,"a script schedule");
-    assert.equal(out.results.length,4);
-    for(const r of out.results)assert.ok(r.startsWith("This build cannot show a script schedule's stored script"),r);
-    assert.equal((await schedules()).find(s=>s.id===id("Script")).enabled,0,"nothing was changed");
-  }
-  rec("edit: pausing or renaming a script is allowed",await save({id:id("Script"),name:"Script renamed"}));
+  // Editing a script beyond renaming or pausing shows the stored script with `reviewInPpm`.
+  const scriptEnableCard=await save({id:id("Script"),enabled:true},()=>false);
+  assert.equal(scriptEnableCard.cards.length,1);
+  assert.equal(scriptEnableCard.cards[0].summary.body.format,"code");
+  assert.ok(scriptEnableCard.cards[0].summary.reviewInPpm);
+  rec("edit: script turn on shows stored script",scriptEnableCard);
+  const scriptRetimeCard=await save({id:id("Script"),cron:"0 9 * * *"},()=>false);
+  assert.equal(scriptRetimeCard.cards[0].summary.body.format,"code");
+  assert.ok(scriptRetimeCard.cards[0].summary.reviewInPpm);
+  rec("edit: script retime shows stored script",scriptRetimeCard);
+  const scriptMoveCard=await save({id:id("Script"),project:"beta"},()=>false);
+  assert.equal(scriptMoveCard.cards[0].summary.body.format,"code");
+  assert.ok(scriptMoveCard.cards[0].summary.reviewInPpm);
+  rec("edit: script move shows stored script",scriptMoveCard);
+  const scriptRename=await save({id:id("Script"),name:"Script renamed"});
+  assert.equal(scriptRename.cards.length,1);
+  assert.equal(scriptRename.cards[0].summary.reviewInPpm,undefined,"renaming a script does not add reviewInPpm");
+  rec("edit: pausing or renaming a script is allowed",scriptRename);
   rec("edit: after the script rename",await schedules());
 
   // schedule_delete.
@@ -196,7 +209,207 @@ await runPaired("Assistant schedule tools",async kit=>{
   await refusals("run now: refused","schedule_run_now",[
     ["no id",{}],["an id nobody has",{id:9999}],["a folder that is no project",{id:id("Stray")}],
   ],schedules);
+  const scriptRunCard=await runNow({id:id("Script")},()=>false);
+  assert.equal(scriptRunCard.cards.length,1);
+  assert.equal(scriptRunCard.cards[0].summary.body.format,"code");
+  assert.ok(scriptRunCard.cards[0].summary.reviewInPpm);
+  rec("run now: script shows stored script",scriptRunCard);
   rec("run now: after everything",await schedules());
+
+  // schedule_propose_script (Assistant MCP): inline fields, .ppm-schedule.json template, confinement, stale detection.
+  const propose=(input,onCard)=>turn(tool("schedule_propose_script",input),onCard);
+  const alphaTpl=P+"/alpha/watch.ppm-schedule.json";
+  const betaTpl=P+"/beta/beta-watch.ppm-schedule.json";
+  const strayTpl=P+"/stray/outside.ppm-schedule.json";
+  const badExtFile=P+"/alpha/not-a-template.json";
+  const promptTpl=P+"/alpha/prompt-only.ppm-schedule.json";
+  const escapeLink=P+"/alpha/escape.ppm-schedule.json";
+  const initialTpl=JSON.stringify({
+    ppmScheduleTemplate:1,
+    kind:"script",
+    name:"Template Watch",
+    description:"Watches alpha",
+    mode:"tick",
+    cron:SCRIPT_CRON,
+    script:SAMPLE_SCRIPT,
+    inputs:[{key:"env",label:"Env",type:"text",default:"dev"},{key:"limit",label:"Limit",type:"number",default:5}],
+    values:{env:"staging",limit:10},
+    timeoutMs:180000,
+    permissionMode:"default",
+  },null,2);
+  writeFileSync(alphaTpl,initialTpl);
+  writeFileSync(betaTpl,JSON.stringify({ppmScheduleTemplate:1,kind:"script",mode:"tick",name:"Beta Watch",cron:SCRIPT_CRON,script:SAMPLE_SCRIPT}));
+  writeFileSync(strayTpl,JSON.stringify({ppmScheduleTemplate:1,kind:"script",mode:"tick",name:"Stray Watch",cron:SCRIPT_CRON,script:SAMPLE_SCRIPT}));
+  writeFileSync(badExtFile,JSON.stringify({ppmScheduleTemplate:1,kind:"script",mode:"tick",name:"Wrong Ext",cron:SCRIPT_CRON,script:SAMPLE_SCRIPT}));
+  writeFileSync(promptTpl,JSON.stringify({ppmScheduleTemplate:1,kind:"prompt",mode:"tick",name:"Prompt Only",cron:CRON,prompt:"hi"}));
+  rmSync(escapeLink,{force:true});
+  symlinkSync(strayTpl,escapeLink);
+
+  await refusals("propose_script: refused","schedule_propose_script",[
+    ["missing project",{name:"NoProj",cron:SCRIPT_CRON,script:SAMPLE_SCRIPT}],
+    ["unknown project",{project:"nope",name:"X",cron:SCRIPT_CRON,script:SAMPLE_SCRIPT}],
+    ["secret value given",{project:"alpha",name:"Sec",cron:SCRIPT_CRON,script:SAMPLE_SCRIPT,inputs:[{key:"tok",label:"Tok",type:"secret"}],inputValues:{tok:"secret123"}}],
+    ["required secret input",{project:"alpha",name:"ReqSec",cron:SCRIPT_CRON,script:SAMPLE_SCRIPT,inputs:[{key:"tok",label:"Tok",type:"secret",required:true}]}],
+    ["file and inline fields",{project:"alpha",file:alphaTpl,name:"Both"}],
+    ["file outside registered projects",{project:"alpha",file:strayTpl}],
+    ["symlink escaping registered projects",{project:"alpha",file:escapeLink}],
+    ["wrong file suffix",{project:"alpha",file:badExtFile}],
+    ["prompt template refused",{project:"alpha",file:promptTpl}],
+    ["invalid timezone",{project:"alpha",name:"BadTz",cron:SCRIPT_CRON,timezone:"Mars/Olympus",script:SAMPLE_SCRIPT}],
+    ["too frequent cron",{project:"alpha",name:"Fast",cron:"* * * * * *",script:SAMPLE_SCRIPT}],
+  ],schedules);
+
+  const inlineArgs={
+    project:"alpha",
+    name:"Inline Watch",
+    description:"Checks alpha daily",
+    cron:SCRIPT_CRON,
+    timezone:"UTC",
+    script:SAMPLE_SCRIPT,
+    inputs:[{key:"env",label:"Env",type:"text",default:"dev"}],
+    inputValues:{env:"prod"},
+    timeoutMinutes:4,
+    permissionMode:"default",
+  };
+  const propDeny=await propose(inlineArgs,()=>false);
+  assert.equal(propDeny.cards.length,1);
+  assert.equal(propDeny.cards[0].summary.body.format,"code");
+  assert.ok(propDeny.cards[0].summary.reviewInPpm);
+  rec("propose_script: inline deny",propDeny);
+  rec("propose_script: inline stop",{...(await propose(inlineArgs,()=>"cancel")),done:undefined});
+  const propAllow=await propose(inlineArgs,()=>true);
+  assert.equal(propAllow.cards.length,1);
+  rec("propose_script: inline allow",propAllow);
+  const tplAllow=await propose({project:"alpha",file:alphaTpl,timezone:"UTC",inputValues:{env:"override"}},()=>true);
+  assert.equal(tplAllow.cards.length,1);
+  assert.equal(tplAllow.cards[0].input.file,alphaTpl);
+  rec("propose_script: file allow with inputValues override",tplAllow);
+  const tplStale=await propose({project:"alpha",file:alphaTpl,timezone:"UTC"},async()=>{
+    writeFileSync(alphaTpl,initialTpl.replace("Watches alpha","Tampered while waiting"));
+    return true;
+  });
+  rec("propose_script: stale when file changes while waiting",tplStale);
+  writeFileSync(alphaTpl,initialTpl);
+  // Also verify script edit stale when inputValues change while card waits.
+  const inlineId=(await schedules()).find(s=>s.name==="Inline Watch")?.id;
+  assert.ok(inlineId);
+  const scriptStaleInputs=await save({id:inlineId,name:"Still Inline",cron:"0 0 9 * * *"},async()=>{
+    await call("PATCH","/api/schedules/"+inlineId,{inputValues:{env:"mutated"}});
+    return true;
+  });
+  rec("edit: script stale when inputValues change while waiting",scriptStaleInputs);
+
+  // ppm-sessions session_schedule_* tools in an ordinary project chat, hidden from Assistant.
+  assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{
+    session_schedule_create:true,session_schedule_list:true,session_schedule_delete:true,
+    session_schedule_set_enabled:true,session_schedule_propose_script:true,session_schedule_claim:true,
+  }}))[0],200);
+  const projectTurn=(project,sessionId,line,onCard)=>new Promise((resolve,reject)=>{
+    const ws=new WebSocket("ws://127.0.0.1:"+kit.port+"/ws/project/"+encodeURIComponent(project)+"/chat/"+encodeURIComponent(sessionId)+"?providerId=claude&token="+encodeURIComponent(kit.token));
+    const out={cards:[],results:[],done:null};
+    let sent=false;
+    const timer=setTimeout(()=>{ws.close();reject(Error("project turn timed out: "+line));},45000);
+    ws.onmessage=async e=>{
+      const f=JSON.parse(e.data);
+      if(f.type==="session_state"&&!sent){
+        sent=true;
+        ws.send(JSON.stringify({type:"message",content:line,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));
+      }
+      if(f.type==="approval_request"){
+        out.cards.push({tool:f.tool,input:f.input,summary:f.summary});
+        const ans=await onCard(f);
+        if(ans)await call("POST","/api/sessions-collab/approvals/"+encodeURIComponent(f.requestId),{answer:ans});
+      }
+      if(f.type==="tool_result")out.results.push(toolText(f.output));
+      if(f.type==="done"){out.done=f.resultSubtype??null;clearTimeout(timer);ws.close();resolve(out);}
+    };
+  });
+  const chatA=(await call("POST","/api/project/alpha/chat/sessions",{providerId:"claude",title:"Alpha Worker"}))[1].data.id;
+  const chatA2=(await call("POST","/api/project/alpha/chat/sessions",{providerId:"claude",title:"Alpha Peer"}))[1].data.id;
+
+  // Assistant chat cannot use session_schedule_list even when switches are on.
+  const asstNoSched=await projectTurn("__assistant__",await kit.chat(),sessionCall("session_schedule_list",{}));
+  assert.equal(asstNoSched.cards.length,0,"assistant cannot call session_schedule_list");
+  rec("session_schedule: hidden from Assistant",asstNoSched);
+
+  const ownCreate=await projectTurn("alpha",chatA,sessionCall("session_schedule_create",{cron:"0 8 * * 1-5",prompt:"Daily standup check",timezone:"UTC",name:"Standup"}));
+  assert.equal(ownCreate.cards.length,0);
+  rec("session_schedule: create own reminder",ownCreate);
+  const ownId=JSON.parse(ownCreate.results[0]).id;
+
+  const ownList=await projectTurn("alpha",chatA,sessionCall("session_schedule_list",{}));
+  assert.equal(ownList.cards.length,0);
+  rec("session_schedule: list own + projectSchedules",ownList);
+
+  const ownOff=await projectTurn("alpha",chatA,sessionCall("session_schedule_set_enabled",{id:ownId,enabled:false}));
+  assert.equal(ownOff.cards.length,0);
+  rec("session_schedule: pause own reminder unasked",ownOff);
+
+  const ownDel=await projectTurn("alpha",chatA,sessionCall("session_schedule_delete",{id:ownId}));
+  assert.equal(ownDel.cards.length,0);
+  rec("session_schedule: delete own reminder",ownDel);
+
+  const claimOk=await projectTurn("alpha",chatA,sessionCall("session_schedule_claim",{id:id("Script")}));
+  rec("session_schedule: claim unowned project script",claimOk);
+  const claimSteal=await projectTurn("alpha",chatA2,sessionCall("session_schedule_claim",{id:id("Script")}));
+  rec("session_schedule: second chat cannot steal claimed script",claimSteal);
+  const claimOtherProj=await projectTurn("alpha",chatA,sessionCall("session_schedule_claim",{id:id("Morning")}));
+  rec("session_schedule: claim other project schedule reads as missing",claimOtherProj);
+
+  // Project-chat propose_script: file in beta is refused; valid inline shows reviewInPpm card;
+  // chat_answer_approval cannot allow a reviewInPpm card; Deny leaves nothing created; file Allow creates it; stale file stops it.
+  const crossFile=await projectTurn("alpha",chatA,sessionCall("session_schedule_propose_script",{file:betaTpl}));
+  assert.equal(crossFile.cards.length,0);
+  rec("session_schedule: propose_script refuses other project's file",crossFile);
+
+  let remoteAttempt=null;
+  const chatPropDeny=await projectTurn("alpha",chatA,sessionCall("session_schedule_propose_script",{
+    name:"Chat Watch",cron:SCRIPT_CRON,timezone:"UTC",script:SAMPLE_SCRIPT,
+  }),async f=>{
+    assert.equal(f.tool,"ppm:session_collab");
+    assert.equal(f.input.kind,"schedule");
+    assert.equal(f.input.action,"create_script");
+    assert.ok(f.input.summary.reviewInPpm);
+    remoteAttempt=await turn(tool("chat_answer_approval",{project:"alpha",sessionId:chatA,requestId:f.requestId,decision:"allow"}));
+    return "deny";
+  });
+  assertNoCard(remoteAttempt,"chat_answer_approval refuses reviewInPpm before asking");
+  rec("session_schedule: chat_answer_approval refuses allowing reviewInPpm card",remoteAttempt);
+  rec("session_schedule: propose_script deny",chatPropDeny);
+
+  const chatPropAllow=await projectTurn("alpha",chatA,sessionCall("session_schedule_propose_script",{
+    file:alphaTpl,timezone:"UTC",inputValues:{env:"chat-run"},
+  }),async()=>"allow_once");
+  assert.equal(chatPropAllow.cards.length,1);
+  rec("session_schedule: propose_script file allow",chatPropAllow);
+  const chatScriptId=JSON.parse(chatPropAllow.results[0]).schedule.id;
+
+  const chatPropStale=await projectTurn("alpha",chatA,sessionCall("session_schedule_propose_script",{
+    file:alphaTpl,timezone:"UTC",
+  }),async()=>{
+    writeFileSync(alphaTpl,initialTpl.replace("Watches alpha","Changed in chat wait"));
+    return "allow_once";
+  });
+  rec("session_schedule: propose_script stale file",chatPropStale);
+  writeFileSync(alphaTpl,initialTpl);
+
+  // session_schedule_set_enabled on project script: pause unasked, enable asks reviewInPpm card (deny then allow).
+  const chatPauseScript=await projectTurn("alpha",chatA,sessionCall("session_schedule_set_enabled",{id:chatScriptId,enabled:false}));
+  assert.equal(chatPauseScript.cards.length,0,"pausing a project script needs no card");
+  rec("session_schedule: pause project script unasked",chatPauseScript);
+
+  const chatEnableDeny=await projectTurn("alpha",chatA,sessionCall("session_schedule_set_enabled",{id:chatScriptId,enabled:true}),async f=>{
+    assert.equal(f.input.kind,"schedule");
+    assert.equal(f.input.action,"enable");
+    assert.ok(f.input.summary.reviewInPpm);
+    return "deny";
+  });
+  rec("session_schedule: enable project script deny",chatEnableDeny);
+
+  const chatEnableAllow=await projectTurn("alpha",chatA,sessionCall("session_schedule_set_enabled",{id:chatScriptId,enabled:true}),async()=>"allow_once");
+  rec("session_schedule: enable project script allow",chatEnableAllow);
+
+  rec("after propose_script and session_schedule",await schedules());
 
   // Full mode: no card in a turn the user started; ten actions, then the next one asks.
   assert.equal(await mode("full"),200);

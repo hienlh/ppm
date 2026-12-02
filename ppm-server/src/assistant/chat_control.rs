@@ -242,17 +242,18 @@ pub(crate) async fn answer_approval_on_server(
                 return Some("stale".into());
             }
         }
-        if server.assistant_approvals.owns(request_id) {
-            let settled = server.assistant_approvals.settle(&canonical, request_id, approved)
+        // Main's rule (`settle_from_server`): a `reviewInPpm` card (a script schedule) is allowed only in PPM itself.
+        if server.assistant_approvals.has(request_id) {
+            let settled = server.assistant_approvals.settle_from_server(&canonical, request_id, approved, by)
                 || (canonical != session_id
-                    && server.assistant_approvals.settle(session_id, request_id, approved));
+                    && server.assistant_approvals.settle_from_server(session_id, request_id, approved, by));
             return Some(if settled { "answered" } else { "stale" }.into());
         }
         return server.chats.answer_approval(server, session_id, request_id, answer, by).await;
     }
     let canonical = server.chats.canonical_of(session_id);
-    if server.assistant_approvals.settle(session_id, request_id, approved)
-        || (canonical != session_id && server.assistant_approvals.settle(&canonical, request_id, approved))
+    if server.assistant_approvals.settle_from_server(session_id, request_id, approved, by)
+        || (canonical != session_id && server.assistant_approvals.settle_from_server(&canonical, request_id, approved, by))
     {
         return Some("answered".into());
     }

@@ -113,6 +113,10 @@ impl State {
     pub fn rearm(&self) {
         self.0.wake.notify_one();
     }
+    #[cfg(test)]
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.0.wake.notified()
+    }
     fn running(&self, id: i64) -> bool {
         self.0.active.lock().unwrap().get(&id).is_some_and(|n| *n > 0) || self.0.always.is_running(id)
     }

@@ -89,6 +89,7 @@ enum End {
 }
 struct Pending {
     session: String,
+    review_in_ppm: bool,
     end: oneshot::Sender<End>,
 }
 #[derive(Default)]
@@ -101,7 +102,7 @@ pub(crate) struct Broker(Arc<Mutex<Inner>>);
 
 impl Broker {
     /// Registers a request, or says why it cannot wait.
-    fn admit(&self, session: &str, now_ms: i64) -> Result<(String, oneshot::Receiver<End>), Verdict> {
+    fn admit(&self, session: &str, review_in_ppm: bool, now_ms: i64) -> Result<(String, oneshot::Receiver<End>), Verdict> {
         let mut inner = self.0.lock().unwrap();
         if inner.pending.len() >= MAX_PENDING || inner.pending.values().filter(|p| p.session == session).count() >= MAX_IN_FLIGHT_PER_SESSION {
             return Err(Verdict::Unavailable(BUSY.into()));
@@ -116,19 +117,35 @@ impl Broker {
         asked.push_back(now_ms);
         let id = uuid::Uuid::new_v4().to_string();
         let (end, rx) = oneshot::channel();
-        inner.pending.insert(id.clone(), Pending { session: session.to_owned(), end });
+        inner.pending.insert(id.clone(), Pending { session: session.to_owned(), review_in_ppm, end });
         Ok((id, rx))
     }
     fn forget(&self, id: &str) {
         self.0.lock().unwrap().pending.remove(id);
     }
-    pub(crate) fn owns(&self, request_id: &str) -> bool {
+    pub(crate) fn has(&self, request_id: &str) -> bool {
         self.0.lock().unwrap().pending.contains_key(request_id)
     }
-    /// A device's answer; false when nothing with that id waits in that session (the first answer wins).
+    /// A browser WS device's answer in PPM; false when nothing with that id waits in that session (the first answer wins).
     pub(crate) fn settle(&self, session: &str, request_id: &str, approved: bool) -> bool {
         let mut inner = self.0.lock().unwrap();
         if inner.pending.get(request_id).is_none_or(|p| p.session != session) {
+            return false;
+        }
+        inner.pending.remove(request_id).is_some_and(|p| p.end.send(End::Answer(approved)).is_ok())
+    }
+    /// Settles an Assistant endpoint card answered outside browser WS (Telegram, Assistant card, etc.).
+    /// A card carrying `reviewInPpm` (e.g. a script schedule) can only be allowed in PPM (`by == "ws"`),
+    /// never from Telegram or another channel; Deny is still accepted and leaves nothing created.
+    pub(crate) fn settle_from_server(&self, session: &str, request_id: &str, approved: bool, by: &str) -> bool {
+        let mut inner = self.0.lock().unwrap();
+        let Some(p) = inner.pending.get(request_id) else {
+            return false;
+        };
+        if p.session != session {
+            return false;
+        }
+        if approved && p.review_in_ppm && by != "ws" {
             return false;
         }
         inner.pending.remove(request_id).is_some_and(|p| p.end.send(End::Answer(approved)).is_ok())
@@ -172,7 +189,8 @@ pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) 
     if s.full_mode.verdict(session, full, origin, ask.always_ask.as_deref(), crate::notifications::now_ms()) == FullVerdict::Run {
         return Verdict::Approved { auto: true };
     }
-    let (id, mut rx) = match s.assistant_approvals.admit(session, crate::notifications::now_ms()) {
+    let review_in_ppm = ask.summary["reviewInPpm"].as_str().is_some_and(|r| !r.is_empty());
+    let (id, mut rx) = match s.assistant_approvals.admit(session, review_in_ppm, crate::notifications::now_ms()) {
         Ok(admitted) => admitted,
         Err(refusal) => return refusal,
     };
@@ -243,7 +261,7 @@ mod tests {
     #[test]
     fn the_first_answer_from_the_asking_session_wins() {
         let b = Broker::default();
-        let (id, mut rx) = b.admit("s1", 0).unwrap();
+        let (id, mut rx) = b.admit("s1", false, 0).unwrap();
         assert!(!b.settle("s2", &id, true), "an answer counts only from the session the card was asked in");
         assert!(!b.settle("s1", "nope", true));
         assert_eq!(b.pending_for("s1"), 1);
@@ -254,38 +272,54 @@ mod tests {
     }
 
     #[test]
+    fn review_in_ppm_card_blocks_non_ws_allow_but_accepts_deny_and_ws_allow() {
+        let b = Broker::default();
+        let (id, mut rx) = b.admit("s1", true, 0).unwrap();
+        assert!(b.has(&id));
+        assert!(!b.settle_from_server("s1", &id, true, "telegram"), "Telegram cannot allow a reviewInPpm card");
+        assert!(!b.settle_from_server("s1", &id, true, "assistant_card"), "assistant_card cannot allow a reviewInPpm card");
+        assert!(b.has(&id), "refused remote allow keeps the card waiting in PPM");
+        assert!(b.settle_from_server("s1", &id, false, "telegram"), "Telegram can still deny a reviewInPpm card");
+        assert!(matches!(rx.try_recv(), Ok(End::Answer(false))));
+
+        let (id2, mut rx2) = b.admit("s1", true, 1).unwrap();
+        assert!(b.settle("s1", &id2, true), "PPM WS settles allow");
+        assert!(matches!(rx2.try_recv(), Ok(End::Answer(true))));
+    }
+
+    #[test]
     fn four_wait_per_session_twenty_ask_per_minute_sixty_four_in_all() {
         let b = Broker::default();
         let mut held = vec![];
         for _ in 0..MAX_IN_FLIGHT_PER_SESSION {
-            held.push(b.admit("s", 0).unwrap());
+            held.push(b.admit("s", false, 0).unwrap());
         }
-        assert_eq!(b.admit("s", 0).err().unwrap(), Verdict::Unavailable(BUSY.into()));
-        assert!(b.admit("t", 0).is_ok(), "another session is not held up");
+        assert_eq!(b.admit("s", false, 0).err().unwrap(), Verdict::Unavailable(BUSY.into()));
+        assert!(b.admit("t", false, 0).is_ok(), "another session is not held up");
         drop(held);
 
         let b = Broker::default();
         for i in 0..MAX_PER_MINUTE {
-            let (id, _rx) = b.admit("s", i as i64).unwrap();
+            let (id, _rx) = b.admit("s", false, i as i64).unwrap();
             b.forget(&id);
         }
-        let refused = b.admit("s", 1000).err().unwrap();
+        let refused = b.admit("s", false, 1000).err().unwrap();
         assert_eq!(refused.reason(), "Approval was asked 20 times in the last minute; wait before asking again. Nothing was done.");
-        assert!(b.admit("s", MINUTE_MS + 5).is_ok(), "the minute rolls");
+        assert!(b.admit("s", false, MINUTE_MS + 5).is_ok(), "the minute rolls");
 
         let b = Broker::default();
         let mut all = vec![];
         for i in 0..MAX_PENDING {
-            all.push(b.admit(&format!("s{i}"), 0).unwrap());
+            all.push(b.admit(&format!("s{i}"), false, 0).unwrap());
         }
-        assert_eq!(b.admit("another", 0).err().unwrap(), Verdict::Unavailable(BUSY.into()));
+        assert_eq!(b.admit("another", false, 0).err().unwrap(), Verdict::Unavailable(BUSY.into()));
     }
 
     #[test]
     fn withdrawing_a_session_ends_only_its_requests() {
         let b = Broker::default();
-        let (_, mut mine) = b.admit("s", 0).unwrap();
-        let (_, mut other) = b.admit("t", 0).unwrap();
+        let (_, mut mine) = b.admit("s", false, 0).unwrap();
+        let (_, mut other) = b.admit("t", false, 0).unwrap();
         assert_eq!(b.withdraw_session("s", TURN_ENDED), 1);
         assert!(matches!(mine.try_recv(), Ok(End::Withdrawn(m)) if m == TURN_ENDED));
         assert!(other.try_recv().is_err(), "still waiting");
