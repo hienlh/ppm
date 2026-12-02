@@ -103,7 +103,7 @@ export type ByeReason =
   | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user";
 
 export type SurfaceKind = "desktop" | "login" | "lock" | "uac" | "cad" | "elevated" | "secure" | "unknown";
-/** `needs-direct`: the relay on a sensitive surface or an admin window (act on it over the direct path). `needs-confirm`: only when `caps.confirm` is true. */
+/** `needs-direct`: a capped session (the tunnel door with the signed-in user's rights) on a sensitive surface or an admin window (act on it over the direct path or the relay). `needs-confirm`: only when `caps.confirm` is true. */
 export type BlockedReason = "needs-confirm" | "needs-direct" | "view-only" | "rate-limited" | "not-desktop" | "unsupported";
 
 export interface ConsoleDisplay {
@@ -121,13 +121,13 @@ export interface ConsoleCaps {
   codecs: Array<"h264" | "jpeg">;
   audio: boolean;
   clipboard: boolean;
-  /** `privacy{on}` is offered. A relay session is answered `blocked{needs-direct}` all the same; it is off at the start of every session. */
+  /** `privacy{on}` is offered. A capped session (`session.capped`) is answered `blocked{needs-direct}` all the same; it is off at the start of every session. */
   privacy: boolean;
   sas: boolean;
   /** The pictures can carry the host's mouse pointer, switched by `cursor{on}`. `false` means a `cursor` message is answered `blocked{unsupported}`. */
   cursor: boolean;
   enrollCode: boolean;
-  /** Whether this service offers per-action passkey confirmations on the relay. `false` on every current service: the relay never acts on sensitive surfaces (`blocked{needs-direct}`). */
+  /** Whether this service offers per-action passkey confirmations. `false` on every current service: the relay has full rights, and a capped tunnel session never acts on sensitive surfaces (`blocked{needs-direct}`). */
   confirm: boolean;
 }
 
@@ -153,7 +153,7 @@ export interface SessionMsg {
   t: "session";
   sessionId: B64u;
   path: Path;
-  /** Always false today: both paths reach every surface (PROTOCOL.md section 3). */
+  /** True when this session acts with the signed-in user's rights only: the tunnel door unless an administrator gave it full rights. False on the direct path and the relay, which reach every surface (PROTOCOL.md section 3). */
   capped: boolean;
   control: boolean;
   displays: ConsoleDisplay[];

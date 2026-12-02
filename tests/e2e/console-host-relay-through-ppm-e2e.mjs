@@ -4,7 +4,8 @@
 // carries the bytes to the binary's relay pipe, and PPM's own relay viewer (`ConsoleHostRelayView`,
 // served alone by `fixtures/console-host-relay-page`) in Chromium with a virtual authenticator.
 // At 1440 and at a 390 phone: enrol with a relay code, H.264 decoded and moving, the stats box,
-// Control, a desktop click reaching the console, the administrator prompt refused with needs-direct.
+// Control, a desktop click reaching the console, the administrator prompt refused with needs-direct
+// and explained in the viewer's panel, whose way out is the service's own page over Tailscale.
 //
 //   $env:PPM_PLAYWRIGHT_MODULE = "<playwright-core>/index.mjs"; $env:PPM_PLAYWRIGHT_CHANNEL = "chrome"
 //   $env:PPM_CONSOLE_HOST_EXE = "<core worktree>\native\ppm-console-host\target\dist-<commit>\ppm-console-host.exe"
@@ -138,8 +139,10 @@ try {
         await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
         const uacBefore = inputs("uac");
         await canvas().click();
-        const refused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 8_000);
-        check(`${label} the administrator prompt is refused with needs-direct`, !!refused);
+        const refused = await until(() => page.locator('[data-testid="console-host-escape"][data-reason="uac"]').count(), 8_000);
+        check(`${label} the administrator prompt is refused with needs-direct, explained in the viewer's panel`, !!refused);
+        const wayOut = await page.locator('[data-testid="console-host-escape-open-tailscale"]').getAttribute("href").catch(() => null);
+        check(`${label} the panel offers the service's page over Tailscale`, !!wayOut && wayOut.startsWith("https://console-host-e2e.example.ts.net:8444"), String(wayOut));
         await page.screenshot({ path: join(SHOTS, `relay-through-ppm-uac-${width}.png`) });
         await sleep(800);
         check(`${label} no press reached the administrator prompt`, inputs("uac") - uacBefore <= 1, `${inputs("uac") - uacBefore} button events`);

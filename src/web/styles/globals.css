@@ -704,3 +704,23 @@ html, body {
 .monaco-editor .ppm-sql-error-bar {
   box-shadow: inset 3px 0 0 var(--error);
 }
+
+/* While the Console Host's page is framed on screen (`console-host-frame-presence.ts`), nothing of
+   PPM may paint over it: Chromium's visibility tracking, which the viewer's click guard uses, calls
+   the whole frame covered when anything is drawn over any part of it, and then holds every click.
+   The Remote Desktop window stays above other windows, and a toast or tooltip that would land on
+   the frame is marked data-over-console-host and hidden on its own (toasts first move to a clear
+   corner). The BETA ribbon and device badge are hidden only below md: there the Remote Desktop
+   sheet fills the screen under them, while on desktop they sit over the nav rail, which no window
+   covers. */
+@media (max-width: 767.98px) {
+  :root[data-console-host-frame] [data-ppm-floating-chrome] {
+    display: none !important;
+  }
+}
+:root[data-console-host-frame] [data-over-console-host] {
+  visibility: hidden !important;
+}
+:root[data-console-host-frame] [data-window-kind="remote-desktop"] {
+  z-index: 38 !important;
+}

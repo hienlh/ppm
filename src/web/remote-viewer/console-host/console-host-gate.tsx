@@ -44,6 +44,12 @@ export function embeddingOrigin(): string {
   return location.origin;
 }
 
+/** Whether a device with no pin for this path is offered a scan beside enrolment. Not on the
+ *  relay: a scan there without a relay passkey only adds a failed attempt toward its lockout. */
+export function offersScanWithoutPin(path: Path): boolean {
+  return path !== "relay";
+}
+
 function hostLabel(origin: string): string {
   try { return new URL(origin).host; } catch { return origin; }
 }
@@ -125,9 +131,12 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
           );
           // Inside PPM's frame the browser may keep no storage at all (third-party storage blocked),
           // so a device enrolled before arrives here every time: the scan comes first.
+          // On the relay there is no such frame: PPM's page keeps its storage, so no relay pin means
+          // no relay passkey, and a scan could only fail and count toward locking the relay.
+          const sections = !offersScanWithoutPin(path) ? [enrol] : preferScan ? [scan, enrol] : [enrol, scan];
           return (
             <div className="flex flex-col gap-3 [&>*+*]:border-t [&>*+*]:border-border [&>*+*]:pt-3">
-              {preferScan ? [scan, enrol] : [enrol, scan]}
+              {sections}
             </div>
           );
         })()}

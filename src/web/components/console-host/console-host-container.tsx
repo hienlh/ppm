@@ -18,8 +18,9 @@ import { useConsoleHostPath } from "./use-console-host-path";
 import { FRAME_ALLOW, FRAME_SANDBOX, fitMessage } from "./console-host-frame-messages";
 import type { PathChoiceReason } from "./console-host-path-choice";
 import { ConsoleHostRelayView } from "./console-host-relay-view";
-import { ConsoleHostBar } from "./console-host-bar";
+import { ConsoleHostBar, type BarNote } from "./console-host-bar";
 import { parseFrameFileMessage, sendFilesToMachine } from "./console-host-file-actions";
+import { onToastHiddenOverConsoleHost, useConsoleHostFrameMark } from "./console-host-frame-presence";
 
 const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
   "relay-off":
@@ -38,6 +39,18 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
   const showFrame = choice?.path === "direct";
   const origin = state.status?.directOrigin;
   const [filesOpen, setFilesOpen] = useState(false);
+  const [note, setNote] = useState<BarNote | null>(null);
+  // Nothing of PPM's may paint over the frame while it is on screen. A toast that cannot move
+  // clear of it is hidden, and said here on PPM's strip instead.
+  useConsoleHostFrameMark(showFrame, frameRef);
+  useEffect(() => (showFrame ? onToastHiddenOverConsoleHost(setNote) : undefined), [showFrame]);
+
+  // A note on the strip fades after a few seconds; an error stays a little longer.
+  useEffect(() => {
+    if (!note) return;
+    const t = setTimeout(() => setNote(null), note.tone === "error" ? 12_000 : 6_000);
+    return () => clearTimeout(t);
+  }, [note]);
 
   // Files the framed page hands up (dropped, picked, or "fetch copied files"): PPM moves them
   // with the user's rights. Only from the frame PPM made, at the service's origin.
@@ -45,7 +58,7 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
     if (!showFrame || !origin) return;
     const onMessage = (ev: MessageEvent) => {
       const req = parseFrameFileMessage(ev, origin, frameRef.current?.contentWindow);
-      if (req?.kind === "drop") void sendFilesToMachine(req.files);
+      if (req?.kind === "drop") void sendFilesToMachine(req.files, setNote);
       else if (req?.kind === "pull") setFilesOpen(true);
     };
     window.addEventListener("message", onMessage);
@@ -74,7 +87,8 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
   const bar = (
     <ConsoleHostBar
       label={label}
-      menu={choice?.path === "direct" || choice?.path === "relay"}
+      actions={choice?.path === "direct" || choice?.path === "relay"}
+      note={note}
       filesOpen={filesOpen}
       onFilesOpenChange={setFilesOpen}
       onClose={onClose}
@@ -85,7 +99,11 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
       <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
         {bar}
         <div className="min-h-0 flex-1">
-          <ConsoleHostRelayView onClose={onClose} files={{ onSendFiles: (f) => void sendFilesToMachine(f), onPullCopiedFiles: () => setFilesOpen(true) }} />
+          <ConsoleHostRelayView
+            onClose={onClose}
+            directOrigin={state.status?.directOrigin}
+            files={{ onSendFiles: (f) => void sendFilesToMachine(f, setNote), onPullCopiedFiles: () => setFilesOpen(true) }}
+          />
         </div>
       </div>
     );

@@ -72,16 +72,24 @@ const made = Bun.spawnSync(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyop
   "-addext", "subjectAltName=IP:127.0.0.1"], { stdout: "ignore", stderr: "pipe" });
 if (made.exitCode !== 0) throw new Error(`openssl could not make a test certificate: ${made.stderr.toString()}`);
 
-// Stands in for the service's framed viewer: says `ready` to its parent, shows the box size it is told.
+// Stands in for the service's framed viewer: says `ready` to its parent, shows the box size it is
+// told, and shows what Chromium's visibility tracking (the signal the real viewer's click guard
+// reads) says about the frame: "visible no" while anything of the embedding page covers it.
 const EMBED_HTML = `<!doctype html><meta charset="utf-8"><title>Service page</title>
 <body style="margin:0;height:100vh;display:grid;place-items:center;background:#0b3d2e;color:#d7ffe9;font:16px system-ui">
 <div style="text-align:center"><div style="font-size:20px;font-weight:600">Service page (test stand-in)</div>
-<div id="fit">waiting for the box size</div></div>
+<div id="fit">waiting for the box size</div><div id="visible">visible unknown</div></div>
 <script>
 addEventListener("message", (e) => {
   const d = e.data;
   if (d && d.type === "ppm-console-host" && d.event === "fit") document.getElementById("fit").textContent = "box " + d.width + " x " + d.height;
 });
+const shown = document.getElementById("visible");
+try {
+  new IntersectionObserver((entries) => {
+    shown.textContent = "visible " + (entries[entries.length - 1].isVisible ? "yes" : "no");
+  }, { trackVisibility: true, delay: 100 }).observe(document.body);
+} catch { shown.textContent = "visible unsupported"; }
 parent.postMessage({ type: "ppm-console-host", event: "ready" }, "*");
 </script></body>`;
 return Bun.serve({

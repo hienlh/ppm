@@ -82,7 +82,10 @@ describe("Console Host settings", () => {
     await settle();
     expect(text()).toContain("Not installed or switched off");
     expect(text()).toContain(".\\install.ps1");
-    expect([...document.body.querySelectorAll("button")].length).toBe(0);
+    // The section's own buttons: a full run can leave other tests' DOM in the shared body.
+    const section = document.body.querySelector('[data-testid="console-host-settings"]');
+    expect(section).not.toBeNull();
+    expect(section!.querySelectorAll("button").length).toBe(0);
   });
 
   it("a platform with no service says so and shows no install commands", async () => {
