@@ -14,7 +14,7 @@ use super::{
         build_capture_args, clamp_custom_fps, clamp_custom_quality_percent, congestion_state,
         custom_bitrate_arg, explain_capture_failure, ratio_bitrate_arg, AdaptiveState,
         CaptureInput, CaptureRect, CustomQuality, QualityPreset, QualityPresetId,
-        BACKPRESSURE_THRESHOLD_BYTES, DEFAULT_FPS, DEFAULT_PRESET_ID,
+        BACKPRESSURE_THRESHOLD_BYTES, DEFAULT_FPS,
     },
     relay::{start_relay, RelayHandle, WhepTicketRegistry},
 };
@@ -1639,8 +1639,7 @@ impl RemoteDesktopSessionHub {
                 draw_mouse: opts.show_cursor,
                 encoder: usable,
                 prefer_webrtc: opts.webrtc,
-                preset: QualityPresetId::parse(Some(DEFAULT_PRESET_ID))
-                    .unwrap_or(QualityPresetId::Balanced),
+                preset: QualityPresetId::Balanced,
                 custom: None,
                 ratio_scale: 1.0,
                 adaptive: AdaptiveState::initial(now_ms()),
