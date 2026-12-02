@@ -11,7 +11,7 @@
 use super::{cron, definition, edit, session, store, view};
 use crate::assistant::{
     card_summary::{exact_fact, fact, mode_label},
-    private_paths::{is_inside, real_or_self, resolve},
+    private_paths::{real_or_self, resolve},
 };
 use crate::vault::scrubber::TurnSecretScrubber;
 use crate::{api, Server};
@@ -20,9 +20,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 
@@ -62,6 +61,8 @@ pub struct ProposalFileRef {
     /// The path as the card shows it: absolute, resolved.
     pub path: String,
     pub sha256: String,
+    /// Allowed project roots this file must still reside inside when re-read after approval.
+    pub roots: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,21 +113,91 @@ pub fn sha256_of(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn read_bounded_file(real: &Path) -> Result<Vec<u8>, &'static str> {
-    let meta = std::fs::metadata(real).map_err(|_| "`file` does not exist or cannot be read.")?;
+fn canonical_roots(roots: &[String]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|r| {
+            std::fs::canonicalize(resolve(Path::new(r)))
+                .ok()
+                .map(|p| crate::platform::strip_windows_verbatim_path(&p))
+        })
+        .collect()
+}
+
+fn is_within_roots(path: &Path, canon_roots: &[PathBuf]) -> bool {
+    let clean = crate::platform::strip_windows_verbatim_path(path);
+    canon_roots
+        .iter()
+        .any(|root| crate::platform::path_starts_with_root(&clean, root))
+}
+
+/// Opens `resolved` once and verifies root confinement and regular-file type on that exact held
+/// handle before reading any bytes, then re-checks the still-open handle after reading so a
+/// symlink swap, rename-out-of-root, unlink, or non-regular file cannot bypass confinement.
+fn read_confined_file(
+    resolved: &Path,
+    roots: &[String],
+    also_within: Option<&[String]>,
+    where_label: &str,
+) -> Result<Vec<u8>, String> {
+    let canon_roots = canonical_roots(roots);
+    let canon_also = also_within.map(canonical_roots);
+    let allowed = |p: &Path| {
+        !canon_roots.is_empty()
+            && is_within_roots(p, &canon_roots)
+            && canon_also
+                .as_ref()
+                .is_none_or(|extra| !extra.is_empty() && is_within_roots(p, extra))
+    };
+    // Fast pre-check before touching the filesystem: reject clearly out-of-root paths without opening.
+    if !allowed(&real_or_self(resolved)) {
+        return Err(format!("`file` must be inside {where_label}."));
+    }
+    // Single open (non-blocking on Unix so a FIFO cannot hang); every subsequent check runs on this held handle.
+    let file = match crate::platform::open_nonblock(resolved, true, false) {
+        Ok(f) => f,
+        Err(e) => {
+            #[cfg(windows)]
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                if let Ok(dir) = crate::platform::open_dir_readonly(resolved) {
+                    if crate::platform::fd_real_path(&dir).is_ok_and(|real| allowed(&real)) {
+                        return Err("`file` is not a file.".into());
+                    }
+                    return Err(format!("`file` must be inside {where_label}."));
+                }
+            }
+            let _ = e;
+            return Err("`file` does not exist or cannot be read.".into());
+        }
+    };
+    // Verify confinement on the exact open handle BEFORE inspecting or reading a single byte.
+    let handle_real = crate::platform::fd_real_path(&file)
+        .map_err(|_| "`file` does not exist or cannot be read.".to_owned())?;
+    if !allowed(&handle_real) {
+        return Err(format!("`file` must be inside {where_label}."));
+    }
+    let meta = file
+        .metadata()
+        .map_err(|_| "`file` does not exist or cannot be read.".to_owned())?;
     if !meta.is_file() {
-        return Err("`file` is not a file.");
+        return Err("`file` is not a file.".into());
     }
     if meta.len() > MAX_PROPOSAL_FILE_BYTES as u64 {
-        return Err("`file` is larger than 2 MB, too large to be a schedule template.");
+        return Err("`file` is larger than 2 MB, too large to be a schedule template.".into());
     }
-    let file = File::open(real).map_err(|_| "`file` does not exist or cannot be read.")?;
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_PROPOSAL_FILE_BYTES));
-    file.take((MAX_PROPOSAL_FILE_BYTES + 1) as u64)
+    (&file)
+        .take((MAX_PROPOSAL_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| "`file` does not exist or cannot be read.")?;
+        .map_err(|_| "`file` does not exist or cannot be read.".to_owned())?;
     if bytes.len() > MAX_PROPOSAL_FILE_BYTES {
-        return Err("`file` is larger than 2 MB, too large to be a schedule template.");
+        return Err("`file` is larger than 2 MB, too large to be a schedule template.".into());
+    }
+    // Re-check the still-open handle after reading so a concurrent rename out of root or unlink fails closed.
+    let after_real = crate::platform::fd_real_path(&file)
+        .map_err(|_| "`file` does not exist or cannot be read.".to_owned())?;
+    if !allowed(&after_real) {
+        return Err(format!("`file` must be inside {where_label}."));
     }
     Ok(bytes)
 }
@@ -147,24 +218,27 @@ pub fn read_proposal_file(raw: &Value, roots: &[String], where_label: &str) -> R
             definition::TEMPLATE_SUFFIX
         ));
     }
-    // The real path decides: a link inside the project pointing elsewhere is elsewhere.
-    let real = real_or_self(&resolved);
-    if !roots
-        .iter()
-        .any(|root| is_inside(&real, &real_or_self(&resolve(Path::new(root)))))
-    {
-        return Err(format!("`file` must be inside {where_label}."));
-    }
-    let bytes = read_bounded_file(&real).map_err(str::to_owned)?;
+    let bytes = read_confined_file(&resolved, roots, None, where_label)?;
     let sha256 = sha256_of(&bytes);
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(ProposalFile { path: path_str, text, sha256 })
 }
 
-/// Whether the file still holds exactly the bytes the card was built from.
+/// Whether the file still exists inside its allowed roots as a regular file holding exactly
+/// the bytes the card was built from.
+#[cfg(test)]
 pub fn proposal_file_unchanged(file: &ProposalFileRef) -> bool {
-    let real = real_or_self(Path::new(&file.path));
-    read_bounded_file(&real).is_ok_and(|bytes| sha256_of(&bytes) == file.sha256)
+    proposal_file_unchanged_in(file, &file.roots)
+}
+
+/// Verifies confinement against `roots` on the held open handle and checks whether the file
+/// still holds the exact bytes the card was built from.
+pub fn proposal_file_unchanged_in(file: &ProposalFileRef, roots: &[String]) -> bool {
+    if roots.is_empty() || file.roots.is_empty() {
+        return false;
+    }
+    read_confined_file(Path::new(&file.path), roots, Some(&file.roots), "allowed roots")
+        .is_ok_and(|bytes| sha256_of(&bytes) == file.sha256)
 }
 
 // ---- proposal parsing, route body & mismatch check (script-proposal.ts) ----
@@ -233,7 +307,11 @@ pub fn parse_script_proposal(
         })?;
         def = parsed.as_object().cloned().unwrap_or_default();
         file_values = vals;
-        file = Some(ProposalFileRef { path: read.path, sha256: read.sha256 });
+        file = Some(ProposalFileRef {
+            path: read.path,
+            sha256: read.sha256,
+            roots: file_roots.to_vec(),
+        });
     } else {
         let mut built = Map::new();
         if let Some(v) = args.get("name") {
@@ -509,10 +587,6 @@ pub fn proposal_route_body_map(p: &ScriptScheduleProposal) -> Map<String, Value>
     }
     m.insert("enabled".into(), json!(true));
     m
-}
-
-pub fn proposal_route_body(p: &ScriptScheduleProposal) -> Value {
-    Value::Object(proposal_route_body_map(p))
 }
 
 fn same_record(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
@@ -1074,6 +1148,7 @@ pub async fn live_card_deps_for(s: &Server, ids: Vec<String>) -> ProposalCardDep
 }
 
 /// Why the approved proposal can no longer be created as the card showed it, or `None`.
+#[cfg(test)]
 pub fn proposal_stale_reason(
     p: &ScriptScheduleProposal,
     provider_shown: &str,
@@ -1090,41 +1165,66 @@ pub fn proposal_stale_reason(
     None
 }
 
-/// Saves the approved proposal directly in SQLite and checks what was stored; deletes the row and
-/// returns `Err` if anything differs from the proposal.
+/// Why the approved proposal can no longer be created as the card showed it, verifying file
+/// confinement against live `allowed_roots`.
+pub fn proposal_stale_reason_in(
+    p: &ScriptScheduleProposal,
+    provider_shown: &str,
+    provider_now: &str,
+    allowed_roots: &[String],
+) -> Option<String> {
+    if let Some(ref f) = p.file {
+        if !proposal_file_unchanged_in(f, allowed_roots) {
+            return Some(format!("The file {} changed (or went) after the card was shown.", f.path));
+        }
+    }
+    if provider_now != provider_shown {
+        return Some("The default provider changed while the card waited.".into());
+    }
+    None
+}
+
+/// Saves the approved proposal atomically in SQLite: inserts and verifies inside a single
+/// `BEGIN IMMEDIATE` transaction, committing only when verification succeeds. Any insert error,
+/// verification read error, or mismatch drops the transaction and rolls back so zero rows are visible.
 pub fn create_proposed_schedule(
-    db: &Connection,
+    db: &mut Connection,
     home: &Path,
     p: &ScriptScheduleProposal,
     provider_id: &str,
     created_by: Option<&str>,
 ) -> Result<Value, String> {
-    let body = proposal_route_body_map(p);
-    let new = edit::new_schedule(&body, home).map_err(|e| format!("Not created: {}", e.problems.join("\n")))?;
-    let id = super::insert(db, &new, provider_id, created_by).map_err(|e| format!("Not created: {e}"))?;
-    verify_created(db, id, p, provider_id)
+    create_proposed_schedule_with(db, home, p, provider_id, created_by, store::get)
 }
 
-/// The stored row `id` if it is what the card showed; otherwise it is deleted again.
-pub fn verify_created(
-    db: &Connection,
-    id: i64,
+fn create_proposed_schedule_with<F>(
+    db: &mut Connection,
+    home: &Path,
     p: &ScriptScheduleProposal,
     provider_id: &str,
-) -> Result<Value, String> {
-    let row = store::get(db, id).map_err(|e| format!("Not created: {e}"))?;
+    created_by: Option<&str>,
+    read_back: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(&Connection, i64) -> rusqlite::Result<Option<Value>>,
+{
+    let body = proposal_route_body_map(p);
+    let new = edit::new_schedule(&body, home).map_err(|e| format!("Not created: {}", e.problems.join("\n")))?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Not created: {e}"))?;
+    let id = super::insert(&tx, &new, provider_id, created_by).map_err(|e| format!("Not created: {e}"))?;
+    let row = read_back(&tx, id).map_err(|e| format!("Not created: {e}"))?;
     let mismatch = match row.as_ref() {
         Some(r) => proposal_mismatch(r, p, provider_id),
         None => Some("the schedule itself"),
     };
     if let Some(m) = mismatch {
-        if row.is_some() {
-            let _ = db.execute("DELETE FROM schedules WHERE id=?", [id]);
-        }
         return Err(format!(
             "Not created: the stored {m} differed from what the card showed, so it was removed again."
         ));
     }
+    tx.commit().map_err(|e| format!("Not created: {e}"))?;
     Ok(row.unwrap())
 }
 
@@ -1236,7 +1336,7 @@ mod tests {
         std::fs::create_dir_all(&proj_dir).unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let db = crate::storage::open(&home).unwrap();
+        let mut db = crate::storage::open(&home).unwrap();
         let project = ProposalProject { name: "nxsys".into(), path: proj_dir.to_string_lossy().into_owned() };
         let roots = vec![project.path.clone()];
         let scrubber = TurnSecretScrubber::default();
@@ -1256,7 +1356,7 @@ mod tests {
         assert_eq!(p.permission_mode, "default");
         assert!(p.file.is_none());
 
-        let row = create_proposed_schedule(&db, &home, &p, "claude", Some("chat-1")).unwrap();
+        let row = create_proposed_schedule(&mut db, &home, &p, "claude", Some("chat-1")).unwrap();
         assert_eq!(proposal_mismatch(&row, &p, "claude"), None);
         assert_eq!(row["timezone"], "Europe/London");
         assert_eq!(row["created_by_session_id"], "chat-1");
@@ -1507,5 +1607,157 @@ mod tests {
         let five = next_runs_on_clock("30 9 * * *", Some("Europe/London"), 2);
         assert_eq!(five.len(), 2);
         assert!(five.iter().all(|s| s.ends_with(" 09:30")), "{five:?}");
+    }
+
+    #[test]
+    fn b_hold_approval_reread_refuses_escaped_symlink_and_non_regular_file_while_preserving_in_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let sub = root.join("sub");
+        let outside = dir.path().join("outside");
+        let home = dir.path().join("ppm");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let body = json!({
+            "ppmScheduleTemplate": 1,
+            "name": "Watch PRs",
+            "kind": "script",
+            "mode": "tick",
+            "cron": "0 */5 * * * *",
+            "script": SCRIPT,
+        })
+        .to_string();
+
+        let tpl = sub.join("watch.ppm-schedule.json");
+        let in_root_target = root.join("real-watch.ppm-schedule.json");
+        let escaped_target = outside.join("evil.ppm-schedule.json");
+        std::fs::write(&tpl, &body).unwrap();
+        std::fs::write(&in_root_target, &body).unwrap();
+        std::fs::write(&escaped_target, &body).unwrap();
+
+        let scrubber = TurnSecretScrubber::default();
+        let project = ProposalProject {
+            name: "proj".into(),
+            path: root.to_string_lossy().into_owned(),
+        };
+        let roots = vec![project.path.clone()];
+        let args = json!({"file": tpl.to_string_lossy()}).as_object().unwrap().clone();
+        let proposal = parse_script_proposal(&args, project, &roots, None, &home, &scrubber).unwrap();
+        let fref = proposal.file.as_ref().unwrap();
+
+        // Valid in-root template passes approval re-read.
+        assert!(proposal_file_unchanged(fref));
+        assert!(proposal_file_unchanged_in(fref, &roots));
+        assert_eq!(proposal_stale_reason(&proposal, "claude", "claude"), None);
+        assert_eq!(proposal_stale_reason_in(&proposal, "claude", "claude", &roots), None);
+
+        // Unregistered / empty roots at approval time -> refused.
+        assert!(!proposal_file_unchanged_in(fref, &[]));
+        assert!(!proposal_file_unchanged_in(fref, &[outside.to_string_lossy().into_owned()]));
+        assert!(proposal_stale_reason_in(&proposal, "claude", "claude", &[]).is_some());
+
+        #[cfg(unix)]
+        {
+            // Symlink to another valid in-root file with identical bytes still passes.
+            std::fs::remove_file(&tpl).unwrap();
+            std::os::unix::fs::symlink(&in_root_target, &tpl).unwrap();
+            assert!(proposal_file_unchanged(fref), "in-root symlink to identical in-root template stays valid");
+
+            // Swap path to a symlink pointing OUTSIDE the root with IDENTICAL bytes (same sha256!).
+            std::fs::remove_file(&tpl).unwrap();
+            std::os::unix::fs::symlink(&escaped_target, &tpl).unwrap();
+            assert!(
+                !proposal_file_unchanged(fref),
+                "approval-time reread must reject path escaped outside allowed roots even when sha256 matches"
+            );
+            assert!(proposal_stale_reason(&proposal, "claude", "claude").is_some());
+
+            // Swap path to a directory (non-regular file) -> refused.
+            std::fs::remove_file(&tpl).unwrap();
+            std::fs::create_dir(&tpl).unwrap();
+            assert!(!proposal_file_unchanged(fref), "non-regular file at approval time must be refused");
+
+            // Missing file -> refused.
+            std::fs::remove_dir(&tpl).unwrap();
+            assert!(!proposal_file_unchanged(fref), "missing file at approval time must be refused");
+
+            // Rename parent directory out of root and symlink it back (identical file inside, same sha256) -> refused!
+            std::fs::write(&tpl, &body).unwrap();
+            assert!(proposal_file_unchanged(fref));
+            let moved_sub = outside.join("moved-sub");
+            std::fs::rename(&sub, &moved_sub).unwrap();
+            std::os::unix::fs::symlink(&moved_sub, &sub).unwrap();
+            assert!(
+                !proposal_file_unchanged(fref),
+                "approval-time reread must reject parent directory moved outside allowed roots even when sha256 matches"
+            );
+            assert!(proposal_stale_reason_in(&proposal, "claude", "claude", &roots).is_some());
+        }
+    }
+
+    #[test]
+    fn b_hold_create_proposed_schedule_rolls_back_atomically_on_verification_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let home = dir.path().join("ppm");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let mut db = crate::storage::open(&home).unwrap();
+        let scrubber = TurnSecretScrubber::default();
+        let project = ProposalProject {
+            name: "proj".into(),
+            path: proj.to_string_lossy().into_owned(),
+        };
+        let roots = vec![project.path.clone()];
+        let proposal = parse_script_proposal(
+            &fields(json!({})),
+            project,
+            &roots,
+            None,
+            &home,
+            &scrubber,
+        )
+        .unwrap();
+
+        // 1. Verification read error rolls back the INSERT inside the same transaction -> zero schedules visible.
+        let read_err = create_proposed_schedule_with(
+            &mut db,
+            &home,
+            &proposal,
+            "claude",
+            Some(CHAT),
+            |_, _| Err(rusqlite::Error::InvalidQuery),
+        )
+        .unwrap_err();
+        assert!(read_err.starts_with("Not created:"), "unexpected err: {read_err}");
+        let count_after_read_err: i64 = db.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0)).unwrap();
+        assert_eq!(count_after_read_err, 0, "verification read error must leave zero schedules visible");
+
+        // 2. Force a mismatch after INSERT and simultaneously block DELETE: an autocommit INSERT +
+        // best-effort DELETE leaves the tampered row committed; an atomic transaction rolls it back
+        // without needing DELETE at all, leaving zero schedules visible.
+        db.execute_batch(
+            "CREATE TRIGGER tamper_script AFTER INSERT ON schedules BEGIN
+                UPDATE schedules SET script = 'tampered()' WHERE id = NEW.id;
+             END;
+             CREATE TRIGGER block_delete BEFORE DELETE ON schedules BEGIN
+                SELECT RAISE(ABORT, 'delete blocked');
+             END;",
+        )
+        .unwrap();
+
+        let err = create_proposed_schedule(&mut db, &home, &proposal, "claude", Some(CHAT)).unwrap_err();
+        assert!(err.contains("differed from what the card showed"), "unexpected err: {err}");
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "failed verification must leave zero schedules visible in SQLite");
+
+        // 3. Clean verification commits exactly one row.
+        db.execute_batch("DROP TRIGGER tamper_script; DROP TRIGGER block_delete;").unwrap();
+        let created = create_proposed_schedule(&mut db, &home, &proposal, "claude", Some(CHAT)).unwrap();
+        assert_eq!(created["name"], proposal.name);
+        let count_ok: i64 = db.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0)).unwrap();
+        assert_eq!(count_ok, 1, "clean verification must commit the proposed schedule");
     }
 }

@@ -794,6 +794,7 @@ async fn propose_script(
     token_session: String,
     args: Map<String, Value>,
 ) -> Result<Value, Failure> {
+    let token_session_recheck = token_session.clone();
     let setup = api::db(s.clone(), move |db| {
         let (chat, orig) = match resolve_chat(db, &token_session) {
             Ok(c) => c,
@@ -840,10 +841,16 @@ async fn propose_script(
         }
     }
 
-    let now_provider = api::db(s.clone(), |db| Ok(view::default_provider(db)))
-        .await
-        .unwrap_or_else(|_| "claude".into());
-    if let Some(stale) = proposals::proposal_stale_reason(&proposal, &provider_id, &now_provider) {
+    let (now_provider, live_roots) = api::db(s.clone(), move |db| {
+        let provider = view::default_provider(db);
+        let roots = resolve_chat(db, &token_session_recheck)
+            .map(|(c, _)| vec![c.project_path])
+            .unwrap_or_default();
+        Ok((provider, roots))
+    })
+    .await
+    .unwrap_or_else(|_| ("claude".into(), vec![]));
+    if let Some(stale) = proposals::proposal_stale_reason_in(&proposal, &provider_id, &now_provider, &live_roots) {
         return Ok(json_result(
             &json!({
                 "done": false,

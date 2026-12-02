@@ -859,8 +859,10 @@ async fn propose_script(ctx: &Ctx<'_>, args: &Value) -> Answer {
     }
     ctx.approve(PROPOSE_SCRIPT, input, summary).await?;
 
+    let live_projects = ctx.registered_projects().await;
+    let live_roots: Vec<String> = live_projects.iter().map(|p| p.path.clone()).collect();
     let now_provider = provider_now(ctx.s).await;
-    if let Some(reason) = proposals::proposal_stale_reason(&proposal, &provider, &now_provider) {
+    if let Some(reason) = proposals::proposal_stale_reason_in(&proposal, &provider, &now_provider, &live_roots) {
         return Err(Refusal::NotApproved(json!({
             "outcome": "stale",
             "action": PROPOSE_SCRIPT,
@@ -869,26 +871,36 @@ async fn propose_script(ctx: &Ctx<'_>, args: &Value) -> Answer {
         })));
     }
     // Named as its creator, so this Assistant chat's footer chip lists the schedule.
-    let mut post = proposals::proposal_route_body(&proposal);
-    post["created_by_session_id"] = json!(ctx.session);
-    let res = (ctx.route)("POST", "/api/schedules".into(), Some(post)).await;
-    let Some(created) = res.data.clone().filter(|_| res.ok) else {
-        return text(format!("Not created: {}", res.error.clone().unwrap_or_else(|| format!("the route answered {}", res.status))));
-    };
-    // The route answers a view (inputs parsed, no secrets); the stored row is what runs, so that is compared.
-    let created_id = created["id"].as_i64().unwrap_or(0);
-    let stored = api::db(ctx.s.clone(), move |db| Ok(crate::schedules::store::get(db, created_id)?))
-        .await
-        .ok()
-        .flatten();
-    let mismatch = match stored.as_ref() {
-        Some(row) => proposals::proposal_mismatch(row, &proposal, &provider),
-        None => Some("schedule itself"),
-    };
-    if let Some(mismatch) = mismatch {
-        let _ = (ctx.route)("DELETE", path_of(created_id, ""), None).await;
-        return text(format!("Not created: the stored {mismatch} differed from what the card showed, so it was removed again."));
+    if !crate::schedules::owner::chat_id(ctx.session) {
+        return text("Not created: created_by_session_id must be a chat id");
     }
+    let home = ctx.s.home.clone();
+    let live = ctx.s.schedules.live();
+    let session = ctx.session.to_owned();
+    let provider_for_db = provider.clone();
+    let proposal_for_db = proposal.clone();
+    let created = api::db(ctx.s.clone(), move |db| {
+        let row = match proposals::create_proposed_schedule(
+            db,
+            &home,
+            &proposal_for_db,
+            &provider_for_db,
+            Some(&session),
+        ) {
+            Ok(row) => row,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut views = crate::schedules::view::overviews(db, &home, &live, vec![row])?;
+        Ok(Ok(views.remove(0)))
+    })
+    .await;
+    let created = match created {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return text(e),
+        Err(e) => return text(format!("Not created: {}", e.1)),
+    };
+    crate::schedules::announce(ctx.s);
+    ctx.s.schedules.rearm();
     let mut sched = view(&created, Some(project), &machine_zone());
     if let Some(obj) = sched.as_object_mut() {
         obj.remove("prompt");
