@@ -511,7 +511,9 @@ impl Gatekeeper {
         let locked = |g: Gate| g != Gate::Open;
         let (locked_direct, locked_relay) = (locked(st.lockouts.path(Path::Direct).gate(now)), locked(st.lockouts.path(Path::Relay).gate(now)));
         let locked_tunnel = locked(st.lockouts.path(Path::Tunnel).gate(now));
-        Overview { session, locked_direct, locked_relay, locked_tunnel, tunnel, direct_origin: (!direct_origin.is_empty()).then_some(direct_origin) }
+        let count = |p: Path| st.credentials.credentials.iter().filter(|c| c.path == p).count();
+        let passkeys = [count(Path::Direct), count(Path::Relay), count(Path::Tunnel)];
+        Overview { session, locked_direct, locked_relay, locked_tunnel, tunnel, direct_origin: (!direct_origin.is_empty()).then_some(direct_origin), passkeys }
     }
 }
 
@@ -530,6 +532,8 @@ pub struct Overview {
     /// The tunnel door's hostname and whether it has full rights.
     pub tunnel: Option<(String, bool)>,
     pub direct_origin: Option<String>,
+    /// Enrolled passkeys per door: direct, relay, tunnel.
+    pub passkeys: [usize; 3],
 }
 
 #[allow(clippy::too_many_arguments)]

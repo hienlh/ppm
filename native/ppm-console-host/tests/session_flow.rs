@@ -273,6 +273,17 @@ fn enrolling_a_passkey_is_logged_with_its_device_name() {
     assert_eq!(w.logs.lock().unwrap().iter().filter(|l| l.contains("passkey enrolled")).count(), 1);
 }
 
+/// `status` counts the passkeys enrolled on each door.
+#[test]
+fn the_overview_counts_passkeys_per_door() {
+    let w = World::new(SurfaceKind::None);
+    assert_eq!(w.gate.overview(w.now()).passkeys, [0, 0, 0]);
+    let (_l1, _v1, _s1, _svc1) = enroll(&w, Path::Direct, Some("nPHONE"), 42, &Authenticator::new(42));
+    let (_l2, _v2, _s2, _svc2) = enroll(&w, Path::Relay, None, 43, &Authenticator::new(43));
+    let (_l3, _v3, _s3, _svc3) = enroll(&w, Path::Relay, None, 44, &Authenticator::new(44));
+    assert_eq!(w.gate.overview(w.now()).passkeys, [1, 2, 0]);
+}
+
 #[test]
 fn a_session_is_view_only_until_control_is_turned_on() {
     let w = World::new(SurfaceKind::Login);

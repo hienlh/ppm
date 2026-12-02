@@ -33,6 +33,9 @@ pub struct Facts {
     /// The tunnel door's hostname and whether it has full rights, when one is set up.
     pub tunnel: Option<(String, bool)>,
     pub locked_tunnel: bool,
+    /// Enrolled passkeys per door: direct, relay, tunnel. A count that grows unexpectedly is the
+    /// sign of a passkey nobody meant to add; the list itself is the admin pipe's.
+    pub passkeys: [usize; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +111,7 @@ pub fn answer(line: &str, facts: impl FnOnce() -> Facts) -> Answer {
                 "session": session,
                 "tunnel": f.tunnel.as_ref().map(|(host, full)| json!({"hostname": host, "rights": if *full { "full" } else { "user" }})),
                 "lockout": {"direct": f.locked_direct, "relay": f.locked_relay, "tunnel": f.locked_tunnel},
+                "passkeys": {"direct": f.passkeys[0], "relay": f.passkeys[1], "tunnel": f.passkeys[2]},
             });
             if let Some(e) = f.expires_at_ms {
                 v["expiresAt"] = json!(e);
@@ -149,6 +153,7 @@ mod tests {
             locked_relay: true,
             tunnel: Some(("console.example.com".into(), false)),
             locked_tunnel: false,
+            passkeys: [2, 1, 0],
         }
     }
 
@@ -170,6 +175,7 @@ mod tests {
         assert_eq!(s["session"], json!({"path": "relay", "since": 1_700_000_000_000u64}));
         assert_eq!(s["lockout"], json!({"direct": false, "relay": true, "tunnel": false}));
         assert_eq!(s["tunnel"], json!({"hostname": "console.example.com", "rights": "user"}));
+        assert_eq!(s["passkeys"], json!({"direct": 2, "relay": 1, "tunnel": 0}), "counts only, never ids or keys");
         assert!(s.get("expiresAt").is_none() && s.get("runEndsAt").is_none(), "a real install has neither");
         let mut test = facts();
         test.real = false;

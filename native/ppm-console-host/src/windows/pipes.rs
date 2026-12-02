@@ -348,6 +348,7 @@ mod tests {
                 locked_relay: false,
                 tunnel: None,
                 locked_tunnel: false,
+                passkeys: [0, 0, 0],
             })
         })
     }
