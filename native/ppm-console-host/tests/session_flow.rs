@@ -258,10 +258,11 @@ fn a_session_is_view_only_until_control_is_turned_on() {
     assert_eq!(w.screen.presses(), 2, "with control on, the press reaches the console");
 }
 
-/// The relay acts with the signed-in user's rights (security design D18.4): it sees every surface,
-/// and input or Ctrl+Alt+Del on sign-in, lock, UAC and elevated windows is the direct path's job.
+/// The owner's decision (security design D18.4): the relay has the direct path's rights. It clicks
+/// UAC and admin windows, and sends Ctrl+Alt+Del from the lock screen; the session says it is not
+/// capped, and there is nothing to confirm.
 #[test]
-fn the_relay_sees_uac_and_elevated_windows_but_never_acts_on_them() {
+fn the_relay_acts_on_uac_admin_windows_and_the_lock_screen_like_the_direct_path() {
     let w = World::new(SurfaceKind::Uac);
     let auth = Authenticator::new(2);
     let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 2, &auth);
@@ -271,26 +272,34 @@ fn the_relay_sees_uac_and_elevated_windows_but_never_acts_on_them() {
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut link, &mut v, "control");
     link.send(&v.seal(&press())).unwrap();
-    let b = next(&mut link, &mut v, "blocked");
-    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-direct"), Some("uac")));
-    // (confirm-begin here would be refused with the same reason on the same surface, which the
-    // session does not repeat within 2 s; the admin-window test below checks it.)
     *w.screen.surface.lock().unwrap() = SurfaceKind::Elevated;
     std::thread::sleep(Duration::from_millis(60));
     link.send(&v.seal(&press())).unwrap();
-    let b = next(&mut link, &mut v, "blocked");
-    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-direct"), Some("elevated")));
     *w.screen.surface.lock().unwrap() = SurfaceKind::Lock;
     std::thread::sleep(Duration::from_millis(60));
     link.send(&v.seal(&json!({"t":"sas"}))).unwrap();
-    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "needs-direct", "Ctrl+Alt+Del too");
     link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
-    next(&mut link, &mut v, "pong");
-    assert_eq!(w.screen.presses(), 0, "nothing reached the console");
+    // Nothing is blocked: the first message back is the pong (pictures and surface reports aside).
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < end, "no pong");
+        let Some(f) = link.recv(Duration::from_millis(50)).unwrap() else { continue };
+        let (kind, pt) = v.open_any(&f);
+        if kind != KIND_CONTROL {
+            continue;
+        }
+        let m: Value = serde_json::from_slice(&pt).unwrap();
+        match m["t"].as_str() {
+            Some("pong") => break,
+            Some("blocked") => panic!("the relay was blocked: {m}"),
+            _ => {}
+        }
+    }
+    assert_eq!(w.screen.presses(), 2, "both presses reached the console, on UAC and on the admin window");
 }
 
 #[test]
-fn relay_input_on_the_normal_desktop_goes_guarded_and_direct_input_does_not() {
+fn relay_and_direct_input_both_go_unguarded() {
     let w = World::new(SurfaceKind::None);
     let (mut link, mut v, _s, _svc) = enroll(&w, Path::Relay, None, 12, &Authenticator::new(12));
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
@@ -298,7 +307,7 @@ fn relay_input_on_the_normal_desktop_goes_guarded_and_direct_input_does_not() {
     link.send(&v.seal(&press())).unwrap();
     link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
     next(&mut link, &mut v, "pong");
-    assert_eq!(*w.screen.guarded.lock().unwrap(), vec![true], "the worker must check what the click lands on");
+    assert_eq!(*w.screen.guarded.lock().unwrap(), vec![false], "full rights: nothing for the worker to check");
     let w2 = World::new(SurfaceKind::None);
     let (mut l2, mut v2, _s2, _svc2) = enroll(&w2, Path::Direct, Some("nPHONE"), 13, &Authenticator::new(13));
     l2.send(&v2.seal(&json!({"t":"control","enabled":true}))).unwrap();
@@ -309,12 +318,25 @@ fn relay_input_on_the_normal_desktop_goes_guarded_and_direct_input_does_not() {
     assert_eq!(*w2.screen.guarded.lock().unwrap(), vec![false]);
 }
 
-/// On the normal desktop, the worker refuses a relay click that lands on an admin window; the
-/// viewer is told it is the direct path's job, and nothing opens it to the relay.
+/// Tunnel input on the normal desktop goes guarded: the worker checks what the click lands on.
 #[test]
-fn a_relay_click_refused_on_an_admin_window_is_the_direct_paths_job() {
+fn tunnel_input_on_the_normal_desktop_goes_guarded() {
     let w = World::new(SurfaceKind::None);
-    let (mut link, mut v, _session, _svc) = enroll(&w, Path::Relay, None, 14, &Authenticator::new(14));
+    let (mut link, mut v, _s, _svc) = enroll(&w, Path::Tunnel, None, 32, &Authenticator::new(32));
+    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut link, &mut v, "control");
+    link.send(&v.seal(&press())).unwrap();
+    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
+    next(&mut link, &mut v, "pong");
+    assert_eq!(*w.screen.guarded.lock().unwrap(), vec![true], "the worker must check what the click lands on");
+}
+
+/// On the normal desktop, the worker refuses a capped session's click that lands on an admin
+/// window; the viewer is told it is the direct path's job, and nothing opens it.
+#[test]
+fn a_tunnel_click_refused_on_an_admin_window_is_the_direct_paths_job() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, _session, _svc) = enroll(&w, Path::Tunnel, None, 14, &Authenticator::new(14));
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut link, &mut v, "control");
     *w.screen.refused_target.lock().unwrap() = 4242;
@@ -551,9 +573,10 @@ fn the_clipboard_works_on_the_desktop_with_control_and_nowhere_else() {
     let b = next(&mut link, &mut v, "blocked");
     assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("not-desktop"), Some("lock")));
 }
-/// Privacy mode needs control and the direct path, and goes off when the session ends.
+/// Privacy mode needs control and full rights (the direct path or the relay), and goes off when the
+/// session ends. A capped session is refused (the tunnel door's test checks that).
 #[test]
-fn privacy_mode_is_direct_only_and_ends_with_the_session() {
+fn privacy_mode_needs_control_and_full_rights_and_ends_with_the_session() {
     let w = World::new(SurfaceKind::None);
     let (mut link, mut v, session, svc) = enroll(&w, Path::Direct, Some("nPHONE"), 10, &Authenticator::new(10));
     assert_eq!(session["caps"]["privacy"], true);
@@ -572,7 +595,7 @@ fn privacy_mode_is_direct_only_and_ends_with_the_session() {
     r.send(&rv.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut r, &mut rv, "control");
     r.send(&rv.seal(&json!({"t":"privacy","on":true}))).unwrap();
-    assert_eq!(next(&mut r, &mut rv, "blocked")["reason"], "needs-direct");
+    assert_eq!(next(&mut r, &mut rv, "privacy")["on"], true, "the relay has full rights");
 }
 /// Sound is off until the viewer asks; then each Opus packet goes out as one audio frame with
 /// its header, nothing from before the request, and it is off again for the next session.
@@ -654,6 +677,7 @@ fn the_tunnel_door_acts_with_the_users_rights_unless_an_admin_gave_it_full_right
     let mut auth = Authenticator::new(15);
     let (mut link, mut v, session, _svc) = enroll(&w, Path::Tunnel, None, 15, &auth);
     assert_eq!((session["path"].as_str(), session["caps"]["enrollCode"].as_bool()), (Some("tunnel"), Some(false)));
+    assert_eq!(session["capped"].as_bool(), Some(true), "the session says it is capped");
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut link, &mut v, "control");
     link.send(&v.seal(&press())).unwrap();
@@ -673,7 +697,7 @@ fn the_tunnel_door_acts_with_the_users_rights_unless_an_admin_gave_it_full_right
     let mut v2 = Viewer::new(Path::Tunnel, 16);
     handshake(&mut l2, &mut v2);
     l2.send(&v2.seal(&auth.assert(&v2.th(), TUNNEL_RP, TUNNEL_ORIGIN))).unwrap();
-    next(&mut l2, &mut v2, "session");
+    assert_eq!(next(&mut l2, &mut v2, "session")["capped"].as_bool(), Some(false), "a door given full rights is not capped");
     l2.send(&v2.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut l2, &mut v2, "control");
     l2.send(&v2.seal(&press())).unwrap();

@@ -5,13 +5,12 @@
 //!   that was only meant to scroll must not click on the sign-in screen.
 //! - **Letting go always passes.** Key-up, button-up and release-all go through even with control
 //!   off, so turning control off mid-drag never leaves a button held on the console.
-//! - **The relay acts with the signed-in user's rights only.** The relay through PPM sees every
-//!   surface but clicks and types only where the user it runs as already could: the normal desktop,
-//!   never sign-in, lock, UAC, the secure desktop or an elevated window (`blocked{needs-direct}`).
-//!   Whoever can change PPM runs as that user already, so a relay passkey they enroll gains them
-//!   nothing. Acting on those surfaces is the direct path's job (security design D18.4). The
-//!   per-action passkey confirmation that used to open them to the relay is kept, switched off by
-//!   [`RELAY_CONFIRMATIONS`], should that decision be revisited.
+//! - **The relay has the direct path's rights.** The owner chose this knowing the cost (security
+//!   design D18.4): while a relay session is open, any program running as the signed-in user,
+//!   PPM included, can act through it on sign-in, lock, UAC, the secure desktop and admin windows.
+//!   Only the tunnel door keeps the signed-in user's rights by default (`blocked{needs-direct}` on
+//!   those surfaces) unless an administrator gave it full rights. The per-action passkey
+//!   confirmation for capped sessions is kept, switched off by [`RELAY_CONFIRMATIONS`].
 //! - **Pinned to who opened it.** A session belongs to one passkey, one path and, on the direct
 //!   path, one Tailscale device; a resume from anywhere else is refused. It lasts at most eight
 //!   hours and can be resumed for 60 seconds after the connection drops.
@@ -28,8 +27,8 @@ pub const MAX_SESSION_MS: u64 = 8 * 60 * 60 * 1000;
 pub const RESUME_WINDOW_MS: u64 = 60 * 1000;
 /// How long one confirmation lets the relay act on the surface it was given for.
 pub const CONFIRM_WINDOW_MS: u64 = 10 * 1000;
-/// Whether a passkey confirmation can open sensitive surfaces to the relay. Off: the relay stays
-/// at the signed-in user's rights (security design D18.4).
+/// Whether a passkey confirmation can open sensitive surfaces to a capped session. Off: a capped
+/// session (the tunnel door with the signed-in user's rights) stays at those rights.
 pub const RELAY_CONFIRMATIONS: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +41,8 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPolicy {
     pub path: Path,
-    /// Acts with the signed-in user's rights only: the relay always, the tunnel door unless an
-    /// admin gave it full rights (security design D18.4, D19.0).
+    /// Acts with the signed-in user's rights only: the tunnel door unless an admin gave it full
+    /// rights (security design D19.0). The direct path and the relay never are (D18.4).
     capped: bool,
     pub control: bool,
     credential_id: String,
@@ -57,7 +56,7 @@ pub struct SessionPolicy {
 
 impl SessionPolicy {
     pub fn open(path: Path, credential_id: &str, node_id: Option<&str>, now_ms: u64) -> Self {
-        Self { path, capped: path != Path::Direct, control: false, credential_id: credential_id.into(), node_id: node_id.map(str::to_string), started_ms: now_ms, dropped_at_ms: None, confirmed: None }
+        Self { path, capped: path == Path::Tunnel, control: false, credential_id: credential_id.into(), node_id: node_id.map(str::to_string), started_ms: now_ms, dropped_at_ms: None, confirmed: None }
     }
 
     /// Full rights for a tunnel session whose door an admin set up for them; nothing else changes.
@@ -229,7 +228,7 @@ pub fn clipboard_decision(control: bool, capped: bool, surface: SurfaceKind) -> 
 }
 
 /// Whether a session may turn privacy mode on now (security design D16): it blocks the machine's
-/// own mouse and keyboard, which the signed-in user cannot do, so the relay never may (D18.4);
+/// own mouse and keyboard, which the signed-in user cannot do, so a capped session never may;
 /// with control on, from the normal desktop. Turning it off is always allowed.
 pub fn privacy_decision(control: bool, capped: bool, surface: SurfaceKind) -> Result<(), BlockedReason> {
     if !control {
@@ -310,32 +309,51 @@ mod tests {
         assert_eq!(s.decide(&msg(PRESSES[1]), SurfaceKind::Unknown, 0, 0), Decision::Drop(None), "an application's own desktop is never touched");
     }
 
-    /// The relay acts with the signed-in user's rights: sensitive surfaces are the direct path's,
-    /// whatever confirmation was granted, while the switch is off.
+    /// The owner's decision (security design D18.4): the relay has the direct path's rights, on
+    /// every surface, with no confirmation and nothing carried down to the worker to check.
     #[test]
-    fn the_relay_never_acts_on_a_sensitive_surface() {
-        assert!(!RELAY_CONFIRMATIONS, "the owner's decision (security design D18.4): the relay stays at user rights");
+    fn the_relay_has_the_direct_path_s_rights() {
         let mut relay = SessionPolicy::open(Path::Relay, "cred", None, 0);
+        assert!(!relay.capped());
         relay.control = true;
-        relay.grant_confirm(SurfaceKind::Uac, 0, u64::MAX);
+        for surface in ALL_SURFACES {
+            assert_eq!(relay.decide(&msg(PRESSES[1]), *surface, 0, 0), Decision::Pass, "{surface:?}");
+        }
+        assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 0, 0), Decision::Pass, "Ctrl+Alt+Del from the lock screen");
+        assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None, 0, 0), Decision::Drop(None), "Ctrl+Alt+Del only from sign-in or lock");
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Unknown, 0, 0), Decision::Drop(None), "an application's own desktop is never touched");
+        assert_eq!(relay.approval(SurfaceKind::Uac, 0, 0), None, "no approval to check: full rights");
+        assert_eq!(relay.confirm_target(SurfaceKind::Uac, 0, 0), None, "nothing to confirm");
+    }
+
+    /// The tunnel door keeps the signed-in user's rights unless an admin gave it full rights:
+    /// sensitive surfaces are refused whatever confirmation was granted, while the switch is off.
+    #[test]
+    fn the_tunnel_door_never_acts_on_a_sensitive_surface_by_default() {
+        assert!(!RELAY_CONFIRMATIONS);
+        let mut tunnel = SessionPolicy::open(Path::Tunnel, "cred", None, 0);
+        assert!(tunnel.capped());
+        tunnel.control = true;
+        tunnel.grant_confirm(SurfaceKind::Uac, 0, u64::MAX);
         for surface in [SurfaceKind::Login, SurfaceKind::Lock, SurfaceKind::Uac, SurfaceKind::Secure, SurfaceKind::Elevated] {
             for m in PRESSES {
-                assert_eq!(relay.decide(&msg(m), surface, 0, 0), Decision::Drop(Some(BlockedReason::NeedsDirect)), "{surface:?} {m}");
+                assert_eq!(tunnel.decide(&msg(m), surface, 0, 0), Decision::Drop(Some(BlockedReason::NeedsDirect)), "{surface:?} {m}");
             }
             for m in RELEASES {
-                assert_eq!(relay.decide(&msg(m), surface, 0, 0), Decision::Pass, "letting go always passes");
+                assert_eq!(tunnel.decide(&msg(m), surface, 0, 0), Decision::Pass, "letting go always passes");
             }
         }
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::None, 0, 0), Decision::Pass, "the normal desktop is the user's");
-        assert_eq!(relay.confirm_target(SurfaceKind::Uac, 0, 0), None, "nothing to confirm");
-        let mut direct = SessionPolicy::open(Path::Direct, "cred", Some("nPHONE"), 0);
-        direct.control = true;
-        assert_eq!(direct.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 0), Decision::Pass, "the direct path reaches UAC");
+        assert_eq!(tunnel.decide(&msg(PRESSES[1]), SurfaceKind::None, 0, 0), Decision::Pass, "the normal desktop is the user's");
+        assert_eq!(tunnel.confirm_target(SurfaceKind::Uac, 0, 0), None, "nothing to confirm");
+        let mut full = SessionPolicy::open(Path::Tunnel, "cred", None, 0).with_full_rights();
+        assert!(!full.capped());
+        full.control = true;
+        assert_eq!(full.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 0), Decision::Pass, "a door given full rights reaches UAC");
     }
 
     #[test]
-    fn with_confirmations_on_the_relay_needs_one_on_every_sensitive_surface_and_only_there() {
-        let mut relay = SessionPolicy::open(Path::Relay, "cred", None, 0);
+    fn with_confirmations_on_a_capped_session_needs_one_on_every_sensitive_surface_and_only_there() {
+        let mut relay = SessionPolicy::open(Path::Tunnel, "cred", None, 0);
         relay.control = true;
         for surface in [SurfaceKind::Login, SurfaceKind::Lock, SurfaceKind::Uac, SurfaceKind::Secure, SurfaceKind::Elevated] {
             for m in PRESSES {
@@ -353,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_confirmation_holds_for_its_surface_until_its_window_ends_or_the_surface_changes() {
-        let mut relay = SessionPolicy::open(Path::Relay, "cred", None, 0);
+        let mut relay = SessionPolicy::open(Path::Tunnel, "cred", None, 0);
         relay.control = true;
         relay.grant_confirm(SurfaceKind::Uac, 0, 1_000 + CONFIRM_WINDOW_MS);
         assert_eq!(relay.decide_with(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 1_000, true), Decision::Pass);

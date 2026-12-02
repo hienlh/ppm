@@ -40,7 +40,7 @@ pub const NONCE_LEN: usize = 32;
 /// doors' handshakes can never be confused.
 ///
 /// - `Direct`: the service's own page over Tailscale. Full rights.
-/// - `Relay`: through PPM. The signed-in user's rights only (security design D18.4).
+/// - `Relay`: through PPM. The direct path's rights, by the owner's choice (security design D18.4).
 /// - `Tunnel`: the service's own page on the owner's Cloudflare hostname (D19). The user's rights
 ///   unless an admin turned full rights on for it; see `TunnelDoor::full`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

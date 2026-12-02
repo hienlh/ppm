@@ -226,7 +226,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     let session = ServiceMsg::Session {
         session_id: g.session_id.clone(),
         path,
-        capped: false,
+        capped: g.capped,
         control: gate.control(g),
         displays: displays(&view),
         display: shown(&view) as u16,
