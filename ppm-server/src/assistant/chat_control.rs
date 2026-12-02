@@ -99,14 +99,48 @@ impl ChatControl for Control {
                 .map(|i| json!({"data":i.data,"mediaType":i.media_type}))
                 .collect();
             let chat =
-                socket::open_assistant(server, request.session_id, request.provider_id == "codex")
+                socket::open_assistant(server.clone(), request.session_id.clone(), request.provider_id == "codex")
                     .await
                     .map_err(|e| e.1)?;
+            let target_canon = server.chats.assistant_canonical(&request.session_id);
+            let base = if request.origin == "telegram" {
+                crate::schedules::neutralize_ppm_tags(
+                    &super::report_tools::neutralize_block_markers(&request.text),
+                )
+            } else {
+                request.text
+            };
+            let content = match request.reply_to {
+                Some(mut reply) => {
+                    if request.origin != "telegram" {
+                        return Err("Only a Telegram message carries a reply reference.".into());
+                    }
+                    let reply_canon = server.chats.assistant_canonical(&reply.session_id);
+                    let valid_id = |s: &str| !s.is_empty() && s.encode_utf16().count() <= 512;
+                    if reply_canon != target_canon
+                        || reply.provider_id != request.provider_id
+                        || !valid_id(&reply.session_id)
+                        || !valid_id(&reply.provider_id)
+                        || !valid_id(&reply.message_id)
+                        || reply.sdk_uuid.as_deref().is_some_and(|s| !valid_id(s))
+                        || !matches!(reply.role.as_str(), "user" | "assistant")
+                        || reply.timestamp.len() > 64
+                        || reply.timestamp.parse::<jiff::Timestamp>().is_err()
+                        || reply.quote.trim().is_empty()
+                        || reply.quote.chars().count() > 12_000
+                    {
+                        return Err("Invalid reply reference for this session.".into());
+                    }
+                    reply.session_id = target_canon;
+                    super::provenance::encode_reply(&base, &reply)
+                }
+                None => base,
+            };
             let queued = chat
                 .submit(json!({
                     "type": "message",
                     "clientMessageId": uuid::Uuid::new_v4().to_string(),
-                    "content": request.text,
+                    "content": content,
                     "images": images,
                     "priority": "next",
                     "_fromTelegram": request.origin == "telegram",

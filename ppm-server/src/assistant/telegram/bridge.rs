@@ -398,6 +398,7 @@ impl Bridge {
             Some(s) => CardReplies::new(Box::new(LiveActions(s.clone()))),
             None => CardReplies::none(),
         }),
+        scrubber: s.map(|s| s.vault.scrubber.clone()),
     });
     let dispatch = {
         let inbound = inbound.clone();
@@ -454,6 +455,17 @@ impl Bridge {
         }
         if let (Some(enabled), Some(in_ppm)) = (quiet_enabled_flag.clone(), in_ppm_flag.clone()) {
             m.set_silence(super::mirror::Silence { enabled, in_ppm });
+        }
+        if let Some(s) = s {
+            let s_prov = s.clone();
+            m.set_turn_untrusted(Arc::new(move |session_id| {
+                let canon = s_prov.chats.assistant_canonical(session_id);
+                s_prov.assistant_provenance.is_untrusted(&canon)
+            }));
+            let s_desc = s.clone();
+            m.set_describe_chat(Arc::new(move |session_id| {
+                super::wait_notes::describe_chat_from_server(&s_desc, session_id)
+            }));
         }
         let handle = m.spawn(p.lifecycle.subscribe());
         (m, handle)

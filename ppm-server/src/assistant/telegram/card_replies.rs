@@ -151,6 +151,10 @@ impl CardReplies {
     pub fn new(actions: Box<dyn Actions>) -> Self {
         Self { actions, pending: Mutex::default() }
     }
+    pub async fn find_card(&self, chat: &str, message_id: i64) -> Option<Value> {
+        self.actions.find(chat, message_id).await
+    }
+
     pub fn none() -> Self {
         Self::new(Box::new(NoActions))
     }

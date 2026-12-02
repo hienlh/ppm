@@ -172,14 +172,29 @@ impl ForwardEnv for Live {
         }
     }
 
-    fn send_to_assistant(&self, text: String, _card: Value, images: Vec<Image>) -> BoxFut<Result<(), String>> {
+    fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>) -> BoxFut<Result<(), String>> {
         let s = self.s.clone();
         Box::pin(async move {
             let Some(p) = ports::get() else { return Err("There is no main Assistant session to send it to.".to_owned()) };
-            let main = api::db(s, |db| Ok(super::sessions::main_id(db)?)).await.ok().flatten();
-            let Some(session_id) = main else { return Err("There is no main Assistant session to send it to.".to_owned()) };
+            let scrubber = s.vault.scrubber.clone();
+            let main = api::db(s, |db| {
+                let Some(id) = super::sessions::main_id(db)? else {
+                    return Ok(None);
+                };
+                let provider = super::sessions::resolve_assistant(db, &id)?
+                    .map(|(_, _, p)| p)
+                    .unwrap_or_else(|| "claude".to_owned());
+                Ok(Some((id, provider)))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((session_id, provider_id)) = main else { return Err("There is no main Assistant session to send it to.".to_owned()) };
+            let reply_to = (!card.is_null()).then(|| {
+                super::telegram::reply_quote::card_reply_reference(&card, &session_id, &provider_id, Some(&scrubber))
+            });
             p.control
-                .send_user_message(SendRequest { session_id, text, origin: "telegram", provider_id: "claude".into(), images })
+                .send_user_message(SendRequest { session_id, text, origin: "telegram", provider_id, images, reply_to })
                 .await
                 .map(|_| ())
         })

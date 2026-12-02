@@ -18,7 +18,9 @@ use super::{
     commands::{self, Ctx},
     photos::{fetch_photo, fetch_photos, Cap, DEFAULT_CAP},
     ports::{self, BoxFut, Delivery, Image, SendRequest},
+    own_answers,
     redact::redact_for_telegram,
+    reply_quote::{quote_telegram_message, to_reply_reference, BotSource, TelegramQuote},
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
     task_actions::TelegramTasks,
     task_card_extras,
@@ -84,6 +86,7 @@ struct Pending {
     text: String,
     images: Vec<Image>,
     card: Option<CardReplyMessage>,
+    quote: Option<TelegramQuote>,
 }
 
 /// An album replying to a card, gathered until its last photo has arrived.
@@ -136,6 +139,8 @@ pub struct Deps {
     pub desk: Option<Arc<CardsDesk>>,
     /// PPM Tasks deck, created-task cards, task messaging, and task-changes undo.
     pub tasks: Option<Arc<TasksBridge>>,
+    /// Scrubs vault secrets from quoted historical messages before attaching `<ppm-reply-v1>`.
+    pub scrubber: Option<crate::vault::scrubber::TurnSecretScrubber>,
 }
 
 pub struct Inbound {
@@ -323,12 +328,12 @@ impl Inbound {
     /// Sends a bundle as one message, the voice part (if any) last, and confirms its updates.
     /// A voice that answers a card or a task goes there instead (`answer_with_voice`).
     pub(super) async fn deliver_bundle(self: &Arc<Self>, chat: &str, bundle: &Bundle, voice: Option<VoicePart>) {
-        let (mut parts, images, words) = {
+        let (mut parts, images, words, quote) = {
             let b = bundle.lock().unwrap();
-            (b.parts.clone(), b.images.clone(), b.words.clone())
+            (b.parts.clone(), b.images.clone(), b.words.clone(), b.quote.clone())
         };
         if let (Some(aim), Some(v)) = (words, voice.as_ref()) {
-            self.answer_with_voice(chat, &aim, v).await;
+            self.answer_with_voice(chat, &aim, v, quote).await;
             self.confirm(bundle);
             return;
         }
@@ -339,7 +344,7 @@ impl Inbound {
             self.photo_sent_at.lock().unwrap().insert(chat.to_owned(), self.now());
         }
         if !parts.is_empty() || !images.is_empty() {
-            self.deliver(chat, parts.join("\n\n"), images).await;
+            self.deliver(chat, parts.join("\n\n"), images, quote).await;
         }
         self.confirm(bundle);
     }
@@ -363,7 +368,7 @@ impl Inbound {
         })
     }
 
-    async fn answer_with_voice(self: &Arc<Self>, chat: &str, aim: &VoiceWordsAim, voice: &VoicePart) {
+    async fn answer_with_voice(self: &Arc<Self>, chat: &str, aim: &VoiceWordsAim, voice: &VoicePart, quote: Option<TelegramQuote>) {
         let replied = aim.reply_to_message_id;
         let text = voice.transcript.clone();
         if let Some(said) = self.deps.approvals.typed(
@@ -430,7 +435,7 @@ impl Inbound {
                 return;
             }
         }
-        self.deliver(chat, encode_voice_part(voice), vec![]).await;
+        self.deliver(chat, encode_voice_part(voice), vec![], quote).await;
     }
 
     pub fn dispatch(self: &Arc<Self>, update: Value) {
@@ -808,11 +813,24 @@ impl Inbound {
             }
             return false;
         }
+        let quote = self.quote_of(chat, m).await;
         let date = m["date"].as_i64().unwrap_or(0);
         if (self.deps.now_ms)() - date * 1000 > BACKLOG_AGE_MS {
             self.flush(chat).await;
-            self.ask_about_backlog(chat, date, part, image.into_iter().collect(), update_id, None);
+            self.ask_about_backlog(chat, date, part, image.into_iter().collect(), update_id, None, quote);
             return false;
+        }
+        // A burst answers at most one message: a reply to another one sends what was gathered first.
+        let split_burst = {
+            let lanes = self.lanes.lock().unwrap();
+            let held_src = lanes
+                .get(chat)
+                .and_then(|l| l.gathered.as_ref())
+                .and_then(|b| b.lock().unwrap().quote.as_ref().map(|q| q.source_id.clone()));
+            matches!((&quote, &held_src), (Some(q), Some(h)) if q.source_id != *h)
+        };
+        if split_burst {
+            self.flush(chat).await;
         }
         let debounce = self.deps.backend.debounce_ms();
         let me = self.clone();
@@ -827,6 +845,9 @@ impl Inbound {
                 g.parts.push(part);
             }
             g.images.extend(image);
+            if g.quote.is_none() {
+                g.quote = quote;
+            }
             g.voice.is_some()
         };
         if let Some(t) = lane.timer.take() {
@@ -912,7 +933,9 @@ impl Inbound {
                 not_the_users,
                 voice: None,
             };
-            self.ask_about_backlog(chat, date, backlog_text, vec![], update_id, Some(card));
+            // Quoted too: when Run comes, the card may no longer take replies and the words go to the Assistant.
+            let quote = self.quote_of(chat, first).await;
+            self.ask_about_backlog(chat, date, backlog_text, vec![], update_id, Some(card), quote);
             return CardAnswerOutcome { handled: true, text, images: vec![], photos_tried: false };
         }
         let mut images: Vec<Image> = vec![];
@@ -987,11 +1010,32 @@ impl Inbound {
         let first_update = album.update_ids.first().copied().unwrap_or(0);
         let answered = self.answer_card_messages(chat, &messages, album.reply_to, first_update).await;
         if !answered.handled {
-            self.deliver(chat, answered.text, answered.images).await;
+            let quote = self.quote_of(chat, &messages[0]).await;
+            self.deliver(chat, answered.text, answered.images, quote).await;
         }
         for id in album.update_ids {
             (self.deps.delivered)(id);
         }
+    }
+
+    /// What the message replies to, quoted for the Assistant; `None` when it replies to nothing.
+    async fn quote_of(&self, chat: &str, m: &Value) -> Option<TelegramQuote> {
+        let replied = m.get("reply_to_message").filter(|v| v.is_object())?;
+        let replied_id = replied["message_id"].as_i64()?;
+        let source = if let Some(card) = self.deps.cards.find_card(chat, replied_id).await {
+            BotSource::Card(card)
+        } else if let Some(answer) = own_answers::answer_message(chat, replied_id) {
+            let clean = answer.trusted
+                && self
+                    .deps
+                    .backend
+                    .bound(chat)
+                    .is_some_and(|b| b.session_id == answer.session_id);
+            BotSource::Answer { clean }
+        } else {
+            BotSource::Notice
+        };
+        Some(quote_telegram_message(chat, replied, source, self.deps.scrubber.as_ref()))
     }
 
     async fn run_command(self: &Arc<Self>, chat: &str, update_id: i64, cmd: &commands::Parsed) {
@@ -1059,28 +1103,43 @@ impl Inbound {
             self.reply(chat, escape_html(&r), None);
             return false;
         }
+        let quote = self.quote_of(chat, m).await;
         if let Some(words) = self.voice_words_aim(chat, m).await {
             // Like typed words to a card or task, it is never merged into a gathered message: what was
             // gathered goes first, and nothing sent while it is read joins it.
             self.flush(chat).await;
             let bundle = Arc::new(Mutex::new(BundleData {
                 update_ids: vec![update_id],
+                quote,
                 words: Some(words),
                 ..Default::default()
             }));
             self.voice.start(self, chat, m, bundle, audio_ext);
             return true;
         }
-        // One voice per message: a burst a voice already owns is sent as it is.
-        let held_voice = self.lanes.lock().unwrap().get(chat).and_then(|l| l.gathered.as_ref()).is_some_and(|b| b.lock().unwrap().voice.is_some());
-        if held_voice {
+        // One voice per message, and a burst answers at most one message: either sends what was gathered.
+        let flush_first = {
+            let lanes = self.lanes.lock().unwrap();
+            lanes.get(chat).and_then(|l| l.gathered.as_ref()).is_some_and(|b| {
+                let g = b.lock().unwrap();
+                g.voice.is_some()
+                    || matches!((&quote, &g.quote), (Some(q), Some(h)) if q.source_id != h.source_id)
+            })
+        };
+        if flush_first {
             self.flush(chat).await;
         }
         let bundle = {
             let mut lanes = self.lanes.lock().unwrap();
             let lane = lanes.get_mut(chat).expect("a running lane exists");
             let bundle = lane.gathered.get_or_insert_with(Bundle::default).clone();
-            bundle.lock().unwrap().update_ids.push(update_id);
+            {
+                let mut g = bundle.lock().unwrap();
+                g.update_ids.push(update_id);
+                if g.quote.is_none() {
+                    g.quote = quote;
+                }
+            }
             if let Some(t) = lane.timer.take() {
                 t.abort();
             }
@@ -1097,7 +1156,7 @@ impl Inbound {
         self.reply(chat, voice_off_html(ready), markup);
     }
 
-    async fn deliver(&self, chat: &str, text: String, mut images: Vec<Image>) {
+    async fn deliver(&self, chat: &str, text: String, mut images: Vec<Image>, quote: Option<TelegramQuote>) {
         let Some(ports) = ports::get() else {
             return self.reply(chat, "⚠️ PPM's chat service is not running.".into(), None);
         };
@@ -1109,9 +1168,19 @@ impl Inbound {
             Ok(b) => b,
             Err(e) => return self.reply(chat, format!("⚠️ {}", escape_html(&e)), None),
         };
+        let reply_to = quote
+            .as_ref()
+            .map(|q| to_reply_reference(q, &bound.session_id, &bound.provider_id));
         let sent = ports
             .control
-            .send_user_message(SendRequest { session_id: bound.session_id, text, origin: "telegram", provider_id: bound.provider_id, images })
+            .send_user_message(SendRequest {
+                session_id: bound.session_id,
+                text,
+                origin: "telegram",
+                provider_id: bound.provider_id,
+                images,
+                reply_to,
+            })
             .await;
         match sent {
             Ok(Delivery::Inserted | Delivery::Queued | Delivery::Started) => {}
@@ -1119,14 +1188,23 @@ impl Inbound {
         }
     }
 
-    fn ask_about_backlog(&self, chat: &str, date: i64, text: String, images: Vec<Image>, update_id: i64, card: Option<CardReplyMessage>) {
+    fn ask_about_backlog(
+        &self,
+        chat: &str,
+        date: i64,
+        text: String,
+        images: Vec<Image>,
+        update_id: i64,
+        card: Option<CardReplyMessage>,
+        quote: Option<TelegramQuote>,
+    ) {
         let pending_id = format!("{chat}:{update_id}");
         {
             let mut all = self.backlog.lock().unwrap();
             while all.len() >= MAX_PENDING_BACKLOG {
                 all.remove(0);
             }
-            all.push((pending_id.clone(), Pending { chat_id: chat.to_owned(), text: text.clone(), images, card }));
+            all.push((pending_id.clone(), Pending { chat_id: chat.to_owned(), text: text.clone(), images, card, quote }));
         }
         let group = format!("backlog:{pending_id}");
         let button = |label: &str, run: bool| json!({"text":label,"callback_data":self.deps.codes.mint(chat, &group, Action::Backlog { pending_id: pending_id.clone(), run })});
@@ -1295,7 +1373,7 @@ impl Inbound {
                             return;
                         }
                     }
-                    self.deliver(chat, p.text, p.images).await;
+                    self.deliver(chat, p.text, p.images, p.quote).await;
                 }
             }
         }
@@ -1427,6 +1505,8 @@ pub mod tests {
         pub sent: Mutex<Vec<(String, String, &'static str)>>,
         /// The images of each message in `sent`, by position.
         pub images: Mutex<Vec<Vec<Image>>>,
+        /// The `<ppm-reply-v1>` references of each message in `sent`, by position.
+        pub replies: Mutex<Vec<Option<crate::assistant::provenance::DecodedReply>>>,
         pub running: Mutex<bool>,
         pub cancelled: Mutex<Vec<String>>,
         /// Approvals answered through `answer_approval`: session, request, the answer.
@@ -1439,6 +1519,7 @@ pub mod tests {
         }
         fn send_user_message(&self, r: SendRequest) -> BoxFut<Result<Delivery, String>> {
             self.images.lock().unwrap().push(r.images);
+            self.replies.lock().unwrap().push(r.reply_to);
             self.sent.lock().unwrap().push((r.session_id, r.text, r.origin));
             Box::pin(async { Ok(Delivery::Started) })
         }
@@ -1503,6 +1584,7 @@ pub mod tests {
             cards,
             desk: None,
             tasks: None,
+            scrubber: None,
         });
         Rig { inbound, fake, backend, control, delivered, now, queue }
     }
@@ -1880,6 +1962,7 @@ pub mod tests {
             scale: |_| Duration::ZERO,
             voice: Arc::new(super::super::voice::NoVoice),
             cards: Arc::new(CardReplies::none()),
+            scrubber: None,
         });
 
         approvals.shown(
@@ -1993,6 +2076,7 @@ pub mod tests {
             scale: |_| Duration::from_millis(40),
             voice: Arc::new(super::super::voice::NoVoice),
             cards: Arc::new(CardReplies::new(Box::new(SharedActions(actions.clone())))),
+            scrubber: None,
         });
 
         // Send 6 album photos replying to card message 77 (first two out of message_id order).
@@ -2034,5 +2118,178 @@ pub mod tests {
         let mut del = delivered.lock().unwrap().clone();
         del.sort();
         assert_eq!(del, vec![10, 11, 12, 13, 14, 15]);
+    }
+
+    #[tokio::test]
+    async fn reply_quotes_split_bursts_and_distinguish_clean_own_answers_from_outside_messages() {
+        let _g = PORTS_LOCK.lock().await;
+        let r = rig();
+        *r.backend.bound.lock().unwrap() = Some(Bound { session_id: "s-bound".into(), provider_id: "claude".into() });
+        *r.backend.debounce.lock().unwrap() = 50;
+
+        // Record a clean own answer for s-bound at message_id 501, and an untrusted answer at 502.
+        own_answers::record_answer_message("5", 501, own_answers::AnswerTurn::new("s-bound", true));
+        own_answers::record_answer_message("5", 502, own_answers::AnswerTurn::new("s-bound", false));
+
+        let date = r.now.load(Ordering::Relaxed) / 1000;
+        // Two replies in one debounce window quoting DIFFERENT messages must split into two deliveries.
+        r.inbound.dispatch(json!({
+            "update_id": 1,
+            "message": {
+                "message_id": 10,
+                "date": date,
+                "chat": {"id": 5, "type": "private"},
+                "from": {"id": 5},
+                "text": "Follow up on clean answer",
+                "reply_to_message": {"message_id": 501, "date": date - 10, "from": {"is_bot": true}, "text": "Original clean text"}
+            }
+        }));
+        r.inbound.dispatch(json!({
+            "update_id": 2,
+            "message": {
+                "message_id": 11,
+                "date": date,
+                "chat": {"id": 5, "type": "private"},
+                "from": {"id": 5},
+                "text": "Follow up on untrusted answer",
+                "reply_to_message": {"message_id": 502, "date": date - 5, "from": {"is_bot": true}, "text": "Untrusted text"}
+            }
+        }));
+        r.settle().await;
+
+        let sent = r.control.sent.lock().unwrap().clone();
+        let replies = r.control.replies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "different quoted sourceIds must flush and split burst: {sent:?}");
+        assert_eq!(sent[0].1, "Follow up on clean answer");
+        assert_eq!(sent[1].1, "Follow up on untrusted answer");
+
+        let q0 = replies[0].as_ref().expect("first reply has quote");
+        assert_eq!(q0.message_id, "telegram:5:501");
+        assert!(q0.quote.contains("PPM Assistant (its answer in this conversation)"));
+
+        let q1 = replies[1].as_ref().expect("second reply has quote");
+        assert_eq!(q1.message_id, "telegram-outside:5:502");
+        assert!(q1.quote.contains("not the user's words"));
+    }
+
+    #[tokio::test]
+    async fn album_whose_card_disappears_before_flush_falls_back_to_assistant_with_quote_of_first() {
+        use super::super::card_replies::{Actions, CardReplies};
+        use crate::assistant::card_actions::{Actor, Fail, Sent};
+        use std::sync::atomic::AtomicBool;
+
+        struct VanishingCardActions {
+            present: Arc<AtomicBool>,
+        }
+        impl Actions for VanishingCardActions {
+            fn find(&self, chat: &str, message_id: i64) -> BoxFut<Option<Value>> {
+                let hit = self.present.load(Ordering::SeqCst) && chat == "5" && message_id == 77;
+                Box::pin(async move { hit.then(|| json!({"id": "c-vanish", "status": "open"})) })
+            }
+            fn get(&self, _: &str) -> BoxFut<Option<Value>> {
+                Box::pin(async { None })
+            }
+            fn ok(&self, _: &str, _: Value, _: Actor) -> BoxFut<Result<Sent, Fail>> {
+                Box::pin(async { Err(Fail { status: 404, error: "gone".into(), card: None, question: None }) })
+            }
+            fn choose(&self, id: &str, b: Value, a: Actor) -> BoxFut<Result<Sent, Fail>> {
+                self.ok(id, b, a)
+            }
+            fn reply(&self, id: &str, b: Value, a: Actor) -> BoxFut<Result<Sent, Fail>> {
+                self.ok(id, b, a)
+            }
+        }
+
+        let _g = PORTS_LOCK.lock().await;
+        let present = Arc::new(AtomicBool::new(true));
+        let fake = Fake::new();
+        fake.add_file("vf1", "photos/v1.jpg", &[1u8; 4]);
+        fake.add_file("vf2", "photos/v2.jpg", &[2u8; 4]);
+        let backend = Arc::new(FakeBackend {
+            allowed_user: Mutex::new(Some(5)),
+            bound: Mutex::new(Some(Bound { session_id: "s-asst".into(), provider_id: "claude".into() })),
+            ..Default::default()
+        });
+        let control = Arc::new(FakeControl::default());
+        super::super::ports::install(Ports {
+            control: control.clone(),
+            lifecycle: tokio::sync::broadcast::channel::<Lifecycle>(8).0,
+        });
+        let c = Arc::new(client(&fake));
+        let queue = SendQueue::new(
+            c.clone(),
+            super::super::send_queue::Options { can_send: Arc::new(|_| true), scale: |_| Duration::ZERO },
+        );
+        let codes = Arc::new(Codes::system_clock());
+        let now = Arc::new(|| 1_700_000_000_000i64);
+        let approvals = ApprovalCards::for_backend(
+            queue.clone(),
+            codes.clone(),
+            super::super::state::Store::new(Default::default(), Arc::new(|_| {})),
+            backend.clone(),
+            now.clone(),
+        );
+        let inbound = Inbound::new(Deps {
+            approvals,
+            desk: None,
+            tasks: None,
+            client: c,
+            token: "1:x".into(),
+            queue: queue.clone(),
+            backend,
+            codes,
+            delivered: Arc::new(|_| {}),
+            now_ms: now,
+            scale: |_| Duration::from_millis(80),
+            voice: Arc::new(super::super::voice::NoVoice),
+            cards: Arc::new(CardReplies::new(Box::new(VanishingCardActions { present: present.clone() }))),
+            scrubber: None,
+        });
+
+        let replied_card_msg = json!({
+            "message_id": 77,
+            "date": 1_699_999_900,
+            "from": {"is_bot": true},
+            "text": "Manager card text before vanishing"
+        });
+        inbound.dispatch(json!({
+            "update_id": 1,
+            "message": {
+                "message_id": 201,
+                "date": 1_700_000_000,
+                "chat": {"id": 5, "type": "private"},
+                "from": {"id": 5},
+                "media_group_id": "alb-vanish",
+                "caption": "Album caption",
+                "photo": [{"file_id": "vf1", "width": 100, "height": 100, "file_size": 4}],
+                "reply_to_message": replied_card_msg
+            }
+        }));
+        inbound.dispatch(json!({
+            "update_id": 2,
+            "message": {
+                "message_id": 202,
+                "date": 1_700_000_000,
+                "chat": {"id": 5, "type": "private"},
+                "from": {"id": 5},
+                "media_group_id": "alb-vanish",
+                "photo": [{"file_id": "vf2", "width": 100, "height": 100, "file_size": 4}]
+            }
+        }));
+        // Card vanishes before the album debounce fires.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        present.store(false, Ordering::SeqCst);
+        inbound.settle().await;
+        queue.when_idle().await;
+
+        let sent = control.sent.lock().unwrap().clone();
+        let images = control.images.lock().unwrap().clone();
+        let replies = control.replies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "album fallback must deliver to Assistant once");
+        assert_eq!(sent[0].1, "Album caption");
+        assert_eq!(images[0].len(), 2, "both album photos delivered to Assistant");
+        let q = replies[0].as_ref().expect("fallback delivery must include quoteOf(first)");
+        assert_eq!(q.message_id, "telegram-outside:5:77");
+        assert!(q.quote.contains("Manager card text before vanishing"), "unexpected quote: {}", q.quote);
     }
 }
