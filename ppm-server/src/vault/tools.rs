@@ -134,6 +134,7 @@ fn request_context(s: &Server, db: &Connection, project: &str, session: &str) ->
             crate::assistant::full_mode::TurnOrigin::PpmUi => "ppm_ui",
             crate::assistant::full_mode::TurnOrigin::Watch => "watch",
             crate::assistant::full_mode::TurnOrigin::Session => "session",
+            crate::assistant::full_mode::TurnOrigin::Extension => "extension",
         })
         .map(str::to_string);
     let title: Option<String> = db

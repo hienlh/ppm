@@ -81,7 +81,9 @@ impl ChatControl for Control {
         })
     }
     fn turn_origin(&self, session_id: &str) -> Option<String> {
-        self.0.chats.turn_origin("__assistant__", session_id)
+        self.0
+            .chats
+            .any_turn_origin(session_id)
             .map(|origin| origin.channel().to_owned())
     }
     fn live_state(&self,session_id:&str)->Option<Live>{
@@ -99,7 +101,16 @@ impl ChatControl for Control {
                 socket::open_assistant(server, request.session_id, request.provider_id == "codex")
                     .await
                     .map_err(|e| e.1)?;
-            let queued=chat.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":request.text,"images":images,"_fromTelegram":request.origin=="telegram"})).map_err(|e|e.to_string())?;
+            let queued = chat
+                .submit(json!({
+                    "type": "message",
+                    "clientMessageId": uuid::Uuid::new_v4().to_string(),
+                    "content": request.text,
+                    "images": images,
+                    "priority": "next",
+                    "_fromTelegram": request.origin == "telegram",
+                }))
+                .map_err(|e| e.to_string())?;
             Ok(if queued {
                 Delivery::Queued
             } else {
@@ -107,15 +118,26 @@ impl ChatControl for Control {
             })
         })
     }
-    fn cancel_turn(&self, id: &str, _by: &'static str) -> BoxFut<bool> {
-        let cancelled = self.is_running(id) && self.0.chats.cancel("__assistant__", id).is_ok();
+    fn cancel_turn(&self, id: &str, by: &'static str) -> BoxFut<bool> {
+        let cancelled = self.0.chats.cancel_session_by(id, by);
         Box::pin(async move { cancelled })
     }
     fn is_running(&self, id: &str) -> bool {
-        self.0
-            .chats
-            .live("__assistant__", id)
-            .is_some_and(|c| c.running)
+        self.0.chats.session_live(id).is_some_and(|c| c.running)
+    }
+    fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &'static str) -> Option<String> {
+        let approved = answer["approved"] == true;
+        let canonical = self.0.chats.canonical_of(session_id);
+        if self.0.assistant_approvals.settle(session_id, request_id, approved)
+            || (canonical != session_id && self.0.assistant_approvals.settle(&canonical, request_id, approved))
+        {
+            return Some("answered".into());
+        }
+        self.0.chats.answer_approval(session_id, request_id, answer, by)
+    }
+    fn user_wrote(&self, session_id: &str) {
+        let canonical = self.0.chats.canonical_of(session_id);
+        self.0.collab_send_guards.user_wrote(&self.0, &[session_id, &canonical]);
     }
     fn deliver_user_words(&self, request: DeliverWords) -> BoxFut<Result<Delivered, String>> {
         let server = self.0.clone();
@@ -143,10 +165,11 @@ impl ChatControl for Control {
             })
             .await
             .map_err(|e| e.1)?;
-            let chat = socket::open_for_delivery(
+            let chat = socket::open_for_delivery_provider(
                 server,
                 request.project_name,
                 request.target_session_id.clone(),
+                &request.provider_id,
             )
             .await
             .map_err(|e| e.1)?;
@@ -155,7 +178,16 @@ impl ChatControl for Control {
                 .iter()
                 .map(|i| json!({"data":i.data,"mediaType":i.media_type}))
                 .collect();
-            let queued=chat.submit(json!({"type":"message","clientMessageId":request.client_message_id,"content":content,"images":images})).map_err(|e|e.to_string())?;
+            let queued = chat
+                .submit(json!({
+                    "type": "message",
+                    "clientMessageId": request.client_message_id,
+                    "content": content,
+                    "images": images,
+                    "priority": "next",
+                    "_origin": "session",
+                }))
+                .map_err(|e| e.to_string())?;
             Ok(Delivered {
                 session_id: request.target_session_id,
                 client_message_id: request.client_message_id,

@@ -11,12 +11,12 @@ pub(crate) fn existing(db: &Connection, date: &str) -> rusqlite::Result<Option<S
     ).optional()
 }
 
-pub(crate) fn create(db: &mut Connection, card: &Value, at: i64) -> crate::storage::Result<String> {
+pub(crate) fn create(db: &mut Connection, card: &Value, at: i64) -> crate::storage::Result<(String, bool)> {
     let date = card["payload"]["date"].as_str().ok_or("Digest date missing")?;
     let title = card["title"].as_str().ok_or("Digest title missing")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(id) = existing(&tx, date)? {
-        return Ok(id);
+        return Ok((id, false));
     }
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute(
@@ -25,7 +25,7 @@ pub(crate) fn create(db: &mut Connection, card: &Value, at: i64) -> crate::stora
         params![id, title, card["payload"].to_string(), at],
     )?;
     tx.commit()?;
-    Ok(id)
+    Ok((id, true))
 }
 
 #[cfg(test)]
@@ -39,9 +39,10 @@ mod tests {
         db.execute_batch(include_str!("schema.sql")).unwrap();
         let payload = json!({"date":"2026-12-01","projects":[]});
         let card = json!({"kind":"digest","title":"Morning digest","payload":payload,"wake":true});
-        let first = create(&mut db, &card, 1).unwrap();
+        let (first, created_first) = create(&mut db, &card, 1).unwrap();
+        assert!(created_first);
         assert_eq!(existing(&db, "2026-12-01").unwrap(), Some(first.clone()));
-        assert_eq!(create(&mut db, &card, 2).unwrap(), first);
+        assert_eq!(create(&mut db, &card, 2).unwrap(), (first, false));
         let (count, wake, text): (i64, String, String) = db.query_row(
             "SELECT count(*),wake,payload_json FROM assistant_cards", [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

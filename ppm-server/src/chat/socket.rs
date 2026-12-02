@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{broadcast, mpsc};
-use super::approval_queue::Cards;
+use super::approval_queue::{Cards, ResolvedCard};
 
 fn assistant_tool_allowed(name: &Value) -> bool {
     matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"
@@ -117,7 +117,7 @@ impl Chats {
     pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,approved:bool){
         if let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")){
             let mut state=h.state.lock().unwrap();
-            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(json!({"type":"approval_resolved","requestId":request,"approved":approved,"answers":null})));
+            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(ResolvedCard::answered(approved,Some("ws".into()),None)));
         }
     }
     pub(crate) fn open_query_tab(&self,p:&str,id:&str,e:Value)->Option<broadcast::Receiver<Value>>{
@@ -128,11 +128,44 @@ impl Chats {
         Some(rx)
     }
     pub(crate) fn cancel(&self, project:&str, id:&str)->crate::storage::Result<()> {
-        let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
-        if let Some(handle)=handle {
-            handle.commands.try_send(json!({"type":"cancel"}))?;
+        self.cancel_by(project, id, "ppm")
+    }
+    pub(crate) fn cancel_by(&self, project: &str, id: &str, by: &str) -> crate::storage::Result<()> {
+        let handle = {
+            let map = self.0.lock().unwrap();
+            if let Some(h) = map.get(&format!("{project}/{id}")) {
+                Some(h.clone())
+            } else {
+                let prefix = format!("{project}/");
+                map.iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .find(|(_, h)| h.preview.lock().unwrap().canonical.as_deref() == Some(id))
+                    .map(|(_, h)| h.clone())
+            }
+        };
+        if let Some(handle) = handle {
+            handle.commands.try_send(json!({"type": "cancel", "_cancelBy": by}))?;
         }
         Ok(())
+    }
+    /// Stops whichever live chat owns `id` (original or canonical) on behalf of `by`; false when idle or unknown.
+    pub(crate) fn cancel_session_by(&self, id: &str, by: &str) -> bool {
+        let handle = {
+            let map = self.0.lock().unwrap();
+            if let Some(h) = map.get(&format!("__assistant__/{id}")) {
+                Some(h.clone())
+            } else {
+                map.values()
+                    .find(|h| {
+                        let sid_match = h.state.lock().unwrap()["sessionId"] == id;
+                        sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(id)
+                    })
+                    .cloned()
+            }
+        };
+        let Some(handle) = handle else { return false };
+        let running = handle.state.lock().unwrap()["phase"] != "idle";
+        running && handle.commands.try_send(json!({"type": "cancel", "_cancelBy": by})).is_ok()
     }
     pub(crate) fn offer_card(&self,project:&str,id:&str,event:Value)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return false};
@@ -161,10 +194,70 @@ impl Chats {
         }
         None
     }
+    /// Who opened the running turn of any live chat matching `id` (original or canonical).
+    pub(crate) fn any_turn_origin(&self, id: &str) -> Option<crate::assistant::full_mode::TurnOrigin> {
+        if let Some(origin) = self.turn_origin("__assistant__", id) {
+            return Some(origin);
+        }
+        let handles: Vec<Handle> = self.0.lock().unwrap().values().cloned().collect();
+        for h in handles {
+            let sid_match = h.state.lock().unwrap()["sessionId"] == id;
+            let p = h.preview.lock().unwrap();
+            if sid_match || p.canonical.as_deref() == Some(id) {
+                return p.origin;
+            }
+        }
+        None
+    }
+    /// Answers a pending provider approval or question in any live chat (called by Telegram and Assistant cards).
+    pub(crate) fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, by: &str) -> Option<String> {
+        let handle = {
+            let map = self.0.lock().unwrap();
+            if let Some(h) = map.get(&format!("__assistant__/{session_id}")) {
+                Some(h.clone())
+            } else {
+                map.values()
+                    .find(|h| {
+                        let sid_match = h.state.lock().unwrap()["sessionId"] == session_id;
+                        sid_match || h.preview.lock().unwrap().canonical.as_deref() == Some(session_id)
+                    })
+                    .cloned()
+            }
+        };
+        let Some(handle) = handle else { return Some("stale".into()) };
+        let has = {
+            let state = handle.state.lock().unwrap();
+            handle.cards.lock().unwrap().has(&state, request_id)
+        };
+        if !has {
+            return Some("stale".into());
+        }
+        let mut cmd = json!({
+            "type": "approval_response",
+            "requestId": request_id,
+            "approved": answer["approved"] == true,
+            "_answerBy": by,
+        });
+        if let Some(a) = answer.get("answers").filter(|v| !v.is_null()) {
+            cmd["answers"] = a.clone();
+        }
+        if let Some(a) = answer.get("answersById").filter(|v| !v.is_null()) {
+            cmd["answersById"] = a.clone();
+        }
+        if handle.commands.try_send(cmd).is_ok() {
+            Some("answered".into())
+        } else {
+            Some("stale".into())
+        }
+    }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
         let mut state=h.state.lock().unwrap();
-        h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(json!({"type":"approval_resolved","requestId":request,"approved":answer.is_some_and(|a|a!="deny"),"answers":answer.map(|a|json!({"answer":a}))})));
+        let resolved = match answer {
+            Some(a) => ResolvedCard::answered(a != "deny", Some("ws".into()), Some(json!({"answer": a}))),
+            None => ResolvedCard::ended(false, "request_ended", true),
+        };
+        h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(resolved));
     }
     pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
@@ -331,6 +424,8 @@ struct Preview {
     space: bool,
     /// Who opened the running turn, as the server saw its first message (`None` between turns).
     origin: Option<crate::assistant::full_mode::TurnOrigin>,
+    /// Who will own the next turn opened from the queue behind the running turn (`nextTurnOrigin`).
+    next_origin: Option<crate::assistant::full_mode::TurnOrigin>,
     /// Whether this session has completed a turn and holds warm state (mirrors TS `hasStreamingSession`).
     warm: bool,
     /// Deferred subprocess restart waiting for the session's next idle moment.
@@ -696,19 +791,24 @@ pub(crate) async fn open_for_delivery(s: Server, project: String, session: Strin
     open_session(s, project, session, Provider::Claude, true).await.map(DeliveryChat)
 }
 
+/// Opens (or finds) an existing ordinary chat for server delivery using its declared provider.
+pub(crate) async fn open_for_delivery_provider(s: Server, project: String, session: String, provider_id: &str) -> Result<DeliveryChat, api::Failure> {
+    open_session(s, project, session, Provider::from_param(Some(provider_id)), true).await.map(DeliveryChat)
+}
+
 pub(crate) async fn open_assistant(s:Server, session:String, codex:bool)->Result<DeliveryChat,api::Failure>{
     open_session(s,"__assistant__".into(),session,if codex { Provider::Codex } else { Provider::Claude },false).await.map(DeliveryChat)
 }
 
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
     let handle=open_session(s,project,session,Provider::Claude,true).await?;
-    handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"_systemTurn":true})).map_err(|e|api::bad(e.to_string()))
+    handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"priority":"later","_systemTurn":true})).map_err(|e|api::bad(e.to_string()))
 }
 
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
     let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,true).await?;
     s.collab_unread.add(sender,&id,delivery);
-    let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()));
+    let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"priority":"next","_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()));
     if result.is_err(){s.collab_unread.taken(delivery)} else {
         let state=handle.state.lock().unwrap();
         provider_card(&s,&id,&state["pendingApproval"]);
@@ -891,7 +991,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
@@ -1016,25 +1116,23 @@ impl Turn {
         }
     }
     fn publish_user_message(&self,msg:&Value){
-        use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
-        let origin = TurnOrigin::of_message(msg);
-        if origin == TurnOrigin::Ws {
-            self.server.presence.note_ppm_message();
-        }
-        let canonical = self.server.chats.canonical_of(&self.id);
+        use crate::assistant::{full_mode::{MessagePriority, TurnOrigin},telegram::ports::{self,Lifecycle}};
+        let origin=TurnOrigin::of_message(msg);
+        if origin == TurnOrigin::Ws { self.server.presence.note_ppm_message(); }
+        let priority=MessagePriority::of_message(msg);
+        let canonical=self.server.chats.canonical_of(&self.id);
         {
             // The device that typed the message is where the Assistant's screen tools and any chat's tab tools open things.
             self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
         }
-        if origin.is_user(){
+        let running=self.state.lock().unwrap()["phase"]!="idle";
+        {
             let mut preview=self.preview.lock().unwrap();
-            if preview.origin==Some(TurnOrigin::Watch){
-                preview.origin=Some(origin);
-            }
-            drop(preview);
-            if self.project=="__assistant__"{
-                self.server.collab_send_guards.user_wrote(&self.server,&[&self.id,&canonical]);
-            }
+            let p=&mut *preview;
+            TurnOrigin::claim_on_arrive(&mut p.origin,&mut p.next_origin,running,origin,priority);
+        }
+        if origin.is_user() && self.project=="__assistant__"{
+            self.server.collab_send_guards.user_wrote(&self.server,&[&self.id,&canonical]);
         }
         if let Some(ports)=ports::get(){
             let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
@@ -1046,7 +1144,7 @@ impl Turn {
             });
         }
     }
-    fn finish_provider_card(&self,id:&str,resolved:Option<Value>){
+    fn finish_provider_card(&self,id:&str,resolved:Option<ResolvedCard>){
         {
             let mut state=self.state.lock().unwrap();
             self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
@@ -1056,14 +1154,14 @@ impl Turn {
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
         for id in std::mem::take(&mut self.held_cards){
-            self.finish_provider_card(&id,Some(json!({"type":"approval_resolved","requestId":id,"approved":false,"answers":null})));
+            self.finish_provider_card(&id,Some(ResolvedCard::ended(false,"superseded",true)));
         }
     }
     /// An answer to a held card only takes it away: the CLI that asked is gone.
-    fn answer_held_card(&mut self,id:&str,approved:bool)->bool{
+    fn answer_held_card(&mut self,id:&str,approved:bool,by:Option<String>)->bool{
         let Some(at)=self.held_cards.iter().position(|h|h==id) else{return false};
         self.held_cards.remove(at);
-        self.finish_provider_card(id,Some(json!({"type":"approval_resolved","requestId":id,"approved":approved,"answers":null})));
+        self.finish_provider_card(id,Some(ResolvedCard::answered(approved,by,None)));
         true
     }
     fn approval(&self, mut event:Value, extension:bool) {
@@ -1077,7 +1175,7 @@ impl Turn {
             tokio::spawn(async move{
                 if !unattended {tokio::time::sleep(std::time::Duration::from_secs(120)).await;}
                 if handle.state.lock().unwrap()["pendingApproval"]["requestId"]==id{
-                    let _=handle.commands.send(json!({"type":"approval_response","requestId":id,"approved":false})).await;
+                    let _=handle.commands.send(json!({"type":"approval_response","requestId":id,"approved":false,"_answerBy":"extension"})).await;
                 }
             });
         }
@@ -1086,21 +1184,30 @@ impl Turn {
         let entries: Vec<_> = self.queue.iter().map(|(_, entry)| entry).collect();
         self.emit(json!({"type":"queue_state","queue":entries}));
     }
+    fn sync_next_origin(&self) {
+        self.preview.lock().unwrap().next_origin = compute_next_origin(&self.queue);
+    }
     fn enqueue(&mut self, msg: Value) {
+        use crate::assistant::full_mode::MessagePriority;
+        let prio = MessagePriority::of_message(&msg);
         if msg["_fromUserSocket"] == true {
             let mut by = json!({"kind":"user"});
-            if msg["queued"] == true && msg["sendNow"] != true { by["queued"] = json!(true); }
+            if (msg["queued"] == true && msg["sendNow"] != true) || prio == Some(MessagePriority::Later) {
+                by["queued"] = json!(true);
+            }
             self.server.collab_waits.incoming(&self.id, by);
         } else if msg["_systemTurn"] == true {
             self.server.collab_waits.incoming(&self.id, json!({"kind":"ppm","queued":true}));
         }
         let entry=json!({"id":uuid::Uuid::new_v4().to_string(),"queuedAt":jiff::Timestamp::now().to_string(),
             "imageCount":msg["images"].as_array().map_or(0,Vec::len),"content":msg["content"],"clientMessageId":msg["clientMessageId"]});
-        self.queue.push_back((msg,entry));
+        enqueue_prioritized(&mut self.queue, msg, entry);
+        self.sync_next_origin();
         self.announce_queue();
     }
     fn take_queued(&mut self) -> Option<Value> {
         let (msg,entry) = self.queue.pop_front()?;
+        self.sync_next_origin();
         self.announce_queue();
         self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":entry["imageCount"],"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
         Some(msg)
@@ -1137,8 +1244,7 @@ impl Turn {
                 self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
                 if !self.held_cards.iter().any(|id|s["pendingApproval"]["requestId"]==id.as_str()) {
-                    s["pendingApproval"] = Value::Null;
-                    *self.cards.lock().unwrap()=Cards::default();
+                    self.cards.lock().unwrap().clear_all(&mut s,&self.events,"turn_ended",false);
                 }
             }
             _ => {}
@@ -1432,7 +1538,7 @@ impl Turn {
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
         let mut ppm_mcp_calls=std::collections::HashSet::new();
-        let mut pending = HashMap::new();
+        let mut pending: HashMap<String, (bool, String, Value)> = HashMap::new();
         let mut background_request = None::<String>;
         let mut grace = None::<tokio::time::Instant>;
         let mut interrupted_for_queue = false;
@@ -1479,27 +1585,53 @@ impl Turn {
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
                         {let mut trace=self.trace.lock().unwrap();trace.server(json!({"type":"turn_aborted","reason":"ws_cancel"}));trace.claude_stopped(&self.id);}
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
-                        self.cancel_origin=Some("user".into());
+                        let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
+                        self.cancel_origin=Some(by.to_owned());
                         self.publish_end("stopped");
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
-                        {let mut state=self.state.lock().unwrap();state["pendingApproval"]=Value::Null;*self.cards.lock().unwrap()=Cards::default();}
+                        {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}
                         {let mut p=self.preview.lock().unwrap();p.warm=false;p.teardown_reason=Some("ws_cancel".into());}
                         self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
-                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if self.answer_held_card(id,v["approved"]==true){continue;} if let Some((hook,input))=pending.remove(id){
-                        let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
-                        conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
-                        self.trace.lock().unwrap().approval(id,v["approved"]==true,v.get("data"));
-                        let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));
-                        self.finish_provider_card(id,resolved);
-                    }}}
+                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){
+                        let by = v["_answerBy"].as_str().map(str::to_owned)
+                            .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
+                            .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                        if self.answer_held_card(id,v["approved"]==true,by.clone()){continue;}
+                        if let Some((hook,tool_name,mut input))=pending.remove(id){
+                            let approved = v["approved"] == true;
+                            let answers = v.get("answers").or_else(|| v.get("data")).filter(|a| !a.is_null()).cloned();
+                            let answer = if hook {
+                                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if approved{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})
+                            } else if tool_name == "AskUserQuestion" {
+                                if approved && answers.is_some() {
+                                    if let (Some(obj), Some(ans)) = (input.as_object_mut(), answers.as_ref()) {
+                                        obj.insert("answers".into(), ans.clone());
+                                    }
+                                    json!({"behavior":"allow","updatedInput":input})
+                                } else {
+                                    json!({"behavior":"deny","message":"User skipped the question"})
+                                }
+                            } else if approved {
+                                json!({"behavior":"allow","updatedInput":input})
+                            } else {
+                                json!({"behavior":"deny","message":"Denied by user"})
+                            };
+                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
+                            self.trace.lock().unwrap().approval(id,approved,answers.as_ref());
+                            self.finish_provider_card(id,Some(ResolvedCard::answered(approved,by,answers)));
+                        }
+                    }}
                     Some("message"|"queue_send_now")=>{
+                        use crate::assistant::full_mode::{MessagePriority, TurnOrigin};
+                        let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
                         if v["type"]=="message" {
                             if !self.accept(&v).await? {continue;}
-                            self.release_held_cards();
-                            let now=v["queued"]==true && v["sendNow"]==true;
+                            if TurnOrigin::of_message(&v).is_user() {
+                                self.release_held_cards();
+                            }
                             let requested=v.get("permissionMode").map(|v|v.as_str().unwrap_or(""))
                                 .unwrap_or(selected_mode);
                             if !matches!(requested,"default"|"acceptEdits"|"plan"|"bypassPermissions"){
@@ -1507,16 +1639,17 @@ impl Turn {
                                 continue;
                             }
                             self.enqueue(v);
-                        if retry_at.is_some() || (!now && !ended) {continue;}
+                            if retry_at.is_some() || (!ended && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
                         }
-                        let expedite = !self.queue.is_empty() && !ended;
+                        let expedite = !self.queue.is_empty() && !ended && prio == Some(MessagePriority::Now);
                         while let Some(steer_id)=self.queue.get(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
+                            let candidate = &self.queue[steered.len()].0;
+                            if MessagePriority::of_message(candidate) == Some(MessagePriority::Later) { break; }
                             // A native push inherits this CLI's permission mode. Start a fresh
                             // turn for a mode change instead of running it with the old grant.
-                            let requested=self.queue.get(steered.len()).and_then(|(v,_)|v["permissionMode"].as_str())
-                                .unwrap_or(selected_mode);
-                            if requested!=selected_mode || msg["_extension"].is_string() || self.queue[steered.len()].0["_extension"].is_string() {break;}
-                            let next=self.queue[steered.len()].0.clone();
+                            let requested=candidate["permissionMode"].as_str().unwrap_or(selected_mode);
+                            if requested!=selected_mode || msg["_extension"].is_string() || candidate["_extension"].is_string() {break;}
+                            let next=candidate.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             let content=with_card_notes(&self.project,&self.id,&next,&next["content"]);
                             last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
@@ -1617,6 +1750,7 @@ impl Turn {
                                 let (id,msg)=steered.pop_front().unwrap();
                                 self.take_queued();
                                 self.store_mode(&msg).await?;
+                                self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
                                 turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;
                                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
                                 self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":msg["clientMessageId"]}));
@@ -1696,7 +1830,7 @@ impl Turn {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
                                 continue;
                             }
-                            pending.insert(id.to_owned(),(false,f["request"]["input"].clone()));
+                            pending.insert(id.to_owned(),(false,f["request"]["tool_name"].as_str().unwrap_or("").to_owned(),f["request"]["input"].clone()));
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
@@ -1709,7 +1843,7 @@ impl Turn {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
-                            pending.insert(id.to_owned(),(true,tool["tool_input"].clone()));
+                            pending.insert(id.to_owned(),(true,tool["tool_name"].as_str().unwrap_or("").to_owned(),tool["tool_input"].clone()));
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
@@ -1766,6 +1900,7 @@ impl Turn {
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
                             self.store_mode(&next).await?;
+                            self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&next));
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
@@ -1831,7 +1966,13 @@ async fn run(
         let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
         if msg["_providerContinue"] == true { accepted = true; }
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
-        if msg["type"]=="approval_response" {if let Some(id)=msg["requestId"].as_str(){turn.answer_held_card(id,msg["approved"]==true);}continue;}
+        if msg["type"]=="approval_response" {
+            if let Some(id)=msg["requestId"].as_str(){
+                let by = msg["_answerBy"].as_str().map(str::to_owned).or_else(|| (msg["_fromUserSocket"] == true).then(|| "ws".into()));
+                turn.answer_held_card(id,msg["approved"]==true,by);
+            }
+            continue;
+        }
         if msg["type"]=="cancel" {
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
@@ -1840,12 +1981,15 @@ async fn run(
         }
 
         if msg["type"] == "message" {
-            turn.release_held_cards();
+            if crate::assistant::full_mode::TurnOrigin::of_message(&msg).is_user() {
+                turn.release_held_cards();
+            }
             turn.cancel_origin=None;
             turn.last_error=None;
             {
                 let mut preview=turn.preview.lock().unwrap();
                 preview.origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
+                preview.next_origin=None;
                 preview.reset_answer();
             }
             let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
@@ -1887,7 +2031,16 @@ async fn run(
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
                 if provider==Provider::Codex {turn.emit(done);} else {turn.claude_done(done);}
             }
-            turn.preview.lock().unwrap().origin=None;
+            {
+                let mut preview = turn.preview.lock().unwrap();
+                let p = &mut *preview;
+                if turn.queue_paused || turn.queue.is_empty() {
+                    p.origin = None;
+                    p.next_origin = None;
+                } else {
+                    crate::assistant::full_mode::TurnOrigin::after_turn(&mut p.origin, &mut p.next_origin);
+                }
+            }
         }
     }
     if let Some(live) = turn.acp.take() {
@@ -2214,24 +2367,40 @@ impl Turn {
             }
             tokio::select!{
                 command=rx.recv(false)=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
-                    Some("cancel")=>{self.queue_paused=!self.queue.is_empty();self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");self.cancel_origin=Some("user".into());rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
+                    Some("cancel")=>{
+                        self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));
+                        self.queue_paused=!self.queue.is_empty();
+                        self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
+                        let by = cmd["_cancelBy"].as_str().unwrap_or_else(|| if cmd["_fromUserSocket"] == true { "ws" } else { "user" });
+                        self.cancel_origin=Some(by.to_owned());
+                        {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}
+                        rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
+                    }
                     Some("message"|"queue_send_now")=>{
+                        use crate::assistant::full_mode::MessagePriority;
+                        let explicit_now = cmd["type"] == "message" && cmd["priority"] == "now";
+                        let prio = if cmd["type"] == "message" { MessagePriority::of_message(&cmd) } else { Some(MessagePriority::Now) };
                         if cmd["type"]=="message" {
-                        if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), design, self.project=="__assistant__") {
-                            self.emit(json!({"type":"error","message":error.1}));
-                            continue;
-                        }
-                        if !self.accept(&cmd).await? { continue; }
-                        let now=cmd["queued"]==true && cmd["sendNow"]==true;
-                        self.enqueue(cmd);
-                        if !now {continue;}
+                            if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), design, self.project=="__assistant__") {
+                                self.emit(json!({"type":"error","message":error.1}));
+                                continue;
+                            }
+                            if !self.accept(&cmd).await? { continue; }
+                            self.enqueue(cmd);
+                            if !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next)) { continue; }
+                            if explicit_now {
+                                rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
+                                continue;
+                            }
                         }
                         while let Some((next,_))=self.queue.front(){
+                            if MessagePriority::of_message(next) == Some(MessagePriority::Later) { break; }
                             if next["_extension"].is_string() || msg["_extension"].is_string() || next["permissionMode"].as_str().is_some_and(|m|m!=active_mode){
                                 rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
                                 break;
                             }
                             let next=self.take_queued().expect("queue front exists");
+                            self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&next));
                             self.trace_message(&next);
                             let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
                             steer_calls.insert(call,(next,false));
@@ -2241,8 +2410,10 @@ impl Turn {
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
                         rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
                         self.trace.lock().unwrap().approval(cmd["requestId"].as_str().unwrap_or(""),approved,cmd.get("data"));
-                        let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":cmd["requestId"].as_str().unwrap(),"approved":approved,"answers":null}));
-                        self.finish_provider_card(cmd["requestId"].as_str().unwrap(),resolved);
+                        let by = cmd["_answerBy"].as_str().map(str::to_owned)
+                            .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
+                            .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                        self.finish_provider_card(cmd["requestId"].as_str().unwrap(),Some(ResolvedCard::answered(approved,by,None)));
                     },_=>{}
                 }},
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
@@ -3110,14 +3281,18 @@ impl Turn {
                                         .rpc
                                         .respond(rpc_id, permission_outcome(&options, approved))
                                         .await;
-                                    self.finish_provider_card(req_id, None);
+                                    let by = v["_answerBy"].as_str().map(str::to_owned)
+                                        .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
+                                        .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                                    self.finish_provider_card(req_id, Some(ResolvedCard::answered(approved, by, None)));
                                 }
                             }
                         }
                         Some("cancel") => {
                             keep_alive = false;
                             self.queue_paused = !self.queue.is_empty();
-                            self.cancel_origin = Some("user".into());
+                            let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
+                            self.cancel_origin = Some(by.to_owned());
                             for (_, (rpc_id, _)) in pending_perms.drain() {
                                 live.client
                                     .rpc
@@ -3147,38 +3322,40 @@ impl Turn {
                             }
                             {
                                 let mut state = self.state.lock().unwrap();
-                                state["pendingApproval"] = Value::Null;
-                                *self.cards.lock().unwrap() = Cards::default();
+                                self.cards.lock().unwrap().clear_all(&mut state, &self.events, "cancelled", true);
                             }
                             self.emit(json!({"type": "phase_changed", "phase": "idle"}));
                             break 'turn;
                         }
                         Some("message" | "queue_send_now") => {
+                            use crate::assistant::full_mode::MessagePriority;
+                            let prio = if v["type"] == "message" { MessagePriority::of_message(&v) } else { Some(MessagePriority::Now) };
                             if v["type"] == "message" {
                                 if !self.accept(&v).await? {
                                     continue;
                                 }
-                                let now = v["queued"] == true && v["sendNow"] == true;
                                 self.enqueue(v);
-                                if !now {
+                                if !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next)) {
                                     continue;
                                 }
                             }
-                            if let Some(next) = self.take_queued() {
-                                let next_text = next["content"].as_str().unwrap_or("").to_owned();
-                                let next_cmp = is_compact_command(&next_text);
-                                if next_cmp {
-                                    self.emit(json!({"type": "compact_status", "status": "compacting"}));
+                            if self.queue.front().is_some_and(|(m, _)| MessagePriority::of_message(m) != Some(MessagePriority::Later)) {
+                                if let Some(next) = self.take_queued() {
+                                    let next_text = next["content"].as_str().unwrap_or("").to_owned();
+                                    let next_cmp = is_compact_command(&next_text);
+                                    if next_cmp {
+                                        self.emit(json!({"type": "compact_status", "status": "compacting"}));
+                                    }
+                                    spawn_prompt(
+                                        live.client.rpc.clone(),
+                                        acp_session_id.clone(),
+                                        next_text,
+                                        next["images"].as_array().cloned(),
+                                        next_cmp,
+                                        prompt_tx.clone(),
+                                    );
+                                    in_flight += 1;
                                 }
-                                spawn_prompt(
-                                    live.client.rpc.clone(),
-                                    acp_session_id.clone(),
-                                    next_text,
-                                    next["images"].as_array().cloned(),
-                                    next_cmp,
-                                    prompt_tx.clone(),
-                                );
-                                in_flight += 1;
                             }
                         }
                         _ => {}
@@ -3452,7 +3629,8 @@ impl Turn {
                         Some("cancel") => {
                             cancelled = true;
                             self.queue_paused = !self.queue.is_empty();
-                            self.cancel_origin = Some("user".into());
+                            let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
+                            self.cancel_origin = Some(by.to_owned());
                             if let Some(pid) = child.id() {
                                 if let Some(raw) = rustix::process::Pid::from_raw(pid as i32) {
                                     let _ = rustix::process::kill_process(raw, rustix::process::Signal::TERM);
@@ -3481,8 +3659,7 @@ impl Turn {
                             }
                             {
                                 let mut state = self.state.lock().unwrap();
-                                state["pendingApproval"] = Value::Null;
-                                *self.cards.lock().unwrap() = Cards::default();
+                                self.cards.lock().unwrap().clear_all(&mut state, &self.events, "cancelled", true);
                             }
                             self.emit(json!({"type": "phase_changed", "phase": "idle"}));
                             break;
@@ -3550,4 +3727,114 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     for _ in 0..4{finished.recv_timeout(std::time::Duration::from_secs(20)).expect("a status read and canonical_of deadlocked");}
     for t in threads{t.join().unwrap();}
     assert_eq!(chats.canonical_of("nobody"),"nobody");
+}
+
+#[cfg(test)]
+#[test]
+fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids() {
+    use crate::assistant::full_mode::TurnOrigin;
+    let (commands, mut commands_rx) = mpsc::channel(8);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    {
+        let mut p = preview.lock().unwrap();
+        p.canonical = Some("thread-99".into());
+        p.origin = Some(TurnOrigin::Telegram);
+    }
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let events = broadcast::channel(8).0;
+    let state = Arc::new(Mutex::new(json!({"sessionId":"orig-1","phase":"thinking","pendingApproval":null})));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-1","tool":"Bash"}));
+    cards.lock().unwrap().offer(&mut state.lock().unwrap(), &events, json!({"requestId":"req-2","tool":"Read"}));
+    let handle = Handle {
+        provider: Provider::Codex,
+        wakes,
+        cards,
+        tab_results: broadcast::channel(1).0,
+        preview,
+        commands,
+        events,
+        state: state.clone(),
+    };
+    let chats = Chats::default();
+    chats.0.lock().unwrap().insert("alpha/orig-1".into(), handle);
+
+    // any_turn_origin resolves both original and migrated canonical id across non-assistant projects.
+    assert_eq!(chats.any_turn_origin("orig-1"), Some(TurnOrigin::Telegram));
+    assert_eq!(chats.any_turn_origin("thread-99"), Some(TurnOrigin::Telegram));
+    assert_eq!(chats.any_turn_origin("missing"), None);
+
+    // answer_approval accepts visible and queued cards via migrated id and rejects stale requests.
+    assert_eq!(chats.answer_approval("thread-99", "stale-req", &json!({"approved":true}), "telegram"), Some("stale".into()));
+    assert_eq!(chats.answer_approval("thread-99", "req-2", &json!({"approved":false}), "telegram"), Some("answered".into()));
+    let cmd = commands_rx.try_recv().unwrap();
+    assert_eq!(cmd["type"], "approval_response");
+    assert_eq!(cmd["requestId"], "req-2");
+    assert_eq!(cmd["approved"], false);
+    assert_eq!(cmd["_answerBy"], "telegram");
+
+    // cancel_session_by propagates exact origin when running, and refuses when idle.
+    assert!(chats.cancel_session_by("thread-99", "telegram"));
+    let cancel_cmd = commands_rx.try_recv().unwrap();
+    assert_eq!(cancel_cmd, json!({"type":"cancel","_cancelBy":"telegram"}));
+    chats.cancel_by("alpha", "thread-99", "extension").unwrap();
+    assert_eq!(commands_rx.try_recv().unwrap(), json!({"type":"cancel","_cancelBy":"extension"}));
+    state.lock().unwrap()["phase"] = json!("idle");
+    assert!(!chats.cancel_session_by("thread-99", "telegram"));
+}
+
+fn compute_next_origin(queue: &std::collections::VecDeque<(Value, Value)>) -> Option<crate::assistant::full_mode::TurnOrigin> {
+    use crate::assistant::full_mode::TurnOrigin;
+    let mut next: Option<TurnOrigin> = None;
+    for (queued_msg, _) in queue {
+        TurnOrigin::note_queued(&mut next, true, TurnOrigin::of_message(queued_msg));
+    }
+    next
+}
+
+fn enqueue_prioritized(queue: &mut std::collections::VecDeque<(Value, Value)>, msg: Value, entry: Value) {
+    use crate::assistant::full_mode::MessagePriority;
+    if MessagePriority::of_message(&msg) == Some(MessagePriority::Later) {
+        queue.push_back((msg, entry));
+    } else if let Some(pos) = queue.iter().position(|(m, _)| MessagePriority::of_message(m) == Some(MessagePriority::Later)) {
+        queue.insert(pos, (msg, entry));
+    } else {
+        queue.push_back((msg, entry));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn session_next_steer_updates_active_owner_and_preserves_subsequent_queued_owner() {
+    use crate::assistant::full_mode::{MessagePriority, TurnOrigin};
+    let mut preview = Preview { origin: Some(TurnOrigin::Ws), ..Default::default() };
+    let mut queue = std::collections::VecDeque::new();
+
+    // 1. User queues a `later` Ws follow-up behind running Ws turn.
+    let ws_later = json!({"type":"message","content":"after","priority":"later","_fromUserSocket":true,"clientMessageId":"c-ws"});
+    TurnOrigin::claim_on_arrive(&mut preview.origin, &mut preview.next_origin, true, TurnOrigin::of_message(&ws_later), MessagePriority::of_message(&ws_later));
+    enqueue_prioritized(&mut queue, ws_later, json!({"id":"e-ws"}));
+    preview.next_origin = compute_next_origin(&queue);
+    assert_eq!(preview.origin, Some(TurnOrigin::Ws));
+    assert_eq!(preview.next_origin, Some(TurnOrigin::Ws));
+
+    // 2. Another session sends priority `next` -> takes active ownership immediately and cuts ahead of `later`.
+    let sess_next = json!({"type":"message","content":"steer","priority":"next","_origin":"session","clientMessageId":"c-sess"});
+    assert_eq!(MessagePriority::of_message(&sess_next), Some(MessagePriority::Next));
+    TurnOrigin::claim_on_arrive(&mut preview.origin, &mut preview.next_origin, true, TurnOrigin::of_message(&sess_next), MessagePriority::of_message(&sess_next));
+    enqueue_prioritized(&mut queue, sess_next, json!({"id":"e-sess"}));
+    preview.next_origin = compute_next_origin(&queue);
+    assert_eq!(preview.origin, Some(TurnOrigin::Session));
+
+    // 3. Steered `session` message pops for mid-turn steering; `next_origin` now tracks the remaining `Ws` queued message.
+    let (steered, _) = queue.pop_front().unwrap();
+    preview.next_origin = compute_next_origin(&queue);
+    assert_eq!(steered["clientMessageId"], "c-sess");
+    assert_eq!(preview.origin, Some(TurnOrigin::Session));
+    assert_eq!(preview.next_origin, Some(TurnOrigin::Ws));
+
+    // 4. Steered turn finishes -> subsequent turn owner promotes back to `Ws`.
+    TurnOrigin::after_turn(&mut preview.origin, &mut preview.next_origin);
+    assert_eq!(preview.origin, Some(TurnOrigin::Ws));
+    assert_eq!(preview.next_origin, None);
 }

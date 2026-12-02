@@ -123,8 +123,11 @@ export function turn(side, project, id, text, { onFrame, closeAfter = true, time
   });
 }
 
-export function check(label, cond, detail) {
-  if (cond) ok(label); else fail(label, detail, detail);
+export function check(label, cond, detail, rsDetail) {
+  if (cond) ok(label);
+  else if (rsDetail !== undefined) fail(label, detail, rsDetail);
+  else if (detail && typeof detail === "object" && "ts" in detail && "rs" in detail) fail(label, detail.ts, detail.rs);
+  else fail(label, detail, detail);
 }
 
 /** Open /ws/global on both and collect event types; `await events.seen(type)` waits for one on each side. */

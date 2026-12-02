@@ -15,7 +15,7 @@ use super::{restart_news::RowStore, telegram::ports::BoxFut};
 use serde::{de::MapAccess, de::Visitor, ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -360,7 +360,9 @@ pub struct Deps {
     pub main_session: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     pub state: Arc<dyn StateStore>,
     /// Hands the ask to the manager chat (priority `later`, provenance `morning_digest`, text `digest_ask_text`).
-    pub deliver_ask: Arc<dyn Fn(Manager, String) -> BoxFut<Result<AskOut, String>> + Send + Sync>,
+    /// The third argument registers the generated `client_message_id` BEFORE submitting so a fast `turn_started`
+    /// acknowledgement arriving before `deliver_ask` returns is never lost.
+    pub deliver_ask: Arc<dyn Fn(Manager, String, Arc<dyn Fn(&str) + Send + Sync>) -> BoxFut<Result<AskOut, String>> + Send + Sync>,
     /// Hears the client id of every message a turn opened with; returns the way to stop listening.
     pub on_turn_bound: Arc<dyn Fn(Arc<dyn Fn(&str) + Send + Sync>) -> Cancel + Send + Sync>,
     /// The digest card already made for this date (a crash between making it and recording it).
@@ -388,12 +390,17 @@ struct St {
     deadline_timer: Option<Cancel>,
     off_binding: Option<Cancel>,
     started: bool,
-    /// Client ids of asks not yet taken, so an unrelated turn never reads the state row.
+    /// Client ids of asks not yet taken (registered before submit, or restored on resume), so an unrelated turn never
+    /// reads the state row.
     pending: HashMap<String, String>,
+    /// Client ids whose `turn_started` arrived while `deliver_ask` was still in flight (before `delivered` persisted).
+    acknowledged: HashSet<String>,
 }
 
 struct Inner {
     deps: Deps,
+    /// Serializes every read-modify-write of `deps.state` (lock order: `state_lock` outer, `st` inner; never across `.await`).
+    state_lock: Mutex<()>,
     st: Mutex<St>,
     jobs: mpsc::UnboundedSender<Job>,
     queued: AtomicUsize,
@@ -410,7 +417,14 @@ fn warn(msg: &str) {
 impl Digest {
     pub fn new(deps: Deps) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
-        let inner = Arc::new(Inner { deps, st: Mutex::default(), jobs: tx, queued: AtomicUsize::new(0), idle: Notify::new() });
+        let inner = Arc::new(Inner {
+            deps,
+            state_lock: Mutex::new(()),
+            st: Mutex::default(),
+            jobs: tx,
+            queued: AtomicUsize::new(0),
+            idle: Notify::new(),
+        });
         // Jobs run one at a time, in order; the worker holds the service weakly so dropping it ends the worker.
         let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
@@ -454,12 +468,18 @@ impl Digest {
         (self.0.deps.canonical)(id)
     }
 
-    /// Reads, changes and writes the run in one synchronous step.
-    fn update(&self, change: impl FnOnce(&mut Run)) -> Result<Option<Run>, String> {
+    /// Reads, changes and writes the run under the caller's held `state_lock`.
+    fn update_unlocked(&self, change: impl FnOnce(&mut Run)) -> Result<Option<Run>, String> {
         let Some(mut run) = self.0.deps.state.read() else { return Ok(None) };
         change(&mut run);
         self.0.deps.state.write(&run)?;
         Ok(Some(run))
+    }
+
+    /// Reads, changes and writes the run in one serialized synchronous step.
+    fn update(&self, change: impl FnOnce(&mut Run)) -> Result<Option<Run>, String> {
+        let _guard = self.0.state_lock.lock().unwrap();
+        self.update_unlocked(change)
     }
 
     fn asked_key(&self, run: &Run, session_id: &str) -> Option<String> {
@@ -556,24 +576,60 @@ impl Digest {
                 }
             }
             let name = manager.project_name.clone();
-            match (d.deliver_ask)(manager, from.clone()).await {
+            let pre_registered: Arc<Mutex<Vec<String>>> = Arc::default();
+            let register: Arc<dyn Fn(&str) + Send + Sync> = {
+                let me = self.clone();
+                let key = key.clone();
+                let pre = pre_registered.clone();
+                Arc::new(move |cid: &str| {
+                    if cid.is_empty() {
+                        return;
+                    }
+                    let mut st = me.0.st.lock().unwrap();
+                    st.pending.insert(cid.to_owned(), key.clone());
+                    pre.lock().unwrap().push(cid.to_owned());
+                })
+            };
+            match (d.deliver_ask)(manager, from.clone(), register).await {
                 Ok(out) => {
                     let at = self.now();
                     let id = out.client_message_id.clone();
-                    let saved = self.update(|r| {
-                        r.delivered.set(&key, Delivered { client_message_id: out.client_message_id.clone(), at });
-                        if out.started {
-                            r.taken.set(&key, true);
+                    let saved = {
+                        let _guard = self.0.state_lock.lock().unwrap();
+                        let mut st = self.0.st.lock().unwrap();
+                        let early_acked = st.acknowledged.remove(&id);
+                        let already_taken = out.started || early_acked;
+                        for old in pre_registered.lock().unwrap().iter() {
+                            if old != &id {
+                                st.pending.remove(old);
+                                st.acknowledged.remove(old);
+                            }
                         }
-                    });
+                        if already_taken {
+                            st.pending.remove(&id);
+                        } else {
+                            st.pending.insert(id.clone(), key.clone());
+                        }
+                        self.update_unlocked(|r| {
+                            r.delivered.set(&key, Delivered { client_message_id: id.clone(), at });
+                            if already_taken {
+                                r.taken.set(&key, true);
+                            }
+                        })
+                    };
                     if let Err(e) = saved {
                         return warn(&e);
                     }
-                    if !out.started {
-                        self.0.st.lock().unwrap().pending.insert(id, key.clone());
-                    }
                 }
-                Err(e) => warn(&format!("the {name} manager could not be asked: {e}")),
+                Err(e) => {
+                    let mut st = self.0.st.lock().unwrap();
+                    for old in pre_registered.lock().unwrap().iter() {
+                        st.pending.remove(old);
+                        st.acknowledged.remove(old);
+                    }
+                    drop(st);
+                    warn(&format!("the {name} manager could not be asked: {e}"));
+                }
             }
         }
     }
@@ -676,14 +732,20 @@ impl Digest {
     }
 
     fn on_bound(&self, client_message_id: &str) {
-        let Some(key) = self.0.st.lock().unwrap().pending.remove(client_message_id) else { return };
+        let _guard = self.0.state_lock.lock().unwrap();
+        let mut st = self.0.st.lock().unwrap();
+        let Some(key) = st.pending.remove(client_message_id) else { return };
         let id = client_message_id.to_owned();
-        if let Err(e) = self.update(|r| {
-            if r.delivered.get(&key).is_some_and(|d| d.client_message_id == id) {
-                r.taken.set(&key, true);
+        let Some(mut run) = self.0.deps.state.read() else { return };
+        if run.delivered.get(&key).is_some_and(|d| d.client_message_id == id) {
+            run.taken.set(&key, true);
+            if let Err(e) = self.0.deps.state.write(&run) {
+                warn(&e);
             }
-        }) {
-            warn(&e);
+        } else {
+            // `turn_started` arrived while `deliver_ask` was still in flight (before `delivered` persisted):
+            // hold the acknowledgement so `ask` records both `delivered` and `taken` atomically.
+            st.acknowledged.insert(id);
         }
     }
 
@@ -710,6 +772,7 @@ impl Digest {
             cancel();
         }
         st.pending.clear();
+        st.acknowledged.clear();
     }
 
     /// Settings changed: the next fire is recomputed.
@@ -767,6 +830,9 @@ mod digest_trace {
         }
     }
     impl FakeClock {
+        fn new(t: i64) -> Self {
+            Self { t: Mutex::new(t), timers: Mutex::default() }
+        }
         fn live_count(&self) -> usize {
             self.timers.lock().unwrap().iter().filter(|t| t.lock().unwrap().live).count()
         }
@@ -812,7 +878,7 @@ mod digest_trace {
             managers: Arc::new(move || w2.managers.lock().unwrap().clone()),
             main_session: Arc::new(move || w3.main.lock().unwrap().clone()),
             state: Arc::new(State(store.clone(), w4.clone())),
-            deliver_ask: Arc::new(move |m, from| {
+            deliver_ask: Arc::new(move |m, from, _register| {
                 let w = w5.clone();
                 Box::pin(async move {
                     w.log.lock().unwrap().push(json!({"e": "ask", "project": m.project_key, "session": m.session_id, "from": from}));
@@ -962,4 +1028,199 @@ mod digest_trace {
     scenario!(dst_spring_matches_ts, "dst-spring");
     scenario!(dst_fall_matches_ts, "dst-fall");
     scenario!(stopped_over_a_day_matches_ts, "stopped-over-a-day");
+
+    fn fixed_manager(key: &str, name: &str, session: &str) -> Manager {
+        Manager {
+            project_key: key.into(),
+            project_name: name.into(),
+            project_path: key.into(),
+            session_id: session.into(),
+            provider_id: "claude".into(),
+            digest: true,
+            title_only: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn on_bound_before_deliver_ask_persists_still_marks_taken_and_blocks_restart_redelivery() {
+        let clock = Arc::new(FakeClock::new(instant_of("2026-12-01", "08:05", "UTC")));
+        let store = Arc::new(MemoryStore::default());
+        let listener: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>> = Arc::default();
+        let asks: Arc<Mutex<Vec<String>>> = Arc::default();
+
+        let make_digest = |fire_early: bool| {
+            let l1 = listener.clone();
+            let l2 = listener.clone();
+            let asks_c = asks.clone();
+            Digest::new(Deps {
+                clock: clock.clone(),
+                settings: Arc::new(|| (DigestSettings { enabled: true, time: "08:00".into() }, Some("UTC".into()))),
+                managers: Arc::new(|| vec![fixed_manager("/p/alpha", "alpha", "mgr-alpha")]),
+                main_session: Arc::new(|| Some("main-1".into())),
+                state: Arc::new(RowState(store.clone())),
+                deliver_ask: Arc::new(move |_m, _from, register| {
+                    let l = l1.clone();
+                    let asks_c = asks_c.clone();
+                    Box::pin(async move {
+                        let cid = format!("session-{}", asks_c.lock().unwrap().len() + 1);
+                        asks_c.lock().unwrap().push(cid.clone());
+                        register(&cid);
+                        if fire_early {
+                            // Fast turn start: `turn_started` arrives BEFORE `deliver_ask` returns and before `delivered` persists.
+                            let cb = l.lock().unwrap().clone().expect("turn bound listener registered");
+                            cb(&cid);
+                        }
+                        Ok(AskOut { client_message_id: cid, started: false })
+                    })
+                }),
+                on_turn_bound: Arc::new(move |cb| {
+                    *l2.lock().unwrap() = Some(cb);
+                    Box::new(|| {})
+                }),
+                existing_card: Arc::new(|_| Ok(None)),
+                create_card: Arc::new(|_| Ok("card-1".into())),
+                canonical: Arc::new(|id| id.to_owned()),
+                waiting_tasks: None,
+                resurfaced: None,
+                voice_learned: None,
+                journal_suggestions: None,
+            })
+        };
+
+        let first = make_digest(true);
+        first.start();
+        settle(&first).await;
+        first.stop();
+
+        let run = parse_run(store.load().as_deref()).expect("digest run persisted");
+        assert_eq!(run.delivered.get("/p/alpha").map(|d| d.client_message_id.as_str()), Some("session-1"));
+        assert_eq!(run.taken.get("/p/alpha"), Some(&true), "early on_bound must persist taken=true with delivered");
+        assert_eq!(asks.lock().unwrap().len(), 1);
+
+        // Restarting after an early-acknowledged ask must NOT redeliver it.
+        let second = make_digest(false);
+        second.start();
+        settle(&second).await;
+        second.stop();
+        let after_restart = parse_run(store.load().as_deref()).unwrap();
+        assert_eq!(after_restart.redelivered.get("/p/alpha"), None);
+        assert_eq!(asks.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restart_before_on_bound_redelivers_once_and_late_on_bound_marks_taken() {
+        let clock = Arc::new(FakeClock::new(instant_of("2026-12-01", "08:05", "UTC")));
+        let store = Arc::new(MemoryStore::default());
+        let listener: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>> = Arc::default();
+        let asks: Arc<Mutex<Vec<String>>> = Arc::default();
+
+        let make_digest = || {
+            let l2 = listener.clone();
+            let asks_c = asks.clone();
+            Digest::new(Deps {
+                clock: clock.clone(),
+                settings: Arc::new(|| (DigestSettings { enabled: true, time: "08:00".into() }, Some("UTC".into()))),
+                managers: Arc::new(|| vec![fixed_manager("/p/beta", "beta", "mgr-beta")]),
+                main_session: Arc::new(|| Some("main-1".into())),
+                state: Arc::new(RowState(store.clone())),
+                deliver_ask: Arc::new(move |_m, _from, register| {
+                    let asks_c = asks_c.clone();
+                    Box::pin(async move {
+                        let cid = format!("session-{}", asks_c.lock().unwrap().len() + 1);
+                        asks_c.lock().unwrap().push(cid.clone());
+                        register(&cid);
+                        Ok(AskOut { client_message_id: cid, started: false })
+                    })
+                }),
+                on_turn_bound: Arc::new(move |cb| {
+                    *l2.lock().unwrap() = Some(cb);
+                    Box::new(|| {})
+                }),
+                existing_card: Arc::new(|_| Ok(None)),
+                create_card: Arc::new(|_| Ok("card-1".into())),
+                canonical: Arc::new(|id| id.to_owned()),
+                waiting_tasks: None,
+                resurfaced: None,
+                voice_learned: None,
+                journal_suggestions: None,
+            })
+        };
+
+        // Boot 1: enqueued without turn_started -> taken MUST remain unset.
+        let boot1 = make_digest();
+        boot1.start();
+        settle(&boot1).await;
+        boot1.stop();
+        let r1 = parse_run(store.load().as_deref()).unwrap();
+        assert_eq!(r1.delivered.get("/p/beta").map(|d| d.client_message_id.as_str()), Some("session-1"));
+        assert_eq!(r1.taken.get("/p/beta"), None, "enqueue alone must not mark taken");
+
+        // Boot 2: restart redelivers ONCE, still un-taken until late `on_bound` fires.
+        let boot2 = make_digest();
+        boot2.start();
+        settle(&boot2).await;
+        let r2_before = parse_run(store.load().as_deref()).unwrap();
+        assert_eq!(r2_before.redelivered.get("/p/beta"), Some(&true));
+        assert_eq!(r2_before.delivered.get("/p/beta").map(|d| d.client_message_id.as_str()), Some("session-2"));
+        assert_eq!(r2_before.taken.get("/p/beta"), None);
+        // Late `turn_started` arrives after `delivered` persisted -> flips taken=true.
+        listener.lock().unwrap().clone().unwrap()("session-2");
+        let r2_after = parse_run(store.load().as_deref()).unwrap();
+        assert_eq!(r2_after.taken.get("/p/beta"), Some(&true));
+        boot2.stop();
+
+        // Boot 3: already taken -> never redelivered again.
+        let boot3 = make_digest();
+        boot3.start();
+        settle(&boot3).await;
+        boot3.stop();
+        assert_eq!(asks.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn deliver_ask_error_cleans_up_pre_registered_pending_and_acknowledged() {
+        let clock = Arc::new(FakeClock::new(instant_of("2026-12-01", "08:05", "UTC")));
+        let store = Arc::new(MemoryStore::default());
+        let listener: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>> = Arc::default();
+        let l1 = listener.clone();
+        let l2 = listener.clone();
+        let digest = Digest::new(Deps {
+            clock: clock.clone(),
+            settings: Arc::new(|| (DigestSettings { enabled: true, time: "08:00".into() }, Some("UTC".into()))),
+            managers: Arc::new(|| vec![fixed_manager("/p/err", "err", "mgr-err")]),
+            main_session: Arc::new(|| Some("main-1".into())),
+            state: Arc::new(RowState(store.clone())),
+            deliver_ask: Arc::new(move |_m, _from, register| {
+                let l = l1.clone();
+                Box::pin(async move {
+                    register("session-fail");
+                    if let Some(cb) = l.lock().unwrap().clone() {
+                        cb("session-fail");
+                    }
+                    Err("submit failed".into())
+                })
+            }),
+            on_turn_bound: Arc::new(move |cb| {
+                *l2.lock().unwrap() = Some(cb);
+                Box::new(|| {})
+            }),
+            existing_card: Arc::new(|_| Ok(None)),
+            create_card: Arc::new(|_| Ok("card-1".into())),
+            canonical: Arc::new(|id| id.to_owned()),
+            waiting_tasks: None,
+            resurfaced: None,
+            voice_learned: None,
+            journal_suggestions: None,
+        });
+        digest.start();
+        settle(&digest).await;
+        let st = digest.0.st.lock().unwrap();
+        assert!(st.pending.is_empty(), "failed deliver_ask must clear pending");
+        assert!(st.acknowledged.is_empty(), "failed deliver_ask must clear acknowledged");
+        drop(st);
+        let run = parse_run(store.load().as_deref()).unwrap();
+        assert_eq!(run.delivered.get("/p/err"), None);
+        assert_eq!(run.taken.get("/p/err"), None);
+        digest.stop();
+    }
 }

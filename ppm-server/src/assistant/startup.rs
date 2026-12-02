@@ -8,18 +8,22 @@
 //! notification dispatcher for a watch's push. What the engine cannot give yet is named in `docs/p8-startup.md`
 //! ("Gaps") and each is an explicit `None`, no-op or error here, never a guess.
 use super::{
+    card_store,
     digest::{self, AskOut, Cancel, Deps as DigestDeps, Digest, DigestSettings, Manager, RowState},
-    digest_cards,
+    digest_cards, digest_sections, forward_blocks,
     restart_news::{self, RowStore, Scan, Scans, SourceDeps},
     sessions,
-    telegram::ports::{self, ChatControl, Ports},
-    wake::{TurnLog, WakeDeps, WakeQueue},
+    telegram::ports::{self, ChatControl, Lifecycle, Ports},
+    wake::{TurnLog, WakeDeps, WakeItem, WakeQueue, WakeSource},
     watch::{self, WatchService},
 };
 use crate::{chat::socket, notifications, Server};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 /// What `/api/info` reports and a run of the server is recorded under.
 pub const VERSION: &str = "0.26.48";
@@ -177,8 +181,211 @@ fn digest_managers(s: &Server) -> Vec<Manager> {
     rows
 }
 
-fn digest_deps(s: &Server) -> DigestDeps {
-    let (st, ms, mn, cn, ex, cr, ask) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
+fn report_withdraw_on(s: &Server) -> bool {
+    let Ok(db) = open(s) else { return false };
+    let Ok(ai) = crate::chat::prepare::config(&db) else { return false };
+    ai["ppm_tools"]["report_withdraw"].as_bool().unwrap_or(false)
+}
+
+const DIGEST_NEWS_ITEMS: usize = 12;
+const CARD_WAKE_MAX_ATTEMPTS: usize = 3;
+
+struct PendingCardRow {
+    id: String,
+    kind: String,
+    project_name: String,
+    session_id: Option<String>,
+    title: String,
+    body: Option<String>,
+    payload: Value,
+    created_at: i64,
+}
+
+fn card_wake_news(row: &PendingCardRow) -> Value {
+    if row.kind == "digest" {
+        if let Some(projects) = row.payload["projects"].as_array() {
+            let mut items: Vec<String> = Vec::new();
+            let mut body_parts: Vec<String> = Vec::new();
+            for p in projects {
+                let name = p["name"].as_str().unwrap_or("project");
+                let state = p["state"].as_str().unwrap_or("no_answer");
+                let p_items = p["items"].as_array();
+                let count = p_items.map_or(0, Vec::len);
+                if state == "answered" {
+                    body_parts.push(format!("{name}: {count} item(s)"));
+                } else {
+                    body_parts.push(format!("{name}: no answer"));
+                }
+                if let Some(arr) = p_items {
+                    for item in arr {
+                        if items.len() >= DIGEST_NEWS_ITEMS {
+                            break;
+                        }
+                        if let Some(s) = item.as_str() {
+                            items.push(format!("{name}: {s}"));
+                        }
+                    }
+                }
+            }
+            let body = body_parts.join("; ");
+            let mut notice = json!({
+                "kind": "report",
+                "key": row.id,
+                "project": "",
+                "sessionId": "",
+                "at": row.created_at,
+                "reportKind": "digest",
+                "title": row.title,
+            });
+            if !body.is_empty() {
+                notice["body"] = json!(body);
+            }
+            if !items.is_empty() {
+                notice["items"] = json!(items);
+            }
+            return notice;
+        }
+    }
+    let report_kind = match row.kind.as_str() {
+        "done" | "failed" | "urgent" | "digest" => row.kind.as_str(),
+        _ => "done",
+    };
+    let mut notice = json!({
+        "kind": "report",
+        "key": row.id,
+        "project": row.project_name,
+        "sessionId": row.session_id.as_deref().unwrap_or(""),
+        "at": row.created_at,
+        "reportKind": report_kind,
+        "title": row.title,
+    });
+    if let Some(body) = row.body.as_deref().filter(|b| !b.is_empty()) {
+        notice["body"] = json!(body);
+    }
+    if let Some(items) = row.payload["items"].as_array().filter(|a| !a.is_empty()) {
+        notice["items"] = json!(items);
+    }
+    if row.payload["subagent"] == true {
+        notice["subagent"] = json!(true);
+    }
+    notice
+}
+
+/// Wake source for `assistant_cards` rows with `wake = 'pending'` (`manager-wake-sources.ts::createCardWakeSource`).
+struct CardWakeSource {
+    s: Server,
+    attempts: Mutex<HashMap<String, usize>>,
+}
+
+impl CardWakeSource {
+    fn new(s: Server) -> Arc<Self> {
+        Arc::new(Self { s, attempts: Mutex::default() })
+    }
+    fn pending_rows(&self) -> Vec<PendingCardRow> {
+        let Ok(db) = open(&self.s) else { return vec![] };
+        let Ok(mut stmt) = db.prepare(
+            "SELECT c.id, c.kind, coalesce(p.name, 'a project'), c.session_id, c.title, c.body, c.payload_json, c.created_at
+               FROM assistant_cards c LEFT JOIN projects p ON p.path = c.project_key
+              WHERE c.wake = 'pending' ORDER BY c.created_at",
+        ) else {
+            return vec![];
+        };
+        stmt.query_map([], |r| {
+            let payload_raw: String = r.get(6)?;
+            let payload: Value = serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
+            Ok(PendingCardRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                project_name: r.get(2)?,
+                session_id: r.get(3)?,
+                title: r.get(4)?,
+                body: r.get(5)?,
+                payload,
+                created_at: r.get(7)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+    fn mark_delivered(&self, id: &str) {
+        if let Ok(db) = open(&self.s) {
+            let _ = db.execute("UPDATE assistant_cards SET wake = 'delivered' WHERE id = ?", [id]);
+        }
+    }
+    fn finish(&self, items: &[WakeItem]) {
+        let mut attempts = self.attempts.lock().unwrap();
+        for item in items {
+            attempts.remove(&item.key);
+            self.mark_delivered(&item.key);
+        }
+    }
+}
+
+impl WakeSource for CardWakeSource {
+    fn name(&self) -> &'static str {
+        "cards"
+    }
+    fn sessions(&self) -> Vec<String> {
+        if self.pending_rows().is_empty() {
+            return vec![];
+        }
+        main_session(&self.s).into_iter().collect()
+    }
+    fn pending(&self, session_id: &str) -> Vec<WakeItem> {
+        let Some(main) = main_session(&self.s) else { return vec![] };
+        if self.s.chats.canonical_of(session_id) != self.s.chats.canonical_of(&main) {
+            return vec![];
+        }
+        self.pending_rows()
+            .into_iter()
+            .map(|row| WakeItem {
+                key: row.id.clone(),
+                at: row.created_at,
+                urgent: row.kind == "urgent",
+                cap_exempt: false,
+                watch: None,
+                news: Some(card_wake_news(&row)),
+            })
+            .collect()
+    }
+    fn delivered(&self, _session_id: &str, items: &[WakeItem], _text: &str) {
+        self.finish(items);
+    }
+    fn ended(&self, _session_id: &str, items: &[WakeItem], _by: &str) {
+        self.finish(items);
+    }
+    fn failed(&self, _session_id: &str, items: &[WakeItem], _why: &str) -> bool {
+        let mut attempts = self.attempts.lock().unwrap();
+        let mut retry = false;
+        for item in items {
+            let n = attempts.get(&item.key).copied().unwrap_or(0) + 1;
+            if n >= CARD_WAKE_MAX_ATTEMPTS {
+                attempts.remove(&item.key);
+                self.mark_delivered(&item.key);
+                eprintln!("[assistant-wake] card {}: the Assistant could not be told after {n} tries; the card stands", item.key);
+            } else {
+                attempts.insert(item.key.clone(), n);
+                retry = true;
+            }
+        }
+        retry
+    }
+}
+
+fn digest_deps(s: &Server, wake_queue: WakeQueue) -> DigestDeps {
+    let (st, ms, mn, cn, ex, cr, ask, wt, rs, vl, js) = (
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+    );
     DigestDeps {
         clock: Arc::new(super::telegram::card_relay::SystemClock),
         settings: Arc::new(move || {
@@ -192,27 +399,120 @@ fn digest_deps(s: &Server) -> DigestDeps {
         managers: Arc::new(move || digest_managers(&ms)),
         main_session: Arc::new(move || main_session(&mn)),
         state: Arc::new(RowState(Arc::new(row(s, digest::DIGEST_STATE_ROW)))),
-        // The ask goes into the manager chat as plain text. The reference adds the from-session block, provenance
-        // `morning_digest` and priority `later`; none of the three exists in the engine's submit yet.
-        deliver_ask: Arc::new(move |manager, _from| {
+        deliver_ask: Arc::new(move |manager, from, register_pending| {
             let s = ask.clone();
             Box::pin(async move {
-                let chat = socket::open_for_delivery(s, manager.project_name.clone(), manager.session_id.clone()).await.map_err(|e| e.1)?;
-                let client_message_id = uuid::Uuid::new_v4().to_string();
-                let queued = chat.submit(json!({"type": "message", "clientMessageId": client_message_id, "content": digest::digest_ask_text(false), "images": []})).map_err(|e| e.to_string())?;
-                Ok(AskOut { client_message_id, started: !queued })
+                let withdraw = report_withdraw_on(&s);
+                let body = digest::digest_ask_text(withdraw);
+                let from_provider = provider_of(&s, &from).unwrap_or_else(|| "claude".into());
+                let from_title = title_of(&s, &from).unwrap_or_else(|| "PPM Assistant".into());
+                let content = forward_blocks::encode_digest_ask_blocks(
+                    &body,
+                    &from,
+                    &from_provider,
+                    &from_title,
+                    now_ms(),
+                );
+                let chat = socket::open_for_delivery_provider(
+                    s.clone(),
+                    manager.project_name.clone(),
+                    manager.session_id.clone(),
+                    &manager.provider_id,
+                )
+                .await
+                .map_err(|e| e.1)?;
+                let running_before = chat.live().running;
+                let client_message_id = format!("session-{}", uuid::Uuid::new_v4());
+                // Register BEFORE submitting so a fast `turn_started` event cannot beat `pending.insert`.
+                register_pending(&client_message_id);
+                chat.submit(json!({
+                    "type": "message",
+                    "clientMessageId": client_message_id,
+                    "content": content,
+                    "images": [],
+                    "priority": "later",
+                    "_origin": "session",
+                }))
+                .map_err(|e| e.to_string())?;
+                let mut notice = json!({
+                    "kind": "assistant",
+                    "sessionId": from,
+                    "title": forward_blocks::normalize_from_session_title(&from_title).chars().take(160).collect::<String>(),
+                });
+                if running_before {
+                    notice["queued"] = json!(true);
+                }
+                s.collab_waits.incoming(&manager.session_id, notice);
+                // Never infer `started` from Handle::submit: `taken` is persisted ONLY when `turn_started`
+                // carrying this exact `client_message_id` arrives via `on_turn_bound`.
+                Ok(AskOut { client_message_id, started: false })
             })
         }),
-        // Which turn an ask opened is told by the chat socket's `turn_started`; the engine publishes no such event, so
-        // the digest only learns an ask was taken from the manager's `report_to_assistant` answer.
-        on_turn_bound: Arc::new(|_hear| -> Cancel { Box::new(|| {}) }),
+        on_turn_bound: Arc::new(|hear| -> Cancel {
+            let Some(ports) = ports::get() else { return Box::new(|| {}) };
+            let mut rx = ports.lifecycle.subscribe();
+            let Ok(rt) = tokio::runtime::Handle::try_current() else { return Box::new(|| {}) };
+            let handle = rt.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(Lifecycle::Stream { event, .. })
+                            if event["type"] == "turn_started" =>
+                        {
+                            if let Some(cid) = event["clientMessageId"].as_str().filter(|s| !s.is_empty()) {
+                                hear(cid);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            Box::new(move || handle.abort())
+        }),
         existing_card: Arc::new(move |date| digest_cards::existing(&open(&ex)?, date).map_err(|e| e.to_string())),
-        create_card: Arc::new(move |card| digest_cards::create(&mut open(&cr)?, &card, now_ms()).map_err(|e| e.to_string())),
-        canonical: Arc::new(move |id| cn.chats.assistant_canonical(id)),
-        waiting_tasks: None,
-        resurfaced: None,
-        voice_learned: None,
-        journal_suggestions: None,
+        create_card: Arc::new(move |card| {
+            let mut db = open(&cr)?;
+            let (id, created) = digest_cards::create(&mut db, &card, now_ms()).map_err(|e| e.to_string())?;
+            if created {
+                if let Ok(Some(rendered)) = card_store::read(&db, &id) {
+                    let s = cr.clone();
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn(async move {
+                            card_store::announce(&s, &rendered, false, "created").await;
+                        });
+                    }
+                }
+                if card["wake"] == true {
+                    if let Some(main) = main_session(&cr) {
+                        wake_queue.schedule(&main);
+                    }
+                }
+            }
+            Ok(id)
+        }),
+        canonical: Arc::new(move |id| cn.chats.canonical_of(id)),
+        waiting_tasks: Some(Arc::new(move |project_key| {
+            let db = open(&wt)?;
+            digest_sections::waiting_tasks(&db, project_key, now_ms())
+        })),
+        resurfaced: Some(Arc::new(move |date| {
+            let mut db = open(&rs)?;
+            digest_sections::resurfaced(&mut db, date, now_ms())
+        })),
+        voice_learned: Some(Arc::new(move |date| {
+            let db = open(&vl)?;
+            digest_sections::voice_learned(&db, date, now_ms())
+        })),
+        journal_suggestions: Some(Arc::new(move |date| {
+            let db = open(&js)?;
+            let title_only: std::collections::HashSet<String> = digest_managers(&js)
+                .into_iter()
+                .filter(|m| m.title_only)
+                .map(|m| m.project_key)
+                .collect();
+            digest_sections::journal_suggestions(&db, date, &|k| title_only.contains(k))
+        })),
     }
 }
 
@@ -230,6 +530,14 @@ static STARTED: Mutex<Option<Arc<Started>>> = Mutex::new(None);
 
 pub fn started() -> Option<Arc<Started>> {
     STARTED.lock().unwrap().clone()
+}
+
+/// Entry point for `report_to_assistant` (kind: `"digest"`) — nối vào `p8-cards` (`report_tools.rs`) sau khi gộp.
+pub fn answer_digest(session_id: &str, items: Vec<String>) -> Result<digest::Answer, String> {
+    match started() {
+        Some(st) => st.digest.answer(session_id, items),
+        None => Ok(digest::Answer::Refused(digest::DIGEST_NOT_ASKED)),
+    }
 }
 
 /// Records this run, queues its restart news, and starts the services. Calling it again replaces the first run's
@@ -263,16 +571,18 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     queue.add_source(restart_news::create_source(SourceDeps {
         store: news_row,
         main_session: Arc::new(move || main_session(&mn)),
-        canonical: Arc::new(move |id| cn.chats.assistant_canonical(id)),
+        canonical: Arc::new(move |id| cn.chats.canonical_of(id)),
         managers: Arc::new(move || Ok(digest_managers(&ms).into_iter().map(|m| (m.project_name, m.session_id)).collect())),
         still_cut_off: None,
         task_output_probe: None,
         now: Arc::new(now_ms),
         enabled: Some(Arc::new(enabled)),
     }));
+    queue.add_source(CardWakeSource::new(s.clone()));
     queue.start(lifecycle.subscribe());
+    queue.tick();
 
-    let digest = Digest::new(digest_deps(&s));
+    let digest = Digest::new(digest_deps(&s, queue.clone()));
     digest.start();
     let rearm = digest.clone();
     let subscription = s.assistant_saves.subscribe(move |before, after| {
@@ -321,5 +631,55 @@ pub fn record_clean_stop(s: &Server, trigger: &str) {
         if let Some(run) = started.start.as_ref().map(|st| st.run.started_at) {
             restart_news::record_server_stop(&row(s, restart_news::SERVER_RUN_LOG_ROW), run, now_ms(), trigger);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answer_digest_returns_not_asked_when_service_is_stopped() {
+        // When startup::start() has not been called in this test process, answer_digest fails closed.
+        if started().is_none() {
+            assert_eq!(
+                answer_digest("unknown-session", vec!["item".into()]).unwrap(),
+                digest::Answer::Refused(digest::DIGEST_NOT_ASKED)
+            );
+        }
+    }
+
+    #[test]
+    fn card_wake_news_formats_digest_notice_matching_ts_shape() {
+        let row = PendingCardRow {
+            id: "card-digest-1".into(),
+            kind: "digest".into(),
+            project_name: String::new(),
+            session_id: None,
+            title: "Morning digest · 2 projects, 2 items".into(),
+            body: None,
+            payload: json!({
+                "date": "2026-12-01",
+                "projects": [
+                    {"name": "alpha", "state": "answered", "items": ["CI green", "PR #12"]},
+                    {"name": "beta", "state": "no_answer", "items": []},
+                ]
+            }),
+            created_at: 1_764_576_000_000,
+        };
+        assert_eq!(
+            card_wake_news(&row),
+            json!({
+                "kind": "report",
+                "key": "card-digest-1",
+                "project": "",
+                "sessionId": "",
+                "at": 1_764_576_000_000i64,
+                "reportKind": "digest",
+                "title": "Morning digest · 2 projects, 2 items",
+                "body": "alpha: 2 item(s); beta: no answer",
+                "items": ["alpha: CI green", "alpha: PR #12"],
+            })
+        );
     }
 }

@@ -1,8 +1,26 @@
 //! Only the visible card goes in the reconnect snapshot. Provider requests take priority,
 //! while PPM requests can still be settled by their HTTP brokers while waiting.
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use tokio::sync::broadcast;
+
+#[derive(Clone, Debug)]
+pub(super) struct ResolvedCard {
+    pub(super) approved: bool,
+    pub(super) reason: &'static str,
+    pub(super) by: Option<String>,
+    pub(super) answers: Option<Value>,
+    pub(super) announce_ws: bool,
+}
+
+impl ResolvedCard {
+    pub(super) fn answered(approved: bool, by: Option<String>, answers: Option<Value>) -> Self {
+        Self { approved, reason: "answered", by, answers, announce_ws: true }
+    }
+    pub(super) fn ended(approved: bool, reason: &'static str, announce_ws: bool) -> Self {
+        Self { approved, reason, by: None, answers: None, announce_ws }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Cards {
@@ -18,24 +36,49 @@ fn is_ppm(card: &Value) -> bool {
 }
 
 impl Cards {
-    fn publish(state: &Value, events: &broadcast::Sender<Value>, event: Value, shown: bool) {
+    fn publish_shown(state: &Value, events: &broadcast::Sender<Value>, card: Value) {
         use crate::assistant::telegram::ports::{self, Lifecycle};
         if let (Some(ports), Some(session), Some(request)) =
-            (ports::get(), state["sessionId"].as_str(), event["requestId"].as_str()) {
-            let transition = if shown {
-                Lifecycle::ApprovalShown { session_id: session.into(), request_id: request.into(), card: event.clone() }
-            } else {
-                Lifecycle::ApprovalResolved {
-                    session_id: session.into(), request_id: request.into(), approved: event["approved"]==true,
-                    reason: event["reason"].as_str().unwrap_or("answered").into(),
-                    by: event["by"].as_str().map(str::to_owned),
-                    answers: event.get("answers").filter(|v|!v.is_null()).cloned(),
-                }
-            };
-            let _=ports.lifecycle.send(transition);
+            (ports::get(), state["sessionId"].as_str(), card["requestId"].as_str())
+        {
+            let _ = ports.lifecycle.send(Lifecycle::ApprovalShown {
+                session_id: session.into(),
+                request_id: request.into(),
+                card: card.clone(),
+            });
         }
-        let _=events.send(event);
+        let _ = events.send(card);
     }
+
+    fn publish_resolved(state: &Value, events: &broadcast::Sender<Value>, request_id: &str, r: ResolvedCard) {
+        use crate::assistant::telegram::ports::{self, Lifecycle};
+        let by = (r.reason == "answered").then_some(r.by).flatten();
+        if let (Some(ports), Some(session)) = (ports::get(), state["sessionId"].as_str()) {
+            let _ = ports.lifecycle.send(Lifecycle::ApprovalResolved {
+                session_id: session.into(),
+                request_id: request_id.into(),
+                approved: r.approved,
+                reason: r.reason.into(),
+                by,
+                answers: r.answers.clone(),
+            });
+        }
+        if r.announce_ws {
+            let _ = events.send(json!({
+                "type": "approval_resolved",
+                "requestId": request_id,
+                "approved": r.approved,
+                "answers": r.answers,
+            }));
+        }
+    }
+
+    pub(super) fn has(&self, state: &Value, id: &str) -> bool {
+        state["pendingApproval"]["requestId"] == id
+            || self.provider.iter().any(|c| c["requestId"] == id)
+            || self.ppm.iter().any(|c| c["requestId"] == id)
+    }
+
     pub(super) fn offer(
         &mut self,
         state: &mut Value,
@@ -55,7 +98,7 @@ impl Cards {
             self.provider.push_back(card);
             return;
         }
-        Self::publish(state,events,card,true);
+        Self::publish_shown(state, events, card);
     }
 
     pub(super) fn finish(
@@ -63,20 +106,53 @@ impl Cards {
         state: &mut Value,
         events: &broadcast::Sender<Value>,
         id: &str,
-        resolved: Option<Value>,
+        resolved: Option<ResolvedCard>,
     ) {
         if state["pendingApproval"]["requestId"] != id {
+            let before = self.ppm.len() + self.provider.len();
             self.ppm.retain(|card| card["requestId"] != id);
             self.provider.retain(|card| card["requestId"] != id);
+            if self.ppm.len() + self.provider.len() < before {
+                if let Some(mut r) = resolved {
+                    // A card that was never shown on screen still emits lifecycle ApprovalResolved,
+                    // without sending a spurious WS approval_resolved for a hidden card.
+                    r.announce_ws = false;
+                    Self::publish_resolved(state, events, id, r);
+                }
+            }
             return;
         }
-        if let Some(event) = resolved {
-            Self::publish(state,events,event,false);
+        if let Some(r) = resolved {
+            Self::publish_resolved(state, events, id, r);
         }
         let next = self.provider.pop_front().or_else(|| self.ppm.pop_front());
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
         if let Some(card) = next {
-            Self::publish(state,events,card,true);
+            Self::publish_shown(state, events, card);
+        }
+    }
+
+    /// Clears the visible card and every queued card, emitting `Lifecycle::ApprovalResolved` for each.
+    pub(super) fn clear_all(
+        &mut self,
+        state: &mut Value,
+        events: &broadcast::Sender<Value>,
+        reason: &'static str,
+        announce_ws: bool,
+    ) {
+        let visible = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
+        state["pendingApproval"] = Value::Null;
+        let queued: Vec<String> = self
+            .provider
+            .drain(..)
+            .chain(self.ppm.drain(..))
+            .filter_map(|c| c["requestId"].as_str().map(str::to_owned))
+            .collect();
+        if let Some(id) = visible {
+            Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, announce_ws));
+        }
+        for id in queued {
+            Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, false));
         }
     }
 }
@@ -90,7 +166,7 @@ mod tests {
     fn provider_cards_take_priority_and_the_pending_db_card_returns() {
         let (events, mut received) = broadcast::channel(12);
         let mut cards = Cards::default();
-        let mut state = json!({"pendingApproval": null});
+        let mut state = json!({"sessionId": "s1", "pendingApproval": null});
         for (id, tool) in [
             ("db", "ppm:db_execute"),
             ("a", "Bash"),
@@ -99,17 +175,44 @@ mod tests {
         ] {
             cards.offer(&mut state, &events, json!({"requestId":id,"tool":tool}));
         }
+        assert!(cards.has(&state, "a"));
+        assert!(cards.has(&state, "b"));
+        assert!(cards.has(&state, "db"));
+        assert!(cards.has(&state, "c"));
         assert_eq!(received.try_recv().unwrap()["requestId"], "db");
         assert_eq!(received.try_recv().unwrap()["requestId"], "a");
         assert!(received.try_recv().is_err());
-        cards.finish(&mut state, &events, "c", None);
+        cards.finish(&mut state, &events, "c", Some(ResolvedCard::ended(false, "request_ended", true)));
+        assert!(!cards.has(&state, "c"));
+        assert!(received.try_recv().is_err(), "queued card removal emits no WS frame");
         for (id, next) in [("a", "b"), ("b", "db")] {
-            cards.finish(&mut state, &events, id, None);
+            cards.finish(&mut state, &events, id, Some(ResolvedCard::answered(true, Some("ws".into()), None)));
+            let resolved = received.try_recv().unwrap();
+            assert_eq!(resolved, json!({"type":"approval_resolved","requestId":id,"approved":true,"answers":null}));
             assert_eq!(received.try_recv().unwrap()["requestId"], next);
             assert_eq!(state["pendingApproval"]["requestId"], next);
         }
-        cards.finish(&mut state, &events, "db", None);
+        cards.finish(&mut state, &events, "db", Some(ResolvedCard::answered(false, Some("telegram".into()), None)));
+        let resolved = received.try_recv().unwrap();
+        assert_eq!(resolved, json!({"type":"approval_resolved","requestId":"db","approved":false,"answers":null}));
         assert!(state["pendingApproval"].is_null());
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn clear_all_drops_visible_and_queued_cards_cleanly() {
+        let (events, mut received) = broadcast::channel(12);
+        let mut cards = Cards::default();
+        let mut state = json!({"sessionId": "s1", "pendingApproval": null});
+        cards.offer(&mut state, &events, json!({"requestId":"a","tool":"Bash"}));
+        cards.offer(&mut state, &events, json!({"requestId":"b","tool":"Read"}));
+        let _ = received.try_recv();
+        cards.clear_all(&mut state, &events, "cancelled", true);
+        assert!(state["pendingApproval"].is_null());
+        assert!(!cards.has(&state, "a"));
+        assert!(!cards.has(&state, "b"));
+        let resolved = received.try_recv().unwrap();
+        assert_eq!(resolved, json!({"type":"approval_resolved","requestId":"a","approved":false,"answers":null}));
         assert!(received.try_recv().is_err());
     }
 }

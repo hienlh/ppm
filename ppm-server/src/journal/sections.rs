@@ -84,6 +84,14 @@ fn page_lines(body: &str) -> String {
     body.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// The content inside a section (excluding its heading line), or `None` if absent (`sectionContent`).
+pub(crate) fn section_content(body: &str, heading: &str) -> Option<String> {
+    let normalized = page_lines(body);
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let range = span(&lines, heading)?;
+    Some(block(&lines[range.start + 1..range.end]))
+}
+
 /// The page with the section's text replaced by `content`; a page without the section gets it at the top (`top`) or at the end
 /// (`upsertSection`).
 pub(crate) fn upsert_section(body: &str, heading: &str, content: &str, top: bool) -> String {

@@ -74,6 +74,7 @@ pub(crate) use managers::{
     forget_session_in_db as forget_manager_session_in_db,
 };
 pub(crate) mod digest_cards;
+pub(crate) mod digest_sections;
 pub(crate) mod telegram;
 pub mod digest;
 pub mod startup;
