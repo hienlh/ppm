@@ -1,6 +1,6 @@
 // Run in Docker if the host segfaults: docker run --rm -v "$PWD":/app -w /app oven/bun bun test tests/unit/web/remote-desktop-frame-timestamp.test.ts
 import { describe, it, expect } from "bun:test";
-import { frameTimestampMicros } from "../../../src/web/components/remote-desktop/remote-desktop-frame-timestamp.ts";
+import { frameTimestampMicros } from "../../../src/web/remote-viewer/remote-desktop-frame-timestamp.ts";
 
 describe("frameTimestampMicros", () => {
   it("is strictly increasing for consecutive frame indices", () => {

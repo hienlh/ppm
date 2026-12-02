@@ -5,7 +5,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   MODIFIERS, FUNCTION_KEYS, F_KEYS, COMBOS,
-} from "../../../src/web/components/remote-desktop/remote-desktop-mobile-key-bar.tsx";
+} from "../../../src/web/remote-viewer/remote-desktop-mobile-key-bar.tsx";
 import { codeToVk } from "../../../src/services/remote-desktop/remote-desktop-vk-map.ts";
 import { codeToEvdev } from "../../../src/services/remote-desktop/remote-desktop-evdev-key-map.ts";
 

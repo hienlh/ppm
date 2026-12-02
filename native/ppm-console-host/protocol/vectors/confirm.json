@@ -1,0 +1,42 @@
+{
+  "about": "Per-action confirmation on the relay: challenge = SHA-256(label || 0x00 || th || sessionId (16 bytes, base64url-decoded from session.sessionId) || surfaceByte || n (u32 BE) || nonce). th is the relay transcript of handshake.json.",
+  "cases": [
+    {
+      "challenge": "b9w2NIIXpUe4HMYzkSa9lbRacoWjJWAOQIK9r-BkThU",
+      "n": 1,
+      "surface": "uac",
+      "surfaceByte": 3
+    },
+    {
+      "challenge": "twlOPrubX2XLGQgnpIX83raGRmtvxIvSHy2OxIAeuqQ",
+      "n": 2,
+      "surface": "lock",
+      "surfaceByte": 2
+    },
+    {
+      "challenge": "jCd98E580feqOLhr0yINKdu7_t9EYT_D2WMM-2f8AFw",
+      "n": 3,
+      "surface": "elevated",
+      "surfaceByte": 5
+    },
+    {
+      "challenge": "k8CFhgis0cqeTriR4SFJ7cYTM4dGMBL47YQ-iGf1mlA",
+      "n": 4,
+      "surface": "login",
+      "surfaceByte": 1
+    }
+  ],
+  "nonce": "c6CrMC_pj-O4MzjGwNF5DWhPErJD80ykxzfqCziP3hs",
+  "sessionId": "WlpaWlpaWlpaWlpaWlpaWg",
+  "surfaceBytes": {
+    "cad": 4,
+    "desktop": 0,
+    "elevated": 5,
+    "lock": 2,
+    "login": 1,
+    "secure": 6,
+    "uac": 3,
+    "unknown": 7
+  },
+  "transcriptHash": "1e5acca67edb276507b9e06b3c44d7c6944bc091937cb4435b63f783616409be"
+}

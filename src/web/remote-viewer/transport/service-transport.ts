@@ -1,0 +1,489 @@
+/**
+ * One connection to the console host service, for both paths: the direct path (`wss://` to the
+ * service on `:8444`) and the relay through PPM (`/ws/console-host-relay`). The code is the same;
+ * only the URL and the `path` named in `hello` differ, and the service refuses a `path` that does
+ * not match the door it arrived at.
+ *
+ * Sequence (`PROTOCOL.md` §2): plain `hello` → plain `challenge` → check the service's long-term
+ * key against the one pinned at enrolment and its signature over the transcript → derive the
+ * session keys → then one of, all sealed: `resume` (a ticket under 60 s old), `auth` (a passkey
+ * scan the user starts with a real tap), or enrolment with a one-time code. After `session`,
+ * control, video and audio frames flow until either side closes.
+ *
+ * Nothing here touches React or the DOM beyond `WebSocket`, so it runs under `bun:test` against a
+ * mock service.
+ */
+import {
+  FRAME_LIMITS, FrameKind,
+  type Bytes, type AudioHeader, type ChallengeMsg, type Path, type ServiceMsg, type SessionMsg, type VideoHeader,
+  type ViewerPreSessionMsg, type ViewerSessionMsg,
+} from "./sealed-channel-format";
+import {
+  SealedChannel, deriveDirectionKeys, ecdhShared, generateEphemeralKeyPair, sessionKeysFor,
+} from "./sealed-channel";
+import {
+  authChallenge, decodeAudioHeader, decodePlainFrame, decodeVideoHeader, encodeHelloFrame, enrollChallenge,
+  enrollProofs, isValidViewerMessage, normalizeEnrollCode, parseServiceJson, proofsEqual, resumeProof,
+  transcriptHash, userHandleFor, verifyStaticSignature, confirmChallenge,
+  type ConfirmChallengeMsg, type ConfirmedMsg, type ConfirmViewerMsg,
+} from "./service-protocol";
+import type { ServicePinStore } from "./service-key-pins";
+import { createPasskey, fromBase64Url, signChallenge, type EnrollOptions, type PasskeyAssertion, type PasskeyRegistration } from "./webauthn";
+
+export type TransportState =
+  /** Socket opening, `hello` sent, waiting for `challenge`. */
+  | "connecting"
+  /** Keys agreed and the service proved its pinned key: a fingerprint scan opens the session. */
+  | "ready-to-scan"
+  /** No pin in this page's storage for this machine and path: enrol with a code, or scan with a
+   *  passkey enrolled elsewhere (the passkey's user handle then vouches for the machine's key). */
+  | "needs-enroll"
+  /** The service's key is not the one pinned: a reinstall, or someone in the middle. */
+  | "key-changed"
+  | "authenticating"
+  | "session"
+  | "closed";
+
+/** The subset of `WebSocket` used here, so tests can hand in a mock. */
+export interface SocketLike {
+  binaryType: string;
+  readyState: number;
+  send(data: Bytes): void;
+  close(): void;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onclose: ((ev: unknown) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+}
+
+export interface ServiceTransportOptions {
+  url: string;
+  path: Path;
+  /** The page's own origin: where its passkeys belong, and the scope its pin is kept under. */
+  pageOrigin: string;
+  pins: ServicePinStore;
+  socketFactory?: (url: string) => SocketLike;
+  signer?: (opts: { challenge: Bytes; rpId: string; allowCredentials?: readonly string[] }) => Promise<PasskeyAssertion>;
+  creator?: (opts: EnrollOptions) => Promise<PasskeyRegistration>;
+  now?: () => number;
+}
+
+export interface ServiceTransportEvents {
+  onState?: (state: TransportState, detail?: string) => void;
+  onSession?: (session: SessionMsg) => void;
+  onMessage?: (msg: ServiceMsg) => void;
+  onVideo?: (header: VideoHeader, data: Bytes) => void;
+  onAudio?: (header: AudioHeader, data: Bytes) => void;
+  /** The latest ping round trip, in ms. */
+  onRtt?: (ms: number) => void;
+  /** The connection ended; `reason` is the service's `bye` reason when it sent one. */
+  onClose?: (reason: string) => void;
+}
+
+interface ResumeTicket { ticketId: string; secret: string; expiresAt: number }
+
+/** A challenge older than this is not worth a scan: the service drops its nonce at 60 s. */
+const CHALLENGE_FRESH_MS = 50_000;
+const PING_MS = 5_000;
+
+export class ServiceTransport {
+  private socket: SocketLike | null = null;
+  private channel: SealedChannel | null = null;
+  private th: Bytes | null = null;
+  private challenge: ChallengeMsg | null = null;
+  private challengeAt = 0;
+  private state: TransportState = "closed";
+  private ticket: ResumeTicket | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pingN = 0;
+  private readonly pingSentAt = new Map<number, number>();
+  private pendingEnroll: { code: string; resolve: () => void; reject: (e: Error) => void; name?: string } | null = null;
+  /** Serialises sealed sends, so counters go out in the order frames are written. */
+  private sendChain: Promise<void> = Promise.resolve();
+  /** Serialises opens, so frames are opened in arrival order even though decrypting is async. */
+  private receiveChain: Promise<void> = Promise.resolve();
+  private readonly now: () => number;
+  /** The passkey that opened this session, and the session itself: a confirmation must come from
+   *  the same passkey and is bound to the session id. */
+  private sessionCredId: string | null = null;
+  private sessionRpId: string | null = null;
+  private sessionId: string | null = null;
+  private pendingConfirm: { resolve: (m: ConfirmChallengeMsg) => void; reject: (e: Error) => void } | null = null;
+  private pendingConfirmed: { n: number; resolve: (m: ConfirmedMsg) => void; reject: (e: Error) => void } | null = null;
+
+  constructor(private readonly opts: ServiceTransportOptions, private readonly events: ServiceTransportEvents = {}) {
+    this.now = opts.now ?? Date.now;
+  }
+
+  get currentState(): TransportState {
+    return this.state;
+  }
+
+  /** The scope a pin is kept under: the machine on the direct path, the PPM site on the relay. */
+  private get pinScope(): string {
+    return this.opts.pageOrigin;
+  }
+
+  private setState(state: TransportState, detail?: string): void {
+    this.state = state;
+    this.events.onState?.(state, detail);
+  }
+
+  async connect(): Promise<void> {
+    this.teardown();
+    this.setState("connecting");
+    const eph = await generateEphemeralKeyPair();
+    const socket = (this.opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as SocketLike))(this.opts.url);
+    socket.binaryType = "arraybuffer";
+    this.socket = socket;
+    socket.onopen = () => socket.send(encodeHelloFrame(this.opts.path, eph.publicRaw));
+    socket.onmessage = (ev) => {
+      if (socket !== this.socket) return;
+      const data = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : ev.data instanceof Uint8Array ? new Uint8Array(ev.data) : null;
+      if (!data || data.length === 0) return this.fail("protocol");
+      this.receiveChain = this.receiveChain.then(() => this.onFrame(data, eph)).catch(() => this.fail("protocol"));
+    };
+    // Opening a frame is async, so a `bye` that arrived just before the close may still be in the
+    // queue: let it land first, or its reason is lost and every refusal reads as "closed".
+    const ended = () => { void this.receiveChain.then(() => { if (socket === this.socket) this.finish("closed"); }); };
+    socket.onclose = ended;
+    socket.onerror = ended;
+  }
+
+  private async onFrame(data: Bytes, eph: { privateKey: CryptoKey; publicRaw: Bytes }): Promise<void> {
+    if (data[0] === FrameKind.plain) {
+      const msg = decodePlainFrame(data);
+      if (!msg) return this.fail("protocol");
+      if (msg.t === "bye") return this.finish(msg.reason);
+      if (msg.t !== "challenge" || this.channel) return this.fail("protocol");
+      return this.onChallenge(msg, eph);
+    }
+    if (!this.channel) return this.fail("protocol");
+    const opened = await this.channel.open(data);
+    if (opened.kind === FrameKind.control) {
+      const msg = parseServiceJson(opened.payload);
+      if (!msg) return this.fail("protocol");
+      return this.onControl(msg);
+    }
+    if (this.state !== "session") return this.fail("protocol");
+    if (opened.kind === FrameKind.video) {
+      const header = decodeVideoHeader(opened.payload);
+      if (header) {
+        this.events.onVideo?.(header, opened.payload.subarray(24));
+        void this.send({ t: "ack", seq: header.seq });
+      }
+    } else if (opened.kind === FrameKind.audio) {
+      const header = decodeAudioHeader(opened.payload);
+      if (header) this.events.onAudio?.(header, opened.payload.subarray(16));
+    }
+  }
+
+  private async onChallenge(c: ChallengeMsg, eph: { privateKey: CryptoKey; publicRaw: Bytes }): Promise<void> {
+    const th = await transcriptHash(this.opts.path, eph.publicRaw, c);
+    if (!(await verifyStaticSignature(c.serviceStatic, c.staticSig, th))) return this.fail("protocol");
+    const keys = await deriveDirectionKeys(await ecdhShared(eph.privateKey, fromBase64Url(c.serviceEph)), th);
+    this.channel = new SealedChannel(await sessionKeysFor(keys, "viewer"));
+    this.th = th;
+    this.challenge = c;
+    this.challengeAt = this.now();
+
+    const pin = this.opts.pins.get(this.opts.path, this.pinScope);
+    if (this.pendingEnroll) return this.beginEnroll();
+    if (pin && pin.serviceStatic !== c.serviceStatic) return this.setState("key-changed");
+    if (this.ticket && this.ticket.expiresAt > this.now()) {
+      const t = this.ticket;
+      this.ticket = null; // single use
+      this.setState("authenticating");
+      return this.sendPre({ t: "resume", ticketId: t.ticketId, proof: await resumeProof(t.secret, th) });
+    }
+    this.setState(pin ? "ready-to-scan" : "needs-enroll");
+  }
+
+  /**
+   * The fingerprint scan. Call it from a real tap: browsers give WebAuthn a user gesture only then.
+   *
+   * Without a pin in this page's storage (a frame inside PPM: browsers partition storage by the
+   * page around it), the passkey itself vouches for the machine: its user handle is the hash of the
+   * key the device enrolled with, and `auth` goes out only when that hash is the key in this
+   * `challenge` — whose signature over this connection's transcript was already checked, so only
+   * the holder of that key's private half got this far, and the session keys are bound to it.
+   */
+  async scan(): Promise<void> {
+    if ((this.state !== "ready-to-scan" && this.state !== "needs-enroll") || !this.th || !this.challenge) {
+      throw new Error("not ready to scan");
+    }
+    if (this.now() - this.challengeAt > CHALLENGE_FRESH_MS) {
+      // Too old for the service; start over. The next tap scans.
+      await this.connect();
+      throw new Error("The connection was idle too long. Tap again to scan.");
+    }
+    const pin = this.opts.pins.get(this.opts.path, this.pinScope);
+    const challenge = this.challenge;
+    const before = this.state;
+    // The service names its own RP on the direct and tunnel doors; the relay page is PPM's own.
+    const rpId = pin?.rpId ?? (this.opts.path !== "relay" ? challenge.rpId : null) ?? new URL(this.opts.pageOrigin).hostname;
+    this.setState("authenticating");
+    const signer = this.opts.signer ?? signChallenge;
+    let a: PasskeyAssertion;
+    try {
+      a = await signer({ challenge: await authChallenge(this.th), rpId });
+    } catch (e) {
+      this.setState(before, (e as Error).message);
+      throw e;
+    }
+    if (!pin) {
+      if (a.userHandle !== (await userHandleFor(challenge.serviceStatic))) {
+        const why = "This passkey was not enrolled with this machine's key. Enrol this device with a code.";
+        this.setState("needs-enroll", why);
+        throw new Error(why);
+      }
+      this.opts.pins.set(this.opts.path, this.pinScope, {
+        serviceStatic: challenge.serviceStatic, rpId,
+        origin: this.opts.path !== "relay" ? challenge.origin ?? this.opts.pageOrigin : this.opts.pageOrigin,
+        enrolledAt: this.now(),
+      });
+    }
+    const { userHandle: _kept, ...auth } = a;
+    this.sessionCredId = a.credId;
+    this.sessionRpId = rpId;
+    await this.sendPre({ t: "auth", ...auth });
+  }
+
+  /**
+   * Enrols this device with a one-time code, then opens the session (no second scan). Pins the
+   * service's key only after the service proved it knows the same code over this transcript.
+   */
+  enroll(typedCode: string, deviceName?: string): Promise<void> {
+    const code = normalizeEnrollCode(typedCode);
+    if (!code) return Promise.reject(new Error("That is not a valid code. It has 12 letters and digits, like 7K3M-9QXR-2ABP."));
+    return new Promise((resolve, reject) => {
+      this.pendingEnroll = { code, resolve, reject, name: deviceName };
+      // A key change needs a fresh connection; otherwise the challenge in hand will do.
+      if ((this.state === "needs-enroll" || this.state === "ready-to-scan") && this.channel && !this.channel.isClosed) void this.beginEnroll();
+      else void this.connect();
+    });
+  }
+
+  private async beginEnroll(): Promise<void> {
+    const p = this.pendingEnroll!;
+    const th = this.th!;
+    this.setState("authenticating");
+    const proofs = await enrollProofs(p.code, th);
+    const relayNames = this.opts.path === "relay" ? { rpId: new URL(this.opts.pageOrigin).hostname, origin: this.opts.pageOrigin } : {};
+    await this.sendPre({ t: "enroll-begin", codeProof: proofs.client, ...relayNames });
+  }
+
+  private async onEnrollOptions(msg: Extract<ServiceMsg, { t: "enroll-options" }>): Promise<void> {
+    const p = this.pendingEnroll;
+    if (!p || !this.th || !this.challenge) return this.fail("protocol");
+    const proofs = await enrollProofs(p.code, this.th);
+    if (!proofsEqual(msg.serviceProof, proofs.service)) {
+      this.pendingEnroll = null;
+      p.reject(new Error("The machine did not prove it knows this code. Nothing was saved."));
+      return this.fail("auth-failed");
+    }
+    // The passkey's user handle must be the hash of this key, or a page without a pin could not
+    // check the machine later. Refused rather than enrolled half-usable.
+    if (msg.userId !== (await userHandleFor(this.challenge.serviceStatic))) {
+      this.pendingEnroll = null;
+      p.reject(new Error("The machine offered a passkey identity that does not match its key. Nothing was saved."));
+      return this.fail("protocol");
+    }
+    const creator = this.opts.creator ?? createPasskey;
+    let reg: PasskeyRegistration;
+    try {
+      reg = await creator({
+        challenge: await enrollChallenge(this.th), rpId: msg.rpId, rpName: msg.rpName, userId: msg.userId,
+        userName: msg.userName, userDisplayName: msg.userDisplayName, algs: msg.algs, timeoutMs: msg.timeoutMs,
+      });
+    } catch (e) {
+      this.pendingEnroll = null;
+      p.reject(e as Error);
+      return this.fail("closed");
+    }
+    this.opts.pins.set(this.opts.path, this.pinScope, {
+      serviceStatic: this.challenge.serviceStatic, rpId: msg.rpId,
+      origin: this.opts.path !== "relay" ? this.challenge.origin ?? this.opts.pageOrigin : this.opts.pageOrigin,
+      enrolledAt: this.now(),
+    });
+    // The passkey just created opens this session: confirmations must come from it.
+    this.sessionCredId = reg.credId;
+    this.sessionRpId = msg.rpId;
+    await this.sendPre({ t: "enroll-finish", ...reg, ...(p.name ? { name: p.name.slice(0, 64) } : {}) });
+  }
+
+  private async onControl(msg: ServiceMsg): Promise<void> {
+    switch (msg.t) {
+      case "bye":
+        return this.finish(msg.reason);
+      case "enroll-options":
+        return this.onEnrollOptions(msg);
+      case "enrolled":
+        return;
+      case "session": {
+        this.sessionId = msg.sessionId;
+        this.setState("session");
+        if (this.pendingEnroll) { this.pendingEnroll.resolve(); this.pendingEnroll = null; }
+        this.pingTimer = setInterval(() => {
+          const n = ++this.pingN;
+          this.pingSentAt.set(n, performance.now());
+          void this.send({ t: "ping", n });
+        }, PING_MS);
+        this.events.onSession?.(msg);
+        return;
+      }
+      case "resume-ticket":
+        this.ticket = { ticketId: msg.ticketId, secret: msg.secret, expiresAt: this.now() + Math.min(msg.expiresInMs, 60_000) };
+        return;
+      case "pong": {
+        // Round trip through every hop (and PPM on the relay): the latency the viewer can measure.
+        const sent = this.pingSentAt.get(msg.n);
+        this.pingSentAt.clear();
+        if (sent !== undefined) this.events.onRtt?.(Math.round(performance.now() - sent));
+        return;
+      }
+      default: {
+        if (this.state !== "session") return this.fail("protocol");
+        const m = msg as ServiceMsg | ConfirmChallengeMsg | ConfirmedMsg;
+        if (m.t === "confirm-challenge") {
+          const p = this.pendingConfirm;
+          this.pendingConfirm = null;
+          return p ? p.resolve(m) : undefined;
+        }
+        if (m.t === "confirmed") {
+          const p = this.pendingConfirmed;
+          if (p && p.n === m.n) { this.pendingConfirmed = null; p.resolve(m); }
+          return;
+        }
+        this.events.onMessage?.(m);
+      }
+    }
+  }
+
+  /**
+   * One fingerprint confirmation for the sensitive surface the service sees now (relay only). The
+   * service names the surface; the viewer signs a challenge bound to this connection, this
+   * session, that surface and the confirmation's nonce, with the passkey that opened the session.
+   * Call from a real tap. Resolves when the service has opened the confirmation window.
+   */
+  async confirm(): Promise<ConfirmedMsg> {
+    return this.finishConfirm(await this.beginConfirm());
+  }
+
+  /** Asks the service what it would confirm now: its surface and, on the desktop, the admin
+   *  program the refused click aimed at — shown to the user *before* the fingerprint. */
+  beginConfirm(): Promise<ConfirmChallengeMsg> {
+    if (this.state !== "session" || !this.th || !this.sessionId) return Promise.reject(new Error("No session to confirm in."));
+    if (this.pendingConfirm || this.pendingConfirmed) return Promise.reject(new Error("A confirmation is already in progress."));
+    return new Promise<ConfirmChallengeMsg>((resolve, reject) => {
+      this.pendingConfirm = { resolve, reject };
+      void this.sendConfirm({ t: "confirm-begin" });
+    });
+  }
+
+  /** Signs a challenge from `beginConfirm` with the passkey that opened the session. Call from a
+   *  real tap: browsers give WebAuthn a user gesture only then. */
+  async finishConfirm(challengeMsg: ConfirmChallengeMsg): Promise<ConfirmedMsg> {
+    if (this.state !== "session" || !this.th || !this.sessionId) throw new Error("No session to confirm in.");
+    if (this.pendingConfirmed) throw new Error("A confirmation is already in progress.");
+    const signer = this.opts.signer ?? signChallenge;
+    const rpId = this.sessionRpId ?? this.opts.pins.get(this.opts.path, this.pinScope)?.rpId ?? new URL(this.opts.pageOrigin).hostname;
+    const a = await signer({
+      challenge: await confirmChallenge(this.th, this.sessionId, challengeMsg.surface, challengeMsg.n, challengeMsg.nonce),
+      rpId,
+      ...(this.sessionCredId ? { allowCredentials: [this.sessionCredId] } : {}),
+    });
+    return new Promise<ConfirmedMsg>((resolve, reject) => {
+      this.pendingConfirmed = { n: challengeMsg.n, resolve, reject };
+      void this.sendConfirm({
+        t: "confirm", n: challengeMsg.n, credId: a.credId, authenticatorData: a.authenticatorData,
+        clientDataJSON: a.clientDataJSON, signature: a.signature,
+      });
+    });
+  }
+
+  private sendConfirm(msg: ConfirmViewerMsg): Promise<void> {
+    if (this.state !== "session") return Promise.resolve();
+    return this.sendSealed(msg as unknown as ViewerSessionMsg);
+  }
+
+  private sendPre(msg: ViewerPreSessionMsg): Promise<void> {
+    return this.sendSealed(msg);
+  }
+
+  /** Sends a session message; anything the service would refuse is dropped here instead. */
+  send(msg: ViewerSessionMsg): Promise<void> {
+    if (this.state !== "session") return Promise.resolve();
+    return this.sendSealed(msg);
+  }
+
+  private sendSealed(msg: ViewerPreSessionMsg | ViewerSessionMsg): Promise<void> {
+    if (!isValidViewerMessage(msg)) return Promise.resolve();
+    const channel = this.channel;
+    const socket = this.socket;
+    if (!channel || !socket) return Promise.resolve();
+    const payload = new TextEncoder().encode(JSON.stringify(msg));
+    if (payload.length > FRAME_LIMITS.viewerFrameBytes) return Promise.resolve();
+    this.sendChain = this.sendChain
+      .then(async () => {
+        const frame = await channel.seal(FrameKind.control, payload);
+        if (socket === this.socket && socket.readyState === 1) socket.send(frame);
+      })
+      .catch(() => this.fail("protocol"));
+    return this.sendChain;
+  }
+
+  /** The service said this viewer is out of date (`bye{version}`). Nothing reconnects by itself
+   *  after that: every attempt would count toward the service locking this path. */
+  get outdated(): boolean {
+    return this.lastByeReason === "version";
+  }
+
+  /** Whether a resume ticket is still good, so a dropped connection can come back without a scan. */
+  get canResume(): boolean {
+    return !!this.ticket && this.ticket.expiresAt > this.now();
+  }
+
+  private fail(reason: string): void {
+    this.finish(reason);
+  }
+
+  private lastByeReason: string | null = null;
+
+  private finish(reason: string): void {
+    if (this.state === "closed" && !this.socket) return;
+    this.lastByeReason = reason;
+    this.teardown();
+    const closed = new Error(`The machine closed the connection (${reason}).`);
+    this.pendingConfirm?.reject(closed);
+    this.pendingConfirmed?.reject(closed);
+    this.pendingConfirm = null;
+    this.pendingConfirmed = null;
+    if (this.pendingEnroll) {
+      this.pendingEnroll.reject(new Error(`The machine closed the connection (${reason}).`));
+      this.pendingEnroll = null;
+    }
+    this.setState("closed", reason);
+    this.events.onClose?.(reason);
+  }
+
+  private teardown(): void {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = null;
+    const socket = this.socket;
+    this.socket = null;
+    if (socket) { try { socket.close(); } catch { /* already closing */ } }
+    this.channel?.close();
+    this.channel = null;
+    this.th = null;
+    this.challenge = null;
+    this.sendChain = Promise.resolve();
+    this.receiveChain = Promise.resolve();
+  }
+
+  /** Close for good: no resume ticket survives an explicit close. */
+  close(): void {
+    this.ticket = null;
+    this.finish("closed");
+  }
+}

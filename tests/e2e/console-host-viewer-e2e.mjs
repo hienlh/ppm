@@ -1,0 +1,359 @@
+// Console host viewer — browser end-to-end against the TypeScript console host
+// (tests/e2e/fixtures/console-host-viewer-mock/), in real Chromium with its virtual authenticator.
+//
+// What it proves, on a desktop (1440×900) and a phone (390×844, touch):
+//   direct path  — enrol with a one-time code, picture (JPEG), view only until Control, input after
+//                  it, Ctrl+Alt+Del, surface badge, reload → fingerprint scan opens the session;
+//   embedded     — inside a page of another origin (PPM's role): `ready` to the parent within 3 s,
+//                  the embedding origin named beside the scan button, no input while the parent
+//                  covers the frame, files handed to the parent;
+//   relay path   — the same viewer pointed at the relay door: H.264 decoded by WebCodecs, every
+//                  surface visible, but sign-in, lock, UAC and admin surfaces refused with a notice
+//                  pointing to Tailscale or the machine's own address (needs-direct);
+//   tunnel door  — the page served with the service's ppm-console-door meta tag says hello with
+//                  path tunnel, enrols with the tunnel's own code, and with user rights is refused
+//                  on an administrator prompt with a notice pointing to Tailscale;
+//   stats box    — the toolbar's quality monitor shows the machine's fps, send queue and the
+//                  measured round trip, and goes away when switched off;
+//   button sizes — 28px with text on desktop, 26px on a phone.
+// Screenshots go to $PPM_CONSOLE_HOST_SHOTS (default plans/reports/console-host-B-261201).
+//
+// Docker (the capped image; the checkout is mounted read-only):
+//   docker run --rm --name ppm-console-host-viewer-e2e --cpus=4 --memory=6g --ulimit core=0 \
+//     -v <repo>:/app:ro -v ppm-e2e-nm:/app/node_modules -v <shots>:/out -w /app \
+//     -e PPM_CONSOLE_HOST_SHOTS=/out ppm-e2e-chromium:bun-1.4.4 \
+//     sh -c 'bun install --frozen-lockfile && node tests/e2e/console-host-viewer-e2e.mjs'
+import { spawn, execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const REPO = process.cwd();
+const SHOTS = resolve(process.env.PPM_CONSOLE_HOST_SHOTS || join(REPO, "plans/reports/console-host-B-261201"));
+const PORT = 5480;
+const PARENT_PORT = 5481;
+const TUNNEL_PORT = 5482;
+const TUNNEL = `http://localhost:${TUNNEL_PORT}/`;
+const ORIGIN = `http://localhost:${PORT}`;
+const PARENT = `http://127.0.0.1:${PARENT_PORT}/parent.html`;
+const CODES = { direct: "7K3M-9QXR-2ABP", relay: "4D8R-1ZXW-9HTN", tunnel: "6PW2-HV8C-3MKA" };
+const { chromium } = await import(pathToFileURL(process.env.PPM_PLAYWRIGHT_MODULE).href);
+
+mkdirSync(SHOTS, { recursive: true });
+const work = mkdtempSync(join(tmpdir(), "console-host-e2e-"));
+const results = [];
+let failures = 0;
+const log = (...a) => console.log(...a);
+function check(name, pass, detail = "") {
+  results.push({ name, pass });
+  if (!pass) failures++;
+  log(`  [${pass ? "PASS" : "FAIL"}] ${name}${detail ? ` — ${detail}` : ""}`);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, ms = 10_000, step = 100) {
+  const end = Date.now() + ms;
+  for (;;) {
+    try { const v = await fn(); if (v) return v; } catch { /* retry */ }
+    if (Date.now() > end) return null;
+    await sleep(step);
+  }
+}
+const events = async (path) => (await fetch(`${ORIGIN}/mock/events?path=${path}`)).json();
+const surface = (path, kind) => fetch(`${ORIGIN}/mock/surface?path=${path}&kind=${kind}`, { method: "POST" });
+const count = async (path, kind) => (await events(path)).filter((e) => e.kind === kind).length;
+/** Inputs that press something: releases always reach the machine, approved or not. */
+const presses = async (path) => (await events(path)).filter((e) => e.kind === "input" && e.detail?.down !== false && e.detail?.k !== "release-all").length;
+
+// ---- fixtures and builds -----------------------------------------------------------------------
+log("=== preparing pictures and pages");
+const pics = join(work, "pics");
+mkdirSync(pics);
+execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=960x540:rate=10", "-frames:v", "6", "-q:v", "5", join(pics, "frame-%02d.jpg")]);
+execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=960x540:rate=10", "-frames:v", "40",
+  "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-g", "10", "-bf", "0", "-x264-params", "aud=1", "-f", "h264", join(pics, "stream.h264")]);
+const uiDir = join(work, "ui");
+const relayDir = join(work, "relay");
+execFileSync("bun", ["run", "build:console-host-ui"], { stdio: "inherit", env: { ...process.env, PPM_CONSOLE_HOST_UI_OUT: uiDir } });
+execFileSync("bun", ["x", "vite", "build", "--config", "tests/e2e/fixtures/console-host-viewer-mock/relay-page/vite.relay-page.config.ts"],
+  { stdio: "inherit", env: { ...process.env, PPM_RELAY_PAGE_OUT: relayDir } });
+
+const server = spawn("bun", ["tests/e2e/fixtures/console-host-viewer-mock/mock-server.ts"], {
+  env: { ...process.env, PORT: String(PORT), PARENT_PORT: String(PARENT_PORT), TUNNEL_PORT: String(TUNNEL_PORT), CONSOLE_HOST_UI_DIR: uiDir, RELAY_PAGE_DIR: relayDir, PICTURES_DIR: pics },
+  stdio: ["ignore", "pipe", "inherit"],
+});
+await new Promise((ok, fail) => {
+  server.stdout.on("data", (d) => { process.stdout.write(d); if (String(d).includes("mock console host on")) ok(); });
+  server.on("exit", (c) => fail(new Error(`mock server exited ${c}`)));
+});
+log(`mock server pid ${server.pid}`);
+
+const browser = await chromium.launch({
+  executablePath: process.env.PPM_PLAYWRIGHT_EXECUTABLE,
+  headless: true,
+  args: ["--no-sandbox", "--autoplay-policy=no-user-gesture-required"],
+});
+
+async function authenticatorFor(context, target) {
+  const s = await context.newCDPSession(target);
+  await s.send("WebAuthn.enable");
+  await s.send("WebAuthn.addVirtualAuthenticator", {
+    options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
+  });
+  return s;
+}
+
+/** Distinct colours on a canvas sample: a real picture has many, a black or flat one few. */
+async function canvasColours(frame) {
+  return frame.evaluate(() => {
+    const c = document.querySelector('[data-testid="remote-desktop-canvas"]');
+    if (!c || !c.width) return 0;
+    const probe = document.createElement("canvas");
+    probe.width = 64; probe.height = 36;
+    const ctx = probe.getContext("2d");
+    ctx.drawImage(c, 0, 0, 64, 36);
+    const d = ctx.getImageData(0, 0, 64, 36).data;
+    const seen = new Set();
+    for (let i = 0; i < d.length; i += 4) seen.add(`${d[i] >> 4},${d[i + 1] >> 4},${d[i + 2] >> 4}`);
+    return seen.size;
+  });
+}
+
+async function gateState(frame, state, ms = 10_000) {
+  return until(() => frame.locator(`[data-testid="console-host-gate"][data-gate-state="${state}"]`).count(), ms);
+}
+
+async function enrol(frame, code) {
+  await frame.locator('[data-testid="console-host-enroll-code"]').fill(code);
+  await frame.locator('[data-testid="console-host-enroll-submit"]').click();
+  return until(() => frame.locator('[data-testid="console-host-viewer"]').count(), 15_000);
+}
+
+async function height(frame, testid) {
+  return frame.locator(`[data-testid="${testid}"]`).first().evaluate((el) => Math.round(el.getBoundingClientRect().height));
+}
+
+async function shot(page, name) {
+  await page.screenshot({ path: join(SHOTS, `${name}.png`) });
+  log(`    screenshot ${name}.png`);
+}
+
+async function picture(frame, label) {
+  const colours = await until(async () => { const n = await canvasColours(frame); return n > 20 ? n : 0; }, 15_000);
+  check(`${label}: a real picture is drawn`, !!colours, `${colours ?? 0} colours sampled`);
+}
+
+try {
+  // ---- desktop ---------------------------------------------------------------------------------
+  log("\n=== desktop 1440x900");
+  {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    await authenticatorFor(context, page);
+    await page.goto(`${ORIGIN}/`);
+    check("direct: a new device is asked for an enrolment code", !!(await gateState(page, "needs-enroll")));
+    await shot(page, "desktop-1440-direct-enroll");
+    check("direct: enrolment with the code opens the session", !!(await enrol(page, CODES.direct)));
+    await picture(page, "direct JPEG");
+    check("direct: the session starts view only", (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "false");
+    check("buttons with text are 28px on desktop", (await height(page, "console-host-control-toggle")) === 28, `${await height(page, "console-host-control-toggle")}px`);
+    await shot(page, "desktop-1440-direct-session-view-only");
+
+    const canvas = page.locator('[data-testid="remote-desktop-canvas"]');
+    const inputsBefore = await count("direct", "input");
+    await canvas.click();
+    check("direct: a click while view only is not sent", !!(await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="view-only"]').count(), 5000)) || (await count("direct", "input")) === inputsBefore);
+    check("direct: nothing reached the machine while view only", (await count("direct", "input")) === inputsBefore);
+
+    await page.locator('[data-testid="console-host-control-toggle"]').click();
+    check("direct: Control turns on", !!(await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true")));
+    await canvas.click();
+    await page.keyboard.type("ab");
+    check("direct: clicks and keys reach the machine once Control is on", !!(await until(async () => (await count("direct", "input")) >= inputsBefore + 3)));
+
+    await page.locator('[data-testid="console-host-sas"]').click();
+    check("direct: Ctrl+Alt+Del is sent as a real one", !!(await until(async () => (await count("direct", "sas")) >= 1)));
+
+    // ---- the stats box ----
+    const statsButton = page.getByRole("button", { name: "Toggle stats overlay" });
+    await statsButton.click();
+    const extra = page.locator('[data-testid="remote-desktop-stats-extra"]');
+    const statsLine = await until(async () => { const t = await extra.innerText(); return t.includes("machine") ? t : null; }, 5000);
+    check("stats: the box shows the machine's fps, encoder and send queue", !!statsLine && statsLine.includes("machine 10 fps") && statsLine.includes("queue 3 ms"), statsLine ?? "");
+    const rtt = await until(() => page.locator('[data-testid="remote-desktop-stats-overlay"]').getAttribute("data-rtt-ms"), 8000);
+    check("stats: the round trip is measured", rtt !== null && Number(rtt) >= 0, `${rtt} ms`);
+    // The viewer's own line is sampled every 500 ms and reads 0 until the first sample; once it
+    // has one it must count the JPEG pictures the mock sends (10 fps at 960×540).
+    const ownLine = await until(async () => {
+      const first = (await page.locator('[data-testid="remote-desktop-stats-overlay"]').innerText()).split("\n")[0];
+      return /^[1-9]\d* fps · [1-9]\d* KB\/s · 960×540$/.test(first.trim()) ? first.trim() : null;
+    }, 4000);
+    check("stats: the viewer's own line counts the pictures it draws", !!ownLine, ownLine ?? "");
+    await shot(page, "desktop-1440-direct-stats");
+    await statsButton.click();
+    check("stats: the box goes away when switched off", !!(await until(async () => (await page.locator('[data-testid="remote-desktop-stats-overlay"]').count()) === 0, 3000)));
+
+    await surface("direct", "uac");
+    check("direct: the surface badge follows the console", !!(await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac")));
+    await shot(page, "desktop-1440-direct-uac-control");
+    await surface("direct", "desktop");
+
+    const authsBefore = await count("direct", "auth");
+    await page.reload();
+    check("direct: an enrolled device is asked for a scan", !!(await gateState(page, "ready-to-scan")));
+    await shot(page, "desktop-1440-direct-scan");
+    await page.locator('[data-testid="console-host-scan"]').click();
+    check("direct: the scan opens the session", !!(await until(() => page.locator('[data-testid="console-host-viewer"]').count(), 15_000)));
+    check("direct: the service saw a passkey sign-in", (await count("direct", "auth")) === authsBefore + 1);
+
+    // ---- embedded in a page of another origin ----
+    const t0 = Date.now();
+    // The page's virtual authenticator stays; Chrome allows one internal authenticator per tab.
+    await page.goto(PARENT);
+    const ready = await until(() => page.evaluate(() => window.__ready > 0), 3000, 50);
+    check("embedded: the frame reports ready to its parent within 3 s", !!ready, `${Date.now() - t0} ms`);
+    const frame = page.frameLocator("#frame");
+    // Storage is partitioned by the embedding site, so the frame has no pin from the tab above —
+    // but the passkey is not partitioned, and its user handle vouches for the machine's key.
+    check("embedded: the frame has no pin of its own (partitioned storage)", !!(await until(() => frame.locator('[data-testid="console-host-gate"][data-gate-state="needs-enroll"]').count())));
+    const offered = await frame.locator('[data-testid="console-host-embedder-enrolled"]').innerText();
+    check("embedded: the scan offered beside enrolment names the embedding page", offered.includes(`127.0.0.1:${PARENT_PORT}`), offered.replace(/\s+/g, " "));
+    await shot(page, "desktop-1440-embedded-no-pin");
+    const authsBeforeEmbed = await count("direct", "auth");
+    await frame.locator('[data-testid="console-host-scan-enrolled"]').click();
+    check("embedded: the passkey enrolled in the service's own tab opens the frame, no second code",
+      !!(await until(() => frame.locator('[data-testid="console-host-viewer"]').count(), 15_000)) && (await count("direct", "auth")) === authsBeforeEmbed + 1);
+    await page.reload();
+    await until(() => page.evaluate(() => window.__ready > 0), 3000, 50);
+    // A browser that blocks third-party storage (this incognito-like context does) keeps no pin in
+    // the frame, so a reopened frame offers the scan first; one that allows it asks for the scan.
+    const reopened = await until(async () => (await frame.locator('[data-testid="console-host-gate"]').getAttribute("data-gate-state")) ?? null);
+    check("embedded: a reopened frame goes straight to the scan", reopened === "ready-to-scan" || reopened === "needs-enroll", `gate ${reopened}`);
+    const scanFirst = reopened === "needs-enroll"
+      ? await frame.locator('[data-testid="console-host-gate"] button').first().getAttribute("data-testid")
+      : "console-host-scan";
+    check("embedded: the scan is the first action offered, not the code", scanFirst === "console-host-scan" || scanFirst === "console-host-scan-enrolled", scanFirst ?? "");
+    const embedder = await frame.locator(reopened === "needs-enroll" ? '[data-testid="console-host-embedder-enrolled"]' : '[data-testid="console-host-embedder"]').innerText();
+    check("embedded: the scan names the embedding page", embedder.includes(`127.0.0.1:${PARENT_PORT}`), embedder.replace(/\s+/g, " "));
+    await shot(page, "desktop-1440-embedded-scan");
+    await frame.locator(`[data-testid="${scanFirst}"]`).click();
+    check("embedded: the scan opens the session", !!(await until(() => frame.locator('[data-testid="console-host-viewer"]').count(), 15_000)));
+    await frame.locator('[data-testid="console-host-control-toggle"]').click();
+
+    await page.evaluate(() => window.__cover(true));
+    check("embedded: a covered frame says so", !!(await until(() => frame.locator('[data-testid="console-host-obscured"]').count(), 5000)));
+    const beforeCover = await count("direct", "input");
+    await page.mouse.click(720, 450);
+    await sleep(600);
+    check("embedded: nothing is sent while the parent covers the frame", (await count("direct", "input")) === beforeCover);
+    await shot(page, "desktop-1440-embedded-covered");
+    await page.evaluate(() => window.__cover(false));
+    await until(async () => (await frame.locator('[data-testid="console-host-obscured"]').count()) === 0, 5000);
+    await page.mouse.click(720, 450);
+    check("embedded: input flows again once uncovered", !!(await until(async () => (await count("direct", "input")) > beforeCover)));
+
+    await frame.locator('[data-testid="console-host-file-input"]').setInputFiles({ name: "report.txt", mimeType: "text/plain", buffer: Buffer.from("hello") });
+    check("embedded: a chosen file is handed to the parent", !!(await until(() => page.evaluate(() => window.__files.includes("report.txt")))));
+    await frame.locator('[data-testid="console-host-pull-files"]').click();
+    check("embedded: Get copied files asks the parent", !!(await until(() => page.evaluate(() => window.__pulls === 1))));
+    await shot(page, "desktop-1440-embedded-session");
+
+    // ---- relay ----
+    await page.goto(`${ORIGIN}/relay/`);
+    check("relay: a new device is asked for a relay code", !!(await gateState(page, "needs-enroll")));
+    check("relay: enrolment with the relay code opens the session", !!(await enrol(page, CODES.relay)));
+    await picture(page, "relay H.264 (WebCodecs)");
+    await page.locator('[data-testid="console-host-control-toggle"]').click();
+    await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
+    await surface("relay", "uac");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+    const relayInputs = await presses("relay");
+    await page.locator('[data-testid="remote-desktop-canvas"]').click();
+    const refused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000);
+    check("relay: an administrator prompt cannot be clicked through PPM", !!refused && (await presses("relay")) === relayInputs);
+    check("relay: the notice says to use Tailscale or the machine's own address",
+      refused ? (await page.locator('[data-testid="console-host-blocked"]').innerText()).includes("Through PPM you can only watch this screen") : false);
+    check("relay: no fingerprint prompt (the service offers no confirmation)", (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0
+      && (await page.locator('[data-testid="console-host-approve-action"]').count()) === 0);
+    await shot(page, "desktop-1440-relay-uac-needs-direct");
+    await page.locator('[data-testid="console-host-sas"]').click();
+    await sleep(500);
+    check("relay: Ctrl+Alt+Del on the administrator prompt is refused too", (await count("relay", "sas")) === 0);
+    await surface("relay", "desktop");
+
+    // ---- tunnel door ----
+    await page.goto(TUNNEL);
+    check("tunnel: a new device is asked for the tunnel's code", !!(await gateState(page, "needs-enroll")));
+    check("tunnel: enrolment with the tunnel code opens the session", !!(await enrol(page, CODES.tunnel)));
+    check("tunnel: the service saw the enrolment on its tunnel door (hello path tunnel)", (await count("tunnel", "enrolled")) === 1 && (await count("direct", "enrolled")) === 1);
+    await picture(page, "tunnel JPEG");
+    const badge = await page.locator('[data-testid="console-host-surface"]').innerText();
+    check("tunnel: the badge names the machine's own address", badge.includes("Own address"), badge);
+    await page.locator('[data-testid="console-host-control-toggle"]').click();
+    await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
+    await surface("tunnel", "uac");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+    const tunnelInputs = await presses("tunnel");
+    await page.locator('[data-testid="remote-desktop-canvas"]').click();
+    const tunnelRefused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000);
+    check("tunnel: with user rights, an administrator prompt cannot be clicked", !!tunnelRefused && (await presses("tunnel")) === tunnelInputs);
+    check("tunnel: the notice points to Tailscale",
+      tunnelRefused ? (await page.locator('[data-testid="console-host-blocked"]').innerText()).includes("Through this address you can only watch this screen. To click it, open Remote Desktop over Tailscale.") : false);
+    await shot(page, "desktop-1440-tunnel-uac-needs-direct");
+    await surface("tunnel", "desktop");
+    await context.close();
+  }
+
+  // ---- phone -----------------------------------------------------------------------------------
+  log("\n=== phone 390x844 (touch)");
+  {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    const page = await context.newPage();
+    await authenticatorFor(context, page);
+    await page.goto(`${ORIGIN}/`);
+    check("phone: asked for an enrolment code", !!(await gateState(page, "needs-enroll")));
+    await shot(page, "phone-390-direct-enroll");
+    check("phone: enrolment opens the session", !!(await enrol(page, CODES.direct)));
+    check("phone: the phone viewer is used", !!(await until(() => page.locator('[data-testid="remote-desktop-mobile-view"]').count())));
+    await picture(page, "phone direct JPEG");
+    check("buttons with text are 26px on a phone", (await height(page, "console-host-control-toggle")) === 26, `${await height(page, "console-host-control-toggle")}px`);
+    await page.locator('[data-testid="console-host-control-toggle"]').tap();
+    check("phone: tapping Control turns it on", !!(await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true")));
+    const before = await presses("direct");
+    const box = await page.locator('[data-testid="remote-desktop-mobile-stage-container"]').boundingBox();
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    check("phone: a tap reaches the machine", !!(await until(async () => (await presses("direct")) > before)));
+    await shot(page, "phone-390-direct-session");
+    await page.getByRole("button", { name: "Keyboard" }).tap();
+    await until(() => page.locator('[data-testid="remote-desktop-mobile-key-bar"]').count());
+    const sasBefore = await count("direct", "sas");
+    await page.locator('[data-testid="remote-desktop-mobile-key-bar"] button', { hasText: "Ctrl+Alt+Del" }).click();
+    check("phone: the key bar's Ctrl+Alt+Del sends a real one", !!(await until(async () => (await count("direct", "sas")) > sasBefore)));
+    await shot(page, "phone-390-direct-key-bar");
+
+    await page.goto(`${ORIGIN}/relay/`);
+    await gateState(page, "needs-enroll");
+    check("phone relay: enrolment opens the session", !!(await enrol(page, CODES.relay)));
+    await picture(page, "phone relay H.264");
+    await page.locator('[data-testid="console-host-control-toggle"]').tap();
+    await surface("relay", "lock");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "lock");
+    const relayBefore = await presses("relay");
+    const b2 = await page.locator('[data-testid="remote-desktop-mobile-stage-container"]').boundingBox();
+    await page.touchscreen.tap(b2.x + b2.width / 2, b2.y + b2.height / 2);
+    check("phone relay: a tap on the lock screen is refused with the notice",
+      !!(await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000)) && (await presses("relay")) === relayBefore);
+    await shot(page, "phone-390-relay-lock-needs-direct");
+    await context.close();
+  }
+} catch (e) {
+  failures++;
+  log(`\n[FAIL] unexpected: ${e.stack ?? e}`);
+} finally {
+  await browser.close().catch(() => {});
+  server.kill();
+  log(`stopped mock server pid ${server.pid}`);
+}
+
+log(`\n${results.filter((r) => r.pass).length} passed, ${failures} failed`);
+process.exit(failures ? 1 : 0);

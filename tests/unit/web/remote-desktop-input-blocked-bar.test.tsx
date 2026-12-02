@@ -10,7 +10,7 @@ installDom();
 afterAll(uninstallDom);
 const {
   RemoteDesktopInputBlockedBar, inputBlockedText, parseInputBlocked,
-} = await import("../../../src/web/components/remote-desktop/remote-desktop-input-blocked-bar.tsx");
+} = await import("../../../src/web/remote-viewer/remote-desktop-input-blocked-bar.tsx");
 
 let view: Mounted | undefined;
 afterEach(async () => { await view?.unmount(); view = undefined; });

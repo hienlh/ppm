@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { missingDecoderReason } from "../../../src/web/components/remote-desktop/use-h264-canvas-decoder";
+import { missingDecoderReason } from "../../../src/web/remote-viewer/use-h264-canvas-decoder";
 
 describe("why WebCodecs is missing", () => {
   // Measured in one browser at one moment: VideoDecoder is undefined on

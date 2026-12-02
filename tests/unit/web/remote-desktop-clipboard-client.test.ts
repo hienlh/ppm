@@ -7,7 +7,7 @@
 import { describe, it, expect } from "bun:test";
 import {
   CLIPBOARD_READ_DELAY_MS, isCopyCombo, isPasteCombo,
-} from "../../../src/web/components/remote-desktop/remote-desktop-clipboard-client";
+} from "../../../src/web/remote-viewer/remote-desktop-clipboard-client";
 
 const key = (code: string, mods: { ctrlKey?: boolean; metaKey?: boolean } = {}) =>
   ({ code, ctrlKey: false, metaKey: false, ...mods });

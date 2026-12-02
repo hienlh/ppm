@@ -1,6 +1,6 @@
 // Run in Docker if the host segfaults: docker run --rm -v "$PWD":/app -w /app oven/bun bun test tests/unit/web/remote-desktop-stats.test.ts
 import { describe, it, expect } from "bun:test";
-import { computeRemoteDesktopStats } from "../../../src/web/components/remote-desktop/remote-desktop-stats.ts";
+import { computeRemoteDesktopStats } from "../../../src/web/remote-viewer/remote-desktop-stats.ts";
 
 describe("computeRemoteDesktopStats", () => {
   it("derives fps and KB/s from the delta between two samples over the elapsed time", () => {

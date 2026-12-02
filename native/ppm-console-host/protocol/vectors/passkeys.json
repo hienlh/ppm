@@ -1,0 +1,251 @@
+{
+  "about": "Relay-path passkeys. Challenges come from the relay transcript of handshake.json (authChallenge / enrollChallenge). expect.ok is the new signature counter (or the stored credential); expect.error is the service's reason.",
+  "assertions": [
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAABg",
+      "case": "good ES256, counter goes up",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "ok": 6
+      },
+      "signature": "MEQCIEKlXjxkg2VkOQYZAfLW2IIKJvhI9V-KGPiLrNaeDMafAiBHJqwh-kzxanWedhfOh1ZV4L-kk61FyyvMEDFMMXFRQA",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAABw",
+      "case": "good ES256 with the high-s signature form",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "ok": 7
+      },
+      "signature": "MEYCIQD5eDlbRuAe1cZeugX_fmjRQ6qGTaxiWsqviD2IyZMrAQIhAP6-kOG0YeVwZWYpj4kDl20ye-WP9wZbaC4-A921qt65",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAAAA",
+      "case": "good EdDSA, counters both zero",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZWQyNTUxOS1jcmVkZW50aWFsLWlk",
+      "expect": {
+        "ok": 0
+      },
+      "signature": "BI0AHA6MHRiPaDMTY7T_-7VPexwdfxU7bDIrIYY7lX-D9jC-0J-iu7559-mcza777frTNX9674uxaIYxPHBbCg",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAABg",
+      "case": "wrong origin",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vZXZpbC5leGFtcGxlIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "error": "origin https://evil.example is not the enrolled origin"
+      },
+      "signature": "MEYCIQDNRmTl36hybzIesGsJ9moV0OQbfH2tpX_yMwYMsNdzawIhAMsv56lapSI6ZdfUMElF_PWDAmbUwefwKQrQ7a_tCvYM",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIBAAAABg",
+      "case": "user not verified",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "error": "user verification flag missing"
+      },
+      "signature": "MEUCIQCg2GwykaD_EmkYy9AhxdtT3X6CadObusyCAPYO7g119QIgcY8gsfN1_YihOtU4yRhtgtMuyBje7fgVCzz2WWX5Bos",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAABg",
+      "case": "challenge from an older connection",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoieHBJT3RsQldFenZ5NER6aHlnWEJRM1JYeWJjZVdsbDh1cmlwSmFpOHBFRSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "error": "challenge does not match this connection"
+      },
+      "signature": "MEUCIDHaMt9WLJfFZIXoc4AZR1dOVwyNtVLnHlnonSOLpsZ3AiEAmTamEImDE9iZ_-NT8RaMEyp3kpxxYywwoq2SBRNu6Lg",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAABQ",
+      "case": "counter did not go up (replay)",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "error": "signature counter went backwards"
+      },
+      "signature": "MEUCIBrimKlZNpuG-G8Hy3Hj2gnfIVxpGuk0vS0rUrl0Is5QAiEAnU6EPDw_8GrK6UvfFlG1bFsZoZCNgKUo7vrXbWPgQz0",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "nBgN4M1pnueIl8R8_bPn7h11kG4xt3RqR0fepTaQmDcFAAAABg",
+      "case": "rpIdHash of another site",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "error": "rpIdHash does not match"
+      },
+      "signature": "MEQCICaAf7zzVe3qqFRN4bs8ygM60OeCtVslrN5Jw42hHNywAiBdL7acWJIRXH_f9SAbQ-tnkccDgu25Me6Oprd76L7Bgg",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAABg",
+      "case": "signature altered",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "error": "signature does not verify"
+      },
+      "signature": "MEQCIEKlXjxkg2VkOQYZAfLW2IIKJvhI9V-KGPiLrNaeDMafAiBHJqwh-kzxanWedhfOh1ZV4L-kk61FyyvMEDFMMXFRQQ",
+      "verifyPath": "relay"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAABg",
+      "case": "relay passkey presented on the direct path",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "error": "this passkey was enrolled for the other path"
+      },
+      "signature": "MEQCIEKlXjxkg2VkOQYZAfLW2IIKJvhI9V-KGPiLrNaeDMafAiBHJqwh-kzxanWedhfOh1ZV4L-kk61FyyvMEDFMMXFRQA",
+      "verifyPath": "direct"
+    },
+    {
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAABg",
+      "case": "registration clientData used for an assertion",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiY09fM05RWUR3ODVmRmwyaGxvdXFPM2tQUjd4SS1yWXB4WmVwT2xBLWdQWSIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credentialId": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "expect": {
+        "error": "clientDataJSON type is webauthn.create, expected webauthn.get"
+      },
+      "signature": "MEYCIQD-T1oMsbd-2V6cAiyTFD6UI1RU_hE3DMcSlnJgalrQUAIhAN6kb-RwI15qYF_Xi_Yo9vSeS68TrwUviwswfO9eN6NU",
+      "verifyPath": "relay"
+    }
+  ],
+  "authChallenge": "cO_3NQYDw85fFl2hlouqO3kPR7xI-rYpxZepOlA-gPY",
+  "credentials": [
+    {
+      "alg": -7,
+      "enrolledAt": 1764547200,
+      "id": "ZXMyNTYtY3JlZGVudGlhbC1pZA",
+      "origin": "https://ppm.example.com",
+      "path": "relay",
+      "publicKey": "BPbj-sq0-Q102GUq2FVhHEpX9nFflJAR7140kzLiiTtruapMNNs65eb1pQ0aPouROXUZhlR1noOu2TdZv0NSCpM",
+      "rpId": "ppm.example.com",
+      "signCount": 5
+    },
+    {
+      "alg": -8,
+      "enrolledAt": 1764547200,
+      "id": "ZWQyNTUxOS1jcmVkZW50aWFsLWlk",
+      "origin": "https://ppm.example.com",
+      "path": "relay",
+      "publicKey": "Eo1TjkoBJvWv33FBw4lcwLIrK-ncJI5STFfbZwsDeY8",
+      "rpId": "ppm.example.com",
+      "signCount": 0
+    }
+  ],
+  "directOrigin": "https://hien-pc.tail1234.ts.net:8444",
+  "directRpId": "hien-pc.tail1234.ts.net",
+  "enrollChallenge": "q3u6I5LWobYInKvT-RuVS4qrWI7-2w-bbo5pJk3NdDo",
+  "origin": "https://ppm.example.com",
+  "registrations": [
+    {
+      "alg": -7,
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDJFAAAAAAAAAAAAAAAAAAAAAAAAAAAACW5ldy1lczI1NqUBAg",
+      "case": "good ES256",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoicTN1Nkk1TFdvYllJbkt2VC1SdVZTNHFyV0k3LTJ3LWJibzVwSmszTmREbyIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credId": "bmV3LWVzMjU2",
+      "expect": {
+        "ok": {
+          "alg": -7,
+          "enrolledAt": 1764547200,
+          "id": "bmV3LWVzMjU2",
+          "origin": "https://ppm.example.com",
+          "path": "relay",
+          "publicKey": "BPbj-sq0-Q102GUq2FVhHEpX9nFflJAR7140kzLiiTtruapMNNs65eb1pQ0aPouROXUZhlR1noOu2TdZv0NSCpM",
+          "rpId": "ppm.example.com",
+          "signCount": 0
+        }
+      },
+      "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9uP6yrT5DXTYZSrYVWEcSlf2cV-UkBHvXjSTMuKJO2u5qkw02zrl5vWlDRo-i5E5dRmGVHWeg67ZN1m_Q1IKkw"
+    },
+    {
+      "alg": -8,
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDJFAAAAAAAAAAAAAAAAAAAAAAAAAAAAC25ldy1lZDI1NTE5pQEC",
+      "case": "good EdDSA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoicTN1Nkk1TFdvYllJbkt2VC1SdVZTNHFyV0k3LTJ3LWJibzVwSmszTmREbyIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credId": "bmV3LWVkMjU1MTk",
+      "expect": {
+        "ok": {
+          "alg": -8,
+          "enrolledAt": 1764547200,
+          "id": "bmV3LWVkMjU1MTk",
+          "origin": "https://ppm.example.com",
+          "path": "relay",
+          "publicKey": "Eo1TjkoBJvWv33FBw4lcwLIrK-ncJI5STFfbZwsDeY8",
+          "rpId": "ppm.example.com",
+          "signCount": 0
+        }
+      },
+      "publicKey": "MCowBQYDK2VwAyEAEo1TjkoBJvWv33FBw4lcwLIrK-ncJI5STFfbZwsDeY8"
+    },
+    {
+      "alg": -7,
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDJFAAAAAAAAAAAAAAAAAAAAAAAAAAAACW5ldy1lczI1NqUBAg",
+      "case": "claimed id differs from authenticatorData",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoicTN1Nkk1TFdvYllJbkt2VC1SdVZTNHFyV0k3LTJ3LWJibzVwSmszTmREbyIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credId": "b3RoZXItaWQ",
+      "expect": {
+        "error": "credential id differs from the one in authenticatorData"
+      },
+      "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9uP6yrT5DXTYZSrYVWEcSlf2cV-UkBHvXjSTMuKJO2u5qkw02zrl5vWlDRo-i5E5dRmGVHWeg67ZN1m_Q1IKkw"
+    },
+    {
+      "alg": -7,
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDJBAAAAAAAAAAAAAAAAAAAAAAAAAAAACW5ldy1lczI1NqUBAg",
+      "case": "user not verified",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoicTN1Nkk1TFdvYllJbkt2VC1SdVZTNHFyV0k3LTJ3LWJibzVwSmszTmREbyIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credId": "bmV3LWVzMjU2",
+      "expect": {
+        "error": "user verification flag missing"
+      },
+      "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9uP6yrT5DXTYZSrYVWEcSlf2cV-UkBHvXjSTMuKJO2u5qkw02zrl5vWlDRo-i5E5dRmGVHWeg67ZN1m_Q1IKkw"
+    },
+    {
+      "alg": -7,
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDIFAAAAAAAAAAAAAAAAAAAAAAAAAAAACW5ldy1lczI1NqUBAg",
+      "case": "no attested credential data",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoicTN1Nkk1TFdvYllJbkt2VC1SdVZTNHFyV0k3LTJ3LWJibzVwSmszTmREbyIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credId": "bmV3LWVzMjU2",
+      "expect": {
+        "error": "attested credential data missing"
+      },
+      "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9uP6yrT5DXTYZSrYVWEcSlf2cV-UkBHvXjSTMuKJO2u5qkw02zrl5vWlDRo-i5E5dRmGVHWeg67ZN1m_Q1IKkw"
+    },
+    {
+      "alg": -7,
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDJFAAAAAAAAAAAAAAAAAAAAAAAAAAAACW5ldy1lczI1NqUBAg",
+      "case": "assertion clientData used to register",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoicTN1Nkk1TFdvYllJbkt2VC1SdVZTNHFyV0k3LTJ3LWJibzVwSmszTmREbyIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credId": "bmV3LWVzMjU2",
+      "expect": {
+        "error": "clientDataJSON type is webauthn.get, expected webauthn.create"
+      },
+      "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9uP6yrT5DXTYZSrYVWEcSlf2cV-UkBHvXjSTMuKJO2u5qkw02zrl5vWlDRo-i5E5dRmGVHWeg67ZN1m_Q1IKkw"
+    },
+    {
+      "alg": -257,
+      "authenticatorData": "pDJd3JtKejLRqc9qI4wJ7WlxEe5INQ5WBefhP_wapDJFAAAAAAAAAAAAAAAAAAAAAAAAAAAACW5ldy1lczI1NqUBAg",
+      "case": "RS256 is not accepted",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoicTN1Nkk1TFdvYllJbkt2VC1SdVZTNHFyV0k3LTJ3LWJibzVwSmszTmREbyIsIm9yaWdpbiI6Imh0dHBzOi8vcHBtLmV4YW1wbGUuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+      "credId": "bmV3LWVzMjU2",
+      "expect": {
+        "error": "algorithm -257 is not accepted"
+      },
+      "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9uP6yrT5DXTYZSrYVWEcSlf2cV-UkBHvXjSTMuKJO2u5qkw02zrl5vWlDRo-i5E5dRmGVHWeg67ZN1m_Q1IKkw"
+    }
+  ],
+  "rpId": "ppm.example.com"
+}

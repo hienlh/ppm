@@ -64,6 +64,7 @@ const SERVER = [
   "teams list", "teams delete",
   "cloud link", "cloud unlink", "cloud alias set", "cloud alias remove",
   "forward list", "forward start", "forward stop",
+  "console-host status", "console-host off",
 ];
 
 const DIRECT_ALLOWED = [

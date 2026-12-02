@@ -67,6 +67,12 @@ ppmbuild/
 
 # Keep dist/web/ for pre-built frontend
 
+# The Console Host's Rust source, tests and build output (`target/` alone is gigabytes) never
+# ship; only its prebuilt viewer package does, which PPM hands to the service with `stage-ui`.
+# npm reads this file instead of `.gitignore`, so an ignored `target/` is not enough on its own.
+/native/ppm-console-host/*
+!/native/ppm-console-host/ui/
+
 # Local design/reference assets
 .support-intl.png
 marketing/

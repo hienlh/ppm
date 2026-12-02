@@ -20,7 +20,7 @@
  */
 import { useCallback, useRef, useState } from "react";
 import { getAuthToken } from "@/lib/api-client";
-import type { DecoderStatus } from "./use-h264-canvas-decoder";
+import type { DecoderStatus } from "@/remote-viewer/use-h264-canvas-decoder";
 
 /** MediaMTX answers 404 until the publisher's first packet lands, and a quality change
  *  respawns that publisher — so the handshake retries rather than failing the viewer. */

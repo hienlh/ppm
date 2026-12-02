@@ -1,0 +1,557 @@
+//! Who gets a session, shared by both doors: the lockout check, the handshake, enrollment, resume,
+//! and the rule of one session at a time (a newer sign-in replaces the open session). The session
+//! loop asks it, per message, what the current session may do.
+
+use crate::credential_store::CredentialStore;
+use crate::enroll_codes::{new_code, EnrollCode, EnrollCodes};
+use crate::frame_link::FrameLink;
+use crate::handshake::{confirm_challenge, Hash, Path};
+use crate::handshake_checks::{b64, unb64, ResumeTicket};
+use crate::handshake_server::{Handshake, Opened, Outcome, ServiceIdentity, Stores, NONCE_LIFETIME_MS};
+use crate::input_approval::Approval;
+use crate::service_messages::BlockedReason;
+use crate::session_policy::{CONFIRM_WINDOW_MS, RELAY_CONFIRMATIONS};
+use crate::webauthn_verify::verify_assertion;
+use crate::path_lockout::{Gate, Lockouts};
+use crate::sealed_frame::{plain_frame, Opener, Sealer, MAX_PRE_AUTH_FRAME, MAX_VIEWER_FRAME};
+use crate::service_messages::{ByeReason, ServiceMsg};
+use crate::session_policy::{Decision, SessionPolicy};
+use crate::surface::SurfaceKind;
+use crate::viewer_messages::ViewerMsg;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::Duration;
+
+/// Handshakes in flight per door; past this a newcomer gets `bye{busy}` at once.
+pub const MAX_PENDING_PER_PATH: usize = 4;
+
+pub type Random = Box<dyn FnMut(&mut [u8]) + Send>;
+pub type Clock = dyn Fn() -> u64 + Send + Sync;
+
+/// Where state is saved. `None` keeps everything in memory (tests).
+pub struct StateFiles {
+    pub credentials: PathBuf,
+    pub lockouts: PathBuf,
+}
+
+struct Current {
+    id: String,
+    policy: SessionPolicy,
+    /// Which connection holds it; bumped on every take-over, so a replaced loop sees it is no
+    /// longer the holder.
+    holder: u64,
+    /// Counter and the outstanding challenge of per-action confirmations.
+    next_confirm: u32,
+    pending_confirm: Option<PendingConfirm>,
+}
+
+struct PendingConfirm {
+    n: u32,
+    nonce: [u8; 32],
+    surface: SurfaceKind,
+    instance: u64,
+    at_ms: u64,
+}
+
+struct State {
+    credentials: CredentialStore,
+    codes: EnrollCodes,
+    tickets: Vec<ResumeTicket>,
+    lockouts: Lockouts,
+    current: Option<Current>,
+    next_holder: u64,
+    /// Failed sign-ins on the tunnel door since its last success or code withdrawal (see below).
+    tunnel_failures: u32,
+}
+
+/// Failed sign-ins on the tunnel door, from anywhere, after which its open enrollment codes are
+/// withdrawn. The door itself never closes for them: anyone on the Internet can fail there.
+pub const TUNNEL_FAILURES_BEFORE_CODE_REVOKE: u32 = 20;
+
+/// Refusals before a session are logged at most this often per minute; the rest are counted.
+const REFUSALS_LOGGED_PER_MINUTE: u32 = 20;
+/// Text a viewer controls (an origin, a message type) is cut to this length in the log.
+const MAX_LOGGED_DETAIL: usize = 160;
+
+fn clip(s: &str) -> String {
+    let mut out: String = s.chars().take(MAX_LOGGED_DETAIL).collect();
+    if s.chars().count() > MAX_LOGGED_DETAIL {
+        out.push('…');
+    }
+    out
+}
+
+pub struct Gatekeeper {
+    /// Behind a lock because the direct name is only known once Tailscale answers, while the relay
+    /// may already be serving.
+    identity: RwLock<ServiceIdentity>,
+    state: Mutex<State>,
+    files: Option<StateFiles>,
+    random: Mutex<Random>,
+    /// Handshakes in progress, one count per door (indexed by `Path::byte() - 1`).
+    pending: [AtomicUsize; 3],
+    /// The session that last turned privacy mode on (security design D16).
+    privacy_owner: Mutex<Option<String>>,
+    /// (minute, logged, skipped): someone hammering the doors must not flush the log.
+    refusal_log: Mutex<(u64, u32, u32)>,
+}
+
+/// A session handed to one connection.
+pub struct Grant {
+    pub session_id: String,
+    pub holder: u64,
+    pub path: Path,
+    /// The session acts with the signed-in user's rights only (see `SessionPolicy::capped`).
+    pub capped: bool,
+    pub resumed: bool,
+    pub ticket: ResumeTicket,
+    pub sealer: Sealer,
+    pub opener: Opener,
+    /// This connection's transcript hash: confirmations are bound to it.
+    pub th: Hash,
+}
+
+impl Gatekeeper {
+    pub fn new(identity: ServiceIdentity, credentials: CredentialStore, lockouts: Lockouts, files: Option<StateFiles>, random: Random) -> Self {
+        let state = State { credentials, codes: EnrollCodes::default(), tickets: vec![], lockouts, current: None, next_holder: 1, tunnel_failures: 0 };
+        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)], privacy_owner: Mutex::new(None), refusal_log: Mutex::new((0, 0, 0)) }
+    }
+
+    /// The MagicDNS name and `https://<name>:<port>` direct passkeys are enrolled under.
+    pub fn set_direct_name(&self, rp_id: &str, origin: &str) {
+        let mut id = self.identity.write().unwrap_or_else(|e| e.into_inner());
+        id.direct_rp_id = rp_id.to_string();
+        id.direct_origin = origin.to_string();
+    }
+
+    /// The tunnel door as saved, at start: nothing else changes.
+    pub fn load_tunnel(&self, tunnel: Option<crate::handshake_server::TunnelDoor>) {
+        self.identity.write().unwrap_or_else(|e| e.into_inner()).tunnel = tunnel;
+    }
+
+    /// An administrator set the tunnel door up again (`Some`) or removed it (`None`). Whatever was
+    /// granted under the old setting ends: the open tunnel session (its loop then sees it was
+    /// replaced), its resume tickets and open enrollment codes. Passkeys enrolled under the old
+    /// hostname go too when the door is removed or its hostname changes; a revocation that left
+    /// anything working would revoke nothing.
+    pub fn set_tunnel(&self, tunnel: Option<crate::handshake_server::TunnelDoor>, log: &dyn Fn(&str)) -> TunnelChange {
+        let old_host = {
+            let mut id = self.identity.write().unwrap_or_else(|e| e.into_inner());
+            let old = id.tunnel.as_ref().map(|t| t.rp_id.clone());
+            id.tunnel = tunnel.clone();
+            old
+        };
+        let mut st = self.lock();
+        let ended_session = st.current.as_ref().is_some_and(|c| c.policy.path == Path::Tunnel);
+        if ended_session {
+            st.current = None;
+        }
+        st.tickets.retain(|t| t.path != Path::Tunnel);
+        st.codes.revoke(Path::Tunnel);
+        let host_changed = tunnel.as_ref().map(|t| Some(&t.rp_id) != old_host.as_ref()).unwrap_or(true);
+        let removed_passkeys = if host_changed { st.credentials.remove_path(Path::Tunnel) } else { 0 };
+        self.save(&st, log);
+        TunnelChange { ended_session, removed_passkeys }
+    }
+
+    pub fn core_version(&self) -> String {
+        self.identity.read().unwrap_or_else(|e| e.into_inner()).core_version.clone()
+    }
+
+    /// Log a refusal before a session, at most [`REFUSALS_LOGGED_PER_MINUTE`] a minute.
+    fn log_refusal(&self, now_ms: u64, log: &dyn Fn(&str), line: &str) {
+        let minute = now_ms / 60_000;
+        let mut t = self.refusal_log.lock().unwrap_or_else(|e| e.into_inner());
+        if t.0 != minute {
+            if t.2 > 0 {
+                log(&format!("{} more refusals were not logged in the previous minute", t.2));
+            }
+            *t = (minute, 0, 0);
+        }
+        if t.1 < REFUSALS_LOGGED_PER_MINUTE {
+            t.1 += 1;
+            drop(t);
+            log(line);
+        } else {
+            t.2 += 1;
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn random(&self, out: &mut [u8]) {
+        (self.random.lock().unwrap_or_else(|e| e.into_inner()))(out)
+    }
+
+    fn save(&self, st: &State, log: &dyn Fn(&str)) {
+        let Some(f) = &self.files else { return };
+        if let Err(e) = st.credentials.save(&f.credentials) {
+            log(&format!("could not save passkeys: {e}"));
+        }
+        if let Err(e) = st.lockouts.save(&f.lockouts) {
+            log(&format!("could not save the lockout state: {e}"));
+        }
+    }
+
+    /// Issue a one-time enrollment code (installer, admin command, or a direct session asking for a
+    /// relay code).
+    pub fn issue_code(&self, path: Path, now_ms: u64) -> EnrollCode {
+        let code = new_code(|b| self.random(b));
+        self.lock().codes.issue(code, path, now_ms)
+    }
+
+    /// Clear a path's lockout, a turned-off path included (the admin pipe's `reopen`).
+    pub fn reopen(&self, path: Path, log: &dyn Fn(&str)) {
+        let mut st = self.lock();
+        *st.lockouts.path(path) = Default::default();
+        self.save(&st, log);
+        log(&format!("{path:?} path reopened by an administrator"));
+    }
+
+    /// Run the handshake on `link`. Returns the session it opened, or `None` after sending a `bye`.
+    pub fn admit(&self, link: &mut dyn FrameLink, path: Path, node_id: Option<&str>, clock: &Clock, log: &dyn Fn(&str)) -> Option<Grant> {
+        let slot = &self.pending[(path.byte() - 1) as usize];
+        if slot.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_PER_PATH {
+            slot.fetch_sub(1, Ordering::SeqCst);
+            let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason: ByeReason::Busy }.to_json()).expect("fits"));
+            return None;
+        }
+        link.set_limit(MAX_PRE_AUTH_FRAME);
+        let grant = self.admit_inner(link, path, node_id, clock, log);
+        slot.fetch_sub(1, Ordering::SeqCst);
+        if grant.is_some() {
+            link.set_limit(MAX_VIEWER_FRAME);
+        }
+        grant
+    }
+
+    fn admit_inner(&self, link: &mut dyn FrameLink, path: Path, node_id: Option<&str>, clock: &Clock, log: &dyn Fn(&str)) -> Option<Grant> {
+        let gate = self.lock().lockouts.path(path).gate(clock() / 1000);
+        if gate != Gate::Open {
+            self.log_refusal(clock(), log, &format!("refusing a {path:?} viewer: that path is locked ({gate:?})"));
+            let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason: ByeReason::LockedOut }.to_json()).expect("fits"));
+            return None;
+        }
+        let mut hs = Handshake::new(path, clock());
+        let opened = loop {
+            let now = clock();
+            if now >= hs.deadline_ms() {
+                log(&format!("{path:?} handshake timed out"));
+                return None;
+            }
+            let frame = match link.recv(Duration::from_millis((hs.deadline_ms() - now).min(500))) {
+                Ok(Some(f)) if f.len() <= MAX_PRE_AUTH_FRAME => f,
+                Ok(Some(_)) => {
+                    log("pre-session frame too large");
+                    return None;
+                }
+                Ok(None) => continue,
+                Err(_) => return None,
+            };
+            let (out, outcome) = {
+                let mut st = self.lock();
+                let st = &mut *st;
+                let mut stores = Stores { credentials: &mut st.credentials, codes: &mut st.codes, tickets: &mut st.tickets, session_active: st.current.is_some() };
+                let mut random = self.random.lock().unwrap_or_else(|e| e.into_inner());
+                let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+                hs.on_frame(&frame, &id, &mut stores, now, &mut *random)
+            };
+            for f in &out {
+                if link.send(f).is_err() {
+                    return None;
+                }
+            }
+            match outcome {
+                Outcome::Continue => continue,
+                Outcome::Opened(o) => break o,
+                Outcome::Rejected { reason, count, detail, short } => {
+                    self.log_refusal(now, log, &format!("{path:?} viewer refused ({reason:?}): {}", clip(&detail)));
+                    if count && path == Path::Tunnel {
+                        // On the tunnel door a failure before sign-in costs only the sender's own
+                        // address (the listener's per-address limit, IPv6 by /64): a stranger can
+                        // never close the door. Many failures from anywhere withdraw its open
+                        // enrollment codes, the one thing guessing from many places could win.
+                        let mut st = self.lock();
+                        st.tunnel_failures += 1;
+                        if st.tunnel_failures >= TUNNEL_FAILURES_BEFORE_CODE_REVOKE {
+                            st.tunnel_failures = 0;
+                            let n = st.codes.revoke(Path::Tunnel);
+                            log(&format!("{TUNNEL_FAILURES_BEFORE_CODE_REVOKE} failed sign-ins on the tunnel door: {n} open tunnel enrollment code(s) withdrawn"));
+                        }
+                    } else if count {
+                        let mut st = self.lock();
+                        let lock = st.lockouts.path(path);
+                        let after = if short { lock.record_short_failure(now / 1000) } else { lock.record_failure(now / 1000) };
+                        if after != Gate::Open {
+                            log(&format!("{path:?} path is now locked ({after:?})"));
+                        }
+                        self.save(&st, log);
+                    }
+                    return None;
+                }
+            }
+        };
+        self.grant(opened, path, node_id, clock(), log)
+    }
+
+    fn grant(&self, o: Opened, path: Path, node_id: Option<&str>, now: u64, log: &dyn Fn(&str)) -> Option<Grant> {
+        // A tunnel session gets full rights only if an admin gave the door them (D19.0).
+        let full_tunnel = path == Path::Tunnel && self.identity.read().unwrap_or_else(|e| e.into_inner()).tunnel.as_ref().is_some_and(|t| t.full);
+        let mut st = self.lock();
+        let holder = st.next_holder;
+        st.next_holder += 1;
+        let resumed = o.resumed.is_some();
+        let session_id = match o.resumed {
+            Some(ticket) => {
+                let ok = st.current.as_ref().filter(|c| c.id == ticket.session_id).map(|c| c.policy.may_resume(path, &ticket.credential_id, node_id, now));
+                match ok {
+                    Some(Ok(())) => {
+                        let cur = st.current.as_mut().expect("checked");
+                        cur.policy.resumed();
+                        cur.holder = holder;
+                        cur.id.clone()
+                    }
+                    Some(Err(why)) => {
+                        log(&format!("resume refused: {why}"));
+                        return None;
+                    }
+                    None => {
+                        log("resume refused: that session is gone");
+                        return None;
+                    }
+                }
+            }
+            None => {
+                let mut id = [0u8; 16];
+                drop(st);
+                self.random(&mut id);
+                st = self.lock();
+                let id = b64(&id);
+                if st.current.is_some() {
+                    log("a newer sign-in replaces the open session");
+                }
+                st.current = Some(Current { id: id.clone(), policy: if full_tunnel { SessionPolicy::open(path, &o.credential_id, node_id, now).with_full_rights() } else { SessionPolicy::open(path, &o.credential_id, node_id, now) }, holder, next_confirm: 0, pending_confirm: None });
+                id
+            }
+        };
+        let mut secret = [0u8; 32];
+        let mut tid = [0u8; 16];
+        drop(st);
+        self.random(&mut secret);
+        self.random(&mut tid);
+        let ticket = ResumeTicket { id: b64(&tid), secret, session_id: session_id.clone(), path, credential_id: o.credential_id.clone() };
+        let mut st = self.lock();
+        // Only now is a session really handed over; a refused resume above clears nothing.
+        st.lockouts.path(path).record_success();
+        if path == Path::Tunnel {
+            st.tunnel_failures = 0;
+        }
+        st.tickets.retain(|t| t.session_id != session_id);
+        st.tickets.push(ticket.clone());
+        self.save(&st, log);
+        log(&format!("{path:?} session {} for passkey {}", if resumed { "resumed" } else { "opened" }, short(&o.credential_id)));
+        // Read back from the session itself; one that is somehow not ours any more stays capped.
+        let capped = st.current.as_ref().filter(|c| c.id == session_id).is_none_or(|c| c.policy.capped());
+        drop(st);
+        Some(Grant { session_id, holder, path, capped, resumed, ticket, sealer: o.sealer, opener: o.opener, th: o.th })
+    }
+
+    /// `g`'s session turned privacy mode on: it is that session's to turn off.
+    pub fn claim_privacy(&self, g: &Grant) {
+        *self.privacy_owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(g.session_id.clone());
+    }
+
+    /// `g`'s session is ending: whether privacy mode, if on, is left with nobody to answer for it,
+    /// because `g`'s session owns it or its owner is no longer the open session. A newer session that
+    /// turned it on since keeps it. Clears the owner when the answer is yes.
+    pub fn privacy_left_behind(&self, g: &Grant) -> bool {
+        let current = self.lock().current.as_ref().map(|c| c.id.clone());
+        let mut owner = self.privacy_owner.lock().unwrap_or_else(|e| e.into_inner());
+        let left = match owner.as_deref() {
+            None => true,
+            Some(o) if o == g.session_id => true,
+            Some(o) => current.as_deref() != Some(o),
+        };
+        if left {
+            *owner = None;
+        }
+        left
+    }
+
+    /// Whether `g` is still the open session (expired or not): false once another sign-in has replaced it.
+    pub fn holds(&self, g: &Grant) -> bool {
+        self.lock().current.as_ref().is_some_and(|c| c.id == g.session_id && c.holder == g.holder)
+    }
+
+    /// Why this connection must stop, if it must: replaced by a newer sign-in, or past eight hours.
+    pub fn still_holds(&self, g: &Grant, now_ms: u64) -> Result<(), ByeReason> {
+        let st = self.lock();
+        match &st.current {
+            Some(c) if c.id == g.session_id && c.holder == g.holder => {
+                if c.policy.expired(now_ms) { Err(ByeReason::Expired) } else { Ok(()) }
+            }
+            _ => Err(ByeReason::Replaced),
+        }
+    }
+
+    pub fn decide(&self, g: &Grant, msg: &ViewerMsg, surface: SurfaceKind, instance: u64, now_ms: u64) -> Decision {
+        let st = self.lock();
+        match &st.current {
+            Some(c) if c.id == g.session_id && c.holder == g.holder => c.policy.decide(msg, surface, instance, now_ms),
+            _ => Decision::Drop(None),
+        }
+    }
+
+    /// Whether input that passed the session rules still goes as guarded input: on the relay, outside
+    /// a confirmed sensitive surface, the worker refuses anything aimed at an elevated window.
+    pub fn approval(&self, g: &Grant, surface: SurfaceKind, instance: u64, now_ms: u64) -> Option<Approval> {
+        let st = self.lock();
+        match st.current.as_ref().filter(|c| c.id == g.session_id && c.holder == g.holder) {
+            Some(c) => c.policy.approval(surface, instance, now_ms),
+            // Not the holder any more: the input must not go anywhere unbound.
+            None => Some(Approval { kind: SurfaceKind::Unknown, instance: 0, confirmed: true }),
+        }
+    }
+
+    /// The console now shows `surface`; a confirmation for another surface ends.
+    pub fn note_surface(&self, g: &Grant, surface: SurfaceKind, instance: u64) {
+        let mut st = self.lock();
+        if let Some(c) = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder) {
+            c.policy.note_surface(surface, instance);
+        }
+    }
+
+    /// Issue a confirmation challenge for `surface` (relay sessions, sensitive surfaces only).
+    pub fn confirm_begin(&self, g: &Grant, surface: SurfaceKind, instance: u64, refused_target: u64, now_ms: u64) -> Result<(u32, [u8; 32], SurfaceKind), BlockedReason> {
+        let mut nonce = [0u8; 32];
+        self.random(&mut nonce);
+        let mut st = self.lock();
+        let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or(BlockedReason::Unsupported)?;
+        if c.policy.capped() && !RELAY_CONFIRMATIONS {
+            return Err(BlockedReason::NeedsDirect);
+        }
+        let (target, target_instance) = c.policy.confirm_target(surface, instance, refused_target).ok_or(BlockedReason::Unsupported)?;
+        c.next_confirm += 1;
+        c.pending_confirm = Some(PendingConfirm { n: c.next_confirm, nonce, surface: target, instance: target_instance, at_ms: now_ms });
+        Ok((c.next_confirm, nonce, target))
+    }
+
+    /// Check a confirmation and open its window. A wrong one ends the session and counts as a
+    /// failed sign-in on the relay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_finish(&self, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64, log: &dyn Fn(&str)) -> Result<(SurfaceKind, u64), String> {
+        let mut st = self.lock();
+        let result = check_confirm(&mut st, g, n, cred_id, auth_data, client_data, signature, now_ms);
+        if result.is_err() {
+            st.lockouts.path(g.path).record_failure(now_ms / 1000);
+        }
+        self.save(&st, log);
+        result
+    }
+
+    pub fn set_control(&self, g: &Grant, enabled: bool) -> bool {
+        let mut st = self.lock();
+        match st.current.as_mut() {
+            Some(c) if c.id == g.session_id && c.holder == g.holder => {
+                c.policy.control = enabled;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn expires_at_ms(&self, g: &Grant) -> u64 {
+        self.lock().current.as_ref().filter(|c| c.id == g.session_id).map(|c| c.policy.expires_at_ms()).unwrap_or(0)
+    }
+
+    pub fn control(&self, g: &Grant) -> bool {
+        self.lock().current.as_ref().filter(|c| c.id == g.session_id).map(|c| c.policy.control).unwrap_or(false)
+    }
+
+    /// The connection went away: the session waits 60 seconds for a resume, then is forgotten.
+    pub fn connection_closed(&self, g: &Grant, now_ms: u64) {
+        let mut st = self.lock();
+        if let Some(c) = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder) {
+            c.policy.connection_dropped(now_ms);
+        }
+    }
+
+    /// Forget a session nobody resumed within the window, and its ticket.
+    pub fn sweep(&self, now_ms: u64) {
+        let mut st = self.lock();
+        let gone = st.current.as_ref().is_some_and(|c| c.policy.abandoned(now_ms));
+        if gone {
+            let id = st.current.take().map(|c| c.id).unwrap_or_default();
+            st.tickets.retain(|t| t.session_id != id);
+        }
+    }
+
+    pub fn session_open(&self) -> bool {
+        self.lock().current.is_some()
+    }
+
+    /// For the control pipe's `status`: the open session and since when, whether each path is
+    /// locked, and the direct origin (set only once the direct port is bound). No secrets.
+    pub fn overview(&self, now_ms: u64) -> Overview {
+        let (direct_origin, tunnel) = {
+            let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            (id.direct_origin.clone(), id.tunnel.as_ref().map(|t| (t.rp_id.clone(), t.full)))
+        };
+        let mut st = self.lock();
+        let session = st.current.as_ref().map(|c| (c.policy.path, c.policy.started_ms()));
+        let now = now_ms / 1000;
+        let locked = |g: Gate| g != Gate::Open;
+        let (locked_direct, locked_relay) = (locked(st.lockouts.path(Path::Direct).gate(now)), locked(st.lockouts.path(Path::Relay).gate(now)));
+        let locked_tunnel = locked(st.lockouts.path(Path::Tunnel).gate(now));
+        Overview { session, locked_direct, locked_relay, locked_tunnel, tunnel, direct_origin: (!direct_origin.is_empty()).then_some(direct_origin) }
+    }
+}
+
+/// What changing the tunnel door ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelChange {
+    pub ended_session: bool,
+    pub removed_passkeys: usize,
+}
+
+pub struct Overview {
+    pub session: Option<(Path, u64)>,
+    pub locked_direct: bool,
+    pub locked_relay: bool,
+    pub locked_tunnel: bool,
+    /// The tunnel door's hostname and whether it has full rights.
+    pub tunnel: Option<(String, bool)>,
+    pub direct_origin: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64) -> Result<(SurfaceKind, u64), String> {
+    let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or("the session is gone")?;
+    let p = c.pending_confirm.take().ok_or("no confirmation was asked for")?;
+    if p.n != n {
+        return Err(format!("confirmation {n}, expected {}", p.n));
+    }
+    if now_ms.saturating_sub(p.at_ms) > NONCE_LIFETIME_MS {
+        return Err("the confirmation challenge expired".into());
+    }
+    if cred_id != c.policy.credential_id() {
+        return Err("only the passkey that opened the session may confirm in it".into());
+    }
+    let cred = st.credentials.find(cred_id, g.path).ok_or("that passkey is no longer enrolled")?.clone();
+    let sid: [u8; 16] = unb64(&g.session_id)?.try_into().map_err(|_| "session id is not 16 bytes".to_string())?;
+    let challenge = confirm_challenge(&g.th, &sid, p.surface.confirm_byte(), n, &p.nonce);
+    // Confirmations are switched off (RELAY_CONFIRMATIONS); were they on, the strictest framing applies.
+    let count = verify_assertion(&cred, g.path, crate::webauthn_verify::Framing::for_path(g.path, &[]), &challenge, auth_data, client_data, signature)?;
+    st.credentials.set_sign_count(cred_id, count);
+    let until = now_ms + CONFIRM_WINDOW_MS;
+    let c = st.current.as_mut().expect("checked above");
+    c.policy.grant_confirm(p.surface, p.instance, until);
+    Ok((p.surface, until))
+}
+
+fn short(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}

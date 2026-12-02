@@ -11,6 +11,9 @@ import { useSettingsStore } from "@/stores/settings-store";
  */
 import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api-client";
+import type { HostMode, RemoteDisplay } from "@/remote-viewer/remote-viewer-host-types";
+
+export type { HostMode, RemoteDisplay };
 
 export type RequirementAction =
   | { kind: "terminal"; label: string; command: string }
@@ -49,14 +52,6 @@ export interface RemoteDesktopRequirement {
   actions: RequirementAction[];
 }
 
-export interface RemoteDisplay {
-  id: string;
-  label: string;
-  primary: boolean;
-  width: number;
-  height: number;
-}
-
 /** Whether the host can stream its own audio, and why not when it cannot. Same shape and same
  *  reasoning as `ClipboardSupport` below — informational, never a gate. */
 export interface AudioSupport {
@@ -70,17 +65,6 @@ export interface PrivacySupport {
   available: boolean;
   reason: string | null;
   canBlank: boolean;
-}
-
-/** One of the host's own display modes. `id` is an XRandR XID as a string — a 64-bit value that
- *  has to survive JSON, so it is never a number. */
-export interface HostMode {
-  id: string;
-  width: number;
-  height: number;
-  refresh: number;
-  current: boolean;
-  preferred: boolean;
 }
 
 /** The host's display modes. Empty with a `reason` on a host whose resolution cannot be changed

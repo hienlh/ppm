@@ -1,7 +1,7 @@
 /** The phone viewer's pointer size: three sizes, Small (the old fixed 14px) by default, and a
  *  stored value read back from localStorage never trusted as-is. */
 import { describe, expect, it } from "bun:test";
-import { CURSOR_SIZES, CURSOR_SIZE_PX, parseCursorSize } from "../../../src/web/components/remote-desktop/remote-desktop-cursor-size.ts";
+import { CURSOR_SIZES, CURSOR_SIZE_PX, parseCursorSize } from "../../../src/web/remote-viewer/remote-desktop-cursor-size.ts";
 
 describe("remote desktop cursor size", () => {
   it("offers three sizes, growing, with Small the size the marker always had", () => {

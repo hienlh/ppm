@@ -1,0 +1,150 @@
+/**
+ * PPM's Remote Desktop box. It picks the way in by itself (`use-console-host-path.ts`) and has
+ * no switch for it:
+ * - the service's own page over Tailscale, framed here (or in its own window when PPM is on
+ *   plain HTTP), which is the only way to the sign-in, lock and UAC screens;
+ * - PPM's copy of the viewer through the relay, which acts with the signed-in user's rights:
+ *   the sign-in and lock screens, administrator prompts and Ctrl+Alt+Del need the direct path;
+ * - the old Remote Desktop (`legacy`), only while the service is not installed or is off.
+ *
+ * The frame is only ever told its size (`fit`); everything a person does happens inside it.
+ */
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Loader2, MonitorX, RotateCw, ExternalLink } from "@/lib/icons";
+import { Button } from "@/components/ui/button";
+import { TEXT_BUTTON } from "@/lib/control-size";
+import { cn } from "@/lib/utils";
+import { useConsoleHostPath } from "./use-console-host-path";
+import { FRAME_ALLOW, FRAME_SANDBOX, fitMessage } from "./console-host-frame-messages";
+import type { PathChoiceReason } from "./console-host-path-choice";
+import { ConsoleHostRelayView } from "./console-host-relay-view";
+import { ConsoleHostBar } from "./console-host-bar";
+import { parseFrameFileMessage, sendFilesToMachine } from "./console-host-file-actions";
+
+const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
+  "relay-off":
+    "This device cannot reach the service over Tailscale, and the service was installed to accept Tailscale only. Open Remote Desktop from a device on your tailnet.",
+  "insecure-page":
+    "PPM is open over plain HTTP here, so this browser offers no passkeys. Open PPM through its HTTPS address, or use a device on your tailnet.",
+  "temporary-address":
+    "This PPM address changes every time PPM starts, so a passkey cannot be kept for it. Set up a fixed address in Settings → Remote Access, or use a device on your tailnet.",
+};
+
+export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; onClose?: () => void }) {
+  const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const { state, retry } = useConsoleHostPath(frameRef);
+  const choice = state.phase === "decided" ? state.choice : null;
+  const showFrame = choice?.path === "direct";
+  const origin = state.status?.directOrigin;
+  const [filesOpen, setFilesOpen] = useState(false);
+
+  // Files the framed page hands up (dropped, picked, or "fetch copied files"): PPM moves them
+  // with the user's rights. Only from the frame PPM made, at the service's origin.
+  useEffect(() => {
+    if (!showFrame || !origin) return;
+    const onMessage = (ev: MessageEvent) => {
+      const req = parseFrameFileMessage(ev, origin, frameRef.current?.contentWindow);
+      if (req?.kind === "drop") void sendFilesToMachine(req.files);
+      else if (req?.kind === "pull") setFilesOpen(true);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [showFrame, origin]);
+
+  // The box's size is the one thing the frame accepts from PPM.
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!showFrame || !box || !origin) return;
+    const send = () => {
+      const r = box.getBoundingClientRect();
+      frameRef.current?.contentWindow?.postMessage(fitMessage(r.width, r.height), origin);
+    };
+    send();
+    const ro = new ResizeObserver(send);
+    ro.observe(box);
+    return () => ro.disconnect();
+  }, [showFrame, origin]);
+
+  if (choice?.path === "legacy") return <>{legacy}</>;
+  // Always there outside the old path: on a phone it holds the only way to close the sheet.
+  const label = choice?.path === "direct" ? "Over Tailscale"
+    : choice?.path === "relay" ? "Through PPM"
+    : choice ? "Remote Desktop" : "Connecting…";
+  const bar = (
+    <ConsoleHostBar
+      label={label}
+      menu={choice?.path === "direct" || choice?.path === "relay"}
+      filesOpen={filesOpen}
+      onFilesOpenChange={setFilesOpen}
+      onClose={onClose}
+    />
+  );
+  if (choice?.path === "relay") {
+    return (
+      <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
+        {bar}
+        <div className="min-h-0 flex-1">
+          <ConsoleHostRelayView onClose={onClose} files={{ onSendFiles: (f) => void sendFilesToMachine(f), onPullCopiedFiles: () => setFilesOpen(true) }} />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
+    {bar}
+    <div ref={boxRef} className="relative min-h-0 w-full flex-1 bg-black" data-testid="console-host-container" data-path={choice?.path ?? "checking"}>
+      {state.frameUrl && (
+        <iframe
+          ref={frameRef}
+          src={state.frameUrl}
+          title="Remote Desktop"
+          allow={FRAME_ALLOW}
+          sandbox={FRAME_SANDBOX}
+          data-testid="console-host-frame"
+          // Kept invisible while it is only being tried, so a page that never says `ready`
+          // is never shown or clicked.
+          className={cn("absolute inset-0 h-full w-full border-0", !showFrame && "pointer-events-none opacity-0")}
+        />
+      )}
+      {state.phase === "checking" && (
+        <Panel>
+          <Loader2 className="size-6 animate-spin opacity-70" />
+          <span>Connecting…</span>
+        </Panel>
+      )}
+      {choice?.path === "direct-window" && origin && (
+        <Panel>
+          <span className="max-w-sm">
+            PPM is open over plain HTTP here, and a page framed inside it gets no passkeys, so Remote Desktop
+            opens in its own window.
+          </span>
+          <Button asChild variant="secondary" className={TEXT_BUTTON}>
+            <a href={origin} target="_blank" rel="noopener noreferrer" data-testid="console-host-open-window">
+              <ExternalLink className="size-3.5" />Open Remote Desktop
+            </a>
+          </Button>
+        </Panel>
+      )}
+      {choice?.path === "blocked" && (
+        <Panel>
+          <MonitorX className="size-6 opacity-70" />
+          <span className="max-w-sm" data-testid="console-host-blocked">{BLOCKED_TEXT[choice.reason] ?? "Remote Desktop cannot open from here."}</span>
+          <Button variant="secondary" className={TEXT_BUTTON} onClick={retry}>
+            <RotateCw className="size-3.5" />Try again
+          </Button>
+        </Panel>
+      )}
+    </div>
+    </div>
+  );
+}
+
+function Panel({ children }: { children: ReactNode }) {
+  return (
+    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center text-sm text-white">
+      {children}
+    </div>
+  );
+}

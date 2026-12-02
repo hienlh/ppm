@@ -11,9 +11,9 @@ import { useRef } from "react";
 import { mount, uninstallDom, type Mounted } from "../../helpers/react-dom.tsx";
 import {
   useRemoteDesktopTouch, type RemoteDesktopInputMode,
-} from "../../../src/web/components/remote-desktop/use-remote-desktop-touch.ts";
-import { LONG_PRESS_MS } from "../../../src/web/components/remote-desktop/remote-desktop-touch-gesture-tracker.ts";
-import { DOUBLE_CLICK_GUARD_MS, DOUBLE_TAP_WINDOW_MS } from "../../../src/web/components/remote-desktop/remote-desktop-double-tap-drag.ts";
+} from "../../../src/web/remote-viewer/use-remote-desktop-touch.ts";
+import { LONG_PRESS_MS } from "../../../src/web/remote-viewer/remote-desktop-touch-gesture-tracker.ts";
+import { DOUBLE_CLICK_GUARD_MS, DOUBLE_TAP_WINDOW_MS } from "../../../src/web/remote-viewer/remote-desktop-double-tap-drag.ts";
 
 const BOX = { left: 0, top: 0, width: 400, height: 400, right: 400, bottom: 400, x: 0, y: 0 };
 

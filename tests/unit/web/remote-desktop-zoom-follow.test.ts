@@ -3,8 +3,8 @@
  * at the desktop's own edge instead of sliding into black.
  */
 import { describe, expect, it } from "bun:test";
-import { followCursor, FOLLOW_EDGE_MARGIN_PX as M } from "../../../src/web/components/remote-desktop/remote-desktop-zoom-follow";
-import { fractionFromZoomedPoint } from "../../../src/web/components/remote-desktop/remote-desktop-coords";
+import { followCursor, FOLLOW_EDGE_MARGIN_PX as M } from "../../../src/web/remote-viewer/remote-desktop-zoom-follow";
+import { fractionFromZoomedPoint } from "../../../src/web/remote-viewer/remote-desktop-coords";
 
 // A 390px-wide phone, a 16:9 capture letterboxed into it.
 const BOX = { left: 0, top: 0, width: 390, height: 700 };

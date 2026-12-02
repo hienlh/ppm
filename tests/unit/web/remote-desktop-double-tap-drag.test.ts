@@ -6,7 +6,7 @@ import { describe, expect, it } from "bun:test";
 import {
   beginDoubleTapDrag, pressDragButton, releaseDragButton, dragPressDelay,
   DOUBLE_TAP_WINDOW_MS, DOUBLE_CLICK_GUARD_MS,
-} from "../../../src/web/components/remote-desktop/remote-desktop-double-tap-drag.ts";
+} from "../../../src/web/remote-viewer/remote-desktop-double-tap-drag.ts";
 
 const START = { xFrac: 0.2, yFrac: 0.3 };
 const NOW = { xFrac: 0.6, yFrac: 0.4 };
