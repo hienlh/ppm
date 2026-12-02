@@ -22,7 +22,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in sweep-fallback|p8-shared-context|p8-notification-producers|p8-gate-e2e|p8-trace|p10-settings|p8-assistant-persona|p8-assistant-task-restart|p8-permission-policy|p8-remembered-approvals|p10-remote-desktop|p10-speech|p10-android|p8-vault-redaction|p10-jira|p10-web-browser|p10-cloud|p10-tailscale|p8-tab-tools|p8-tab-browser|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-digest|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-route-parity|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export|p8-tab-terminal|p8-valid-requests|p8-telegram-path-links|p8-telegram-cards|p8-telegram-notices) ;; *) exit 2;; esac
+case "$suite" in sweep-fallback|p8-shared-context|p8-notification-producers|p8-gate-e2e|p8-trace|p10-settings|p8-assistant-persona|p8-assistant-task-restart|p8-permission-policy|p8-remembered-approvals|p10-remote-desktop|p10-speech|p10-android|p8-vault-redaction|p10-jira|p10-web-browser|p10-cloud|p10-tailscale|p8-tab-tools|p8-tab-browser|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-digest|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-route-parity|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export|p8-tab-terminal|p8-valid-requests|p8-telegram-path-links|p8-telegram-cards|p8-telegram-notices|p8-voice-parity) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -145,6 +145,13 @@ if [ "$suite" = p10-speech ]; then
     install -m 700 "$repo/tests/contracts/speech-fixture-ffmpeg.py" "$scratch/speech-bin/ffmpeg"
     set -- "$@" --ro-bind "$scratch/speech-hosts" /etc/hosts --ro-bind "$scratch/speech-bin/claude" /tools/claude --ro-bind "$scratch/speech-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
     set -- "$@" --ro-bind "$scratch/speech-bin/ffmpeg" /tools/ffmpeg
+fi
+if [ "$suite" = p8-voice-parity ]; then
+    mkdir -p "$scratch/voice-bin"
+    install -m 700 "$repo/tests/contracts/voice-parity-fixture-claude.py" "$scratch/voice-bin/claude"
+    install -m 700 "$repo/tests/contracts/speech-fixture-ffmpeg.py" "$scratch/voice-bin/ffmpeg"
+    set -- "$@" --ro-bind "$scratch/voice-bin/claude" /tools/claude --ro-bind "$scratch/voice-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    set -- "$@" --ro-bind "$scratch/voice-bin/ffmpeg" /tools/ffmpeg
 fi
 if [ "$suite" = p10-jira ]; then
     mkdir -p "$scratch/jira-bin" "$scratch/codex"
@@ -416,7 +423,7 @@ fi
       install -m 755 /contracts/fake-tailscale.sh /scratch/bin/tailscale
       export PATH=/scratch/bin:$PATH
     fi
-    if [ "$PPM_CONTRACT" = p8-telegram-cards ] || [ "$PPM_CONTRACT" = p8-telegram-notices ] || [ "$PPM_CONTRACT" = p8-telegram-path-links ]; then
+    if [ "$PPM_CONTRACT" = p8-telegram-cards ] || [ "$PPM_CONTRACT" = p8-telegram-notices ] || [ "$PPM_CONTRACT" = p8-telegram-path-links ] || [ "$PPM_CONTRACT" = p8-voice-parity ]; then
       bun /fixtures/fixtures/telegram-bridge-peer.ts &
       peer_fake=$!
       for i in $(seq 1 100); do [ -s /scratch/peers.json ] && break; sleep .05; done
@@ -427,6 +434,9 @@ fi
       if [ "$PPM_CONTRACT" = p8-telegram-notices ]; then
         ts_tg_env="$ts_tg_env PPM_TELEGRAM_QUIET_MS=2500"
         rs_tg_env="$rs_tg_env PPM_TELEGRAM_QUIET_MS=2500"
+      fi
+      if [ "$PPM_CONTRACT" = p8-voice-parity ]; then
+        export ANTHROPIC_API_KEY=fixture-only-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
       fi
     fi
     env ${ts_tg_env:-} TUNNEL_ORIGIN_CERT=/scratch/reference/origin-cert.pem FAKE_TS_STATE=/scratch/fake-ts-ts bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >/scratch/reference.log 2>&1 &

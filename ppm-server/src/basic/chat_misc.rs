@@ -12,9 +12,12 @@ use axum::{
     Json, Router,
 };
 use base64::Engine;
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
@@ -600,42 +603,66 @@ fn strip_file(path: &std::path::Path, all: bool, attachments: bool) -> std::io::
 
 // ---- uploads
 
-static RECEIPT_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+static RECEIPT_KEY: OnceLock<hmac::Key> = OnceLock::new();
+/// How long a voice upload receipt stays good after the upload (`VOICE_RECEIPT_TTL_MS`, 6 hours).
+const VOICE_RECEIPT_TTL_MS: u64 = 6 * 60 * 60 * 1000;
+const VOICE_RECEIPT_FUTURE_SKEW_MS: u64 = 60_000;
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    block[..key.len()].copy_from_slice(key);
-    let (mut inner, mut outer) = (Sha256::new(), Sha256::new());
-    inner.update(block.map(|b| b ^ 0x36));
-    inner.update(message);
-    outer.update(block.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
+fn receipt_key() -> &'static hmac::Key {
+    RECEIPT_KEY.get_or_init(|| {
+        let mut k = [0u8; 32];
+        SystemRandom::new().fill(&mut k).expect("the system has random bytes");
+        hmac::Key::new(hmac::HMAC_SHA256, &k)
+    })
+}
+
+fn sign_voice_receipt(path: &str, issued_at: u64) -> String {
+    let tag = hmac::sign(receipt_key(), format!("ppm-voice-upload-v1\n{path}\n{issued_at}").as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref())
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 /// The receipt for a recording just stored at `path`: `<issued ms>.<hmac>`, good only for this run of the server.
-fn voice_receipt(path: &str) -> String {
-    let key = RECEIPT_KEY.get_or_init(|| {
-        let mut k = [0u8; 32];
-        k[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        k[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        k
-    });
-    let issued = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let mac = hmac_sha256(key, format!("ppm-voice-upload-v1\n{path}\n{issued}").as_bytes());
-    format!("{issued}.{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac))
+pub(crate) fn mint_voice_upload_receipt(path: &str) -> String {
+    mint_voice_upload_receipt_at(path, now_epoch_ms())
 }
 
-/// A recording PPM stored: directly inside an `uploads` folder, a plain name with an audio extension.
-fn stored_voice_path(path: &str) -> bool {
-    let Some(i) = path.rfind("/uploads/") else { return false };
-    let name = &path[i + 9..];
-    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
-    !name.contains('/')
-        && !name.starts_with('.')
-        && !stem.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        && ["webm", "ogg", "oga", "opus", "m4a", "mp4", "wav", "mp3"].contains(&ext.to_ascii_lowercase().as_str())
+pub(crate) fn mint_voice_upload_receipt_at(path: &str, now_ms: u64) -> String {
+    format!("{now_ms}.{}", sign_voice_receipt(path, now_ms))
+}
+
+/// Whether `receipt` was handed out for this very path by this run of PPM, and is still good.
+pub(crate) fn verify_voice_upload_receipt(path: &str, receipt: Option<&str>) -> bool {
+    verify_voice_upload_receipt_at(path, receipt, now_epoch_ms())
+}
+
+pub(crate) fn verify_voice_upload_receipt_at(path: &str, receipt: Option<&str>, now_ms: u64) -> bool {
+    let Some(receipt) = receipt else { return false };
+    let Some((ts_str, sig)) = receipt.split_once('.') else { return false };
+    if ts_str.is_empty()
+        || ts_str.len() > 15
+        || !ts_str.bytes().all(|b| b.is_ascii_digit())
+        || sig.len() != 43
+        || !sig.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return false;
+    }
+    let Ok(issued_at) = ts_str.parse::<u64>() else { return false };
+    // A receipt from the future (>60s skew) is as forged as one with the wrong signature.
+    if issued_at > now_ms.saturating_add(VOICE_RECEIPT_FUTURE_SKEW_MS)
+        || now_ms.saturating_sub(issued_at) > VOICE_RECEIPT_TTL_MS
+    {
+        return false;
+    }
+    let Ok(tag) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig) else { return false };
+    hmac::verify(receipt_key(), format!("ppm-voice-upload-v1\n{path}\n{issued_at}").as_bytes(), &tag).is_ok()
 }
 
 async fn upload(State(s): State<Server>, Path(name): Path<String>, req: Request) -> Result<(StatusCode, Json<Value>), Failure> {
@@ -679,8 +706,8 @@ async fn upload(State(s): State<Server>, Path(name): Path<String>, req: Request)
         let shown = dest.to_string_lossy().into_owned();
         // The type is the name's own, whatever the part said; a name Bun does not know has none.
         let mut row = json!({"name":original,"path":shown,"type":mime_lookup(&original).unwrap_or_default(),"size":data.len()});
-        if safe.starts_with("voice-") && stored_voice_path(&shown) {
-            row["voiceReceipt"] = json!(voice_receipt(&shown));
+        if safe.starts_with("voice-") && crate::assistant::card_actions::is_stored_voice_path(&shown) {
+            row["voiceReceipt"] = json!(mint_voice_upload_receipt(&shown));
         }
         results.push(row);
     }
@@ -777,4 +804,38 @@ fn mime_of(filename: &str) -> String {
 #[allow(unused)]
 fn _keep(_: &dyn Read) {
     let _ = parse_int_prefix;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_upload_receipt_roundtrips_and_enforces_path_ttl_skew_and_format() {
+        let path = "/home/me/.ppm/uploads/12345678-voice-note.webm";
+        let t0 = 1_700_000_000_000u64;
+        let receipt = mint_voice_upload_receipt_at(path, t0);
+
+        assert!(verify_voice_upload_receipt_at(path, Some(&receipt), t0));
+        assert!(verify_voice_upload_receipt_at(path, Some(&receipt), t0 + VOICE_RECEIPT_TTL_MS));
+        assert!(!verify_voice_upload_receipt_at(path, Some(&receipt), t0 + VOICE_RECEIPT_TTL_MS + 1));
+
+        // Future skew up to 60s is allowed; beyond 60s is rejected.
+        assert!(verify_voice_upload_receipt_at(path, Some(&receipt), t0 - VOICE_RECEIPT_FUTURE_SKEW_MS));
+        assert!(!verify_voice_upload_receipt_at(path, Some(&receipt), t0 - VOICE_RECEIPT_FUTURE_SKEW_MS - 1));
+
+        // Bound to the exact stored path and signature.
+        assert!(!verify_voice_upload_receipt_at("/home/me/.ppm/uploads/other-voice-note.webm", Some(&receipt), t0));
+        let mut tampered = receipt.clone().into_bytes();
+        let last = tampered.last_mut().unwrap();
+        *last = if *last == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).unwrap();
+        assert!(!verify_voice_upload_receipt_at(path, Some(&tampered), t0));
+
+        // Format checks: missing, empty, wrong lengths, extra dots, non-digits.
+        for bad in ["", "123", "abc.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "1234567890123456.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "123.short", "123.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.extra"] {
+            assert!(!verify_voice_upload_receipt_at(path, Some(bad), t0), "should reject {bad}");
+        }
+        assert!(!verify_voice_upload_receipt_at(path, None, t0));
+    }
 }
