@@ -380,14 +380,16 @@ mod tests {
     #[tokio::test]
     async fn removing_deactivates_an_active_extension_on_the_running_host() {
         let (_dir, s, log) = with_host(|m| Ok(if m == "ext:list-active" { json!(["sample"]) } else { json!({"ok":true}) })).await;
-        remove(State(s), Path("sample".into())).await.unwrap();
+        let reply = remove(State(s), Path("sample".into())).await.unwrap();
+        assert_eq!(reply.0["ok"], true);
         assert_eq!(asked(&log), ["ext:list-active", "ext:deactivate"]);
     }
 
     #[tokio::test]
     async fn removing_leaves_an_inactive_extension_alone() {
         let (_dir, s, log) = with_host(|_| Ok(json!(["another"]))).await;
-        remove(State(s), Path("sample".into())).await.unwrap();
+        let reply = remove(State(s), Path("sample".into())).await.unwrap();
+        assert_eq!(reply.0["ok"], true);
         assert_eq!(asked(&log), ["ext:list-active"], "nothing to deactivate");
     }
 
@@ -406,7 +408,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path());
         assert_eq!(active(&s).await.unwrap(), json!([]));
-        remove(State(s.clone()), Path("sample".into())).await.unwrap();
+        let reply = remove(State(s.clone()), Path("sample".into())).await.unwrap();
+        assert_eq!(reply.0["ok"], true);
         assert!(s.extensions.lock().await.is_none(), "removing must not start a host");
     }
 }
