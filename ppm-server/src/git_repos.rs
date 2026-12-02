@@ -32,18 +32,33 @@ const IGNORE: &[&str] = &[
 ];
 
 pub fn list(root: &Path) -> Value {
-    list_with_limit(root,20_000)
+    list_with_display_and_limit(root, root, 20_000)
 }
 
-pub(crate) fn list_with_limit(root:&Path,mut remaining:usize)->Value {
-    let display_root = crate::platform::strip_windows_verbatim_path(root);
+/// Scans `scan_root` on disk (already validated/canonicalized) while projecting reported `root`
+/// and child `path` values onto `display_root` (the registered spelling). Never follows or
+/// re-opens `display_root` during the walk.
+pub(crate) fn list_with_display(scan_root: &Path, display_root: &Path) -> Value {
+    list_with_display_and_limit(scan_root, display_root, 20_000)
+}
+
+pub(crate) fn list_with_limit(root: &Path, remaining: usize) -> Value {
+    list_with_display_and_limit(root, root, remaining)
+}
+
+pub(crate) fn list_with_display_and_limit(
+    scan_root: &Path,
+    display_root: &Path,
+    mut remaining: usize,
+) -> Value {
+    let display_root = crate::platform::strip_windows_verbatim_path(display_root);
     let mut repos = Vec::new();
-    let is_repo = root.join(".git").exists();
+    let is_repo = scan_root.join(".git").exists();
 
     if is_repo {
         repos.push(json!({"path":&display_root,"name":display_root.file_name().unwrap_or(display_root.as_os_str()).to_string_lossy(),"relative":"."}));
     } else {
-        walk(root, root, 1, &mut remaining, &mut repos);
+        walk(scan_root, &display_root, scan_root, 1, &mut remaining, &mut repos);
         repos.sort_by_key(|v| {
             let rel = v["relative"].as_str().unwrap_or("");
             (rel.matches('/').count(), rel.to_lowercase())
@@ -56,7 +71,14 @@ pub(crate) fn list_with_limit(root:&Path,mut remaining:usize)->Value {
     result
 }
 
-fn walk(root: &Path, dir: &Path, depth: u8, remaining: &mut usize, repos: &mut Vec<Value>) {
+fn walk(
+    scan_root: &Path,
+    display_root: &Path,
+    dir: &Path,
+    depth: u8,
+    remaining: &mut usize,
+    repos: &mut Vec<Value>,
+) {
     if depth > 2 {
         return;
     }
@@ -75,11 +97,11 @@ fn walk(root: &Path, dir: &Path, depth: u8, remaining: &mut usize, repos: &mut V
         }
         let path = entry.path();
         if path.join(".git").exists() {
-            let display_path = crate::platform::strip_windows_verbatim_path(&path);
-            let rel = path.strip_prefix(root).unwrap_or(&display_path);
+            let rel = path.strip_prefix(scan_root).unwrap_or(&path);
+            let display_path = display_root.join(rel);
             repos.push(json!({"path":display_path,"name":name,"relative":rel}));
         } else {
-            walk(root, &path, depth + 1, remaining, repos);
+            walk(scan_root, display_root, &path, depth + 1, remaining, repos);
         }
     }
 }
