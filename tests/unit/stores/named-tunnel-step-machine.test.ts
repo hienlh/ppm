@@ -30,6 +30,16 @@ describe("initialStepFromStatus", () => {
     expect(initialStepFromStatus(s)).toEqual({ k: "ask-domain" });
   });
 
+  it("asks about a domain only while a tunnel is running: no public link, nothing to make permanent", () => {
+    expect(initialStepFromStatus(status({ tunnelRunning: false }))).toEqual({ k: "hidden" });
+    expect(initialStepFromStatus(status({ tunnelRunning: true }))).toEqual({ k: "ask-domain" });
+    // A sign-in someone already started still shows with no tunnel running.
+    expect(initialStepFromStatus(status({ tunnelRunning: false, login: { state: "waiting", url: "https://x", message: null } })))
+      .toEqual({ k: "login-wait", url: "https://x", slow: false });
+    // So does a certificate that needs renewing.
+    expect(initialStepFromStatus(status({ tunnelRunning: false, certState: "invalid" })).k).toBe("needs-relogin");
+  });
+
   it("goes to needs-relogin when the cert is invalid, regardless of mode/dismissed", () => {
     const s = status({ certState: "invalid", mode: "named", dismissed: true });
     expect(initialStepFromStatus(s)).toEqual({ k: "needs-relogin", message: expect.any(String) });

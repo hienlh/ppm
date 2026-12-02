@@ -65,6 +65,11 @@ export function initialStepFromStatus(status: NamedTunnelStatus): Step {
   if (status.mode !== "quick" || status.dismissed) {
     return { k: "hidden" };
   }
+  // With no tunnel running there is no public link to make permanent, so a new install is not
+  // asked about a domain at all. A sign-in already under way still shows: someone started it.
+  if (status.login.state === "idle" && status.tunnelRunning === false) {
+    return { k: "hidden" };
+  }
   return stepFromLoginState(status.login.state, status.login.url, status.login.message);
 }
 
