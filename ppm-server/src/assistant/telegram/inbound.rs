@@ -1442,6 +1442,7 @@ pub mod tests {
             fn process(&self, _: ProcessInput) -> BoxFut<Result<ProcessResult, VoiceError>> {
                 Box::pin(async {
                     Ok(ProcessResult {
+                        #[cfg(all(unix, test))]
                         raw: "nova".into(),
                         text: "Nova".into(),
                         cleaned: true,

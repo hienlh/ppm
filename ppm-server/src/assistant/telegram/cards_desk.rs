@@ -96,13 +96,6 @@ pub trait DeskStore: Send + Sync {
 #[derive(Default)]
 pub struct MemoryDeskStore(Mutex<HashMap<String, i64>>);
 
-impl MemoryDeskStore {
-    #[cfg(test)]
-    pub fn with(initial: HashMap<String, i64>) -> Self {
-        Self(Mutex::new(initial))
-    }
-}
-
 impl DeskStore for MemoryDeskStore {
     fn get(&self, chat_id: &str) -> Option<i64> {
         self.0.lock().unwrap().get(chat_id).copied()
@@ -266,8 +259,6 @@ pub struct DrawnDesk {
     pub html: String,
     pub rows: Vec<Value>,
     pub current: Option<DeskEntry>,
-    #[cfg(test)]
-    pub full: bool,
 }
 
 pub fn draw_desk(
@@ -283,8 +274,6 @@ pub fn draw_desk(
             html: EMPTY_DESK_HTML.into(),
             rows: vec![],
             current: None,
-            #[cfg(test)]
-            full: false,
         };
     }
     let index = current_key
@@ -324,25 +313,17 @@ pub fn draw_desk(
             html,
             rows,
             current: Some(current.clone()),
-            #[cfg(test)]
-            full: false,
         };
     };
 
     let mut html = format!("{full_head}{rule}{card_html}");
     let mut answer_rows = card_rows;
-    #[cfg(test)]
-    let mut whole = true;
     if visible_len(&html) > DESK_VISIBLE_MAX {
         html = format!("{compact}{rule}{card_html}");
     }
     if visible_len(&html) > DESK_VISIBLE_MAX {
         html = format!("{compact}{rule}{}", escape_html(TOO_LONG_ON_DESK));
         answer_rows = vec![];
-        #[cfg(test)]
-        {
-            whole = false;
-        }
     }
     let mut rows = answer_rows;
     rows.extend(nav);
@@ -351,8 +332,6 @@ pub fn draw_desk(
         html,
         rows,
         current: Some(current.clone()),
-        #[cfg(test)]
-        full: whole,
     }
 }
 

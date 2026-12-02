@@ -238,14 +238,16 @@ async function runSide(side) {
 
   out.scenarioB = {
     supersedeStatus: supReply.status,
-    supersedeDelivery: supReply.body?.data?.delivery,
+    supersedeDelivery: supReply.body?.data?.card?.answer?.delivery ?? null,
     supersededApproved: supResolved?.approved ?? null,
     supersededReason: supResolved?.reason ?? null,
     supBlockedExists: existsSync(join(projDir, "sup_blocked.txt")),
     needsDecisionStatus: ndReply.status,
-    needsDecisionDelivery: ndReply.body?.data?.delivery,
+    needsDecisionDelivery: ndReply.body?.data?.card?.answer?.delivery ?? null,
     pendingPreservedOnNeedsDecision: stillPendingAfterNd,
   };
+  assert.equal(out.scenarioB.supersedeDelivery, "delivered", `${side} approval reply should record delivery=delivered`);
+  assert.equal(out.scenarioB.needsDecisionDelivery, "pending", `${side} needs_decision reply behind pending approval should record delivery=pending`);
 
   // ---- Scenario C: /status lists live waiting ordinary chat & relays its approval card ----
   const workerRes = await call(side, "/api/project/demo/chat/sessions", "POST", { providerId: "claude", title: "WorkerChat" });
@@ -290,7 +292,9 @@ async function runSide(side) {
   const asstWs = openChatWs(side, "__assistant__", asstId);
   await asstWs.ready();
   const fAsstWatch = asstWs.frames.length;
-  asstWs.send(`ASSISTANT: tool chat_watch ${JSON.stringify({ project: "demo", sessionId: workerId })}`);
+  asstWs.send(`ASSISTANT: tool chat_watch ${JSON.stringify({ project: "demo", sessionId: workerId })}`, {
+    permissionMode: "bypassPermissions",
+  });
   await asstWs.waitFrame(fAsstWatch, (f) => f.type === "done", "asst set watch");
 
   const tgBeforeWatch = (await tg.outgoing()).length;

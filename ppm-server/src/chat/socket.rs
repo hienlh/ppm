@@ -5798,7 +5798,7 @@ async fn submit_user_words_respects_supersede_when_approval_is_pending() {
         project: "demo".into(),
         project_path: tmp.path().to_path_buf(),
         provider: Provider::Claude,
-        wakes: Arc::default(),
+        wakes: mpsc::channel(1).0,
         cards: Arc::default(),
         tab_results: broadcast::channel(4).0,
         preview: Arc::default(),
