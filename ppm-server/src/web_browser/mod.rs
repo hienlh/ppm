@@ -15,8 +15,8 @@ use crate::{api, bootstrap::choices, Server};
 use axum::{
     body::{Body, Bytes},
     extract::{
-        ws::{CloseFrame, Message, WebSocketUpgrade},
-        Path as UrlPath, Query, State,
+        ws::{CloseFrame, Message},
+        Path as UrlPath, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -24,7 +24,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 const WS_AUTH_DEADLINE: Duration = Duration::from_secs(10);
@@ -481,7 +481,7 @@ pub async fn ws_upgrade(
     State(s): State<Server>,
     headers: HeaderMap,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    ws: WebSocketUpgrade,
+    ws: api::MaybeUpgrade,
 ) -> Response {
     let ctx = match load_access_context(&s).await {
         Ok(c) => c,
@@ -503,6 +503,7 @@ pub async fn ws_upgrade(
     }
     let is_public = settings::is_public_tunnel_request(&headers, host, &ctx.public_hosts);
     let initial_settings = ctx.settings;
+    let ws = match api::upgrade_of(ws) { Ok(w) => w, Err(r) => return r };
     ws.on_upgrade(move |mut socket| async move {
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<host::OutboundControl>();
         let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(host::MAX_QUEUED_FRAMES);

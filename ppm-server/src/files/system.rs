@@ -156,7 +156,7 @@ async fn read(State(s): State<Server>, Query(q): Query<Params>) -> Response {
     .await
     .unwrap_or_else(failure)
 }
-async fn write(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+async fn write(State(s): State<Server>, Body(v, _): Body<Value, crate::body::FsCaught500>) -> Response {
     let (Some(path), Some(content)) = (
         v["path"].as_str().filter(|p| !p.is_empty()),
         v["content"].as_str(),
@@ -245,7 +245,7 @@ async fn upload(
         Err(e) => failure(bad(e.error.to_string())),
     }
 }
-async fn token(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+async fn token(State(s): State<Server>, Body(v, _): Body<Value, AsEmpty>) -> Response {
     let Some(path) = v["path"].as_str().filter(|p| !p.is_empty()) else {
         return bad("path is required").into_response();
     };

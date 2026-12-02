@@ -1,6 +1,5 @@
 use crate::{api, Server};
 use axum::{
-    body::Bytes,
     extract::{Path, State},
     http::StatusCode,
     routing::get,
@@ -31,11 +30,14 @@ pub(super) async fn load(State(s): State<Server>, Path((name, id)): Path<(String
 async fn save(
     State(s): State<Server>,
     Path((name, id)): Path<(String, String)>,
-    body: Bytes,
+    req: axum::extract::Request,
 ) -> api::Reply {
-    let input: Value = serde_json::from_slice(&body)?;
     let home = s.home.clone();
     let path = api::db(s.clone(), move |db| api::chat_project_path(db, &home, &name)).await?;
+    let body = crate::body::read(req).await?;
+    // The project first, as the reference's middleware does; then Bun's own parse error, a 500.
+    let input = crate::body::parse_reference(&body)
+        .map_err(|m| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("JSON Parse error: {m}")))?;
     let failure = || {
         api::Failure(
             StatusCode::INTERNAL_SERVER_ERROR,

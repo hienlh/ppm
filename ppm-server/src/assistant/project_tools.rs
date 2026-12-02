@@ -379,7 +379,7 @@ async fn add(ctx: &Ctx<'_>, args: &Value) -> Answer {
     if !is_dir(&abs) {
         return text(format!("Not added: {shown} is no longer a folder."));
     }
-    match api::add(State(ctx.s.clone()), Json(json!({"path":shown,"name":name}))).await {
+    match api::add(State(ctx.s.clone()), crate::body::Body(json!({"path":shown,"name":name}), std::marker::PhantomData)).await {
         Ok((_, Json(reply))) => Ok(json!({"added":true,"name":reply["data"]["name"],"path":reply["data"]["path"]})),
         Err(failure) => text(format!("Not added: {}", failure.1)),
     }

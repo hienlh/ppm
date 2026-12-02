@@ -112,7 +112,7 @@ pub(super) async fn get(State(s): State<Server>) -> Reply {
 }
 
 pub(super) async fn update(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
-    let patch: Value = serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+    let patch = crate::body::parse_or_failure(&body, axum::http::StatusCode::BAD_REQUEST)?;
     let home = s.home.clone();
     api::db(s, move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

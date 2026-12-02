@@ -4,7 +4,6 @@ use axum::{
     extract::{OriginalUri, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    Json,
 };
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
@@ -171,7 +170,27 @@ async fn refresh_selected(s: &Server, ids: Value) -> Result<(), api::Failure> {
 pub(super) async fn export(
     State(s): State<Server>,
     uri: OriginalUri,
-    Json(body): Json<Value>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let body = match request_body(&uri, &bytes) {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
+    };
+    export_with(s, uri, body).await.unwrap_or_else(IntoResponse::into_response)
+}
+/// Both accounts families share this handler, and the reference words a bad body differently: the
+/// Claude routes answer a 400 carrying the parse error, the Codex ones run on an empty object.
+fn request_body(uri: &OriginalUri, bytes: &[u8]) -> Result<Value, Response> {
+    if uri.0.path().starts_with("/api/codex-accounts/") {
+        crate::body::parse::<crate::body::AsEmpty>(bytes)
+    } else {
+        crate::body::parse::<crate::body::Caught400>(bytes)
+    }
+}
+async fn export_with(
+    s: Server,
+    uri: OriginalUri,
+    body: Value,
 ) -> Result<Response, api::Failure> {
     guard(&s, &body)?;
     let password = body["password"]
@@ -197,7 +216,7 @@ pub(super) async fn export(
         Ok(([(header::CONTENT_TYPE,"application/json".to_string()),(header::CONTENT_DISPOSITION,format!("attachment; filename={filename}"))],seal(&data,&password)?.to_string()).into_response())
     }).await
 }
-pub(super) async fn test_export(State(s): State<Server>, Json(body): Json<Value>) -> api::Reply {
+pub(super) async fn test_export(State(s): State<Server>, crate::body::Body(body, _): crate::body::Body<Value, crate::body::Caught400>) -> api::Reply {
     guard(&s, &body)?;
     if body["accountIds"].as_array().is_none_or(Vec::is_empty) {
         return Err(api::bad("accountIds required"));
@@ -232,7 +251,18 @@ pub(super) async fn test_export(State(s): State<Server>, Json(body): Json<Value>
 pub(super) async fn import(
     State(s): State<Server>,
     uri: OriginalUri,
-    Json(body): Json<Value>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let body = match request_body(&uri, &bytes) {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
+    };
+    import_with(s, uri, body).await.into_response()
+}
+async fn import_with(
+    s: Server,
+    uri: OriginalUri,
+    body: Value,
 ) -> api::Reply {
     let data = body["data"]
         .as_str()

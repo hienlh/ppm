@@ -24,7 +24,10 @@ async function http(who, method, path, { body, json, auth = true } = {}) {
   let payload = body;
   if (json !== undefined) { headers["Content-Type"] = "application/json"; payload = JSON.stringify(json); }
   else if (body !== undefined && body.type) { headers["Content-Type"] = body.type; payload = body.text; }
-  const r = await fetch(base(who) + path, { method, headers, body: payload, redirect: "manual", signal: AbortSignal.timeout(10000) });
+  // A server that answers without reading a big body leaves its bytes on the connection: never reuse it.
+  const huge = typeof payload === "string" && payload.length > 1024 * 1024;
+  if (huge) headers.Connection = "close";
+  const r = await fetch(base(who) + path, { method, headers, body: payload, keepalive: !huge, redirect: "manual", signal: AbortSignal.timeout(10000) });
   const ct = (r.headers.get("content-type") ?? "").split(";")[0];
   return { status: r.status, ct, text: await r.text() };
 }
@@ -51,7 +54,9 @@ function sock(who, path, { token = true, afterOpen } = {}) {
 let failed = 0;
 const show = (r) => JSON.stringify(r);
 async function same(name, run, normalize = (x) => x) {
-  const [rust, ts] = [normalize(await run("rust")), normalize(await run("ts"))];
+  // A request that does not answer is a failed case, not a crashed suite.
+  const attempt = async (who) => { try { return normalize(await run(who)); } catch (e) { return { threw: String(e.name ?? e) }; } };
+  const [rust, ts] = [await attempt("rust"), await attempt("ts")];
   const ok = show(rust) === show(ts);
   if (!ok) failed++;
   console.log((ok ? "PASS " : "FAIL ") + name + (ok ? "  " + show(ts).slice(0, 140) : "\n   rust " + show(rust).slice(0, 300) + "\n   ts   " + show(ts).slice(0, 300)));
@@ -120,13 +125,73 @@ for (const [label, build] of [["good then wrong", (tk) => "/ws/nope?token=" + tk
     return { status: r.status, ct: r.ct, text: r.status === 401 ? r.text : r.text.slice(0, 15) };
   });
 // The project is resolved before a body is read: an unknown project is a 404 even past the body limit.
-await httpCase("DELETE /files/delete unknown project, 3 MiB body", "DELETE", "/api/project/no-such-project/files/delete", { body: { type: "application/json", text: "x".repeat(3 * 1024 * 1024) } });
 await same("GET /ws/health without upgrade is not refused as unauthorized", async (who) => { const r = await http(who, "GET", "/ws/health", { auth: false }); return { status: r.status, text: r.text.slice(0, 40) }; });
+
+// ---- 6. a body that does not parse, on every route that reads one ---------------------------------
+// Generated from the sweep of the 208 mutating routes against the reference (see docs/deviations.md for
+// the JavaScriptCore wording of the unusual inputs): what the route answers for no body, an empty JSON
+// body, a truncated object, a bare word and an array, and for an unknown project before any of them.
+const P = "/api/project/" + PROJECT;
+const bodyRoutes = [
+  ["POST", "/api/accounts"], ["PATCH", "/api/accounts/9371"], ["POST", "/api/accounts/export"], ["POST", "/api/accounts/import"],
+  ["POST", "/api/accounts/oauth/exchange"], ["POST", "/api/accounts/test-export"], ["POST", "/api/accounts/test-raw-token"],
+  ["POST", "/api/codex-accounts/export"], ["POST", "/api/codex-accounts/import"],
+  ["PATCH", "/api/extensions/ext-that-is-not-installed"], ["POST", "/api/extensions/commands/execute"], ["POST", "/api/extensions/dev-link"], ["POST", "/api/extensions/install"],
+  ["POST", "/api/fs/copy"], ["POST", "/api/fs/download/token"], ["POST", "/api/fs/mkdir"], ["POST", "/api/fs/move"], ["POST", "/api/fs/rename"], ["POST", "/api/fs/touch"], ["PUT", "/api/fs/write"],
+  ["PUT", P + "/chat/drafts/9371"], ["POST", P + "/chat/sessions"], ["POST", P + "/chat/slash-recents"],
+  ["POST", P + "/files/copy"], ["POST", P + "/files/create"], ["POST", P + "/files/list-batch"], ["POST", P + "/files/move"], ["POST", P + "/files/rename"], ["POST", P + "/files/replace"], ["PUT", P + "/files/write"],
+  ["POST", P + "/git/branch/create"], ["POST", P + "/git/branch/delete"], ["POST", P + "/git/checkout"], ["POST", P + "/git/cherry-pick"], ["POST", P + "/git/commit"],
+  ["POST", P + "/git/discard"], ["POST", P + "/git/discard-hunks"], ["POST", P + "/git/discard/undo"], ["POST", P + "/git/merge"], ["POST", P + "/git/pull"], ["POST", P + "/git/push"],
+  ["POST", P + "/git/revert"], ["POST", P + "/git/stage"], ["POST", P + "/git/stage-hunks"], ["POST", P + "/git/tag"], ["POST", P + "/git/unstage"], ["POST", P + "/git/unstage-hunks"],
+  ["POST", P + "/git/worktree/add"], ["POST", P + "/git/worktree/remove"], ["PUT", P + "/workspace"],
+  ["POST", "/api/projects"], ["PATCH", "/api/projects/" + PROJECT + "/settings"], ["POST", "/api/projects/git/clone"],
+  ["PUT", "/api/settings/ai"], ["PUT", "/api/settings/clawbot/telegram"], ["PATCH", "/api/settings/files"], ["PUT", "/api/settings/query-audit"], ["PUT", "/api/settings/telegram"], ["PUT", "/api/settings/ui-prefs"],
+];
+const badBodies = [
+  ["no body", {}],
+  ["empty json body", { body: { type: "application/json", text: "" } }],
+  ["truncated object", { body: { type: "application/json", text: "{nope" } }],
+  ["bare word", { body: { type: "text/plain", text: "path=/x" } }],
+  ["array", { json: [1] }],
+];
+for (const [method, path] of bodyRoutes)
+  for (const [label, opts] of badBodies) {
+    if (label === "array" && /\/git\/(pull|push)$/.test(path)) continue; // runs git on both sides, answers with the machine's own words
+    await httpCase(method + " " + path + " " + label, method, path, opts, (r) => ({ ...r, text: r.text.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>") }));
+  }
+// The reference resolves the project in a middleware, before any handler reads its body.
+for (const [method, path] of bodyRoutes.filter(([, p]) => p.startsWith(P)))
+  await httpCase(method + " " + path.replace(PROJECT, "no-such-project") + " (unknown project, truncated object)", method, path.replace(PROJECT, "no-such-project"), badBodies[2][1]);
+
+// A socket path asked with a valid token and no upgrade: the handler's own refusals first, then the reference's "WebSocket upgrade failed".
+for (const path of ["/ws/global", "/ws/extensions", "/ws/project/" + PROJECT + "/terminal/1", "/ws/project/" + PROJECT + "/lsp", "/ws/project/" + PROJECT + "/group/1", "/ws/remote-desktop", "/ws/web-browser", "/ws/android"])
+  await same("GET " + path + " with a token and no upgrade", async (who) => { const r = await http(who, "GET", path + "?token=" + encodeURIComponent(tokens[who]), { auth: false }); return { status: r.status, ct: r.ct, text: r.text }; });
 
 // The same rule at the real upgrade, not only at the guard: the handler must read the first token too.
 for (const [label, base] of [["terminal", "/ws/project/no-such-project/terminal/9371"], ["lsp", "/ws/project/no-such-project/lsp"], ["group", "/ws/project/no-such-project/group/9371"], ["extensions", "/ws/extensions"]])
   for (const [order, build] of [["good then wrong", (tk) => base + "?token=" + tk + "&token=wrong"], ["wrong then good", (tk) => base + "?token=wrong&token=" + tk], ["no token", () => base], ["good only", (tk) => base + "?token=" + tk]])
     await same("socket " + label + " duplicate token: " + order, (who) => sock(who, build(encodeURIComponent(tokens[who])), { token: false }), (r) => ({ ...closeOf(r), frames: r.frames.map((f) => f.slice(0, 40)).filter((f) => f.includes("error")) }));
+
+
+// An oversized body: the project is resolved first (404, never a 413), a known project reads the whole
+// body and answers for it as it would for any other that does not parse, and prune never reads one.
+const big = { body: { type: "application/json", text: "x".repeat(3 * 1024 * 1024) } };
+for (const [method, path] of bodyRoutes.filter(([, p]) => p.startsWith(P)).concat([["PATCH", "/api/projects/" + PROJECT + "/settings"]])) {
+  const unknown = path.replace(PROJECT, "no-such-project");
+  await httpCase(method + " " + unknown + " (unknown project, 3 MiB body)", method, unknown, big);
+}
+for (const [method, path] of bodyRoutes.filter(([, p]) => p.startsWith(P)).concat([["PATCH", "/api/projects/" + PROJECT + "/settings"]]))
+  if (!/\/git\/(pull|push)$/.test(path)) await httpCase(method + " " + path + " (known project, 3 MiB body)", method, path, big, (r) => ({ ...r, text: r.text.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>")}));
+// A route that names a limit of its own keeps it: files/replace refuses past 32 MiB (and still says 404 first).
+const over = { body: { type: "application/json", text: "x".repeat(33 * 1024 * 1024) } };
+await httpCase("POST /files/replace known project, 33 MiB body", "POST", P + "/files/replace", over);
+await httpCase("POST /files/replace unknown project, 33 MiB body", "POST", "/api/project/no-such-project/files/replace", over);
+await httpCase("POST /files/replace known project, 31 MiB body", "POST", P + "/files/replace", { body: { type: "application/json", text: "x".repeat(31 * 1024 * 1024) } });
+await httpCase("POST /git/worktree/prune ignores a 3 MiB body", "POST", P + "/git/worktree/prune", big);
+await httpCase("POST /git/worktree/prune ignores a malformed body", "POST", P + "/git/worktree/prune", badBodies[2][1]);
+
+// Last: the reference answers without reading this body, and the connection it leaves behind can stall the next request.
+await httpCase("DELETE /files/delete unknown project, 3 MiB body", "DELETE", "/api/project/no-such-project/files/delete", { body: { type: "application/json", text: "x".repeat(3 * 1024 * 1024) } });
 
 console.log(failed ? "FAILED " + failed : "PASS all route parity cases");
 process.exitCode = failed ? 1 : 0;

@@ -26,6 +26,7 @@ mod card_files;
 mod bootstrap;
 mod terminal;
 mod api;
+mod body;
 mod basic;
 mod logs;
 mod ops;
@@ -519,6 +520,9 @@ fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
     // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
     let app = axum::Router::new()
         .fallback_service(app)
+        // Bun.serve's default `maxRequestBodySize`. A route that names a limit of its own (`.layer(DefaultBodyLimit::max(..))`)
+        // sits inside this layer and wins; one that names none no longer stops at axum's 2 MiB.
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(axum::middleware::from_fn(basic::cors::headers))
         // Outside the CORS layer: the reference refuses before any router runs.
         .layer(axum::middleware::from_fn_with_state(guard_state, ws_guard));
@@ -1174,13 +1178,15 @@ mod router_fallback_tests {
     #[tokio::test]
     async fn an_unknown_project_is_a_404_before_the_body_of_a_delete_is_read() {
         let (_dir, _server, app) = fixture_app();
-        // Past axum's default body limit (2 MiB): the extractor would answer 413 if it ran first.
+        // Past axum's own default body limit (2 MiB): an extractor running first would answer 413.
         let big = "x".repeat(3 * 1024 * 1024);
         let (status, _, text) = send_body(&app, Method::DELETE, "/api/project/nope/files/delete", Some("application/json"), &big).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(text, r#"{"ok":false,"error":"Project not found: nope"}"#);
-        // A project that exists still refuses the oversized body.
-        let (status, _, _) = send_body(&app, Method::DELETE, "/api/project/demo/files/delete", Some("application/json"), &big).await;
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        // A project that exists reads it, as the reference does (Bun's limit is 128 MiB), and answers for
+        // a body that is not JSON; the engine quotes at most 200 characters of the word.
+        let (status, _, text) = send_body(&app, Method::DELETE, "/api/project/demo/files/delete", Some("application/json"), &big).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(text, format!(r#"{{"ok":false,"error":"JSON Parse error: Unexpected identifier \"{}...\""}}"#, "x".repeat(200)));
     }
 }

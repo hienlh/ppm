@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 fn error(status: StatusCode, code: &str, message: impl AsRef<str>) -> Response {
     (
         status,
-        Json(json!({"ok":false,"code":code,"error":message.as_ref()})),
+        Json(json!({"ok":false,"error":message.as_ref(),"code":code})),
     )
         .into_response()
 }

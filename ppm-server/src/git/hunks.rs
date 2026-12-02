@@ -340,7 +340,7 @@ pub(super) async fn apply(
     Path(name): Path<String>,
     Query(q): Query<Params>,
     OriginalUri(uri): OriginalUri,
-    Json(b): Json<Value>,
+    crate::body::Body(b, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Reply {
     let path = repo(s.clone(), name.clone(), &q).await?;
     let result = async {

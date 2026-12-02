@@ -2,7 +2,7 @@ use crate::{accounts::CliLogin, api, claude::Connection, Server};
 use axum::{
     extract::{Path, Query, State},
     routing::{get, post},
-    Json, Router,
+    Router,
 };
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path as FsPath, time::Duration};
@@ -164,7 +164,7 @@ fn score(q: &[u16], text: &str) -> Option<(i32, usize)> {
 async fn record(
     State(s): State<Server>,
     Path(project): Path<String>,
-    Json(body): Json<Value>,
+    crate::body::Body(body, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> api::Reply {
     let home = s.home.clone();
     api::db(s,move|db|{

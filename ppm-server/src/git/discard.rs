@@ -177,7 +177,7 @@ pub(super) async fn discard(
     Path(name): Path<String>,
     Query(q): Query<Params>,
     OriginalUri(uri): OriginalUri,
-    Json(b): Json<Value>,
+    crate::body::Body(b, _): crate::body::Body<Value, crate::body::Caught500>,
 ) -> Result<Response, Failure> {
     let path = repo(s.clone(), name.clone(), &q)
         .await?
@@ -234,7 +234,7 @@ pub(super) async fn undo(
     State(s): State<Server>,
     Path(name): Path<String>,
     Query(q): Query<Params>,
-    Json(b): Json<Value>,
+    crate::body::Body(b, _): crate::body::Body<Value, crate::body::AsEmpty>,
 ) -> Reply {
     let path = repo(s.clone(), name.clone(), &q)
         .await?

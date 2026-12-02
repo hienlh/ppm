@@ -4,7 +4,6 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
-    Json,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -62,7 +61,7 @@ async fn test(token: &str) -> Value {
         Err(e) => json!({"status":"error","error":e}),
     }
 }
-pub(super) async fn test_raw(Json(body): Json<Value>) -> api::Reply {
+pub(super) async fn test_raw(crate::body::Body(body, _): crate::body::Body<Value, crate::body::Uncaught500>) -> api::Reply {
     let token = body["token"]
         .as_str()
         .filter(|v| !v.is_empty())
