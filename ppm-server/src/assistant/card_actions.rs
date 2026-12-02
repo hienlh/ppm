@@ -372,6 +372,11 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
         // Another caller's answer is currently queued or being written to the provider.
         // Never mark the DB card stale/resolved: the in-flight winner may still fail.
         let latest = cards.get(id).await;
+        // The winner's actor writes the card's durable answer before it releases the request: a card no longer open is
+        // already answered, whatever the claim still says.
+        if let Some(card) = latest.as_ref().filter(|c| c["status"] != "open") {
+            return Err(Fail { status: 409, error: "already_answered".into(), card: Some(card.clone()), question: None });
+        }
         return Err(Fail {
             status: 409,
             error: "approval_in_progress".into(),
@@ -769,12 +774,14 @@ mod tests {
             } else {
                 chats.calls.push(json!({"chat":"answerApproval","sessionId":session_id,"requestId":request_id,"answer":answer,"by":by}));
                 let outcome = chats.outcomes.pop_front().unwrap_or_else(|| "answered".into());
-                // `actor-wrote:<approved>`: the chat's actor wrote the card's durable answer before it acked.
+                // `actor-wrote:<approved>[:<outcome>]`: the chat's actor wrote the card's durable answer, then this caller
+                // got `<outcome>` (`answered` when it acked; `busy` while it still held the request).
                 match outcome.strip_prefix("actor-wrote:") {
-                    Some(approved) => {
+                    Some(rest) => {
+                        let (approved, then) = rest.split_once(':').unwrap_or((rest, "answered"));
                         let now = self.now.load(Ordering::SeqCst);
                         super::super::card_store::answer_open_request_card_in_db(&mut self.db.lock().unwrap(), &[session_id], request_id, approved == "true", now).unwrap();
-                        Some("answered".into())
+                        Some(then.into())
                     }
                     None => Some(outcome),
                 }
@@ -1121,6 +1128,17 @@ mod tests {
         assert_eq!(err.status, 409);
         assert_eq!(err.error, "already_answered");
         assert_eq!(err.card.as_ref().unwrap()["answer"]["approved"], false);
+
+        // A loser that finds the request still held after the winner's actor already wrote the card: the card is no
+        // longer open, so it is already answered, never "in progress" beside an answered card.
+        let late = "00000000-0000-4000-8000-000000007780";
+        insert(late, "r-late");
+        rig.chats.lock().unwrap().outcomes = VecDeque::from(["actor-wrote:true:busy".into()]);
+        let Err(err) = answer_card(late, &json!({"decision":"deny"}), &rig, &rig, &rig).await else {
+            panic!("a loser never succeeds");
+        };
+        assert_eq!((err.status, err.error.as_str()), (409, "already_answered"));
+        assert_eq!(err.card.as_ref().unwrap()["status"], "answered");
     }
     scenario!(card_actions_trace_dismiss_restore, "dismiss-restore");
 
