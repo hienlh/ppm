@@ -840,6 +840,7 @@ mod tests {
             approvals: approvals.clone(),
             desk: None,
             tasks: Some(tb),
+            team: None,
             client: c,
             token: "1:x".into(),
             queue: queue.clone(),

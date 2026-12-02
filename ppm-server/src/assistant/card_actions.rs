@@ -579,9 +579,11 @@ pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &V
     answer_by_press(&card, answer, &choice_text(&label), how, Via::Forward, cards, env, forward).await
 }
 
-/// A reply's `voice`: `Ok(None)` when there is none, `Err` when it is not acceptable. The Telegram bridge downloaded the
-/// voice message and stored its audio itself; PPM's own screen needs the receipt `POST /chat/upload` hands out for that
-/// very recording, which this server does not mint yet, so a recording from PPM is never accepted.
+/// A reply's `voice`: `Ok(None)` when there is none, `Err` when it is not acceptable. Two sources may claim a reply
+/// was spoken, each with its own proof:
+/// - the Telegram bridge, which downloaded the voice message and stored its audio itself;
+/// - PPM's own screen, only with the receipt `POST /chat/upload` handed out for that very recording
+///   (`basic::chat_misc::verify_voice_upload_receipt`) and a length no longer than PPM records.
 fn spoken_words(raw: Option<&Value>, actor: &Actor) -> Result<Option<Value>, ()> {
     let Some(raw) = raw else { return Ok(None) };
     let (Some(path), Some(duration)) = (raw["path"].as_str(), raw["durationSec"].as_f64()) else { return Err(()) };
@@ -591,8 +593,14 @@ fn spoken_words(raw: Option<&Value>, actor: &Actor) -> Result<Option<Value>, ()>
     if actor.channel == "telegram" {
         return Ok(Some(json!({"path":path,"durationSec":raw["durationSec"]})));
     }
-    let _ = VOICE_MAX_SECONDS + VOICE_DURATION_SLACK_SEC;
-    Err(())
+    if duration > VOICE_MAX_SECONDS + VOICE_DURATION_SLACK_SEC {
+        return Err(());
+    }
+    if crate::basic::chat_misc::verify_voice_upload_receipt(path, raw.get("receipt").and_then(Value::as_str)) {
+        Ok(Some(json!({"path":path,"durationSec":raw["durationSec"]})))
+    } else {
+        Err(())
+    }
 }
 
 /// A stored voice message: a file under an `uploads` folder with a recording's extension, never a hidden file.
@@ -1153,5 +1161,27 @@ mod tests {
         for bad in ["uploads/voice.webm", "/tmp/voice.webm", "/a/uploads/.hidden.webm", "/a/uploads/x.txt", "/a/uploads/a b.webm", "/a/uploads/"] {
             assert!(!is_stored_voice_path(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn spoken_words_verifies_ppm_upload_receipt_and_duration_limit() {
+        let ppm = Actor::ppm();
+        let tg = Actor::telegram("7");
+        let path = "/home/me/.ppm/uploads/abcd1234-voice-1.webm";
+        let receipt = crate::basic::chat_misc::mint_voice_upload_receipt(path);
+
+        // PPM screen succeeds with a minted receipt for this path up to VOICE_MAX_SECONDS + slack (125s).
+        let ok = spoken_words(Some(&json!({"path": path, "durationSec": 125, "receipt": receipt})), &ppm).unwrap().unwrap();
+        assert_eq!(ok, json!({"path": path, "durationSec": 125}));
+
+        // Over duration limit fails even with a valid receipt.
+        assert!(spoken_words(Some(&json!({"path": path, "durationSec": 125.1, "receipt": receipt})), &ppm).is_err());
+        // Missing, forged, or mismatched-path receipt fails on PPM screen.
+        assert!(spoken_words(Some(&json!({"path": path, "durationSec": 3})), &ppm).is_err());
+        assert!(spoken_words(Some(&json!({"path": path, "durationSec": 3, "receipt": "0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})), &ppm).is_err());
+        assert!(spoken_words(Some(&json!({"path": "/home/me/.ppm/uploads/abcd1234-voice-2.webm", "durationSec": 3, "receipt": receipt})), &ppm).is_err());
+        // Telegram does not require a receipt.
+        let tg_ok = spoken_words(Some(&json!({"path": path, "durationSec": 400})), &tg).unwrap().unwrap();
+        assert_eq!(tg_ok, json!({"path": path, "durationSec": 400}));
     }
 }

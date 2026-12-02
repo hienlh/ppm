@@ -88,9 +88,8 @@ struct Inner {
 pub struct Renderer(Arc<Inner>);
 
 fn random_key() -> String {
-    use std::io::Read;
     let mut b = [0u8; 8];
-    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+    crate::platform::fill_random_bytes(&mut b).expect("no random source");
     format!("turn:{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
 }
 
