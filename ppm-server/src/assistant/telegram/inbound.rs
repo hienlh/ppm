@@ -7,8 +7,7 @@
 //! it reached the Assistant (or was answered): until then the poller does not confirm it to Telegram, so a crash
 //! mid-debounce loses nothing.
 //!
-//! Not in this build (Rust has no cards or tasks services yet): replies to cards, task words, the card desk, and a voice
-//! message that answers a card or a task. Photos and voice messages are read here (`photos.rs`, `voice.rs`).
+//! Photos, albums replying to a card, and voice messages are read here (`photos.rs`, `voice.rs`).
 use super::{
     approval_cards::{ApprovalCards, ApprovalPress, Relayed},
     backend::{Backend, Bound},
@@ -17,7 +16,7 @@ use super::{
     cards_desk::{CardsDesk, DeskHeldReplies, DeskPress, DeskReplyInput, DeskReplyRoute},
     client::{Client, SendOptions},
     commands::{self, Ctx},
-    photos::{fetch_photo, Cap, DEFAULT_CAP},
+    photos::{fetch_photo, fetch_photos, Cap, DEFAULT_CAP},
     ports::{self, BoxFut, Delivery, Image, SendRequest},
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
@@ -34,12 +33,21 @@ use crate::{notifications::escape_html, Server};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 
 /// A message older than this was sent while PPM was off: asked about rather than run.
 pub const BACKLOG_AGE_MS: i64 = 10 * 60_000;
+/// How long an album replying to a card waits for its next photo.
+pub const CARD_ALBUM_DEBOUNCE_MS: u64 = 1200;
+/// What a photo-only reply to a card sent while PPM was off is told: such a reply is not kept.
+pub const BACKLOG_PHOTO_ONLY_NOTE: &str = "A photo sent while PPM was off cannot answer a card. Send it again as a reply to the card.";
+/// Said beside the backlog question when such a reply also had words: only they are kept.
+pub const BACKLOG_PHOTO_DROPPED_NOTE: &str = "The photo sent with it while PPM was off is not kept; only the words can be sent. Send the photo again as a reply to the card if it matters.";
 const MAX_IMAGES: usize = 5;
 const MAX_PENDING_BACKLOG: usize = 50;
 const MAX_REFUSALS: usize = 1000;
@@ -75,6 +83,17 @@ struct Pending {
     chat_id: String,
     text: String,
     images: Vec<Image>,
+    card: Option<CardReplyMessage>,
+}
+
+/// An album replying to a card, gathered until its last photo has arrived.
+struct CardAlbum {
+    id: u64,
+    group_id: String,
+    reply_to: i64,
+    update_ids: Vec<i64>,
+    messages: Vec<Value>,
+    timer: Option<tokio::task::AbortHandle>,
 }
 
 /// Work that runs on a chat's lane, after what is queued before it.
@@ -83,6 +102,7 @@ type Work = Box<dyn FnOnce(Arc<Inbound>) -> BoxFut<()> + Send>;
 enum Job {
     Update(Value),
     Flush,
+    FlushAlbum(u64),
     Work(Work),
 }
 
@@ -92,6 +112,7 @@ struct Lane {
     running: bool,
     gathered: Option<Bundle>,
     timer: Option<tokio::task::AbortHandle>,
+    album: Option<CardAlbum>,
 }
 
 pub struct Deps {
@@ -128,11 +149,19 @@ pub struct Inbound {
     photo_sent_at: Mutex<HashMap<String, i64>>,
     /// Replies to the pinned card desk held while asking which card the user meant.
     held_replies: Option<DeskHeldReplies>,
+    next_album_id: AtomicU64,
 }
 
 enum ThroughDesk {
     Message(Value),
     Ask { ask: Vec<(String, String)>, ended: Vec<String> },
+}
+
+struct CardAnswerOutcome {
+    handled: bool,
+    text: String,
+    images: Vec<Image>,
+    photos_tried: bool,
 }
 
 /// Who a forwarded message came from; None when the sender wrote it.
@@ -233,6 +262,7 @@ impl Inbound {
                 voice,
                 photo_sent_at: Mutex::default(),
                 held_replies,
+                next_album_id: AtomicU64::new(1),
             }
         })
     }
@@ -370,9 +400,8 @@ impl Inbound {
                         Action::Card(CardPress {
                             card_id: card.into(),
                             op: "send_anyway".into(),
-                            draft_sha256: None,
-                            option_id: None,
                             pending_id: Some(pending.into()),
+                            ..CardPress::default()
                         }),
                     )
                 };
@@ -438,7 +467,7 @@ impl Inbound {
                         lane.running = false;
                         // A lane exists only while it has work: anyone can write to a public bot, so one kept per
                         // chat id ever seen would grow without end.
-                        if lane.gathered.is_none() && lane.timer.is_none() {
+                        if lane.gathered.is_none() && lane.timer.is_none() && lane.album.is_none() {
                             lanes.remove(&chat);
                         }
                         return;
@@ -448,6 +477,18 @@ impl Inbound {
             match job {
                 Job::Update(update) => self.handle(&chat, update).await,
                 Job::Flush => self.flush(&chat).await,
+                Job::FlushAlbum(id) => {
+                    let matches = self
+                        .lanes
+                        .lock()
+                        .unwrap()
+                        .get(&chat)
+                        .and_then(|l| l.album.as_ref())
+                        .is_some_and(|a| a.id == id);
+                    if matches {
+                        self.flush_album(&chat).await;
+                    }
+                }
                 Job::Work(work) => work(self.clone()).await,
             }
         }
@@ -481,17 +522,29 @@ impl Inbound {
 
     /// Drops what a chat had gathered; its updates are confirmed so they are not read again.
     pub fn forget_chat(&self, chat: &str) {
-        let gathered = {
+        let (gathered, album) = {
             let mut lanes = self.lanes.lock().unwrap();
-            lanes.get_mut(chat).and_then(|lane| {
-                if let Some(t) = lane.timer.take() {
-                    t.abort();
+            match lanes.get_mut(chat) {
+                Some(lane) => {
+                    if let Some(t) = lane.timer.take() {
+                        t.abort();
+                    }
+                    let mut album = lane.album.take();
+                    if let Some(t) = album.as_mut().and_then(|a| a.timer.take()) {
+                        t.abort();
+                    }
+                    (lane.gathered.take(), album)
                 }
-                lane.gathered.take()
-            })
+                None => (None, None),
+            }
         };
         if let Some(bundle) = gathered {
             self.confirm(&bundle);
+        }
+        if let Some(album) = album {
+            for id in album.update_ids {
+                (self.deps.delivered)(id);
+            }
         }
         self.backlog.lock().unwrap().retain(|(_, p)| p.chat_id != chat);
         self.forget_refusals(chat);
@@ -520,6 +573,7 @@ impl Inbound {
     async fn handle(self: &Arc<Self>, chat: &str, update: Value) {
         let id = update["update_id"].as_i64().unwrap_or(0);
         let gathered = if update["callback_query"].is_object() {
+            self.flush_album(chat).await;
             self.flush(chat).await;
             self.press(chat, &update["callback_query"]).await;
             false
@@ -606,6 +660,28 @@ impl Inbound {
         let m = &rewritten;
         let text = m["text"].as_str().or(m["caption"].as_str()).unwrap_or("");
 
+        // The next photo of an album replying to a card joins it; anything else sends that album first.
+        let joined_album = {
+            let mut lanes = self.lanes.lock().unwrap();
+            let lane = lanes.get_mut(chat).expect("a running lane exists");
+            if let Some(album) = lane.album.as_mut() {
+                if m["media_group_id"].as_str() == Some(album.group_id.as_str()) {
+                    album.update_ids.push(update_id);
+                    album.messages.push(m.clone());
+                    Some(album.id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(album_id) = joined_album {
+            self.arm_album(chat, album_id);
+            return true;
+        }
+        self.flush_album(chat).await;
+
         let from = forwarded_from(m).or_else(|| via_inline_bot(m));
         // A forwarded "/stop" is someone else's text, not the owner's command.
         let command = if from.is_some() { None } else { commands::parse_command(m["text"].as_str()) };
@@ -651,14 +727,40 @@ impl Inbound {
             }
         }
         // A reply to one of the Assistant's cards answers that card, word for word, and is never merged into a gathered
-        // message. One sent while PPM was off is not: it is asked about below like any other.
+        // message. One sent while PPM was off is asked about first, like any other.
         let recent = (self.deps.now_ms)() - m["date"].as_i64().unwrap_or(0) * 1000 <= BACKLOG_AGE_MS;
         let replied = m["reply_to_message"]["message_id"].as_i64();
+        let mut prefetched: Option<Option<Image>> = None;
         if let Some(replied) = replied {
-            if recent && self.deps.cards.is_card_message(chat, replied).await {
+            if self.deps.cards.is_card_message(chat, replied).await {
                 self.flush(chat).await;
-                if self.answer_card(chat, m, replied, from.is_some(), has_photo).await {
+                if has_photo {
+                    if let Some(group_id) = m["media_group_id"].as_str().filter(|s| !s.is_empty()) {
+                        // The first photo of an album: the rest arrive as updates of their own, and the reply goes
+                        // once with all of them.
+                        let album_id = self.next_album_id.fetch_add(1, Ordering::Relaxed);
+                        {
+                            let mut lanes = self.lanes.lock().unwrap();
+                            let lane = lanes.get_mut(chat).expect("a running lane exists");
+                            lane.album = Some(CardAlbum {
+                                id: album_id,
+                                group_id: group_id.to_owned(),
+                                reply_to: replied,
+                                update_ids: vec![update_id],
+                                messages: vec![m.clone()],
+                                timer: None,
+                            });
+                        }
+                        self.arm_album(chat, album_id);
+                        return true;
+                    }
+                }
+                let answered = self.answer_card_messages(chat, std::slice::from_ref(m), replied, update_id).await;
+                if answered.handled {
                     return false;
+                }
+                if answered.photos_tried {
+                    prefetched = Some(answered.images.into_iter().next());
                 }
             }
         }
@@ -688,7 +790,9 @@ impl Inbound {
             }
         }
         let mut image = None;
-        if has_photo {
+        if let Some(img) = prefetched {
+            image = img;
+        } else if has_photo {
             match fetch_photo(&self.deps.client, m["photo"].as_array().unwrap(), DEFAULT_CAP).await {
                 Ok(i) => image = Some(i),
                 Err(reason) => self.reply(chat, format!("⚠️ {}", escape_html(&reason)), None),
@@ -707,7 +811,7 @@ impl Inbound {
         let date = m["date"].as_i64().unwrap_or(0);
         if (self.deps.now_ms)() - date * 1000 > BACKLOG_AGE_MS {
             self.flush(chat).await;
-            self.ask_about_backlog(chat, date, part, image.into_iter().collect(), update_id);
+            self.ask_about_backlog(chat, date, part, image.into_iter().collect(), update_id, None);
             return false;
         }
         let debounce = self.deps.backend.debounce_ms();
@@ -746,39 +850,148 @@ impl Inbound {
         true
     }
 
-    /// A reply to a card, its photo (one; an album is not gathered) fetched under the card reply's own cap. True when the
-    /// card took it or the user was told why not; false when the card could not be found after all.
-    async fn answer_card(self: &Arc<Self>, chat: &str, m: &Value, replied: i64, not_the_users: bool, has_photo: bool) -> bool {
+    async fn send_card_reply(self: &Arc<Self>, chat: &str, reply: CardReplyMessage) -> bool {
+        let me = self.clone();
+        let chat_s = chat.to_owned();
+        let ask = move |card: &str, pending: &str| {
+            me.mint(
+                &chat_s,
+                &format!("anyway:{pending}"),
+                Action::Card(CardPress {
+                    card_id: card.into(),
+                    op: "send_anyway".into(),
+                    pending_id: Some(pending.into()),
+                    ..CardPress::default()
+                }),
+            )
+        };
+        let say = |s: Say| self.reply(chat, s.html, s.markup);
+        self.deps.cards.clone().reply(chat, reply, &ask, &say).await
+    }
+
+    /// A reply to a card (one message, or every photo of an album) fetched under the card reply's own cap.
+    async fn answer_card_messages(
+        self: &Arc<Self>,
+        chat: &str,
+        messages: &[Value],
+        replied: i64,
+        update_id: i64,
+    ) -> CardAnswerOutcome {
         use super::super::card_images::{MAX_REPLY_IMAGE_BASE64_CHARS, REPLY_IMAGE_SIZE_TEXT};
-        let text = m["text"].as_str().or(m["caption"].as_str()).unwrap_or("");
-        let mut images = vec![];
+        let first = &messages[0];
+        let from = forwarded_from(first).or_else(|| via_inline_bot(first));
+        let not_the_users = from.is_some() || first["via_bot"].is_object();
+        let text = messages
+            .iter()
+            .filter_map(|m| m["text"].as_str().or(m["caption"].as_str()))
+            .filter(|t| !t.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let photos: Vec<Vec<Value>> = messages
+            .iter()
+            .filter_map(|m| m["photo"].as_array().filter(|p| !p.is_empty()).cloned())
+            .collect();
+        let date = first["date"].as_i64().unwrap_or(0);
+        if (self.deps.now_ms)() - date * 1000 > BACKLOG_AGE_MS {
+            if !photos.is_empty() && text.trim().is_empty() {
+                self.reply(chat, BACKLOG_PHOTO_ONLY_NOTE.into(), None);
+                return CardAnswerOutcome { handled: true, text, images: vec![], photos_tried: false };
+            }
+            if !photos.is_empty() {
+                self.reply(chat, BACKLOG_PHOTO_DROPPED_NOTE.into(), None);
+            }
+            let backlog_text = match &from {
+                Some(f) => wrap_forwarded(f, &text),
+                None => text.clone(),
+            };
+            let card = CardReplyMessage {
+                text: text.clone(),
+                images: vec![],
+                reply_to_message_id: replied,
+                message_id: first["message_id"].as_i64(),
+                not_the_users,
+                voice: None,
+            };
+            self.ask_about_backlog(chat, date, backlog_text, vec![], update_id, Some(card));
+            return CardAnswerOutcome { handled: true, text, images: vec![], photos_tried: false };
+        }
+        let mut images: Vec<Image> = vec![];
+        let mut card_images: Vec<Value> = vec![];
+        let mut photos_tried = false;
         // A forwarded photo is refused along with its words, so it is not downloaded first.
-        if has_photo && !not_the_users {
+        if !photos.is_empty() && !not_the_users {
             let cap = Cap { max_bytes: (MAX_REPLY_IMAGE_BASE64_CHARS as u64 / 4) * 3, size_text: REPLY_IMAGE_SIZE_TEXT };
-            match fetch_photo(&self.deps.client, m["photo"].as_array().unwrap(), cap).await {
-                Ok(i) => images.push(json!({"data": i.data, "mediaType": i.media_type})),
-                Err(reason) => {
-                    self.reply(chat, format!("⚠️ {}", escape_html(&reason)), None);
-                    // Nothing left to send: the user was told why, and an empty reply is never sent.
-                    if text.trim().is_empty() {
-                        return true;
-                    }
-                }
+            let fetched = fetch_photos(&self.deps.client, &photos, MAX_IMAGES, cap).await;
+            photos_tried = true;
+            for reason in fetched.failures {
+                self.reply(chat, format!("⚠️ {}", escape_html(&reason)), None);
+            }
+            if fetched.dropped > 0 {
+                self.reply(chat, format!("Only the first {MAX_IMAGES} photos were sent."), None);
+            }
+            if text.trim().is_empty() && fetched.images.is_empty() {
+                return CardAnswerOutcome { handled: true, text, images: vec![], photos_tried };
+            }
+            for img in fetched.images {
+                card_images.push(json!({"data": img.data, "mediaType": img.media_type}));
+                images.push(img);
             }
         }
         let reply = CardReplyMessage {
-            text: text.to_owned(),
-            images,
+            text: text.clone(),
+            images: card_images,
             reply_to_message_id: replied,
-            message_id: m["message_id"].as_i64(),
+            message_id: first["message_id"].as_i64(),
             not_the_users,
             voice: None,
         };
+        let handled = self.send_card_reply(chat, reply).await;
+        CardAnswerOutcome { handled, text, images, photos_tried }
+    }
+
+    fn arm_album(self: &Arc<Self>, chat: &str, album_id: u64) {
+        let wait = (self.deps.scale)(Duration::from_millis(CARD_ALBUM_DEBOUNCE_MS));
         let me = self.clone();
-        let chat_s = chat.to_owned();
-        let ask = move |card: &str, pending: &str| me.mint(&chat_s, &format!("anyway:{pending}"), Action::Card(CardPress { card_id: card.into(), op: "send_anyway".into(), draft_sha256: None, option_id: None, pending_id: Some(pending.into()) }));
-        let say = |s: Say| self.reply(chat, s.html, s.markup);
-        self.deps.cards.clone().reply(chat, reply, &ask, &say).await
+        let chat_owned = chat.to_owned();
+        let mut lanes = self.lanes.lock().unwrap();
+        let Some(album) = lanes.get_mut(chat).and_then(|l| l.album.as_mut()).filter(|a| a.id == album_id) else {
+            return;
+        };
+        if let Some(t) = album.timer.take() {
+            t.abort();
+        }
+        album.timer = Some(
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                me.push(&chat_owned, Job::FlushAlbum(album_id));
+            })
+            .abort_handle(),
+        );
+    }
+
+    async fn flush_album(self: &Arc<Self>, chat: &str) {
+        let album = {
+            let mut lanes = self.lanes.lock().unwrap();
+            let Some(lane) = lanes.get_mut(chat) else { return };
+            let mut album = match lane.album.take() {
+                Some(a) => a,
+                None => return,
+            };
+            if let Some(t) = album.timer.take() {
+                t.abort();
+            }
+            album
+        };
+        let mut messages = album.messages;
+        messages.sort_by_key(|m| m["message_id"].as_i64().unwrap_or(0));
+        let first_update = album.update_ids.first().copied().unwrap_or(0);
+        let answered = self.answer_card_messages(chat, &messages, album.reply_to, first_update).await;
+        if !answered.handled {
+            self.deliver(chat, answered.text, answered.images).await;
+        }
+        for id in album.update_ids {
+            (self.deps.delivered)(id);
+        }
     }
 
     async fn run_command(self: &Arc<Self>, chat: &str, update_id: i64, cmd: &commands::Parsed) {
@@ -906,14 +1119,14 @@ impl Inbound {
         }
     }
 
-    fn ask_about_backlog(&self, chat: &str, date: i64, text: String, images: Vec<Image>, update_id: i64) {
+    fn ask_about_backlog(&self, chat: &str, date: i64, text: String, images: Vec<Image>, update_id: i64, card: Option<CardReplyMessage>) {
         let pending_id = format!("{chat}:{update_id}");
         {
             let mut all = self.backlog.lock().unwrap();
             while all.len() >= MAX_PENDING_BACKLOG {
                 all.remove(0);
             }
-            all.push((pending_id.clone(), Pending { chat_id: chat.to_owned(), text: text.clone(), images }));
+            all.push((pending_id.clone(), Pending { chat_id: chat.to_owned(), text: text.clone(), images, card }));
         }
         let group = format!("backlog:{pending_id}");
         let button = |label: &str, run: bool| json!({"text":label,"callback_data":self.deps.codes.mint(chat, &group, Action::Backlog { pending_id: pending_id.clone(), run })});
@@ -969,7 +1182,7 @@ impl Inbound {
                     let (me, group) = (self.clone(), group.clone());
                     move || me.drop_group(&group)
                 };
-                let ask = move |card: &str, pending: &str| me.mint(&chat_s, &format!("anyway:{pending}"), Action::Card(CardPress { card_id: card.into(), op: "send_anyway".into(), draft_sha256: None, option_id: None, pending_id: Some(pending.into()) }));
+                let ask = move |card: &str, pending: &str| me.mint(&chat_s, &format!("anyway:{pending}"), Action::Card(CardPress { card_id: card.into(), op: "send_anyway".into(), pending_id: Some(pending.into()), ..CardPress::default() }));
                 let say = |s: Say| self.reply(chat, s.html, s.markup);
                 cards.press(chat, press, &drop, &ask, &say).await
             };
@@ -1077,6 +1290,11 @@ impl Inbound {
                 let toast = if pending.is_none() { "This button is no longer valid." } else if run { "Sending it now." } else { "Skipped." };
                 let _ = client.answer_callback_query(id, Some(toast)).await;
                 if let (Some(p), true) = (pending, run) {
+                    if let Some(card) = p.card {
+                        if self.send_card_reply(chat, card).await {
+                            return;
+                        }
+                    }
                     self.deliver(chat, p.text, p.images).await;
                 }
             }
@@ -1487,7 +1705,7 @@ pub mod tests {
         }
         let r = rig_full(Arc::new(super::super::voice::NoVoice), Arc::new(CardReplies::new(Box::new(Shared(actions.clone())))));
         // The pressed card's code answers the card; the message keeps its place (the card rewrites it itself).
-        let code = r.inbound.mint("5", "mcard:c1:5", Action::Card(CardPress { card_id: "c1".into(), op: "ok".into(), draft_sha256: Some("ab".into()), option_id: None, pending_id: None }));
+        let code = r.inbound.mint("5", "mcard:c1:5", Action::Card(CardPress { card_id: "c1".into(), op: "ok".into(), draft_sha256: Some("ab".into()), ..CardPress::default() }));
         r.inbound.dispatch(json!({"update_id":1,"callback_query":{"id":"q","data":code,"from":{"id":5},"message":{"message_id":77,"chat":{"id":5,"type":"private"}}}}));
         r.settle().await;
         let toast = r.fake.sent("answerCallbackQuery").pop().unwrap();
@@ -1705,5 +1923,115 @@ pub mod tests {
             *control.answered.lock().unwrap(),
             [("s1".to_owned(), "qd1".to_owned(), json!({"approved": true, "answersById": {"q1": ["Atlas"]}}))]
         );
+    }
+
+    #[tokio::test]
+    async fn album_replying_to_a_card_gathers_photos_in_order_and_caps_at_five() {
+        use super::super::card_replies::{Actions, CardReplies};
+        use crate::assistant::card_actions::{Actor, Fail, Sent};
+
+        struct FakeCardActions {
+            replies: Mutex<Vec<(String, Value)>>,
+        }
+        impl Actions for FakeCardActions {
+            fn find(&self, chat: &str, message_id: i64) -> BoxFut<Option<Value>> {
+                let hit = chat == "5" && message_id == 77;
+                Box::pin(async move { hit.then(|| json!({"id": "c-album", "status": "open"})) })
+            }
+            fn get(&self, id: &str) -> BoxFut<Option<Value>> {
+                let id = id.to_owned();
+                Box::pin(async move { Some(json!({"id": id, "status": "open"})) })
+            }
+            fn ok(&self, _: &str, _: Value, _: Actor) -> BoxFut<Result<Sent, Fail>> {
+                Box::pin(async { Ok(Sent { card: json!({}), to: "manager", project_name: Some("ppm".into()) }) })
+            }
+            fn choose(&self, id: &str, b: Value, a: Actor) -> BoxFut<Result<Sent, Fail>> {
+                self.ok(id, b, a)
+            }
+            fn reply(&self, id: &str, body: Value, _: Actor) -> BoxFut<Result<Sent, Fail>> {
+                self.replies.lock().unwrap().push((id.to_owned(), body));
+                Box::pin(async { Ok(Sent { card: json!({}), to: "manager", project_name: Some("ppm".into()) }) })
+            }
+        }
+        struct SharedActions(Arc<FakeCardActions>);
+        impl Actions for SharedActions {
+            fn find(&self, c: &str, m: i64) -> BoxFut<Option<Value>> { self.0.find(c, m) }
+            fn get(&self, id: &str) -> BoxFut<Option<Value>> { self.0.get(id) }
+            fn ok(&self, id: &str, b: Value, a: Actor) -> BoxFut<Result<Sent, Fail>> { self.0.ok(id, b, a) }
+            fn choose(&self, id: &str, b: Value, a: Actor) -> BoxFut<Result<Sent, Fail>> { self.0.choose(id, b, a) }
+            fn reply(&self, id: &str, b: Value, a: Actor) -> BoxFut<Result<Sent, Fail>> { self.0.reply(id, b, a) }
+        }
+
+        let _g = PORTS_LOCK.lock().await;
+        let fake = Fake::new();
+        for i in 1..=6u8 {
+            fake.add_file(&format!("f{i}"), &format!("photos/p{i}.jpg"), &[i; 4]);
+        }
+        let c = Arc::new(client(&fake));
+        let queue = SendQueue::new(c.clone(), super::super::send_queue::Options { can_send: Arc::new(|_| true), scale: |_| Duration::ZERO });
+        let backend = Arc::new(FakeBackend::default());
+        *backend.allowed_user.lock().unwrap() = Some(5);
+        *backend.chats.lock().unwrap() = vec!["5".into()];
+        let codes = Arc::new(Codes::system_clock());
+        let delivered = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let del_c = delivered.clone();
+        let now = Arc::new(|| 1_700_000_000_000i64);
+        let actions = Arc::new(FakeCardActions { replies: Mutex::default() });
+        let approvals = ApprovalCards::for_backend(queue.clone(), codes.clone(), super::super::state::Store::new(Default::default(), Arc::new(|_| {})), backend.clone(), now.clone());
+        let inbound = Inbound::new(Deps {
+            approvals,
+            desk: None,
+            tasks: None,
+            client: c,
+            token: "1:x".into(),
+            queue: queue.clone(),
+            backend,
+            codes,
+            delivered: Arc::new(move |id| del_c.lock().unwrap().push(id)),
+            now_ms: now,
+            scale: |_| Duration::from_millis(40),
+            voice: Arc::new(super::super::voice::NoVoice),
+            cards: Arc::new(CardReplies::new(Box::new(SharedActions(actions.clone())))),
+        });
+
+        // Send 6 album photos replying to card message 77 (first two out of message_id order).
+        let photo_upd = |uid: i64, mid: i64, fid: &str, cap: Option<&str>, reply_to: Option<i64>| {
+            let mut msg = json!({
+                "message_id": mid,
+                "date": 1_700_000_000,
+                "chat": {"id": 5, "type": "private"},
+                "from": {"id": 5},
+                "media_group_id": "alb-1",
+                "photo": [{"file_id": fid, "width": 100, "height": 100, "file_size": 4}]
+            });
+            if let Some(c) = cap {
+                msg["caption"] = json!(c);
+            }
+            if let Some(r) = reply_to {
+                msg["reply_to_message"] = json!({"message_id": r});
+            }
+            json!({"update_id": uid, "message": msg})
+        };
+        inbound.dispatch(photo_upd(10, 102, "f2", Some("second"), Some(77)));
+        inbound.dispatch(photo_upd(11, 101, "f1", Some("first"), None));
+        inbound.dispatch(photo_upd(12, 103, "f3", None, None));
+        inbound.dispatch(photo_upd(13, 104, "f4", None, None));
+        inbound.dispatch(photo_upd(14, 105, "f5", None, None));
+        inbound.dispatch(photo_upd(15, 106, "f6", None, None));
+        inbound.settle().await;
+        queue.when_idle().await;
+
+        let replies = actions.replies.lock().unwrap().clone();
+        assert_eq!(replies.len(), 1, "album must produce exactly one card reply");
+        assert_eq!(replies[0].0, "c-album");
+        assert_eq!(replies[0].1["text"], "first\n\nsecond");
+        let imgs = replies[0].1["images"].as_array().unwrap();
+        assert_eq!(imgs.len(), 5, "capped at MAX_IMAGES=5");
+        assert_eq!(imgs[0]["data"], "AQEBAQ=="); // vec![1; 4] (message_id 101 sorted first)
+        assert_eq!(imgs[1]["data"], "AgICAg=="); // vec![2; 4]
+        assert!(fake.texts().iter().any(|t| t == "Only the first 5 photos were sent."));
+        let mut del = delivered.lock().unwrap().clone();
+        del.sort();
+        assert_eq!(del, vec![10, 11, 12, 13, 14, 15]);
     }
 }
