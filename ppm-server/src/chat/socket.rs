@@ -165,13 +165,15 @@ impl Chats {
         }
         Ok(())
     }
-    /// Tears down a deleted session's live turn: clears every pending approval synchronously
-    /// (so no late card/WS answer can still claim or dispatch after DELETE returns) and cancels the actor.
-    pub(crate) fn delete_session(&self, project: &str, id: &str) {
+    /// Tears down a deleted session's live turn: removes its live handle, marks it deleted
+    /// out-of-band (invalidating any pending/queued commands even under a saturated mailbox),
+    /// clears pending approval cards synchronously, and waits (bounded) for the actor to finish
+    /// cancelling and drop its receiver.
+    pub(crate) async fn delete_session(&self, project: &str, id: &str) {
         let handle = {
-            let map = self.0.lock().unwrap();
-            if let Some(h) = map.get(&format!("{project}/{id}")) {
-                Some(h.clone())
+            let mut map = self.0.lock().unwrap();
+            let key = if map.contains_key(&format!("{project}/{id}")) {
+                Some(format!("{project}/{id}"))
             } else {
                 let prefix = format!("{project}/");
                 map.iter()
@@ -180,16 +182,21 @@ impl Chats {
                         h.state.lock().unwrap()["sessionId"] == id
                             || h.preview.lock().unwrap().canonical.as_deref() == Some(id)
                     })
-                    .map(|(_, h)| h.clone())
-            }
+                    .map(|(k, _)| k.clone())
+            };
+            key.and_then(|k| map.remove(&k))
         };
-        if let Some(handle) = handle {
-            {
-                let mut state = handle.state.lock().unwrap();
-                handle.cards.lock().unwrap().clear_all(&mut state, &handle.events, "cancelled", true);
-            }
-            let _ = handle.commands.try_send(json!({"type": "cancel", "_cancelBy": "delete"}));
+        let Some(handle) = handle else { return };
+        handle.deleted.send_replace(true);
+        {
+            let mut state = handle.state.lock().unwrap();
+            handle.cards.lock().unwrap().clear_all(&mut state, &handle.events, "cancelled", true);
         }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle.commands.closed(),
+        )
+        .await;
     }
     /// Stops whichever live chat owns `id` (original or canonical) on behalf of `by`; false when idle or unknown.
     pub(crate) fn cancel_session_by(&self, id: &str, by: &str) -> bool {
@@ -268,6 +275,9 @@ impl Chats {
             }
         };
         let Some(handle) = handle else { return Some("stale".into()) };
+        if *handle.deleted.borrow() {
+            return Some("stale".into());
+        }
         let claimed = {
             let state = handle.state.lock().unwrap();
             handle.cards.lock().unwrap().claim_provider(&state, request_id)
@@ -494,14 +504,52 @@ struct WakeRequest {
 struct CommandInbox {
     commands: mpsc::Receiver<Value>,
     wakes: mpsc::Receiver<WakeRequest>,
+    deleted: tokio::sync::watch::Receiver<bool>,
+    deleted_open: bool,
+    delete_cancel_sent: bool,
 }
 impl CommandInbox {
+    fn new(
+        commands: mpsc::Receiver<Value>,
+        wakes: mpsc::Receiver<WakeRequest>,
+        deleted: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self { commands, wakes, deleted, deleted_open: true, delete_cancel_sent: false }
+    }
+    fn is_deleted(&self) -> bool {
+        *self.deleted.borrow()
+    }
     async fn recv(&mut self, idle: bool) -> Option<Value> {
         loop {
+            if self.is_deleted() {
+                // Drain/invalidate every stale command and wake queued before deletion (e.g. an
+                // `approval_response` sitting in a saturated mailbox) so none reaches the provider.
+                while self.commands.try_recv().is_ok() {}
+                while let Ok(wake) = self.wakes.try_recv() {
+                    let _ = wake.accepted.send(false);
+                }
+                if idle {
+                    return None;
+                }
+                if !self.delete_cancel_sent {
+                    self.delete_cancel_sent = true;
+                    return Some(json!({"type": "cancel", "_cancelBy": "delete"}));
+                }
+                return None;
+            }
             tokio::select! {
                 biased;
+                changed = self.deleted.changed(), if self.deleted_open => {
+                    if changed.is_err() {
+                        self.deleted_open = false;
+                    }
+                    continue;
+                }
                 command = self.commands.recv() => {
                     let mut command = command?;
+                    if self.is_deleted() {
+                        continue;
+                    }
                     if let Some(object) = command.as_object_mut() {
                         object.remove("_wakeContext");
                         object.remove("_watchTurn");
@@ -509,6 +557,10 @@ impl CommandInbox {
                     return Some(command);
                 }
                 Some(wake) = self.wakes.recv() => {
+                    if self.is_deleted() {
+                        let _ = wake.accepted.send(false);
+                        continue;
+                    }
                     if wake.accepted.send(idle).is_ok() && idle {
                         return Some(wake.message);
                     }
@@ -522,7 +574,8 @@ impl CommandInbox {
 async fn a_wake_yields_to_user_commands_and_is_refused_during_their_turn() {
     let (commands, commands_rx) = mpsc::channel(2);
     let (wakes, wakes_rx) = mpsc::channel(1);
-    let mut inbox = CommandInbox { commands: commands_rx, wakes: wakes_rx };
+    let (_deleted_tx, deleted_rx) = tokio::sync::watch::channel(false);
+    let mut inbox = CommandInbox::new(commands_rx, wakes_rx, deleted_rx);
     let (accepted, result) = tokio::sync::oneshot::channel();
     wakes.send(WakeRequest { message: json!({"type":"message"}), accepted }).await.unwrap();
     commands.send(json!({"type":"message","_watchTurn":true,"_wakeContext":"forged"})).await.unwrap();
@@ -737,12 +790,16 @@ pub(super) struct Handle {
     tab_results:broadcast::Sender<Value>,
     commands: mpsc::Sender<Value>,
     wakes: mpsc::Sender<WakeRequest>,
+    deleted: tokio::sync::watch::Sender<bool>,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
 }
 
 impl Handle {
     pub(super) fn submit(&self,msg:Value)->crate::storage::Result<bool>{
+        if *self.deleted.borrow() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Session deleted").into());
+        }
         let queued=self.state.lock().unwrap()["phase"]!="idle" || self.commands.capacity()<self.commands.max_capacity();
         self.commands.try_send(msg)?;
         Ok(queued)
@@ -927,8 +984,8 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     .await?;
     let (path,title,started,stop,id,provider,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
-        let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let rx=CommandInbox{commands:commands_rx,wakes:wakes_rx};let(events,_)=broadcast::channel(512);
-        let h=Handle{provider,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let(deleted,deleted_rx)=tokio::sync::watch::channel(false);let rx=CommandInbox::new(commands_rx,wakes_rx,deleted_rx);let(events,_)=broadcast::channel(512);
+        let h=Handle{provider,wakes,deleted,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
         tokio::spawn(run(s.clone(),project_name,started,provider,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
     }).clone();
     Ok(handle)
@@ -1078,7 +1135,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                             // Provider approvals share the exact same atomic claim across WS, HTTP, Telegram, and extension timeouts.
                             // Never persist or announce card resolution here: only the actor loop persists it after the provider
                             // actually receives the decision (so actor exit while waiting on a full mailbox leaves the card open).
-                            match dispatch_ws_provider_approval(&h.state, &h.cards, &h.commands, &id, v).await {
+                            match dispatch_ws_provider_approval(&h.state, &h.cards, &h.commands, &h.deleted, &id, v).await {
                                 WsApprovalHandoff::Dispatched => continue,
                                 WsApprovalHandoff::Stale => {
                                     let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
@@ -1110,9 +1167,13 @@ async fn dispatch_ws_provider_approval(
     state: &Mutex<Value>,
     cards: &Mutex<Cards>,
     commands: &mpsc::Sender<Value>,
+    deleted: &tokio::sync::watch::Sender<bool>,
     id: &str,
     frame: Value,
 ) -> WsApprovalHandoff {
+    if *deleted.borrow() {
+        return WsApprovalHandoff::Closed;
+    }
     let claimed = {
         let s = state.lock().unwrap();
         cards.lock().unwrap().claim_provider(&s, id)
@@ -1120,11 +1181,39 @@ async fn dispatch_ws_provider_approval(
     if !claimed {
         return WsApprovalHandoff::Stale;
     }
-    if commands.send(frame).await.is_err() {
+    let mut del_rx = deleted.subscribe();
+    let sent = tokio::select! {
+        biased;
+        _ = del_rx.wait_for(|&d| d) => false,
+        res = commands.send(frame) => res.is_ok() && !*deleted.borrow(),
+    };
+    if !sent {
         cards.lock().unwrap().unclaim(id);
         return WsApprovalHandoff::Closed;
     }
     WsApprovalHandoff::Dispatched
+}
+
+/// Dispatches an Antigravity ACP permission decision and only returns `Ok(true)` once the JSON-RPC
+/// response line was actually written to `agy`'s stdin. On write error, restores `pending_perms`
+/// and releases the in-memory claim so neither the UI nor the DB card is marked answered.
+async fn dispatch_acp_permission_response(
+    rpc: &crate::antigravity::acp::AcpRpc,
+    cards: &Mutex<Cards>,
+    pending_perms: &mut HashMap<String, (Value, Vec<Value>)>,
+    req_id: &str,
+    approved: bool,
+) -> Result<bool, String> {
+    let Some((rpc_id, options)) = pending_perms.remove(req_id) else {
+        return Ok(false);
+    };
+    let outcome = crate::antigravity::acp::permission_outcome(&options, approved);
+    if let Err(err) = rpc.respond(rpc_id.clone(), outcome).await {
+        pending_perms.insert(req_id.to_owned(), (rpc_id, options));
+        cards.lock().unwrap().unclaim(req_id);
+        return Err(err);
+    }
+    Ok(true)
 }
 
 fn provider_card(server: &Server, session: &str, event: &Value) {
@@ -1755,7 +1844,12 @@ impl Turn {
                         self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
-                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){
+                    Some("approval_response")=>{
+                        if rx.is_deleted() {
+                            pending.clear();
+                            continue;
+                        }
+                        if let Some(id)=v["requestId"].as_str(){
                         let by = v["_answerBy"].as_str().map(str::to_owned)
                             .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
                             .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
@@ -2121,9 +2215,25 @@ async fn run(
         }))),
     };
     loop {
+        if rx.is_deleted() {
+            turn.queue.clear();
+            turn.held_cards.clear();
+            if let Some(live) = turn.acp.take() {
+                live.client.close().await;
+            }
+            break;
+        }
         let queued=if turn.queue_paused {None} else {turn.take_queued()};
         let mut accepted=queued.is_some();
         let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
+        if rx.is_deleted() {
+            turn.queue.clear();
+            turn.held_cards.clear();
+            if let Some(live) = turn.acp.take() {
+                live.client.close().await;
+            }
+            break;
+        }
         if msg["_providerContinue"] == true { accepted = true; }
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
         if msg["type"]=="approval_response" {
@@ -2309,7 +2419,8 @@ impl Turn {
                         }
                         Some(AcpIncoming::Request { id, method, .. }) => {
                             if method == "session/request_permission" {
-                                live.client
+                                let _ = live
+                                    .client
                                     .rpc
                                     .respond(id, json!({"outcome": {"outcome": "cancelled"}}))
                                     .await;
@@ -2566,7 +2677,9 @@ impl Turn {
                             let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
                             steer_calls.insert(call,(next,false));
                         }}
-                    Some("approval_response")=>if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
+                    Some("approval_response")=>if rx.is_deleted(){
+                        pending.clear();
+                    }else if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
                         let approved=cmd["approved"]==true;
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
                         rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
@@ -3294,10 +3407,9 @@ impl Turn {
                                 .cloned()
                                 .unwrap_or_default();
                             if live.permission_mode.as_deref() == Some("bypassPermissions") {
-                                live.client
-                                    .rpc
-                                    .respond(req_id, permission_outcome(&options, true))
-                                    .await;
+                                if live.client.rpc.respond(req_id, permission_outcome(&options, true)).await.is_err() {
+                                    keep_alive = false;
+                                }
                                 continue;
                             }
                             let (tool, input) = acp_tool_card(&params["toolCall"]);
@@ -3435,17 +3547,31 @@ impl Turn {
                     };
                     match v["type"].as_str() {
                         Some("approval_response") => {
+                            if rx.is_deleted() {
+                                pending_perms.clear();
+                                continue;
+                            }
                             if let Some(req_id) = v["requestId"].as_str() {
-                                if let Some((rpc_id, options)) = pending_perms.remove(req_id) {
-                                    let approved = v["approved"] == true;
-                                    live.client
-                                        .rpc
-                                        .respond(rpc_id, permission_outcome(&options, approved))
-                                        .await;
-                                    let by = v["_answerBy"].as_str().map(str::to_owned)
-                                        .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
-                                        .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
-                                    self.resolve_and_finish_provider_card(req_id, Some(ResolvedCard::answered(approved, by, None))).await;
+                                let approved = v["approved"] == true;
+                                match dispatch_acp_permission_response(
+                                    &live.client.rpc,
+                                    &self.cards,
+                                    &mut pending_perms,
+                                    req_id,
+                                    approved,
+                                )
+                                .await
+                                {
+                                    Ok(true) => {
+                                        let by = v["_answerBy"].as_str().map(str::to_owned)
+                                            .or_else(|| (v["_fromUserSocket"] == true).then(|| "ws".into()))
+                                            .or_else(|| msg["_extension"].is_string().then(|| "extension".into()));
+                                        self.resolve_and_finish_provider_card(req_id, Some(ResolvedCard::answered(approved, by, None))).await;
+                                    }
+                                    Ok(false) => {}
+                                    Err(_) => {
+                                        keep_alive = false;
+                                    }
                                 }
                             }
                         }
@@ -3455,7 +3581,8 @@ impl Turn {
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
                             for (_, (rpc_id, _)) in pending_perms.drain() {
-                                live.client
+                                let _ = live
+                                    .client
                                     .rpc
                                     .respond(rpc_id, json!({"outcome": {"outcome": "cancelled"}}))
                                     .await;
@@ -3873,7 +4000,7 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     let (wakes, _wakes_rx) = mpsc::channel(1);
     let preview:Arc<Mutex<Preview>>=Default::default();
     preview.lock().unwrap().canonical=Some("thread".into());
-    let handle=Handle{provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+    let handle=Handle{provider:Provider::Codex,wakes,deleted:tokio::sync::watch::channel(false).0,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
         state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
     let chats=Chats::default();
     chats.0.lock().unwrap().insert("app/start".into(),handle);
@@ -3911,6 +4038,7 @@ fn answer_provider_approval_matches_canonical_id_and_answers_once() {
     let handle = Handle {
         provider: Provider::Codex,
         wakes,
+        deleted: tokio::sync::watch::channel(false).0,
         cards,
         tab_results: broadcast::channel(1).0,
         preview,
@@ -3962,6 +4090,7 @@ fn concurrent_ws_and_http_claims_yield_single_winner_and_matching_command() {
         let handle = Handle {
             provider: Provider::Codex,
             wakes,
+            deleted: tokio::sync::watch::channel(false).0,
             cards: cards.clone(),
             tab_results: broadcast::channel(1).0,
             preview,
@@ -4034,14 +4163,17 @@ async fn ws_handoff_aborted_during_actor_shutdown_leaves_card_open_and_unclaimed
         json!({"type":"approval_request","requestId":"req-shutdown","tool":"Bash","input":{"command":"printf shutdown"}}),
     );
 
+    let (deleted_tx, _deleted_rx) = tokio::sync::watch::channel(false);
     let st_task = state.clone();
     let cards_task = cards.clone();
     let tx_task = commands_tx.clone();
+    let del_task = deleted_tx.clone();
     let handoff = tokio::spawn(async move {
         dispatch_ws_provider_approval(
             &st_task,
             &cards_task,
             &tx_task,
+            &del_task,
             "req-shutdown",
             json!({"type":"approval_response","requestId":"req-shutdown","approved":true,"_fromUserSocket":true}),
         )
@@ -4062,6 +4194,7 @@ async fn ws_handoff_aborted_during_actor_shutdown_leaves_card_open_and_unclaimed
             &state,
             &cards,
             &commands_tx,
+            &deleted_tx,
             "req-shutdown",
             json!({"type":"approval_response","requestId":"req-shutdown","approved":false}),
         )
@@ -4079,6 +4212,185 @@ async fn ws_handoff_aborted_during_actor_shutdown_leaves_card_open_and_unclaimed
     let persisted = crate::assistant::card_store::read(&db, "card-shutdown").unwrap().unwrap();
     assert_eq!(persisted["status"], "open");
     assert!(persisted["answer"].is_null());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
+    use std::process::Stdio;
+    let db = crate::assistant::card_store::memory_db();
+    db.execute(
+        "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+         VALUES('card-acp-fail', 'approval', '/proj', 'sess-acp', 'Run command', 'Body', 'open', ?1, 100, 100)",
+        [json!({"requestId":"req-acp"}).to_string()],
+    )
+    .unwrap();
+
+    let events = broadcast::channel(8).0;
+    let mut events_rx = events.subscribe();
+    let cards = Arc::new(Mutex::new(Cards::default()));
+    let state = Arc::new(Mutex::new(json!({"sessionId":"sess-acp","phase":"waiting_approval","pendingApproval":null})));
+    cards.lock().unwrap().offer(
+        &mut state.lock().unwrap(),
+        &events,
+        json!({"type":"approval_request","requestId":"req-acp","tool":"Bash","input":{"command":"printf acp"}}),
+    );
+    // Drain the initial approval_request broadcast.
+    let _ = events_rx.try_recv();
+
+    let options = vec![
+        json!({"optionId":"allow-once","kind":"allow_once"}),
+        json!({"optionId":"reject-once","kind":"reject_once"}),
+    ];
+
+    // Case 1: closed/absent stdin returns Err, restores pending_perms, unclaims card, and leaves DB card open.
+    let mut pending_perms: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
+    pending_perms.insert("req-acp".into(), (json!(7), options.clone()));
+    assert!(cards.lock().unwrap().claim_provider(&state.lock().unwrap(), "req-acp"));
+    let closed_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(None, false);
+    let err = dispatch_acp_permission_response(&closed_rpc, &cards, &mut pending_perms, "req-acp", true)
+        .await
+        .expect_err("closed ACP stdin must return Err");
+    assert!(err.contains("not running"), "unexpected err: {err}");
+    assert!(pending_perms.contains_key("req-acp"), "failed write must restore pending_perms");
+    assert!(events_rx.try_recv().is_err(), "failed write must not broadcast approval_resolved");
+    assert_eq!(state.lock().unwrap()["pendingApproval"]["requestId"], "req-acp");
+    let persisted = crate::assistant::card_store::read(&db, "card-acp-fail").unwrap().unwrap();
+    assert_eq!(persisted["status"], "open");
+    assert!(persisted["answer"].is_null());
+
+    // Case 2: real broken-pipe ChildStdin (child exits immediately before write) also fails cleanly and unclaims.
+    let mut exited_child = tokio::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let broken_stdin = exited_child.stdin.take().unwrap();
+    let _ = exited_child.wait().await;
+    assert!(cards.lock().unwrap().claim_provider(&state.lock().unwrap(), "req-acp"));
+    let broken_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(Some(broken_stdin), false);
+    let pipe_err = dispatch_acp_permission_response(&broken_rpc, &cards, &mut pending_perms, "req-acp", true)
+        .await
+        .expect_err("broken pipe ACP write must return Err");
+    assert!(pipe_err.contains("write failed"), "unexpected broken pipe err: {pipe_err}");
+    assert!(pending_perms.contains_key("req-acp"));
+    // Claim was released so a valid retry can still claim the card.
+    assert!(cards.lock().unwrap().claim_provider(&state.lock().unwrap(), "req-acp"));
+    assert!(events_rx.try_recv().is_err());
+    let persisted2 = crate::assistant::card_store::read(&db, "card-acp-fail").unwrap().unwrap();
+    assert_eq!(persisted2["status"], "open");
+    assert!(persisted2["answer"].is_null());
+
+    // Case 3: live stdin pipe succeeds and delivers the exact JSON-RPC permission response to the provider.
+    let mut live_child = tokio::process::Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let live_stdin = live_child.stdin.take().unwrap();
+    let live_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(Some(live_stdin), false);
+    let dispatched = dispatch_acp_permission_response(&live_rpc, &cards, &mut pending_perms, "req-acp", true)
+        .await
+        .expect("live ACP pipe write must succeed");
+    assert!(dispatched);
+    assert!(!pending_perms.contains_key("req-acp"));
+    live_rpc.close_stdin().await;
+    let output = live_child.wait_with_output().await.unwrap();
+    let written: Value = serde_json::from_slice(&output.stdout).expect("provider must receive valid JSON-RPC line");
+    assert_eq!(written["id"], json!(7));
+    assert_eq!(written["result"]["outcome"]["optionId"], "allow-once");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn delete_session_under_saturated_mailbox_invalidates_queued_allow_and_cancels_actor() {
+    let (commands, commands_rx) = mpsc::channel(1);
+    let (wakes, wakes_rx) = mpsc::channel(1);
+    let (deleted, deleted_rx) = tokio::sync::watch::channel(false);
+    let events = broadcast::channel(8).0;
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let state = Arc::new(Mutex::new(json!({"sessionId":"sess-sat","phase":"waiting_approval","pendingApproval":null})));
+    cards.lock().unwrap().offer(
+        &mut state.lock().unwrap(),
+        &events,
+        json!({"type":"approval_request","requestId":"req-sat","tool":"Bash","input":{"command":"printf danger"}}),
+    );
+
+    let handle = Handle {
+        provider: Provider::Codex,
+        wakes,
+        deleted,
+        cards: cards.clone(),
+        tab_results: broadcast::channel(1).0,
+        preview: Default::default(),
+        commands: commands.clone(),
+        events,
+        state: state.clone(),
+    };
+    let chats = Arc::new(Chats::default());
+    chats.0.lock().unwrap().insert("proj/sess-sat".into(), handle);
+
+    // Saturate the 1-slot mailbox with an `allow` decision BEFORE deletion happens.
+    assert_eq!(
+        chats.answer_approval("sess-sat", "req-sat", &json!({"approved": true}), "assistant_card"),
+        Some("answered".into())
+    );
+    assert!(
+        matches!(commands.try_send(json!({"type":"cancel"})), Err(mpsc::error::TrySendError::Full(_))),
+        "mailbox must be completely saturated before delete_session"
+    );
+
+    // Spawn a live actor that is busy until released, then reads from CommandInbox like the real provider loops.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let actor_gate = gate.clone();
+    let actor_task = tokio::spawn(async move {
+        let mut rx = CommandInbox::new(commands_rx, wakes_rx, deleted_rx);
+        actor_gate.notified().await;
+        let mut received = Vec::new();
+        // Active turn loop (`idle = false`)
+        while let Some(cmd) = rx.recv(false).await {
+            let kind = cmd["type"].as_str().unwrap_or("").to_owned();
+            received.push(cmd);
+            if kind == "cancel" {
+                break;
+            }
+        }
+        // Idle loop (`idle = true`) must immediately observe deletion and exit without dispatching anything.
+        assert!(rx.recv(true).await.is_none());
+        received
+    });
+
+    // Start deletion while the mailbox is 100% saturated and the actor has not drained it yet.
+    let chats_del = chats.clone();
+    let delete_task = tokio::spawn(async move {
+        chats_del.delete_session("proj", "sess-sat").await;
+    });
+    tokio::task::yield_now().await;
+    // Release the actor to poll its inbox after deletion was triggered.
+    gate.notify_one();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), delete_task)
+        .await
+        .expect("delete_session must coordinate shutdown without stalling")
+        .unwrap();
+    let received = actor_task.await.unwrap();
+
+    // The pre-queued `allow` decision must NEVER reach the actor/provider; only delete-cancel does.
+    assert!(
+        !received.iter().any(|c| c["type"] == "approval_response"),
+        "queued allow leaked to actor after deletion: {received:?}"
+    );
+    assert_eq!(received, vec![json!({"type": "cancel", "_cancelBy": "delete"})]);
+    assert!(commands.is_closed(), "actor must exit and drop its command receiver");
+    assert!(chats.find_pending_card("sess-sat", "req-sat").is_none());
+    assert_eq!(
+        chats.answer_approval("sess-sat", "req-sat", &json!({"approved": true}), "assistant_card"),
+        Some("stale".into())
+    );
+    assert!(state.lock().unwrap()["pendingApproval"].is_null());
 }
 
 #[cfg(test)]
@@ -4101,6 +4413,7 @@ fn chats_cancel_origin_turn_origin_and_answer_approval_work_across_migrated_ids(
     let handle = Handle {
         provider: Provider::Codex,
         wakes,
+        deleted: tokio::sync::watch::channel(false).0,
         cards,
         tab_results: broadcast::channel(1).0,
         preview,

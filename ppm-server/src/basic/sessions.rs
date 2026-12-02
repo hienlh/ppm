@@ -429,7 +429,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
     })
     .await?;
     for sid in &deleted_ids {
-        events.chats.delete_session(&project, sid);
+        events.chats.delete_session(&project, sid).await;
         events
             .vault
             .broker
@@ -498,7 +498,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
     })
     .await?;
     for sid in &deleted_ids {
-        events.chats.delete_session(&project, sid);
+        events.chats.delete_session(&project, sid).await;
         events
             .vault
             .broker

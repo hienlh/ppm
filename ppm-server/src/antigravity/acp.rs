@@ -164,10 +164,19 @@ impl AcpRpc {
             .await;
     }
 
-    pub async fn respond(&self, id: Value, result: Value) {
-        let _ = self
-            .write_line(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
-            .await;
+    pub async fn respond(&self, id: Value, result: Value) -> Result<(), String> {
+        self.write_line(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_stdin_for_test(stdin: Option<ChildStdin>, closed: bool) -> Self {
+        Self {
+            stdin: Arc::new(AsyncMutex::new(stdin)),
+            pending: Default::default(),
+            next_id: Arc::new(AtomicI64::new(1)),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(closed)),
+        }
     }
 
     pub async fn respond_error(&self, id: Value, code: i64, message: &str) {
