@@ -1,7 +1,8 @@
 {
   "name": "ppm-console-ui",
-  "version": "1.0.0",
+  "version": "0.27.0-beta.1",
   "minProtocol": 1,
+  "protocol": 1,
   "files": [
     {
       "path": "index.html",
