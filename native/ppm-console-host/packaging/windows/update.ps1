@@ -16,29 +16,36 @@
   5. If any step after the swap fails: stops it, keeps the failed build as .failed, puts .prev back
      and starts it again (exit code 1). Restart-after-failure is restored in every case.
   A service that was stopped before the update is stopped again afterwards. Passkeys and logs in
-  C:\ProgramData\PPM Console Host are not touched; config.json only by -Codec.
+  C:\ProgramData\PPM Console Host are not touched; config.json only by -Codec and -Relay.
 
   -Codec h264|jpeg switches the codec, with a new build or (no -Sha256) on the installed one: jpeg
   never opens an H.264 encoder, the way to a picture if the encoder misbehaves.
+  -Relay on|off turns the path through PPM on or off on the installed build (not with -Sha256),
+  without reinstalling: passkeys stay; with it off, the relay refuses every viewer and PPM cannot
+  open a session. The service restarts, so an open session ends.
   -CheckOnly runs every read-only check (no administrator needed) and changes nothing.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Source .\dist -Sha256 <hash from the card>
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Codec jpeg
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\update.ps1 -Relay off
 #>
 [CmdletBinding()]
 param(
   [string]$Source,
   [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
   [ValidateSet('h264', 'jpeg')][string]$Codec,
+  [ValidateSet('on', 'off')][string]$Relay,
   [ValidateRange(10, 600)][int]$WaitSeconds = 120,
   [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'console-host-common.ps1')
 if (-not $Source) { $Source = Split-Path -Parent $MyInvocation.MyCommand.Path }
-if (-not $Sha256 -and -not $Codec) { throw 'Give -Source and -Sha256 for a new build, -Codec h264|jpeg to switch the codec, or both.' }
+if (-not $Sha256 -and -not $Codec -and -not $Relay) { throw 'Give -Source and -Sha256 for a new build, -Codec h264|jpeg to switch the codec, -Relay on|off for the path through PPM.' }
+if ($Sha256 -and $Relay) { throw '-Relay changes the installed build only: run it on its own, before or after the update. Nothing was changed.' }
 
 Assert-64Bit
 if (-not $CheckOnly) { Assert-Elevated }
@@ -52,28 +59,38 @@ if (-not $CheckOnly) {
 }
 
 function Read-Config { Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
-function Write-ConfigCodec([string]$Value) {
-  $c = Read-Config
-  $c | Add-Member -NotePropertyName codec -NotePropertyValue $Value -Force
-  $c | ConvertTo-Json | Set-Content -LiteralPath $configFile -Encoding UTF8
-}
+function Write-ConfigCodec([string]$Value) { Set-ConfigValue $configFile 'codec' $Value }
 $prevCodec = $(try { $c0 = Read-Config; if ($c0.codec) { [string]$c0.codec } else { 'h264' } } catch { 'h264' })
+# The relay is on unless config.json says false (as the service reads it).
+$prevRelay = $(try { $c0 = Read-Config; if ($c0.relay -eq $false) { 'off' } else { 'on' } } catch { 'on' })
 
-# Codec only, on the installed build: write it, restart if running, check it comes back.
+# Settings only, on the installed build (codec, relay): write them, restart if running, check it
+# comes back.
 if (-not $Sha256) {
   $running = ((Get-Service -Name $ServiceName).Status -eq 'Running')
+  $changeCodec = $Codec -and $Codec -ne $prevCodec
+  $changeRelay = $Relay -and $Relay -ne $prevRelay
   if ($CheckOnly) {
     Write-Host 'Check only: nothing was changed.'
-    Write-Host ("  codec now: {0}; would set {1}; service running: {2} (would restart)" -f $prevCodec, $Codec, $running)
+    if ($Codec) { Write-Host ("  codec now: {0}; would set {1}" -f $prevCodec, $Codec) }
+    if ($Relay) { Write-Host ("  relay through PPM now: {0}; would set {1}" -f $prevRelay, $Relay) }
+    Write-Host ("  service running: {0} (would restart)" -f $running)
     exit 0
   }
-  if ($prevCodec -eq $Codec) { Write-Host "The codec is already $Codec. Nothing was changed."; exit 0 }
-  Write-ConfigCodec $Codec
+  if (-not $changeCodec -and -not $changeRelay) { Write-Host 'Already set that way. Nothing was changed.'; exit 0 }
+  if ($changeCodec) { Write-ConfigCodec $Codec }
+  if ($changeRelay) { Set-ConfigValue $configFile 'relay' ($Relay -eq 'on') }
   if (Test-Path -LiteralPath $Record) {
-    try { $r = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json; $r | Add-Member -NotePropertyName codec -NotePropertyValue $Codec -Force; $r | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Record -Encoding UTF8 } catch { Write-Host "Could not update install-record.json: $($_.Exception.Message)" }
+    try {
+      $r = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json
+      if ($changeCodec) { $r | Add-Member -NotePropertyName codec -NotePropertyValue $Codec -Force }
+      if ($changeRelay) { $r | Add-Member -NotePropertyName relay -NotePropertyValue ($Relay -eq 'on') -Force }
+      $r | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Record -Encoding UTF8
+    } catch { Write-Host "Could not update install-record.json: $($_.Exception.Message)" }
   }
-  Write-Host ("Codec: {0} -> {1}." -f $prevCodec, $Codec)
-  if (-not $running) { Write-Host 'The service is stopped; the new codec applies at its next start.'; exit 0 }
+  if ($changeCodec) { Write-Host ("Codec: {0} -> {1}." -f $prevCodec, $Codec) }
+  if ($changeRelay) { Write-Host ("Relay through PPM: {0} -> {1}." -f $prevRelay, $Relay) }
+  if (-not $running) { Write-Host 'The service is stopped; the change applies at its next start.'; exit 0 }
   [void](Stop-ConsoleHost)
   try { Start-Service -Name $ServiceName } catch { Write-Host "Start failed: $($_.Exception.Message)" }
   $requirePortNow = [bool](Get-TailscaleIPv4)

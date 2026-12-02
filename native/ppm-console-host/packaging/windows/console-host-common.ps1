@@ -87,6 +87,15 @@ function Remove-TreeNoFollow([string]$Path) {
   }
 }
 
+# Sets one field of config.json, keeping every other field as it is (update.ps1's -Codec and
+# -Relay). The service reads the file at its start; it ignores the byte-order mark PowerShell 5.1
+# writes.
+function Set-ConfigValue([string]$File, [string]$Name, $Value) {
+  $c = Get-Content -LiteralPath $File -Raw | ConvertFrom-Json
+  $c | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+  $c | ConvertTo-Json | Set-Content -LiteralPath $File -Encoding UTF8
+}
+
 # Users may open the program folder itself (not list what else is in it) and run the exe, so
 # `ppm-console-host.exe off` and `status` work from a normal shell.
 function Grant-UsersRunExe {
