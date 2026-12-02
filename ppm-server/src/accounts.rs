@@ -172,6 +172,20 @@ pub fn routes() -> Router<Server> {
         .route("/{id}/usage-history", get(claude_usage::history))
         .fallback(crate::static_files::unmatched_req)
         .method_not_allowed_fallback(crate::static_files::unmatched_req);
+    // `PATCH /:id` also answers the one-segment paths that have a route of their own: the reference's
+    // router takes `/active` as an id, so `PATCH /api/accounts/active` reaches the same handler.
+    let claude = [
+        "active", "settings", "pick", "test-raw-token", "export", "import", "test-export", "usage",
+    ]
+    .into_iter()
+    .fold(claude, |router, name| {
+        router.route(
+            &format!("/{name}"),
+            axum::routing::patch(move |s: State<Server>, body: axum::Json<Value>| {
+                claude_accounts::patch(s, axum::extract::Path(name.to_owned()), body)
+            }),
+        )
+    });
     let codex = Router::new()
         .route("/", get(codex_list))
         .route("/export", post(backup::export))
@@ -203,6 +217,18 @@ pub fn routes() -> Router<Server> {
         .route("/{id}/reset-credit", post(codex_accounts::reset))
         .fallback(crate::static_files::unmatched_req)
         .method_not_allowed_fallback(crate::static_files::unmatched_req);
+    let codex = [
+        "export", "import", "strategy", "usage", "pick", "api-key", "browser-login", "device-login",
+    ]
+    .into_iter()
+    .fold(codex, |router, name| {
+        router.route(
+            &format!("/{name}"),
+            axum::routing::patch(move |s: State<Server>, raw: axum::body::Bytes| {
+                codex_accounts::patch(s, axum::extract::Path(name.to_owned()), raw)
+            }),
+        )
+    });
     Router::new()
         .nest("/api/accounts", claude)
         .nest("/api/codex-accounts", codex)

@@ -72,6 +72,12 @@ async fn contributions(s:&Server)->Result<Value,api::Failure>{
 }
 pub async fn http_contributions(State(s):State<Server>)->api::Reply{Ok(api::ok(contributions(&s).await?))}
 
+/// The host if one is running, never starting one: what the catalog's reads and removals need
+/// (the reference answers them from its database and its set of activated ids).
+pub(crate) async fn running(s: &Server) -> Option<host::Host> {
+    s.extensions.lock().await.as_ref().filter(|h| !h.stopped()).cloned()
+}
+
 pub(crate) async fn ready(s: &Server) -> io::Result<host::Host> {
     let mut slot = s.extensions.lock().await;
     if let Some(host) = slot.as_ref().filter(|h| !h.stopped()) {
@@ -88,10 +94,10 @@ pub(crate) async fn ready(s: &Server) -> io::Result<host::Host> {
 
 pub async fn upgrade(
     State(s): State<Server>,
-    Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !s.token.is(q.get("token").map(String::as_str)) {
+    if !api::ws_authorized(&s, raw.as_deref()).await {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     ws.on_upgrade(move |socket| serve(s, socket))

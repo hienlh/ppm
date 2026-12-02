@@ -208,17 +208,71 @@ async fn rename(State(s): State<Server>, Path(name): Path<String>, Json(v): Json
     })
     .await
 }
+/// What the reference's runtime says when `request.json()` gets something that is not JSON, which
+/// its handler lets through to its catch: a DELETE with no body is an error of the handler, a 500,
+/// never a 415. An empty body, a bare word and a truncated document are worded as JavaScriptCore
+/// words them (checked against the pinned reference); other malformed input gets the nearest
+/// match, `Unrecognized token`, or `Expected '}'` for an object whose key is not a string.
+fn reference_json(body: &[u8]) -> Result<Value, Failure> {
+    let refuse = |message: String| Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("JSON Parse error: {message}"));
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return Err(refuse("Unexpected EOF".into()));
+    };
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Null) => Err(Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "null is not an object (evaluating 'body.path')".into(),
+        )),
+        Ok(v) => Ok(v),
+        Err(e) if e.is_eof() => Err(refuse("Unexpected EOF".into())),
+        Err(_) if first.is_ascii_alphabetic() || first == '_' || first == '$' => {
+            let word: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            Err(refuse(format!("Unexpected identifier \"{word}\"")))
+        }
+        Err(e) if e.to_string().starts_with("key must be a string") => Err(refuse("Expected '}'".into())),
+        Err(e) => {
+            let at = e.column().saturating_sub(1);
+            let bad = text.lines().nth(e.line().saturating_sub(1)).and_then(|l| l.chars().nth(at)).unwrap_or(first);
+            Err(refuse(format!("Unrecognized token '{bad}'")))
+        }
+    }
+}
 async fn remove(
     State(s): State<Server>,
     Path(project): Path<String>,
-    Json(v): Json<Value>,
-) -> Reply {
-    let path = field(&v, "path", "Missing required field: path")?.to_owned();
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::{extract::FromRequest, response::IntoResponse};
+    // The project is resolved before the body is read, as the reference's middleware does: an unknown
+    // project is a 404 whatever the body is, an oversized one included.
+    let name = project.clone();
+    if let Err(refused) = api::db(s.clone(), move |db| api::project_path(db, &name).map(drop)).await {
+        return refused.into_response();
+    }
+    let body = match axum::body::Bytes::from_request(req, &()).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let parsed = reference_json(&body);
+    let path = parsed
+        .as_ref()
+        .ok()
+        .and_then(|v| v["path"].as_str())
+        .unwrap_or_default()
+        .to_owned();
     mutate(s, project, path.clone(), move |root, _| {
-        root.remove(&path)?;
+        let v = parsed?;
+        let path = field(&v, "path", "Missing required field: path")?;
+        root.remove(path)?;
         Ok(api::ok(json!({"deleted":path})))
     })
     .await
+    .into_response()
 }
 async fn move_file(
     State(s): State<Server>,

@@ -174,7 +174,11 @@ async fn transfer(s: Server, v: Value, moving: bool) -> Response {
     .await
     .unwrap_or_else(failure)
 }
-async fn remove(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+async fn remove(State(s): State<Server>, body: axum::body::Bytes) -> Response {
+    // A DELETE without a body is a client mistake, not a server error: the reference reads the
+    // body with `.catch(() => ({}))`, so no body, no content type and malformed JSON all answer
+    // "path is required".
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let Some(input) = v["path"].as_str().filter(|s| !s.is_empty()) else {
         return bad("path is required").into_response();
     };
