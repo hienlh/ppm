@@ -77,7 +77,9 @@ pub(super) async fn preview(State(s): State<Server>, Path(id): Path<String>, bod
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::{
         fs,
         io::Write,
@@ -87,65 +89,76 @@ mod tests {
 
     // Measure a fresh test process so other tests' high-water marks cannot mask a regression.
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "peak RSS check requires Linux /proc/self/status"
+    )]
     fn concurrent_previews_bound_peak_memory() {
-        const MARKER: &str = "PPM_TEST_PREVIEW_RSS_CHILD";
-        if std::env::var_os(MARKER).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "database::impexp::tests::concurrent_previews_bound_peak_memory",
-                ])
-                .env(MARKER, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
+        #[cfg(not(target_os = "linux"))]
+        {
+            panic!("peak RSS check requires Linux /proc/self/status");
         }
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"[").unwrap();
-        for i in 0..1000 {
-            file.write_all(if i == 100 {
-                br#"{"n":1,"late":true},"#
-            } else {
-                br#"{"n":1},"#
-            })
-            .unwrap();
-        }
-        let block = [b' '; 64 * 1024];
-        for _ in 0..(120 * 16) {
-            file.write_all(&block).unwrap();
-        }
-        file.write_all(br#"{"tail":true}]"#).unwrap();
-        let peak = || {
-            fs::read_to_string("/proc/self/status")
-                .unwrap()
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("VmHWM:")
-                        .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
-                })
-                .unwrap()
-        };
-        let baseline = peak();
-        let start = Arc::new(Barrier::new(4));
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let file = &file;
-                let start = start.clone();
-                scope.spawn(move || {
-                    let raw = json!({"format":"json"});
-                    let options = Preview::parse(&raw).unwrap();
-                    let mut reader = text::Text::new(text::Positioned { file, offset: 0 }).unwrap();
-                    start.wait();
-                    let rows = json::preview(&mut reader, &options).unwrap();
-                    assert_eq!(rows.rows.len(), 100);
-                    assert_eq!(rows.columns, ["n", "late"]);
-                });
+        #[cfg(target_os = "linux")]
+        {
+            const MARKER: &str = "PPM_TEST_PREVIEW_RSS_CHILD";
+            if std::env::var_os(MARKER).is_none() {
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "database::impexp::tests::concurrent_previews_bound_peak_memory",
+                    ])
+                    .env(MARKER, "1")
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                return;
             }
-        });
-        assert!(
-            peak().saturating_sub(baseline) < 32 * 1024,
-            "four readers added more than 32 MiB to peak RSS"
-        );
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"[").unwrap();
+            for i in 0..1000 {
+                file.write_all(if i == 100 {
+                    br#"{"n":1,"late":true},"#
+                } else {
+                    br#"{"n":1},"#
+                })
+                .unwrap();
+            }
+            let block = [b' '; 64 * 1024];
+            for _ in 0..(120 * 16) {
+                file.write_all(&block).unwrap();
+            }
+            file.write_all(br#"{"tail":true}]"#).unwrap();
+            let peak = || {
+                fs::read_to_string("/proc/self/status")
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("VmHWM:")
+                            .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+                    })
+                    .unwrap()
+            };
+            let baseline = peak();
+            let start = Arc::new(Barrier::new(4));
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    let file = &file;
+                    let start = start.clone();
+                    scope.spawn(move || {
+                        let raw = json!({"format":"json"});
+                        let options = Preview::parse(&raw).unwrap();
+                        let mut reader = text::Text::new(text::Positioned { file, offset: 0 }).unwrap();
+                        start.wait();
+                        let rows = json::preview(&mut reader, &options).unwrap();
+                        assert_eq!(rows.rows.len(), 100);
+                        assert_eq!(rows.columns, ["n", "late"]);
+                    });
+                }
+            });
+            assert!(
+                peak().saturating_sub(baseline) < 32 * 1024,
+                "four readers added more than 32 MiB to peak RSS"
+            );
+        }
     }
 }

@@ -1746,6 +1746,26 @@ pub(crate) fn open_append_create_private_0600(path: &Path) -> io::Result<File> {
 /// - **Windows:** handle-relative `NtCreateFile(RootDirectory = dir_handle, FILE_CREATE, private_sd)`
 ///   + `sync_all` + `NtSetInformationFile(FileRenameInformation, ReplaceIfExists=0, RootDirectory)`,
 ///   deleting the temp via its open handle on race or failure.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn map_posix_publish_noreplace_errno(e: rustix::io::Errno) -> io::Result<()> {
+    use rustix::io::Errno;
+    match e {
+        Errno::EXIST => Ok(()),
+        Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This filesystem cannot publish the database key atomically (rename without replacing)",
+        )),
+        // On Darwin ENOTSUP (45) is distinct from EOPNOTSUPP (102) and is what
+        // renameatx_np(2) returns when the filesystem lacks RENAME_EXCL support.
+        #[cfg(target_os = "macos")]
+        Errno::NOTSUP => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This filesystem cannot publish the database key atomically (rename without replacing)",
+        )),
+        other => Err(other.into()),
+    }
+}
+
 pub(crate) fn publish_noreplace_in_dir(
     dir_handle: &File,
     target_name: &str,
@@ -1773,7 +1793,7 @@ pub(crate) fn publish_noreplace_in_dir(
         let written = file.write_all(bytes).and_then(|_| file.sync_all());
         drop(file);
         let published = written.and_then(|_| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 use rustix::fs::{renameat_with, RenameFlags};
                 match renameat_with(
@@ -1784,21 +1804,10 @@ pub(crate) fn publish_noreplace_in_dir(
                     RenameFlags::NOREPLACE,
                 ) {
                     Ok(()) => Ok(()),
-                    Err(e) if e == rustix::io::Errno::EXIST => Ok(()),
-                    Err(e)
-                        if e == rustix::io::Errno::INVAL
-                            || e == rustix::io::Errno::NOSYS
-                            || e == rustix::io::Errno::OPNOTSUPP =>
-                    {
-                        Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "This filesystem cannot publish the database key atomically (rename without replacing)",
-                        ))
-                    }
-                    Err(e) => Err(e.into()),
+                    Err(e) => map_posix_publish_noreplace_errno(e),
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 use rustix::fs::linkat;
                 match linkat(
@@ -3471,6 +3480,32 @@ mod tests {
         publish_noreplace_at(&priv_dir, "secret.key", b"first-winner").unwrap();
         publish_noreplace_at(&priv_dir, "secret.key", b"second-loser").unwrap();
         assert_eq!(fs::read(priv_dir.join("secret.key")).unwrap(), b"first-winner");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn posix_publish_noreplace_errno_mapping_matches_semantics() {
+        use rustix::io::Errno;
+        assert!(map_posix_publish_noreplace_errno(Errno::EXIST).is_ok());
+        for err in [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP] {
+            assert_eq!(
+                map_posix_publish_noreplace_errno(err).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::NOTSUP).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::ACCESS).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            map_posix_publish_noreplace_errno(Errno::NOENT).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

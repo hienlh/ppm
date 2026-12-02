@@ -671,7 +671,8 @@ mod tests {
 
     #[test]
     fn readonly_bash_allows_safe_reads_and_blocks_private_writes_and_syntax() {
-        let (_tmp, home, proj, ctx) = setup();
+        let (_tmp, home, proj, mut ctx) = setup();
+        ctx.platform = Some("linux".into());
         let ro = PolicySwitches { auto_readonly_commands: true, act_on_own: false, full_mode: false };
         let off = PolicySwitches { auto_readonly_commands: false, act_on_own: false, full_mode: false };
         let p = proj.display();
@@ -693,6 +694,21 @@ mod tests {
         ));
         assert!(matches!(
             assistant_claude_decision("Bash", &json!({"command": "ps -eo pid,comm,rss"}), &ctx, ro, true),
+            AssistantDecision::AllowReadonly(_)
+        ));
+        // On darwin, BSD `ps -e` dumps process environments so it must ask while `ps -A -o` / `ps -Ao` is readonly.
+        let mut darwin_ctx = ctx.clone();
+        darwin_ctx.platform = Some("darwin".into());
+        assert!(matches!(
+            assistant_claude_decision("Bash", &json!({"command": "ps -eo pid,comm,rss"}), &darwin_ctx, ro, true),
+            AssistantDecision::Ask(_)
+        ));
+        assert!(matches!(
+            assistant_claude_decision("Bash", &json!({"command": "ps -Ao pid,comm,rss"}), &darwin_ctx, ro, true),
+            AssistantDecision::AllowReadonly(_)
+        ));
+        assert!(matches!(
+            assistant_claude_decision("Bash", &json!({"command": "ps -A -o pid,comm,rss"}), &darwin_ctx, ro, true),
             AssistantDecision::AllowReadonly(_)
         ));
         // Off switch asks immediately
