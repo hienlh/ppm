@@ -343,15 +343,29 @@ impl WakeQueue {
             NEWS_OPENER
         };
         let provider_id = (d.provider)(&id).or(live.and_then(|l| l.provider_id)).unwrap_or_else(|| "claude".into());
-        let dispatch = {
+        // A turn of this chat may still be keyed by an id the chat had before a rename: `canon` answers the new id as soon
+        // as the chats know it, while the queue moves its keys only when `Migrated` arrives. So every key is resolved, with
+        // the state released, and the reservation is made only if the keys did not change meanwhile (else resolved again).
+        let dispatch = loop {
+            let keys: Vec<String> = {
+                let st = self.0.st.lock().unwrap();
+                if !st.running {
+                    return;
+                }
+                st.turns.keys().cloned().collect()
+            };
+            let ours = keys.iter().any(|k| *k == id || (d.canon)(k) == id);
             let mut st = self.0.st.lock().unwrap();
-            if st.turns.contains_key(&id) {
+            if st.turns.len() != keys.len() || keys.iter().any(|k| !st.turns.contains_key(k)) {
+                continue;
+            }
+            if ours {
                 return;
             }
             st.next_dispatch += 1;
             let dispatch = st.next_dispatch;
             st.turns.insert(id.clone(), Turn { dispatch, batch: batch.clone(), started_at: now, sent: false, early_end: None });
-            dispatch
+            break dispatch;
         };
         // The renamed id is looked up before the queue's state is taken again: `canon` reads the chats.
         let result = d
@@ -489,6 +503,9 @@ impl WakeQueue {
         }
     }
 
+    /// Moves what the queue keeps under a chat's old id to its new one, over whatever is there, as the TypeScript queue
+    /// does (`onMigrated`): a turn it replaces leaves its news with its sources, which offer it again (the
+    /// `rename-onto-turn` trace). The queue itself never starts a second turn for one chat (`pump`).
     fn move_keys(st: &mut State, old: &str, new: &str) {
         if let Some(t) = st.turns.remove(old) {
             st.turns.insert(new.to_owned(), t);
@@ -584,6 +601,9 @@ pub mod tests {
         pub tx: broadcast::Sender<Lifecycle>,
     }
     pub fn rig_with(log: Arc<MemoryTurnLog>) -> Rig {
+        rig_canon(log, Arc::new(|id| id.to_owned()))
+    }
+    fn rig_canon(log: Arc<MemoryTurnLog>, canon: Arc<dyn Fn(&str) -> String + Send + Sync>) -> Rig {
         let control = Arc::new(FakeControl::default());
         let clock = Arc::new(AtomicI64::new(1_000_000));
         let quiet = Arc::new(Mutex::new(false));
@@ -594,6 +614,7 @@ pub mod tests {
         let w = waits.clone();
         deps.interrupt_waits = Arc::new(move |_| { w.fetch_add(1, Ordering::SeqCst); });
         deps.turn_log = log.clone();
+        deps.canon = canon;
         let queue = WakeQueue::new(deps);
         let source = Arc::new(FakeSource::default());
         queue.add_source(source.clone());
@@ -847,6 +868,35 @@ pub mod tests {
         assert_eq!(*r.source.failed.lock().unwrap(), 1);
         assert!(!r.queue.reporting("a2"));
     }
+
+    /// A rig whose `canon` follows `aliases` (an old id to the chat's id now), as the chats answer once they know a rename.
+    fn rig_aliased() -> (Rig, Arc<Mutex<HashMap<String, String>>>) {
+        let aliases: Arc<Mutex<HashMap<String, String>>> = Default::default();
+        let map = aliases.clone();
+        let canon = Arc::new(move |id: &str| map.lock().unwrap().get(id).cloned().unwrap_or_else(|| id.to_owned()));
+        (rig_canon(Arc::new(MemoryTurnLog::default()), canon), aliases)
+    }
+
+    /// The two-alias collision: a chat renamed while its wake turn runs is known by its new id to `canon` (the
+    /// chats) before the queue hears `Migrated`. News for the new id must not start a second turn for the same chat beside
+    /// the one still keyed by the old id; the one turn is moved by `Migrated` and its end delivers the news once.
+    #[tokio::test]
+    async fn a_renamed_chat_gets_no_second_wake_turn_before_its_rename_reaches_the_queue() {
+        let (r, aliases) = rig_aliased();
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        r.queue.pump("a1").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1);
+        // The chats know the rename; the bus has not delivered `Migrated` yet.
+        aliases.lock().unwrap().insert("a1".into(), "a2".into());
+        r.queue.pump("a2").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1, "no second wake turn for the same chat");
+        r.tx.send(Lifecycle::Migrated { old_session_id: "a1".into(), new_session_id: "a2".into() }).unwrap();
+        settle().await;
+        r.tx.send(done("All good.")).unwrap();
+        settle().await;
+        assert_eq!(*r.source.delivered.lock().unwrap(), [("a2".to_owned(), "All good.".to_owned())], "delivered once, under the new id");
+        assert_eq!(*r.source.failed.lock().unwrap(), 0);
+    }
 }
 
 /// Replays the scenarios in `tests/contracts/wake-traces` (the golden traces come from the pinned TypeScript queue,
@@ -1037,4 +1087,5 @@ mod wake_trace {
     scenario!(cap_matches_ts, "cap");
     scenario!(failure_and_stop_match_ts, "failure-and-stop");
     scenario!(timeout_rename_early_match_ts, "timeout-rename-early");
+    scenario!(rename_onto_turn_matches_ts, "rename-onto-turn");
 }
