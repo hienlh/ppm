@@ -178,7 +178,18 @@ pub struct FfmpegCapabilities {
 }
 
 pub fn encoder_candidates() -> &'static [&'static str] {
-    &["h264_nvenc", "h264_qsv", "h264_vaapi", "libx264"]
+    #[cfg(target_os = "windows")]
+    {
+        &["h264_nvenc", "h264_qsv", "h264_amf", "libx264"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["h264_videotoolbox", "libx264"]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &["h264_nvenc", "h264_qsv", "h264_vaapi", "libx264"]
+    }
 }
 
 pub fn vaapi_render_node() -> Option<String> {
@@ -226,6 +237,26 @@ pub fn encoder_args(encoder: &str) -> Vec<String> {
             "-global_quality".into(),
             "26".into(),
         ],
+        "h264_amf" => vec![
+            "-c:v".into(),
+            "h264_amf".into(),
+            "-quality".into(),
+            "speed".into(),
+            "-rc".into(),
+            "cqp".into(),
+            "-qp_i".into(),
+            "24".into(),
+            "-qp_p".into(),
+            "26".into(),
+        ],
+        "h264_videotoolbox" => vec![
+            "-c:v".into(),
+            "h264_videotoolbox".into(),
+            "-b:v".into(),
+            "6M".into(),
+            "-realtime".into(),
+            "1".into(),
+        ],
         "h264_vaapi" => vec!["-c:v".into(), "h264_vaapi".into(), "-qp".into(), "26".into()],
         _ => vec![
             "-c:v".into(),
@@ -238,6 +269,86 @@ pub fn encoder_args(encoder: &str) -> Vec<String> {
             "8M".into(),
             "-bufsize".into(),
             "16M".into(),
+        ],
+    }
+}
+
+/// Per-encoder bitrate-capped flags for the File Explorer's "Smooth" stream
+/// (`ffmpeg-capabilities.ts::encoderArgsAtBitrate`).
+pub fn encoder_args_at_bitrate(encoder: &str, kbps: u32) -> Vec<String> {
+    let avg = format!("{kbps}k");
+    let max = format!("{}k", (kbps as f64 * 1.25).round() as u32);
+    let buf = format!("{}k", kbps.saturating_mul(2));
+    match encoder {
+        "h264_nvenc" => vec![
+            "-c:v".into(),
+            "h264_nvenc".into(),
+            "-preset".into(),
+            "p4".into(),
+            "-rc".into(),
+            "vbr".into(),
+            "-b:v".into(),
+            avg,
+            "-maxrate".into(),
+            max,
+            "-bufsize".into(),
+            buf,
+        ],
+        "h264_qsv" => vec![
+            "-c:v".into(),
+            "h264_qsv".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-b:v".into(),
+            avg,
+            "-maxrate".into(),
+            max,
+            "-bufsize".into(),
+            buf,
+        ],
+        "h264_amf" => vec![
+            "-c:v".into(),
+            "h264_amf".into(),
+            "-quality".into(),
+            "speed".into(),
+            "-rc".into(),
+            "vbr_peak".into(),
+            "-b:v".into(),
+            avg,
+            "-maxrate".into(),
+            max,
+            "-bufsize".into(),
+            buf,
+        ],
+        "h264_videotoolbox" => vec![
+            "-c:v".into(),
+            "h264_videotoolbox".into(),
+            "-b:v".into(),
+            avg,
+            "-maxrate".into(),
+            max,
+            "-realtime".into(),
+            "1".into(),
+        ],
+        "h264_vaapi" => vec![
+            "-c:v".into(),
+            "h264_vaapi".into(),
+            "-b:v".into(),
+            avg,
+            "-maxrate".into(),
+            max,
+        ],
+        _ => vec![
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-b:v".into(),
+            avg,
+            "-maxrate".into(),
+            max,
+            "-bufsize".into(),
+            buf,
         ],
     }
 }
@@ -257,6 +368,7 @@ pub fn find_ffmpeg_binary(name: &str) -> Option<String> {
     }
     let home = env::var("HOME").unwrap_or_default();
     let well_known = [
+        PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
         PathBuf::from("/usr/bin"),
         PathBuf::from("/snap/bin"),
@@ -381,4 +493,38 @@ pub async fn working_encoders() -> Vec<String> {
         *cell.lock().unwrap() = Some(found.clone());
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoder_args_and_bitrate_args_match_ts_ffmpeg_capabilities() {
+        assert_eq!(
+            encoder_args("h264_nvenc"),
+            vec!["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "26", "-b:v", "0"]
+        );
+        assert_eq!(
+            encoder_args("h264_videotoolbox"),
+            vec!["-c:v", "h264_videotoolbox", "-b:v", "6M", "-realtime", "1"]
+        );
+        assert_eq!(
+            encoder_args("h264_amf"),
+            vec!["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "24", "-qp_p", "26"]
+        );
+        assert_eq!(
+            encoder_args_at_bitrate("libx264", 4000),
+            vec!["-c:v", "libx264", "-preset", "veryfast", "-b:v", "4000k", "-maxrate", "5000k", "-bufsize", "8000k"]
+        );
+        assert_eq!(
+            encoder_args_at_bitrate("h264_vaapi", 4000),
+            vec!["-c:v", "h264_vaapi", "-b:v", "4000k", "-maxrate", "5000k"]
+        );
+        assert_eq!(
+            encoder_args_at_bitrate("h264_videotoolbox", 4000),
+            vec!["-c:v", "h264_videotoolbox", "-b:v", "4000k", "-maxrate", "5000k", "-realtime", "1"]
+        );
+        assert!(encoder_candidates().contains(&"libx264"));
+    }
 }

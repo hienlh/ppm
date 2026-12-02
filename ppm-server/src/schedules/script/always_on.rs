@@ -69,6 +69,10 @@ impl Supervisor {
     pub fn statuses(&self) -> HashMap<i64, Value> {
         self.entries.lock().unwrap().iter().map(|(id, e)| (*id, e.status())).collect()
     }
+    #[cfg(test)]
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
+    }
 }
 
 pub fn is_always_on(row: &Value) -> bool {
@@ -203,11 +207,19 @@ pub async fn stop_all(s: &Server, reason: &str) {
             closing.push((run, entry.run_id.take()));
         }
     }
+    let mut stops = Vec::with_capacity(closing.len());
     for (run, run_id) in closing {
         close_life_run(s, run_id, &run, None).await;
         let reason = reason.to_owned();
-        tokio::spawn(async move { run.child.stop(&reason, STOP_GRACE).await });
+        stops.push(async move {
+            let _ = tokio::time::timeout(
+                STOP_GRACE + Duration::from_secs(1),
+                run.child.stop(&reason, STOP_GRACE),
+            )
+            .await;
+        });
     }
+    futures_util::future::join_all(stops).await;
 }
 
 /// Starts nothing by itself: marks the entry as launching and does the work in a task.

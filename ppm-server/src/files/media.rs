@@ -15,10 +15,11 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 type Job = oneshot::Sender<()>;
+const SMOOTH_TRANSCODE_KBPS: u32 = 4000;
+
 #[derive(Clone, Default)]
 pub(crate) struct Players {
     jobs: Arc<Mutex<HashMap<u64, (Option<String>, Job)>>>,
-    encoder: Arc<tokio::sync::Mutex<Option<String>>>,
     sequence: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Players {
@@ -31,58 +32,6 @@ impl Players {
         key.and_then(|key| jobs.remove(&key))
             .map(|(_, cancel)| cancel.send(()).is_ok())
             .unwrap_or(false)
-    }
-    async fn encoder(&self) -> Option<String> {
-        let mut cache = self.encoder.lock().await;
-        if cache.is_some() {
-            return cache.clone();
-        }
-        for encoder in ["h264_nvenc", "h264_qsv", "h264_vaapi", "libx264"] {
-            let mut cmd = command("ffmpeg");
-            cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-            if !device(&mut cmd, encoder) {
-                continue;
-            }
-            cmd.args([
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=256x256:r=30:d=0.2",
-                "-frames:v",
-                "3",
-            ]);
-            if encoder == "h264_vaapi" {
-                cmd.args(["-vf", "format=nv12,hwupload"]);
-            } else {
-                cmd.args(["-pix_fmt", "yuv420p"]);
-            }
-            cmd.args(["-c:v", encoder, "-f", "null", "-"]);
-            if tokio::time::timeout(Duration::from_secs(10), cmd.status())
-                .await
-                .is_ok_and(|r| r.is_ok_and(|s| s.success()))
-            {
-                *cache = Some(encoder.to_owned());
-                break;
-            }
-        }
-        cache.clone()
-    }
-}
-fn device(cmd: &mut Command, encoder: &str) -> bool {
-    if encoder != "h264_vaapi" {
-        return true;
-    }
-    let node = std::fs::read_dir("/dev/dri").ok().and_then(|d| {
-        d.flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
-            .map(|e| e.path())
-            .min()
-    });
-    if let Some(node) = node {
-        cmd.arg("-vaapi_device").arg(node);
-        true
-    } else {
-        false
     }
 }
 fn command(name: &str) -> Command {
@@ -120,31 +69,35 @@ async fn open(s: Server, project: Option<String>, q: &Params) -> Result<File, Fa
 }
 async fn probe(s: Server, project: Option<String>, q: Params) -> Reply {
     let file = open(s.clone(), project, &q).await?;
-    let encoder = s.players.encoder().await;
-    let mut cmd = command("ffprobe");
-    cmd.args([
-        "-v",
-        "error",
-        "-of",
-        "json",
-        "-show_entries",
-        "format=format_name,duration:stream=codec_type,codec_name,width,height",
-        "-protocol_whitelist",
-        "fd",
-        "-fd",
-        "0",
-        "-i",
-        "fd:",
-    ])
-    .stdin(Stdio::from(file))
-    .stdout(Stdio::piped());
-    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .filter(|o| o.status.success())
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-        .unwrap_or_default();
+    let caps = crate::media_h264::get_ffmpeg_capabilities().await;
+    let out = if let Some(ffprobe) = caps.ffprobe {
+        let mut cmd = command(&ffprobe);
+        cmd.args([
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_entries",
+            "format=format_name,duration:stream=codec_type,codec_name,width,height",
+            "-protocol_whitelist",
+            "fd",
+            "-fd",
+            "0",
+            "-i",
+            "fd:",
+        ])
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::piped());
+        tokio::time::timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+            .unwrap_or_default()
+    } else {
+        Value::Null
+    };
     let stream = |kind: &str| {
         let Some(v) = out["streams"].as_array().and_then(|ss| {
             ss.iter()
@@ -166,8 +119,9 @@ async fn probe(s: Server, project: Option<String>, q: Params) -> Reply {
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 0.);
+    let transcodable = caps.ffmpeg.is_some() && caps.encoder.is_some();
     Ok(api::ok(
-        json!({"transcodable":encoder.is_some(),"encoder":encoder,"duration":duration,"container":out["format"]["format_name"],"video":stream("video"),"audio":stream("audio")}),
+        json!({"transcodable":transcodable,"encoder":caps.encoder,"duration":duration,"container":out["format"]["format_name"],"video":stream("video"),"audio":stream("audio")}),
     ))
 }
 fn sid(q: &Params) -> Option<&str> {
@@ -186,19 +140,20 @@ async fn stop(State(s): State<Server>, Query(q): Query<Params>) -> Reply {
 async fn transcode(s: Server, project: Option<String>, q: Params) -> Result<Response, Failure> {
     let file = open(s.clone(), project, &q).await?;
     let players = s.players;
-    let encoder = players.encoder().await.ok_or_else(|| {
-        Failure(
+    let caps = crate::media_h264::get_ffmpeg_capabilities().await;
+    let (Some(ffmpeg), Some(encoder)) = (caps.ffmpeg, caps.encoder) else {
+        return Err(Failure(
             StatusCode::NOT_IMPLEMENTED,
             "ffmpeg is not installed or has no working H.264 encoder".into(),
-        )
-    })?;
+        ));
+    };
     let session = sid(&q);
     if let Some(id) = session {
         players.stop(id);
     }
-    let mut cmd = command("ffmpeg");
+    let mut cmd = command(&ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    device(&mut cmd, &encoder);
+    cmd.args(crate::media_h264::encoder_device_args(&encoder));
     if let Some(t) = q
         .get("start")
         .and_then(|v| v.parse::<f64>().ok())
@@ -220,20 +175,21 @@ async fn transcode(s: Server, project: Option<String>, q: Params) -> Result<Resp
         "-vf",
     ]);
     if encoder == "h264_vaapi" {
-        cmd.arg("scale='min(1920,iw)':-2,format=nv12,hwupload");
+        cmd.arg(format!(
+            "scale='min(1920,iw)':-2,{}",
+            crate::media_h264::VAAPI_UPLOAD_FILTER
+        ));
     } else {
         cmd.args(["scale='min(1920,iw)':-2", "-pix_fmt", "yuv420p"]);
     }
-    cmd.args(["-c:v", &encoder]);
     let smooth = q.get("quality").is_some_and(|s| s == "smooth");
-    if encoder == "libx264" {
-        cmd.args(["-preset", "veryfast"]);
-        if !smooth {
-            cmd.args(["-crf", "23", "-maxrate", "8M", "-bufsize", "16M"]);
-        }
-    }
     if smooth {
-        cmd.args(["-b:v", "4000k", "-maxrate", "5000k", "-bufsize", "8000k"]);
+        cmd.args(crate::media_h264::encoder_args_at_bitrate(
+            &encoder,
+            SMOOTH_TRANSCODE_KBPS,
+        ));
+    } else {
+        cmd.args(crate::media_h264::encoder_args(&encoder));
     }
     cmd.args([
         "-g",

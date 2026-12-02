@@ -1638,7 +1638,23 @@ impl Chats {
 
     /// The chat's live state without opening it: a chat nobody has opened runs nothing.
     pub(crate) fn live(&self, project: &str, id: &str) -> Option<LiveChat> {
-        self.0.lock().unwrap().get(&format!("{project}/{id}")).map(live_of)
+        let handles: Vec<Handle> = {
+            let map = self.0.lock().unwrap();
+            if let Some(h) = map.get(&format!("{project}/{id}")) {
+                return Some(live_of(h));
+            }
+            let prefix = format!("{project}/");
+            map.iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .map(|(_, h)| h.clone())
+                .collect()
+        };
+        for h in handles {
+            if h.preview.lock().unwrap().canonical.as_deref() == Some(id) {
+                return Some(live_of(&h));
+            }
+        }
+        None
     }
     /// What an open chat shows now (phase, pending approval), or None for a chat nobody has opened.
     pub(crate) fn state_of(&self, project: &str, id: &str) -> Option<Value> {
@@ -2244,17 +2260,18 @@ impl Turn {
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("tool_use") if event["parentToolUseId"].is_null() => self.preview.lock().unwrap().reset_answer(),
             Some("done") => {
-                self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
                 let (canonical_id, final_text, is_extension, notify_on_done) = {
-                    let mut preview = self.preview.lock().unwrap();
-                    let sid = preview.canonical.clone().unwrap_or_else(|| self.id.clone());
-                    let text = (!preview.final_text.is_empty()).then(|| preview.final_text.clone());
-                    let ext = preview.is_extension;
-                    let nod = preview.notify_on_done;
-                    preview.finish();
-                    (sid, text, ext, nod)
+                    let preview = self.preview.lock().unwrap();
+                    (
+                        preview.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                        (!preview.final_text.is_empty()).then(|| preview.final_text.clone()),
+                        preview.is_extension,
+                        preview.notify_on_done,
+                    )
                 };
                 let turn_stop = s.get("turnStop").filter(|v| !v.is_null()).cloned();
+                // Reserve unread order and sample done-notification suppressors BEFORE `publish_end`
+                // emits `Lifecycle::TurnEnded` (matching TS `ws/chat.ts:2212`).
                 crate::notifications::chat_notify::on_chat_done(
                     self.server.clone(),
                     self.project.clone(),
@@ -2265,6 +2282,8 @@ impl Turn {
                     is_extension,
                     notify_on_done,
                 );
+                self.publish_end(event["resultSubtype"].as_str().unwrap_or_default(),Some(s["turnStop"].clone()));
+                self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
                 if !self.held_cards.iter().any(|id|s["pendingApproval"]["requestId"]==id.as_str()) {
                     self.cards.lock().unwrap().clear_all(&mut s,&self.events,"turn_ended",false);
@@ -2285,6 +2304,7 @@ impl Turn {
                 self.server.vault.scrubber.rekey(old, new);
                 self.server.vault.redactor.rekey(old, new);
                 self.server.shared_context.move_session(self.provider.as_str(), old, new);
+                self.server.schedules.dispatch().rename(old, new);
             }
         }
         let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());

@@ -4,6 +4,16 @@ use rusqlite::TransactionBehavior;
 use serde_json::Value;
 use std::time::Duration;
 
+fn restart_news_text_for(assistant: &str, project: &str) -> Vec<String> {
+    let Some(started) = crate::assistant::startup::started() else {
+        return vec![];
+    };
+    let items = started
+        .queue
+        .carried_items(assistant, crate::assistant::restart_news::RESTART_SOURCE_NAME);
+    crate::assistant::restart_news::restart_text_carried(&items, project)
+}
+
 async fn assistant_send_check(
     s: &Server,
     project: &str,
@@ -264,7 +274,8 @@ pub(crate) async fn call(
     let mut manager_budget_claim = None;
     if is_assistant {
         if is_manager {
-            let secret = assistant_guards::looks_like_secret(message);
+            let restart_text = restart_news_text_for(&from.id, &to.project);
+            let secret = assistant_guards::looks_like_secret(message, &restart_text);
             if secret && unattended {
                 return Ok(text_result(assistant_guards::SECRET_REFUSAL, true));
             }
