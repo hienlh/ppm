@@ -479,6 +479,23 @@ Set a config value (e.g. port 9090), through the running PPM when one holds the 
 
 **Usage:** `ppm config set [options] <key> <value>`
 
+## `ppm console-host`
+
+Remote Desktop service (sign-in, lock and UAC screens): status and emergency off
+
+**Usage:** `ppm console-host [options] [command]`
+
+### `ppm console-host status`
+
+Show whether the service is installed and running, and which path Remote Desktop has been using
+
+**Options:**
+- `--json` — print the status as JSON
+
+### `ppm console-host off`
+
+Switch the service off now. Switching it back on needs an administrator
+
 ## `ppm db`
 
 Manage database connections and execute queries
