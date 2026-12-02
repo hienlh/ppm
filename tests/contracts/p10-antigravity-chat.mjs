@@ -602,9 +602,9 @@ const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
   assert.equal(tabsLoadProbe.rs, tabsLoadProbe.ts);
   assert.equal(tabsProbe.rs, "MCP_PROBE:ppm-tabs:200:open_file,open_preview");
   console.log("PASS paired ppm-tabs on session/new + session/load (tools/list through the chat's token)");
-  // 7d-2. Every tab tool on: the whole list a chat's token is offered. ppm-rs serves the tools below so far (the terminal and browser tools
-  // join this list when their branches land); the reference's list cut to those names must be the very same, and nothing else may be offered.
-  const TAB_SERVED = ["journal_append", "journal_read", "journal_write_section", "list_session_turns", "memory_forget", "memory_read", "memory_search", "memory_write", "open_branch_review", "open_file", "open_preview", "open_url", "read_session_turns", "search_sessions", "work_stats"];
+  // 7d-2. Every tab tool on: the whole list a chat's token is offered. ppm-rs serves the tools below so far (the browser tools join this list
+  // when their branch lands); the reference's list cut to those names must be the very same, and nothing else may be offered.
+  const TAB_SERVED = ["journal_append", "journal_read", "journal_write_section", "list_session_turns", "memory_forget", "memory_read", "memory_search", "memory_write", "open_branch_review", "open_file", "open_preview", "open_url", "read_session_turns", "read_terminal", "run_in_terminal", "search_sessions", "work_stats"];
   await compare("every tab tool on", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches(TAB_ALL) }, { expectStatus: 200, normalize: (r) => r.status });
   const tabsFull = {};
   for (const side of ["ts", "rs"]) {

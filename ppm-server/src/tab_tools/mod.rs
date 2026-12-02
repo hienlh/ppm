@@ -13,6 +13,8 @@ mod open;
 mod open_branch_review;
 mod open_url;
 mod session_history;
+mod terminal;
+mod terminal_text;
 mod turn_admission;
 mod turn_grants;
 mod turn_refs;
@@ -380,6 +382,9 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     }
     if open_branch_review::TOOLS.contains(&tool) {
         return open_branch_review::call(s, session, &args).await;
+    }
+    if terminal::TOOLS.contains(&tool) {
+        return terminal::call(s, session, ai, tool, &args).await;
     }
     open::call(s, session, tool, &args).await
 }

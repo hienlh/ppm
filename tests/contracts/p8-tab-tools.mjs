@@ -129,7 +129,7 @@ await runPaired("AI tab tools",async kit=>{
   const first=await codexTurn(codexChat,"tab tools fixture",()=>({opened:true}));
   assert.ok(first.migrated,"a new Codex chat is renamed to its thread during the first turn");
   // Only the tools ppm-rs serves so far are compared (the rest land with their own slices and this list widens with them).
-  const SERVED=["open_file","open_preview","open_url","open_branch_review","list_session_turns","read_session_turns"];
+  const SERVED=["open_file","open_preview","open_url","open_branch_review","read_terminal","run_in_terminal","list_session_turns","read_session_turns"];
   const only=r=>({...r,listed:r.listed.filter(n=>SERVED.includes(n))});
   const reported=only(JSON.parse(first.text));
   rec("codex: registration, listing and calls across the rename",{reported,asked:first.asked,renamed:first.migrated!==codexChat});
