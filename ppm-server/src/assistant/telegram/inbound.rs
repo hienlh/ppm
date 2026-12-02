@@ -25,6 +25,8 @@ use super::{
     task_common::{TaskOp, TaskPress},
     task_created::TelegramTaskCreated,
     task_message::{TaskWordsMessage, TelegramTaskMessages},
+    team::TelegramTeam,
+    team_draw::TeamPress,
     typed_answers::TypedMessage,
     voice::{Bundle, BundleData, Pending as PendingVoices, Voice, VoiceDeps, VoiceWordsAim},
     voice_card::*,
@@ -69,6 +71,8 @@ pub enum Action {
     Desk(DeskPress),
     /// A button on `/tasks`, a created-task card, task messaging, or a task-changes card's Undo.
     Task(TaskPress),
+    /// A button on `/team` (the agent org chart deck).
+    Team(TeamPress),
 }
 
 /// The PPM Tasks pieces wired into the Telegram inbound router.
@@ -136,6 +140,8 @@ pub struct Deps {
     pub desk: Option<Arc<CardsDesk>>,
     /// PPM Tasks deck, created-task cards, task messaging, and task-changes undo.
     pub tasks: Option<Arc<TasksBridge>>,
+    /// `/team` (the agent org chart deck).
+    pub team: Option<Arc<TelegramTeam>>,
 }
 
 pub struct Inbound {
@@ -518,6 +524,9 @@ impl Inbound {
             tb.tasks.stop();
             tb.messages.stop();
         }
+        if let Some(team) = &self.deps.team {
+            team.stop();
+        }
     }
 
     /// Drops what a chat had gathered; its updates are confirmed so they are not read again.
@@ -557,6 +566,9 @@ impl Inbound {
             tb.tasks.forget_chat(chat);
             tb.created.forget_chat(chat);
             tb.messages.forget_chat(chat);
+        }
+        if let Some(team) = &self.deps.team {
+            team.forget_chat(chat);
         }
     }
 
@@ -1009,6 +1021,15 @@ impl Inbound {
         };
         let tasks: Option<&(dyn Fn(&str) + Sync)> =
             self.deps.tasks.as_ref().map(|_| &show_tasks as &(dyn Fn(&str) + Sync));
+        let show_team = |args: &str| {
+            if let Some(team) = &self.deps.team {
+                let me = self.clone();
+                let chat_s = chat.to_owned();
+                team.show(chat, args, Arc::new(move |html| me.reply(&chat_s, html, None)));
+            }
+        };
+        let team: Option<&(dyn Fn(&str) + Sync)> =
+            self.deps.team.as_ref().map(|_| &show_team as &(dyn Fn(&str) + Sync));
         let ctx = Ctx {
             chat_id: chat,
             reply: &reply,
@@ -1017,6 +1038,7 @@ impl Inbound {
             relay_card: &relay_card,
             cards,
             tasks,
+            team,
         };
         commands::run_command(cmd, &ctx, self.deps.backend.as_ref()).await;
     }
@@ -1247,12 +1269,20 @@ impl Inbound {
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }
+        if let Action::Team(press) = &action {
+            let toast = match &self.deps.team {
+                Some(team) => team.press(chat, press, &group).await,
+                None => "This button is no longer valid.".into(),
+            };
+            let _ = client.answer_callback_query(id, Some(&toast)).await;
+            return;
+        }
         self.deps.codes.drop_group(&group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) => {}
+            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -1503,6 +1533,7 @@ pub mod tests {
             cards,
             desk: None,
             tasks: None,
+            team: None,
         });
         Rig { inbound, fake, backend, control, delivered, now, queue }
     }
@@ -1870,6 +1901,7 @@ pub mod tests {
             approvals: approvals.clone(),
             desk: Some(desk.clone()),
             tasks: None,
+            team: None,
             client: c,
             token: "1:x".into(),
             queue: queue.clone(),
@@ -1983,6 +2015,7 @@ pub mod tests {
             approvals,
             desk: None,
             tasks: None,
+            team: None,
             client: c,
             token: "1:x".into(),
             queue: queue.clone(),
