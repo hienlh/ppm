@@ -536,4 +536,64 @@ mod tests {
         std::fs::write(file(&h, "chat-aaaaaaaa"), r#"{"version":1,"grants":[{"projectName":"p","providerId":"gemini","sessionId":"sess-bbbbbbbb","turnId":"turn-0001","grantedAt":"x"},{"projectName":"p","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0001","grantedAt":"x"}]}"#).unwrap();
         assert_eq!(grants_for(&c, &h, "chat-aaaaaaaa").len(), 1, "an entry of an unknown provider is dropped");
     }
+
+    #[test]
+    fn a_grant_belongs_to_the_requesting_chat_alone() {
+        let (c, h) = (db(), home("requester"));
+        rec(&c, &h, "chat-reqxxxx1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        // A chat of the same project, ids that merely start or end like the owner's, a path, and nothing.
+        for other in ["chat-reqyyyy1", "chat-reqxxxx", "chat-reqxxxx11", "../chat-reqxxxx1", "chat-reqxxxx1/", ""] {
+            assert!(find(&c, &h, other, None, "sess-bbbbbbbb", "turn-0001").is_none(), "{other:?}");
+            assert!(grants_for(&c, &h, other).is_empty(), "{other:?}");
+            assert!(!any_for_session(&c, &h, other, "sess-bbbbbbbb"), "{other:?}");
+        }
+        rec(&c, &h, "chat-reqyyyy1", &[turn("sess-cccccccc", "turn-0002")]);
+        assert_eq!(grants_for(&c, &h, "chat-reqxxxx1").len(), 1, "another chat's grant is not added to this one's");
+        assert!(find(&c, &h, "chat-reqxxxx1", None, "sess-cccccccc", "turn-0002").is_none());
+        assert!(find(&c, &h, "chat-reqyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_none());
+    }
+
+    #[test]
+    fn a_grant_does_not_expire() {
+        // The reference keeps a grant until its chat is deleted: no age limit. One written long ago is as good as one written now.
+        let (c, h) = (db(), home("no-expiry"));
+        write_atomically(&h, "chat-reqxxxx1", r#"{"version":1,"grants":[{"projectName":"other","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0001","grantedAt":"2001-01-01T00:00:00.000Z"}]}"#).unwrap();
+        assert!(find(&c, &h, "chat-reqxxxx1", None, "sess-bbbbbbbb", "turn-0001").is_some());
+        // Sending the link again moves the grant to the newest end and stamps it anew; nothing else about it changes.
+        rec(&c, &h, "chat-reqxxxx1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        let again = find(&c, &h, "chat-reqxxxx1", None, "sess-bbbbbbbb", "turn-0001").unwrap();
+        assert_eq!((again.project.as_str(), again.provider.as_str()), ("other", "claude"));
+        assert_ne!(again.granted_at, "2001-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn a_delete_takes_one_chats_grants_and_no_others() {
+        let (c, h) = (db(), home("revocation"));
+        rec(&c, &h, "chat-reqxxxx1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        rec(&c, &h, "chat-reqyyyy1", &[turn("sess-bbbbbbbb", "turn-0001")]);
+        delete(&h, &["chat-reqxxxx1".to_owned()]);
+        assert!(find(&c, &h, "chat-reqxxxx1", None, "sess-bbbbbbbb", "turn-0001").is_none());
+        assert!(!any_for_session(&c, &h, "chat-reqxxxx1", "sess-bbbbbbbb"));
+        assert!(find(&c, &h, "chat-reqyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_some(), "the other chat's grant stays");
+        delete(&h, &["chat-reqxxxx1".to_owned(), "chat-neverhad1".to_owned()]);
+        assert!(find(&c, &h, "chat-reqyyyy1", None, "sess-bbbbbbbb", "turn-0001").is_some(), "deleting again, or an id with no ledger, changes nothing");
+    }
+
+    #[test]
+    fn a_ledger_entry_that_is_not_a_whole_grant_is_dropped_and_its_neighbours_kept() {
+        let (c, h) = (db(), home("shape"));
+        let good = r#"{"projectName":"other","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0001","grantedAt":"t"}"#;
+        let entries = [
+            r#"{"projectName":"other","providerId":"gemini","sessionId":"sess-bbbbbbbb","turnId":"turn-0002","grantedAt":"t"}"#,
+            r#"{"projectName":"other","providerId":"claude","sessionId":"../x","turnId":"turn-0003","grantedAt":"t"}"#,
+            r#"{"projectName":"other","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"not a turn","grantedAt":"t"}"#,
+            r#"{"providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0004","grantedAt":"t"}"#,
+            r#"{"projectName":"other","providerId":"claude","sessionId":"sess-bbbbbbbb","turnId":"turn-0005"}"#,
+            "7",
+            "null",
+        ];
+        write_atomically(&h, "chat-reqxxxx1", &format!(r#"{{"version":1,"grants":[{good},{}]}}"#, entries.join(","))).unwrap();
+        let held = grants_for(&c, &h, "chat-reqxxxx1");
+        assert_eq!(held.iter().map(|g| g.turn.as_str()).collect::<Vec<_>>(), vec!["turn-0001"]);
+    }
 }
