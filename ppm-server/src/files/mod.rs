@@ -215,32 +215,13 @@ async fn rename(State(s): State<Server>, Path(name): Path<String>, Body(v, _): B
 /// words them (checked against the pinned reference); other malformed input gets the nearest
 /// match, `Unrecognized token`, or `Expected '}'` for an object whose key is not a string.
 fn reference_json(body: &[u8]) -> Result<Value, Failure> {
-    let refuse = |message: String| Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("JSON Parse error: {message}"));
-    let text = String::from_utf8_lossy(body);
-    let trimmed = text.trim_start();
-    let Some(first) = trimmed.chars().next() else {
-        return Err(refuse("Unexpected EOF".into()));
-    };
-    match serde_json::from_slice::<Value>(body) {
+    match crate::body::parse_reference(body) {
         Ok(Value::Null) => Err(Failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             "null is not an object (evaluating 'body.path')".into(),
         )),
         Ok(v) => Ok(v),
-        Err(e) if e.is_eof() => Err(refuse("Unexpected EOF".into())),
-        Err(_) if first.is_ascii_alphabetic() || first == '_' || first == '$' => {
-            let word: String = trimmed
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
-                .collect();
-            Err(refuse(format!("Unexpected identifier \"{word}\"")))
-        }
-        Err(e) if e.to_string().starts_with("key must be a string") => Err(refuse("Expected '}'".into())),
-        Err(e) => {
-            let at = e.column().saturating_sub(1);
-            let bad = text.lines().nth(e.line().saturating_sub(1)).and_then(|l| l.chars().nth(at)).unwrap_or(first);
-            Err(refuse(format!("Unrecognized token '{bad}'")))
-        }
+        Err(message) => Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("JSON Parse error: {message}"))),
     }
 }
 async fn remove(

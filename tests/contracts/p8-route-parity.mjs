@@ -182,6 +182,11 @@ for (const [method, path] of bodyRoutes.filter(([, p]) => p.startsWith(P)).conca
 }
 for (const [method, path] of bodyRoutes.filter(([, p]) => p.startsWith(P)).concat([["PATCH", "/api/projects/" + PROJECT + "/settings"]]))
   if (!/\/git\/(pull|push)$/.test(path)) await httpCase(method + " " + path + " (known project, 3 MiB body)", method, path, big, (r) => ({ ...r, text: r.text.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>")}));
+// A route that names a limit of its own keeps it: files/replace refuses past 32 MiB (and still says 404 first).
+const over = { body: { type: "application/json", text: "x".repeat(33 * 1024 * 1024) } };
+await httpCase("POST /files/replace known project, 33 MiB body", "POST", P + "/files/replace", over);
+await httpCase("POST /files/replace unknown project, 33 MiB body", "POST", "/api/project/no-such-project/files/replace", over);
+await httpCase("POST /files/replace known project, 31 MiB body", "POST", P + "/files/replace", { body: { type: "application/json", text: "x".repeat(31 * 1024 * 1024) } });
 await httpCase("POST /git/worktree/prune ignores a 3 MiB body", "POST", P + "/git/worktree/prune", big);
 await httpCase("POST /git/worktree/prune ignores a malformed body", "POST", P + "/git/worktree/prune", badBodies[2][1]);
 

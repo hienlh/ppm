@@ -24,6 +24,10 @@ pub trait Policy {
     /// `Some(response)` refuses with the JavaScriptCore `message` ("Unexpected EOF"); `None` lets the
     /// handler run on an empty object, as a `.catch(() => ({}))` does.
     fn refuse(message: &str) -> Option<Response>;
+    /// What a body over the route's limit answers (a 413).
+    fn too_large() -> Response {
+        envelope(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large".into())
+    }
 }
 
 fn envelope(status: StatusCode, error: String) -> Response {
@@ -64,6 +68,9 @@ impl Policy for Malformed400 {
     fn refuse(message: &str) -> Option<Response> {
         Some(envelope(StatusCode::BAD_REQUEST, format!("Malformed replace request: JSON Parse error: {message}")))
     }
+    fn too_large() -> Response {
+        envelope(StatusCode::PAYLOAD_TOO_LARGE, "Replace request is larger than 32 MB".into())
+    }
 }
 
 /// Uncaught: Hono's `onError` answers a bare text/plain 500, with no JSON envelope.
@@ -84,16 +91,13 @@ impl Policy for AsEmpty {
 
 pub struct Body<T, P>(pub T, pub PhantomData<P>);
 
-/// Bun.serve's default `maxRequestBodySize`: a larger body is refused with a 413 before any handler.
-const BODY_LIMIT: usize = 128 * 1024 * 1024;
-
-/// A request's body, read only when the handler asks for it (after its project check) and bounded by
-/// the reference server's limit rather than axum's 2 MiB default, which would answer 413 where the
-/// reference reads the body and answers for it.
+/// A request's body, read only when the handler asks for it (after its project check). The limit is the
+/// route's own `DefaultBodyLimit` (the router sets Bun's 128 MiB under every route that names none), so a
+/// body over it is a 413 and nothing else is: a read that fails for another reason (the client went
+/// away mid-body) is a 400. The reference's own answer to an aborted body cannot be observed from a
+/// client that has gone, see docs/deviations.md.
 pub async fn read(req: Request) -> Result<Bytes, api::Failure> {
-    axum::body::to_bytes(req.into_body(), BODY_LIMIT)
-        .await
-        .map_err(|_| api::Failure(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large".into()))
+    Bytes::from_request(req, &()).await.map_err(|rejection| api::Failure(rejection.status(), rejection.body_text()))
 }
 
 /// A body as the reference parses it: JavaScriptCore's wording for what it refuses. An empty body, a
@@ -167,7 +171,9 @@ where
                 return Err(refused.into_response());
             }
         }
-        let bytes = read(req).await.map_err(IntoResponse::into_response)?;
+        let bytes = read(req).await.map_err(|f| {
+            if f.0 == StatusCode::PAYLOAD_TOO_LARGE { P::too_large() } else { f.into_response() }
+        })?;
         let value = parse::<P>(&bytes)?;
         match serde_json::from_value::<T>(value) {
             Ok(v) => Ok(Body(v, PhantomData)),
@@ -182,6 +188,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body as HttpBody, extract::DefaultBodyLimit, routing::post, Router};
+    use tower::ServiceExt;
+
+    async fn through(limit: usize, body: HttpBody) -> StatusCode {
+        // The same layering as the app: a general limit outside, the route's own inside.
+        async fn echo(req: Request) -> Response {
+            match read(req).await {
+                Ok(b) => (StatusCode::OK, b).into_response(),
+                Err(f) => f.into_response(),
+            }
+        }
+        let app = Router::new()
+            .route("/x", post(echo).layer(DefaultBodyLimit::max(limit)))
+            .layer(DefaultBodyLimit::max(128 * 1024 * 1024));
+        app.oneshot(axum::http::Request::post("/x").body(body).unwrap()).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_route_limit_decides_and_only_a_length_error_is_a_413() {
+        assert_eq!(through(16, HttpBody::from(vec![b'x'; 16])).await, StatusCode::OK);
+        assert_eq!(through(16, HttpBody::from(vec![b'x'; 17])).await, StatusCode::PAYLOAD_TOO_LARGE);
+        // A stream that fails for another reason is no length error.
+        let broken = futures_util::stream::iter(vec![
+            Ok::<_, std::io::Error>(Bytes::from_static(b"ab")),
+            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "client went away")),
+        ]);
+        assert_eq!(through(16, HttpBody::from_stream(broken)).await, StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn the_wording_of_a_body_that_does_not_parse() {
