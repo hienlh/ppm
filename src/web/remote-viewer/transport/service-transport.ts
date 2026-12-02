@@ -84,6 +84,15 @@ interface ResumeTicket { ticketId: string; secret: string; expiresAt: number }
 
 /** A challenge older than this is not worth a scan: the service drops its nonce at 60 s. */
 const CHALLENGE_FRESH_MS = 50_000;
+
+/**
+ * States in which the viewer only waits for the person (to type a code, or to tap scan). The
+ * service gives up on an unanswered challenge after 60 s and closes, which is its business and
+ * not an error to show: the gate stays as it is, and the next action opens a fresh handshake.
+ */
+const WAITING_ON_PERSON: ReadonlySet<TransportState> = new Set(["needs-enroll", "ready-to-scan"]);
+/** What such an idle drop arrives as: the pipe closed, or the service's own `bye{timeout}`. */
+const IDLE_DROP_REASONS: ReadonlySet<string> = new Set(["closed", "timeout"]);
 const PING_MS = 5_000;
 
 export class ServiceTransport {
@@ -211,10 +220,8 @@ export class ServiceTransport {
    * the holder of that key's private half got this far, and the session keys are bound to it.
    */
   async scan(): Promise<void> {
-    if ((this.state !== "ready-to-scan" && this.state !== "needs-enroll") || !this.th || !this.challenge) {
-      throw new Error("not ready to scan");
-    }
-    if (this.now() - this.challengeAt > CHALLENGE_FRESH_MS) {
+    if (this.state !== "ready-to-scan" && this.state !== "needs-enroll") throw new Error("not ready to scan");
+    if (!this.th || !this.challenge || this.now() - this.challengeAt > CHALLENGE_FRESH_MS) {
       // Too old for the service; start over. The next tap scans.
       await this.connect();
       throw new Error("The connection was idle too long. Tap again to scan.");
@@ -454,6 +461,12 @@ export class ServiceTransport {
 
   private finish(reason: string): void {
     if (this.state === "closed" && !this.socket) return;
+    // The service let an unanswered challenge go while the person was still reading or typing:
+    // drop the connection quietly and keep the gate as it is (see WAITING_ON_PERSON).
+    if (WAITING_ON_PERSON.has(this.state) && IDLE_DROP_REASONS.has(reason) && !this.pendingEnroll) {
+      this.teardown();
+      return;
+    }
     this.lastByeReason = reason;
     this.teardown();
     const closed = new Error(`The machine closed the connection (${reason}).`);
