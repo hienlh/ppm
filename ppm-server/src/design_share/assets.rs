@@ -1,10 +1,7 @@
 use super::links::{self, Pin};
 use crate::{
     api::Failure,
-    files::{
-        self,
-        project::{descriptor_path, Project},
-    },
+    files::{self, project::Project},
     Server,
 };
 use axum::{
@@ -82,8 +79,10 @@ async fn serve(
             gone()
         }
     })?;
-    let real = std::fs::read_link(descriptor_path(&file)).map_err(|_| gone())?;
-    let relative = real.strip_prefix(&base).map_err(|_| denied())?;
+    let real = crate::platform::fd_real_path(&file).map_err(|_| gone())?;
+    let base_dir = root.directory("").map_err(|_| denied())?;
+    let base_real = crate::platform::fd_real_path(&base_dir).map_err(|_| denied())?;
+    let relative = real.strip_prefix(&base_real).map_err(|_| denied())?;
     if !files::preview::allowed(relative) {
         return Err(denied());
     }
