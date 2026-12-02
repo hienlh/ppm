@@ -24,7 +24,7 @@ struct Plan {
     after: Option<Vec<u8>>,
 }
 
-fn replay(previous: Option<&str>, entry: &Value, last_hash: &Value) -> Option<String> {
+pub(super) fn replay(previous: Option<&str>, entry: &Value, last_hash: &Value) -> Option<String> {
     if entry.get("k").is_some() {
         return None;
     }

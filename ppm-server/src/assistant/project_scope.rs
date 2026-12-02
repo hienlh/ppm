@@ -162,7 +162,7 @@ pub(crate) fn resolve_session_target_in(
             [id],
             |r| r.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| e.to_string())?;
     let candidates: Vec<&'static str> = match explicit_provider {
         Some(p) => vec![p],
         None if recorded_codex => vec!["codex"],
