@@ -110,12 +110,12 @@ export function isExistingUser(): boolean {
 
 /**
  * A new install — no chat ever recorded, and nothing about features ever asked or set
- * ({@link installUse}) — is asked nothing: every
- * feature not yet decided takes its recommended answer, recorded as `via: "install"`, which
- * Settings marks NEW for one visit. A feature whose switch or setting is already set keeps that
- * value and is recorded the same way: on an install nobody has used yet, that value came from the
- * defaults a new config is created with (Smart and remembered approvals start on), not from a
- * choice the user made, so it is NEW to them like the rest. Returns whether anything was written.
+ * ({@link installUse}) — is asked nothing: every feature not yet decided takes its recommended
+ * answer, recorded as `via: "install"`, which Settings marks NEW for one visit. No tool switch can
+ * be set here (any switch in `ai.ppm_tools` makes the install count as in use), but a setting can:
+ * a new config is created with Smart and remembered approvals on. Such a feature keeps that value
+ * and is recorded the same way, since it came from the defaults rather than a choice the user
+ * made, so it is NEW to them like the rest. Returns whether anything was written.
  * An install in use is left alone: its features are new to it, and it answers them on one screen.
  * So is one whose database cannot be read: not knowing is never a reason to turn a feature on.
  * Run it before {@link settleFeaturesDecidedInSettings}, which would record those values as the
