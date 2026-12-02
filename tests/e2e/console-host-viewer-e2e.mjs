@@ -66,6 +66,9 @@ async function until(fn, ms = 10_000, step = 100) {
   }
 }
 const events = async (path) => (await fetch(`${ORIGIN}/mock/events?path=${path}`)).json();
+const bye = (path, reason) => fetch(`${ORIGIN}/mock/bye?path=${path}&reason=${reason}`, { method: "POST" });
+/** The first 8 characters of the passkey the machine last enrolled on `path`, as its passkey list shows it. */
+const enrolledShortId = async (path) => ((await events(path)).filter((e) => e.kind === "enrolled").at(-1)?.detail?.id ?? "").slice(0, 8);
 const surface = (path, kind) => fetch(`${ORIGIN}/mock/surface?path=${path}&kind=${kind}`, { method: "POST" });
 const count = async (path, kind) => (await events(path)).filter((e) => e.kind === kind).length;
 /** Inputs that press something: releases always reach the machine, approved or not. */
@@ -203,6 +206,19 @@ try {
 
     await page.locator('[data-testid="console-host-sas"]').click();
     check("direct: Ctrl+Alt+Del is sent as a real one", !!(await until(async () => (await count("direct", "sas")) >= 1)));
+
+    // ---- Lock, and which passkey this device used ----
+    const locksBefore = await count("direct", "lock");
+    await page.locator('[data-testid="console-host-lock"]').click();
+    check("direct: Lock locks the machine (its own command, not Win+L)", !!(await until(async () => (await count("direct", "lock")) > locksBefore)));
+    check("buttons with text are 28px on desktop (Lock)", (await height(page, "console-host-lock")) === 28);
+    await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+    const note = await until(() => page.locator('[data-testid="remote-desktop-menu-note"]').innerText(), 3000);
+    const shortId = await enrolledShortId("direct");
+    check("direct: the settings menu names this device's passkey as the machine lists it",
+      shortId.length === 8 && note === `This device's passkey: ${shortId}`, `${note} / machine ${shortId}`);
+    await shot(page, "desktop-1440-direct-lock-and-passkey");
+    await page.keyboard.press("Escape").catch(() => {});
 
     // ---- the relay code item ----
     await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
@@ -370,6 +386,13 @@ try {
     check("relay: privacy mode is offered, not dimmed",
       (await page.locator('[data-testid="remote-desktop-privacy-toggle"]').getAttribute("aria-disabled")) === null);
     await page.keyboard.press("Escape").catch(() => {});
+    // Nobody at the machine's screen (an RDP connection took the session): not "a different user".
+    await bye("relay", "no-console-user");
+    const byeText = await until(async () => (await gateState(page, "closed", 5000)) && page.locator('[data-testid="console-host-gate"]').innerText(), 6000);
+    check("relay: nobody at the machine's screen is said as such, not as a different user",
+      !!byeText && byeText.includes("Nobody is signed in at the machine's screen") && byeText.includes("Sign in at the machine or over Tailscale")
+        && !byeText.includes("different user"), (byeText || "").replace(/\s+/g, " "));
+    await shot(page, "desktop-1440-relay-no-console-user");
 
     // ---- tunnel door ----
     await page.goto(TUNNEL);
@@ -478,6 +501,9 @@ try {
     await page.getByRole("button", { name: "More" }).tap();
     const item = page.locator('[data-testid="remote-desktop-mobile-action-relay-code"]');
     check("phone: the More panel offers Code for PPM (relay)", !!(await until(() => item.count())) && (await item.innerText()).includes("Code for PPM (relay)"));
+    const phoneNote = await page.locator('[data-testid="remote-desktop-mobile-menu-note"]').innerText().catch(() => "");
+    check("phone: the More panel names this device's passkey", phoneNote === `This device's passkey: ${await enrolledShortId("direct")}`, phoneNote);
+    check("buttons with text are 26px on a phone (Lock)", (await height(page, "console-host-lock")) === 26);
     await shot(page, "phone-390-direct-more-relay-code");
     const asked = await count("direct", "relay-code");
     await item.tap();

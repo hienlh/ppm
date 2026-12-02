@@ -443,4 +443,34 @@ describe("service transport against the mock console host", () => {
     await t.enroll("7K3M-9QXR-2ABP");
     expect(s.session()!.caps.enrollCode).toBe(false);
   });
+
+  test("Lock is offered by the service and reaches it", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect((s.session()!.caps as { lock?: boolean }).lock).toBe(true);
+    await t.send({ t: "lock" } as never);
+    await until(() => s.host.events.some((e) => e.kind === "lock"));
+  });
+
+  test("the connection knows which passkey opened it", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect(t.sessionCredential).toBe(s.host.credentials[0]!.id);
+  });
+
+  test("no-console-user ends the session with that reason", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    s.host.byeAll("no-console-user");
+    await until(() => s.closedWith() === "no-console-user");
+  });
 });

@@ -117,6 +117,11 @@ export class MockConsoleHost {
   }
   unregister(c: Connection): void { this.live.delete(c); }
 
+  /** End every open session with `reason`, as the service does (e.g. `no-console-user`). */
+  byeAll(reason: string): void {
+    for (const c of [...this.live]) c.bye(reason);
+  }
+
   issueTicket(path: Path): { ticketId: string; secret: string } {
     const ticketId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
     const secret = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -279,7 +284,8 @@ class Connection {
       codecs: ["h264", "jpeg"], audio: this.host.opts.audio !== false, clipboard: true, privacy: true, sas: true, enrollCode: this.path !== "relay",
       confirm: this.path === "relay" && this.host.opts.relayConfirm === true,
       cursor: this.host.opts.cursor === true,
-    } as ConsoleCaps & { confirm: boolean; cursor: boolean };
+      lock: true,
+    } as ConsoleCaps & { confirm: boolean; cursor: boolean; lock: boolean };
     this.sessionId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
     const displays = this.host.opts.displays ?? [{ id: "\\\\.\\DISPLAY1", label: "Mock Monitor", primary: true, x: 0, y: 0, width: this.host.opts.width, height: this.host.opts.height }];
     await this.sendControl({
@@ -400,6 +406,9 @@ class Connection {
       }
       case "clipboard-pull":
         return this.sendControl({ t: "clipboard", text: "copied on the mock host" });
+      case "lock":
+        this.host.log(this.path, "lock");
+        return;
       case "ping":
         return this.sendControl({ t: "pong", n: msg.n as number });
       case "enroll-code-request": {

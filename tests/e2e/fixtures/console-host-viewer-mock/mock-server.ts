@@ -118,6 +118,10 @@ Bun.serve<WsData>({
       hosts[path].setSurface((url.searchParams.get("kind") ?? "desktop") as SurfaceKind);
       return Response.json({ ok: true });
     }
+    if (url.pathname === "/mock/bye" && req.method === "POST") {
+      hosts[(url.searchParams.get("path") ?? "direct") as Path].byeAll(url.searchParams.get("reason") ?? "closed");
+      return Response.json({ ok: true });
+    }
     if (url.pathname === "/mock/events") {
       return Response.json(hosts[(url.searchParams.get("path") ?? "direct") as Path].events);
     }
