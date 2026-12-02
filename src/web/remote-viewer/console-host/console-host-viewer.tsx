@@ -15,8 +15,10 @@ import type { Path } from "../transport/sealed-channel-format";
 import { localStoragePinStore, type ServicePinStore } from "../transport/service-key-pins";
 import { useConsoleHostConnection } from "./use-console-host-connection";
 import { consoleStatsExtra } from "./console-host-stats";
+import { ConsoleHostRelayCode } from "./console-host-relay-code";
+import { KeyRound } from "@/lib/icons";
 import { ConsoleHostGate } from "./console-host-gate";
-import { ConsoleHostSessionBar } from "./console-host-session-bar";
+import { ConsoleHostSessionBar, cappedControlHint, isCappedSession } from "./console-host-session-bar";
 import { useClickGuard, useFullscreenKeyboardLock } from "./use-click-guard";
 import { ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
 import { ConsoleHostActionConfirm, needsActionConfirm, sensitiveActionLabel } from "./console-host-action-confirm";
@@ -84,6 +86,7 @@ export function ConsoleHostViewer({
   };
 
   const caps = ch.session?.caps;
+  const capped = isCappedSession(ch.session, path);
   const host: RemoteViewerHost = {
     display: ch.display,
     codecs: [],
@@ -91,11 +94,15 @@ export function ConsoleHostViewer({
     canResizeHost: false,
     audioReason: caps && !caps.audio ? "The machine has no sound to send." : null,
     privacyReason: caps && !caps.privacy ? "The black screen is not available on this machine."
-      : ch.session?.capped ? "Privacy mode needs the machine's full rights. Open Remote Desktop over Tailscale." : null,
+      : capped ? "Privacy mode needs the machine's full rights. Open Remote Desktop over Tailscale." : null,
     privacyCanBlank: caps?.privacy ?? false,
     cursorToggle: (caps as { cursor?: boolean } | undefined)?.cursor === true,
     clipboardFix: null,
     statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
+    // Only a direct session may ask for a relay code, and only when the service says it gives them.
+    menuActions: path === "direct" && caps?.enrollCode
+      ? [{ id: "relay-code", label: "Code for PPM (relay)", icon: <KeyRound className="size-3.5" />, onSelect: ch.requestRelayCode }]
+      : [],
   };
 
   if (ch.transportState !== "session") {
@@ -135,6 +142,7 @@ export function ConsoleHostViewer({
       obscured={guard.obscured}
       compact={mobile}
       onApproveAction={actionConfirmOffered ? () => ch.requestConfirm("click") : undefined}
+      controlHint={cappedControlHint(capped, ch.surface)}
     />
   );
 
@@ -152,6 +160,7 @@ export function ConsoleHostViewer({
         />
       )}
       {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
+      <ConsoleHostRelayCode state={ch.relayCode} onRetry={ch.requestRelayCode} onClose={ch.dismissRelayCode} compact={mobile} />
       {overlays}
     </>
   );

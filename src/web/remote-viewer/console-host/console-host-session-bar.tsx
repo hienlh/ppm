@@ -22,6 +22,29 @@ export const SURFACE_LABEL: Record<SurfaceKind, string> = {
   unknown: "Unknown screen",
 };
 
+/**
+ * Whether this session acts with the signed-in user's rights only. The relay always does; the
+ * tunnel door does unless an administrator gave it full rights. A service that reports
+ * `capped: false` for every session still caps the relay inside, so the relay counts as capped
+ * whatever the flag says.
+ */
+export function isCappedSession(session: { capped: boolean } | null | undefined, path: Path): boolean {
+  return session?.capped === true || path === "relay";
+}
+
+/**
+ * What to do instead, shown beside a dimmed Control button, when a capped session faces a
+ * surface it can only watch. Null when Control is usable.
+ */
+export function cappedControlHint(capped: boolean, surface: SurfaceKind): string | null {
+  if (!capped) return null;
+  switch (surface) {
+    case "elevated": case "uac": case "secure": return "Close the admin window, or use Tailscale";
+    case "lock": case "login": return "Unlock or sign in over Tailscale";
+    default: return null;
+  }
+}
+
 export function blockedText(b: ConsoleBlocked, path: Path = "direct"): string {
   switch (b.reason) {
     // A capped session (PPM's relay, or the machine's own Cloudflare name with ordinary rights)
@@ -57,10 +80,12 @@ export interface ConsoleHostSessionBarProps {
   compact?: boolean;
   /** Offered on the relay when the console shows a surface that needs a fingerprint per action. */
   onApproveAction?: () => void;
+  /** Set when this session can only watch the surface in front: Control is dimmed and this says why. */
+  controlHint?: string | null;
 }
 
 export function ConsoleHostSessionBar({
-  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction,
+  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction, controlHint,
 }: ConsoleHostSessionBarProps) {
   const [showBlocked, setShowBlocked] = useState<ConsoleBlocked | null>(null);
   useEffect(() => {
@@ -99,11 +124,22 @@ export function ConsoleHostSessionBar({
           className={TEXT_BUTTON}
           onClick={() => onSetControl(!controlEnabled)}
           aria-pressed={controlEnabled}
+          disabled={!!controlHint}
+          aria-describedby={controlHint ? "console-host-control-hint" : undefined}
           data-testid="console-host-control-toggle"
         >
           {controlEnabled ? <Hand className="size-3.5" /> : <Eye className="size-3.5" />}
           {controlEnabled ? "Control" : "View only"}
         </Button>
+        {controlHint && (
+          <span
+            id="console-host-control-hint"
+            className="inline-flex h-7 items-center rounded-full bg-black/70 px-2.5 text-[11.5px] text-white max-md:h-[26px] max-md:px-[5px]"
+            data-testid="console-host-control-hint"
+          >
+            {controlHint}
+          </span>
+        )}
         {onApproveAction && (
           <Button className={TEXT_BUTTON} onClick={onApproveAction} data-testid="console-host-approve-action">
             <ShieldCheck className="size-3.5" /> Approve with fingerprint

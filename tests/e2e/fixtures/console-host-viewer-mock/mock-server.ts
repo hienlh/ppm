@@ -56,7 +56,8 @@ const common = {
 };
 const hosts: Record<Path, MockConsoleHost> = {
   direct: await new MockConsoleHost({ ...common, pictures: jpegPictures() }).init(),
-  relay: await new MockConsoleHost({ ...common, pictures: h264Pictures() }).init(),
+  // The relay reports capped:false like the service does today; the tunnel reports the real value.
+  relay: await new MockConsoleHost({ ...common, pictures: h264Pictures(), reportUncapped: true }).init(),
   tunnel: await new MockConsoleHost({ ...common, pictures: jpegPictures() }).init(),
 };
 
