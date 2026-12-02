@@ -6,7 +6,7 @@ use crate::{api, Server};
 use axum::{
     extract::{
         ws::{CloseFrame, Message, WebSocket},
-        Path, Query, State, WebSocketUpgrade,
+        Path, State,
     },
     http::StatusCode,
     response::{IntoResponse, Response},

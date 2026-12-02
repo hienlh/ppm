@@ -10,13 +10,13 @@ use crate::{api, Server};
 use axum::{
     extract::{
         ws::{Message, WebSocket},
-        Query, State, WebSocketUpgrade,
+        State,
     },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, io, sync::Arc};
+use std::{io, sync::Arc};
 use tokio::sync::Mutex;
 
 pub type Runtime = Arc<Mutex<Option<host::Host>>>;

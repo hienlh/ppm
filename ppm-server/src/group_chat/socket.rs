@@ -3,13 +3,13 @@ use crate::{api, Server};
 use axum::{
     extract::{
         ws::{Message, WebSocket},
-        Path, Query, State, WebSocketUpgrade,
+        Path, State,
     },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub async fn upgrade(

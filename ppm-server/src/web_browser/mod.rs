@@ -15,8 +15,8 @@ use crate::{api, bootstrap::choices, Server};
 use axum::{
     body::{Body, Bytes},
     extract::{
-        ws::{CloseFrame, Message, WebSocketUpgrade},
-        Path as UrlPath, Query, State,
+        ws::{CloseFrame, Message},
+        Path as UrlPath, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -24,7 +24,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 const WS_AUTH_DEADLINE: Duration = Duration::from_secs(10);

@@ -9,7 +9,7 @@ use crate::{api, bootstrap::choices, Server};
 use axum::{
     body::{Body, Bytes},
     extract::{
-        ws::{CloseFrame, Message, WebSocketUpgrade},
+        ws::{CloseFrame, Message},
         Path as UrlPath, Query, State,
     },
     http::{header, HeaderMap, StatusCode},

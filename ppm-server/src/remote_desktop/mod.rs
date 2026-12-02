@@ -11,8 +11,8 @@ use crate::{api, bootstrap::choices, Server};
 use axum::{
     body::Body,
     extract::{
-        ws::{CloseFrame, Message, WebSocketUpgrade},
-        Path as UrlPath, Query, State,
+        ws::{CloseFrame, Message},
+        Path as UrlPath, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -22,7 +22,6 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
