@@ -289,8 +289,7 @@ impl Relay {
         out
     }
 
-    /// A card's text and buttons for one chat, its codes minted in the card's group there. Approve and Revert have
-    /// nothing to run in this build, so they are not shown.
+    /// A card's text and buttons for one chat, its codes minted in the card's group there.
     fn message(
         &self,
         chat: &str,
@@ -311,11 +310,38 @@ impl Relay {
                     card_id: id.into(),
                     op: "ok".into(),
                     draft_sha256: card["payload"]["draft"]["sha256"].as_str().map(str::to_owned),
-                    option_id: None,
-                    pending_id: None,
+                    ..CardPress::default()
                 },
-                Op::Choose => CardPress { card_id: id.into(), op: "choose".into(), draft_sha256: None, option_id: b.option_id.clone(), pending_id: None },
-                Op::Approve | Op::Revert => continue,
+                Op::Choose => CardPress {
+                    card_id: id.into(),
+                    op: "choose".into(),
+                    option_id: b.option_id.clone(),
+                    ..CardPress::default()
+                },
+                Op::Approve | Op::Revert => {
+                    let rules_hash = card["payload"]["rulesHash"]
+                        .as_str()
+                        .filter(|h| !h.is_empty())
+                        .map(str::to_owned);
+                    let rules_scope = card["payload"].get("rulesScope").and_then(|s| {
+                        Some((s["kind"].as_str()?.to_owned(), s["id"].as_str()?.to_owned()))
+                    });
+                    let project_name = rules_hash.as_ref().map(|_| {
+                        card["projectName"]
+                            .as_str()
+                            .or_else(|| card["payload"]["projectName"].as_str())
+                            .unwrap_or("")
+                            .to_owned()
+                    });
+                    CardPress {
+                        card_id: id.into(),
+                        op: if b.op == Op::Approve { "approve".into() } else { "revert".into() },
+                        rules_hash,
+                        project_name,
+                        rules_scope,
+                        ..CardPress::default()
+                    }
+                }
             };
             let key = json!({"text": b.text, "callback_data": self.codes.mint(chat, &group, Action::Card(press))});
             if b.op == Op::Choose { choices.push(json!([key])) } else { others.push(key) }
@@ -1037,6 +1063,22 @@ impl Actions for LiveActions {
             card_actions::reply_to_card(&id, &body, actor, &live, &live, &forward).await
         })
     }
+
+    fn decide_rules(&self, project: &str, action: &str, hash: &str) -> BoxFut<Result<(), String>> {
+        let (s, project, action, hash) =
+            (self.0.clone(), project.to_owned(), action.to_owned(), hash.to_owned());
+        Box::pin(async move {
+            crate::org::decide_manager_from_telegram(s, &project, &action, &hash).await
+        })
+    }
+
+    fn decide_layer(&self, kind: &str, id: &str, action: &str, hash: &str) -> BoxFut<Result<(), String>> {
+        let (s, kind, id, action, hash) =
+            (self.0.clone(), kind.to_owned(), id.to_owned(), action.to_owned(), hash.to_owned());
+        Box::pin(async move {
+            crate::org::decide_layer_from_telegram(s, &kind, &id, &action, &hash).await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1360,5 +1402,70 @@ mod tests {
         r.relay.open_cards = Some(Arc::new(move || vec![urgent.clone()]));
         r.relay.restore_desk("5");
         assert!(desk.has("5", &mcard_desk_key("u-desk")));
+    }
+
+    #[tokio::test]
+    async fn rules_change_card_mints_approve_and_revert_buttons_with_hash_and_scope() {
+        let r = rig(vec!["5"], Detail::Full);
+        let mgr_card = json!({
+            "id": "rc1",
+            "kind": "rules_change",
+            "projectName": "ppm",
+            "title": "The manager changed its rules",
+            "body": "Proposed a change",
+            "payload": {
+                "rulesHash": "abcd1234",
+                "rulesComplete": true,
+                "changes": [{"op": "add", "line": "- Never force push"}]
+            },
+            "status": "open",
+            "okOffered": false,
+            "answer": null
+        });
+        let layer_card = json!({
+            "id": "rc2",
+            "kind": "rules_change",
+            "projectName": null,
+            "title": "Org layer changed",
+            "body": "Proposed",
+            "payload": {
+                "rulesHash": "ef567890",
+                "rulesComplete": true,
+                "rulesScope": {"kind": "department", "id": "eng"},
+                "changes": [{"op": "add", "line": "- Keep tests green"}]
+            },
+            "status": "open",
+            "okOffered": false,
+            "answer": null
+        });
+        r.relay.send(&[mgr_card, layer_card], None);
+        r.relay.queue.when_idle().await;
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent.len(), 2);
+
+        let row0 = sent[0]["reply_markup"]["inline_keyboard"][0].as_array().unwrap();
+        assert_eq!(row0.len(), 2);
+        assert_eq!(row0[0]["text"], "Approve change");
+        assert_eq!(row0[1]["text"], "Revert");
+        let app_code = row0[0]["callback_data"].as_str().unwrap();
+        let rev_code = row0[1]["callback_data"].as_str().unwrap();
+        assert!(matches!(
+            r.codes.peek(Some(app_code), "5"),
+            super::super::buttons::Take::Ok { action: Action::Card(p), .. }
+                if p.op == "approve" && p.rules_hash.as_deref() == Some("abcd1234") && p.project_name.as_deref() == Some("ppm") && p.rules_scope.is_none()
+        ));
+        assert!(matches!(
+            r.codes.peek(Some(rev_code), "5"),
+            super::super::buttons::Take::Ok { action: Action::Card(p), .. }
+                if p.op == "revert" && p.rules_hash.as_deref() == Some("abcd1234") && p.project_name.as_deref() == Some("ppm")
+        ));
+
+        let row1 = sent[1]["reply_markup"]["inline_keyboard"][0].as_array().unwrap();
+        let layer_code = row1[0]["callback_data"].as_str().unwrap();
+        assert!(matches!(
+            r.codes.peek(Some(layer_code), "5"),
+            super::super::buttons::Take::Ok { action: Action::Card(p), .. }
+                if p.op == "approve" && p.rules_hash.as_deref() == Some("ef567890") && p.rules_scope == Some(("department".into(), "eng".into()))
+        ));
     }
 }

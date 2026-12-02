@@ -8,8 +8,8 @@
 //! waiting, Send anyway confirms its age only (`confirmAge`), as PPM's own screen does, so a card decided while the
 //! question waited is refused.
 //!
-//! Not in this build: Approve / Revert buttons of a rules-change card, an album of photos as one reply, and the
-//! manager's answer coming back under the card (the follow-up tracker).
+//! Approve / Revert buttons on a rules-change card decide the held org layer or project manager
+//! rules change through the same service as PPM's Rules screen.
 use super::ports::BoxFut;
 use crate::assistant::{
     card_actions::{Actor, Fail, Sent},
@@ -30,14 +30,17 @@ const MAX_PENDING_IMAGE_CHARS: usize = 60_000_000;
 const TOAST_MAX_UNITS: usize = 180;
 
 /// A card button as a pressed code remembers it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardPress {
     pub card_id: String,
-    /// `ok`, `choose` or `send_anyway`.
+    /// `ok`, `choose`, `send_anyway`, `approve`, or `revert`.
     pub op: String,
     pub draft_sha256: Option<String>,
     pub option_id: Option<String>,
     pub pending_id: Option<String>,
+    pub rules_hash: Option<String>,
+    pub project_name: Option<String>,
+    pub rules_scope: Option<(String, String)>,
 }
 
 /// A card reply, as the inbound router hands it over.
@@ -61,6 +64,12 @@ pub trait Actions: Send + Sync {
     fn ok(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
     fn choose(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
     fn reply(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
+    fn decide_rules(&self, _project: &str, _action: &str, _hash: &str) -> BoxFut<Result<(), String>> {
+        Box::pin(async { Err("rules decisions are not available".into()) })
+    }
+    fn decide_layer(&self, _kind: &str, _id: &str, _action: &str, _hash: &str) -> BoxFut<Result<(), String>> {
+        Box::pin(async { Err("rules decisions are not available".into()) })
+    }
 }
 
 /// A build with no card store behind it: no message shows a card.
@@ -302,6 +311,28 @@ impl CardReplies {
                 self.answered(chat, &press.card_id, result, w.text, w.images, w.message_id, w.voice, ask, say);
                 if ok { "Sent.".into() } else { "Not sent.".into() }
             }
+            "approve" | "revert" => {
+                drop_group();
+                let Some(hash) = press.rules_hash.as_deref().filter(|h| !h.is_empty()) else {
+                    return "This button is no longer valid.".into();
+                };
+                let project = press.project_name.as_deref().filter(|p| !p.is_empty());
+                if project.is_none() && press.rules_scope.is_none() {
+                    return "This button is no longer valid.".into();
+                }
+                let result = if let Some((kind, id)) = &press.rules_scope {
+                    self.actions.decide_layer(kind, id, &press.op, hash).await
+                } else {
+                    self.actions.decide_rules(project.unwrap_or(""), &press.op, hash).await
+                };
+                match result {
+                    Ok(()) => if press.op == "approve" { "Change approved.".into() } else { "Change reverted.".into() },
+                    Err(msg) => {
+                        let text = if msg.trim().is_empty() { "Could not decide the change." } else { &msg };
+                        units_prefix(text, TOAST_MAX_UNITS)
+                    }
+                }
+            }
             _ => {
                 drop_group();
                 "This button is no longer valid.".into()
@@ -321,6 +352,7 @@ mod tests {
         card: Mutex<Value>,
         calls: Calls,
         reply: Mutex<Vec<Result<Sent, Fail>>>,
+        rules: Mutex<Vec<Result<(), String>>>,
     }
     impl Fake {
         fn sent(to: &'static str) -> Result<Sent, Fail> {
@@ -355,10 +387,20 @@ mod tests {
             let r = self.0.reply.lock().unwrap().remove(0);
             Box::pin(async move { r })
         }
+        fn decide_rules(&self, project: &str, action: &str, hash: &str) -> BoxFut<Result<(), String>> {
+            self.0.log(format!("decide_rules {project} {action} {hash}"));
+            let r = self.0.rules.lock().unwrap().remove(0);
+            Box::pin(async move { r })
+        }
+        fn decide_layer(&self, kind: &str, id: &str, action: &str, hash: &str) -> BoxFut<Result<(), String>> {
+            self.0.log(format!("decide_layer {kind}/{id} {action} {hash}"));
+            let r = self.0.rules.lock().unwrap().remove(0);
+            Box::pin(async move { r })
+        }
     }
 
     fn rig(card: Value, replies: Vec<Result<Sent, Fail>>) -> (CardReplies, Arc<Fake>) {
-        let fake = Arc::new(Fake { card: Mutex::new(card), calls: Calls::default(), reply: Mutex::new(replies) });
+        let fake = Arc::new(Fake { card: Mutex::new(card), calls: Calls::default(), reply: Mutex::new(replies), rules: Mutex::new(vec![]) });
         (CardReplies::new(Box::new(Shared(fake.clone()))), fake)
     }
     fn msg(text: &str) -> CardReplyMessage {
@@ -418,7 +460,7 @@ mod tests {
         assert_eq!(said[0].html, "This card is 2 days old. Send anyway?");
         let code = said[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_owned();
         let pending_id = code.rsplit(':').next().unwrap().to_owned();
-        let press = CardPress { card_id: "c1".into(), op: "send_anyway".into(), draft_sha256: None, option_id: None, pending_id: Some(pending_id.clone()) };
+        let press = CardPress { card_id: "c1".into(), op: "send_anyway".into(), pending_id: Some(pending_id.clone()), ..CardPress::default() };
         let said = Mutex::new(vec![]);
         let spent = Mutex::new(0);
         let toast = r.press("5", &press, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|s| said.lock().unwrap().push(s)).await;
@@ -435,7 +477,7 @@ mod tests {
         let (r, _) = rig(json!({"id":"c1","status":"open"}), vec![fail("confirm", 409, Some("q?"), Some(json!({"status":"open"})))]);
         let code = reply(&r, msg("w")).await.1[0].markup.clone().unwrap()["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_owned();
         let id = code.rsplit(':').next().unwrap().to_owned();
-        let press = CardPress { card_id: "c1".into(), op: "send_anyway".into(), draft_sha256: None, option_id: None, pending_id: Some(id) };
+        let press = CardPress { card_id: "c1".into(), op: "send_anyway".into(), pending_id: Some(id), ..CardPress::default() };
         // Decided while the question waited.
         let (r2, _) = rig(json!({"id":"c1","status":"dismissed","answer":{"by":"user"}}), vec![]);
         r2.pending.lock().unwrap().extend(r.pending.lock().unwrap().drain(..));
@@ -456,7 +498,7 @@ mod tests {
     async fn ok_and_choose_toast_the_outcome_and_keep_codes_alive_after_a_bad_gateway() {
         let (r, fake) = rig(json!({}), vec![Fake::sent("manager"), fail("Could not reach the chat", 502, None, None), fail("already_answered", 409, Some("Answered 3 min ago."), None), Fake::sent("assistant")]);
         let spent = Mutex::new(0);
-        let ok = CardPress { card_id: "c1".into(), op: "ok".into(), draft_sha256: Some("ab".into()), option_id: None, pending_id: None };
+        let ok = CardPress { card_id: "c1".into(), op: "ok".into(), draft_sha256: Some("ab".into()), ..CardPress::default() };
         async fn go(r: &CardReplies, spent: &Mutex<i32>, p: &CardPress) -> String {
             r.press("5", p, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|_| ()).await
         }
@@ -476,5 +518,59 @@ mod tests {
     fn a_toast_is_cut_at_180_units() {
         assert_eq!(units_prefix(&"é".repeat(300), 180).chars().count(), 180);
         assert_eq!(units_prefix(&"😀".repeat(300), 180).chars().count(), 90);
+    }
+
+    #[tokio::test]
+    async fn approve_and_revert_decide_manager_rules_or_org_layer_and_report_errors() {
+        let (r, fake) = rig(json!({}), vec![]);
+        *fake.rules.lock().unwrap() = vec![
+            Ok(()),
+            Ok(()),
+            Err("That rules change is no longer waiting".into()),
+            Err(String::new()),
+        ];
+        let spent = Mutex::new(0);
+        async fn go(r: &CardReplies, spent: &Mutex<i32>, p: &CardPress) -> String {
+            r.press("5", p, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|_| ()).await
+        }
+
+        // Missing hash or missing both project and scope -> invalid.
+        let invalid = CardPress { card_id: "r1".into(), op: "approve".into(), ..CardPress::default() };
+        assert_eq!(go(&r, &spent, &invalid).await, "This button is no longer valid.");
+        assert_eq!(*spent.lock().unwrap(), 1);
+
+        // Manager rules approve.
+        let mgr_approve = CardPress {
+            card_id: "r1".into(),
+            op: "approve".into(),
+            rules_hash: Some("h1".into()),
+            project_name: Some("ppm".into()),
+            ..CardPress::default()
+        };
+        assert_eq!(go(&r, &spent, &mgr_approve).await, "Change approved.");
+
+        // Org layer revert.
+        let layer_revert = CardPress {
+            card_id: "r2".into(),
+            op: "revert".into(),
+            rules_hash: Some("h2".into()),
+            rules_scope: Some(("department".into(), "eng".into())),
+            ..CardPress::default()
+        };
+        assert_eq!(go(&r, &spent, &layer_revert).await, "Change reverted.");
+
+        // Error message propagated; empty error falls back to default copy.
+        assert_eq!(go(&r, &spent, &mgr_approve).await, "That rules change is no longer waiting");
+        assert_eq!(go(&r, &spent, &layer_revert).await, "Could not decide the change.");
+
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            vec![
+                "decide_rules ppm approve h1",
+                "decide_layer department/eng revert h2",
+                "decide_rules ppm approve h1",
+                "decide_layer department/eng revert h2",
+            ]
+        );
     }
 }
