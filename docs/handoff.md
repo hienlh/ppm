@@ -72,3 +72,7 @@ Counts are total HTTP registrations in the pinned inventory. The route-source co
 | settings | 52 | Settings | Inventory includes existing routes. Reconcile valid writes, voice catalog expansion/validation and ai.ppm_tools.*. | `settings.ts`, `settings-config-key.ts`, `design-settings.ts`, `mcp.ts`, `settings-proxy.ts`, `settings-themes.ts` | basic-settings-*, p8-settings-mcp |
 
 The provider chats share the chat HTTP registrations. Compare `src/providers/` with the provider branches and extend the provider chat fixtures as well as the account fixtures. For the final gate use the 779-registration inventory, named fixtures, valid requests and a source grep for production `NOT_IMPLEMENTED`. Record deviations with a paired fixture and a row in `docs/deviations.md`.
+
+## Windows
+
+- SQLite `git_commit_drafts.repo` and `git_discards.repo` keys use plain Win32 `C:\…` paths (preserving `\\?\…` only for verbatim-only paths such as trailing-dot/space names or `Volume{GUID}`), matching TypeScript (`C:\…`); no compatibility shim for earlier `\\?\` rows is kept because `ppm-rs` never ran on Windows outside the 2026-12-02 scratch VM smoke.
