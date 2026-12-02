@@ -63,13 +63,7 @@ fn now_ms() -> i64 {
 }
 
 fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let Some(raw) = rustix::process::Pid::from_raw(pid as i32) else {
-        return false;
-    };
-    rustix::process::test_kill_process(raw).is_ok()
+    crate::platform::ProcessId::from_u32(pid).is_some_and(crate::platform::pid_is_alive)
 }
 
 /// Scans stderr bytes for a trycloudflare URL without ever slicing mid-codepoint.

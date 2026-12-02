@@ -624,7 +624,7 @@ async fn read_state(s: &Server, name: Option<&str>) -> SetupState {
         None => (false, None, None, None),
     };
     let os_user = current_os_user();
-    let is_root = rustix::process::getuid().is_root();
+    let is_root = crate::platform::is_root_user();
     let mut state = build_setup_state(
         installed,
         status.as_ref(),

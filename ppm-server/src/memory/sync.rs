@@ -7,7 +7,6 @@ use std::{
     collections::HashSet,
     fs,
     io::{ErrorKind, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -38,10 +37,7 @@ pub(super) async fn run(State(s): State<Server>) -> api::Reply {
     Ok(result)
 }
 fn read(path: &Path) -> Result<String> {
-    let file = fs::File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
+    let file = crate::platform::open_regular_nofollow(path)?;
     if !file.metadata()?.is_file() {
         return Err("not a regular file".into());
     }
