@@ -207,7 +207,8 @@ async fn read(
 }
 
 fn clean_claude_prompt_title(raw: &str) -> Option<String> {
-    let stripped = super::rollout::strip_message_blocks(&crate::basic::turns::strip_shared_context(raw));
+    let stripped =
+        super::rollout::strip_message_blocks(&super::sessions::session_title_without_context(raw));
     let flat = stripped
         .replace("\r\n", " ")
         .replace(['\n', '\r'], " ");
@@ -383,7 +384,7 @@ fn read_claude_transcript_title_from_file(
                 if first_prompt.is_none() {
                     for raw in texts {
                         let stripped = super::rollout::strip_message_blocks(
-                            &crate::basic::turns::strip_shared_context(raw),
+                            &super::sessions::session_title_without_context(raw),
                         );
                         let flat = stripped.replace("\r\n", " ").replace(['\n', '\r'], " ");
                         let c = flat.trim_matches(super::sessions::is_ecmascript_whitespace);
