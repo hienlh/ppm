@@ -1,4 +1,4 @@
-//! `ppm_cli_reference` tool (`ppm-cli-reference.ts` + `ppm-cli-routing.ts`, pin `b22b8718`).
+//! `ppm_cli_reference` tool (`ppm-cli-reference.ts` + `ppm-cli-routing.ts`, pin `76b70b9d1`).
 use crate::Server;
 use serde_json::Value;
 use std::path::Path;
@@ -11,7 +11,7 @@ const SERVER_COMMANDS: &[&str] = &[
     "projects reorder", "projects clone", "projects settings get", "projects settings set",
     "schedule run-now", "schedule export", "schedule import", "schedule state", "schedule set-state", "schedule owners",
     "chat create", "chat rename", "chat pin", "chat unpin", "chat tag", "chat untag", "chat read", "chat unread",
-    "chat stop", "chat delete", "chat fork", "chat account", "chat cleanup",
+    "chat stop", "chat delete", "chat fork", "chat account", "chat cleanup", "chat mode",
     "chat changes list", "chat changes diff", "chat changes keep", "chat changes reopen", "chat changes revert",
     "chat changes undo", "chat turns", "chat revert-turn",
     "tags list", "tags add", "tags rename", "tags remove",
@@ -56,6 +56,7 @@ const SERVER_COMMANDS: &[&str] = &[
     "teams list", "teams delete",
     "cloud link", "cloud unlink", "cloud alias set", "cloud alias remove",
     "forward list", "forward start", "forward stop",
+    "console-host status", "console-host off",
     "spec list", "spec status", "spec new", "spec approve", "spec checks", "spec run", "spec stop", "spec call",
 ];
 
@@ -354,5 +355,19 @@ mod tests {
         for p in SERVER_COMMANDS.iter().chain(DIRECT_ALLOWED_COMMANDS.iter()) {
             assert!(seen.insert(*p), "duplicate routing path: {p}");
         }
+    }
+
+    #[test]
+    fn the_delta_to_76b70b9d1_is_in_the_reference_and_in_the_routing() {
+        for path in ["chat mode", "console-host status", "console-host off"] {
+            assert!(SERVER_COMMANDS.contains(&path), "{path} goes through the server");
+            assert!(!DIRECT_ALLOWED_COMMANDS.contains(&path), "{path} is not direct-allowed");
+        }
+        let idx = render(&sample_instance(), Some("claude"), None);
+        assert!(idx.contains("- console-host: Remote Desktop service (sign-in, lock and UAC screens): status and emergency off (2 commands)"));
+        let chat = render(&sample_instance(), Some("claude"), Some("chat"));
+        assert!(chat.contains("ppm chat mode <session-id> <mode>\n  Switch a chat's permission mode (plan, default, acceptEdits, bypassPermissions); more rights wait for the user's approval on a card\n  -p, --project <name> — The chat's project (default: the one PPM recorded for it)\n  --reason <text> — Why, shown on the card when the chat gets more rights\n"));
+        let projects = render(&sample_instance(), Some("claude"), Some("projects"));
+        assert!(projects.contains("files.filesExclude '[\"dist\"]', defaultPermissionMode plan)"));
     }
 }
