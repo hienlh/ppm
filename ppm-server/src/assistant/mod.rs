@@ -13,6 +13,10 @@ pub(crate) mod system_tools;
 pub(crate) mod tunnel_tools;
 pub(crate) mod chat_read_tools;
 pub(crate) mod chat_tools;
+pub(crate) mod sql_write_target;
+pub(crate) mod db_write_old_rows;
+pub(crate) mod db_tools;
+pub(crate) mod db_connection_tools;
 pub(crate) mod mcp;
 pub(crate) mod approval_broker;
 // The Assistant's screen tools reach the user's device through these; the chat sockets register with `requesting_device`.

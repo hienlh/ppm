@@ -34,6 +34,10 @@ impl Caller {
             ua: header("user-agent").map(str::to_string),
         }
     }
+
+    pub(super) fn agent(ua: impl Into<String>) -> Self {
+        Self { actor: "agent", ip: None, ua: Some(ua.into()) }
+    }
 }
 
 pub(super) struct Entry<'a> {

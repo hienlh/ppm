@@ -19,6 +19,8 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.push(serde_json::from_str(include_str!("project-add-tool.json")).expect("project_add definition"));
     let chat_read: Vec<Value> = serde_json::from_str(include_str!("chat-read-tools.json")).expect("chat read tool definitions");
     tools.extend(chat_read);
+    let db_tools: Vec<Value> = serde_json::from_str(include_str!("db-tools.json")).expect("db tool definitions");
+    tools.extend(db_tools);
     let ui: Vec<Value> = serde_json::from_str(include_str!("ui-tools.json")).expect("ui tool definitions");
     tools.extend(ui);
     let hub: Vec<Value> = serde_json::from_str(include_str!("hub-tools.json")).expect("hub tool definitions");
@@ -39,6 +41,8 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.extend(projects);
     let chats: Vec<Value> = serde_json::from_str(include_str!("chat-tools.json")).expect("chat tool definitions");
     tools.extend(chats);
+    let db_connections: Vec<Value> = serde_json::from_str(include_str!("db-connection-tools.json")).expect("db connection tool definitions");
+    tools.extend(db_connections);
     let managers: Vec<Value> = serde_json::from_str(include_str!("manager-tools.json")).expect("manager tool definitions");
     tools.extend(managers);
     tools.push(serde_json::from_str(include_str!("terminal-type-tool.json")).expect("terminal_type definition"));
@@ -170,6 +174,19 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             match super::org_tools::call(&s, &p["arguments"]).await {
                 Ok(text) => text_result(&text, false),
                 Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::db_tools::TOOLS.contains(&n)) => {
+            match super::db_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), &p["arguments"]).await {
+                Ok((value, list_key)) => text_result(&bounded_json(value, list_key), false),
+                Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::db_connection_tools::TOOLS.contains(&n)) => {
+            match super::db_connection_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
             }
         }
         Some("tools/call") if p["name"].as_str().is_some_and(|n| super::chat_read_tools::TOOLS.contains(&n)) => {
