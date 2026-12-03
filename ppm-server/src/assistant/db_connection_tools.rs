@@ -304,7 +304,7 @@ fn check_sqlite_file(file: &str, ctx: &Ctx<'_>) -> Result<String, String> {
     ) {
         return Err(refusal);
     }
-    let real = assistant_exec::sqlite_real_path(file, ctx.home_override.as_deref());
+    let real = assistant_exec::sqlite_real_path_utf8(file, ctx.home_override.as_deref())?;
     let is_file = std::fs::metadata(&real).is_ok_and(|m| m.is_file());
     if is_file {
         Ok(real)
@@ -582,7 +582,7 @@ async fn save(ctx: &Ctx<'_>, args: &Value) -> Answer {
     };
     let stale = name_problem(name, &after, None).or_else(|| {
         target.path.as_deref().and_then(|p| {
-            (assistant_exec::sqlite_real_path(p, ctx.home_override.as_deref()) != p)
+            (assistant_exec::sqlite_real_path_native(p, ctx.home_override.as_deref()) != Path::new(p))
                 .then(|| format!("{p} changed while the card waited."))
         })
     });
@@ -705,15 +705,15 @@ async fn edit(ctx: &Ctx<'_>, args: &Value, list: &[Listed]) -> Answer {
     let now_file: Option<String>;
     let mut mode_change: Option<&'static str> = None;
     if editable_type == "sqlite" {
-        let cur = assistant_exec::sqlite_real_path(
+        let cur_native = assistant_exec::sqlite_real_path_native(
             editable["path"].as_str().unwrap_or(""),
             ctx.home_override.as_deref(),
         );
-        if next.as_ref().and_then(|t| t.path.as_deref()) == Some(cur.as_str()) {
+        if next.as_ref().and_then(|t| t.path.as_deref()).is_some_and(|p| Path::new(p) == cur_native) {
             next = None;
         }
         now_url = None;
-        now_file = Some(cur);
+        now_file = Some(cur_native.display().to_string());
     } else {
         let cur_cs = editable.get("connectionString").and_then(Value::as_str);
         now_url = Some(cur_cs.unwrap_or("(a URL PPM cannot read)").to_owned());
@@ -822,7 +822,7 @@ async fn edit(ctx: &Ctx<'_>, args: &Value, list: &[Listed]) -> Answer {
                 || !row_same
                 || new_name.as_deref().is_some_and(|n| name_problem(n, &after, Some(conn.id)).is_some())
                 || next.as_ref().and_then(|t| t.path.as_deref()).is_some_and(|p| {
-                    assistant_exec::sqlite_real_path(p, ctx.home_override.as_deref()) != p
+                    assistant_exec::sqlite_real_path_native(p, ctx.home_override.as_deref()) != Path::new(p)
                 })
         }
     };

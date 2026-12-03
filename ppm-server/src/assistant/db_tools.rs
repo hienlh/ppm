@@ -779,4 +779,155 @@ mod tests {
             assert_eq!(b_after, "orig-b");
         }
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_utf8_canonical_sqlite_target_never_collides_with_fffd_decoy() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ppm_home = dir.path().join("ppm");
+        std::fs::create_dir_all(&ppm_home).unwrap();
+
+        // Two distinct files whose to_string_lossy() spellings are IDENTICAL:
+        //  - real_target: raw non-UTF-8 byte 0xFF
+        //  - fffd_decoy:  literal UTF-8 U+FFFD replacement character
+        let real_target = dir.path().join(OsString::from_vec(b"target_\xff.sqlite".to_vec()));
+        let fffd_decoy = dir.path().join("target_\u{fffd}.sqlite");
+        assert_ne!(real_target.as_os_str(), fffd_decoy.as_os_str());
+        assert_eq!(real_target.to_string_lossy(), fffd_decoy.to_string_lossy());
+
+        for (p, label, price) in [(&real_target, "real-only", 100), (&fffd_decoy, "decoy-secret", 999)] {
+            let db = rusqlite::Connection::open(p).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT, price INTEGER); \
+                 INSERT INTO items VALUES(1, '{label}', {price});"
+            ))
+            .unwrap();
+        }
+
+        // UTF-8 symlink saved in saved_sqlite pointing at the non-UTF-8 canonical target.
+        let utf8_link = dir.path().join("utf8_link.sqlite");
+        std::os::unix::fs::symlink(&real_target, &utf8_link).unwrap();
+
+        let s = crate::test_server(&ppm_home);
+        let route = super::super::route_call::caller(s.clone(), super::super::db_connection_tools::DB_CONNECTION_ROUTES);
+        let r_seed = route(
+            "POST",
+            "/api/db/connections".into(),
+            Some(json!({
+                "type": "sqlite",
+                "name": "nonutf8-rw",
+                "connectionConfig": { "type": "sqlite", "path": utf8_link.to_str().unwrap() },
+                "readonly": false,
+                "aiAccess": true
+            })),
+        )
+        .await;
+        assert!(r_seed.ok, "seed nonutf8-rw: {r_seed:?}");
+        let conn_id = r_seed.data.unwrap()["id"].as_i64().unwrap();
+
+        // 1. Proven SELECT must read real_target, NEVER fffd_decoy.
+        let (sel, _) = call(&s, "sess-read", QUERY, &json!({"connectionId": conn_id, "sql": "SELECT label, price FROM items WHERE id = 1"}))
+            .await
+            .unwrap();
+        assert_eq!(sel["rows"], json!([["real-only", 100]]), "read must hit real non-UTF-8 file, not U+FFFD decoy");
+
+        // 2. Approved UPDATE must write real_target with real oldRows, leaving fffd_decoy untouched.
+        let sess_ok = "sess-nonutf8-ok";
+        s.chats.set_test_origin(
+            super::super::ASSISTANT_PROJECT,
+            sess_ok,
+            Some(crate::assistant::full_mode::TurnOrigin::Ws),
+        );
+        let approver_ok = tokio::spawn({
+            let s = s.clone();
+            async move {
+                for _ in 0..200 {
+                    let ids = s.assistant_approvals.pending_ids_for(sess_ok);
+                    if let Some(req_id) = ids.first() {
+                        assert!(s.assistant_approvals.settle(sess_ok, req_id, true));
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+        });
+        let (upd, _) = call(&s, sess_ok, QUERY, &json!({"connectionId": conn_id, "sql": "UPDATE items SET price = 200 WHERE id = 1"}))
+            .await
+            .unwrap();
+        assert!(approver_ok.await.unwrap());
+        assert_eq!(upd["rowsAffected"], 1);
+        assert_eq!(upd["oldRows"], json!([[1, "real-only", 100]]), "oldRows must come from real_target, not decoy");
+
+        let real_price: i64 = rusqlite::Connection::open(&real_target)
+            .unwrap()
+            .query_row("SELECT price FROM items WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        let decoy_row: (String, i64) = rusqlite::Connection::open(&fffd_decoy)
+            .unwrap()
+            .query_row("SELECT label, price FROM items WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(real_price, 200);
+        assert_eq!(decoy_row, ("decoy-secret".into(), 999), "decoy DB must never be written");
+
+        // 3. Swapping utf8_link from real_target -> fffd_decoy while approval waits MUST be detected as stale!
+        let sess_swap = "sess-nonutf8-swap";
+        s.chats.set_test_origin(
+            super::super::ASSISTANT_PROJECT,
+            sess_swap,
+            Some(crate::assistant::full_mode::TurnOrigin::Ws),
+        );
+        let approver_swap = tokio::spawn({
+            let s = s.clone();
+            let link_c = utf8_link.clone();
+            let decoy_c = fffd_decoy.clone();
+            async move {
+                for _ in 0..200 {
+                    let ids = s.assistant_approvals.pending_ids_for(sess_swap);
+                    if let Some(req_id) = ids.first() {
+                        std::fs::remove_file(&link_c).unwrap();
+                        std::os::unix::fs::symlink(&decoy_c, &link_c).unwrap();
+                        assert!(s.assistant_approvals.settle(sess_swap, req_id, true));
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+        });
+        let swap_err = call(&s, sess_swap, QUERY, &json!({"connectionId": conn_id, "sql": "UPDATE items SET price = 777 WHERE id = 1"}))
+            .await
+            .unwrap_err();
+        assert!(approver_swap.await.unwrap());
+        assert!(swap_err.contains("changed while the approval waited"), "expected stale refusal on swap to U+FFFD decoy, got: {swap_err}");
+
+        let real_after: i64 = rusqlite::Connection::open(&real_target)
+            .unwrap()
+            .query_row("SELECT price FROM items WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        let decoy_after: i64 = rusqlite::Connection::open(&fffd_decoy)
+            .unwrap()
+            .query_row("SELECT price FROM items WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(real_after, 200, "real target must stay untouched after stale swap");
+        assert_eq!(decoy_after, 999, "decoy must stay untouched after stale swap");
+
+        // 4. db_connection_save refuses a UTF-8 symlink whose canonical target is non-UTF-8 rather than saving the U+FFFD decoy!
+        std::fs::remove_file(&utf8_link).unwrap();
+        std::os::unix::fs::symlink(&real_target, &utf8_link).unwrap();
+        let save_res = super::super::db_connection_tools::call(
+            &s,
+            "sess-save-nonutf8",
+            super::super::db_connection_tools::SAVE,
+            json!({"name": "bad-nonutf8", "type": "sqlite", "file": utf8_link.to_str().unwrap()}),
+        )
+        .await;
+        assert!(
+            matches!(save_res, Err(super::super::settings_write::Refusal::Text(m)) if m.contains("UTF-8")),
+            "db_connection_save must refuse non-UTF-8 canonical target instead of saving U+FFFD decoy"
+        );
+    }
 }

@@ -39,6 +39,8 @@ pub(super) struct Target {
     pub project: bool,
     /// The file as the request wrote it (a saved path may start with `~`).
     written: String,
+    /// Native canonical path pinned for an Assistant saved SQLite open (never lossily converted through UTF-8).
+    native_path: Option<PathBuf>,
     /// A file connection's file, opened and judged when the request was resolved.
     held: Option<File>,
     guard: Arc<Protected>,
@@ -52,6 +54,28 @@ impl Target {
             readonly,
             project: false,
             written: written.to_owned(),
+            native_path: None,
+            held: None,
+            guard: s.protected.clone(),
+            home: s.home.as_ref().clone(),
+        }
+    }
+
+    /// Saved SQLite target pinned to its exact native canonical `PathBuf` (preserving non-UTF-8 bytes end to end).
+    pub(super) fn saved_target_native(
+        s: &Server,
+        id: i64,
+        name: &str,
+        written: &str,
+        native_path: PathBuf,
+        readonly: bool,
+    ) -> Self {
+        Self {
+            saved: Some((id, name.to_owned())),
+            readonly,
+            project: false,
+            written: written.to_owned(),
+            native_path: Some(native_path),
             held: None,
             guard: s.protected.clone(),
             home: s.home.as_ref().clone(),
@@ -109,8 +133,15 @@ impl Target {
         if let Some(message) = refusal(&self.home, &self.guard, &self.written) {
             return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, message));
         }
-        let full = system::resolve(self.written.trim()).map_err(|e| e)?;
-        let file = File::open(&full).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?;
+        let file = if let Some(native) = &self.native_path {
+            if let Some(message) = refusal_for_path(&self.home, current_user_home().as_deref(), &self.guard, native) {
+                return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, message));
+            }
+            File::open(native).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?
+        } else {
+            let full = system::resolve(self.written.trim()).map_err(|e| e)?;
+            File::open(&full).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?
+        };
         let meta = file.metadata().map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?;
         if !meta.is_file() || self.guard.refuses_file(&file).unwrap_or(true) {
             return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into()));
@@ -181,12 +212,15 @@ fn open_error(e: &std::io::Error) -> String {
     }
 }
 
+fn current_user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| cfg!(windows).then(|| std::env::var_os("USERPROFILE")).flatten())
+        .map(PathBuf::from)
+}
+
 /// `sqlitePathRefusal`: why `file` may not be opened as a database, or `None` when it may.
 pub(super) fn refusal(home: &Path, guard: &Protected, file: &str) -> Option<String> {
-    let user_home = std::env::var_os("HOME")
-        .or_else(|| cfg!(windows).then(|| std::env::var_os("USERPROFILE")).flatten())
-        .map(PathBuf::from);
-    refusal_with_user_home(home, user_home.as_deref(), guard, file)
+    refusal_with_user_home(home, current_user_home().as_deref(), guard, file)
 }
 
 pub(super) fn refusal_with_user_home(
@@ -196,7 +230,16 @@ pub(super) fn refusal_with_user_home(
     file: &str,
 ) -> Option<String> {
     let full = system::resolve(file.trim()).ok()?;
-    let real = real_path(&full);
+    refusal_for_path(home, user_home, guard, &full)
+}
+
+fn refusal_for_path(
+    home: &Path,
+    user_home: Option<&Path>,
+    guard: &Protected,
+    full: &Path,
+) -> Option<String> {
+    let real = real_path(full);
     let real_display = crate::platform::strip_windows_verbatim_path(&real);
     let shown = if real_display == full {
         full.display().to_string()
@@ -231,7 +274,7 @@ pub(super) fn refusal_with_user_home(
             None
         }
     };
-    if let Some(place) = place(&full).or_else(|| place(&real)) {
+    if let Some(place) = place(full).or_else(|| place(&real)) {
         return Some(format!("{shown} is in a protected location: {place}. PPM does not open it as a database."));
     }
     if let Some((other, place)) = linked_as(home, backups.as_deref(), cloudflared.as_deref(), &real) {
@@ -331,7 +374,7 @@ pub(super) async fn resolve(s: &Server, id: &str, q: &Params, cached: bool) -> R
                 Ok(None) => {}
             }
         }
-        Ok(Some(Target { saved: Some((id, name)), readonly: readonly != 0, project: false, written: path, held: None, guard: guard.clone(), home: home.clone() }))
+        Ok(Some(Target { saved: Some((id, name)), readonly: readonly != 0, project: false, written: path, native_path: None, held: None, guard: guard.clone(), home: home.clone() }))
     })
     .await;
     // A failure marked \u{1} came from the filesystem door and answers with its code.
@@ -343,7 +386,7 @@ pub(super) async fn resolve(s: &Server, id: &str, q: &Params, cached: bool) -> R
 
 fn file_target(store: &Connection, s: &Server, q: &Params) -> Result<Target, Failure> {
     let (written, held, project) = file_of(store, s, q)?;
-    Ok(Target { saved: None, readonly: false, project, written, held: Some(held), guard: s.protected.clone(), home: s.home.as_ref().clone() })
+    Ok(Target { saved: None, readonly: false, project, written, native_path: None, held: Some(held), guard: s.protected.clone(), home: s.home.as_ref().clone() })
 }
 
 /// The file at `path`, opened through the filesystem door like a `file` connection (the AI tools' saved SQLite files).
