@@ -3751,12 +3751,34 @@ impl Turn {
         } else { None };
         let db_access = if spec_access.as_ref().is_some_and(|a| a.has_specs()) { crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await? } else {None};
         let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
-        if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--allowedTools","mcp__ppm-design__design_check","--append-system-prompt",&access.instructions]);}
+        if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--append-system-prompt",&access.instructions]);}
         if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
         let tab_access=if tabs_on && !restricted && !design && binding.is_null(){Some(crate::tab_tools::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&tab_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
-        let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
+        let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new_with_servers(&self.server,&self.id,&assistant_cfg)?)}else{None};
+        let design_policy = !restricted && policy.is_none() && design && mode == "acceptEdits";
+        let design_check_tool = (!restricted && policy.is_none() && design && design_access.is_some())
+            .then_some(super::allowed_tools::CLAUDE_DESIGN_CHECK_TOOL);
+        let allowed_tools_csv = super::allowed_tools::allowed_tools_for(super::allowed_tools::AllowedToolsParams {
+            is_bypass: mode == "bypassPermissions",
+            agent_teams: provider["agent_teams"] == true,
+            design_policy,
+            design_check_tool,
+            assistant_policy: restricted,
+            extension_policy: policy.is_some(),
+        })
+        .join(",");
+        if !allowed_tools_csv.is_empty() {
+            args.extend(["--allowedTools", allowed_tools_csv.as_str()]);
+        }
+        let attached_ppm_mcp = super::allowed_tools::AttachedPpmMcp {
+            design_check: design_check_tool.is_some(),
+            tab_tools: !restricted && policy.is_none() && !design && tab_access.is_some(),
+            db_tools: !restricted && policy.is_none() && !design && db_access.is_some(),
+            session_collab: !restricted && policy.is_none() && !design && spec_access.as_ref().is_some_and(|a| a.has_sessions()),
+            spec_tools: !restricted && policy.is_none() && !design && spec_access.as_ref().is_some_and(|a| a.has_specs()),
+        };
         let assistant_disallowed = if restricted {
             crate::assistant::persona::disallowed_tools(&assistant_cfg).join(",")
         } else {
@@ -4324,7 +4346,10 @@ impl Turn {
                         }
                         if f["request"]["subtype"]=="can_use_tool"{
                             let tool_name = f["request"]["tool_name"].as_str().unwrap_or("");
-                            if !restricted && (!design || tool_name=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool_name,&f["request"]["input"]))) && tool_name!="AskUserQuestion" {
+                            let design_allowed = !design_policy
+                                || design_check_tool == Some(tool_name)
+                                || crate::design_mcp::allow_file_tool(&self.cwd, tool_name, &f["request"]["input"]);
+                            if !restricted && design_allowed && tool_name != "AskUserQuestion" {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
                                 continue;
                             }
@@ -4383,16 +4408,15 @@ impl Turn {
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
                             let tool_name = tool["tool_name"].as_str().unwrap_or("");
-                            if !restricted && design && (tool_name=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool_name,&tool["tool_input"]))){conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;continue;}
-                            if !restricted && !design && matches!(tool_name,"Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion") {
+                            if mode == "bypassPermissions" || tool_name == "AskUserQuestion" {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
+                            if super::allowed_tools::is_preapproved_ppm_mcp_tool(tool_name, attached_ppm_mcp) {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                continue;
+                            }
                             if restricted {
-                                if tool_name == "AskUserQuestion" {
-                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
-                                    continue;
-                                }
                                 let call_id = tool["tool_use_id"].as_str();
                                 match decide_assistant_claude(&self.server, &self.id, &turn, turn_origin, &self.cwd, tool_name, &tool["tool_input"], tool["cwd"].as_str(), call_id).await? {
                                     crate::assistant::shell_decision::AssistantDecision::Ask(_) => {}
@@ -4404,8 +4428,16 @@ impl Turn {
                                         continue;
                                     }
                                 }
+                            } else if design_policy {
+                                if crate::design_mcp::allow_file_tool(&self.cwd, tool_name, &tool["tool_input"]) {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                    continue;
+                                }
+                            } else if super::allowed_tools::is_read_only_tool(tool_name) {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                                continue;
                             }
-                            let ruled = !restricted && !design;
+                            let ruled = !restricted && !design_policy;
                             if ruled
                                 && self.server.chat_approval_rules.saved_approval(
                                     &self.server.home,
