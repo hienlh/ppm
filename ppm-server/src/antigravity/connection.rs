@@ -1,4 +1,6 @@
-use crate::platform::{pid_is_alive, terminate_pid, ProcessId};
+#[cfg(not(windows))]
+use crate::platform::terminate_pid;
+use crate::platform::{pid_is_alive, ProcessId};
 use regex::Regex;
 use serde_json::Value;
 use std::{
@@ -389,6 +391,8 @@ struct ManagedDaemon {
     stop: Option<oneshot::Sender<()>>,
     done: Option<tokio::sync::watch::Receiver<bool>>,
     pid: Option<u32>,
+    #[cfg(windows)]
+    tree: Arc<Mutex<crate::win_proc_tree::CliProcessTree>>,
 }
 
 static MANAGED_DAEMONS: LazyLock<Mutex<HashMap<PathBuf, ManagedDaemon>>> =
@@ -413,6 +417,9 @@ pub fn touch_managed_daemon(custom_home: &Path) {
 
 pub fn stop_managed_language_server(custom_home: &Path) {
     if let Some(mut entry) = MANAGED_DAEMONS.lock().unwrap().remove(custom_home) {
+        #[cfg(windows)]
+        entry.tree.lock().unwrap().terminate();
+        #[cfg(not(windows))]
         if let Some(pid) = entry.pid.and_then(ProcessId::from_u32) {
             let _ = terminate_pid(pid);
         }
@@ -426,6 +433,9 @@ pub async fn stop_managed_language_server_wait(custom_home: &Path) {
     let done = {
         let mut map = MANAGED_DAEMONS.lock().unwrap();
         if let Some(mut entry) = map.remove(custom_home) {
+            #[cfg(windows)]
+            entry.tree.lock().unwrap().terminate();
+            #[cfg(not(windows))]
             if let Some(pid) = entry.pid.and_then(ProcessId::from_u32) {
                 let _ = terminate_pid(pid);
             }
@@ -510,6 +520,8 @@ pub async fn ensure_language_server_connection(
 
     let mut child = cmd.spawn().ok()?;
     let pid = child.id();
+    #[cfg(windows)]
+    let cli_tree = Arc::new(Mutex::new(crate::win_proc_tree::CliProcessTree::attach(pid)));
     let stdin = child.stdin.take();
 
     let touch = Arc::new(Notify::new());
@@ -520,6 +532,8 @@ pub async fn ensure_language_server_connection(
     let touch_bg = touch.clone();
     let home_bg = home.to_path_buf();
     let ttl = Duration::from_millis(idle_ttl_ms.max(6_000));
+    #[cfg(windows)]
+    let tree_bg = cli_tree.clone();
 
     MANAGED_DAEMONS.lock().unwrap().insert(
         home.to_path_buf(),
@@ -528,6 +542,8 @@ pub async fn ensure_language_server_connection(
             stop: Some(stop_tx),
             done: Some(done_rx),
             pid,
+            #[cfg(windows)]
+            tree: cli_tree,
         },
     );
 
@@ -538,6 +554,11 @@ pub async fn ensure_language_server_connection(
         loop {
             tokio::select! {
                 _ = &mut stop_rx => {
+                    #[cfg(windows)]
+                    {
+                        tree_bg.lock().unwrap().terminate();
+                    }
+                    #[cfg(not(windows))]
                     if let Some(p) = child.id().and_then(ProcessId::from_u32) {
                         let _ = terminate_pid(p);
                     }
@@ -546,6 +567,12 @@ pub async fn ensure_language_server_connection(
                     break;
                 }
                 _ = child.wait() => {
+                    #[cfg(windows)]
+                    {
+                        let mut guard = tree_bg.lock().unwrap();
+                        let leftovers = guard.snapshot_leftovers();
+                        guard.finish_and_reap("agy-ls", leftovers);
+                    }
                     exited_bg.store(true, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
@@ -553,6 +580,11 @@ pub async fn ensure_language_server_connection(
                     deadline.as_mut().reset(tokio::time::Instant::now() + ttl);
                 }
                 _ = &mut deadline => {
+                    #[cfg(windows)]
+                    {
+                        tree_bg.lock().unwrap().terminate();
+                    }
+                    #[cfg(not(windows))]
                     if let Some(p) = child.id().and_then(ProcessId::from_u32) {
                         let _ = terminate_pid(p);
                     }

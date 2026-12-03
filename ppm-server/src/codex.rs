@@ -40,6 +40,8 @@ use crate::provider_input::ProviderInput;
 
 pub(crate) struct Client {
     child: Child,
+    #[cfg(windows)]
+    tree: crate::win_proc_tree::CliProcessTree,
     input: ProviderInput,
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
@@ -88,10 +90,14 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        #[cfg(windows)]
+        let tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
         let input = ProviderInput::new(child.stdin.take().unwrap());
         let output = BufReader::new(child.stdout.take().unwrap());
         let mut rpc = Self {
             child,
+            #[cfg(windows)]
+            tree,
             input,
             output,
             partial: vec![],
@@ -150,12 +156,27 @@ impl Client {
         }).await?
     }
     pub async fn close(mut self) {
+        #[cfg(windows)]
+        let leftovers = self.tree.snapshot_leftovers();
         self.input.close().await;
         if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
             .await
             .is_err()
         {
-            let _ = self.child.kill().await;
+            #[cfg(windows)]
+            {
+                self.tree.terminate();
+                let _ = self.child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
+                    .await;
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = self.child.kill().await;
+            }
+        } else {
+            #[cfg(windows)]
+            self.tree.finish_and_reap("codex", leftovers);
         }
     }
 }

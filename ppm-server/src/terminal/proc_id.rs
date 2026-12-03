@@ -218,7 +218,7 @@ pub(super) mod macos {
 // ---- Windows process handle + creation-time verification + Job Object ----
 
 #[cfg(windows)]
-pub(super) mod win {
+pub(crate) mod win {
     use std::ffi::c_void;
     use std::io;
 
@@ -290,6 +290,13 @@ pub(super) mod win {
         fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
         fn CloseHandle(object: *mut c_void) -> i32;
         fn CreateJobObjectW(job_attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn QueryInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *mut c_void,
+            info_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
         fn SetInformationJobObject(
             job: *mut c_void,
             info_class: u32,
@@ -348,13 +355,13 @@ pub(super) mod win {
         }
     }
 
-    pub(in crate::terminal) struct PinnedProcess {
+    pub(crate) struct PinnedProcess {
         handle: OwnedHandle,
         creation_time: Option<(u32, u32)>,
     }
 
     impl PinnedProcess {
-        pub(in crate::terminal) fn open(pid: u32, for_job: bool) -> io::Result<Self> {
+        pub(crate) fn open(pid: u32, for_job: bool) -> io::Result<Self> {
             let mut access =
                 PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
             if for_job {
@@ -366,6 +373,27 @@ pub(super) mod win {
                 handle,
                 creation_time,
             })
+        }
+
+        /// Opens `pid` and terminates it only if it is still live and its `FILETIME` creation
+        /// ticks exactly match `expected_ticks` (non-zero), preventing a reused PID from ever
+        /// being terminated without verified creation-time identity.
+        pub(crate) fn terminate_if_matches(pid: u32, expected_ticks: u64) -> bool {
+            if expected_ticks == 0 {
+                return false;
+            }
+            let Ok(proc) = Self::open(pid, false) else {
+                return false;
+            };
+            if proc.creation_time_100ns() != Some(expected_ticks) {
+                return false;
+            }
+            proc.terminate()
+        }
+
+        pub(crate) fn creation_time_100ns(&self) -> Option<u64> {
+            self.creation_time
+                .map(|(low, high)| (u64::from(high) << 32) | u64::from(low))
         }
 
         fn is_same_live(&self) -> bool {
@@ -380,7 +408,7 @@ pub(super) mod win {
             }
         }
 
-        pub(in crate::terminal) fn terminate(&self) -> bool {
+        pub(crate) fn terminate(&self) -> bool {
             if !self.is_same_live() {
                 return false;
             }
@@ -388,10 +416,10 @@ pub(super) mod win {
         }
     }
 
-    pub(in crate::terminal) struct JobObject(OwnedHandle);
+    pub(crate) struct JobObject(OwnedHandle);
 
     impl JobObject {
-        pub(in crate::terminal) fn create_and_assign(process: &PinnedProcess) -> Option<Self> {
+        pub(crate) fn create_and_assign(process: &PinnedProcess) -> Option<Self> {
             let handle =
                 OwnedHandle::from_raw(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })
                     .ok()?;
@@ -413,7 +441,37 @@ pub(super) mod win {
             }
         }
 
-        pub(in crate::terminal) fn terminate(&self) {
+        /// Clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` via read-modify-write so closing this
+        /// handle after a graceful CLI exit does not kill background shell-tool processes or
+        /// cut short the leftover reaper's grace window.
+        pub(crate) fn disarm_kill_on_close(&self) -> bool {
+            let mut info = JobObjectExtendedLimitInformation::default();
+            let size = std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32;
+            let ok_q = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&mut info as *mut JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok_q == 0 {
+                return false;
+            }
+            info.basic_limit_information.limit_flags &= !JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_s = unsafe {
+                SetInformationJobObject(
+                    self.0.as_raw(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size,
+                )
+            };
+            ok_s != 0
+        }
+
+        pub(crate) fn terminate(&self) {
             unsafe {
                 let _ = TerminateJobObject(self.0.as_raw(), 1);
             }

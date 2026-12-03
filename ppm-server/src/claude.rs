@@ -10,6 +10,8 @@ use crate::provider_input::ProviderInput;
 /// Newline-delimited JSON on the pinned Claude CLI's stdio transport.
 pub struct Connection {
     child: Child,
+    #[cfg(windows)]
+    tree: crate::win_proc_tree::CliProcessTree,
     input: ProviderInput,
     output: BufReader<ChildStdout>,
     partial_frame: Vec<u8>,
@@ -57,10 +59,14 @@ impl Connection {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
+        #[cfg(windows)]
+        let tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
         let input = ProviderInput::new(child.stdin.take().expect("piped stdin"));
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
         Ok(Self {
             child,
+            #[cfg(windows)]
+            tree,
             input,
             output,
             partial_frame: Vec::new(),
@@ -128,18 +134,37 @@ impl Connection {
     }
 
     pub async fn cancel(mut self) -> io::Result<()> {
-        if let Some(pid) = self.child.id().and_then(crate::platform::ProcessId::from_u32) {
-            crate::platform::terminate_pid(pid)?;
+        #[cfg(windows)]
+        {
+            self.tree.terminate();
+            if tokio::time::timeout(std::time::Duration::from_secs(3), self.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = self.child.kill().await;
+            }
+            Ok(())
         }
-        if tokio::time::timeout(std::time::Duration::from_secs(3),self.child.wait()).await.is_err(){
-            self.child.kill().await?;
+        #[cfg(not(windows))]
+        {
+            if let Some(pid) = self.child.id().and_then(crate::platform::ProcessId::from_u32) {
+                crate::platform::terminate_pid(pid)?;
+            }
+            if tokio::time::timeout(std::time::Duration::from_secs(3),self.child.wait()).await.is_err(){
+                self.child.kill().await?;
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     pub async fn finish(mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        let leftovers = self.tree.snapshot_leftovers();
         self.input.close().await;
-        if self.child.wait().await?.success() {
+        let status = self.child.wait().await?;
+        #[cfg(windows)]
+        self.tree.finish_and_reap("claude", leftovers);
+        if status.success() {
             Ok(())
         } else {
             Err(io::Error::other("Claude exited unsuccessfully"))

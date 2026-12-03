@@ -6691,6 +6691,8 @@ impl Turn {
                 return Ok(());
             }
         };
+        #[cfg(windows)]
+        let mut cli_tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
 
         if let Some(mut stderr) = child.stderr.take() {
             tokio::spawn(async move {
@@ -6775,17 +6777,34 @@ impl Turn {
                             self.queue_paused = !self.queue.is_empty();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
                             self.cancel_origin = Some(by.to_owned());
-                            if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
-                                let _ = crate::platform::terminate_pid(pid);
+                            #[cfg(windows)]
+                            {
+                                cli_tree.terminate();
+                                if tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    child.wait(),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                }
                             }
-                            let exited = tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                child.wait(),
-                            )
-                            .await;
-                            if exited.is_err() {
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
+                            #[cfg(not(windows))]
+                            {
+                                if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
+                                    let _ = crate::platform::terminate_pid(pid);
+                                }
+                                let exited = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    child.wait(),
+                                )
+                                .await;
+                                if exited.is_err() {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                }
                             }
                             {
                             let (canonical_id, final_text, is_extension, notify_on_done) = {
@@ -6839,12 +6858,18 @@ impl Turn {
         }
 
         if cancelled {
+            #[cfg(windows)]
+            cli_tree.terminate();
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Ok(());
         }
 
+        #[cfg(windows)]
+        let leftovers = cli_tree.snapshot_leftovers();
         let status = child.wait().await;
+        #[cfg(windows)]
+        cli_tree.finish_and_reap(self.id.clone(), leftovers);
         let exit_ok = status.as_ref().is_ok_and(|s| s.success());
         let final_sid = captured_id.unwrap_or(target_id);
         {
