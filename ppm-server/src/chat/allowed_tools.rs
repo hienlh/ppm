@@ -1,10 +1,16 @@
-//! Claude `--allowedTools` selection and PPM-owned MCP `PreToolUse` pre-approval lists.
+//! Claude `--allowedTools`, `--disallowedTools`, and PPM-owned MCP `PreToolUse` pre-approval lists.
 //! Exact port of `src/providers/claude-agent-sdk-query-options.ts` (`READ_ONLY_TOOLS`,
 //! `allowedToolsFor`, `CLAUDE_TAB_TOOLS`, `CLAUDE_DB_TOOLS`, `CLAUDE_SESSION_COLLAB_TOOLS`,
-//! `CLAUDE_SPEC_TOOLS`) and `claude-agent-sdk.ts` `preToolUseHook` (pin `b22b8718`).
+//! `CLAUDE_SPEC_TOOLS`), `src/providers/claude-builtin-cron.ts` (`hiddenBuiltinCronTools`),
+//! and `claude-agent-sdk.ts` `preToolUseHook` (pin `b22b8718`).
 
 pub(crate) const CLAUDE_DESIGN_CHECK_TOOL: &str = "mcp__ppm-design__design_check";
 pub(crate) const EXTENSION_MCP_TOOL_PATTERN: &str = "mcp__ppm-ext__*";
+
+/// Claude Code's built-in cron tools hidden via `--disallowedTools` when PPM's own
+/// `session_schedule_create` tool is attached and `ai.hide_builtin_cron` is not `false`.
+/// Leaves `ScheduleWakeup` untouched so `/loop` keeps working (`shared/session-schedule-tools.ts`).
+pub(crate) const CLAUDE_BUILTIN_CRON_TOOLS: [&str; 3] = ["CronCreate", "CronList", "CronDelete"];
 
 /// Built-in read-only tools allowed without asking in non-restricted, non-design chats.
 pub(crate) const READ_ONLY_TOOLS: [&str; 6] = [
@@ -167,6 +173,42 @@ pub(crate) fn allowed_tools_for<'a>(p: AllowedToolsParams<'a>) -> Vec<&'a str> {
 
 pub(crate) fn is_read_only_tool(tool_name: &str) -> bool {
     READ_ONLY_TOOLS.contains(&tool_name)
+}
+
+/// Exact port of `src/providers/claude-builtin-cron.ts::hiddenBuiltinCronTools` (pin `b22b8718`).
+/// Returns all three built-in cron tools only when `ppm-sessions` is attached to the non-assistant
+/// turn, `ai.hide_builtin_cron` is not explicitly `false`, and `session_schedule_create` is on.
+pub(crate) fn hidden_builtin_cron_tools(
+    ai: &serde_json::Value,
+    schedule_tool_server_attached: bool,
+) -> &'static [&'static str] {
+    if !schedule_tool_server_attached || ai["hide_builtin_cron"] == false {
+        return &[];
+    }
+    if crate::assistant::settings_entries::ppm_tool_on(ai, crate::collab::schedules::CREATE) {
+        &CLAUDE_BUILTIN_CRON_TOOLS
+    } else {
+        &[]
+    }
+}
+
+/// Exact port of `claude-agent-sdk.ts:1407-1410`: combines built-in cron hiding (only for
+/// non-assistant chats with `ppm-sessions` attached) with Assistant edit tool restrictions.
+pub(crate) fn disallowed_tools_for(
+    ai: &serde_json::Value,
+    session_collab_attached: bool,
+    assistant_policy: bool,
+    assistant_cfg: &serde_json::Value,
+) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    out.extend_from_slice(hidden_builtin_cron_tools(
+        ai,
+        session_collab_attached && !assistant_policy,
+    ));
+    if assistant_policy {
+        out.extend(crate::assistant::persona::disallowed_tools(assistant_cfg));
+    }
+    out
 }
 
 /// Which PPM-owned MCP servers are attached to this Claude turn for `PreToolUse` pre-approval.
@@ -416,5 +458,48 @@ mod tests {
             }
         )
         .is_none());
+    }
+
+    #[test]
+    fn hidden_builtin_cron_tools_matches_ts_every_case() {
+        let on = serde_json::json!({"ppm_tools": {"session_schedule_create": true}});
+        let on_explicit = serde_json::json!({
+            "ppm_tools": {"session_schedule_create": true},
+            "hide_builtin_cron": true
+        });
+        let on_disabled = serde_json::json!({
+            "ppm_tools": {"session_schedule_create": true},
+            "hide_builtin_cron": false
+        });
+        let off = serde_json::json!({"ppm_tools": {"session_schedule_create": false}});
+        let sibling_on = serde_json::json!({"ppm_tools": {"session_schedule_list": true}});
+        let other_group_on = serde_json::json!({
+            "ppm_tools": {"create_session": true, "search_sessions": true, "session_schedule_propose_script": true}
+        });
+
+        assert_eq!(hidden_builtin_cron_tools(&on, true), &["CronCreate", "CronList", "CronDelete"]);
+        assert_eq!(hidden_builtin_cron_tools(&on_explicit, true), &["CronCreate", "CronList", "CronDelete"]);
+        assert!(hidden_builtin_cron_tools(&on_disabled, true).is_empty());
+        assert!(hidden_builtin_cron_tools(&on, false).is_empty());
+        assert!(hidden_builtin_cron_tools(&off, true).is_empty());
+        // Sibling in the same intro group (`session-schedules-2026-11`) turns `session_schedule_create` on.
+        assert_eq!(hidden_builtin_cron_tools(&sibling_on, true), &["CronCreate", "CronList", "CronDelete"]);
+        // Unanswered intro group and unrelated groups leave `session_schedule_create` off.
+        assert!(hidden_builtin_cron_tools(&serde_json::json!({}), true).is_empty());
+        assert!(hidden_builtin_cron_tools(&other_group_on, true).is_empty());
+        // ScheduleWakeup is never hidden so `/loop` keeps working.
+        assert!(!hidden_builtin_cron_tools(&on, true).contains(&"ScheduleWakeup"));
+
+        // Assistant policy never hides cron tools even if caller passes session_collab_attached=true;
+        // it still applies assistant edit restrictions when act_on_own is false.
+        let asst_ask = serde_json::json!({"permission_mode": "ask", "act_on_own": false});
+        let asst_disallowed = disallowed_tools_for(&on, true, true, &asst_ask);
+        assert!(!asst_disallowed.contains(&"CronCreate"));
+        assert!(asst_disallowed.contains(&"Edit"));
+        assert!(disallowed_tools_for(&on, true, true, &serde_json::json!({"act_on_own": true})).is_empty());
+        assert_eq!(
+            disallowed_tools_for(&on, true, false, &Value::Null),
+            vec!["CronCreate", "CronList", "CronDelete"]
+        );
     }
 }
