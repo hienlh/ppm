@@ -169,6 +169,9 @@ pub(crate) fn search_hybrid(
     let all = terms(query);
     let marks = marks(keys.len());
     let mut text: HashMap<(String, String), f64> = HashMap::new();
+    // The FTS hits in the order SQLite ranked them: TS's `text` Map is iterated in this order when
+    // the query cannot be embedded, and the stable sort keeps it for equal strength and score.
+    let mut text_order: Vec<(String, String)> = Vec::new();
     let mut held: HashMap<(String, String), f64> = HashMap::new();
     let mut weight_of_all = 0.0;
 
@@ -199,7 +202,10 @@ pub(crate) fn search_hybrid(
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let top = hits.first().map_or(0.0, |h| h.2);
             for (key, id, rank) in hits {
-                text.insert((key, id), if top < 0.0 { rank / top } else { 1.0 });
+                let k = (key, id);
+                if text.insert(k.clone(), if top < 0.0 { rank / top } else { 1.0 }).is_none() {
+                    text_order.push(k);
+                }
             }
         }
         // Rarity-weighted share of the query's unique words held by each memory.
@@ -281,11 +287,16 @@ pub(crate) fn search_hybrid(
             }
         }
         Err(_) => {
-            for row in rows {
-                let k = (row.project_key, row.id.clone());
-                let Some(&f) = text.get(&k) else {
+            // Text only: rows in FTS rank order (TS walks `text`), not in `list_active`'s recency order.
+            let mut by_key: HashMap<(String, String), super::index::IndexRow> = rows
+                .into_iter()
+                .map(|r| ((r.project_key.clone(), r.id.clone()), r))
+                .collect();
+            for k in text_order {
+                let Some(row) = by_key.remove(&k) else {
                     continue;
                 };
+                let f = text[&k];
                 scored.push(Hit {
                     id: row.id,
                     scope: row.scope,
@@ -378,6 +389,51 @@ mod tests {
         let (dong, _) = save(root.path(), "đồng bộ", "dong bo memory", "x");
         assert_eq!(search(root.path(), &keys, "dong bo", 10).unwrap()[0].id, dong);
         assert!(search(root.path(), &keys, "\"restart\" AND (", 10).is_ok());
+    }
+
+    #[test]
+    fn text_mode_keeps_fts_encounter_order_while_hybrid_keeps_recency_order() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, _) = save(root.path(), "Twin note", "same words", "identical indexed text");
+        let (b, _) = save(root.path(), "Twin note", "same words", "identical indexed text");
+        index::reconcile(root.path()).unwrap();
+        let keys = vec!["global".to_owned()];
+        let path = root.path().join("index.db");
+
+        // The id SQLite ranks first for the query (equal bm25: its own tie order), and the other one.
+        let db = Connection::open(&path).unwrap();
+        let fts_first: String = db
+            .query_row(
+                "SELECT m.id FROM memories_fts JOIN memories m ON m.rid=memories_fts.rowid \
+                 WHERE memories_fts MATCH '\"identical\"' ORDER BY bm25(memories_fts,4,2,1) LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let newest = if fts_first == a { b.clone() } else { a.clone() };
+        // Opposing recency: the one FTS does not rank first is the newest.
+        db.execute("UPDATE memories SET updated='2026-01-01T00:00:00.000Z'", []).unwrap();
+        db.execute("UPDATE memories SET updated='2026-06-01T00:00:00.000Z' WHERE id=?", [&newest]).unwrap();
+        drop(db);
+        assert_ne!(fts_first, newest);
+        assert_eq!(index::list_active(&Connection::open(&path).unwrap(), &keys).unwrap()[0].id, newest);
+
+        // Text only (no embedder): TS walks its FTS hits, so the FTS-first memory wins the tie.
+        let text = search(root.path(), &keys, "identical", 1).unwrap();
+        assert_eq!(text[0].id, fts_first, "text mode must keep FTS encounter order");
+        let all = search(root.path(), &keys, "identical", 10).unwrap();
+        assert_eq!(all[0].id, fts_first);
+
+        // Hybrid walks `rows` (newest first): with equal fused scores the newest memory wins.
+        let hybrid = search_hybrid(
+            root.path(),
+            &keys,
+            "identical",
+            1,
+            Ok(("api:http://test#m".to_owned(), vec![1.0, 0.0])),
+        )
+        .unwrap();
+        assert_eq!(hybrid.results[0].id, newest, "hybrid mode must keep recency order");
     }
 
     #[test]
