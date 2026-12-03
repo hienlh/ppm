@@ -1330,9 +1330,10 @@ mod tty_echo {
     }
 
     impl EchoGuard {
-        pub(super) fn disable_stdin_echo() -> Option<Self> {
+        pub(super) fn disable_stdin_echo() -> Result<Self, String> {
             let stdin = io::stdin();
-            let orig = tcgetattr(stdin.as_fd()).ok()?;
+            let orig = tcgetattr(stdin.as_fd())
+                .map_err(|e| format!("Failed to read terminal attributes for hidden password input: {e}"))?;
             let mut no_echo = orig.clone();
             no_echo
                 .local_modes
@@ -1342,24 +1343,36 @@ mod tty_echo {
                 *SAVED_TERMIOS.0.get() = Some(orig.clone());
             }
             SAVED_ACTIVE.store(true, Ordering::Release);
-            let handler = restore_echo_on_signal as *const () as usize;
-            let prev_sigint = unsafe { signal(SIGINT, handler) };
-            let prev_sigterm = unsafe { signal(SIGTERM, handler) };
 
-            if tcsetattr(stdin.as_fd(), OptionalActions::Now, &no_echo).is_err() {
-                unsafe {
-                    if prev_sigint != SIG_ERR {
-                        signal(SIGINT, prev_sigint);
-                    }
-                    if prev_sigterm != SIG_ERR {
-                        signal(SIGTERM, prev_sigterm);
-                    }
+            let handler = restore_echo_on_signal as *const () as usize;
+            let (prev_sigint, prev_sigterm) = match install_signal_handlers(
+                handler,
+                |sig, h| unsafe { signal(sig, h) },
+            ) {
+                Ok(prev) => prev,
+                Err(e) => {
                     SAVED_ACTIVE.store(false, Ordering::Release);
+                    unsafe {
+                        *SAVED_TERMIOS.0.get() = None;
+                    }
+                    return Err(e);
+                }
+            };
+
+            if let Err(e) = tcsetattr(stdin.as_fd(), OptionalActions::Now, &no_echo) {
+                restore_signal_handlers(prev_sigint, prev_sigterm, |sig, h| unsafe {
+                    signal(sig, h)
+                });
+                SAVED_ACTIVE.store(false, Ordering::Release);
+                unsafe {
                     *SAVED_TERMIOS.0.get() = None;
                 }
-                return None;
+                return Err(format!(
+                    "Failed to disable terminal echo for password input: {e}"
+                ));
             }
-            Some(Self {
+
+            Ok(Self {
                 orig,
                 prev_sigint,
                 prev_sigterm,
@@ -1367,18 +1380,45 @@ mod tty_echo {
         }
     }
 
+    pub(super) fn install_signal_handlers<F>(
+        handler: usize,
+        mut set_signal: F,
+    ) -> Result<(usize, usize), String>
+    where
+        F: FnMut(c_int, usize) -> usize,
+    {
+        let prev_sigint = set_signal(SIGINT, handler);
+        if prev_sigint == SIG_ERR {
+            return Err("Failed to install SIGINT handler for hidden password input".into());
+        }
+        let prev_sigterm = set_signal(SIGTERM, handler);
+        if prev_sigterm == SIG_ERR {
+            let _ = set_signal(SIGINT, prev_sigint);
+            return Err("Failed to install SIGTERM handler for hidden password input".into());
+        }
+        Ok((prev_sigint, prev_sigterm))
+    }
+
+    pub(super) fn restore_signal_handlers<F>(
+        prev_sigint: usize,
+        prev_sigterm: usize,
+        mut set_signal: F,
+    ) where
+        F: FnMut(c_int, usize) -> usize,
+    {
+        let _ = set_signal(SIGINT, prev_sigint);
+        let _ = set_signal(SIGTERM, prev_sigterm);
+    }
+
     impl Drop for EchoGuard {
         fn drop(&mut self) {
             let stdin = io::stdin();
             let _ = tcsetattr(stdin.as_fd(), OptionalActions::Now, &self.orig);
+            restore_signal_handlers(self.prev_sigint, self.prev_sigterm, |sig, h| unsafe {
+                signal(sig, h)
+            });
+            SAVED_ACTIVE.store(false, Ordering::Release);
             unsafe {
-                if self.prev_sigint != SIG_ERR {
-                    signal(SIGINT, self.prev_sigint);
-                }
-                if self.prev_sigterm != SIG_ERR {
-                    signal(SIGTERM, self.prev_sigterm);
-                }
-                SAVED_ACTIVE.store(false, Ordering::Release);
                 *SAVED_TERMIOS.0.get() = None;
             }
         }
@@ -1422,25 +1462,35 @@ mod tty_echo {
     }
 
     impl EchoGuard {
-        pub(super) fn disable_stdin_echo() -> Option<Self> {
+        pub(super) fn disable_stdin_echo() -> Result<Self, String> {
             unsafe {
                 let handle = GetStdHandle(STD_INPUT_HANDLE);
                 if handle == 0 || handle == INVALID_HANDLE_VALUE {
-                    return None;
+                    return Err(
+                        "Failed to acquire console input handle for hidden password input".into(),
+                    );
                 }
                 let mut orig_mode: u32 = 0;
                 if GetConsoleMode(handle, &mut orig_mode) == 0 {
-                    return None;
+                    return Err("Failed to read console mode for hidden password input".into());
                 }
                 SAVED_MODE.store(orig_mode, Ordering::Release);
                 SAVED_ACTIVE.store(true, Ordering::Release);
-                let _ = SetConsoleCtrlHandler(Some(restore_console_ctrl), 1);
+                if SetConsoleCtrlHandler(Some(restore_console_ctrl), 1) == 0 {
+                    SAVED_ACTIVE.store(false, Ordering::Release);
+                    return Err(
+                        "Failed to install console control handler for hidden password input"
+                            .into(),
+                    );
+                }
                 if SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) == 0 {
                     let _ = SetConsoleCtrlHandler(Some(restore_console_ctrl), 0);
                     SAVED_ACTIVE.store(false, Ordering::Release);
-                    return None;
+                    return Err(
+                        "Failed to disable console echo for password input".into(),
+                    );
                 }
-                Some(Self { handle, orig_mode })
+                Ok(Self { handle, orig_mode })
             }
         }
     }
@@ -1456,18 +1506,19 @@ mod tty_echo {
     }
 }
 
+type EchoGuardFactory = Box<dyn FnMut() -> Result<Box<dyn std::any::Any>, String>>;
+
 fn prompt_password<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     prompt: &str,
-    hide_tty_echo: bool,
-) -> String {
-    // Disable terminal echo BEFORE flushing the prompt so fast typers / PTY drivers
-    // cannot race input ahead of tcsetattr/SetConsoleMode.
-    let echo_guard = if hide_tty_echo {
-        tty_echo::EchoGuard::disable_stdin_echo()
-    } else {
-        None
+    tty_echo_guard: &mut Option<EchoGuardFactory>,
+) -> Result<String, String> {
+    // On a real terminal, disable echo BEFORE writing the prompt or reading any input.
+    // If guard setup fails, abort immediately so no prompt is shown and zero input is consumed.
+    let echo_guard = match tty_echo_guard.as_mut() {
+        Some(disable) => Some(disable()?),
+        None => None,
     };
     let _ = write!(writer, "  {prompt} ");
     let _ = writer.flush();
@@ -1479,10 +1530,10 @@ fn prompt_password<R: BufRead, W: Write>(
         let _ = writeln!(writer);
         let _ = writer.flush();
     }
-    match res {
+    Ok(match res {
         Ok(0) | Err(_) => String::new(),
         Ok(_) => line.trim_end_matches(&['\r', '\n'][..]).to_owned(),
-    }
+    })
 }
 
 fn prompt_port<R: BufRead, W: Write>(
@@ -1635,10 +1686,17 @@ pub(crate) fn scan_for_git_repos(root: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) async fn cmd_init(ctx: &CliContext, args: &[String]) {
-    let hide_tty_echo = io::stdin().is_terminal();
+    let mut tty_echo_guard: Option<EchoGuardFactory> = io::stdin().is_terminal().then(|| {
+        Box::new(|| {
+            tty_echo::EchoGuard::disable_stdin_echo()
+                .map(|g| Box::new(g) as Box<dyn std::any::Any>)
+        }) as EchoGuardFactory
+    });
     let mut reader = BufReader::new(io::stdin());
     let mut writer = io::stdout();
-    if let Err(e) = run_init_with_io(ctx, args, &mut reader, &mut writer, hide_tty_echo).await {
+    if let Err(e) =
+        run_init_with_io(ctx, args, &mut reader, &mut writer, &mut tty_echo_guard).await
+    {
         fail(&e);
     }
 }
@@ -1648,7 +1706,7 @@ async fn run_init_with_io<R: BufRead, W: Write>(
     args: &[String],
     reader: &mut R,
     writer: &mut W,
-    hide_tty_echo: bool,
+    tty_echo_guard: &mut Option<EchoGuardFactory>,
 ) -> Result<(), String> {
     let parsed = parse_init_args(args)?;
     if parsed.help {
@@ -1744,8 +1802,8 @@ async fn run_init_with_io<R: BufRead, W: Write>(
                 reader,
                 writer,
                 "Set access password (leave empty to auto-generate):",
-                hide_tty_echo,
-            ),
+                tty_echo_guard,
+            )?,
         };
         if chosen.is_empty() {
             generate_random_token()
@@ -2259,7 +2317,7 @@ mod tests {
         .collect();
         let mut input = io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
-        run_init_with_io(&ctx, &args, &mut input, &mut output, false)
+        run_init_with_io(&ctx, &args, &mut input, &mut output, &mut None)
             .await
             .unwrap();
 
@@ -2325,7 +2383,7 @@ mod tests {
         for decline_input in ["n\n", ""] {
             let mut reader = io::Cursor::new(decline_input.as_bytes().to_vec());
             let mut out = Vec::<u8>::new();
-            run_init_with_io(&ctx, &[], &mut reader, &mut out, false)
+            run_init_with_io(&ctx, &[], &mut reader, &mut out, &mut None)
                 .await
                 .unwrap();
             let out_str = String::from_utf8(out).unwrap();
@@ -2354,7 +2412,7 @@ mod tests {
         .collect();
         let mut empty = io::Cursor::new(Vec::<u8>::new());
         let mut out = Vec::<u8>::new();
-        run_init_with_io(&ctx, &yes_args, &mut empty, &mut out, false)
+        run_init_with_io(&ctx, &yes_args, &mut empty, &mut out, &mut None)
             .await
             .unwrap();
         let (tok, enabled, port) = ctx.read_db_auth_and_port().unwrap();
@@ -2420,7 +2478,7 @@ mod tests {
         );
         let mut reader = io::Cursor::new(answers.into_bytes());
         let mut out = Vec::<u8>::new();
-        run_init_with_io(&ctx, &[], &mut reader, &mut out, false)
+        run_init_with_io(&ctx, &[], &mut reader, &mut out, &mut None)
             .await
             .unwrap();
         let out_str = String::from_utf8(out).unwrap();
@@ -2452,7 +2510,7 @@ mod tests {
         let no_auth_answers = format!("y\nno-auth-box\n8557\n{}\nn\nn\nn\n", scan.display());
         let mut reader2 = io::Cursor::new(no_auth_answers.into_bytes());
         let mut out2 = Vec::<u8>::new();
-        run_init_with_io(&ctx, &[], &mut reader2, &mut out2, false)
+        run_init_with_io(&ctx, &[], &mut reader2, &mut out2, &mut None)
             .await
             .unwrap();
         let out2_str = String::from_utf8(out2).unwrap();
@@ -2460,5 +2518,73 @@ mod tests {
         let (_, enabled2, port2) = ctx.read_db_auth_and_port().unwrap();
         assert!(!enabled2);
         assert_eq!(port2, 8557);
+    }
+
+    #[tokio::test]
+    async fn init_tty_echo_setup_failure_aborts_before_prompt_and_reads_zero_password_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-home");
+        let scan = dir.path().join("projects");
+        fs::create_dir_all(&scan).unwrap();
+
+        let ctx = CliContext {
+            home: home.clone(),
+            profile: None,
+            db_file: "ppm-rs.db".into(),
+            db_path: home.join("ppm-rs.db"),
+            strict_instance: None,
+        };
+        let args: Vec<String> = [
+            "--port",
+            "8597",
+            "--scan",
+            scan.to_str().unwrap(),
+            "--auth",
+            "--device-name",
+            "guard-fail-box",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        // Provide a password line on stdin; failing TTY guard must abort BEFORE printing
+        // the password prompt and BEFORE consuming a single byte from stdin.
+        let mut reader = io::Cursor::new(b"must-not-be-consumed\n".to_vec());
+        let mut out = Vec::<u8>::new();
+        let mut failing_guard: Option<EchoGuardFactory> = Some(Box::new(|| {
+            Err("Failed to disable terminal echo for password input: injected EIO".into())
+        }));
+
+        let err = run_init_with_io(&ctx, &args, &mut reader, &mut out, &mut failing_guard)
+            .await
+            .unwrap_err();
+        assert!(err.contains("injected EIO"), "unexpected error: {err}");
+        assert_eq!(reader.position(), 0, "stdin must not be read when echo guard fails");
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains("Set access password"),
+            "password prompt must not be shown when echo guard fails: {out_str}"
+        );
+        assert!(!ctx.db_path.exists(), "DB must not be created on guard failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_signal_handler_install_undoes_sigint_when_sigterm_fails() {
+        let mut calls: Vec<(std::ffi::c_int, usize)> = Vec::new();
+        let err = tty_echo::install_signal_handlers(0x1234, |sig, h| {
+            calls.push((sig, h));
+            if sig == 2 && h == 0x1234 {
+                0x5678 // original SIGINT handler
+            } else if sig == 15 {
+                usize::MAX // SIG_ERR on SIGTERM
+            } else {
+                0
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("SIGTERM"));
+        // Verify SIGINT was restored to its original handler 0x5678 after SIGTERM failed.
+        assert_eq!(calls, vec![(2, 0x1234), (15, 0x1234), (2, 0x5678)]);
     }
 }
