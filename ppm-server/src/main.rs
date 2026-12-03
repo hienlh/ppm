@@ -306,7 +306,13 @@ async fn run() -> storage::Result<()> {
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     extensions::catalog::seed(&db)?;
     let _ = vault::service::sweep_files(&db, &home);
-    let _ = proxy::cleanup_old_requests(&db, 30);
+    if !minimal_mode {
+        if let Ok(deleted) = proxy::cleanup_old_requests(&db, 30) {
+            if deleted > 0 {
+                eprintln!("[proxy] cleaned up {deleted} proxy request logs older than 30 days");
+            }
+        }
+    }
     let _ = jira::db::reset_zombie_results(&db);
     let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
     let db_path = storage::db_path(&home)?;
@@ -467,6 +473,12 @@ async fn run() -> storage::Result<()> {
     specs::manager_hold::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
+    tokio::spawn(session_trace::schedule_cleanup((*root).clone()));
+    tokio::spawn(proxy::schedule_cleanup((*root).clone()));
+    ops::memory_diagnostics::start((*root).clone());
+    if !minimal_mode {
+        tokio::spawn(extensions::startup((*root).clone()));
+    }
     if serve_opts.is_some() || std::env::var_os("PPM_DB_BACKUP_ENABLE").is_some() {
         tokio::spawn(database::backup::schedule(db_path.clone()));
     }
@@ -690,6 +702,7 @@ fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
         // Bun.serve's default `maxRequestBodySize`. A route that names a limit of its own (`.layer(DefaultBodyLimit::max(..))`)
         // sits inside this layer and wins; one that names none no longer stops at axum's 2 MiB.
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(ops::memory_diagnostics::track_requests))
         .layer(axum::middleware::from_fn(basic::cors::headers))
         // Outside the CORS layer: the reference refuses before any router runs.
         .layer(axum::middleware::from_fn_with_state(guard_state, ws_guard));

@@ -92,6 +92,64 @@ pub(crate) async fn ready(s: &Server) -> io::Result<host::Host> {
     Ok(host)
 }
 
+/// Eager background extension discovery + activation at server boot (`extensionService.startup()`
+/// in TS `src/server/index.ts:1447`). Skips in minimal mode or when the extension host script
+/// is absent in the working directory; a single failing extension is logged without failing
+/// the host or other extensions.
+pub(crate) async fn startup(s: Server) {
+    if s.minimal_mode {
+        return;
+    }
+    let _ = tokio::fs::create_dir_all(s.home.join("extensions")).await;
+    let Ok(root) = std::env::current_dir() else {
+        return;
+    };
+    if !root.join("scripts/extension-host/main.ts").is_file() {
+        return;
+    }
+    let entries = match catalog::entries(&s).await {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("[ExtService] startup failed reading catalog: {}", e.1);
+            return;
+        }
+    };
+    let enabled: Vec<_> = entries.into_iter().filter(|e| e.enabled).collect();
+    if enabled.is_empty() {
+        return;
+    }
+    let mut slot = s.extensions.lock().await;
+    if slot.as_ref().is_some_and(|h| !h.stopped()) {
+        return;
+    }
+    let host = match host::Host::spawn(&root, (&s).into()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[ExtService] startup failed to spawn host: {e}");
+            return;
+        }
+    };
+    let mut activated = 0usize;
+    let mut failed = 0usize;
+    for entry in &enabled {
+        let id = entry.manifest["id"].as_str().unwrap_or("unknown");
+        match catalog::activate(&s, &host, entry).await {
+            Ok(()) => activated += 1,
+            Err(e) => {
+                failed += 1;
+                eprintln!("[ExtService] Failed to activate {id} on startup: {e}");
+            }
+        }
+    }
+    *slot = Some(host);
+    eprintln!(
+        "[ExtService] startup: enabled={} activated={} failed={}",
+        enabled.len(),
+        activated,
+        failed
+    );
+}
+
 pub async fn upgrade(
     State(s): State<Server>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -169,4 +227,18 @@ async fn serve(s: Server, mut socket: WebSocket) {
 }
 fn notice(message: &str) -> Value {
     json!({"type":"notification","level":"error","id":uuid::Uuid::new_v4().to_string(),"message":message})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_skips_in_minimal_mode_without_creating_extensions_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::test_server(dir.path());
+        s.minimal_mode = true;
+        startup(s).await;
+        assert!(!dir.path().join("extensions").exists());
+    }
 }

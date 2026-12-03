@@ -59,6 +59,141 @@ pub fn open(home: &FsPath) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TraceCleanupResult {
+    pub deleted_by_age: usize,
+    pub deleted_by_size: usize,
+    pub freed_bytes: u64,
+}
+
+pub(crate) fn trace_db_size_bytes(db: &Connection) -> u64 {
+    let page_count: i64 = db
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let page_size: i64 = db
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap_or(0);
+    (page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64)
+}
+
+fn incremental_vacuum(db: &Connection) {
+    // SQLite steps this pragma once per freed page.
+    if let Ok(mut stmt) = db.prepare("PRAGMA incremental_vacuum") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while rows.next().ok().flatten().is_some() {}
+        }
+    }
+}
+
+/// Prune `session-trace.db` by age then by size, oldest first (`session-trace-cleanup.ts`).
+/// Returns `None` without creating the database when `session-trace.db` does not exist yet.
+pub(crate) fn cleanup_at(
+    home: &FsPath,
+    retention_days: f64,
+    max_size_mb: f64,
+    now_epoch_ms: i64,
+) -> Option<TraceCleanupResult> {
+    if !home.join("session-trace.db").exists() {
+        return None;
+    }
+    let db = open(home).ok()?;
+    let size_before = trace_db_size_bytes(&db);
+    let days = (retention_days.floor() as i64).max(1);
+    let cutoff = now_epoch_ms.saturating_sub(days.saturating_mul(86_400_000));
+    let deleted_by_age = db
+        .execute("DELETE FROM session_events WHERE ts < ?1", [cutoff])
+        .unwrap_or(0);
+    incremental_vacuum(&db);
+
+    let max_bytes = ((max_size_mb.max(1.0)) as u64).saturating_mul(1024 * 1024);
+    let mut deleted_by_size = 0usize;
+    for _ in 0..40 {
+        let current_bytes = trace_db_size_bytes(&db);
+        if current_bytes <= max_bytes {
+            break;
+        }
+        let row_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM session_events", [], |r| r.get(0))
+            .unwrap_or(0);
+        if row_count <= 0 {
+            break;
+        }
+        let avg = ((current_bytes as f64) / (row_count as f64)).max(1.0);
+        let needed = (((current_bytes - max_bytes) as f64) / avg).ceil() as i64 + 1;
+        let batch = needed.clamp(1, 2_000.min(row_count));
+        let removed = db
+            .execute(
+                "DELETE FROM session_events WHERE rowid IN (SELECT rowid FROM session_events ORDER BY ts ASC LIMIT ?1)",
+                [batch],
+            )
+            .unwrap_or(0);
+        if removed == 0 {
+            break;
+        }
+        deleted_by_size = deleted_by_size.saturating_add(removed);
+        incremental_vacuum(&db);
+    }
+    let _ = db.execute(
+        "DELETE FROM trace_aliases WHERE NOT EXISTS (SELECT 1 FROM session_events e WHERE e.trace_id = trace_aliases.trace_id)",
+        [],
+    );
+    let freed_bytes = size_before.saturating_sub(trace_db_size_bytes(&db));
+    Some(TraceCleanupResult {
+        deleted_by_age,
+        deleted_by_size,
+        freed_bytes,
+    })
+}
+
+async fn run_cleanup_once(s: &Server) {
+    if !s.home.join("session-trace.db").exists() {
+        return;
+    }
+    let limits = crate::api::db(s.clone(), |c| {
+        let stored = crate::basic::settings_store::get(c, "session_trace")?;
+        let days = stored
+            .as_ref()
+            .and_then(|v| v["retention_days"].as_f64())
+            .unwrap_or(30.0);
+        let mb = stored
+            .as_ref()
+            .and_then(|v| v["max_size_mb"].as_f64())
+            .unwrap_or(500.0);
+        Ok((days, mb))
+    })
+    .await;
+    let (days, mb) = match limits {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("[session-trace] cleanup failed reading settings: {}", e.1);
+            return;
+        }
+    };
+    let home = s.home.clone();
+    if let Ok(Some(res)) =
+        tokio::task::spawn_blocking(move || cleanup_at(&home, days, mb, now_ms())).await
+    {
+        let removed = res.deleted_by_age + res.deleted_by_size;
+        if removed > 0 {
+            let freed_mb = res.freed_bytes as f64 / (1024.0 * 1024.0);
+            eprintln!("[session-trace] pruned {removed} rows ({freed_mb:.1} MB freed)");
+        }
+    }
+}
+
+/// Startup + 24-hour periodic retention prune (`src/server/index.ts:1138-1155`).
+pub(crate) async fn schedule_cleanup(s: Server) {
+    let interval_ms = std::env::var("PPM_SESSION_TRACE_CLEANUP_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(86_400_000)
+        .max(50);
+    loop {
+        run_cleanup_once(&s).await;
+        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+    }
+}
+
 fn migrate(db: &Connection) -> rusqlite::Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -1735,6 +1870,65 @@ mod tests {
     fn a_message_is_described_and_its_images_are_hashed_never_copied() {
         let payload = user_message_payload(&json!({"content": "look", "images": [{"mediaType": "image/png", "data": "aGVsbG8="}], "model": "m", "maxTurns": 3, "effort": ""}));
         assert_eq!(payload, json!({"type": "user_message", "text": "look", "images": [{"mediaType": "image/png", "bytes": 5, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}], "model": "m", "maxTurns": 3}));
+    }
+
+    #[test]
+    fn cleanup_skips_missing_db_without_creating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(cleanup_at(dir.path(), 30.0, 500.0, now_ms()).is_none());
+        assert!(!dir.path().join("session-trace.db").exists());
+    }
+
+    #[test]
+    fn cleanup_prunes_by_age_then_by_size_and_drops_orphan_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).unwrap();
+        let now = 2_000_000_000_000i64;
+        let old_ts = now - 40 * 86_400_000;
+        let recent_ts = now - 1_000;
+
+        // Seed an expired trace with an alias, plus enough large recent rows to exceed 1 MB.
+        db.execute(
+            "INSERT INTO session_events(trace_id,seq,turn_id,ts,source,origin,provider_id,ref_id,type,payload_json) VALUES('old-t',1,NULL,?1,'agent','ws','claude',NULL,'text','\"old\"')",
+            [old_ts],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO trace_aliases(alias_id,trace_id,ts) VALUES('old-alias','old-t',?1)",
+            [old_ts],
+        )
+        .unwrap();
+        let blob = "x".repeat(12_000);
+        for i in 0..150i64 {
+            db.execute(
+                "INSERT INTO session_events(trace_id,seq,turn_id,ts,source,origin,provider_id,ref_id,type,payload_json) VALUES('keep-t',?1,NULL,?2,'agent','ws','claude',NULL,'text',?3)",
+                params![i + 1, recent_ts + i, blob],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO trace_aliases(alias_id,trace_id,ts) VALUES('keep-alias','keep-t',?1)",
+            [recent_ts],
+        )
+        .unwrap();
+        assert!(trace_db_size_bytes(&db) > 1024 * 1024);
+        drop(db);
+
+        let res = cleanup_at(dir.path(), 30.0, 1.0, now).unwrap();
+        assert_eq!(res.deleted_by_age, 1);
+        assert!(res.deleted_by_size > 0);
+        assert!(res.freed_bytes > 0);
+
+        let db = open(dir.path()).unwrap();
+        assert!(trace_db_size_bytes(&db) <= 1024 * 1024);
+        let old_alias: i64 = db
+            .query_row("SELECT COUNT(*) FROM trace_aliases WHERE alias_id='old-alias'", [], |r| r.get(0))
+            .unwrap();
+        let keep_alias: i64 = db
+            .query_row("SELECT COUNT(*) FROM trace_aliases WHERE alias_id='keep-alias'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_alias, 0);
+        assert_eq!(keep_alias, 1);
     }
 
 }
