@@ -239,7 +239,8 @@ fn compare_identifiers(a: &str, b: &str) -> i8 {
     if bn {
         return 1;
     }
-    match a.cmp(b) {
+    // JS `a < b` on strings compares UTF-16 code units, not UTF-8 bytes (an astral char sorts below U+E000).
+    match a.encode_utf16().cmp(b.encode_utf16()) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -1463,6 +1464,9 @@ mod tests {
         assert_eq!(compare_semver("99999999999999999999.0.0", "99999999999999999998.0.0"), 0);
         assert_eq!(compare_semver(&format!("{huge}.0.0"), "0.0.0"), 0);
         assert_eq!(compare_semver("\u{feff}v1.2.3\u{a0}", "1.2.3"), 0);
+        // Non-numeric identifiers order by UTF-16 units: U+1F600 (a surrogate pair) is below U+E000.
+        assert_eq!(compare_semver("1.0.0-\u{1F600}", "1.0.0-\u{E000}"), -1);
+        assert_eq!(compare_semver("1.0.0-\u{E000}", "1.0.0-\u{1F600}"), 1);
         assert!(is_prerelease("0.27.0-beta.1"));
         assert!(!is_prerelease("0.27.0"));
         assert!(!is_prerelease("0.27.0+20261203"));
