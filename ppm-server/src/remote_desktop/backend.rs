@@ -2054,6 +2054,11 @@ impl HostBackend for SystemHostBackend {
     }
 
     fn list_displays(&self) -> Vec<RemoteDisplay> {
+        #[cfg(target_os = "macos")]
+        {
+            super::host::list_darwin_displays()
+        }
+        #[cfg(not(target_os = "macos"))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display, .. }) => probe_x11(&display).displays,
             _ => Vec::new(),
