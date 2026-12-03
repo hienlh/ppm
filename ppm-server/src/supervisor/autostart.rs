@@ -1070,12 +1070,42 @@ pub fn stale_windows_task_config(user_home: &Path) -> Option<AutoStartConfig> {
 
 // ─── CLI dispatch (`ppm-server autostart ...`) ───────────────────────────────
 
+/// Commander's spellings of an option's value: `--port=8080`, `--profile=dev`, `-p8080`. A token
+/// that is itself the value of the option before it is left alone.
+fn expand_inline_option_values(rest: &[String]) -> Vec<String> {
+    const VALUE_FLAGS: [&str; 4] = ["--port", "--host", "--profile", "--platform"];
+    let mut out = Vec::with_capacity(rest.len());
+    let mut it = rest.iter();
+    while let Some(tok) = it.next() {
+        if let Some((flag, value)) = tok.split_once('=') {
+            if VALUE_FLAGS.contains(&flag) {
+                out.push(flag.to_owned());
+                out.push(value.to_owned());
+                continue;
+            }
+        }
+        if let Some(value) = tok.strip_prefix("-p").filter(|v| !v.is_empty() && !v.starts_with('-')) {
+            out.push("-p".to_owned());
+            out.push(value.to_owned());
+            continue;
+        }
+        out.push(tok.clone());
+        if VALUE_FLAGS.contains(&tok.as_str()) || tok == "-p" {
+            if let Some(value) = it.next() {
+                out.push(value.clone());
+            }
+        }
+    }
+    out
+}
+
 /// `ppm [--profile x] autostart <enable|disable|status|check-stale>`; `chosen_profile` is the
 /// profile picked before the command (`--profile`/`PPM_PROFILE`), which `enable --profile` must
 /// agree with (TS `commandProfile(options.profile, getDbProfile())`).
 pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> storage::Result<()> {
     let sub = args.get(2).map(String::as_str).unwrap_or("");
-    let rest = args.get(3..).unwrap_or(&[]);
+    let expanded = expand_inline_option_values(args.get(3..).unwrap_or(&[]));
+    let rest = expanded.as_slice();
 
     let mut platform_override: Option<AutoStartPlatform> = None;
     let mut port: u16 = 8080;
@@ -1214,6 +1244,22 @@ fn shell_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_option_values_follow_commander() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            expand_inline_option_values(&v(&["--profile=dev", "--port=8080", "--host=0.0.0.0", "-p9090", "--minimal"])),
+            v(&["--profile", "dev", "--port", "8080", "--host", "0.0.0.0", "-p", "9090", "--minimal"])
+        );
+        // The value of `--host` is left alone even when it looks like an option.
+        assert_eq!(
+            expand_inline_option_values(&v(&["--host", "--port=1", "--share"])),
+            v(&["--host", "--port=1", "--share"])
+        );
+        // Boolean flags take no `=value`: it stays one (unknown) token.
+        assert_eq!(expand_inline_option_values(&v(&["--minimal=1"])), v(&["--minimal=1"]));
+    }
 
     fn sample_cfg() -> AutoStartConfig {
         AutoStartConfig {

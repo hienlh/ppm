@@ -313,7 +313,7 @@ fn cmd_backup(profile: Option<&str>, args: &[String]) {
             std::process::exit(1);
         }
     };
-    if let Err(e) = crate::database::backup::run_backup_cli(&parsed.normalized(), &db_path) {
+    if let Err(e) = crate::database::backup::run_backup_cli(as_json, &db_path) {
         eprintln!("Backup failed: {e}");
         std::process::exit(1);
     }
@@ -357,7 +357,15 @@ fn cmd_restore(profile: Option<&str>, args: &[String]) {
     if !list_only && !in_ai_chat() {
         let _ = storage::data_home();
     }
-    if let Err(e) = crate::database::backup::run_restore_cli(&parsed.normalized(), &db_path) {
+    if let Err(e) = crate::database::backup::run_restore_cli(
+        &crate::database::backup::RestoreCliArgs {
+            list: list_only,
+            force: parsed.has("--force"),
+            json: as_json,
+            backup: parsed.operands.first().cloned(),
+        },
+        &db_path,
+    ) {
         if e.starts_with("Restore refused:") || e.starts_with("No snapshot to restore") {
             eprintln!("{e}");
         } else {

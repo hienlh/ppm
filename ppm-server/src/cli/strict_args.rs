@@ -27,17 +27,6 @@ impl Parsed {
     pub fn has(&self, flag: &str) -> bool {
         self.flags.iter().any(|f| f == flag)
     }
-
-    /// `flags`, then `--`, then the operands: a form in which an operand that starts with `-`
-    /// can never be read as a flag again.
-    pub fn normalized(&self) -> Vec<String> {
-        let mut out = self.flags.clone();
-        if !self.operands.is_empty() {
-            out.push("--".into());
-            out.extend(self.operands.iter().cloned());
-        }
-        out
-    }
 }
 
 /// Parses `args` (the tokens after the command name) the way Commander does: options and
@@ -245,6 +234,5 @@ mod tests {
             panic!("operand after -- runs");
         };
         assert_eq!(p.operands, vec!["--weird"]);
-        assert_eq!(p.normalized(), vec!["--", "--weird"]);
     }
 }

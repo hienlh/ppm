@@ -252,6 +252,27 @@ for (const side of SIDES) {
     JSON.stringify(before) === JSON.stringify(after) && portNow.stdout.includes("8777"),
     { before, after, portNow },
   );
+  // An operand after `--` is a file name, never a flag: `restore -- --list` must not list and
+  // `restore -- --force` must not force. Nothing is restored (the sentinel stays).
+  for (const word of ["--list", "--force", "--json"]) {
+    const r = await runCli(side, ["restore", "--", word]);
+    check(
+      `${side}: restore -- ${word} treats it as a snapshot name`,
+      r.exitCode === 1 &&
+        r.stderr.includes(`Backup not found: ${word}`) &&
+        !r.stdout.includes("Snapshots in") &&
+        !r.stdout.includes("No snapshots"),
+      { exitCode: r.exitCode, stderr: r.stderr, stdout: r.stdout },
+    );
+  }
+  const aiDash = await runCli(side, ["restore", "--", "--list"], { PPM_AI_CHAT: "1" });
+  check(
+    `${side}: restore -- --list from an AI chat is still a restore and is refused`,
+    aiDash.exitCode === 1 && aiDash.stderr.includes("Restore refused:") && !aiDash.stdout.includes("Snapshots in"),
+    aiDash,
+  );
+  const portAfterDash = await runCli(side, ["config", "get", "port"]);
+  check(`${side}: no restore ran for the -- operands`, portAfterDash.stdout.includes("8777"), portAfterDash);
   // Help and version still answer, from any position.
   const help = await runCli(side, ["restore", "--lsit", "-h"]);
   const ver = await runCli(side, ["backup", "-V"]);
@@ -286,6 +307,9 @@ for (const side of SIDES) {
     { name: "autostart enable --profile dev", args: ["autostart", "enable", "--profile", "dev"], env: {}, exit: 0, profile: "dev" },
     { name: "PPM_PROFILE=dev autostart enable", args: ["autostart", "enable"], env: { PPM_PROFILE: "dev" }, exit: 0, profile: "dev" },
     { name: "--profile=default overrides PPM_PROFILE=dev", args: ["--profile=default", "autostart", "enable"], env: { PPM_PROFILE: "dev" }, exit: 0, profile: "default" },
+    { name: "autostart enable --profile=dev (inline value)", args: ["autostart", "enable", "--profile=dev"], env: {}, exit: 0, profile: "dev" },
+    { name: "autostart enable --port=8123 --profile=dev", args: ["autostart", "enable", "--port=8123", "--profile=dev"], env: {}, exit: 0, profile: "dev" },
+    { name: "--profile dev vs enable --profile=prod is refused", args: ["--profile", "dev", "autostart", "enable", "--profile=prod"], env: {}, exit: 1, profile: "no-unit", stderr: "Two profiles were given" },
     { name: "--profile dev vs enable --profile prod is refused", args: ["--profile", "dev", "autostart", "enable", "--profile", "prod"], env: {}, exit: 1, profile: "no-unit", stderr: "Two profiles were given" },
     { name: "PPM_PROFILE=dev vs enable --profile prod is refused", args: ["autostart", "enable", "--profile", "prod"], env: { PPM_PROFILE: "dev" }, exit: 1, profile: "no-unit", stderr: "Two profiles were given" },
   ];

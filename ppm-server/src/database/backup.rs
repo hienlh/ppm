@@ -1036,22 +1036,17 @@ where
 // CLI subcommands (`ppm backup` / `ppm restore`, TS `backup-cmd.ts`)
 // ---------------------------------------------------------------------------
 
-/// The restore operand: the tokens that are not options, plus everything after `--`.
-fn cli_operands(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest_are_operands = false;
-    for a in args {
-        if rest_are_operands || !a.starts_with('-') || a == "-" {
-            out.push(a.clone());
-        } else if a == "--" {
-            rest_are_operands = true;
-        }
-    }
-    out
+/// What `ppm restore` was given, already parsed: the action never re-reads argv, so an operand
+/// that looks like a flag (`restore -- --list`) stays a file name.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RestoreCliArgs {
+    pub list: bool,
+    pub force: bool,
+    pub json: bool,
+    pub backup: Option<String>,
 }
 
-pub(crate) fn run_backup_cli(args: &[String], db_path: &Path) -> Result<BackupResult, String> {
-    let as_json = args.iter().any(|a| a == "--json");
+pub(crate) fn run_backup_cli(as_json: bool, db_path: &Path) -> Result<BackupResult, String> {
     let result = backup_db_sync(BackupReason::Manual, BackupOptions::for_path(db_path))?;
     if as_json {
         let mut obj = json!({
@@ -1082,22 +1077,21 @@ pub(crate) fn run_backup_cli(args: &[String], db_path: &Path) -> Result<BackupRe
 }
 
 pub(crate) fn run_restore_cli(
-    args: &[String],
+    args: &RestoreCliArgs,
     db_path: &Path,
 ) -> Result<Option<RestoreResult>, String> {
     run_restore_cli_with(args, db_path, in_ai_chat())
 }
 
 fn run_restore_cli_with(
-    args: &[String],
+    args: &RestoreCliArgs,
     db_path: &Path,
     ai_chat: bool,
 ) -> Result<Option<RestoreResult>, String> {
-    let list_only = args.iter().any(|a| a == "--list");
-    let force = args.iter().any(|a| a == "--force");
-    let as_json = args.iter().any(|a| a == "--json");
-    let positionals = cli_operands(args);
-    let backup_arg = positionals.first().map(String::as_str);
+    let list_only = args.list;
+    let force = args.force;
+    let as_json = args.json;
+    let backup_arg = args.backup.as_deref();
 
     if !list_only && ai_chat {
         return Err(
@@ -1636,14 +1630,8 @@ mod tests {
         }
 
         // Manual CLI backup for each profile writes to its own stem with its own sentinel.
-        // Operands are the non-option tokens plus everything after `--`.
-        assert_eq!(
-            cli_operands(&["--force".into(), "my-snap.db".into(), "--".into(), "--odd".into()]),
-            vec!["my-snap.db".to_owned(), "--odd".to_owned()]
-        );
-
-        let def_res = run_backup_cli(&[], &default_db).unwrap();
-        let dev_res = run_backup_cli(&[], &dev_db).unwrap();
+        let def_res = run_backup_cli(false, &default_db).unwrap();
+        let dev_res = run_backup_cli(false, &dev_db).unwrap();
         assert!(def_res
             .path
             .file_name()
@@ -1687,9 +1675,9 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(run_restore_cli_with(&["--list".into()], &dev_db, true).is_ok());
-        assert!(run_restore_cli_with(&[], &dev_db, true).is_err());
-        let restored = run_restore_cli_with(&[], &dev_db, false)
+        assert!(run_restore_cli_with(&RestoreCliArgs { list: true, ..Default::default() }, &dev_db, true).is_ok());
+        assert!(run_restore_cli_with(&RestoreCliArgs::default(), &dev_db, true).is_err());
+        let restored = run_restore_cli_with(&RestoreCliArgs::default(), &dev_db, false)
             .unwrap()
             .unwrap();
         assert_eq!(restored.db_path, dev_db);
