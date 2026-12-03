@@ -204,10 +204,6 @@ fn main() -> storage::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("__smart_judge_check__") {
         return smart_approval::run_smart_judge_check_cli().map_err(Into::into);
     }
-    if std::env::args().nth(1).as_deref() == Some("autostart") {
-        let args: Vec<String> = std::env::args().collect();
-        return supervisor::autostart::run_autostart_cli(&args);
-    }
     if std::env::args().nth(1).as_deref() == Some("__ensure_supervisor__") {
         let args: Vec<String> = std::env::args().collect();
         return supervisor::watchdog::run_ensure_supervisor_cli(&args);

@@ -2,9 +2,13 @@
 //   - `ppm backup [--json]` (human banner + JSON no-banner)
 //   - `ppm restore [--list] [--force] [--json] [backup]` (list isolation, AI chat refusal vs --list, restore round-trip)
 //   - Unified `--profile` parser (`--profile dev`, `--profile=default` overriding `PPM_PROFILE=dev`,
-//     whitespace rejection, and conflicting global vs subcommand profile refusal on Rust).
+//     whitespace rejection); `backup`/`restore` take no `--profile` of their own.
+//   - Unknown options and surplus operands refused up front with Commander's wording (a mistyped
+//     `restore --lsit` must not restore), checked against a sentinel DB and snapshot list.
+//   - `autostart enable` honours the profile chosen before the command and refuses a different
+//     one (stub systemctl/loginctl, scratch HOME).
 // Strictly isolated inside `bwrap --unshare-all` with scratch homes.
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const HOMES = {
   ts: process.env.PPM_HOME || "/scratch/reference",
@@ -47,7 +51,7 @@ async function runCli(side, args, extraEnv = {}) {
       : ["/tools/ppm-server", ...args];
   const proc = Bun.spawn(cmd, {
     cwd: "/oracle",
-    env: baseEnv(extraEnv),
+    env: Object.fromEntries(Object.entries(baseEnv(extraEnv)).filter(([, v]) => v !== null)),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -210,26 +214,95 @@ for (const side of SIDES) {
   );
 }
 
-// Rust ops-gaps preserved behavior: subcommand `--profile` works and conflicting global+subcommand is refused
-{
-  const subOk = await runCli("rs", ["backup", "--profile", "dev", "--json"]);
-  let subParsed = null;
-  try {
-    subParsed = JSON.parse(subOk.stdout);
-  } catch {}
-  const conflict = await runCli("rs", ["--profile", "dev", "backup", "--profile", "prod"]);
-  const envConflict = await runCli("rs", ["backup", "--profile", "default"], { PPM_PROFILE: "dev" });
+// `backup` and `restore` declare no `--profile` of their own (Commander refuses it), and refuse every
+// unknown option / surplus operand BEFORE doing any work: a mistyped `--list` must not restore.
+for (const side of SIDES) {
+  const home = HOMES[side];
+  const snapshots = () =>
+    readdirSync(`${home}/backups`).filter((n) => n.endsWith(".db")).sort();
+  await runCli(side, ["config", "set", "port", "8777"]);
+  const before = snapshots();
+  const cases = [
+    [["backup", "--profile", "dev", "--json"], "error: unknown option '--profile'"],
+    [["--profile", "dev", "backup", "--profile", "prod"], "error: unknown option '--profile'"],
+    [["backup", "--foo"], "error: unknown option '--foo'"],
+    [["backup", "extra"], "error: too many arguments for 'backup'. Expected 0 arguments but got 1."],
+    [["restore", "--lsit"], "error: unknown option '--lsit'\n(Did you mean --list?)"],
+    [["restore", "--list", "--jsno"], "error: unknown option '--jsno'\n(Did you mean --json?)"],
+    [["restore", "-x"], "error: unknown option '-x'"],
+    [["restore", "--json=1"], "error: unknown option '--json=1'\n(Did you mean --json?)"],
+    [["restore", "a", "b"], "error: too many arguments for 'restore'. Expected 1 argument but got 2."],
+    [["restore", "--force", "--lsit", "--json"], "error: unknown option '--lsit'\n(Did you mean --list?)"],
+  ];
+  const results = [];
+  for (const [args, expected] of cases) {
+    const r = await runCli(side, args);
+    results.push({ args, exitCode: r.exitCode, stderr: r.stderr.trim(), stdout: r.stdout });
+    check(
+      `${side}: ${args.join(" ")} is refused up front`,
+      r.exitCode === 1 && r.stderr.trim() === expected && r.stdout === "",
+      { args, exitCode: r.exitCode, stderr: r.stderr, stdout: r.stdout },
+    );
+  }
+  // Sentinel: nothing was snapshotted or restored by any of the refused commands.
+  const after = snapshots();
+  const portNow = await runCli(side, ["config", "get", "port"]);
   check(
-    "rs: ops-gaps subcommand --profile works and conflicting profiles are refused",
-    subOk.exitCode === 0 &&
-      subParsed !== null &&
-      subParsed.path.includes("ppm.dev-") &&
-      conflict.exitCode !== 0 &&
-      conflict.stderr.includes("Two profiles were given") &&
-      envConflict.exitCode !== 0 &&
-      envConflict.stderr.includes("Two profiles were given"),
-    { subOk, conflict, envConflict },
+    `${side}: refused backup/restore left the database and the snapshots alone`,
+    JSON.stringify(before) === JSON.stringify(after) && portNow.stdout.includes("8777"),
+    { before, after, portNow },
   );
+  // Help and version still answer, from any position.
+  const help = await runCli(side, ["restore", "--lsit", "-h"]);
+  const ver = await runCli(side, ["backup", "-V"]);
+  check(
+    `${side}: -h and -V answer even beside an unknown option`,
+    help.exitCode === 0 &&
+      help.stdout.includes("Usage: ppm restore [options] [backup]") &&
+      ver.exitCode === 0 &&
+      /^\d+\.\d+\.\d+/.test(ver.stdout.trim()),
+    { help, ver },
+  );
+}
+
+// `autostart enable` reads the profile chosen before the command (`--profile`, `PPM_PROFILE`) and
+// refuses a different one given to `enable`. Driven through stub `systemctl`/`loginctl`: no real
+// service manager is touched and the unit lands in a scratch HOME.
+{
+  mkdirSync("/scratch/stubs", { recursive: true });
+  for (const name of ["systemctl", "loginctl"]) {
+    writeFileSync(`/scratch/stubs/${name}`, "#!/bin/sh\nexit 0\n");
+    chmodSync(`/scratch/stubs/${name}`, 0o755);
+  }
+  const profileOf = (home) => {
+    const unit = `${home}/.config/systemd/user/ppm.service`;
+    if (!existsSync(unit)) return "no-unit";
+    const exec = readFileSync(unit, "utf8").split("\n").find((l) => l.startsWith("ExecStart=")) ?? "";
+    const m = exec.match(/__supervise__\s+\d+\s+(\S+)(?:\s+(\S+))?/);
+    return m && m[2] && !m[2].startsWith("--") ? m[2] : "default";
+  };
+  const autostartCases = [
+    { name: "--profile dev autostart enable", args: ["--profile", "dev", "autostart", "enable"], env: {}, exit: 0, profile: "dev" },
+    { name: "autostart enable --profile dev", args: ["autostart", "enable", "--profile", "dev"], env: {}, exit: 0, profile: "dev" },
+    { name: "PPM_PROFILE=dev autostart enable", args: ["autostart", "enable"], env: { PPM_PROFILE: "dev" }, exit: 0, profile: "dev" },
+    { name: "--profile=default overrides PPM_PROFILE=dev", args: ["--profile=default", "autostart", "enable"], env: { PPM_PROFILE: "dev" }, exit: 0, profile: "default" },
+    { name: "--profile dev vs enable --profile prod is refused", args: ["--profile", "dev", "autostart", "enable", "--profile", "prod"], env: {}, exit: 1, profile: "no-unit", stderr: "Two profiles were given" },
+    { name: "PPM_PROFILE=dev vs enable --profile prod is refused", args: ["autostart", "enable", "--profile", "prod"], env: { PPM_PROFILE: "dev" }, exit: 1, profile: "no-unit", stderr: "Two profiles were given" },
+  ];
+  for (const side of SIDES) {
+    const home = `/scratch/autostart-home-${side}`;
+    for (const c of autostartCases) {
+      rmSync(home, { recursive: true, force: true });
+      mkdirSync(home, { recursive: true });
+      const r = await runCli(side, c.args, { HOME: home, USER: "tester", PATH: "/scratch/stubs:/tools:/usr/bin", PPM_RS_HOME: null, PPM_HOME: null, ...c.env });
+      const got = profileOf(home);
+      check(
+        `${side}: autostart profile: ${c.name}`,
+        r.exitCode === c.exit && got === c.profile && (!c.stderr || r.stderr.includes(c.stderr)),
+        { exitCode: r.exitCode, got, stderr: r.stderr, stdout: r.stdout },
+      );
+    }
+  }
 }
 
 console.log(`\nSUMMARY: ${passed} passed, ${failed} failed`);

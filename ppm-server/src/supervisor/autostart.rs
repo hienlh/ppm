@@ -1070,7 +1070,10 @@ pub fn stale_windows_task_config(user_home: &Path) -> Option<AutoStartConfig> {
 
 // ─── CLI dispatch (`ppm-server autostart ...`) ───────────────────────────────
 
-pub fn run_autostart_cli(args: &[String]) -> storage::Result<()> {
+/// `ppm [--profile x] autostart <enable|disable|status|check-stale>`; `chosen_profile` is the
+/// profile picked before the command (`--profile`/`PPM_PROFILE`), which `enable --profile` must
+/// agree with (TS `commandProfile(options.profile, getDbProfile())`).
+pub fn run_autostart_cli(args: &[String], chosen_profile: Option<&str>) -> storage::Result<()> {
     let sub = args.get(2).map(String::as_str).unwrap_or("");
     let rest = args.get(3..).unwrap_or(&[]);
 
@@ -1123,6 +1126,13 @@ pub fn run_autostart_cli(args: &[String]) -> storage::Result<()> {
 
     match sub {
         "enable" => {
+            let profile = match crate::cli::profile_argv::command_profile(profile.as_deref(), chosen_profile) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("  ✗  {e}");
+                    std::process::exit(1);
+                }
+            };
             let exe_path = env::current_exe()?;
             let cfg = AutoStartConfig {
                 port,

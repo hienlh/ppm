@@ -10,6 +10,7 @@ mod logs;
 pub(crate) mod profile_argv;
 mod projects;
 pub(crate) mod qr;
+mod strict_args;
 
 use crate::{
     basic::{settings_config, system_procs::redact_secrets},
@@ -17,9 +18,7 @@ use crate::{
     storage,
 };
 use client::{in_ai_chat, note_direct_write, CliClient, CliContext, ClientError};
-use profile_argv::{
-    resolve_cli_profile, resolve_command_profile, ProfileArgv, PROFILE_ENV,
-};
+use profile_argv::{resolve_cli_profile, ProfileArgv, PROFILE_ENV};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{env, fs, path::Path, process::Command, time::Duration};
@@ -131,7 +130,7 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "autostart" => {
-            return crate::supervisor::autostart::run_autostart_cli(&parsed.argv);
+            return crate::supervisor::autostart::run_autostart_cli(&parsed.argv, profile.as_deref());
         }
         "status" => {
             let ctx = match CliContext::from_profile(profile, parsed.instance) {
@@ -238,11 +237,11 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
             return Ok(());
         }
         "backup" => {
-            cmd_backup(parsed.profile.as_deref(), env_profile.as_deref(), &cmd_args[1..]);
+            cmd_backup(profile.as_deref(), &cmd_args[1..]);
             return Ok(());
         }
         "restore" => {
-            cmd_restore(parsed.profile.as_deref(), env_profile.as_deref(), &cmd_args[1..]);
+            cmd_restore(profile.as_deref(), &cmd_args[1..]);
             return Ok(());
         }
         other => {
@@ -252,18 +251,51 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
     }
 }
 
-fn cmd_backup(global_profile: Option<&str>, env_profile: Option<&str>, args: &[String]) {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!(
-            "Usage: ppm backup [options]\n\n\
-             Snapshot the PPM config database now\n\n\
-             Options:\n\
-             \x20 --json      Output as JSON\n\
-             \x20 -h, --help  display help for command"
-        );
-        return;
+const BACKUP_SPEC: strict_args::Spec =
+    strict_args::Spec { command: "backup", flags: &["--json"], operands: 0 };
+const RESTORE_SPEC: strict_args::Spec = strict_args::Spec {
+    command: "restore",
+    flags: &["--list", "--force", "--json"],
+    operands: 1,
+};
+
+/// Checks a command's options the way Commander does, before the banner or any work: refused
+/// options and surplus operands exit 1, `-h`/`-V` answer and return `None`.
+fn strict_args_or_exit(
+    spec: &strict_args::Spec,
+    args: &[String],
+    help: &str,
+) -> Option<strict_args::Parsed> {
+    match strict_args::parse(spec, args) {
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+        Ok(strict_args::Outcome::Help) => {
+            println!("{help}");
+            None
+        }
+        Ok(strict_args::Outcome::Version) => {
+            println!("{VERSION}");
+            None
+        }
+        Ok(strict_args::Outcome::Run(p)) => Some(p),
     }
-    let as_json = args.iter().any(|a| a == "--json");
+}
+
+fn cmd_backup(profile: Option<&str>, args: &[String]) {
+    let Some(parsed) = strict_args_or_exit(
+        &BACKUP_SPEC,
+        args,
+        "Usage: ppm backup [options]\n\n\
+         Snapshot the PPM config database now\n\n\
+         Options:\n\
+         \x20 --json      Output as JSON\n\
+         \x20 -h, --help  display help for command",
+    ) else {
+        return;
+    };
+    let as_json = parsed.has("--json");
     if !as_json {
         print_banner();
     }
@@ -274,50 +306,37 @@ fn cmd_backup(global_profile: Option<&str>, env_profile: Option<&str>, args: &[S
             std::process::exit(1);
         }
     };
-    let (sub_profile, _) = match crate::database::backup::parse_cli_profile_and_positionals(args) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("✗ {e}");
-            std::process::exit(1);
-        }
-    };
-    let effective = match resolve_command_profile(global_profile, sub_profile.as_deref(), env_profile) {
+    let db_path = match storage::db_path_for(&home, profile) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("✗ {e}");
             std::process::exit(1);
         }
     };
-    let db_path = match storage::db_path_for(&home, effective.as_deref()) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("✗ {e}");
-            std::process::exit(1);
-        }
-    };
-    if let Err(e) = crate::database::backup::run_backup_cli(args, &db_path) {
+    if let Err(e) = crate::database::backup::run_backup_cli(&parsed.normalized(), &db_path) {
         eprintln!("Backup failed: {e}");
         std::process::exit(1);
     }
 }
 
-fn cmd_restore(global_profile: Option<&str>, env_profile: Option<&str>, args: &[String]) {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!(
-            "Usage: ppm restore [options] [backup]\n\n\
-             Restore the PPM config database from a snapshot (refused from an AI chat; --list is not)\n\n\
-             Arguments:\n\
-             \x20 backup      Snapshot filename or path (default: the newest one)\n\n\
-             Options:\n\
-             \x20 --list      List available snapshots and exit\n\
-             \x20 --force     Restore even while PPM is running (stop it first when you can)\n\
-             \x20 --json      Output as JSON\n\
-             \x20 -h, --help  display help for command"
-        );
+fn cmd_restore(profile: Option<&str>, args: &[String]) {
+    let Some(parsed) = strict_args_or_exit(
+        &RESTORE_SPEC,
+        args,
+        "Usage: ppm restore [options] [backup]\n\n\
+         Restore the PPM config database from a snapshot (refused from an AI chat; --list is not)\n\n\
+         Arguments:\n\
+         \x20 backup      Snapshot filename or path (default: the newest one)\n\n\
+         Options:\n\
+         \x20 --list      List available snapshots and exit\n\
+         \x20 --force     Restore even while PPM is running (stop it first when you can)\n\
+         \x20 --json      Output as JSON\n\
+         \x20 -h, --help  display help for command",
+    ) else {
         return;
-    }
-    let as_json = args.iter().any(|a| a == "--json");
-    let list_only = args.iter().any(|a| a == "--list");
+    };
+    let as_json = parsed.has("--json");
+    let list_only = parsed.has("--list");
     if !as_json {
         print_banner();
     }
@@ -328,21 +347,7 @@ fn cmd_restore(global_profile: Option<&str>, env_profile: Option<&str>, args: &[
             std::process::exit(1);
         }
     };
-    let (sub_profile, _) = match crate::database::backup::parse_cli_profile_and_positionals(args) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("✗ {e}");
-            std::process::exit(1);
-        }
-    };
-    let effective = match resolve_command_profile(global_profile, sub_profile.as_deref(), env_profile) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("✗ {e}");
-            std::process::exit(1);
-        }
-    };
-    let db_path = match storage::db_path_for(&home, effective.as_deref()) {
+    let db_path = match storage::db_path_for(&home, profile) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("✗ {e}");
@@ -352,7 +357,7 @@ fn cmd_restore(global_profile: Option<&str>, env_profile: Option<&str>, args: &[
     if !list_only && !in_ai_chat() {
         let _ = storage::data_home();
     }
-    if let Err(e) = crate::database::backup::run_restore_cli(args, &db_path) {
+    if let Err(e) = crate::database::backup::run_restore_cli(&parsed.normalized(), &db_path) {
         if e.starts_with("Restore refused:") || e.starts_with("No snapshot to restore") {
             eprintln!("{e}");
         } else {

@@ -1036,31 +1036,18 @@ where
 // CLI subcommands (`ppm backup` / `ppm restore`, TS `backup-cmd.ts`)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn parse_cli_profile_and_positionals(
-    args: &[String],
-) -> Result<(Option<String>, Vec<String>), String> {
-    let mut profile: Option<String> = None;
-    let mut positionals = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--profile" {
-            let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) else {
-                return Err("--profile needs a value".into());
-            };
-            profile = Some(val.clone());
-            i += 2;
-        } else if let Some(val) = a.strip_prefix("--profile=") {
-            profile = Some(val.to_owned());
-            i += 1;
-        } else if a.starts_with('-') {
-            i += 1;
-        } else {
-            positionals.push(a.to_owned());
-            i += 1;
+/// The restore operand: the tokens that are not options, plus everything after `--`.
+fn cli_operands(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest_are_operands = false;
+    for a in args {
+        if rest_are_operands || !a.starts_with('-') || a == "-" {
+            out.push(a.clone());
+        } else if a == "--" {
+            rest_are_operands = true;
         }
     }
-    Ok((profile, positionals))
+    out
 }
 
 pub(crate) fn run_backup_cli(args: &[String], db_path: &Path) -> Result<BackupResult, String> {
@@ -1109,7 +1096,7 @@ fn run_restore_cli_with(
     let list_only = args.iter().any(|a| a == "--list");
     let force = args.iter().any(|a| a == "--force");
     let as_json = args.iter().any(|a| a == "--json");
-    let (_, positionals) = parse_cli_profile_and_positionals(args)?;
+    let positionals = cli_operands(args);
     let backup_arg = positionals.first().map(String::as_str);
 
     if !list_only && ai_chat {
@@ -1649,25 +1636,14 @@ mod tests {
         }
 
         // Manual CLI backup for each profile writes to its own stem with its own sentinel.
-        let (p_flag, pos) = parse_cli_profile_and_positionals(&[
-            "--profile".into(),
-            "dev".into(),
-            "my-snap.db".into(),
-        ])
-        .unwrap();
-        assert_eq!(p_flag.as_deref(), Some("dev"));
-        assert_eq!(pos, vec!["my-snap.db".to_owned()]);
+        // Operands are the non-option tokens plus everything after `--`.
         assert_eq!(
-            parse_cli_profile_and_positionals(&["--profile=dev".into()])
-                .unwrap()
-                .0
-                .as_deref(),
-            Some("dev")
+            cli_operands(&["--force".into(), "my-snap.db".into(), "--".into(), "--odd".into()]),
+            vec!["my-snap.db".to_owned(), "--odd".to_owned()]
         );
-        assert!(parse_cli_profile_and_positionals(&["--profile".into()]).is_err());
 
         let def_res = run_backup_cli(&[], &default_db).unwrap();
-        let dev_res = run_backup_cli(&["--profile".into(), "dev".into()], &dev_db).unwrap();
+        let dev_res = run_backup_cli(&[], &dev_db).unwrap();
         assert!(def_res
             .path
             .file_name()
@@ -1713,7 +1689,7 @@ mod tests {
         }
         assert!(run_restore_cli_with(&["--list".into()], &dev_db, true).is_ok());
         assert!(run_restore_cli_with(&[], &dev_db, true).is_err());
-        let restored = run_restore_cli_with(&["--profile".into(), "dev".into()], &dev_db, false)
+        let restored = run_restore_cli_with(&[], &dev_db, false)
             .unwrap()
             .unwrap();
         assert_eq!(restored.db_path, dev_db);
