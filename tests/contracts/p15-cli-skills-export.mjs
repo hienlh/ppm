@@ -297,6 +297,11 @@ writeFileSync(
   join(skillsProj, ".claude/commands/review.md"),
   "---\ndescription: Review current diff\nargument-hint: <branch>\n---\nReview\n",
 );
+// A valid description with a lone 0xff in the body: TS reads utf-8 and replaces the byte.
+writeFileSync(
+  join(skillsProj, ".claude/commands/demo.md"),
+  Buffer.concat([Buffer.from("---\ndescription: Demo command\n---\nbody "), Buffer.from([0xff])]),
+);
 writeFileSync(
   join(skillsProj, ".agents/skills/codex-only/SKILL.md"),
   "---\nname: codex-only\ndescription: Agents ecosystem skill\n---\nCodex\n",
@@ -353,6 +358,45 @@ for (const side of SIDES) {
         (s) => s.name === "deploy" && s.source === "user-claude" && s.shadowedBy?.source === "project-ppm",
       ),
     { exitCode: listRes.exitCode, stdout: listRes.stdout.slice(0, 600) },
+  );
+
+  // The invalid-UTF-8 command is still listed and answers `info`, like TS.
+  const demoItem = (listParsed?.active || []).find((i) => i.name === "demo");
+  const demoInfo = await runCli(side, ["skills", "info", "demo", "--json"], {
+    env: skillsEnv,
+    cwd: skillsProj,
+  });
+  let demoInfoParsed = null;
+  try {
+    demoInfoParsed = JSON.parse(demoInfo.stdout);
+  } catch {}
+  check(
+    `${side}: a command whose body has an invalid UTF-8 byte is still listed and found by info`,
+    demoItem?.type === "command" &&
+      demoItem?.description === "Demo command" &&
+      demoInfo.exitCode === 0 &&
+      demoInfoParsed?.name === "demo",
+    { demoItem, info: demoInfo.stdout.slice(0, 300) },
+  );
+
+  // The bundled `ppm` skill comes from the built artifact itself: the Rust binary sits in /tools
+  // with no assets beside it (and the working directory is never searched), so this passes only
+  // when the skill embedded in the executable is exposed.
+  const bundledInfo = await runCli(side, ["skills", "info", "ppm", "--json"], {
+    env: skillsEnv,
+    cwd: "/scratch",
+  });
+  let bundledParsed = null;
+  try {
+    bundledParsed = JSON.parse(bundledInfo.stdout);
+  } catch {}
+  check(
+    `${side}: skills info ppm finds the bundled skill in an empty project and HOME`,
+    bundledInfo.exitCode === 0 &&
+      bundledParsed?.name === "ppm" &&
+      bundledParsed?.source === "bundled" &&
+      String(bundledParsed?.filePath || "").endsWith("/skills/ppm/SKILL.md"),
+    { exitCode: bundledInfo.exitCode, stdout: bundledInfo.stdout.slice(0, 300) },
   );
 
   // TS quirk, kept on purpose: `skills` declares `--project` and so does each subcommand, the

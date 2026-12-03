@@ -9,6 +9,7 @@ use super::{
     export::{resolve_path, user_home_dir},
     print_banner,
 };
+use crate::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -159,7 +160,7 @@ fn add_root(
 }
 
 fn read_enabled_plugins(file_path: &Path) -> Map<String, Value> {
-    let Ok(raw) = fs::read_to_string(file_path) else {
+    let Ok(raw) = read_text_lossy(file_path) else {
         return Map::new();
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -195,7 +196,7 @@ struct InstalledPlugin {
 }
 
 fn resolve_installed_plugins(plugins_dir: &Path) -> Vec<InstalledPlugin> {
-    if let Ok(raw) = fs::read_to_string(plugins_dir.join("installed_plugins.json")) {
+    if let Ok(raw) = read_text_lossy(plugins_dir.join("installed_plugins.json")) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
             let mut installs = Vec::new();
             if let Some(plugins) = parsed.get("plugins").and_then(Value::as_object) {
@@ -238,7 +239,7 @@ fn resolve_plugin_name(plugin: &InstalledPlugin) -> String {
             return prefix.to_owned();
         }
     }
-    if let Ok(raw) = fs::read_to_string(plugin.path.join(".claude-plugin").join("plugin.json")) {
+    if let Ok(raw) = read_text_lossy(plugin.path.join(".claude-plugin").join("plugin.json")) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
             if let Some(name) = parsed
                 .get("name")
@@ -258,8 +259,10 @@ fn resolve_plugin_name(plugin: &InstalledPlugin) -> String {
         .to_owned()
 }
 
-/// TS reads `<package root>/assets/skills`, never the working directory; the Rust counterpart is the
-/// `assets/skills` folder beside the executable (or one or two levels up).
+/// TS reads `<package root>/assets/skills`, never the working directory. The Rust counterpart is an
+/// `assets/skills` folder beside the executable (or one or two levels up); a plain `cargo build`
+/// or a copied binary has none, so the skill embedded in the executable is written to
+/// `<PPM dir>/bundled-skills/skills` (only when missing or different) and used from there.
 fn detect_bundled_skills_dir() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -271,7 +274,27 @@ fn detect_bundled_skills_dir() -> Option<PathBuf> {
             }
         }
     }
-    None
+    let home = storage::data_home_path().ok()?;
+    materialize_embedded_skills(&home.join("bundled-skills").join("skills"))
+}
+
+/// Writes the embedded `ppm` skill under `<root>/ppm`, leaving files that already match alone.
+/// `None` when it cannot be written (the skill is then simply not listed, as when TS has no assets).
+fn materialize_embedded_skills(root: &Path) -> Option<PathBuf> {
+    for (rel, content) in super::export::BUNDLED_SKILL_FILES {
+        let dest = root.join("ppm").join(rel);
+        if fs::read(&dest).is_ok_and(|b| b == content.as_bytes()) {
+            continue;
+        }
+        fs::create_dir_all(dest.parent()?).ok()?;
+        fs::write(&dest, content).ok()?;
+    }
+    Some(root.to_path_buf())
+}
+
+/// TS `readFileSync(path, "utf-8")`: invalid bytes become U+FFFD instead of failing the read.
+fn read_text_lossy(path: impl AsRef<Path>) -> std::io::Result<String> {
+    fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 pub(crate) struct DiscoverEnv<'a> {
@@ -545,7 +568,7 @@ fn load_items_from_root(root: &SkillRoot) -> Vec<SlashItemWithSource> {
                 if !file.to_string_lossy().ends_with(".md") {
                     continue;
                 }
-                let Ok(content) = fs::read_to_string(&file) else {
+                let Ok(content) = read_text_lossy(&file) else {
                     continue;
                 };
                 let meta = parse_frontmatter(&content);
@@ -581,7 +604,7 @@ fn load_items_from_root(root: &SkillRoot) -> Vec<SlashItemWithSource> {
                 if !file.to_string_lossy().ends_with(".md") {
                     continue;
                 }
-                let Ok(content) = fs::read_to_string(&file) else {
+                let Ok(content) = read_text_lossy(&file) else {
                     continue;
                 };
                 let meta = parse_frontmatter(&content);
@@ -621,7 +644,7 @@ fn load_items_from_root(root: &SkillRoot) -> Vec<SlashItemWithSource> {
                 if file.file_name().and_then(|s| s.to_str()) != Some("SKILL.md") {
                     continue;
                 }
-                let Ok(content) = fs::read_to_string(file) else {
+                let Ok(content) = read_text_lossy(file) else {
                     continue;
                 };
                 let meta = parse_frontmatter(&content);
@@ -682,7 +705,7 @@ fn load_items_from_root(root: &SkillRoot) -> Vec<SlashItemWithSource> {
                     if inside_skill_dir {
                         continue;
                     }
-                    let Ok(content) = fs::read_to_string(file) else {
+                    let Ok(content) = read_text_lossy(file) else {
                         continue;
                     };
                     let meta = parse_frontmatter(&content);
@@ -1395,6 +1418,69 @@ mod tests {
         // Claude provider filter excludes project-agents and user-antigravity
         let claude_only = list_slash_items_detailed_with(&project, Some("claude"), &d_env);
         assert!(!claude_only.active.iter().any(|i| i.item.name == "codex-only"));
+    }
+
+    #[test]
+    fn a_command_with_an_invalid_utf8_body_is_still_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let project = dir.path().join("proj");
+        fs::create_dir_all(project.join(".claude/commands")).unwrap();
+        // TS `readFileSync(..., "utf-8")` replaces the 0xff byte and keeps the frontmatter.
+        let mut body = b"---\ndescription: Demo command\n---\nbody ".to_vec();
+        body.push(0xff);
+        fs::write(project.join(".claude/commands/demo.md"), body).unwrap();
+
+        let d_env = DiscoverEnv {
+            cwd: &project,
+            home: &home,
+            ppm_skills_dir: None,
+            claude_config_dir: None,
+            bundled_skills_dir: None,
+        };
+        let all = list_slash_items_detailed_with(&project, None, &d_env);
+        let demo = all
+            .active
+            .iter()
+            .find(|i| i.item.name == "demo")
+            .expect("demo listed despite the invalid byte");
+        assert_eq!(demo.item.description, "Demo command");
+        assert!(read_text_lossy(&project.join(".claude/commands/demo.md"))
+            .unwrap()
+            .ends_with("body \u{fffd}"));
+    }
+
+    #[test]
+    fn the_embedded_ppm_skill_is_written_once_and_listed_as_bundled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bundled-skills/skills");
+        let got = materialize_embedded_skills(&root).expect("written");
+        assert_eq!(got, root);
+        for (rel, content) in super::super::export::BUNDLED_SKILL_FILES {
+            assert_eq!(fs::read_to_string(root.join("ppm").join(rel)).unwrap(), content);
+        }
+        // A changed file is repaired, a matching one is left alone.
+        fs::write(root.join("ppm/SKILL.md"), "stale").unwrap();
+        materialize_embedded_skills(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("ppm/SKILL.md")).unwrap(),
+            super::super::export::BUNDLED_SKILL_FILES[0].1
+        );
+
+        let project = dir.path().join("proj");
+        fs::create_dir_all(&project).unwrap();
+        let d_env = DiscoverEnv {
+            cwd: &project,
+            home: &dir.path().join("home"),
+            ppm_skills_dir: None,
+            claude_config_dir: None,
+            bundled_skills_dir: Some(&root),
+        };
+        let all = list_slash_items_detailed_with(&project, None, &d_env);
+        assert!(all
+            .active
+            .iter()
+            .any(|i| i.item.name == "ppm" && i.source == "bundled"));
     }
 
     #[test]
