@@ -1379,6 +1379,20 @@ const PERSIST_NUDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(2
 /// How long a decision's card write is retried before it is given up.
 const PERSIST_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(3600);
 
+struct ClaudeApprovalDecision {
+    id: String,
+    approved: bool,
+    answer: Value,
+    by: Option<String>,
+    answers: Option<Value>,
+    choice: super::approval_rules::ApprovalChoice,
+    save_rule: Option<super::approval_rules::ApprovalRule>,
+    remember: Option<RememberAnswer>,
+    dispatch: DispatchGuard,
+    ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+    cmd: Value,
+}
+
 /// A person's answer to be remembered (`remembered_approvals::record_answer`), owned so the writer can carry it.
 pub(super) struct RememberAnswer {
     tool: String,
@@ -3554,6 +3568,69 @@ impl Turn {
     async fn finish_handed_off(&self, accepted: AcceptedAnswer) {
         accepted.settle().await;
     }
+    /// Single Claude decision-write and hand-off path shared by direct approval responses and
+    /// post-heavy-gate user approvals (`GateComplete::UserApproved`), preserving the Hold 9/11
+    /// invariant that nothing awaits between provider acceptance and card hand-off.
+    async fn send_claude_approval_decision(
+        &self,
+        conn: &crate::claude::Connection,
+        cwd_str: &str,
+        d: ClaudeApprovalDecision,
+    ) -> io::Result<()> {
+        let ClaudeApprovalDecision {
+            id,
+            approved,
+            answer,
+            by,
+            answers,
+            choice,
+            save_rule,
+            remember,
+            dispatch,
+            ack,
+            cmd,
+        } = d;
+        let (server, chat, cwd, trace, handoff, req) = (
+            self.server.clone(),
+            self.id.clone(),
+            cwd_str.to_owned(),
+            self.trace.clone(),
+            self.live_card(),
+            id.clone(),
+        );
+        let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}});
+        // The write, its flush and the hand-off run in one task the actor cannot cancel (Hold 11).
+        let decided = send_decision(conn.send_owned(&frame), dispatch, ack, move |ack| {
+            // PROVIDER-ACCEPTED: the provider took the decision; no await before the hand-off (source-checked).
+            let mut warning = None;
+            if let Some(rule) = save_rule {
+                match choice.scope {
+                    Some(super::approval_rules::ApprovalScope::Chat) => {
+                        server.chat_approval_rules.allow_for_chat(&chat, &rule.key);
+                    }
+                    Some(super::approval_rules::ApprovalScope::Project) if !cwd.is_empty() => {
+                        if let Err(err) = server.chat_approval_rules.allow_for_project(&server.home, &cwd, &rule) {
+                            warning = Some(format!("Approved this call, but could not save the project approval rule: {err}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            trace.lock().unwrap().approval(&req, approved, answers.as_ref());
+            (handoff.hand_off(&req, approved, by, answers, remember, ack, &cmd), warning)
+        });
+        match decided.await {
+            Ok(Ok(((handed, warning), _dispatch))) => {
+                if let Some(message) = warning {
+                    self.emit(json!({"type": "error", "message": message}));
+                }
+                self.finish_handed_off(handed).await;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(io::Error::other("the decision writer stopped")),
+        }
+    }
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
         for id in std::mem::take(&mut self.held_cards){
@@ -4160,16 +4237,8 @@ impl Turn {
                 auto_approved: Option<Value>,
             },
             UserApproved {
-                id: String,
                 entry: PendingClaudeApproval,
-                by: Option<String>,
-                answers: Option<Value>,
-                choice: super::approval_rules::ApprovalChoice,
-                save_rule: Option<super::approval_rules::ApprovalRule>,
-                remember: Option<RememberAnswer>,
-                dispatch: DispatchGuard,
-                ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
-                cmd: Value,
+                decision: ClaudeApprovalDecision,
                 deny_reason: Option<String>,
             },
         }
@@ -4208,49 +4277,14 @@ impl Turn {
                                 }
                             }
                         }
-                        GateComplete::UserApproved { id, entry, by, answers, choice, save_rule, remember, dispatch: _dispatch, ack, cmd, deny_reason } => {
-                            let answer = match deny_reason {
-                                Some(reason) => json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}}),
-                                None => json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"User decision"}}),
-                            };
-                            let (server, chat, cwd, trace, handoff, req, cmd_clone) =
-                                (self.server.clone(), self.id.clone(), cwd_str.clone(), self.trace.clone(), self.live_card(), id.clone(), cmd);
-                            let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}});
-                            // The write, its flush and the hand-off run in one task the actor cannot cancel (Hold 11).
-                            let decided = send_decision(conn.send_owned(&frame), _dispatch, ack, move |ack| {
-                                // PROVIDER-ACCEPTED: the provider took the decision; no await before the hand-off (source-checked).
-                                let mut warning = None;
-                                if let Some(rule) = save_rule {
-                                    match choice.scope {
-                                        Some(super::approval_rules::ApprovalScope::Chat) => {
-                                            server.chat_approval_rules.allow_for_chat(&chat, &rule.key);
-                                        }
-                                        Some(super::approval_rules::ApprovalScope::Project) if !cwd.is_empty() => {
-                                            if let Err(err) = server.chat_approval_rules.allow_for_project(&server.home, &cwd, &rule) {
-                                                warning = Some(format!("Approved this call, but could not save the project approval rule: {err}"));
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                trace.lock().unwrap().approval(&req, true, answers.as_ref());
-                                (handoff.hand_off(&req, true, by, answers, remember, ack, &cmd_clone), warning)
-                            });
-                            match decided.await {
-                                Ok(Ok(((handed, warning), _dispatch))) => {
-                                    if let Some(message) = warning {
-                                        self.emit(json!({"type": "error", "message": message}));
-                                    }
-                                    self.finish_handed_off(handed).await;
-                                }
-                                Ok(Err(e)) => {
-                                    pending.insert(id, entry);
-                                    return Err(e);
-                                }
-                                Err(_) => {
-                                    pending.insert(id, entry);
-                                    return Err(io::Error::other("the decision writer stopped"));
-                                }
+                        GateComplete::UserApproved { entry, mut decision, deny_reason } => {
+                            if let Some(reason) = deny_reason {
+                                decision.answer = json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}});
+                            }
+                            let req_id = decision.id.clone();
+                            if let Err(e) = self.send_claude_approval_decision(&conn, &cwd_str, decision).await {
+                                pending.insert(req_id, entry);
+                                return Err(e);
                             }
                         }
                     }
@@ -4429,6 +4463,19 @@ impl Turn {
                                     v["_allowRemember"] == true,
                                     by.as_deref().unwrap_or("extension"),
                                 ));
+                            let decision = ClaudeApprovalDecision {
+                                id: id.to_owned(),
+                                approved,
+                                answer,
+                                by,
+                                answers,
+                                choice,
+                                save_rule,
+                                remember,
+                                dispatch: _dispatch,
+                                ack,
+                                cmd: v,
+                            };
                             if entry.hook && approved && crate::memory_guard::heavy_gate::is_shell_tool(&entry.tool) {
                                 if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&entry.input)
                                     .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
@@ -4438,64 +4485,21 @@ impl Turn {
                                     let tx = gate_tx.clone();
                                     let cancel = gate_cancel_rx.clone();
                                     let req_gen = gate_gen;
-                                    let req_id = id.to_owned();
                                     tokio::spawn(async move {
                                         let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
                                         let _ = tx.send((req_gen, GateComplete::UserApproved {
-                                            id: req_id,
                                             entry,
-                                            by,
-                                            answers,
-                                            choice,
-                                            save_rule,
-                                            remember,
-                                            dispatch: _dispatch,
-                                            ack,
-                                            cmd: v,
+                                            decision,
                                             deny_reason,
                                         }));
                                     });
                                     continue;
                                 }
                             }
-                            let (server, chat, cwd, trace, handoff, req, cmd) =
-                                (self.server.clone(), self.id.clone(), cwd_str.clone(), self.trace.clone(), self.live_card(), id.to_owned(), v.clone());
-                            let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}});
-                            // The write, its flush and the hand-off run in one task the actor cannot cancel (Hold 11).
-                            let decided = send_decision(conn.send_owned(&frame), _dispatch, ack, move |ack| {
-                                // PROVIDER-ACCEPTED: the provider took the decision; no await before the hand-off (source-checked).
-                                let mut warning = None;
-                                if let Some(rule) = save_rule {
-                                    match choice.scope {
-                                        Some(super::approval_rules::ApprovalScope::Chat) => {
-                                            server.chat_approval_rules.allow_for_chat(&chat, &rule.key);
-                                        }
-                                        Some(super::approval_rules::ApprovalScope::Project) if !cwd.is_empty() => {
-                                            if let Err(err) = server.chat_approval_rules.allow_for_project(&server.home, &cwd, &rule) {
-                                                warning = Some(format!("Approved this call, but could not save the project approval rule: {err}"));
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                trace.lock().unwrap().approval(&req, approved, answers.as_ref());
-                                (handoff.hand_off(&req, approved, by, answers, remember, ack, &cmd), warning)
-                            });
-                            match decided.await {
-                                Ok(Ok(((handed, warning), _dispatch))) => {
-                                    if let Some(message) = warning {
-                                        self.emit(json!({"type": "error", "message": message}));
-                                    }
-                                    self.finish_handed_off(handed).await;
-                                }
-                                Ok(Err(e)) => {
-                                    pending.insert(id.to_owned(), entry);
-                                    return Err(e);
-                                }
-                                Err(_) => {
-                                    pending.insert(id.to_owned(), entry);
-                                    return Err(io::Error::other("the decision writer stopped"));
-                                }
+                            let req_id = decision.id.clone();
+                            if let Err(e) = self.send_claude_approval_decision(&conn, &cwd_str, decision).await {
+                                pending.insert(req_id, entry);
+                                return Err(e);
                             }
                         } else {
                             self.finish_provider_card(id, Some(ResolvedCard::ended(false, "request_ended", true)));
