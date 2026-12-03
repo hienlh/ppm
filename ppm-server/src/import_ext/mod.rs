@@ -70,9 +70,13 @@ pub(crate) fn stage_files(
     Ok(())
 }
 
-/// Imports all 10 extension families inside `ctx.tx` (pure SQLite; zero direct filesystem writes).
+/// Imports all 10 extension families inside `ctx.tx` and validates required staged companion
+/// artifacts in `ctx.work_home` before `run_import` commits and publishes `dest_home`.
 pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> {
     let summary = import_db(ctx.source, ctx.tx)?;
+    schedules::validate_companions(ctx.tx, ctx.work_home)?;
+    vault::validate_companions(ctx.tx, ctx.work_home)?;
+    design_share::validate_companions(ctx.tx, ctx.work_home)?;
 
     report.add_count("schedules", summary.schedules.schedules);
     report.add_count("schedule_runs", summary.schedules.runs);
@@ -455,7 +459,16 @@ mod tests {
         src.execute("INSERT INTO clawbot_paired_chats VALUES(1,'501','501','Thang',NULL,'approved',1,1)", []).unwrap();
         src.execute("INSERT INTO vault_items VALUES('v1','public','k','other','v',NULL,NULL,1,1)", []).unwrap();
         src.execute("INSERT INTO notification_feed VALUES(1,'done','ppm',NULL,NULL,'Done','',1,NULL)", []).unwrap();
-        src.execute("INSERT INTO design_share_links VALUES('sh1','h1',1,'/proj','/proj','slug','20261201-000000-abcd','',1,1,NULL,NULL)", []).unwrap();
+        let share_hash = if let Ok(k) = <[u8; 32]>::try_from(design_key) {
+            design_share::compute_code_hash(&k, "sh1", 1)
+        } else {
+            "h1".to_owned()
+        };
+        src.execute(
+            "INSERT INTO design_share_links VALUES('sh1',?1,1,'/proj','/proj','slug','20261201-000000-abcd','',1,1,NULL,NULL)",
+            [&share_hash],
+        )
+        .unwrap();
         src.execute("INSERT INTO config VALUES('assistant','{\"main_session\":{\"provider_id\":\"claude\",\"session_id\":\"asst-1\"}}')", []).unwrap();
         src.execute("INSERT INTO config VALUES('agent_org','{\"enabled\":true}')", []).unwrap();
         src.execute("INSERT INTO config VALUES('clawbot','{\"enabled\":false}')", []).unwrap();
@@ -623,5 +636,273 @@ mod tests {
         // Offline build failure must leave neither dest_home nor its staging temp dir behind.
         assert!(!dst_home.exists());
         assert!(!has_importing_temp_dir(tmp.path(), "dst-home"));
+    }
+
+    fn seed_minimal_ts_db(src_home: &Path) -> std::path::PathBuf {
+        fs::create_dir_all(src_home).unwrap();
+        let src_db = src_home.join("ppm.db");
+        let src = Connection::open(&src_db).unwrap();
+        src.execute_batch(
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT, path TEXT, sort_order INTEGER, image TEXT, settings TEXT);
+             CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE chat_sessions(id TEXT PRIMARY KEY);
+             CREATE TABLE design_share_links(id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, code_version INTEGER NOT NULL DEFAULT 1, project_path TEXT NOT NULL, project_key TEXT NOT NULL, slug TEXT NOT NULL, snapshot_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER, revoked_at INTEGER);",
+        )
+        .unwrap();
+        src.execute_batch(include_str!("../schedules/schema.sql")).unwrap();
+        src.execute_batch(include_str!("../vault/schema.sql")).unwrap();
+        src.execute("INSERT INTO projects VALUES(1,'ppm','/proj',0,NULL,'{}')", []).unwrap();
+        src_db
+    }
+
+    #[test]
+    fn vault_missing_or_symlinked_payload_fails_redacted_with_absent_dest() {
+        use crate::import::{run_import, ImportOptions};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_home = tmp.path().join("src-home");
+        let dst_home = tmp.path().join("dst-home");
+        let src_db = seed_minimal_ts_db(&src_home);
+
+        let fid_missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fid_second = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let canary_label = "SYNTHETIC_VAULT_LABEL_CANARY";
+        {
+            let src = Connection::open(&src_db).unwrap();
+            src.execute(
+                "INSERT INTO vault_items VALUES('i1','secure','Secret','other',NULL,?1,?2,1,1)",
+                rusqlite::params![&[1u8, 2, 3][..], &[4u8; 12][..]],
+            )
+            .unwrap();
+            src.execute(
+                "INSERT INTO vault_attachments VALUES('a1','i1','secure',?1,'image/png',16,?2,?3,?4,1,1)",
+                rusqlite::params![canary_label, fid_missing, &[5u8; 12][..], &[6u8; 8][..]],
+            )
+            .unwrap();
+            src.execute(
+                "INSERT INTO vault_attachments VALUES('a2','i1','secure','Other','image/png',16,?1,?2,?3,1,1)",
+                rusqlite::params![fid_second, &[7u8; 12][..], &[8u8; 8][..]],
+            )
+            .unwrap();
+        }
+
+        // Case 1: vault-files directory completely missing -> 2 attachments missing.
+        let err = run_import(&ImportOptions {
+            source_db: src_db.clone(),
+            source_home: Some(src_home.clone()),
+            dest_home: dst_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("vault:") && err.contains("2 attachments"), "unexpected error: {err}");
+        assert!(!err.contains(canary_label) && !err.contains(fid_missing) && !err.contains(fid_second));
+        assert!(!dst_home.exists());
+        assert!(!has_importing_temp_dir(tmp.path(), "dst-home"));
+
+        // Case 2: vault-files exists with 1 valid file and 1 missing (or skipped symlink on Unix).
+        let vf = src_home.join("vault-files");
+        fs::create_dir_all(&vf).unwrap();
+        fs::write(vf.join(format!("{fid_missing}.bin")), b"enc-ok").unwrap();
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.bin");
+            fs::write(&outside, b"outside").unwrap();
+            std::os::unix::fs::symlink(&outside, vf.join(format!("{fid_second}.bin"))).unwrap();
+        }
+        let err2 = run_import(&ImportOptions {
+            source_db: src_db,
+            source_home: Some(src_home),
+            dest_home: dst_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err2.contains("vault:") && err2.contains("1 attachment"), "unexpected error: {err2}");
+        assert!(!err2.contains(canary_label) && !err2.contains(fid_second));
+        assert!(!dst_home.exists());
+        assert!(!has_importing_temp_dir(tmp.path(), "dst-home"));
+    }
+
+    #[test]
+    fn schedules_missing_or_wrong_account_key_fails_redacted_with_absent_dest() {
+        use crate::{
+            import::{run_import, ImportOptions},
+            schedules::secrets,
+        };
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let key_home = tmp.path().join("key-home");
+        fs::create_dir_all(&key_home).unwrap();
+        let canary_secret = "SYNTHETIC_SCHED_SECRET_CANARY_999";
+        let sealed = secrets::seal(
+            &key_home,
+            &json!({"apiToken": canary_secret}).as_object().unwrap().clone(),
+        )
+        .unwrap()
+        .unwrap();
+
+        let src_home = tmp.path().join("src-home");
+        let dst_home = tmp.path().join("dst-home");
+        let src_db = seed_minimal_ts_db(&src_home);
+        // No managed accounts at all — only a schedule with secrets_enc.
+        {
+            let src = Connection::open(&src_db).unwrap();
+            src.execute(
+                "INSERT INTO schedules(id,name,cron_expr,provider_id,project_path,prompt,kind,secrets_enc)
+                 VALUES(1,'secret-watch','0 9 * * *','claude','/proj','','script',?1)",
+                [&sealed],
+            )
+            .unwrap();
+        }
+
+        // Case 1: missing account.key in source_home -> fails redacted, never creates source key.
+        let err_missing = run_import(&ImportOptions {
+            source_db: src_db.clone(),
+            source_home: Some(src_home.clone()),
+            dest_home: dst_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_missing.contains("schedules:") && err_missing.contains("1 schedule"),
+            "unexpected error: {err_missing}"
+        );
+        assert!(!err_missing.contains(canary_secret) && !err_missing.contains(&sealed));
+        assert!(!src_home.join("account.key").exists());
+        assert!(!dst_home.exists());
+        assert!(!has_importing_temp_dir(tmp.path(), "dst-home"));
+
+        // Case 2: wrong 64-hex account.key -> fails authentication, redacted, absent destination.
+        let wrong_key_hex = "f".repeat(64);
+        fs::write(src_home.join("account.key"), &wrong_key_hex).unwrap();
+        let err_wrong = run_import(&ImportOptions {
+            source_db: src_db,
+            source_home: Some(src_home),
+            dest_home: dst_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_wrong.contains("schedules:") && err_wrong.contains("1 schedule"),
+            "unexpected error: {err_wrong}"
+        );
+        assert!(
+            !err_wrong.contains(canary_secret)
+                && !err_wrong.contains(&sealed)
+                && !err_wrong.contains(&wrong_key_hex)
+        );
+        assert!(!dst_home.exists());
+        assert!(!has_importing_temp_dir(tmp.path(), "dst-home"));
+    }
+
+    #[test]
+    fn design_share_active_link_missing_or_wrong_key_fails_redacted_with_absent_dest() {
+        use crate::import::{run_import, ImportOptions};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_home = tmp.path().join("src-home");
+        let dst_home = tmp.path().join("dst-home");
+        let src_db = seed_minimal_ts_db(&src_home);
+
+        let real_key = [0x33u8; 32];
+        let code_hash = design_share::compute_code_hash(&real_key, "sh-live", 1);
+        let canary_label = "SYNTHETIC_SHARE_LABEL_CANARY";
+        {
+            let src = Connection::open(&src_db).unwrap();
+            src.execute(
+                "INSERT INTO design_share_links VALUES('sh-live',?1,1,'/proj','/proj','slug','20261201-000000-abcd',?2,1,1,NULL,NULL)",
+                rusqlite::params![&code_hash, canary_label],
+            )
+            .unwrap();
+        }
+
+        // Case 1: missing design-share.key with active link -> fails redacted, absent dest.
+        let err_missing = run_import(&ImportOptions {
+            source_db: src_db.clone(),
+            source_home: Some(src_home.clone()),
+            dest_home: dst_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_missing.contains("design_share:") && err_missing.contains("1 active link"),
+            "unexpected error: {err_missing}"
+        );
+        assert!(!err_missing.contains(&code_hash) && !err_missing.contains(canary_label));
+        assert!(!dst_home.exists());
+        assert!(!has_importing_temp_dir(tmp.path(), "dst-home"));
+
+        // Case 2: wrong 32-byte design-share.key with active link -> fails verification, redacted.
+        fs::write(src_home.join("design-share.key"), [0x44u8; 32]).unwrap();
+        let err_wrong = run_import(&ImportOptions {
+            source_db: src_db,
+            source_home: Some(src_home),
+            dest_home: dst_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_wrong.contains("design_share:") && err_wrong.contains("1 active link"),
+            "unexpected error: {err_wrong}"
+        );
+        assert!(!err_wrong.contains(&code_hash) && !err_wrong.contains(canary_label));
+        assert!(!dst_home.exists());
+        assert!(!has_importing_temp_dir(tmp.path(), "dst-home"));
+    }
+
+    #[test]
+    fn optional_families_absent_or_expired_succeed_without_companion_files() {
+        use crate::import::{run_import, ImportOptions};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_home = tmp.path().join("src-home");
+        let dst_home = tmp.path().join("dst-home");
+        let src_db = seed_minimal_ts_db(&src_home);
+        {
+            let src = Connection::open(&src_db).unwrap();
+            // Plain schedule without secrets_enc.
+            src.execute(
+                "INSERT INTO schedules(id,name,cron_expr,provider_id,project_path,prompt) VALUES(1,'plain','0 9 * * *','claude','/proj','hi')",
+                [],
+            )
+            .unwrap();
+            // Expired and revoked design share links only (zero active links).
+            src.execute(
+                "INSERT INTO design_share_links VALUES('sh-exp','h-exp',1,'/proj','/proj','slug','20261201-000000-abcd','',1,1,1000,NULL)",
+                [],
+            )
+            .unwrap();
+            src.execute(
+                "INSERT INTO design_share_links VALUES('sh-rev','h-rev',1,'/proj','/proj','slug','20261201-000000-abcd','',1,1,NULL,2000)",
+                [],
+            )
+            .unwrap();
+        }
+        // No account.key, no design-share.key, no vault-files/ at all.
+        let report = run_import(&ImportOptions {
+            source_db: src_db,
+            source_home: Some(src_home),
+            dest_home: dst_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap();
+        assert_eq!(report.counts.get("schedules"), Some(&1));
+        assert_eq!(report.counts.get("design_share_links"), Some(&2));
+        assert!(dst_home.join("ppm-rs.db").is_file());
+        assert!(!dst_home.join("account.key").exists());
+        assert!(!dst_home.join("design-share.key").exists());
     }
 }

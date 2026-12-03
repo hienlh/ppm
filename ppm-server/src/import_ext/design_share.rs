@@ -7,8 +7,11 @@
 
 use super::{copy_private_file, copy_table};
 use crate::storage::Result;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use hmac::{Hmac, Mac};
 use rusqlite::Connection;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{io::Read, path::Path};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -48,6 +51,94 @@ pub(crate) fn stage_files(src_home: &Path, stage_root: &Path) -> Result<bool> {
             Ok(())
         },
     )
+}
+
+pub(crate) fn compute_code_hash(key: &[u8; 32], id: &str, code_version: i64) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC-SHA256 accepts 32-byte key");
+    mac.update(format!("{id}.{code_version}").as_bytes());
+    let token = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+/// Validates before publish that when active (non-revoked, non-expired) design share links exist,
+/// `<work_home>/design-share.key` is a regular 32-byte non-symlink file and every active link's
+/// `code_hash` verifies against it (matching `design_share::links::resolve`).
+///
+/// Missing `design-share.key` is allowed when zero active links exist (empty or only
+/// expired/revoked links). Failure messages name only the family and count.
+pub(crate) fn validate_companions(tx: &Connection, work_home: &Path) -> Result<()> {
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let mut stmt = tx.prepare(
+        "SELECT id, code_version, code_hash
+         FROM design_share_links
+         WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?1)",
+    )?;
+    let active: Vec<(String, i64, String)> = stmt
+        .query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if active.is_empty() {
+        return Ok(());
+    }
+
+    let key_path = work_home.join("design-share.key");
+    let meta = match std::fs::symlink_metadata(&key_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "design_share: {} active link{} require staged design-share.key (missing)",
+                active.len(),
+                if active.len() == 1 { "" } else { "s" }
+            )
+            .into());
+        }
+        Err(_) => {
+            return Err(format!(
+                "design_share: {} active link{} cannot read staged design-share.key",
+                active.len(),
+                if active.len() == 1 { "" } else { "s" }
+            )
+            .into());
+        }
+    };
+    if crate::storage::platform_win::is_symlink_or_reparse(&meta)
+        || !meta.is_file()
+        || meta.len() != 32
+    {
+        return Err(format!(
+            "design_share: {} active link{} have invalid staged design-share.key",
+            active.len(),
+            if active.len() == 1 { "" } else { "s" }
+        )
+        .into());
+    }
+    let file = crate::platform::open_regular_nofollow(&key_path).map_err(|_| {
+        format!(
+            "design_share: {} active link{} cannot open staged design-share.key",
+            active.len(),
+            if active.len() == 1 { "" } else { "s" }
+        )
+    })?;
+    let mut key = [0u8; 32];
+    file.take(32).read_exact(&mut key).map_err(|_| {
+        format!(
+            "design_share: {} active link{} have unreadable staged design-share.key",
+            active.len(),
+            if active.len() == 1 { "" } else { "s" }
+        )
+    })?;
+
+    let mismatched = active
+        .iter()
+        .filter(|(id, version, hash)| compute_code_hash(&key, id, *version) != *hash)
+        .count();
+    if mismatched > 0 {
+        return Err(format!(
+            "design_share: {mismatched} active link{} failed verification against staged design-share.key",
+            if mismatched == 1 { "" } else { "s" }
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

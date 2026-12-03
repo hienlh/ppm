@@ -114,6 +114,67 @@ pub(crate) fn import_db(src: &Connection, tx: &Connection) -> Result<Counts> {
     })
 }
 
+/// Validates before publish that every imported schedule with a non-empty `secrets_enc` blob
+/// authenticates against `<work_home>/account.key` (opened strictly read-only) and decrypts to
+/// a JSON object.
+///
+/// Missing `account.key` is allowed when zero schedules have encrypted secrets. Failure messages
+/// report only the family and count — never key bytes, ciphertexts, plaintext secrets, or names.
+pub(crate) fn validate_companions(tx: &Connection, work_home: &std::path::Path) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT secrets_enc FROM schedules WHERE secrets_enc IS NOT NULL AND secrets_enc <> ''",
+    )?;
+    let blobs: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if blobs.is_empty() {
+        return Ok(());
+    }
+
+    let key_path = work_home.join("account.key");
+    match std::fs::symlink_metadata(&key_path) {
+        Ok(m) if !crate::storage::platform_win::is_symlink_or_reparse(&m) && m.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "schedules: {} schedule{} with encrypted secrets require staged account.key (missing)",
+                blobs.len(),
+                if blobs.len() == 1 { "" } else { "s" }
+            )
+            .into());
+        }
+        _ => {
+            return Err(format!(
+                "schedules: {} schedule{} with encrypted secrets have invalid staged account.key",
+                blobs.len(),
+                if blobs.len() == 1 { "" } else { "s" }
+            )
+            .into());
+        }
+    }
+
+    let mut failed = 0usize;
+    for enc in &blobs {
+        let ok = crate::import::decrypt_with_readonly_key(work_home, enc)
+            .ok()
+            .is_some_and(|plain| {
+                serde_json::from_str::<serde_json::Value>(&plain)
+                    .ok()
+                    .is_some_and(|v| v.is_object())
+            });
+        if !ok {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return Err(format!(
+            "schedules: {failed} schedule secret blob{} failed authentication against staged account.key",
+            if failed == 1 { "" } else { "s" }
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Standalone helper for unit tests; in full `run_import`, `import/mod.rs` copies
 /// `account.key` into the offline staging directory before publishing `<dest>`.
 #[cfg(test)]

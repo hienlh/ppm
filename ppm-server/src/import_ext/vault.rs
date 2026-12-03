@@ -77,6 +77,46 @@ pub(crate) fn stage_files(src_home: &Path, stage_root: &Path) -> Result<Option<S
     Ok(None)
 }
 
+/// Validates before publish that every imported `vault_attachments` row has a regular non-symlink
+/// staged `<file_id>.bin` payload resolved via `crate::vault::files::vault_file_name`.
+///
+/// Missing `vault-files/` is allowed when zero attachment rows were imported. Error messages name
+/// only the family and missing count (never file IDs, labels, or encrypted bytes).
+pub(crate) fn validate_companions(tx: &Connection, work_home: &Path) -> Result<()> {
+    let mut stmt = tx.prepare("SELECT file_id FROM vault_attachments")?;
+    let file_ids: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if file_ids.is_empty() {
+        return Ok(());
+    }
+    let dir = crate::vault::files::vault_files_dir(work_home);
+    let dir_ok = std::fs::symlink_metadata(&dir).is_ok_and(|m| {
+        !crate::storage::platform_win::is_symlink_or_reparse(&m) && m.is_dir()
+    });
+    let mut missing = 0usize;
+    for fid in &file_ids {
+        let valid_payload = dir_ok
+            && crate::vault::files::vault_file_name(fid)
+                .ok()
+                .and_then(|name| std::fs::symlink_metadata(dir.join(name)).ok())
+                .is_some_and(|m| {
+                    !crate::storage::platform_win::is_symlink_or_reparse(&m) && m.is_file()
+                });
+        if !valid_payload {
+            missing += 1;
+        }
+    }
+    if missing > 0 {
+        return Err(format!(
+            "vault: {missing} attachment{} missing regular staged payload in vault-files",
+            if missing == 1 { "" } else { "s" }
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
