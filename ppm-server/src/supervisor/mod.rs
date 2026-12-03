@@ -80,6 +80,9 @@ const SERVER_REVIVE_AFTER_MS: u64 = 90_000;
 const SELF_REPLACE_TIMEOUT_MS: u64 = 30_000;
 const EDGE_PROBE_INTERVAL_MS: u64 = 10_000;
 const EDGE_DEATHS_BEFORE_ERROR: u32 = 3;
+/// Periodic upgrade check cadence (matching TS `supervisor.ts`: 5 min initial delay, then 15 min).
+const UPGRADE_SKIP_INITIAL_MS: u64 = 5 * 60_000;
+const UPGRADE_CHECK_INTERVAL_MS: u64 = 15 * 60_000;
 const SERVER_PORT_MIRROR_TIMEOUT_MS: u64 = 30_000;
 const RESUME_TICK_MS: u64 = 30_000;
 const RESUME_GAP_MS: i64 = 90_000;
@@ -2619,7 +2622,48 @@ impl Supervisor {
                 }
             });
         }
+        // 5. Periodic upgrade check (5 min initial delay, then every 15 min; reads update_channel fresh from DB)
+        let sup_upgrade = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(UPGRADE_SKIP_INITIAL_MS)).await;
+            loop {
+                if sup_upgrade.inner.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
+                    break;
+                }
+                sup_upgrade.check_available_version().await;
+                tokio::time::sleep(Duration::from_millis(UPGRADE_CHECK_INTERVAL_MS)).await;
+            }
+        });
     }
+
+    fn apply_version_check(&self, result: &crate::ops::upgrade::UpdateCheck) {
+        if let (true, Some(latest)) = (result.available, result.latest.as_deref()) {
+            self.update_status_fields(&[("availableVersion", json!(latest))]);
+            self.log(
+                "INFO",
+                &format!(
+                    "New version available on the {} channel: {} (current: {})",
+                    result.channel.as_str(),
+                    latest,
+                    result.current
+                ),
+            );
+        } else {
+            self.update_status_fields(&[("availableVersion", Value::Null)]);
+        }
+    }
+
+    async fn check_available_version(&self) {
+        let home = self.home.clone();
+        let channel = tokio::task::spawn_blocking(move || {
+            crate::ops::upgrade::read_update_channel_for_home(&home)
+        })
+        .await
+        .unwrap_or(crate::ops::upgrade::UpdateChannel::Stable);
+        let result = crate::ops::upgrade::check_for_update(channel).await;
+        self.apply_version_check(&result);
+    }
+
     async fn run_lifecycle(
         self: Arc<Self>,
         is_upgrade: bool,
@@ -4495,5 +4539,36 @@ mod tests {
         let log_text = fs::read_to_string(log_file(dir.path())).unwrap_or_default();
         assert!(log_text.contains("Server went down with the machine out of memory"));
         assert!(log_text.contains("Free memory came back"));
+    }
+
+    #[tokio::test]
+    async fn version_check_updates_status_and_logs_channel_or_clears_when_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sup, _rx) = test_supervisor(dir.path().to_path_buf(), 8799, TestHooks::default());
+
+        sup.apply_version_check(&crate::ops::upgrade::UpdateCheck {
+            available: true,
+            current: "0.26.48",
+            latest: Some("0.27.0-beta.2".into()),
+            channel: crate::ops::upgrade::UpdateChannel::Beta,
+        });
+        let status_raw = fs::read_to_string(crate::supervisor::state::status_file(dir.path())).unwrap();
+        let status_val: Value = serde_json::from_str(&status_raw).unwrap();
+        assert_eq!(status_val["availableVersion"], "0.27.0-beta.2");
+        let log_text = fs::read_to_string(log_file(dir.path())).unwrap_or_default();
+        assert!(
+            log_text.contains("New version available on the beta channel: 0.27.0-beta.2 (current: 0.26.48)"),
+            "unexpected log: {log_text}"
+        );
+
+        sup.apply_version_check(&crate::ops::upgrade::UpdateCheck {
+            available: false,
+            current: "0.26.48",
+            latest: Some("0.26.48".into()),
+            channel: crate::ops::upgrade::UpdateChannel::Stable,
+        });
+        let status_raw = fs::read_to_string(crate::supervisor::state::status_file(dir.path())).unwrap();
+        let status_val: Value = serde_json::from_str(&status_raw).unwrap();
+        assert!(status_val["availableVersion"].is_null());
     }
 }

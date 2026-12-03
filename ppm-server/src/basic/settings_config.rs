@@ -215,12 +215,14 @@ const DEDICATED: &[(&str, &str)] = &[
 const EXPOSURE: &[&str] = &[
     "auth", "host", "port", "tunnel", "share_host", "cloud_url", "ntfy", "assistant", "android", "ai.providers.*.cli_command",
     "ai.providers.*.base_url", "ai.providers.*.api_key_env", "ai.providers.*.permission_mode", "ai.ppm_tools", "ai.tab_tools", "web_browser",
+    "update_channel",
 ];
 
 /// Plain preferences, with the type each holds when it is not set yet.
 const ALLOWED: &[(&str, &str)] = &[
     ("log_level", "string"),
     ("device_name", "string"),
+    ("update_channel", "string"),
     ("query_audit.retention_days", "number"),
     ("query_audit.max_size_mb", "number"),
     ("session_trace.retention_days", "number"),
@@ -291,6 +293,7 @@ pub(crate) fn js_number(text: &str) -> Option<f64> {
 fn defaults_of(top: &str) -> Option<Value> {
     Some(match top {
         "device_name" => json!(""),
+        "update_channel" => json!("stable"),
         "port" => json!(8080),
         "host" => json!("0.0.0.0"),
         "log_level" => json!("info"),
@@ -339,6 +342,9 @@ fn checked(key: &str, value: Value, current: &Value) -> Result<Value, String> {
             } else {
                 Err(format!("Unknown log level \"{}\". Use one of: debug, info, warn, error, fatal", text()))
             };
+        }
+        "update_channel" if !matches!(value.as_str(), Some("stable" | "beta")) => {
+            return Err("update_channel must be one of: stable, beta".into())
         }
         "ai.new_chat_provider_mode" if !matches!(value.as_str(), Some("default" | "follow-focus")) => {
             return Err("ai.new_chat_provider_mode must be default or follow-focus".into())
@@ -467,4 +473,68 @@ async fn config_key(State(s): State<Server>, headers: HeaderMap, body: Bytes) ->
         store::announce(&events, &HeaderMap::new(), section);
     }
     Ok(ok(json!({"key": reply_key, "value": value, "note": note})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn update_channel_config_key_validates_and_refuses_ai_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let app = routes().with_state(server.clone());
+
+        // AI chat is refused (exposure key).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::put("/api/settings/config-key")
+                    .header("x-ppm-ai-chat", "1")
+                    .body(Body::from(r#"{"key":"update_channel","value":"beta"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Invalid channel is rejected with 400.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::put("/api/settings/config-key")
+                    .body(Body::from(r#"{"key":"update_channel","value":"canary"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"], "update_channel must be one of: stable, beta");
+
+        // User call persists `beta` and then `stable`.
+        for ch in ["beta", "stable"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::put("/api/settings/config-key")
+                        .body(Body::from(json!({"key":"update_channel","value":ch}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["data"]["key"], "update_channel");
+            assert_eq!(body["data"]["value"], ch);
+        }
+    }
 }

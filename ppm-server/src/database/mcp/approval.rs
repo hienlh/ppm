@@ -149,7 +149,7 @@ pub(super) async fn ask(
         id: id.clone(),
         reminder: None,
     };
-    let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is(Some(""))});
+    let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is_empty()});
     if let Some(database)=params.get("database") {input["database"]=database.clone();}
     if let Some(n) = expected {
         input["expectedRows"] = json!(n);

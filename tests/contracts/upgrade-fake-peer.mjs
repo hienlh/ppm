@@ -14,6 +14,7 @@ const ALLOWED = new Set(["registry.npmjs.org:443", "github.com:443"]);
 const state = {
   npmStatus: 503,
   npmVersion: null,
+  npmNext: null,
   ghAssetPresent: false,
   ghBadChecksum: false,
   ghBadWalkDir: false,
@@ -91,6 +92,14 @@ Bun.serve({
         return Response.json({ error: "unavailable" }, { status: state.npmStatus });
       }
       return Response.json({ version: state.npmVersion });
+    }
+    // The reference at 76b70b9d1 and ppm-rs read every dist-tag in one request; b22b8718 asks for /latest above.
+    if (url.pathname === "/-/package/@hienlh/ppm/dist-tags") {
+      state.npmHits++;
+      if (state.npmStatus !== 200 || !state.npmVersion) {
+        return Response.json({ error: "unavailable" }, { status: state.npmStatus });
+      }
+      return Response.json({ latest: state.npmVersion, ...(state.npmNext ? { next: state.npmNext } : {}) });
     }
     if (url.pathname.startsWith("/hienlh/ppm/releases/download/")) {
       if (url.pathname.endsWith("/SHA256SUMS")) {

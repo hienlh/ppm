@@ -1,0 +1,479 @@
+//! Linux/non-Windows `/api/console-host/*` routes matching TS `76b70b9d1`
+//! (`src/server/routes/console-host.ts`, `console-host-status.ts`, `console-host-path-stats.ts`,
+//! `console-host-files.ts`).
+//!
+//! On non-Windows hosts the Windows Console Host service does not exist, so:
+//! - `GET /api/console-host/status` reports `{ supported: false, service: "absent", paths }`;
+//! - `POST /api/console-host/path-used` validates and persists opening-path counts in
+//!   `<home>/console-host-paths.json`;
+//! - `POST /api/console-host/off` returns `502` (`"the service is not running"`);
+//! - `GET /api/console-host/copied-files` reports `{ supported: false, files: [] }`;
+//! - `POST /api/console-host/restart-machine` applies the same origin/AI-chat/confirm guards and
+//!   returns `502` (`"restarting from PPM is only offered on Windows"`).
+use crate::{api::ok, Server};
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+static STATS_LOCK: Mutex<()> = Mutex::new(());
+
+const OPEN_PATHS: &[&str] = &["direct", "direct-window", "relay", "legacy", "blocked"];
+const STATS_FILE: &str = "console-host-paths.json";
+const MAX_REASON_CHARS: usize = 80;
+
+pub fn routes() -> Router<Server> {
+    let console_host = Router::new()
+        .route("/status", get(status))
+        .route("/off", post(off))
+        .route("/path-used", post(path_used))
+        .route("/copied-files", get(copied_files))
+        .route("/restart-machine", post(restart_machine))
+        .fallback(crate::static_files::unmatched_req)
+        .method_not_allowed_fallback(crate::static_files::unmatched_req);
+    Router::new().nest("/api/console-host", console_host)
+}
+
+fn err_json(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "ok": false, "error": message.into() }))).into_response()
+}
+
+fn host_only(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(format!("[{}]", rest[..end].to_ascii_lowercase()));
+    }
+    let host = trimmed.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+/// Hostname-only check matching TS `crossOrigin` in `routes/console-host.ts`.
+fn cross_origin(headers: &HeaderMap) -> Option<Response> {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())?;
+    let origin_host = url::Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+    let req_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(host_only);
+    match (origin_host, req_host) {
+        (Some(a), Some(b)) if a == b => None,
+        _ => Some(err_json(StatusCode::FORBIDDEN, "cross-origin request rejected")),
+    }
+}
+
+fn stats_path(home: &Path) -> PathBuf {
+    home.join(STATS_FILE)
+}
+
+fn empty_stats() -> Value {
+    json!({
+        "counts": {
+            "direct": 0,
+            "direct-window": 0,
+            "relay": 0,
+            "legacy": 0,
+            "blocked": 0,
+        },
+        "fallbacks": 0,
+    })
+}
+
+fn non_neg_safe_int(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|&n| n <= 9_007_199_254_740_991)
+}
+
+pub(crate) fn read_path_stats(home: &Path) -> Value {
+    let file = stats_path(home);
+    let Ok(text) = fs::read_to_string(&file) else {
+        return empty_stats();
+    };
+    let Ok(raw) = serde_json::from_str::<Value>(&text) else {
+        return empty_stats();
+    };
+    let mut out = empty_stats();
+    for &p in OPEN_PATHS {
+        if let Some(n) = raw.get("counts").and_then(|c| c.get(p)).and_then(non_neg_safe_int) {
+            out["counts"][p] = json!(n);
+        }
+    }
+    if let Some(n) = raw.get("fallbacks").and_then(non_neg_safe_int) {
+        out["fallbacks"] = json!(n);
+    }
+    if let Some(last) = raw.get("last").and_then(Value::as_object) {
+        if let (Some(path), Some(at)) = (
+            last.get("path").and_then(Value::as_str).filter(|p| OPEN_PATHS.contains(p)),
+            last.get("at").and_then(Value::as_str),
+        ) {
+            let mut obj = json!({ "path": path, "at": at });
+            if let Some(reason) = last.get("reason").and_then(Value::as_str) {
+                let capped: String = reason.chars().take(MAX_REASON_CHARS).collect();
+                obj["reason"] = json!(capped);
+            }
+            out["last"] = obj;
+        }
+    }
+    out
+}
+
+/// `new Date().toISOString()`: always three fractional digits and a `Z`.
+fn iso_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub(crate) fn record_path_used(
+    home: &Path,
+    path: &str,
+    reason: Option<&str>,
+    fallback: bool,
+    now_iso: &str,
+) -> Result<Value, String> {
+    let _guard = STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stats = read_path_stats(home);
+    let cur = stats["counts"][path].as_u64().unwrap_or(0);
+    stats["counts"][path] = json!(cur.saturating_add(1));
+    if fallback {
+        let fb = stats["fallbacks"].as_u64().unwrap_or(0);
+        stats["fallbacks"] = json!(fb.saturating_add(1));
+    }
+    let mut last = json!({ "path": path, "at": now_iso });
+    if let Some(r) = reason.filter(|r| !r.is_empty()) {
+        let capped: String = r.chars().take(MAX_REASON_CHARS).collect();
+        last["reason"] = json!(capped);
+    }
+    stats["last"] = last;
+
+    fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    let file = stats_path(home);
+    let tmp = home.join(format!("{STATS_FILE}.{}.{}.tmp", std::process::id(), &uuid::Uuid::new_v4().to_string()[..8]));
+    fs::write(&tmp, stats.to_string()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+    Ok(stats)
+}
+
+async fn status(State(s): State<Server>) -> Response {
+    let home = s.home.clone();
+    let paths = tokio::task::spawn_blocking(move || read_path_stats(&home))
+        .await
+        .unwrap_or_else(|_| empty_stats());
+    ok(json!({
+        "supported": false,
+        "service": "absent",
+        "paths": paths,
+    }))
+    .into_response()
+}
+
+async fn off(headers: HeaderMap) -> Response {
+    if let Some(refused) = cross_origin(&headers) {
+        return refused;
+    }
+    err_json(StatusCode::BAD_GATEWAY, "the service is not running")
+}
+
+async fn path_used(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> Response {
+    if let Some(refused) = cross_origin(&headers) {
+        return refused;
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(&raw) else {
+        return err_json(StatusCode::BAD_REQUEST, "expected JSON");
+    };
+    let Some(path) = body.get("path").and_then(Value::as_str).filter(|p| OPEN_PATHS.contains(p)) else {
+        return err_json(StatusCode::BAD_REQUEST, "unknown path");
+    };
+    let path_owned = path.to_owned();
+    let reason = body.get("reason").and_then(Value::as_str).map(str::to_owned);
+    let fallback = body.get("fallback").and_then(Value::as_bool) == Some(true);
+    let home = s.home.clone();
+    let now = iso_now();
+    match tokio::task::spawn_blocking(move || {
+        record_path_used(&home, &path_owned, reason.as_deref(), fallback, &now)
+    })
+    .await
+    {
+        Ok(Ok(stats)) => ok(stats).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn copied_files() -> Response {
+    ok(json!({
+        "supported": false,
+        "files": [],
+    }))
+    .into_response()
+}
+
+fn restart_refusal(headers: &HeaderMap, body: Option<&Value>) -> Option<(StatusCode, &'static str)> {
+    if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
+        return Some((
+            StatusCode::FORBIDDEN,
+            "Restarting the machine is not available from an AI chat; ask the user to press Restart in PPM",
+        ));
+    }
+    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_none_or(str::is_empty) {
+        return Some((
+            StatusCode::FORBIDDEN,
+            "Restarting the machine is only offered from PPM's own page",
+        ));
+    }
+    let confirmed = body
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("confirm"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !confirmed {
+        return Some((StatusCode::BAD_REQUEST, "Expected { confirm: true }"));
+    }
+    None
+}
+
+async fn restart_machine(headers: HeaderMap, raw: Bytes) -> Response {
+    if let Some(refused) = cross_origin(&headers) {
+        return refused;
+    }
+    let body = serde_json::from_slice::<Value>(&raw).ok();
+    if let Some((status, error)) = restart_refusal(&headers, body.as_ref()) {
+        return err_json(status, error);
+    }
+    err_json(
+        StatusCode::BAD_GATEWAY,
+        "restarting from PPM is only offered on Windows",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    async fn read_json(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn linux_console_host_routes_match_ts_76b70b9d1_shape_and_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let app = routes().with_state(server.clone());
+
+        // GET /status starts unsupported/absent with zeroed path counts.
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(Request::get("/api/console-host/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "ok": true,
+                "data": {
+                    "supported": false,
+                    "service": "absent",
+                    "paths": {
+                        "counts": {
+                            "direct": 0,
+                            "direct-window": 0,
+                            "relay": 0,
+                            "legacy": 0,
+                            "blocked": 0,
+                        },
+                        "fallbacks": 0,
+                    },
+                },
+            })
+        );
+
+        // POST /path-used rejects cross-origin, malformed JSON, and unknown paths.
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/console-host/path-used")
+                        .header("host", "ppm.local:3210")
+                        .header("origin", "https://evil.example")
+                        .body(Body::from(r#"{"path":"legacy"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "cross-origin request rejected");
+
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/console-host/path-used")
+                        .body(Body::from("{not-json"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "expected JSON");
+
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/console-host/path-used")
+                        .body(Body::from(r#"{"path":"teleport"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "unknown path");
+
+        // Same-host origin records count, fallback, and caps reason at 80 Unicode chars.
+        let long_reason = "ế".repeat(95);
+        let payload = json!({ "path": "legacy", "reason": long_reason, "fallback": true }).to_string();
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/console-host/path-used")
+                        .header("host", "ppm.local:3210")
+                        .header("origin", "http://ppm.local:5173")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["data"]["counts"]["legacy"], 1);
+        assert_eq!(body["data"]["fallbacks"], 1);
+        assert_eq!(body["data"]["last"]["path"], "legacy");
+        assert_eq!(
+            body["data"]["last"]["reason"].as_str().unwrap().chars().count(),
+            MAX_REASON_CHARS
+        );
+
+        // Subsequent GET /status surfaces the persisted stats.
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(Request::get("/api/console-host/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["data"]["paths"]["counts"]["legacy"], 1);
+        assert_eq!(body["data"]["paths"]["fallbacks"], 1);
+
+        // POST /off returns 502 on Linux.
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(Request::post("/api/console-host/off").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"], "the service is not running");
+
+        // GET /copied-files reports unsupported on Linux.
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(Request::get("/api/console-host/copied-files").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["data"], json!({ "supported": false, "files": [] }));
+
+        // POST /restart-machine enforces AI-chat, Origin, and confirm guards, then returns 502 on Linux.
+        let (st, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/console-host/restart-machine")
+                        .header("host", "ppm.local:3210")
+                        .header("origin", "http://ppm.local:3210")
+                        .header("x-ppm-ai-chat", "1")
+                        .body(Body::from(r#"{"confirm":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/console-host/restart-machine")
+                        .body(Body::from(r#"{"confirm":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, body) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/console-host/restart-machine")
+                        .header("host", "ppm.local:3210")
+                        .header("origin", "http://ppm.local:3210")
+                        .body(Body::from(r#"{"confirm":false}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "Expected { confirm: true }");
+
+        let (st, body) = read_json(
+            app.oneshot(
+                Request::post("/api/console-host/restart-machine")
+                    .header("host", "ppm.local:3210")
+                    .header("origin", "http://ppm.local:3210")
+                    .body(Body::from(r#"{"confirm":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"], "restarting from PPM is only offered on Windows");
+    }
+}
