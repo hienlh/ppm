@@ -156,6 +156,22 @@ pub struct Server {
     pub(crate) instance_id: String,
     pub(crate) port: u16,
 }
+
+impl Server {
+    /// Actual bound loopback port for internal MCP and extension-host callbacks.
+    /// Falls back to `PPM_RS_PORT` / `8303` only in unit tests that construct `Server` with `port: 0`.
+    pub(crate) fn loopback_port(&self) -> u16 {
+        if self.port != 0 {
+            self.port
+        } else {
+            std::env::var("PPM_RS_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&p| p != 0)
+                .unwrap_or(8303)
+        }
+    }
+}
 static PROCESS_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 pub(crate) fn process_uptime_secs() -> f64 {
@@ -226,6 +242,12 @@ async fn run() -> storage::Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let port = listener.local_addr()?.port();
+    let public_port = std::env::var("PPM_PUBLIC_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p != 0)
+        .unwrap_or(port);
+    notifications::set_port(public_port);
     #[cfg(windows)]
     win_proc_tree::priority::log_priority_raise("server");
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
@@ -243,7 +265,7 @@ async fn run() -> storage::Result<()> {
     })?;
     let db_id=platform::file_identity_from_path(&home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
-        network:network::NetworkState::with_port(port),
+        network:network::NetworkState::with_port(public_port),
         schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),
@@ -339,6 +361,9 @@ async fn run() -> storage::Result<()> {
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let app = build_app(state, instance, minimal_mode);
     root.web_browser.register_own_port(port);
+    if public_port != port {
+        root.web_browser.register_own_port(public_port);
+    }
     {
         let wb_home = root.home.clone();
         tokio::spawn(async move {
@@ -1322,5 +1347,90 @@ mod router_fallback_tests {
         let (status, _, text) = send_body(&app, Method::DELETE, "/api/project/demo/files/delete", Some("application/json"), &big).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(text, format!(r#"{{"ok":false,"error":"JSON Parse error: Unexpected identifier \"{}...\""}}"#, "x".repeat(200)));
+    }
+
+    #[tokio::test]
+    async fn mcp_and_extension_callbacks_use_bound_server_port_3210() {
+        let (_dir, mut server, _app) = fixture_app();
+        server.port = 3210;
+        assert_eq!(server.loopback_port(), 3210);
+
+        let asst = assistant::mcp::Access::new(&server, "s-port-3210").expect("assistant mcp");
+        assert_eq!(asst.config()["url"], "http://127.0.0.1:3210/api/assistant-mcp");
+        let asst_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(asst.path()).unwrap()).unwrap();
+        assert_eq!(
+            asst_cfg["mcpServers"]["ppm-assistant"]["url"],
+            "http://127.0.0.1:3210/api/assistant-mcp"
+        );
+
+        let specs = specs::mcp::Access::new(&server, "demo", "s-port-3210", true).expect("specs mcp");
+        let specs_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(specs.path()).unwrap()).unwrap();
+        assert_eq!(
+            specs_cfg["mcpServers"]["ppm-specs"]["url"],
+            "http://127.0.0.1:3210/api/specs-mcp"
+        );
+        assert_eq!(
+            specs_cfg["mcpServers"]["ppm-sessions"]["url"],
+            "http://127.0.0.1:3210/api/sessions-mcp"
+        );
+
+        let tabs = tab_tools::Access::new(&server, "s-port-3210").expect("tab tools mcp");
+        let tabs_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(tabs.path()).unwrap()).unwrap();
+        assert_eq!(
+            tabs_cfg["mcpServers"]["ppm-tabs"]["url"],
+            "http://127.0.0.1:3210/api/tab-tools-mcp"
+        );
+
+        let ext = extensions::mcp::Access::new(&server, "s-port-3210", "demo", "chat")
+            .expect("ext mcp");
+        let ext_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ext.path()).unwrap()).unwrap();
+        assert_eq!(
+            ext_cfg["mcpServers"]["ppm-ext"]["url"],
+            "http://127.0.0.1:3210/api/ext-mcp"
+        );
+
+        // Seed an AI-accessible saved SQLite entry so `database::mcp::Access::offered` generates
+        // its MCP config and we verify the callback URL hits 3210 too.
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS saved_sqlite(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE,path TEXT NOT NULL,group_name TEXT,color TEXT,readonly INTEGER NOT NULL,ai_access INTEGER NOT NULL,sort_order INTEGER NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+                 INSERT INTO saved_sqlite(name,path,readonly,ai_access,sort_order) VALUES('demo-db','/tmp/demo.db',1,1,0);",
+            )
+            .unwrap();
+        }
+        let dbm = database::mcp::Access::offered(&server, "demo", "s-port-3210")
+            .await
+            .expect("db mcp offered")
+            .expect("db mcp enabled");
+        let dbm_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dbm.path()).unwrap()).unwrap();
+        assert_eq!(
+            dbm_cfg["mcpServers"]["ppm-db"]["url"],
+            "http://127.0.0.1:3210/api/db-tools-mcp"
+        );
+
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO session_designs(session_id,design_slug) VALUES('s-port-3210','demo-design')",
+                [],
+            )
+            .unwrap();
+        let des = design_mcp::Access::new(&server, "demo", "s-port-3210")
+            .await
+            .expect("design mcp");
+        let des_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(des.path()).unwrap()).unwrap();
+        assert_eq!(
+            des_cfg["mcpServers"]["ppm-design"]["url"],
+            "http://127.0.0.1:3210/api/design-mcp"
+        );
     }
 }

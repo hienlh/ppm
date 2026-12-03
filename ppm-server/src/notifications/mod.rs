@@ -19,6 +19,15 @@ pub use routes::routes;
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU16, Ordering};
+
+static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Records the server's public listening port (or bound port when unproxied) so localhost
+/// fallback links in notifications and Telegram point at the real port instead of 8303.
+pub(crate) fn set_port(port: u16) {
+    BOUND_PORT.store(port, Ordering::Relaxed);
+}
 
 /// A row of the existing `settings(key,value)` store, parsed. Absent or malformed reads as `None`.
 pub(crate) fn read(db: &Connection, key: &str) -> Option<Value> {
@@ -45,12 +54,24 @@ pub(crate) fn device_name(db: &Connection) -> String {
         .unwrap_or_else(|| "PPM".into())
 }
 
+fn resolve_port(bound: u16, public_env: Option<&str>, rs_env: Option<&str>) -> u16 {
+    if bound != 0 {
+        return bound;
+    }
+    public_env
+        .and_then(|v| v.parse().ok())
+        .filter(|&p| p != 0)
+        .or_else(|| rs_env.and_then(|v| v.parse().ok()).filter(|&p| p != 0))
+        .unwrap_or(8303)
+}
+
 /// The port this server listens on, for the localhost fallback link back into PPM.
 pub(crate) fn port() -> u16 {
-    std::env::var("PPM_RS_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8303)
+    resolve_port(
+        BOUND_PORT.load(Ordering::Relaxed),
+        std::env::var("PPM_PUBLIC_PORT").ok().as_deref(),
+        std::env::var("PPM_RS_PORT").ok().as_deref(),
+    )
 }
 
 /// The best public base URL back into PPM: active tunnel URL, else active Tailscale Service URL, else `None` (caller falls back to localhost).
@@ -65,4 +86,18 @@ pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_port_prefers_bound_then_public_then_rs_then_8303() {
+        assert_eq!(resolve_port(3210, Some("9999"), Some("8333")), 3210);
+        assert_eq!(resolve_port(0, Some("3210"), Some("8333")), 3210);
+        assert_eq!(resolve_port(0, Some("0"), Some("8333")), 8333);
+        assert_eq!(resolve_port(0, None, Some("8333")), 8333);
+        assert_eq!(resolve_port(0, None, None), 8303);
+    }
 }

@@ -62,7 +62,7 @@ impl Access {
         .map_err(|e| io::Error::other(e.1))?;
         let instructions=format!("Work on designs/{slug}/. Read its design.json and the associated design system before editing. After changing the design, call design_check to inspect the rendered canvas and address its findings.");
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+        let port = s.loopback_port();
         let url = format!("http://127.0.0.1:{port}/api/design-mcp");
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         serde_json::to_writer(

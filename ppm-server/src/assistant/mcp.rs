@@ -79,7 +79,7 @@ impl Access{
     }
     pub(crate) fn new_with_servers(server:&Server,session:&str,cfg:&Value)->io::Result<Self>{
         let token=server.assistant_tokens.mint_held(session);
-        let port=std::env::var("PPM_RS_PORT").unwrap_or_else(|_|"8303".into());
+        let port=server.loopback_port();
         let url=format!("http://127.0.0.1:{port}/api/assistant-mcp");
         let file=tempfile::NamedTempFile::new_in(&*server.home)?;
         serde_json::to_writer(file.as_file(),&mcp_config_for(&url, &token, cfg))?;

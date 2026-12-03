@@ -199,7 +199,7 @@ pub(crate) struct Access {
 impl Access {
     /// The token is minted and held in one step and released by `Drop`, so a failure while the config is written gives it back.
     fn open(s: &Server, session: &str) -> Self {
-        let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+        let port = s.loopback_port();
         Self { tokens: s.tab_tokens.clone(), token: s.tab_tokens.mint_held(session), url: format!("http://127.0.0.1:{port}/api/tab-tools-mcp"), file: None }
     }
     /// For a Claude process: its `--mcp-config` file.
