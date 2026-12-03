@@ -39,6 +39,7 @@ mod metrics_full;
 mod git_repos;
 mod git;
 mod import;
+mod import_ext;
 mod storage;
 mod protected;
 mod design_comments;
@@ -192,9 +193,7 @@ async fn run() -> storage::Result<()> {
         return supervisor::edge::run_edge(home, edge_opts.public_port, edge_opts.host).await;
     }
     if args.get(1).map(String::as_str) == Some("import-snapshot") {
-        let backups = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?)
-            .join(".ppm-backups");
-        println!("Imported {} projects", import::newest(&backups, &home)?);
+        import::run_cli(&args[2..], &home)?;
         return Ok(());
     }
     let serve_opts = supervisor::parse_serve_args(&args);
