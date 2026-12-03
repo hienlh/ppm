@@ -21,6 +21,7 @@ pub mod effort;
 pub mod history;
 pub mod socket;
 pub(crate) mod claude_live;
+pub(crate) mod claude_warm;
 pub mod sessions;
 pub mod branches;
 pub mod bookmarks;
