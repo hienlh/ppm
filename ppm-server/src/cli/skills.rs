@@ -1106,7 +1106,6 @@ pub(super) fn cmd_skills(args: &[String]) {
                 return;
             }
             let mut json_mode = false;
-            let mut sub_project: Option<String> = None;
             let mut i = 0;
             while i < sub_args.len() {
                 match sub_args[i].as_str() {
@@ -1116,12 +1115,11 @@ pub(super) fn cmd_skills(args: &[String]) {
                             eprintln!("error: option '--project <path>' argument missing");
                             std::process::exit(1);
                         };
-                        sub_project = Some(v.clone());
+                        // The value is read (and required) but not used: see the note below.
+                        let _ = v;
                         i += 1;
                     }
-                    other if other.starts_with("--project=") => {
-                        sub_project = Some(other["--project=".len()..].to_owned());
-                    }
+                    other if other.starts_with("--project=") => {}
                     other if other.starts_with('-') => {
                         eprintln!("error: unknown option '{other}'");
                         std::process::exit(1);
@@ -1133,8 +1131,10 @@ pub(super) fn cmd_skills(args: &[String]) {
                 }
                 i += 1;
             }
-            // Match TS `{ ...skills.opts(), ...opts }` where subcommand's `--project` default is `process.cwd()`.
-            let project = sub_project.map(PathBuf::from).unwrap_or(cwd);
+            // TS `{ ...skills.opts(), ...opts }`: the parent `skills --project` consumes the flag wherever it
+            // stands and the subcommand's own default (`process.cwd()`) wins the merge, so a subcommand
+            // always reads the working directory. Only bare `ppm skills --project X` honours X.
+            let project = cwd.clone();
             run_list_action(&project, json_mode);
         }
         "search" => {
@@ -1143,7 +1143,6 @@ pub(super) fn cmd_skills(args: &[String]) {
                 return;
             }
             let mut json_mode = false;
-            let mut sub_project: Option<String> = None;
             let mut positionals: Vec<String> = Vec::new();
             let mut i = 0;
             while i < sub_args.len() {
@@ -1154,12 +1153,11 @@ pub(super) fn cmd_skills(args: &[String]) {
                             eprintln!("error: option '--project <path>' argument missing");
                             std::process::exit(1);
                         };
-                        sub_project = Some(v.clone());
+                        // The value is read (and required) but not used: see the note below.
+                        let _ = v;
                         i += 1;
                     }
-                    other if other.starts_with("--project=") => {
-                        sub_project = Some(other["--project=".len()..].to_owned());
-                    }
+                    other if other.starts_with("--project=") => {}
                     other if other.starts_with('-') => {
                         eprintln!("error: unknown option '{other}'");
                         std::process::exit(1);
@@ -1182,7 +1180,7 @@ pub(super) fn cmd_skills(args: &[String]) {
             if !json_mode {
                 print_banner();
             }
-            let project = sub_project.map(PathBuf::from).unwrap_or(cwd);
+            let project = cwd.clone();
             // TS `skills search` calls `listSlashItems(project)` which defaults to `providerId = "claude"`.
             let detailed = list_slash_items_detailed(&project, Some("claude"));
             let flat: Vec<SlashItem> = detailed.active.into_iter().map(|i| i.item).collect();
@@ -1215,7 +1213,6 @@ pub(super) fn cmd_skills(args: &[String]) {
                 return;
             }
             let mut json_mode = false;
-            let mut sub_project: Option<String> = None;
             let mut positionals: Vec<String> = Vec::new();
             let mut i = 0;
             while i < sub_args.len() {
@@ -1226,12 +1223,11 @@ pub(super) fn cmd_skills(args: &[String]) {
                             eprintln!("error: option '--project <path>' argument missing");
                             std::process::exit(1);
                         };
-                        sub_project = Some(v.clone());
+                        // The value is read (and required) but not used: see the note below.
+                        let _ = v;
                         i += 1;
                     }
-                    other if other.starts_with("--project=") => {
-                        sub_project = Some(other["--project=".len()..].to_owned());
-                    }
+                    other if other.starts_with("--project=") => {}
                     other if other.starts_with('-') => {
                         eprintln!("error: unknown option '{other}'");
                         std::process::exit(1);
@@ -1254,7 +1250,7 @@ pub(super) fn cmd_skills(args: &[String]) {
             if !json_mode {
                 print_banner();
             }
-            let project = sub_project.map(PathBuf::from).unwrap_or(cwd);
+            let project = cwd.clone();
             let result = list_slash_items_detailed(&project, None);
             if let Some(item) = result.active.iter().find(|i| i.item.name == *name) {
                 if json_mode {

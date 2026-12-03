@@ -212,25 +212,6 @@ pub struct AcpClient {
 }
 
 impl AcpClient {
-    pub fn spawn(
-        cwd: &Path,
-        home: Option<&Path>,
-        account_home: bool,
-        store_args: &[String],
-    ) -> Result<Self, String> {
-        Self::spawn_with_exe(None, cwd, home, account_home, store_args)
-    }
-
-    pub fn spawn_with_exe(
-        exe_override: Option<&Path>,
-        cwd: &Path,
-        home: Option<&Path>,
-        account_home: bool,
-        store_args: &[String],
-    ) -> Result<Self, String> {
-        Self::spawn_with_env(exe_override, cwd, home, account_home, store_args, &[])
-    }
-
     pub fn spawn_with_env(
         exe_override: Option<&Path>,
         cwd: &Path,

@@ -73,8 +73,9 @@ async function runCli(side, args, opts = {}) {
   };
 }
 
-function startLiveServer(side, port, extraEnv = {}) {
-  const args = ["__serve__", String(port), "127.0.0.1"];
+function startLiveServer(side, port, extraEnv = {}, profile = null) {
+  // TS reads the daemon's profile only from the third `__serve__` argument, never from PPM_PROFILE.
+  const args = ["__serve__", String(port), "127.0.0.1", ...(profile ? [profile] : [])];
   const cmd =
     side === "ts"
       ? ["/tools/bun", "/oracle/src/index.ts", ...args]
@@ -328,6 +329,7 @@ for (const side of SIDES) {
   // `ppm skills list --json --project <proj>`
   const listRes = await runCli(side, ["skills", "list", "--json", "--project", skillsProj], {
     env: skillsEnv,
+    cwd: skillsProj,
   });
   let listParsed = null;
   try {
@@ -353,11 +355,39 @@ for (const side of SIDES) {
     { exitCode: listRes.exitCode, stdout: listRes.stdout.slice(0, 600) },
   );
 
+  // TS quirk, kept on purpose: `skills` declares `--project` and so does each subcommand, the
+  // parent consumes the flag wherever it stands, and the subcommand's own default
+  // (`process.cwd()`) wins the merge. So list/search/info always read the working directory; only
+  // bare `ppm skills --project X` honours X.
+  const elsewhere = await runCli(side, ["skills", "list", "--json", "--project", "/scratch/nowhere"], {
+    env: skillsEnv,
+    cwd: skillsProj,
+  });
+  const elsewhereBack = await runCli(side, ["skills", "list", "--json", "--project", skillsProj], {
+    env: skillsEnv,
+    cwd: "/scratch",
+  });
+  let elsParsed = null;
+  let elsBackParsed = null;
+  try {
+    elsParsed = JSON.parse(elsewhere.stdout);
+    elsBackParsed = JSON.parse(elsewhereBack.stdout);
+  } catch {}
+  const srcOf = (j, n) => (j?.active || []).find((i) => i.name === n)?.source;
+  check(
+    `${side}: skills list ignores --project and reads the working directory`,
+    elsewhere.exitCode === 0 &&
+      srcOf(elsParsed, "deploy") === "project-ppm" &&
+      elsewhereBack.exitCode === 0 &&
+      srcOf(elsBackParsed, "deploy") === "user-claude",
+    { elsewhere: elsewhere.stdout.slice(0, 200), elsewhereBack: elsewhereBack.stdout.slice(0, 200) },
+  );
+
   // `ppm skills search deploy --json` + fuzzy typo `dploy` + claude-filtered `codex-only`
   const searchRes = await runCli(
     side,
     ["skills", "search", "deploy", "--json", "--project", skillsProj],
-    { env: skillsEnv },
+    { env: skillsEnv, cwd: skillsProj },
   );
   let searchParsed = null;
   try {
@@ -379,7 +409,7 @@ for (const side of SIDES) {
   const typoRes = await runCli(
     side,
     ["skills", "search", "dploy", "--json", "--project", skillsProj],
-    { env: skillsEnv },
+    { env: skillsEnv, cwd: skillsProj },
   );
   let typoParsed = null;
   try {
@@ -396,7 +426,7 @@ for (const side of SIDES) {
   const filteredRes = await runCli(
     side,
     ["skills", "search", "codex-only", "--json", "--project", skillsProj],
-    { env: skillsEnv },
+    { env: skillsEnv, cwd: skillsProj },
   );
   let filteredParsed = null;
   try {
@@ -413,7 +443,7 @@ for (const side of SIDES) {
   const noMatchRes = await runCli(
     side,
     ["skills", "search", "zzznomatch999", "--project", skillsProj],
-    { env: skillsEnv },
+    { env: skillsEnv, cwd: skillsProj },
   );
   check(
     `${side}: skills search human prints No matches message`,
@@ -425,7 +455,7 @@ for (const side of SIDES) {
   const infoJson = await runCli(
     side,
     ["skills", "info", "deploy", "--json", "--project", skillsProj],
-    { env: skillsEnv },
+    { env: skillsEnv, cwd: skillsProj },
   );
   let infoParsed = null;
   try {
@@ -444,7 +474,7 @@ for (const side of SIDES) {
   const infoBuiltin = await runCli(
     side,
     ["skills", "info", "skills", "--project", skillsProj],
-    { env: skillsEnv },
+    { env: skillsEnv, cwd: skillsProj },
   );
   check(
     `${side}: skills info builtin shows (built-in) path`,
@@ -457,7 +487,7 @@ for (const side of SIDES) {
   const infoMissing = await runCli(
     side,
     ["skills", "info", "missing-skill-xyz", "--json", "--project", skillsProj],
-    { env: skillsEnv },
+    { env: skillsEnv, cwd: skillsProj },
   );
   check(
     `${side}: skills info missing exits 1 without banner under --json`,
@@ -511,7 +541,7 @@ async function checkShellEnvPropagation(side, port, profile, extraServerEnv) {
   await runCli(side, [...profileArgs, "config", "set", "auth.enabled", "false"]);
   await runCli(side, [...profileArgs, "projects", "add", shellProjDir, "--name", "envdemo"]);
 
-  const srv = startLiveServer(side, port, extraServerEnv);
+  const srv = startLiveServer(side, port, extraServerEnv, profile);
   try {
     const ep = await waitFor(() => findEndpoint(home, dbBase), 10_000, 100);
     const label = `${side}(${profile || "default"})`;

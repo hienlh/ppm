@@ -82,7 +82,7 @@ pub(crate) fn user_home_dir() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    crate::platform::user_home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Lexically resolves `path` against `base` (matching Node `path.resolve`).
@@ -224,12 +224,7 @@ pub(crate) fn generate_db_schema_markdown(home: &Path, db_file: &str) -> String 
     }
 
     let db = match storage::open_db_file_readonly(home, db_file) {
-        Ok(Some(conn)) => conn,
-        Ok(None) => {
-            return format!(
-                "{header}\n_Database not found at `{path_str}`. Run `ppm init` to create it._\n"
-            );
-        }
+        Ok(conn) => conn,
         Err(e) => {
             return format!("{header}\n_Failed to read database at `{path_str}`: {e}_\n");
         }

@@ -485,6 +485,7 @@ impl Sessions {
     }
 
     /// A shell the server starts for an AI to type into: it waits, like a detached one, for a tab to attach to it.
+    #[cfg(test)]
     pub(crate) fn create_marked(&self, home: &std::path::Path, cwd: PathBuf) -> Result<String, String> {
         self.create_marked_with_env(home, cwd, &[])
     }
