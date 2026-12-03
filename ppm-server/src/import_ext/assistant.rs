@@ -184,21 +184,36 @@ fn import_sessions_and_main(src: &Connection, tx: &Connection) -> Result<(usize,
             "INSERT OR IGNORE INTO chat_sessions(id, project, title, created)
              VALUES(?1, NULL, ?2, ?3)",
         )?;
+        let mut find_folded = tx.prepare(
+            "SELECT id FROM codex_sessions WHERE thread_id=?1
+             UNION SELECT id FROM antigravity_sessions WHERE acp_id=?1
+             UNION SELECT id FROM cursor_sessions WHERE cli_id=?1
+             LIMIT 1",
+        )?;
+        let mut existing_chat_title = tx.prepare("SELECT title FROM chat_sessions WHERE id=?1")?;
         while let Some(r) = rows.next()? {
             let id: String = r.get(0)?;
             let provider = r
                 .get::<_, Option<String>>(1)?
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "claude".into());
-            let title = r
-                .get::<_, Option<String>>(2)?
-                .filter(|s| !s.is_empty())
+            let folded_id: Option<String> = find_folded.query_row([&id], |row| row.get(0)).optional()?;
+            let canonical_id = folded_id.unwrap_or(id);
+            let title = existing_chat_title
+                .query_row([&canonical_id], |row| row.get::<_, String>(0))
+                .optional()?
+                .or_else(|| {
+                    r.get::<_, Option<String>>(2)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or_else(|| "New Chat".into());
             let created = normalize_timestamp(r.get::<_, Option<String>>(3)?.as_deref());
-            if ins_asst.execute(params![id, provider, title, created])? > 0 {
+            if ins_asst.execute(params![canonical_id, provider, title, created])? > 0 {
                 sessions += 1;
             }
-            ins_chat.execute(params![id, title, created])?;
+            ins_chat.execute(params![canonical_id, title, created])?;
         }
     }
 
@@ -216,7 +231,23 @@ fn import_sessions_and_main(src: &Connection, tx: &Connection) -> Result<(usize,
             .filter(|s| !s.is_empty())
         {
             let resolved = resolve_migrated(&migrations, &sid);
-            for candidate in [resolved.as_str(), sid.as_str()] {
+            let folded_resolved: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM codex_sessions WHERE thread_id=?1
+                     UNION SELECT id FROM antigravity_sessions WHERE acp_id=?1
+                     UNION SELECT id FROM cursor_sessions WHERE cli_id=?1
+                     LIMIT 1",
+                    [&resolved],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut candidates: Vec<&str> = Vec::new();
+            if let Some(ref f) = folded_resolved {
+                candidates.push(f.as_str());
+            }
+            candidates.push(resolved.as_str());
+            candidates.push(sid.as_str());
+            for candidate in candidates {
                 let is_claude: Option<bool> = tx
                     .query_row(
                         "SELECT provider = 'claude' FROM assistant_sessions WHERE id=?1",
@@ -395,5 +426,61 @@ mod tests {
 
         assert_eq!(std::fs::read(dst_dir.path().join("card-files/abc.bin")).unwrap(), b"payload");
         assert_eq!(std::fs::read(dst_dir.path().join("assistant/ppm/notes.txt")).unwrap(), b"note");
+    }
+
+    #[test]
+    fn import_db_does_not_duplicate_migrated_codex_assistant_rows() {
+        let dst_dir = tempfile::tempdir().unwrap();
+        let src = Connection::open_in_memory().unwrap();
+        src.execute_batch(include_str!("../assistant/schema.sql")).unwrap();
+        src.execute_batch(
+            "CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE session_metadata(
+               session_id TEXT PRIMARY KEY, project_name TEXT, project_path TEXT,
+               created_at TEXT, last_known_title TEXT, provider_id TEXT,
+               migrated_to TEXT, assistant INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO session_metadata VALUES('cx-orig','__assistant__','/old/assistant/ppm','2026-12-01 00:02:00','Old','codex','cx-live',1)",
+            [],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO session_metadata VALUES('cx-live','__assistant__','/old/assistant/ppm','2026-12-01 00:02:05','Live','codex',NULL,1)",
+            [],
+        )
+        .unwrap();
+
+        let mut dst = storage::open(dst_dir.path()).unwrap();
+        let tx = dst.transaction().unwrap();
+        // Simulate core `import::chat_sessions::run` having already folded `cx-orig -> cx-live`.
+        tx.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('cx-orig',NULL,'Rollout Title','2026-12-01T00:02:00.000Z')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO codex_sessions(id,thread_id) VALUES('cx-orig','cx-live')",
+            [],
+        )
+        .unwrap();
+
+        let counts = import_db(&src, &tx).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(counts.sessions, 1);
+        let chat_count: i64 = dst
+            .query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chat_count, 1, "must not insert duplicate chat_sessions row for cx-live");
+        let (asst_id, asst_title): (String, String) = dst
+            .query_row("SELECT id, title FROM assistant_sessions", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(asst_id, "cx-orig");
+        assert_eq!(asst_title, "Rollout Title");
     }
 }

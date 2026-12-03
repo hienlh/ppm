@@ -306,7 +306,7 @@ fn list_sessions_inner(
     let mut seen = std::collections::HashSet::<String>::new();
     let mut items = Vec::<ListedRow>::new();
     for row in db_rows {
-        if !seen.insert(row.live_id.clone()) {
+        if seen.contains(&row.live_id) {
             continue;
         }
         let st_title = row
@@ -381,6 +381,7 @@ fn list_sessions_inner(
                 .unwrap_or_else(|| antigravity_default_title(&row.live_id)),
             _ => st_title.unwrap_or_else(|| row.base_title.clone()),
         };
+        seen.insert(row.live_id.clone());
         let title = session_title_without_context(&raw_title);
         let json_row = json!({
             "id": row.live_id,
