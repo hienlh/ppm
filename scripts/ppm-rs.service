@@ -1,0 +1,40 @@
+# Systemd user unit template for PPM (Rust) on port 3210.
+#
+# Install:
+#   ln -sfn ~/.local/share/ppm-rs-release/<short-sha> ~/.local/share/ppm-rs-release/current
+#   mkdir -p -m 700 ~/.ppm-rs ~/.config/systemd/user
+#   install -m 644 scripts/ppm-rs.service ~/.config/systemd/user/ppm-rs.service
+#   systemctl --user daemon-reload
+#
+# Optional host drop-ins live in ~/.config/systemd/user/ppm-rs.service.d/*.conf
+# (mirroring ppm.service.d/, e.g. ANDROID_EMULATOR_ENABLED — never commit values
+# or secrets into this unit template).
+#
+# Runtime mode: plain systemd (`__serve__ 3210 0.0.0.0`, `Type=simple`,
+# `Restart=on-failure`) rather than Rust `__supervise__`. See docs/cutover.md
+# for why plain systemd is used for cutover (supervisor `self_replace` exits 0
+# expecting `Restart=always`, and supervisor memory/recycle/tunnel hooks are
+# still no-ops on this release).
+
+[Unit]
+Description=PPM (Rust) - Personal Project Manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/ppm-rs-release/current
+ExecStart=%h/.local/share/ppm-rs-release/current/ppm-server __serve__ 3210 0.0.0.0
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillMode=mixed
+LimitCORE=0
+StandardOutput=append:%h/.ppm-rs/ppm.log
+StandardError=append:%h/.ppm-rs/ppm.log
+UnsetEnvironment=PPM_RS_PORT
+Environment=PPM_RS_HOME=%h/.ppm-rs
+Environment=PATH=%h/.bun/bin:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

@@ -647,12 +647,14 @@ impl Supervisor {
             .open(log_file(&self.home))?;
         let log_err = log_out.try_clone()?;
 
+        let public_port = self.inner.lock().unwrap_or_else(|e| e.into_inner()).public_port;
         let mut cmd = Command::new(&self.exe_path);
         cmd.args(&self.server_args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err))
             .env(STDIO_IS_LOG_ENV, "1")
+            .env("PPM_PUBLIC_PORT", public_port.to_string())
             .env_remove("PPM_START_REASON")
             .env_remove("PPM_START_DETAIL")
             .env_remove("PPM_START_REQUESTED_BY");

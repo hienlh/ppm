@@ -52,7 +52,7 @@ impl Access {
     }
     fn new(s: &Server, project: &str, session: &str) -> io::Result<Self> {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+        let port = s.loopback_port();
         let url = format!("http://127.0.0.1:{port}/api/db-tools-mcp");
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         serde_json::to_writer(

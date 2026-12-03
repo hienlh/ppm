@@ -24,7 +24,7 @@ pub struct Access {
 impl Access {
     pub fn new(s: &Server, session: &str, owner: &str, origin:&str) -> io::Result<Self> {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+        let port = s.loopback_port();
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         write!(
             file,
