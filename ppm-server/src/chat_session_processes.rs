@@ -213,8 +213,13 @@ pub fn with_session_slice(
         return out;
     };
     // The CLI splits a prefix at its last " -" into program and flags, so such a path cannot be
-    // passed at all. A prefix of the user's own wins, and the session goes untracked.
-    if prefix_str.contains(" -") || out.contains_key("CLAUDE_CODE_SHELL_PREFIX") {
+    // passed at all. A non-empty prefix of the user's own wins, and the session goes untracked;
+    // an exported empty string is treated as unset (matching TS truthiness in session-slice.ts).
+    if prefix_str.contains(" -")
+        || out
+            .get("CLAUDE_CODE_SHELL_PREFIX")
+            .is_some_and(|v| !v.is_empty())
+    {
         return out;
     }
     out.insert(SLICE_ENV.to_owned(), slice.to_owned());
@@ -1345,7 +1350,7 @@ mod tests {
         assert!(!untracked.contains_key("CLAUDE_CODE_SHELL_PREFIX"));
         assert_eq!(untracked.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
 
-        // User's own prefix wins and leaves the session untracked.
+        // User's own non-empty prefix wins and leaves the session untracked.
         let mut custom = base.clone();
         custom.insert("CLAUDE_CODE_SHELL_PREFIX".into(), "/usr/local/bin/audit".into());
         let kept = with_session_slice(&custom, Some("app-ppmchat-a-b.slice"), Some(&shell));
@@ -1355,6 +1360,24 @@ mod tests {
         );
         assert!(!kept.contains_key(SLICE_ENV));
         assert_eq!(kept.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+
+        // An exported empty CLAUDE_CODE_SHELL_PREFIX is treated as unset (matching TS truthiness).
+        let mut empty_prefix = base.clone();
+        empty_prefix.insert("CLAUDE_CODE_SHELL_PREFIX".into(), String::new());
+        let routed_empty =
+            with_session_slice(&empty_prefix, Some("app-ppmchat-a-b.slice"), Some(&shell));
+        assert_eq!(
+            routed_empty.get(SLICE_ENV).map(String::as_str),
+            Some("app-ppmchat-a-b.slice")
+        );
+        assert_eq!(
+            routed_empty.get("CLAUDE_CODE_SHELL_PREFIX").map(String::as_str),
+            Some("/home/u/.ppm/bin/chat-session-shell/run")
+        );
+        assert_eq!(
+            routed_empty.get("PATH").map(String::as_str),
+            Some("/home/u/.ppm/bin/chat-session-shell/path:/usr/bin:/bin")
+        );
 
         // Prefix path containing " -" is left untracked.
         let bad_shell = SessionShell {
