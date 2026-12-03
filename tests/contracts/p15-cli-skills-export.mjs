@@ -399,27 +399,35 @@ for (const side of SIDES) {
     { exitCode: bundledInfo.exitCode, stdout: bundledInfo.stdout.slice(0, 300) },
   );
 
-  // Rust-only: the embedded skill's cache must never be written through a link. Put a symlink
-  // to a scratch sentinel where the cached SKILL.md lives, run a read command, and the sentinel
-  // must be untouched while the link is replaced by the real file.
+  // Rust-only: the embedded skill is served from memory, so a read command writes nothing under
+  // the PPM dir. Plant a link where a cache used to live: it must stay a link to an untouched
+  // sentinel directory, and no file may appear anywhere under PPM_RS_HOME for the skill.
   if (side === "rs") {
-    const cacheSkill = "/scratch/rust/bundled-skills/skills/ppm/SKILL.md";
-    const sentinel = "/scratch/sentinel-do-not-touch.txt";
-    writeFileSync(sentinel, "do not touch");
-    rmSync(cacheSkill, { force: true });
-    symlinkSync(sentinel, cacheSkill);
+    const sentinelDir = "/scratch/sentinel-dir";
+    const cacheDir = "/scratch/rust/bundled-skills";
+    rmSync(sentinelDir, { recursive: true, force: true });
+    mkdirSync(sentinelDir, { recursive: true });
+    writeFileSync(join(sentinelDir, "sentinel.txt"), "do not touch");
+    rmSync(cacheDir, { recursive: true, force: true });
+    symlinkSync(sentinelDir, cacheDir);
     const linked = await runCli(side, ["skills", "info", "ppm", "--json"], {
       env: skillsEnv,
       cwd: "/scratch",
     });
+    let linkedParsed = null;
+    try {
+      linkedParsed = JSON.parse(linked.stdout);
+    } catch {}
     check(
-      "rs: a symlinked cache file is replaced, never written through",
+      "rs: skills info ppm writes nothing: a planted link stays and its target is untouched",
       linked.exitCode === 0 &&
-        readFileSync(sentinel, "utf8") === "do not touch" &&
-        !lstatSync(cacheSkill).isSymbolicLink() &&
-        readFileSync(cacheSkill, "utf8").length > 100,
-      { exitCode: linked.exitCode, stderr: linked.stderr.slice(0, 200) },
+        linkedParsed?.name === "ppm" &&
+        readdirSync(sentinelDir).join(",") === "sentinel.txt" &&
+        readFileSync(join(sentinelDir, "sentinel.txt"), "utf8") === "do not touch" &&
+        lstatSync(cacheDir).isSymbolicLink(),
+      { exitCode: linked.exitCode, stderr: linked.stderr.slice(0, 200), entries: readdirSync(sentinelDir) },
     );
+    rmSync(cacheDir, { force: true });
   }
 
   // TS quirk, kept on purpose: `skills` declares `--project` and so does each subcommand, the

@@ -9,7 +9,6 @@ use super::{
     export::{resolve_path, user_home_dir},
     print_banner,
 };
-use crate::storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -259,10 +258,27 @@ fn resolve_plugin_name(plugin: &InstalledPlugin) -> String {
         .to_owned()
 }
 
+/// Root of the skills embedded in the executable. It names no directory on disk: nothing is ever
+/// written for it, so there is no cache a user (or another process) could redirect.
+const EMBEDDED_SKILLS_ROOT: &str = "embedded:/skills";
+
+fn is_embedded_root(p: &Path) -> bool {
+    p == Path::new(EMBEDDED_SKILLS_ROOT)
+}
+
+/// The text of an embedded file given its path below the embedded root (`ppm/SKILL.md`).
+fn embedded_skill_text(rel: &Path) -> Option<&'static str> {
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let rel = rel.strip_prefix("ppm/")?;
+    super::export::BUNDLED_SKILL_FILES
+        .iter()
+        .find(|(name, _)| *name == rel)
+        .map(|(_, text)| *text)
+}
+
 /// TS reads `<package root>/assets/skills`, never the working directory. The Rust counterpart is an
 /// `assets/skills` folder beside the executable (or one or two levels up); a plain `cargo build`
-/// or a copied binary has none, so the skill embedded in the executable is written to
-/// `<PPM dir>/bundled-skills/skills` (only when missing or different) and used from there.
+/// or a copied binary has none, so the skill embedded in the executable is served from memory.
 fn detect_bundled_skills_dir() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -274,85 +290,20 @@ fn detect_bundled_skills_dir() -> Option<PathBuf> {
             }
         }
     }
-    let home = storage::data_home_path().ok()?;
-    materialize_embedded_skills(&home)
+    Some(PathBuf::from(EMBEDDED_SKILLS_ROOT))
 }
 
-/// A symlink, or on Windows any reparse point (junction, mount point).
-fn is_link_like(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    let reparse = {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    };
-    #[cfg(not(windows))]
-    let reparse = false;
-    meta.file_type().is_symlink() || reparse
-}
-
-/// Walks `rel` below `base`, creating each missing directory one level at a time and refusing any
-/// level that is a link or not a directory, so nothing is ever written through a redirected path.
-fn ensure_real_dirs(base: &Path, rel: &Path) -> Option<PathBuf> {
-    let mut cur = base.to_path_buf();
-    for part in rel.components() {
-        cur.push(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.is_dir() && !is_link_like(&meta) => {}
-            Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&cur).ok()?,
-            Err(_) => return None,
-        }
+/// Reads a skill file from disk, or from the executable for a file under the embedded root.
+fn read_skill_file(root_path: &Path, file: &Path) -> std::io::Result<String> {
+    if is_embedded_root(root_path) {
+        return file
+            .strip_prefix(root_path)
+            .ok()
+            .and_then(embedded_skill_text)
+            .map(str::to_owned)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
     }
-    Some(cur)
-}
-
-/// Replaces `dest` with `content` without following a link at `dest`: the bytes go to a new file
-/// (`create_new` never follows a link either) beside it, which is renamed over `dest` — a rename
-/// replaces a final symlink itself instead of writing through it.
-fn publish_file(dest: &Path, content: &[u8]) -> Option<()> {
-    use std::io::Write;
-    let dir = dest.parent()?;
-    let name = dest.file_name()?.to_string_lossy().into_owned();
-    for attempt in 0..16u32 {
-        let tmp = dir.join(format!(".{name}.tmp-{}-{attempt}", std::process::id()));
-        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        };
-        let written = file.write_all(content).and_then(|()| file.sync_all());
-        drop(file);
-        if written.is_err() || fs::rename(&tmp, dest).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return None;
-        }
-        return Some(());
-    }
-    None
-}
-
-/// Writes the embedded `ppm` skill under `<home>/bundled-skills/skills/ppm`, leaving regular files
-/// that already match alone. Returns the skills root, or `None` when a directory on the way is a
-/// link or the files cannot be written (the skill is then simply not listed, as when TS has no
-/// assets).
-fn materialize_embedded_skills(home: &Path) -> Option<PathBuf> {
-    // The PPM dir itself is trusted (`data_home_path` validated it, and users may link it);
-    // only what is below it is checked level by level.
-    storage::platform_win::create_private_dir_all(home).ok()?;
-    let root = ensure_real_dirs(home, Path::new("bundled-skills/skills"))?;
-    for (rel, content) in super::export::BUNDLED_SKILL_FILES {
-        let rel = Path::new(rel);
-        let dir = ensure_real_dirs(&root, &Path::new("ppm").join(rel.parent()?.to_path_buf()))?;
-        let dest = dir.join(rel.file_name()?);
-        let current_matches = fs::symlink_metadata(&dest)
-            .is_ok_and(|m| m.is_file() && !is_link_like(&m))
-            && fs::read(&dest).is_ok_and(|b| b == content.as_bytes());
-        if !current_matches {
-            publish_file(&dest, content.as_bytes())?;
-        }
-    }
-    Some(root)
+    read_text_lossy(file)
 }
 
 /// TS `readFileSync(path, "utf-8")`: invalid bytes become U+FFFD instead of failing the read.
@@ -454,8 +405,12 @@ pub(crate) fn discover_skill_roots_with(
 
     // 5. Bundled skills root (if present on disk).
     if let Some(bundled) = d_env.bundled_skills_dir {
-        let resolved = resolve_path(d_env.cwd, bundled);
-        if is_dir(&resolved) && seen.insert(resolved.clone()) {
+        let resolved = if is_embedded_root(bundled) {
+            bundled.to_path_buf()
+        } else {
+            resolve_path(d_env.cwd, bundled)
+        };
+        if (is_embedded_root(&resolved) || is_dir(&resolved)) && seen.insert(resolved.clone()) {
             roots.push(SkillRoot {
                 path: resolved.to_string_lossy().into_owned(),
                 source: "bundled".to_owned(),
@@ -617,12 +572,21 @@ fn qualify_name(
 
 fn load_items_from_root(root: &SkillRoot) -> Vec<SlashItemWithSource> {
     let root_path = PathBuf::from(&root.path);
-    if !root_path.exists() {
+    let embedded = is_embedded_root(&root_path);
+    if !embedded && !root_path.exists() {
         return Vec::new();
     }
     let scope = source_to_scope(&root.source).to_owned();
     let mut files = Vec::new();
-    walk_dir_files(&root_path, &root_path, &mut HashSet::new(), &mut files);
+    if embedded {
+        files.extend(
+            super::export::BUNDLED_SKILL_FILES
+                .iter()
+                .map(|(rel, _)| root_path.join("ppm").join(rel)),
+        );
+    } else {
+        walk_dir_files(&root_path, &root_path, &mut HashSet::new(), &mut files);
+    }
 
     let mut items = Vec::new();
     match root.origin.as_str() {
@@ -707,7 +671,7 @@ fn load_items_from_root(root: &SkillRoot) -> Vec<SlashItemWithSource> {
                 if file.file_name().and_then(|s| s.to_str()) != Some("SKILL.md") {
                     continue;
                 }
-                let Ok(content) = read_text_lossy(file) else {
+                let Ok(content) = read_skill_file(&root_path, file) else {
                     continue;
                 };
                 let meta = parse_frontmatter(&content);
@@ -1514,110 +1478,43 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_ppm_skill_is_written_once_and_listed_as_bundled() {
+    fn the_embedded_ppm_skill_is_listed_as_bundled_without_touching_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let ppm_home = dir.path().join("ppm-home");
-        fs::create_dir_all(&ppm_home).unwrap();
-        let root = ppm_home.join("bundled-skills/skills");
-        let got = materialize_embedded_skills(&ppm_home).expect("written");
-        assert_eq!(got, root);
-        for (rel, content) in super::super::export::BUNDLED_SKILL_FILES {
-            assert_eq!(fs::read_to_string(root.join("ppm").join(rel)).unwrap(), content);
-        }
-        // A changed file is repaired, a matching one is left alone.
-        fs::write(root.join("ppm/SKILL.md"), "stale").unwrap();
-        materialize_embedded_skills(&ppm_home).unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("ppm/SKILL.md")).unwrap(),
-            super::super::export::BUNDLED_SKILL_FILES[0].1
-        );
-
         let project = dir.path().join("proj");
+        let home = dir.path().join("home");
         fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let embedded = PathBuf::from(EMBEDDED_SKILLS_ROOT);
         let d_env = DiscoverEnv {
             cwd: &project,
-            home: &dir.path().join("home"),
+            home: &home,
             ppm_skills_dir: None,
             claude_config_dir: None,
-            bundled_skills_dir: Some(&root),
+            bundled_skills_dir: Some(&embedded),
         };
         let all = list_slash_items_detailed_with(&project, None, &d_env);
-        assert!(all
+        let ppm = all
             .active
             .iter()
-            .any(|i| i.item.name == "ppm" && i.source == "bundled"));
+            .find(|i| i.item.name == "ppm" && i.source == "bundled")
+            .expect("embedded ppm skill is listed");
+        assert_eq!(ppm.item.kind, "skill");
+        assert!(!ppm.item.description.is_empty());
+        assert!(ppm.file_path.ends_with("/skills/ppm/SKILL.md"), "{}", ppm.file_path);
+        // Nothing was created in the project, the home, or the working directory.
+        assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+        assert!(!Path::new(EMBEDDED_SKILLS_ROOT).exists());
     }
 
-    #[cfg(unix)]
-    mod linked_cache {
-        use super::super::*;
-        use std::os::unix::fs::symlink;
-
-        fn sentinel(dir: &Path) -> PathBuf {
-            let p = dir.join("sentinel.txt");
-            fs::write(&p, "do not touch").unwrap();
-            p
-        }
-
-        #[test]
-        fn a_linked_cache_file_is_replaced_not_written_through() {
-            let dir = tempfile::tempdir().unwrap();
-            let ppm_home = dir.path().join("home");
-            let outside = dir.path().join("outside");
-            fs::create_dir_all(&outside).unwrap();
-            let secret = sentinel(&outside);
-            materialize_embedded_skills(&ppm_home).expect("first write");
-            let skill = ppm_home.join("bundled-skills/skills/ppm/SKILL.md");
-            fs::remove_file(&skill).unwrap();
-            symlink(&secret, &skill).unwrap();
-
-            materialize_embedded_skills(&ppm_home).expect("repaired");
-
-            assert_eq!(fs::read_to_string(&secret).unwrap(), "do not touch");
-            assert!(!fs::symlink_metadata(&skill).unwrap().file_type().is_symlink());
-            assert_eq!(
-                fs::read_to_string(&skill).unwrap(),
-                super::super::super::export::BUNDLED_SKILL_FILES[0].1
-            );
-            // No temp file is left behind.
-            let leftovers = fs::read_dir(skill.parent().unwrap())
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
-                .count();
-            assert_eq!(leftovers, 0);
-        }
-
-        #[test]
-        fn a_linked_directory_on_the_way_is_refused_and_nothing_is_written() {
-            for linked in ["bundled-skills", "bundled-skills/skills", "bundled-skills/skills/ppm", "bundled-skills/skills/ppm/references"] {
-                let dir = tempfile::tempdir().unwrap();
-                let ppm_home = dir.path().join("home");
-                let outside = dir.path().join("outside");
-                fs::create_dir_all(&outside).unwrap();
-                let secret = sentinel(&outside);
-                fs::write(outside.join("SKILL.md"), "outside skill").unwrap();
-                fs::create_dir_all(&ppm_home).unwrap();
-                // Make every level above the link real, then put the link in place.
-                let link = ppm_home.join(linked);
-                if let Some(parent) = link.parent() {
-                    fs::create_dir_all(parent).unwrap();
-                }
-                symlink(&outside, &link).unwrap();
-
-                assert!(materialize_embedded_skills(&ppm_home).is_none(), "{linked}");
-
-                assert_eq!(fs::read_to_string(&secret).unwrap(), "do not touch", "{linked}");
-                assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside skill", "{linked}");
-                let created: Vec<_> = fs::read_dir(&outside)
-                    .unwrap()
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .filter(|n| n != "sentinel.txt" && n != "SKILL.md")
-                    .collect();
-                assert!(created.is_empty(), "{linked}: wrote {created:?} through the link");
-            }
-        }
+    #[test]
+    fn embedded_text_is_found_only_below_the_ppm_skill_dir() {
+        let skill = embedded_skill_text(Path::new("ppm/SKILL.md")).expect("SKILL.md");
+        assert!(skill.starts_with("---"));
+        assert!(embedded_skill_text(Path::new("ppm/references/http-api.md")).is_some());
+        assert!(embedded_skill_text(Path::new("other/SKILL.md")).is_none());
+        assert!(embedded_skill_text(Path::new("ppm/../SKILL.md")).is_none());
+        assert!(embedded_skill_text(Path::new("ppm/references/missing.md")).is_none());
     }
 
     #[test]
