@@ -117,22 +117,28 @@ impl Controller {
         }
         let write = tokio::spawn(self.input.send_owned(&json!({"type":"control_request","request_id":id,"request":request})));
         let mut waiting = Waiting { owner: self, id, cancel: cancel_on_drop, write: Some(write), sent: false, done: false };
-        let written = waiting.write.as_mut().expect("the write was just started").await;
-        waiting.write = None;
-        match written {
-            Ok(Ok(())) => waiting.sent = true,
-            Ok(Err(e)) => {
-                waiting.done = true;
-                waiting.owner.router.forget(&waiting.id);
-                return Err(e);
+        let mut rx = rx;
+        // The answer is watched while the request is still being written: a CLI whose output ended fails the request at
+        // once, even when its input is stuck full, and the write task goes on owning the frame.
+        let answer = loop {
+            tokio::select! {
+                written = async { waiting.write.as_mut().expect("polled only while writing").await }, if waiting.write.is_some() => {
+                    waiting.write = None;
+                    let failed = match written {
+                        Ok(Ok(())) => {
+                            waiting.sent = true;
+                            continue;
+                        }
+                        Ok(Err(e)) => e,
+                        Err(e) => io::Error::other(e),
+                    };
+                    waiting.done = true;
+                    waiting.owner.router.forget(&waiting.id);
+                    return Err(failed);
+                }
+                answer = &mut rx => break answer,
             }
-            Err(e) => {
-                waiting.done = true;
-                waiting.owner.router.forget(&waiting.id);
-                return Err(io::Error::other(e));
-            }
-        }
-        let answer = rx.await;
+        };
         waiting.done = true;
         let response = answer.map_err(|_| closed())?;
         if response["subtype"] == "error" {
@@ -689,5 +695,35 @@ for line in sys.stdin:
         let only: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(only["request"]["subtype"], "get_context_usage");
         assert_eq!(lines.next_line().await.unwrap(), None, "no cancel, and the write ended cleanly");
+    }
+
+    #[tokio::test]
+    async fn a_request_stuck_writing_fails_as_soon_as_the_cli_output_ends() {
+        use tokio::io::AsyncBufReadExt;
+        // The CLI's input is full and nobody drains it, so the request's write cannot finish.
+        let (writer, reader) = tokio::io::duplex(16);
+        let control = Controller { input: ProviderInput::new(writer), router: ControlRouter::default() };
+        let router = control.router.clone();
+        let asking = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "side_question", "question": "z".repeat(4096)}), true).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!asking.is_finished(), "the write is stalled");
+        router.close();
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(2), asking)
+            .await
+            .expect("the request failed without waiting for its write")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::UnexpectedEof);
+        // Released now, the reader still gets the request whole, and nothing cut into it.
+        let after = tokio::spawn(control.input.send_owned(&json!({"type": "user", "after": true})));
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let first: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first["request"]["question"].as_str().map(str::len), Some(4096));
+        let second: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(second["after"], true);
+        after.await.unwrap().unwrap();
     }
 }
