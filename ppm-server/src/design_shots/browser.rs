@@ -16,6 +16,11 @@ pub(crate) const NO_BROWSER_MESSAGE: &str =
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(unix)]
 const PIPE_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+const KILL_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const PROFILE_REMOVE_TIMEOUT: Duration = Duration::from_secs(3);
+const PROFILE_REMOVE_POLL: Duration = Duration::from_millis(50);
+const SYNC_EXIT_POLL: Duration = Duration::from_millis(25);
 
 const PATH_NAMES: &[&str] = &[
     "google-chrome",
@@ -99,12 +104,75 @@ fn base_args() -> Vec<String> {
     args
 }
 
+#[derive(Clone, Copy)]
+enum KillMode {
+    GracefulThenKill,
+    KillNow,
+    AlreadyKilled,
+}
+
+enum OwnedChild {
+    Process(Child),
+    #[cfg(test)]
+    Mock(test_support::MockChild),
+}
+
+impl OwnedChild {
+    fn id(&self) -> Option<u32> {
+        match self {
+            Self::Process(c) => c.id(),
+            #[cfg(test)]
+            Self::Mock(_) => Some(0),
+        }
+    }
+
+    fn try_has_exited(&mut self) -> bool {
+        match self {
+            Self::Process(c) => matches!(c.try_wait(), Ok(Some(_))),
+            #[cfg(test)]
+            Self::Mock(m) => m.has_exited(),
+        }
+    }
+
+    fn try_wait_exit_code(&mut self) -> Option<Option<i32>> {
+        match self {
+            Self::Process(c) => match c.try_wait() {
+                Ok(Some(status)) => Some(status.code()),
+                _ => None,
+            },
+            #[cfg(test)]
+            Self::Mock(m) => m.has_exited().then_some(Some(0)),
+        }
+    }
+
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Process(c) => c.start_kill(),
+            #[cfg(test)]
+            Self::Mock(m) => m.start_kill(),
+        }
+    }
+
+    async fn wait_exit(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Process(c) => c.wait().await.map(|_| ()),
+            #[cfg(test)]
+            Self::Mock(m) => m.wait_exit().await,
+        }
+    }
+}
+
 /// Owns the spawned browser process and its temporary `--user-data-dir` from creation through
-/// completed teardown. Dropping it at any point (error, panic, or async cancellation) kills
-/// the child first and then removes the temporary profile directory via `TempDir::drop`.
+/// completed teardown. Dropping it at any point (error, panic, or async cancellation) keeps
+/// ownership of both child and profile in a cleanup routine that waits for confirmed child exit
+/// before removing the temporary profile directory (with retries for transient file locks, such
+/// as Windows handles released as the process terminates) and reports any persistent deletion
+/// failure rather than letting `TempDir::drop` silently discard it.
 struct OwnedBrowserResources {
-    child: Option<Child>,
+    child: Option<OwnedChild>,
     profile: Option<tempfile::TempDir>,
+    #[cfg(test)]
+    hooks: Option<test_support::CleanupTestHooks>,
 }
 
 impl OwnedBrowserResources {
@@ -112,6 +180,8 @@ impl OwnedBrowserResources {
         Self {
             child: None,
             profile: Some(profile),
+            #[cfg(test)]
+            hooks: None,
         }
     }
 
@@ -122,26 +192,123 @@ impl OwnedBrowserResources {
             .path()
     }
 
-    async fn cleanup(&mut self) {
+    fn timeouts(&self) -> (Duration, Duration, Duration, Duration) {
+        #[cfg(test)]
+        if let Some(h) = self.hooks.as_ref() {
+            return (
+                h.graceful_timeout,
+                h.kill_timeout,
+                h.remove_timeout,
+                h.remove_poll,
+            );
+        }
+        (
+            GRACEFUL_EXIT_TIMEOUT,
+            KILL_EXIT_TIMEOUT,
+            PROFILE_REMOVE_TIMEOUT,
+            PROFILE_REMOVE_POLL,
+        )
+    }
+
+    async fn cleanup(&mut self, mode: KillMode) {
+        let (graceful_timeout, kill_timeout, remove_timeout, remove_poll) = self.timeouts();
+        let mut exit_err: Option<String> = None;
         if let Some(child) = self.child.as_mut() {
-            stop_child_bounded(child).await;
+            if !stop_child_bounded(child, mode, graceful_timeout, kill_timeout).await {
+                exit_err = Some(format!(
+                    "browser child (pid {:?}) did not confirm exit within teardown deadline",
+                    child.id()
+                ));
+            }
         }
+        // Child has confirmed exit (or hit the bounded kill deadline); release the process handle
+        // before attempting to delete the profile directory.
         self.child = None;
+
+        let mut remove_err: Option<String> = None;
         if let Some(profile) = self.profile.as_ref() {
-            let _ = tokio::fs::remove_dir_all(profile.path()).await;
+            let path = profile.path().to_path_buf();
+            #[cfg(test)]
+            let custom_remove = self.hooks.as_ref().and_then(|h| h.remove_fn.clone());
+            let res = remove_profile_dir_with_retry(&path, remove_timeout, remove_poll, |p| {
+                let p = p.to_path_buf();
+                #[cfg(test)]
+                let custom = custom_remove.clone();
+                async move {
+                    #[cfg(test)]
+                    if let Some(f) = custom {
+                        return f(&p);
+                    }
+                    tokio::fs::remove_dir_all(p).await
+                }
+            })
+            .await;
+            if let Some(profile) = self.profile.take() {
+                if let Err(err) = finish_profile_tempdir(profile, &path, res) {
+                    remove_err = Some(err);
+                }
+            }
         }
-        self.profile = None;
+
+        let outcome = combine_teardown_outcome(exit_err, remove_err);
+        #[cfg(test)]
+        if let Some(tx) = self.hooks.as_mut().and_then(|h| h.on_done.take()) {
+            let _ = tx.send(outcome);
+        }
+        #[cfg(not(test))]
+        let _ = outcome;
     }
 }
 
 impl Drop for OwnedBrowserResources {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-            drop(child);
+        let mut child = self.child.take();
+        let profile = self.profile.take();
+        #[cfg(test)]
+        let hooks = self.hooks.take();
+        if child.is_none() && profile.is_none() {
+            return;
         }
-        // Dropping `self.profile` invokes `TempDir::drop` after the child has been killed.
-        let _ = self.profile.take();
+
+        // Request termination immediately (non-blocking) while keeping ownership of both child and
+        // profile until confirmed exit and profile deletion complete.
+        let mut kill_mode = KillMode::KillNow;
+        if let Some(c) = child.as_mut() {
+            if c.try_has_exited() {
+                child = None;
+            } else if c.start_kill().is_ok() {
+                kill_mode = KillMode::AlreadyKilled;
+            }
+        }
+
+        if child.is_none() && profile.is_none() {
+            #[cfg(test)]
+            if let Some(tx) = hooks.and_then(|h| h.on_done) {
+                let _ = tx.send(Ok(()));
+            }
+            return;
+        }
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                teardown_owned_resources(
+                    child,
+                    profile,
+                    kill_mode,
+                    #[cfg(test)]
+                    hooks,
+                )
+                .await;
+            });
+        } else {
+            teardown_owned_resources_sync(
+                child,
+                profile,
+                kill_mode,
+                #[cfg(test)]
+                hooks,
+            );
+        }
     }
 }
 
@@ -169,7 +336,7 @@ impl HeadlessBrowser {
                 .await;
         }
         self.cdp.close();
-        self.owned.cleanup().await;
+        self.owned.cleanup(KillMode::GracefulThenKill).await;
         self.closed = true;
     }
 }
@@ -181,21 +348,285 @@ impl Drop for HeadlessBrowser {
         }
         self.closed = true;
         self.cdp.close();
-        // `self.owned` drops immediately afterwards, killing the child and removing the TempDir.
+        // `self.owned` drops immediately afterwards, handing child + TempDir to cleanup through
+        // confirmed child exit and retryable profile removal.
     }
 }
 
-async fn stop_child_bounded(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
+async fn stop_child_bounded(
+    child: &mut OwnedChild,
+    mode: KillMode,
+    graceful_timeout: Duration,
+    kill_timeout: Duration,
+) -> bool {
+    if child.try_has_exited() {
+        return true;
     }
-    if tokio::time::timeout(Duration::from_secs(3), child.wait())
-        .await
-        .is_err()
+    if matches!(mode, KillMode::GracefulThenKill)
+        && matches!(
+            tokio::time::timeout(graceful_timeout, child.wait_exit()).await,
+            Ok(Ok(()))
+        )
     {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        return true;
     }
+    if !matches!(mode, KillMode::AlreadyKilled) {
+        if let Err(err) = child.start_kill() {
+            if child.try_has_exited() {
+                return true;
+            }
+            eprintln!("[design-shots] failed to request browser termination: {err}");
+        }
+    }
+    match tokio::time::timeout(kill_timeout, child.wait_exit()).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) | Err(_) => child.try_has_exited(),
+    }
+}
+
+fn stop_child_bounded_sync(
+    child: &mut OwnedChild,
+    mode: KillMode,
+    kill_timeout: Duration,
+) -> bool {
+    if child.try_has_exited() {
+        return true;
+    }
+    if !matches!(mode, KillMode::AlreadyKilled) {
+        if let Err(err) = child.start_kill() {
+            if child.try_has_exited() {
+                return true;
+            }
+            eprintln!("[design-shots] failed to request browser termination: {err}");
+        }
+    }
+    let deadline = std::time::Instant::now() + kill_timeout;
+    loop {
+        if child.try_has_exited() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(SYNC_EXIT_POLL.min(deadline - now));
+    }
+}
+
+async fn remove_profile_dir_with_retry<F, Fut>(
+    path: &Path,
+    timeout: Duration,
+    poll: Duration,
+    mut remove_once: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match remove_once(path).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                tokio::time::sleep(poll.min(deadline - now)).await;
+            }
+        }
+    }
+}
+
+fn remove_profile_dir_with_retry_sync<F>(
+    path: &Path,
+    timeout: Duration,
+    poll: Duration,
+    mut remove_once: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match remove_once(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(poll.min(deadline - now));
+            }
+        }
+    }
+}
+
+fn finish_profile_tempdir(
+    profile: tempfile::TempDir,
+    path: &Path,
+    res: std::io::Result<()>,
+) -> Result<(), String> {
+    match res {
+        Ok(()) => {
+            let _ = profile.close();
+            Ok(())
+        }
+        Err(err) => {
+            let msg = format!(
+                "failed to remove temporary browser profile {}: {err}",
+                path.display()
+            );
+            eprintln!("[design-shots] {msg}");
+            // Retries are exhausted and the failure has been logged and returned; disarm
+            // TempDir::drop so it does not silently discard a duplicate removal attempt.
+            let _ = profile.keep();
+            Err(msg)
+        }
+    }
+}
+
+fn combine_teardown_outcome(exit_err: Option<String>, remove_err: Option<String>) -> Result<(), String> {
+    match (exit_err, remove_err) {
+        (None, None) => Ok(()),
+        (Some(e), None) => {
+            eprintln!("[design-shots] {e}");
+            Err(e)
+        }
+        (None, Some(r)) => Err(r),
+        (Some(e), Some(r)) => {
+            eprintln!("[design-shots] {e}");
+            Err(format!("{e}; {r}"))
+        }
+    }
+}
+
+async fn teardown_owned_resources(
+    mut child: Option<OwnedChild>,
+    profile: Option<tempfile::TempDir>,
+    kill_mode: KillMode,
+    #[cfg(test)] mut hooks: Option<test_support::CleanupTestHooks>,
+) {
+    #[cfg(test)]
+    let (graceful_timeout, kill_timeout, remove_timeout, remove_poll) = hooks
+        .as_ref()
+        .map(|h| {
+            (
+                h.graceful_timeout,
+                h.kill_timeout,
+                h.remove_timeout,
+                h.remove_poll,
+            )
+        })
+        .unwrap_or((
+            GRACEFUL_EXIT_TIMEOUT,
+            KILL_EXIT_TIMEOUT,
+            PROFILE_REMOVE_TIMEOUT,
+            PROFILE_REMOVE_POLL,
+        ));
+    #[cfg(not(test))]
+    let (graceful_timeout, kill_timeout, remove_timeout, remove_poll) = (
+        GRACEFUL_EXIT_TIMEOUT,
+        KILL_EXIT_TIMEOUT,
+        PROFILE_REMOVE_TIMEOUT,
+        PROFILE_REMOVE_POLL,
+    );
+
+    let mut exit_err: Option<String> = None;
+    if let Some(mut c) = child.take() {
+        if !stop_child_bounded(&mut c, kill_mode, graceful_timeout, kill_timeout).await {
+            exit_err = Some(format!(
+                "browser child (pid {:?}) did not confirm exit within teardown deadline",
+                c.id()
+            ));
+        }
+        drop(c);
+    }
+
+    let mut remove_err: Option<String> = None;
+    if let Some(profile) = profile {
+        let path = profile.path().to_path_buf();
+        #[cfg(test)]
+        let custom_remove = hooks.as_ref().and_then(|h| h.remove_fn.clone());
+        let res = remove_profile_dir_with_retry(&path, remove_timeout, remove_poll, |p| {
+            let p = p.to_path_buf();
+            #[cfg(test)]
+            let custom = custom_remove.clone();
+            async move {
+                #[cfg(test)]
+                if let Some(f) = custom {
+                    return f(&p);
+                }
+                tokio::fs::remove_dir_all(p).await
+            }
+        })
+        .await;
+        if let Err(err) = finish_profile_tempdir(profile, &path, res) {
+            remove_err = Some(err);
+        }
+    }
+
+    let outcome = combine_teardown_outcome(exit_err, remove_err);
+    #[cfg(test)]
+    if let Some(tx) = hooks.as_mut().and_then(|h| h.on_done.take()) {
+        let _ = tx.send(outcome);
+    }
+    #[cfg(not(test))]
+    let _ = outcome;
+}
+
+fn teardown_owned_resources_sync(
+    mut child: Option<OwnedChild>,
+    profile: Option<tempfile::TempDir>,
+    kill_mode: KillMode,
+    #[cfg(test)] mut hooks: Option<test_support::CleanupTestHooks>,
+) {
+    #[cfg(test)]
+    let (kill_timeout, remove_timeout, remove_poll) = hooks
+        .as_ref()
+        .map(|h| (h.kill_timeout, h.remove_timeout, h.remove_poll))
+        .unwrap_or((KILL_EXIT_TIMEOUT, PROFILE_REMOVE_TIMEOUT, PROFILE_REMOVE_POLL));
+    #[cfg(not(test))]
+    let (kill_timeout, remove_timeout, remove_poll) =
+        (KILL_EXIT_TIMEOUT, PROFILE_REMOVE_TIMEOUT, PROFILE_REMOVE_POLL);
+
+    let mut exit_err: Option<String> = None;
+    if let Some(mut c) = child.take() {
+        if !stop_child_bounded_sync(&mut c, kill_mode, kill_timeout) {
+            exit_err = Some(format!(
+                "browser child (pid {:?}) did not confirm exit within teardown deadline",
+                c.id()
+            ));
+        }
+        drop(c);
+    }
+
+    let mut remove_err: Option<String> = None;
+    if let Some(profile) = profile {
+        let path = profile.path().to_path_buf();
+        #[cfg(test)]
+        let custom_remove = hooks.as_ref().and_then(|h| h.remove_fn.clone());
+        let res = remove_profile_dir_with_retry_sync(&path, remove_timeout, remove_poll, |p| {
+            #[cfg(test)]
+            if let Some(f) = custom_remove.as_ref() {
+                return f(p);
+            }
+            std::fs::remove_dir_all(p)
+        });
+        if let Err(err) = finish_profile_tempdir(profile, &path, res) {
+            remove_err = Some(err);
+        }
+    }
+
+    let outcome = combine_teardown_outcome(exit_err, remove_err);
+    #[cfg(test)]
+    if let Some(tx) = hooks.as_mut().and_then(|h| h.on_done.take()) {
+        let _ = tx.send(outcome);
+    }
+    #[cfg(not(test))]
+    let _ = outcome;
 }
 
 fn make_temp_profile() -> Result<tempfile::TempDir, String> {
@@ -222,7 +653,7 @@ async fn launch_over_pipe(binary: &Path) -> Option<HeadlessBrowser> {
 
     let exe = binary.to_string_lossy().into_owned();
     let (child, cdp) = crate::web_browser::cdp::spawn_pipe_cdp(&mut cmd, &exe).ok()?;
-    owned.child = Some(child);
+    owned.child = Some(OwnedChild::Process(child));
 
     let mut browser = HeadlessBrowser {
         cdp,
@@ -260,7 +691,7 @@ async fn launch_over_port(binary: &Path) -> Result<HeadlessBrowser, String> {
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start browser: {e}"))?;
-    owned.child = Some(child);
+    owned.child = Some(OwnedChild::Process(child));
 
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
     let port_file = owned.profile_path().join("DevToolsActivePort");
@@ -268,11 +699,10 @@ async fn launch_over_port(binary: &Path) -> Result<HeadlessBrowser, String> {
 
     while tokio::time::Instant::now() < deadline {
         if let Some(child) = owned.child.as_mut() {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Some(exit_code) = child.try_wait_exit_code() {
                 owned.child = None;
-                owned.cleanup().await;
-                let code = status
-                    .code()
+                owned.cleanup(KillMode::KillNow).await;
+                let code = exit_code
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "null".to_owned());
                 return Err(format!("The browser exited at start (code {code})"));
@@ -297,7 +727,7 @@ async fn launch_over_port(binary: &Path) -> Result<HeadlessBrowser, String> {
     }
 
     let Some((port, ws_path)) = active else {
-        owned.cleanup().await;
+        owned.cleanup(KillMode::KillNow).await;
         return Err("The browser did not open DevTools in time".to_owned());
     };
 
@@ -305,7 +735,7 @@ async fn launch_over_port(binary: &Path) -> Result<HeadlessBrowser, String> {
     let cdp = match connect_ws_cdp(&ws_url).await {
         Ok(c) => c,
         Err(e) => {
-            owned.cleanup().await;
+            owned.cleanup(KillMode::KillNow).await;
             return Err(e);
         }
     };
@@ -327,6 +757,432 @@ pub(crate) async fn launch_headless_browser(binary: &Path) -> Result<HeadlessBro
     launch_over_port(binary).await
 }
 
+#[cfg(test)]
+mod test_support {
+    use std::{
+        path::Path,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use tokio::sync::{oneshot, Notify};
+
+    pub(super) type RemoveFn = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
+    pub(super) struct CleanupTestHooks {
+        pub(super) remove_fn: Option<RemoveFn>,
+        pub(super) graceful_timeout: Duration,
+        pub(super) kill_timeout: Duration,
+        pub(super) remove_timeout: Duration,
+        pub(super) remove_poll: Duration,
+        pub(super) on_done: Option<oneshot::Sender<Result<(), String>>>,
+    }
+
+    pub(super) struct MockChild {
+        kill_requested: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
+        exit_notify: Arc<Notify>,
+        kill_notify: Arc<Notify>,
+    }
+
+    pub(super) struct MockChildHandle {
+        kill_requested: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
+        exit_notify: Arc<Notify>,
+        kill_notify: Arc<Notify>,
+    }
+
+    impl MockChild {
+        pub(super) fn pair() -> (Self, MockChildHandle) {
+            let kill_requested = Arc::new(AtomicBool::new(false));
+            let exited = Arc::new(AtomicBool::new(false));
+            let exit_notify = Arc::new(Notify::new());
+            let kill_notify = Arc::new(Notify::new());
+            (
+                Self {
+                    kill_requested: Arc::clone(&kill_requested),
+                    exited: Arc::clone(&exited),
+                    exit_notify: Arc::clone(&exit_notify),
+                    kill_notify: Arc::clone(&kill_notify),
+                },
+                MockChildHandle {
+                    kill_requested,
+                    exited,
+                    exit_notify,
+                    kill_notify,
+                },
+            )
+        }
+
+        pub(super) fn has_exited(&self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn start_kill(&self) -> std::io::Result<()> {
+            self.kill_requested.store(true, Ordering::SeqCst);
+            self.kill_notify.notify_waiters();
+            Ok(())
+        }
+
+        pub(super) async fn wait_exit(&self) -> std::io::Result<()> {
+            loop {
+                let notified = self.exit_notify.notified();
+                if self.exited.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                notified.await;
+            }
+        }
+    }
+
+    impl MockChildHandle {
+        pub(super) fn is_killed(&self) -> bool {
+            self.kill_requested.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn has_exited(&self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+
+        pub(super) async fn wait_for_kill(&self) {
+            loop {
+                let notified = self.kill_notify.notified();
+                if self.kill_requested.load(Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        pub(super) fn finish_exit(&self) {
+            self.exited.store(true, Ordering::SeqCst);
+            self.exit_notify.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    fn make_mock_owned(
+        remove_fn: Option<test_support::RemoveFn>,
+        remove_timeout: Duration,
+        remove_poll: Duration,
+    ) -> (
+        OwnedBrowserResources,
+        test_support::MockChildHandle,
+        PathBuf,
+        oneshot::Receiver<Result<(), String>>,
+    ) {
+        let profile = make_temp_profile().expect("temp profile");
+        let path = profile.path().to_path_buf();
+        std::fs::write(path.join("DevToolsActivePort"), "12345\n/devtools/browser/test\n")
+            .expect("seed profile file");
+        let (mock_child, handle) = test_support::MockChild::pair();
+        let (done_tx, done_rx) = oneshot::channel();
+        let owned = OwnedBrowserResources {
+            child: Some(OwnedChild::Mock(mock_child)),
+            profile: Some(profile),
+            hooks: Some(test_support::CleanupTestHooks {
+                remove_fn,
+                graceful_timeout: Duration::from_secs(2),
+                kill_timeout: Duration::from_secs(2),
+                remove_timeout,
+                remove_poll,
+                on_done: Some(done_tx),
+            }),
+        };
+        (owned, handle, path, done_rx)
+    }
+
+    #[tokio::test]
+    async fn cancel_drop_waits_for_delayed_child_exit_before_removing_profile() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let saw_exited_before_remove = Arc::new(AtomicBool::new(false));
+        let exited_flag = Arc::new(AtomicBool::new(false));
+
+        let remove_fn: test_support::RemoveFn = {
+            let attempts = Arc::clone(&attempts);
+            let saw_exited_before_remove = Arc::clone(&saw_exited_before_remove);
+            let exited_flag = Arc::clone(&exited_flag);
+            Arc::new(move |p: &Path| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                if exited_flag.load(Ordering::SeqCst) {
+                    saw_exited_before_remove.store(true, Ordering::SeqCst);
+                    std::fs::remove_dir_all(p)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "profile file still locked by live child",
+                    ))
+                }
+            })
+        };
+
+        let (owned, handle, profile_path, mut done_rx) = make_mock_owned(
+            Some(remove_fn),
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+        );
+
+        let task = tokio::spawn(async move {
+            let _keep = owned;
+            std::future::pending::<()>().await;
+        });
+
+        // Give the spawned task a poll so it owns `owned`, then cancel it.
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_for_kill())
+            .await
+            .expect("Drop must request child termination immediately on cancellation");
+
+        // While child exit is delayed, cleanup must hold both child and TempDir without attempting
+        // premature profile deletion.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            profile_path.is_dir(),
+            "profile dir {} must stay owned until child confirms exit",
+            profile_path.display()
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "profile removal must not run before confirmed child exit"
+        );
+        assert!(
+            matches!(done_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "cleanup must not complete before child exit"
+        );
+
+        // Now simulate the child finishing exit and releasing its profile handles.
+        exited_flag.store(true, Ordering::SeqCst);
+        handle.finish_exit();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("cleanup should finish promptly after child exit")
+            .expect("cleanup result channel");
+        assert!(outcome.is_ok(), "unexpected cleanup error: {outcome:?}");
+        assert!(saw_exited_before_remove.load(Ordering::SeqCst));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            !profile_path.exists(),
+            "profile dir {} should be removed after confirmed exit",
+            profile_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_drop_retries_locked_profile_until_unlocked_and_removes_dir() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let remove_fn: test_support::RemoveFn = {
+            let attempts = Arc::clone(&attempts);
+            Arc::new(move |p: &Path| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 4 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "sharing violation: locked profile file",
+                    ))
+                } else {
+                    std::fs::remove_dir_all(p)
+                }
+            })
+        };
+
+        let (owned, handle, profile_path, done_rx) = make_mock_owned(
+            Some(remove_fn),
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+        );
+
+        let task = tokio::spawn(async move {
+            let _keep = owned;
+            std::future::pending::<()>().await;
+        });
+
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_for_kill())
+            .await
+            .expect("Drop must request kill");
+        handle.finish_exit();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("retry cleanup should finish")
+            .expect("cleanup result channel");
+        assert!(outcome.is_ok(), "expected retry cleanup to succeed: {outcome:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert!(
+            !profile_path.exists(),
+            "profile dir {} should be removed once lock clears",
+            profile_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_drop_reports_persistent_profile_deletion_failure() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let remove_fn: test_support::RemoveFn = {
+            let attempts = Arc::clone(&attempts);
+            Arc::new(move |_p: &Path| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "persistently locked profile file",
+                ))
+            })
+        };
+
+        let (owned, handle, profile_path, done_rx) = make_mock_owned(
+            Some(remove_fn),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+        );
+
+        let task = tokio::spawn(async move {
+            let _keep = owned;
+            std::future::pending::<()>().await;
+        });
+
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_for_kill())
+            .await
+            .expect("Drop must request kill");
+        handle.finish_exit();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("cleanup should bound retries and report failure")
+            .expect("cleanup result channel");
+        let err = outcome.expect_err("persistent deletion failure must be reported, not discarded");
+        assert!(
+            err.contains("failed to remove temporary browser profile")
+                && err.contains("persistently locked profile file"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 2,
+            "should retry multiple times before failing"
+        );
+        // Clean up the dummy directory created by this test.
+        let _ = std::fs::remove_dir_all(&profile_path);
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_cleanup_hands_off_remaining_resources_to_drop() {
+        let (mut owned, handle, profile_path, done_rx) = make_mock_owned(
+            None,
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+        );
+
+        let task = tokio::spawn(async move {
+            owned.cleanup(KillMode::GracefulThenKill).await;
+        });
+
+        // Wait briefly so cleanup() is parked inside graceful child.wait(), then cancel it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!handle.is_killed(), "graceful wait should not kill immediately");
+        assert!(profile_path.is_dir(), "profile must still exist during graceful wait");
+
+        task.abort();
+        let _ = task.await;
+
+        // Drop takes over, issues start_kill(), waits for exit, then removes the profile.
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_for_kill())
+            .await
+            .expect("Drop must kill child when cleanup() is cancelled mid-await");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            profile_path.is_dir(),
+            "profile must wait for child exit even after mid-cleanup cancellation"
+        );
+
+        handle.finish_exit();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("Drop handoff cleanup should complete")
+            .expect("cleanup result channel");
+        assert!(outcome.is_ok(), "unexpected error: {outcome:?}");
+        assert!(!profile_path.exists());
+    }
+
+    #[test]
+    fn sync_drop_without_tokio_runtime_waits_for_exit_and_removes_profile() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let saw_exited_before_remove = Arc::new(AtomicBool::new(true));
+        let exited_flag = Arc::new(AtomicBool::new(false));
+        let (owned, handle, profile_path, mut done_rx) = make_mock_owned(
+            Some({
+                let attempts = Arc::clone(&attempts);
+                let saw_exited_before_remove = Arc::clone(&saw_exited_before_remove);
+                let exited_flag = Arc::clone(&exited_flag);
+                Arc::new(move |p: &Path| {
+                    if !exited_flag.load(Ordering::SeqCst) {
+                        saw_exited_before_remove.store(false, Ordering::SeqCst);
+                    }
+                    let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 3 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "transient lock during sync cleanup",
+                        ))
+                    } else {
+                        std::fs::remove_dir_all(p)
+                    }
+                })
+            }),
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+        );
+
+        let releaser = std::thread::spawn({
+            let exited_flag = Arc::clone(&exited_flag);
+            move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !handle.is_killed() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(handle.is_killed(), "sync Drop must request kill");
+                std::thread::sleep(Duration::from_millis(60));
+                assert!(!handle.has_exited());
+                exited_flag.store(true, Ordering::SeqCst);
+                handle.finish_exit();
+            }
+        });
+
+        // Dropping outside any Tokio runtime invokes teardown_owned_resources_sync().
+        drop(owned);
+        releaser.join().expect("releaser thread");
+
+        let outcome = done_rx
+            .try_recv()
+            .expect("sync Drop cleanup must finish before returning");
+        assert!(outcome.is_ok(), "unexpected sync cleanup error: {outcome:?}");
+        assert!(
+            saw_exited_before_remove.load(Ordering::SeqCst),
+            "sync Drop must not attempt profile deletion before confirmed child exit"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(!profile_path.exists());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -343,6 +1199,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("marker file {} did not appear in time", path.display());
+    }
+
+    async fn assert_profile_removed(profile: &Path, context: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if !profile.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "profile dir {} leaked after {context}",
+            profile.display()
+        );
     }
 
     async fn assert_pid_gone(pid: i32) {
@@ -410,12 +1280,8 @@ time.sleep(60)
         task.abort();
         let _ = task.await;
 
-        assert!(
-            !profile.exists(),
-            "profile dir {} leaked after port-startup cancellation",
-            profile.display()
-        );
         assert_pid_gone(pid).await;
+        assert_profile_removed(&profile, "port-startup cancellation").await;
     }
 
     #[tokio::test]
@@ -461,12 +1327,8 @@ time.sleep(60)
         task.abort();
         let _ = task.await;
 
-        assert!(
-            !profile.exists(),
-            "profile dir {} leaked after WS-handshake cancellation",
-            profile.display()
-        );
         assert_pid_gone(pid).await;
+        assert_profile_removed(&profile, "WS-handshake cancellation").await;
     }
 
     #[tokio::test]
@@ -521,11 +1383,7 @@ while True:
         close_task.abort();
         let _ = close_task.await;
 
-        assert!(
-            !profile.exists(),
-            "profile dir {} leaked after Browser.close cancellation",
-            profile.display()
-        );
         assert_pid_gone(pid).await;
+        assert_profile_removed(&profile, "Browser.close cancellation").await;
     }
 }
