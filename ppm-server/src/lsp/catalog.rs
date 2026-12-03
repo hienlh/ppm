@@ -167,7 +167,7 @@ impl Drop for Lease {
     }
 }
 
-async fn availability(home: &Path, dir: Option<&Path>, language: Option<&str>) -> Vec<Value> {
+pub(crate) async fn availability(home: &Path, dir: Option<&Path>, language: Option<&str>) -> Vec<Value> {
     let mut rows = Vec::new();
     let dirs: Vec<_> = dir.into_iter().collect();
     for d in super::socket::REGISTRY.iter() {

@@ -6,6 +6,7 @@ mod impexp;
 pub(crate) use impexp::jobs::Jobs;
 mod structure;
 mod servers;
+pub(crate) use servers::list_drivers;
 mod server_routes;
 pub(crate) mod ppm_password;
 mod secret_box;
