@@ -324,7 +324,7 @@ fn ready_to_learn(r: &Replacement, hits: u64, known: &HashSet<String>) -> bool {
     }
 }
 
-fn word_used_in(text: &str, word: &str) -> bool {
+pub(crate) fn word_used_in(text: &str, word: &str) -> bool {
     let trimmed = word.trim();
     if trimmed.is_empty() {
         return false;
@@ -659,41 +659,6 @@ fn join_within(items: &[String], sep: &str, max: usize) -> String {
     out
 }
 
-fn split_voice_message(text: &str) -> (String, Option<String>) {
-    const PREFIX: &str = "[Voice message (";
-    const VOICE_NOTE: &str = "(Transcribed from voice — some words may be misheard.)";
-    let lines: Vec<&str> = text.split('\n').collect();
-    for i in (0..lines.len()).rev() {
-        let line = lines[i].trim_end_matches('\r');
-        if !line.starts_with(PREFIX) || !line.ends_with(']') {
-            continue;
-        }
-        let inner = &line[PREFIX.len()..line.len() - 1];
-        let Some((dur, rest)) = inner.split_once("): ") else {
-            continue;
-        };
-        let Some((mm, ss)) = dur.split_once(':') else {
-            continue;
-        };
-        if mm.is_empty()
-            || !mm.bytes().all(|b| b.is_ascii_digit())
-            || ss.len() != 2
-            || !ss.bytes().all(|b| b.is_ascii_digit())
-            || rest.is_empty()
-        {
-            continue;
-        }
-        let mut below = &lines[i + 1..];
-        if below.first().is_some_and(|l| l.trim_end_matches('\r') == VOICE_NOTE) {
-            below = &below[1..];
-        }
-        let before = lines[..i].join("\n").trim().to_owned();
-        let transcript = below.join("\n").trim().to_owned();
-        return (before, Some(transcript));
-    }
-    (text.to_owned(), None)
-}
-
 pub fn context_line_of(msg: &Value) -> Option<String> {
     if msg["synthetic"] == true {
         return None;
@@ -701,13 +666,14 @@ pub fn context_line_of(msg: &Value) -> Option<String> {
     let role = msg["role"].as_str()?;
     if role == "user" {
         let raw = msg["content"].as_str().unwrap_or("");
-        let prompt = crate::basic::turns::prompt_text_of(raw)?;
-        let (before, voice) = split_voice_message(&prompt);
+        let stripped = crate::speech::voice_hints::strip_trailing_user_blocks(raw);
+        let prompt = crate::basic::turns::prompt_text_of(&stripped)?;
+        let (before, voice) = crate::speech::voice_hints::split_voice_message(&prompt);
         let mut parts = Vec::new();
         if !before.is_empty() {
             parts.push(before);
         }
-        if let Some(t) = voice.filter(|t| !t.is_empty()) {
+        if let Some(t) = voice.map(|v| v.transcript).filter(|t| !t.is_empty()) {
             parts.push(t);
         }
         let said = parts.join("\n");
@@ -3305,7 +3271,10 @@ mod tests {
 
         let user_voice = json!({
             "role": "user",
-            "content": "[Voice message (0:12): /tmp/uploads/a.ogg]\n(Transcribed from voice — some words may be misheard.)\nCheck ZephyrGateway"
+            "content": format!(
+                "[Voice message (0:12), transcribed below; the audio needs no opening: /tmp/uploads/a.ogg]\n{}\nCheck ZephyrGateway",
+                crate::speech::voice_hints::VOICE_NOTE
+            )
         });
         assert_eq!(context_line_of(&user_voice).as_deref(), Some("User: Check ZephyrGateway"));
 
@@ -4619,89 +4588,112 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let deadline = Instant::now() + Duration::from_secs(10);
 
+        // APFS on macOS rejects non-UTF-8 filenames at VFS creation with EILSEQ (errno 92).
+        let is_apfs_eilseq = |e: &std::io::Error| -> bool {
+            #[cfg(target_os = "macos")]
+            {
+                e.raw_os_error() == Some(92)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = e;
+                false
+            }
+        };
+
         // 1. Invalid non-UTF-8 entries in a sessions directory are charged BEFORE UTF-8 filtering.
         let sessions_utf8 = tmp.path().join("utf8-sessions");
         let day_dir = sessions_utf8.join("2026/12/01");
         std::fs::create_dir_all(&day_dir).unwrap();
+        let mut supports_non_utf8_names = true;
         for i in 1..=6u8 {
             let bad_name = [b'b', b'a', b'd', b'-', 0xff, b'-', b'0' + i];
-            std::fs::write(day_dir.join(OsStr::from_bytes(&bad_name)), "invalid").unwrap();
-        }
-        write_codex_rollout(
-            &day_dir.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
-            target_id,
-            &proj.to_string_lossy(),
-            "Past invalid UTF-8 entries",
-            0,
-        );
-
-        let confined_day = confine::ConfinedRoot::open(&day_dir).unwrap();
-        let opened_day = confined_day.open_root_dir().unwrap();
-        match opened_day.read_entries_bounded(4, || false) {
-            confine::DirReadOutcome::Exhausted { raw_seen } => {
-                assert_eq!(raw_seen, 4, "invalid UTF-8 entries must be charged before filtering");
+            match std::fs::write(day_dir.join(OsStr::from_bytes(&bad_name)), "invalid") {
+                Ok(()) => {}
+                Err(e) if is_apfs_eilseq(&e) => {
+                    supports_non_utf8_names = false;
+                    break;
+                }
+                Err(e) => panic!("unexpected write error for non-UTF-8 filename: {e}"),
             }
-            other => panic!("expected Exhausted at raw_seen=4, got {other:?}"),
         }
+        if supports_non_utf8_names {
+            write_codex_rollout(
+                &day_dir.join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
+                target_id,
+                &proj.to_string_lossy(),
+                "Past invalid UTF-8 entries",
+                0,
+            );
 
-        let (msgs, stats) = read_recent_messages_with_hooks(
-            &data,
-            None,
-            Some(sessions_utf8),
-            &proj.to_string_lossy(),
-            target_id,
-            "codex",
-            &protected,
-            deadline,
-            &cancel,
-            TranscriptBounds {
-                max_discovery_entries: 7, // 2026 + 12 + 01 = 3, remaining = 4 in day_dir
-                ..TranscriptBounds::default()
-            },
-            &mut |_| {},
-            &mut |_| {},
-        );
-        assert!(msgs.is_empty() && stats.exhausted);
-        assert_eq!(stats.entries_seen, 7);
-        assert_eq!(stats.header_probes, 0);
+            let confined_day = confine::ConfinedRoot::open(&day_dir).unwrap();
+            let opened_day = confined_day.open_root_dir().unwrap();
+            match opened_day.read_entries_bounded(4, || false) {
+                confine::DirReadOutcome::Exhausted { raw_seen } => {
+                    assert_eq!(raw_seen, 4, "invalid UTF-8 entries must be charged before filtering");
+                }
+                other => panic!("expected Exhausted at raw_seen=4, got {other:?}"),
+            }
 
-        // 2. Invalid non-UTF-8 entries in `codex-accounts/` are charged BEFORE account filtering.
-        let accts_utf8 = data.join("codex-accounts");
-        std::fs::create_dir_all(&accts_utf8).unwrap();
-        for i in 1..=6u8 {
-            let bad_name = [b'a', b'c', b'c', b't', b'-', 0xfe, b'-', b'0' + i];
-            std::fs::write(accts_utf8.join(OsStr::from_bytes(&bad_name)), "invalid").unwrap();
+            let (msgs, stats) = read_recent_messages_with_hooks(
+                &data,
+                None,
+                Some(sessions_utf8),
+                &proj.to_string_lossy(),
+                target_id,
+                "codex",
+                &protected,
+                deadline,
+                &cancel,
+                TranscriptBounds {
+                    max_discovery_entries: 7, // 2026 + 12 + 01 = 3, remaining = 4 in day_dir
+                    ..TranscriptBounds::default()
+                },
+                &mut |_| {},
+                &mut |_| {},
+            );
+            assert!(msgs.is_empty() && stats.exhausted);
+            assert_eq!(stats.entries_seen, 7);
+            assert_eq!(stats.header_probes, 0);
+
+            // 2. Invalid non-UTF-8 entries in `codex-accounts/` are charged BEFORE account filtering.
+            let accts_utf8 = data.join("codex-accounts");
+            std::fs::create_dir_all(&accts_utf8).unwrap();
+            for i in 1..=6u8 {
+                let bad_name = [b'a', b'c', b'c', b't', b'-', 0xfe, b'-', b'0' + i];
+                std::fs::write(accts_utf8.join(OsStr::from_bytes(&bad_name)), "invalid").unwrap();
+            }
+            write_codex_rollout(
+                &accts_utf8
+                    .join("acct-valid/sessions/2026/12/01")
+                    .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
+                target_id,
+                &proj.to_string_lossy(),
+                "Past invalid UTF-8 accounts",
+                0,
+            );
+            let (msgs, stats) = read_recent_messages_with_hooks(
+                &data,
+                None,
+                None,
+                &proj.to_string_lossy(),
+                target_id,
+                "codex",
+                &protected,
+                deadline,
+                &cancel,
+                TranscriptBounds {
+                    max_discovery_entries: 4,
+                    ..TranscriptBounds::default()
+                },
+                &mut |_| {},
+                &mut |_| {},
+            );
+            assert!(msgs.is_empty() && stats.exhausted);
+            assert_eq!(stats.entries_seen, 4);
+            assert_eq!(stats.dirs_visited, 1);
+            assert_eq!(stats.header_probes, 0);
         }
-        write_codex_rollout(
-            &accts_utf8
-                .join("acct-valid/sessions/2026/12/01")
-                .join(format!("rollout-2026-12-01T10-00-00-{target_id}.jsonl")),
-            target_id,
-            &proj.to_string_lossy(),
-            "Past invalid UTF-8 accounts",
-            0,
-        );
-        let (msgs, stats) = read_recent_messages_with_hooks(
-            &data,
-            None,
-            None,
-            &proj.to_string_lossy(),
-            target_id,
-            "codex",
-            &protected,
-            deadline,
-            &cancel,
-            TranscriptBounds {
-                max_discovery_entries: 4,
-                ..TranscriptBounds::default()
-            },
-            &mut |_| {},
-            &mut |_| {},
-        );
-        assert!(msgs.is_empty() && stats.exhausted);
-        assert_eq!(stats.entries_seen, 4);
-        assert_eq!(stats.dirs_visited, 1);
-        assert_eq!(stats.header_probes, 0);
 
         // 3. Escaping symlinks at `codex-accounts/<acct>` and `<acct>/sessions` never leak.
         let tmp_sym = tempfile::tempdir().unwrap();

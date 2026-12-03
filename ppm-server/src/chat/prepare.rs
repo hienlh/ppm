@@ -39,7 +39,40 @@ fn merge(base: &mut Value, patch: &Value) {
         *base = patch.clone();
     }
 }
+fn is_cli_on_path(default_bin: &str, env_var: &str, path_env: &std::ffi::OsStr) -> bool {
+    let binary = std::env::var_os(env_var).unwrap_or_else(|| default_bin.into());
+    let bin_path = std::path::Path::new(&binary);
+    if bin_path.is_absolute() {
+        return bin_path.is_file();
+    }
+    std::env::split_paths(path_env).any(|dir| dir.join(&binary).is_file())
+}
+
+fn is_claude_available() -> bool {
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    is_cli_on_path("claude", "PPM_RS_CLAUDE_CLI", &path_env)
+}
+
+fn is_codex_available() -> bool {
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    is_cli_on_path("codex", "PPM_RS_CODEX_CLI", &path_env)
+}
+
 pub(crate) fn config(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
+    config_with_availability(
+        db,
+        crate::cursor::is_available(),
+        crate::antigravity::connection::is_available(None),
+        is_codex_available(),
+    )
+}
+
+fn config_with_availability(
+    db: &rusqlite::Connection,
+    has_cursor: bool,
+    has_antigravity: bool,
+    has_codex: bool,
+) -> Result<Value, api::Failure> {
     let mut result = json!({"default_provider":"claude","new_chat_provider_mode":"follow-focus","share_provider_context":true,
         "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-5","effort":"high","max_turns":1000,"permission_mode":"bypassPermissions","inherit_claude_mcp":true}},
         "session_collab":{"askBeforeCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10}});
@@ -51,10 +84,26 @@ pub(crate) fn config(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
     {
         merge(&mut result, &serde_json::from_str(&raw)?);
     }
-    if crate::cursor::is_available() && result["providers"]["cursor"].is_null() {
+    // Match TS `bootstrapProviders` (`src/providers/registry.ts`): auto-populate detected CLI
+    // providers in registration order (`cursor`, `antigravity`, `codex`) when not yet configured.
+    if has_cursor && result["providers"]["cursor"].is_null() {
         result["providers"]["cursor"] = json!({
             "type": "cli",
             "cli_command": "cursor-agent",
+            "permission_mode": "bypassPermissions"
+        });
+    }
+    if has_antigravity && result["providers"]["antigravity"].is_null() {
+        result["providers"]["antigravity"] = json!({
+            "type": "cli",
+            "cli_command": "agy",
+            "permission_mode": "bypassPermissions"
+        });
+    }
+    if has_codex && result["providers"]["codex"].is_null() {
+        result["providers"]["codex"] = json!({
+            "type": "cli",
+            "cli_command": "codex",
             "permission_mode": "bypassPermissions"
         });
     }
@@ -369,23 +418,33 @@ async fn update(State(s): State<Server>, body: Bytes) -> api::Reply {
     }).await
 }
 pub(crate) fn available() -> Value {
+    available_with(
+        is_claude_available(),
+        crate::cursor::is_available(),
+        crate::antigravity::connection::is_available(None),
+        is_codex_available(),
+    )
+}
+
+fn available_with(
+    has_claude: bool,
+    has_cursor: bool,
+    has_antigravity: bool,
+    has_codex: bool,
+) -> Value {
     let mut rows = vec![];
-    for (id, name, var) in [
-        ("claude", "Claude", "PPM_RS_CLAUDE_CLI"),
-        ("codex", "Codex", "PPM_RS_CODEX_CLI"),
-    ] {
-        let binary = std::env::var_os(var).unwrap_or_else(|| id.into());
-        if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .any(|dir| dir.join(&binary).is_file())
-        {
-            rows.push(json!({"id":id,"name":name,"supportsDesignInstructions":true,"supportsAssistantSessions":true}));
-        }
+    // Match TS `bootstrapProviders` registration order: claude, cursor, antigravity, codex.
+    if has_claude {
+        rows.push(json!({"id":"claude","name":"Claude","supportsDesignInstructions":true,"supportsAssistantSessions":true}));
     }
-    if crate::cursor::is_available() {
+    if has_cursor {
         rows.push(json!({"id":"cursor","name":"Cursor","supportsDesignInstructions":false,"supportsAssistantSessions":false}));
     }
-    if crate::antigravity::connection::is_available(None) {
+    if has_antigravity {
         rows.push(json!({"id":"antigravity","name":"Antigravity","supportsDesignInstructions":false,"supportsAssistantSessions":false}));
+    }
+    if has_codex {
+        rows.push(json!({"id":"codex","name":"Codex","supportsDesignInstructions":true,"supportsAssistantSessions":true}));
     }
     json!(rows)
 }
@@ -454,4 +513,72 @@ async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
 }
 fn config_for_prepare(db: &mut rusqlite::Connection) -> Result<Value, api::Failure> {
     config(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn available_orders_providers_like_ts_bootstrap_and_config_auto_populates_detected_clis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+
+        // Provider order matches TS bootstrapProviders: claude, cursor, antigravity, codex.
+        let list = available_with(true, false, true, true);
+        let ids: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["claude", "antigravity", "codex"]);
+
+        let all = available_with(true, true, true, true);
+        let all_ids: Vec<&str> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(all_ids, vec!["claude", "cursor", "antigravity", "codex"]);
+
+        // Auto-populated /api/settings/ai entries match TS keys and order.
+        let cfg = config_with_availability(&db, false, true, true).unwrap();
+        let keys: Vec<&str> = cfg["providers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["claude", "antigravity", "codex"]);
+        assert_eq!(
+            cfg["providers"]["antigravity"],
+            json!({"type": "cli", "cli_command": "agy", "permission_mode": "bypassPermissions"})
+        );
+        assert_eq!(
+            cfg["providers"]["codex"],
+            json!({"type": "cli", "cli_command": "codex", "permission_mode": "bypassPermissions"})
+        );
+
+        // Saved provider settings are preserved rather than overwritten by auto-populate.
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES('ai',?)",
+            [json!({"providers":{"codex":{"type":"cli","cli_command":"codex","permission_mode":"default"}}}).to_string()],
+        )
+        .unwrap();
+        let saved = config_with_availability(&db, false, true, true).unwrap();
+        assert_eq!(saved["providers"]["codex"]["permission_mode"], "default");
+        assert_eq!(saved["providers"]["antigravity"]["cli_command"], "agy");
+
+        // Fake executables on a scratch PATH directory are detected accurately.
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("claude"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(bin_dir.join("codex"), "#!/bin/sh\nexit 0\n").unwrap();
+        let joined = std::env::join_paths([&bin_dir]).unwrap();
+        assert!(is_cli_on_path("claude", "PPM_RS_NONEXISTENT_TEST_ENV", &joined));
+        assert!(is_cli_on_path("codex", "PPM_RS_NONEXISTENT_TEST_ENV", &joined));
+        assert!(!is_cli_on_path("cursor-agent", "PPM_RS_NONEXISTENT_TEST_ENV", &joined));
+    }
 }

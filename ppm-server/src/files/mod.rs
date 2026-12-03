@@ -479,6 +479,72 @@ async fn raw(
     let download = q.get("download").is_some_and(|v| v == "true");
     raw_response(file, &path, download, req).await
 }
+fn content_disposition(path: &str, download: bool) -> String {
+    let filename = std::path::Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    if download {
+        format!(
+            "attachment; filename=\"{}\"",
+            filename
+                .chars()
+                .map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                    c
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        )
+    } else {
+        "inline".to_owned()
+    }
+}
+
+/// Streams an already-open `std::fs::File` directly from its descriptor/handle without ever
+/// reopening it by pathname. Required for anonymous/unlinked tempfiles (`tempfile::tempfile()`),
+/// whose `F_GETPATH` on macOS points at an unlinked path (ENOENT) and whose delete-on-close handle
+/// on Windows cannot safely be reopened by path.
+pub(crate) async fn stream_file_response(
+    mut file: std::fs::File,
+    path: &str,
+    content_type: &str,
+    download: bool,
+    method: &axum::http::Method,
+) -> Result<axum::response::Response, Failure> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| bad(e.to_string()))?;
+    let len = file.metadata().map_err(|e| bad(e.to_string()))?.len();
+    let disposition = content_disposition(path, download);
+    let body = if *method == axum::http::Method::HEAD {
+        axum::body::Body::empty()
+    } else {
+        let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+            tokio::task::spawn_blocking(move || -> std::io::Result<Option<(bytes::Bytes, std::fs::File)>> {
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    Ok(None)
+                } else {
+                    buf.truncate(n);
+                    Ok(Some((bytes::Bytes::from(buf), f)))
+                }
+            })
+            .await
+            .map_err(std::io::Error::other)?
+        });
+        axum::body::Body::from_stream(stream)
+    };
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header(axum::http::header::CONTENT_LENGTH, len.to_string())
+        .header(axum::http::header::CONTENT_DISPOSITION, disposition)
+        .body(body)
+        .map_err(|e| bad(e.to_string()))
+}
+
 pub(crate) async fn raw_response(
     file: std::fs::File,
     path: &str,
@@ -497,25 +563,7 @@ pub(crate) async fn raw_response(
         .await
         .map_err(|e| bad(e.to_string()))?
         .into_response();
-    let filename = std::path::Path::new(&path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download");
-    let disposition = if download {
-        format!(
-            "attachment; filename=\"{}\"",
-            filename
-                .chars()
-                .map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' {
-                    c
-                } else {
-                    '_'
-                })
-                .collect::<String>()
-        )
-    } else {
-        "inline".to_owned()
-    };
+    let disposition = content_disposition(path, download);
     response.headers_mut().insert(
         axum::http::header::CONTENT_DISPOSITION,
         disposition.parse().map_err(|_| bad("Invalid filename"))?,

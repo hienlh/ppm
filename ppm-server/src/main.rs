@@ -599,8 +599,52 @@ async fn minimal_mode_guard(
     next.run(req).await
 }
 
+#[cfg(all(test, unix))]
+fn raise_test_nofile_limit() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let cur = getrlimit(Resource::Nofile);
+    // macOS defaults soft RLIMIT_NOFILE to 256 (while maximum is RLIM_INFINITY, which macOS
+    // rejects if passed verbatim to setrlimit). Cap at 8192 (below macOS OPEN_MAX = 10240) so
+    // parallel `cargo test` never hits EMFILE at the default shell ulimit.
+    let desired = match cur.maximum {
+        Some(max) => max.min(8192),
+        None => 8192,
+    };
+    if cur.current.is_some_and(|c| c < desired) {
+        let _ = setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(desired),
+                maximum: cur.maximum,
+            },
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[used]
+#[link_section = "__DATA,__mod_init_func"]
+static RAISE_NOFILE_BEFORE_TESTS: extern "C" fn() = {
+    extern "C" fn init() {
+        raise_test_nofile_limit();
+    }
+    init
+};
+
+#[cfg(all(test, target_os = "linux"))]
+#[used]
+#[link_section = ".init_array"]
+static RAISE_NOFILE_BEFORE_TESTS: extern "C" fn() = {
+    extern "C" fn init() {
+        raise_test_nofile_limit();
+    }
+    init
+};
+
 #[cfg(test)]
 pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
+    #[cfg(unix)]
+    raise_test_nofile_limit();
     let home = home.as_ref().to_path_buf();
     std::fs::create_dir_all(&home).expect("create test home");
     let db = storage::open(&home).expect("open test db");

@@ -297,8 +297,9 @@ pub(crate) fn encode_lifecycle_message_text(
 
 fn decode_message_body_and_reply(text: &str) -> (String, Option<DecodedReply>) {
     let (after_reply, reply_to) = decode_reply(text);
-    let (body, _) = crate::tab_tools::decode_turn_refs(after_reply);
-    (body, reply_to)
+    let (after_refs, _) = crate::tab_tools::decode_turn_refs(after_reply);
+    let (body, _) = crate::speech::voice_hints::decode_voice_hints(&after_refs);
+    (body.to_owned(), reply_to)
 }
 
 pub(crate) fn provenance_header_line(p: &AssistantProvenance) -> String {

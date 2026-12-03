@@ -2869,7 +2869,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
@@ -2937,7 +2937,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 return;
                             }
                             // Turn references the person attached: checked, written into the message and granted to this chat's AI (browser frames only).
-                            if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&session,&mut v,&grant_scope).await{
+                            if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&session,&mut v,&grant_scope,has_query_origin).await{
                                 if ws.send(Message::Text(frame.to_string().into())).await.is_err(){return}
                                 continue;
                             }
@@ -3244,7 +3244,7 @@ impl Turn {
         let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
         let trace_origin=msg["_traceOrigin"].as_str().map(str::to_owned);
         let lifecycle_origin: String = if trace_origin.is_some(){"ws".into()}else if msg["origin"].as_str()==Some("schedule") && msg["_fromUserSocket"]!=true{"schedule".into()}else{origin.channel().into()};
-        let text=crate::assistant::provenance::encode_lifecycle_message_text(msg["content"].as_str().unwrap_or_default(),msg.get("replyTo"),&session_id,self.provider.as_str(),msg["_fromUserSocket"]==true);
+        let text=crate::assistant::provenance::encode_lifecycle_message_text(msg["content"].as_str().unwrap_or_default(),msg.get("replyTo"),&session_id,self.provider.as_str(),msg["_fromUserSocket"]==true && msg["_blocksEncoded"]!=true);
         if self.project=="__assistant__"{
             self.server.assistant_provenance.note_message_known_assistant(&session_id,&text,&lifecycle_origin,trace_origin.as_deref());
         }

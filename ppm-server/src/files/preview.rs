@@ -115,7 +115,7 @@ pub(crate) async fn issue(
                 Failure(e.0, "Cannot preview this file".into())
             }
         })?;
-        let path = std::fs::read_link(descriptor_path(&file)).map_err(|_| denied())?;
+        let path = crate::platform::fd_real_path(&file).map_err(|_| denied())?;
         let leaf = path
             .file_name()
             .and_then(|x| x.to_str())
@@ -230,8 +230,10 @@ pub(crate) async fn content(
                 Failure(StatusCode::NOT_FOUND, "Preview asset not found".into())
             }
         })?;
-        let real = std::fs::read_link(descriptor_path(&file)).map_err(|_| denied())?;
-        let relative = real.strip_prefix(&root).map_err(|_| denied())?;
+        let real = crate::platform::fd_real_path(&file).map_err(|_| denied())?;
+        let root_dir = project.directory("").map_err(|_| denied())?;
+        let root_real = crate::platform::fd_real_path(&root_dir).map_err(|_| denied())?;
+        let relative = real.strip_prefix(&root_real).map_err(|_| denied())?;
         if !allowed(relative) {
             return Err(denied());
         }
@@ -280,4 +282,79 @@ pub(crate) fn head_offset(text:&str)->usize {
     })
     .find_map(|r| regex::Regex::new(r).unwrap().find(text).map(|m| m.end()))
     .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn issue_and_content_resolve_open_handles_without_read_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(proj.join("preview")).unwrap();
+        std::fs::write(
+            proj.join("preview/page.html"),
+            "<!DOCTYPE html><html><head><title>Demo</title></head><body>Hi</body></html>",
+        )
+        .unwrap();
+        std::fs::write(proj.join("preview/theme.css"), "body{color:red}").unwrap();
+
+        let s = crate::test_server(&home);
+        {
+            let db = s._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+
+        let Json(issued) = issue(
+            State(s.clone()),
+            Ok(Json(json!({ "filePath": "preview/page.html", "projectName": "demo" }))),
+        )
+        .await
+        .expect("issue must succeed via fd_real_path on Linux, macOS, and Windows");
+        let url = issued["data"]["url"].as_str().unwrap();
+        let rest = url.strip_prefix(&format!("{PREFIX}/")).unwrap();
+        let (token, asset) = rest.split_once('/').unwrap();
+        assert_eq!(asset, "page.html");
+
+        let req = axum::http::Request::builder()
+            .uri(url)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = content(
+            State(s.clone()),
+            Path((token.to_owned(), asset.to_owned())),
+            Query(Params::new()),
+            req,
+        )
+        .await
+        .expect("content must serve bridged HTML");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("<script data-ppm-bridge=\"1\""), "html={html}");
+
+        let css_req = axum::http::Request::builder()
+            .uri(format!("{PREFIX}/{token}/theme.css"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let css_resp = content(
+            State(s),
+            Path((token.to_owned(), "theme.css".to_owned())),
+            Query(Params::new()),
+            css_req,
+        )
+        .await
+        .expect("content must serve sibling CSS");
+        assert_eq!(css_resp.status(), StatusCode::OK);
+        let css = to_bytes(css_resp.into_body(), 64 * 1024).await.unwrap();
+        assert_eq!(&css[..], b"body{color:red}");
+    }
 }

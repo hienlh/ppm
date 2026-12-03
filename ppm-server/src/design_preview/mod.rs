@@ -1,10 +1,7 @@
 pub(crate) mod canvas;
 use crate::{
     api::{self, bad, Failure, Reply},
-    files::{
-        self,
-        project::{descriptor_path, Project},
-    },
+    files::{self, project::Project},
     Server,
 };
 use axum::{
@@ -198,8 +195,10 @@ async fn serve(
             Project::open(cap.dir.clone(), &s.home, &cap.slug, s.protected.clone())?.confined();
         let asset_root = Project::open(base.clone(), &s.home, &name, s.protected)?.confined();
         let file = asset_root.file(&name)?;
-        let real = std::fs::read_link(descriptor_path(&file)).map_err(|_| denied())?;
-        if !files::preview::allowed(real.strip_prefix(&base).map_err(|_| denied())?) {
+        let real = crate::platform::fd_real_path(&file).map_err(|_| denied())?;
+        let base_dir = asset_root.directory("").map_err(|_| denied())?;
+        let base_real = crate::platform::fd_real_path(&base_dir).map_err(|_| denied())?;
+        if !files::preview::allowed(real.strip_prefix(&base_real).map_err(|_| denied())?) {
             return Err(denied());
         }
         let slides = cap.print

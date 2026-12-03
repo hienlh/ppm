@@ -376,7 +376,8 @@ pub(crate) fn rollout_title(path: &Path) -> Option<String> {
             return None;
         }
         let Some(text) = user_text(&rec["payload"]) else { continue };
-        let body = super::turn_refs::decode_turn_refs(&crate::basic::turns::strip_shared_context(&text)).0;
+        let after_refs = super::turn_refs::decode_turn_refs(&crate::basic::turns::strip_shared_context(&text)).0;
+        let body = crate::speech::voice_hints::decode_voice_hints(&after_refs).0;
         let flat = body.split(|c: char| js_space(c)).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
         if flat.is_empty() {
             continue;
