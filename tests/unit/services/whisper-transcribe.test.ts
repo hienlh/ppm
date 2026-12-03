@@ -5,6 +5,7 @@ import {
   supportsCarryPrompt,
   threadCount,
   whisperArgs,
+  readDetectedLanguage,
 } from "../../../src/services/speech-to-text/whisper-transcribe.service.ts";
 import { isInventedLine } from "../../../src/services/speech-to-text/whisper-hallucinations.ts";
 
@@ -131,5 +132,28 @@ describe("shouldRetryOnCpu", () => {
     expect(shouldRetryOnCpu({ useGpu: false, timedOut: false, backend: "cuda" })).toBe(false);
     expect(shouldRetryOnCpu({ useGpu: true, timedOut: false, backend: "none" })).toBe(false);
     expect(shouldRetryOnCpu({ useGpu: true, timedOut: true, backend: "cuda" })).toBe(false);
+  });
+});
+
+describe("detected language", () => {
+  it("asks whisper-cli for its JSON beside the text only when told where", () => {
+    expect(whisperArgs("/w", "/a.wav", "/m.bin", "auto")).not.toContain("-oj");
+    const args = whisperArgs("/w", "/a.wav", "/m.bin", "auto", undefined, { jsonBase: "/tmp/a" });
+    expect(args.slice(-3)).toEqual(["-oj", "-of", "/tmp/a"]);
+    expect(args).toContain("-nt"); // the text still comes on stdout
+  });
+
+  it("reads result.language from the JSON, and nothing from a file that is not one", () => {
+    const { mkdtempSync, writeFileSync, rmSync } = require("node:fs") as typeof import("node:fs");
+    const { join } = require("node:path") as typeof import("node:path");
+    const dir = mkdtempSync(join(require("node:os").tmpdir(), "ppm-whisper-json-"));
+    writeFileSync(join(dir, "a.json"), JSON.stringify({ result: { language: "en" }, transcription: [] }));
+    writeFileSync(join(dir, "b.json"), JSON.stringify({ result: { language: "english" } }));
+    writeFileSync(join(dir, "c.json"), "{not json");
+    expect(readDetectedLanguage(join(dir, "a.json"))).toBe("en");
+    expect(readDetectedLanguage(join(dir, "b.json"))).toBeUndefined();
+    expect(readDetectedLanguage(join(dir, "c.json"))).toBeUndefined();
+    expect(readDetectedLanguage(join(dir, "missing.json"))).toBeUndefined();
+    rmSync(dir, { recursive: true, force: true });
   });
 });

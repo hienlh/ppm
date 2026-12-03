@@ -75,7 +75,7 @@ describe("voice reply follower", () => {
     await turn(voiceMessage(), { origin: "schedule" });
     await turn(voiceMessage(), { origin: "ws", traceOrigin: "scheduler" });
     config = { ...config, when: "always" };
-    await turn(encodeUserWords("OK, làm đi", { cardId: "c1", channel: "telegram", at: "2026-12-03T02:59:00Z" }));
+    await turn(encodeUserWords("OK, làm đi", { channel: "telegram", at: "2026-12-03T02:59:00Z" }));
     expect(synthCalls).toBe(0);
   });
 

@@ -7,13 +7,32 @@ import {
 } from "../../../../src/services/voice-message/voice-settings.ts";
 
 const AT = "2026-11-20T10:00:00.000Z";
-/** A row with nothing chosen: every switch at its default, self-learning not chosen. */
+/**
+ * A row with nothing chosen: every switch at its default, self-learning not chosen. Its language is
+ * `vi` because a row with no language was saved before the setting existed, when PPM always sent
+ * `vi`; a new install's row says `auto` (DEFAULT_CONFIG).
+ */
 const DEFAULTS = {
   review_before_send: true, transcript_fix: { composer: "hints", telegram: "hints" }, learn_auto_vocabulary: true, learn_from_cleanup: true, learn_from_chat: true,
-  weekly_summary: true, vietnamese_fixes: true, words: [], projects: {},
+  weekly_summary: true, vietnamese_fixes: true, words: [], projects: {}, language: "vi",
 };
 
 afterEach(() => configService.set("voice_message", { review_before_send: true, words: [], projects: {} }));
+
+describe("voice language", () => {
+  it("keeps auto or a two-letter code, and reads a row saved before the setting as vi", () => {
+    expect(normalizeVoiceConfig({ language: "auto" }).language).toBe("auto");
+    expect(normalizeVoiceConfig({ language: "en" }).language).toBe("en");
+    expect(normalizeVoiceConfig({ language: "english" }).language).toBe("vi");
+    expect(normalizeVoiceConfig({ review_before_send: false }).language).toBe("vi");
+  });
+
+  it("is changed from Settings, and a bad value changes nothing", () => {
+    expect(updateVoiceSettings({ language: "auto" }).language).toBe("auto");
+    expect(updateVoiceSettings({ language: "Vietnamese" }).language).toBe("auto");
+    expect(updateVoiceSettings({ language: "ja" }).language).toBe("ja");
+  });
+});
 
 describe("normalizeVoiceConfig", () => {
   it("gives the defaults for anything that is not an object", () => {

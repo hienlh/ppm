@@ -76,9 +76,21 @@ export function getTtsStatus(platform: NodeJS.Platform = process.platform, arch:
   };
 }
 
-/** `tar` reads `.tar.bz2` everywhere PPM runs: bsdtar on Windows 10+ and macOS, GNU tar + bzip2 on Linux. */
+/**
+ * The `tar` to unpack with. `.tar.bz2` is read everywhere PPM runs: bsdtar on Windows 10+ and macOS,
+ * GNU tar + bzip2 on Linux. On Windows it is Windows' own `tar.exe` by full path: a GNU tar earlier on
+ * `PATH` (Git for Windows puts one there) reads `C:\…` as a remote host named `C` and fails.
+ */
+export function tarCommand(platform: NodeJS.Platform = process.platform, systemRoot = process.env.SystemRoot): string {
+  if (platform === "win32") {
+    const own = join(systemRoot ?? "C:\\Windows", "System32", "tar.exe");
+    if (existsSync(own)) return own;
+  }
+  return "tar";
+}
+
 async function extract(archive: string, destDir: string): Promise<void> {
-  const proc = Bun.spawn({ cmd: ["tar", "-xjf", archive, "-C", destDir], stdout: "ignore", stderr: "pipe", windowsHide: true });
+  const proc = Bun.spawn({ cmd: [tarCommand(), "-xjf", archive, "-C", destDir], stdout: "ignore", stderr: "pipe", windowsHide: true });
   const code = await proc.exited;
   if (code !== 0) {
     const stderr = await new Response(proc.stderr).text();

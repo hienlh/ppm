@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _resetPpmDir } from "../../../../src/services/ppm-dir.ts";
 import {
-  _resetTtsInstallState, getTtsStatus, LicenseNotAcceptedError, startTtsInstall, uninstallTts,
+  _resetTtsInstallState, getTtsStatus, LicenseNotAcceptedError, startTtsInstall, tarCommand, uninstallTts,
 } from "../../../../src/services/text-to-speech/tts-install.service.ts";
 import { sherpaLibraryName } from "../../../../src/services/text-to-speech/sherpa-onnx-ffi.ts";
 import { SUPERTONIC_MODEL_FILES } from "../../../../src/services/text-to-speech/tts-synth-protocol.ts";
@@ -40,7 +40,7 @@ async function archive(root: string, files: Record<string, string>): Promise<{ a
     writeFileSync(join(src, root, rel), body);
   }
   const out = join(work, `${root}.tar.bz2`);
-  const p = Bun.spawn({ cmd: ["tar", "-cjf", out, "-C", src, root], stdout: "ignore", stderr: "pipe" });
+  const p = Bun.spawn({ cmd: [tarCommand(), "-cjf", out, "-C", src, root], stdout: "ignore", stderr: "pipe" });
   expect(await p.exited).toBe(0);
   const bytes = new Uint8Array(readFileSync(out));
   return {
