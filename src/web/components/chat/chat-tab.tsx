@@ -643,14 +643,16 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   });
 
   useEffect(() => {
-    if (!tabId || !tourTabActive || draftLoading || isStreaming) return;
+    // The composer is mounted while the provider is still being resolved, and that can fail
+    // ("Could not load chat settings"): the chat counts as open for the tour only once it can be used.
+    if (!tabId || !tourTabActive || draftLoading || isStreaming || preparation.pending) return;
     const announce = () => window.dispatchEvent(new CustomEvent("ppm:onboarding-evidence", {
       detail: { type: "chat-opened", projectName, tabId, sessionId, visible: !document.hidden },
     }));
     announce();
     window.addEventListener("ppm:onboarding-refresh", announce);
     return () => window.removeEventListener("ppm:onboarding-refresh", announce);
-  }, [tabId, projectName, sessionId, tourTabActive, draftLoading, isStreaming]);
+  }, [tabId, projectName, sessionId, tourTabActive, draftLoading, isStreaming, preparation.pending]);
 
   // The stream's report is the second writer. A turn that ran — or was forced onto another
   // account mid-flight — is ground truth, and it arrives after whatever the picker last said.

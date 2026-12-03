@@ -31,6 +31,7 @@ import { decodeMessageBlocks } from "../../src/shared/chat-message-blocks.ts";
 import { configService } from "../../src/services/config.service.ts";
 import { FEATURE_INTROS, switchesForAnswer } from "../../src/shared/feature-intros.ts";
 import { stripSharedContext } from "../../src/shared/provider-context.ts";
+import { MEMORY_WAIT_TOOL } from "../../src/shared/memory-wait-tool.ts";
 import type { AIProvider } from "../../src/providers/provider.interface.ts";
 import type { ChatEvent, Session, SessionConfig } from "../../src/types/chat.ts";
 import type { PpmConfig } from "../../src/types/config.ts";
@@ -185,7 +186,8 @@ describe("session tools", () => {
       method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     const names = ((await res.json()) as any).result.tools.map((t: { name: string }) => t.name);
-    expect(names).toEqual(["create_session", "send_to_session", "session_status", "design_screenshot"]);
+    // `memory_wait` is listed for every chat the server is attached to.
+    expect(names).toEqual(["create_session", "send_to_session", "session_status", "design_screenshot", MEMORY_WAIT_TOOL]);
   });
 
   it("creates a session behind a card answered over HTTP, and asks no more after Allow for this session", async () => {

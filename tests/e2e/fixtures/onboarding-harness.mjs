@@ -58,7 +58,8 @@ export async function createOnboardingHarness() {
     await Promise.all([ready(`${api}/api/health`, backend), ready(web, frontend)]);
     const modulePath = process.env.PPM_PLAYWRIGHT_MODULE;
     const pw = modulePath ? await import(pathToFileURL(modulePath).href) : await import("playwright");
-    const browser = await pw.chromium.launch({ headless: true });
+    // The e2e image ships a system Chromium and no Playwright-downloaded browser.
+    const browser = await pw.chromium.launch({ headless: true, executablePath: process.env.PPM_PLAYWRIGHT_EXECUTABLE || undefined });
     return { browser, sandbox, project, api, web, artifacts, cleanup };
   } catch (error) { await cleanup(); throw error; }
 }

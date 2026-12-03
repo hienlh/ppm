@@ -17,6 +17,7 @@ import { buildThreadParams } from "../../src/providers/codex-app-server/codex-th
 import { FEATURE_INTROS } from "../../src/shared/feature-intros.ts";
 import { SESSION_HISTORY_TOOLS } from "../../src/shared/session-history-tools.ts";
 import { SESSION_COLLAB_TOOLS } from "../../src/shared/session-collab.ts";
+import { MEMORY_WAIT_TOOL } from "../../src/shared/memory-wait-tool.ts";
 import type { AIProvider, SendMessageOpts } from "../../src/types/chat.ts";
 
 const INTRO = FEATURE_INTROS[0]!;
@@ -83,7 +84,8 @@ describe("introduced session tools", () => {
     const { opts, codex, claude } = await prepare();
     expect(Object.keys(claude).sort()).toEqual(["ppm-sessions", "ppm-tabs"]);
     expect(codex.config!["mcp_servers.ppm_sessions"]).toBeDefined();
-    expect(await listed(SESSION_COLLAB_MCP_PATH, opts.sessionCollabMcp!.token)).toEqual([...SESSION_COLLAB_TOOLS]);
+    // `memory_wait` is listed for every chat the server is attached to.
+    expect(await listed(SESSION_COLLAB_MCP_PATH, opts.sessionCollabMcp!.token)).toEqual([...SESSION_COLLAB_TOOLS, MEMORY_WAIT_TOOL]);
     const tabs = await listed(TAB_TOOLS_MCP_PATH, opts.tabToolsMcp!.token);
     for (const tool of SESSION_HISTORY_TOOLS) expect(tabs).toContain(tool);
   });

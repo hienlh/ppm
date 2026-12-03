@@ -35,6 +35,15 @@ try {
         panels: { main: { id: "main", tabs: [], activeTabId: null, tabHistory: [] } }, grid: [["main"]], focusedPanelId: "main",
       } }) });
       assert.equal(reset.ok, true);
+      // An install with chat history is not offered the basic tour (it opens from its entry
+      // instead), so delete the chats an earlier "Work with AI" case sent: every case is a new install.
+      const listing = await (await fetch(`${harness.api}/api/project/tour-playground/chat/sessions`)).json();
+      const sessions = Array.isArray(listing.data) ? listing.data : listing.data?.sessions ?? [];
+      for (const session of sessions) {
+        const deleted = await fetch(`${harness.api}/api/project/tour-playground/chat/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
+        assert.equal(deleted.ok, true, `delete chat ${session.id}`);
+      }
+      assert.equal((await (await fetch(`${harness.api}/api/feature-intros`)).json()).data.isExistingUser, false, "case starts as a new install");
     }
     const context = await harness.browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1366, height: 900 }, isMobile: mobile, hasTouch: mobile,
       recordVideo: level === 0 ? { dir: harness.artifacts, size: mobile ? { width: 390, height: 844 } : { width: 1366, height: 900 } } : undefined });

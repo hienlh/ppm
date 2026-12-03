@@ -95,13 +95,14 @@ it("preloads slash commands on mount, with no second request to open the picker,
     </>;
   }
   view = await mount(<Composer />);
+  // The composer also reads the voice-message settings on mount; only the slash requests count here.
+  const slashCalls = () => get.mock.calls.map((c) => String(c[0])).filter((path) => path.includes("/chat/slash-items"));
   // Preloaded eagerly on mount — not deferred until the first `/` — so the first slash
   // typed already has an in-flight (or, in a warm tab, an already-settled) request behind it.
-  expect(get).toHaveBeenCalledTimes(1);
-  expect(get.mock.calls[0]![0]).toBe("/api/project/mobile-startup/chat/slash-items?providerId=claude&sessionId=slash-session");
+  expect(slashCalls()).toEqual(["/api/project/mobile-startup/chat/slash-items?providerId=claude&sessionId=slash-session"]);
   expect(view.container.textContent).not.toContain("Explain this project");
   await typeText("/");
-  expect(get).toHaveBeenCalledTimes(1); // opening the picker joins the preload, no second GET
+  expect(slashCalls()).toHaveLength(1); // opening the picker joins the preload, no second GET
   await act(async () => list.resolve({ items: [{ type: "skill", name: "explain", description: "Explain this project" }], recentNames: [] }));
   expect(view.container.textContent).toContain("Explain this project");
 });

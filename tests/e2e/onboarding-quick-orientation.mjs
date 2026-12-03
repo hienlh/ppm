@@ -35,7 +35,7 @@ try {
     await page.getByRole("heading", { name: "Find your way around PPM" }).waitFor();
     await page.screenshot({ path: join(harness.artifacts, `${name}-palette-intro.png`), fullPage: true, animations: "disabled" });
     await page.getByRole("button", { name: width > 768 ? "Left rail" : "Navigation buttons", exact: true }).click();
-    for (const label of ["Chat History", "Teams", "Explorer", "Search", "Git", "Database", "Cloudflare Tunnels", "AI Resources", "File Explorer", "Settings", "Logs"]) {
+    for (const label of ["Chat History", "Teams", "Explorer", "Search", "Git", "Database", "Port Forwarding", "AI Resources", "File Explorer", "Settings", "Logs"]) {
       assert.ok(await page.getByRole("dialog").getByText(label, { exact: true }).count(), label);
     }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

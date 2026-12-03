@@ -71,7 +71,13 @@ try {
     await file("index.js").click();
     await page.waitForTimeout(300);
     assert.ok(pendingRead, "actual index.js read intercepted");
+    // The tab brought to the front is held loading: a loaded README preview is readable and
+    // completes the step by itself, which is not what this case is about.
+    let pendingReadme;
+    await page.route("**/files/read?path=README.md", async (route) => { pendingReadme = route; });
     await file("README.md").click();
+    await page.waitForTimeout(300);
+    assert.ok(pendingReadme, "README.md read intercepted");
     await pendingRead.continue();
     await page.waitForTimeout(1200);
     assert.equal((await state(page)).currentStep, "file", "hidden loaded editor must not complete");
@@ -79,6 +85,8 @@ try {
     // Reopen the now-loaded real text editor in the foreground.
     await file("index.js").click();
     await waitStep(page, "Search your project");
+    await page.unroute("**/files/read?path=README.md");
+    await pendingReadme.abort().catch(() => {});
     await capture(page, "visible-file-retry-completes");
     results.push({ case: "file-error-hidden-delayed-response-visible-retry", passed: true });
     await context.close(); await resetWorkspace();
@@ -88,11 +96,16 @@ try {
     let sends = 0;
     page.on("request", (req) => { if (req.method() === "POST" && /\/chat\/.*(?:send|message)/.test(req.url())) sends++; });
     await choose(page, "Work with AI"); await waitStep(page, "Open AI chat");
-    await page.route("**/api/settings/ai", (route) => route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ ok: false, error: "Tour settings failure" }) }));
+    // A new chat tab prepares itself through `/chat/prepare` and falls back to the settings and
+    // providers requests only when that fails, so both have to fail for the error to show.
+    const failure = (route) => route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ ok: false, error: "Tour settings failure" }) });
+    await page.route("**/chat/prepare", failure);
+    await page.route("**/api/settings/ai", failure);
     await action(page, "Open chat");
     await page.getByText("Could not load chat settings.", { exact: false }).waitFor();
     assert.equal((await state(page)).currentStep, "chat");
     await capture(page, "provider-settings-failure-retry");
+    await page.unroute("**/chat/prepare");
     await page.unroute("**/api/settings/ai");
     await page.getByRole("button", { name: "Retry", exact: true }).click();
     await waitStep(page, "Ask about your project");
