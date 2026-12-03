@@ -76,6 +76,7 @@ pub struct Server {
     schedules:schedules::Scheduler,
     group_runs:group_chat::engine::Runs,
     memory_install:memory::install::Installer,
+    memory_host:memory::host::MemoryHostClient,
     team_outbound:teams::OutboundCache,
     journal_schedule:tokio::sync::watch::Sender<()>,
     journal_runs: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -188,8 +189,8 @@ pub(crate) fn process_uptime_secs() -> f64 {
 
 fn main() -> storage::Result<()> {
     let _ = PROCESS_STARTED.set(std::time::Instant::now());
-    if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
-        return memory::status::worker();
+    if std::env::args().nth(1).as_deref() == Some("__memory__") {
+        return memory::host::run_stdio_worker();
     }
     if std::env::args().nth(1).as_deref() == Some("__judge_shell__") {
         return assistant::shell_decision::run_judge_shell_cli().map_err(Into::into);
@@ -337,6 +338,7 @@ async fn run() -> storage::Result<()> {
         schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),
+        memory_host:Default::default(),
         team_outbound:Default::default(),
         weak:weak.clone(),
         journal_schedule:tokio::sync::watch::channel(()).0,
@@ -491,6 +493,15 @@ async fn run() -> storage::Result<()> {
     chat_session_processes::start((*root).clone(), db_path.clone());
     if !minimal_mode {
         tokio::spawn(extensions::startup((*root).clone()));
+        let mem_server = (*root).clone();
+        tokio::spawn(async move {
+            if let Ok(ai) = api::db(mem_server.clone(), |db| Ok(chat::prepare::config(db)?)).await {
+                let source = ai["memory"]["embedding"]["source"].as_str().unwrap_or("off");
+                if memory::enabled(&ai) && matches!(source, "local" | "api") {
+                    let _ = mem_server.memory_host.kick(&mem_server, None).await;
+                }
+            }
+        });
     }
     if serve_opts.is_some() || std::env::var_os("PPM_DB_BACKUP_ENABLE").is_some() {
         tokio::spawn(database::backup::schedule(db_path.clone()));
@@ -890,6 +901,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         schedules: Default::default(),
         group_runs: Default::default(),
         memory_install: Default::default(),
+        memory_host: Default::default(),
         team_outbound: Default::default(),
         weak: weak.clone(),
         journal_schedule: tokio::sync::watch::channel(()).0,

@@ -140,6 +140,7 @@ pub(super) async fn start(State(s): State<Server>) -> api::Reply {
     let state = s.clone();
     let task = tokio::spawn(async move {
         let result = tokio::select! {r=work(&state)=>r,_=rx.changed()=>return};
+        let is_ready = result.is_ok();
         report(
             &state,
             match result {
@@ -147,6 +148,14 @@ pub(super) async fn start(State(s): State<Server>) -> api::Reply {
                 Err(reason) => json!({"state":"failed","reason":reason}),
             },
         );
+        // Kick background embedding once the local model finishes installing (`kickWhenInstalled`).
+        if is_ready {
+            if let Ok(ai) = api::db(state.clone(), |db| Ok(crate::chat::prepare::config(db)?)).await {
+                if super::enabled(&ai) && ai["memory"]["embedding"]["source"] == "local" {
+                    let _ = state.memory_host.kick(&state, None).await;
+                }
+            }
+        }
     });
     *job = Some((stop, task));
     Ok(api::ok(first))
@@ -157,6 +166,8 @@ pub(super) async fn remove(State(s): State<Server>) -> api::Reply {
         let _ = stop.send(true);
         let _ = task.await;
     }
+    // Shut down any warm local embedding host before removing `memory-embed/`.
+    s.memory_host.close_local().await;
     match tokio::fs::remove_dir_all(s.home.join("memory-embed")).await {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(api::bad(e.to_string())),
         _ => {}
