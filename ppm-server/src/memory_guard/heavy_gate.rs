@@ -98,7 +98,7 @@ pub fn command_segments(command: &str) -> Vec<Vec<String>> {
 fn program_name(w: &str) -> String {
     let lower = w.to_ascii_lowercase();
     let base = match lower.rfind(['/', '\\']) {
-        Some(idx) => &lower[idx + 1..],
+        Some(idx) => lower.get(idx + 1..).unwrap_or(""),
         None => &lower,
     };
     for ext in [".exe", ".cmd", ".bat", ".ps1", ".cjs", ".mjs", ".js"] {
@@ -154,7 +154,10 @@ fn watching_for(prog: &str, rest: &[String]) -> bool {
 }
 
 fn is_leading_env_assign(w: &str) -> bool {
-    if w.len() >= 5 && w[..5].eq_ignore_ascii_case("$env:") {
+    if w.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"$env:"))
+    {
         return true;
     }
     let Some((lhs, _)) = w.split_once('=') else {
@@ -741,5 +744,26 @@ mod tests {
         let running = filter_running_heavy_processes(procs, 42);
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].pid, 99);
+    }
+
+    #[test]
+    fn non_ascii_first_word_does_not_panic_in_command_classifier() {
+        for cmd in [
+            "./éé",
+            "./éé --help",
+            "./測試器",
+            "./工具",
+            "ééééé",
+            "$ENV:FOO=1 ./éé",
+        ] {
+            assert!(
+                !is_heavy_command(cmd),
+                "expected non-heavy without panic: {cmd}"
+            );
+        }
+        assert!(is_heavy_command(
+            "$ENV:NODE_OPTIONS='--max-old-space-size=4096' npx jest"
+        ));
+        assert!(is_heavy_command("./éé && npx jest"));
     }
 }

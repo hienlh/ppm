@@ -1,6 +1,8 @@
 #!/bin/sh
 # Paired server-side memory guard contract runner inside a private bwrap namespace.
-# Targets TS 76b70b9d1 (which includes `memory_wait`, `memory-waits.ts`, and 10m idle release).
+# Reference pin: TS 76b70b9d1 (not b22b8718). Live TS PPM already ships `memory_wait`,
+# `memory-waits.ts`, warn-level pressure release, and 10m default idle CLI release, which were
+# added after b22b8718; matching b22b8718 would regress cutover parity against live TS PPM.
 #   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8483] [PPM_TS_PORT=8485] tests/contracts/run-p15-memguard.sh
 set -eu
 if [ "${1:-}" != --inside-scope ]; then

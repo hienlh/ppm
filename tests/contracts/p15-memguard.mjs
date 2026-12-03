@@ -1,4 +1,6 @@
-// Paired TS (76b70b9d1) == Rust contract for p15-win-memguard (server-side memory guard):
+// Paired TS (76b70b9d1) == Rust contract for p15-memguard (server-side memory guard).
+// Reference pin: 76b70b9d1 (not b22b8718) because live TS PPM already includes `memory_wait`,
+// warn-level pressure release, and 10m default idle CLI release added after b22b8718.
 // 1. Settings validation: ai.memory_warn_free_gb, ai.memory_block_free_gb, ai.idle_cli_release_minutes, ai.ppm_tools.memory_wait.
 // 2. Watchdog pulse file: <ppm_home>/memory-pulse/<server_pid>.json schema + MAX_SAMPLES=4 cap.
 // 3. Low-memory alert notification: fires once on threshold crossing into notification feed, no duplicates while level stays high.
