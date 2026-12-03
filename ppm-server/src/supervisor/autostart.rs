@@ -1,0 +1,1415 @@
+//! Cross-platform autostart unit generation and service-manager registration
+//! (`b22b8718:src/services/autostart-generator.ts`, `autostart-register.ts`,
+//! and `src/cli/commands/autostart.ts`).
+//!
+//! Supports Linux (systemd user unit), macOS (launchd LaunchAgent plist), and Windows
+//! (hidden VBScript wrapper + UTF-16LE Task Scheduler XML at Priority 5 with 2-minute watchdog
+//! repetition). Always refuses to modify the service manager when `PPM_RS_HOME` is isolated.
+use crate::storage;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::HashSet,
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+pub const PLIST_LABEL: &str = "com.hienlh.ppm";
+pub const TASK_NAME: &str = "PPM";
+pub const WIN_REG_KEY: &str = "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+/// Bumped whenever the Windows task XML definition changes; older tasks are re-registered on startup.
+pub const WINDOWS_TASK_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoStartPlatform {
+    Linux,
+    Darwin,
+    Win32,
+}
+
+impl AutoStartPlatform {
+    pub fn current() -> Option<Self> {
+        if cfg!(target_os = "linux") {
+            Some(Self::Linux)
+        } else if cfg!(target_os = "macos") {
+            Some(Self::Darwin)
+        } else if cfg!(target_os = "windows") {
+            Some(Self::Win32)
+        } else {
+            None
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Some(Self::Linux),
+            "darwin" | "macos" => Some(Self::Darwin),
+            "win32" | "windows" => Some(Self::Win32),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Darwin => "darwin",
+            Self::Win32 => "win32",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoStartConfig {
+    pub port: u16,
+    pub host: String,
+    #[serde(default)]
+    pub share: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub minimal: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoStartStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub platform: String,
+    #[serde(rename = "servicePath")]
+    pub service_path: Option<String>,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoStartMetadata {
+    pub enabled: bool,
+    pub platform: String,
+    #[serde(rename = "servicePath")]
+    pub service_path: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    pub config: AutoStartConfig,
+    #[serde(rename = "taskVersion", skip_serializing_if = "Option::is_none")]
+    pub task_version: Option<u32>,
+}
+
+// ─── Paths & isolation guard ─────────────────────────────────────────────────
+
+pub fn user_home_dir() -> storage::Result<PathBuf> {
+    #[cfg(unix)]
+    let home = env::var_os("HOME").filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    home.map(PathBuf::from)
+        .ok_or_else(|| "HOME or USERPROFILE is required".into())
+}
+
+pub fn default_data_dir(user_home: &Path) -> PathBuf {
+    user_home.join(".ppm-rs")
+}
+
+pub fn metadata_path(user_home: &Path) -> PathBuf {
+    default_data_dir(user_home).join("autostart.json")
+}
+
+pub fn get_plist_path(user_home: &Path) -> PathBuf {
+    user_home
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{PLIST_LABEL}.plist"))
+}
+
+pub fn get_service_path(user_home: &Path) -> PathBuf {
+    user_home
+        .join(".config")
+        .join("systemd")
+        .join("user")
+        .join("ppm.service")
+}
+
+pub fn get_vbs_path(user_home: &Path) -> PathBuf {
+    default_data_dir(user_home).join("run-ppm.vbs")
+}
+
+pub fn get_task_xml_path(user_home: &Path) -> PathBuf {
+    default_data_dir(user_home).join("ppm-task.xml")
+}
+
+fn normalize_path_for_compare(p: &Path) -> String {
+    let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy().to_string();
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    #[cfg(windows)]
+    {
+        trimmed
+            .strip_prefix(r"\\?\")
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+/// Returns `Some(override_value)` when `PPM_RS_HOME` points somewhere other than `<user_home>/.ppm-rs`.
+/// Service-manager files live under `$HOME` and are machine-global, so isolated runs refuse to modify them.
+pub fn isolated_home_override(user_home: &Path) -> Option<String> {
+    let raw = env::var("PPM_RS_HOME").ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let override_path = PathBuf::from(&raw);
+    let default_dir = default_data_dir(user_home);
+    if normalize_path_for_compare(&override_path) != normalize_path_for_compare(&default_dir) {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub fn is_isolated_home(user_home: &Path) -> bool {
+    isolated_home_override(user_home).is_some()
+}
+
+fn skip_isolated(action: &str, override_val: &str) -> String {
+    let msg = format!(
+        "Auto-start {action} skipped: PPM_RS_HOME is isolated ({override_val}) — refusing to modify the real service manager"
+    );
+    eprintln!("  {msg}");
+    msg
+}
+
+// ─── Generators ──────────────────────────────────────────────────────────────
+
+/// Build the supervisor command array for the compiled `ppm-server` binary.
+pub fn build_exec_command(exe_path: &Path, config: &AutoStartConfig) -> Vec<String> {
+    let mut args = vec![
+        exe_path.to_string_lossy().into_owned(),
+        "__supervise__".into(),
+        config.port.to_string(),
+        config.host.clone(),
+    ];
+    if let Some(ref profile) = config.profile {
+        if !profile.is_empty() {
+            args.push(profile.clone());
+        }
+    }
+    if config.share {
+        args.push("--share".into());
+    }
+    if config.minimal {
+        args.push("--minimal".into());
+    }
+    args
+}
+
+/// Build the Windows Task Scheduler watchdog command array (`__ensure_supervisor__`).
+pub fn build_watchdog_command(exe_path: &Path) -> Vec<String> {
+    vec![
+        exe_path.to_string_lossy().into_owned(),
+        "__ensure_supervisor__".into(),
+    ]
+}
+
+/// Locate the directory holding `bun` (for systemd units where extension install runs `bun add`).
+pub fn resolve_bun_dir(user_home: &Path, path_env: Option<&str>) -> Option<PathBuf> {
+    let bun_names: &[&str] = if cfg!(windows) {
+        &["bun.exe", "bun"]
+    } else {
+        &["bun"]
+    };
+    let bun_home_dir = user_home.join(".bun").join("bin");
+    for name in bun_names {
+        if bun_home_dir.join(name).is_file() {
+            return Some(bun_home_dir);
+        }
+    }
+    if let Some(path_str) = path_env {
+        for dir in env::split_paths(path_str) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for name in bun_names {
+                if dir.join(name).is_file() {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// PATH for the launchd job: invoking shell's PATH followed by standard macOS directories,
+/// deduplicated with order preserved.
+pub fn build_launchd_path(shell_path: Option<&str>) -> String {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let defaults = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ];
+    if let Some(sp) = shell_path {
+        for part in sp.split(':') {
+            if !part.is_empty() && seen.insert(part.to_string()) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    for dir in defaults {
+        if seen.insert(dir.to_string()) {
+            out.push(dir.to_string());
+        }
+    }
+    out.join(":")
+}
+
+/// Generate macOS launchd plist XML content (`com.hienlh.ppm`).
+pub fn generate_plist(
+    config: &AutoStartConfig,
+    user_home: &Path,
+    exe_path: &Path,
+    shell_path: Option<&str>,
+) -> String {
+    let cmd = build_exec_command(exe_path, config);
+    let data_dir = default_data_dir(user_home);
+    let log_path = data_dir.join("ppm-launchd.log");
+    let program_args = cmd
+        .iter()
+        .map(|arg| format!("        <string>{}</string>", escape_xml(arg)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let path_val = escape_xml(&build_launchd_path(shell_path));
+    let log_str = escape_xml(&log_path.to_string_lossy());
+    let work_str = escape_xml(&data_dir.to_string_lossy());
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{PLIST_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+{program_args}
+    </array>
+    <!-- launchd's GUI domain PATH is /usr/bin:/bin:/usr/sbin:/sbin. Every
+         `ppm start` on macOS now runs here, so carry the invoking shell's PATH
+         (bun, homebrew, node) or chat Bash tools and the tunnel binary lookup
+         lose what the user has in their terminal. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>{path_val}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- No AbandonProcessGroup: upgrades exit and let KeepAlive restart us, so
+         there is no replacement to protect. Letting launchd tear down the
+         process group is what reaps the server and its Claude SDK children —
+         abandoning it orphaned them holding the listening socket, which forced
+         the next supervisor onto a fallback port and left a duplicate behind. -->
+    <key>StandardOutPath</key>
+    <string>{log_str}</string>
+    <key>StandardErrorPath</key>
+    <string>{log_str}</string>
+    <key>WorkingDirectory</key>
+    <string>{work_str}</string>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Generate Linux systemd user unit content (`ppm.service`).
+pub fn generate_systemd_service(
+    config: &AutoStartConfig,
+    user_home: &Path,
+    exe_path: &Path,
+    path_env: Option<&str>,
+) -> String {
+    let cmd = build_exec_command(exe_path, config);
+    let exec_start = cmd
+        .iter()
+        .map(|s| shell_escape(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bun_dir = resolve_bun_dir(user_home, path_env);
+    let env_path = bun_dir
+        .map(|d| format!("Environment=\"PATH={}:/usr/local/bin:/usr/bin:/bin\"", d.to_string_lossy()))
+        .unwrap_or_default();
+    let work_dir = default_data_dir(user_home);
+    let work_str = work_dir.to_string_lossy();
+
+    format!(
+        "[Unit]\n\
+Description=PPM - Personal Project Manager\n\
+Documentation=https://github.com/hienlh/ppm\n\
+After=network-online.target\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=notify\n\
+NotifyAccess=all\n\
+ExecStart={exec_start}\n\
+Restart=always\n\
+RestartSec=3\n\
+TimeoutStartSec=60\n\
+TimeoutStopSec=10\n\
+KillMode=mixed\n\
+{env_path}\n\
+WorkingDirectory={work_str}\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n"
+    )
+}
+
+/// Generate Windows hidden VBScript wrapper running the watchdog check (`__ensure_supervisor__`).
+pub fn generate_vbs_wrapper(cmd: &[String]) -> String {
+    let exe = cmd.first().map(String::as_str).unwrap_or("");
+    let args = if cmd.len() > 1 {
+        cmd[1..].join(" ")
+    } else {
+        String::new()
+    };
+    format!(
+        "Set objShell = CreateObject(\"WScript.Shell\")\nobjShell.Run \"\"\"{}\"\" {}\", 0, False\n",
+        exe.replace('\\', "\\\\"),
+        args.replace('"', "\"\""),
+    )
+}
+
+pub fn get_current_windows_user_id() -> String {
+    let user = env::var("USERNAME").ok();
+    let domain = env::var("USERDOMAIN").ok();
+    let computer = env::var("COMPUTERNAME").ok();
+    get_windows_user_id_from(user.as_deref(), domain.as_deref(), computer.as_deref())
+}
+
+pub fn get_windows_user_id_from(
+    username: Option<&str>,
+    userdomain: Option<&str>,
+    computername: Option<&str>,
+) -> String {
+    let user = username.unwrap_or("");
+    let domain = userdomain
+        .filter(|s| !s.is_empty())
+        .or_else(|| computername.filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    if !domain.is_empty() {
+        format!("{domain}\\{user}")
+    } else {
+        user.to_string()
+    }
+}
+
+/// Generate Windows Task Scheduler XML (At-logon scoped to user + PT2M watchdog repetition,
+/// ExecutionTimeLimit=PT0S, Priority=5).
+pub fn generate_task_xml(vbs_path: &str, user_id: &str) -> String {
+    let user = escape_xml(user_id);
+    let vbs = escape_xml(vbs_path);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>PPM - starts PPM at logon, and again within 2 minutes if it went down</Description>
+    <URI>\{TASK_NAME}</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT2M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>wscript.exe</Command>
+      <Arguments>"{vbs}"</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// Encode UTF-8 string as UTF-16LE with leading BOM (`0xFF 0xFE`), as Windows Task Scheduler requires.
+pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.push(0xFF);
+    bytes.push(0xFE);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+pub fn build_schtasks_create_command(xml_path: &str) -> Vec<String> {
+    vec![
+        "schtasks".into(),
+        "/Create".into(),
+        "/TN".into(),
+        TASK_NAME.into(),
+        "/XML".into(),
+        xml_path.into(),
+        "/F".into(),
+    ]
+}
+
+pub fn build_schtasks_delete_command() -> Vec<String> {
+    vec![
+        "schtasks".into(),
+        "/Delete".into(),
+        "/TN".into(),
+        TASK_NAME.into(),
+        "/F".into(),
+    ]
+}
+
+pub fn build_schtasks_query_command() -> Vec<String> {
+    vec![
+        "schtasks".into(),
+        "/Query".into(),
+        "/TN".into(),
+        TASK_NAME.into(),
+    ]
+}
+
+pub fn build_reg_delete_command() -> Vec<String> {
+    vec![
+        "reg".into(),
+        "delete".into(),
+        WIN_REG_KEY.into(),
+        "/v".into(),
+        TASK_NAME.into(),
+        "/f".into(),
+    ]
+}
+
+// ─── Pure status/decision helpers ────────────────────────────────────────────
+
+/// Split registration (`file_exists`) and running state (`is_loaded`) on macOS launchd.
+pub fn map_mac_status(file_exists: bool, is_loaded: bool, plist_path: &Path) -> AutoStartStatus {
+    AutoStartStatus {
+        enabled: file_exists,
+        running: is_loaded,
+        platform: "darwin (launchd)".into(),
+        service_path: file_exists.then(|| plist_path.to_string_lossy().into_owned()),
+        details: if !file_exists {
+            "Not configured".into()
+        } else if is_loaded {
+            "Loaded and running".into()
+        } else {
+            "Plist exists but not loaded".into()
+        },
+    }
+}
+
+/// Decide whether `ppm start` should hand off to the OS service manager instead of spawning directly.
+#[allow(dead_code)]
+pub fn should_start_via_service(
+    platform: AutoStartPlatform,
+    enabled: bool,
+    running: bool,
+    isolated: bool,
+) -> bool {
+    if isolated {
+        return false;
+    }
+    match platform {
+        AutoStartPlatform::Darwin => true,
+        AutoStartPlatform::Linux => enabled && !running,
+        AutoStartPlatform::Win32 => false,
+    }
+}
+
+// ─── Metadata helpers ────────────────────────────────────────────────────────
+
+fn save_metadata(user_home: &Path, meta: &AutoStartMetadata) -> storage::Result<()> {
+    let path = metadata_path(user_home);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(meta)?;
+    fs::write(path, body)?;
+    Ok(())
+}
+
+pub fn load_metadata(user_home: &Path) -> Option<AutoStartMetadata> {
+    let raw = fs::read_to_string(metadata_path(user_home)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn remove_metadata(user_home: &Path) {
+    let path = metadata_path(user_home);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+// ─── Subprocess helpers ──────────────────────────────────────────────────────
+
+struct CmdOut {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_sync(cmd: &[String]) -> Option<CmdOut> {
+    let (prog, rest) = cmd.split_first()?;
+    let out = Command::new(prog)
+        .args(rest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    Some(CmdOut {
+        exit_code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+fn run_quiet(cmd: &[String]) {
+    if let Some((prog, rest)) = cmd.split_first() {
+        let _ = Command::new(prog)
+            .args(rest)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn probe(cmd: &[String]) -> Option<(i32, String)> {
+    let (prog, rest) = cmd.split_first()?;
+    let out = Command::new(prog)
+        .args(rest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    Some((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
+fn current_unix_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        rustix::process::getuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+// ─── Platform registration ───────────────────────────────────────────────────
+
+fn enable_macos(
+    user_home: &Path,
+    exe_path: &Path,
+    config: &AutoStartConfig,
+    skip_start: bool,
+) -> storage::Result<String> {
+    let plist_path = get_plist_path(user_home);
+    if let Some(parent) = plist_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let shell_path = env::var("PATH").ok();
+    fs::write(
+        &plist_path,
+        generate_plist(config, user_home, exe_path, shell_path.as_deref()),
+    )?;
+
+    let plist_str = plist_path.to_string_lossy().into_owned();
+    if !skip_start {
+        let domain = format!("gui/{}", current_unix_uid());
+        run_quiet(&[
+            "launchctl".into(),
+            "bootout".into(),
+            domain.clone(),
+            plist_str.clone(),
+        ]);
+
+        let bootstrap = run_sync(&[
+            "launchctl".into(),
+            "bootstrap".into(),
+            domain,
+            plist_str.clone(),
+        ]);
+        let bootstrap_ok = bootstrap.as_ref().is_some_and(|r| r.exit_code == 0);
+        if !bootstrap_ok {
+            let legacy = run_sync(&["launchctl".into(), "load".into(), plist_str.clone()]);
+            let legacy_ok = legacy.as_ref().is_some_and(|r| r.exit_code == 0);
+            if !legacy_ok {
+                // Leave nothing registered: a plist that never loaded would still fire RunAtLoad.
+                let _ = fs::remove_file(&plist_path);
+                let err = legacy
+                    .as_ref()
+                    .map(|r| r.stderr.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        bootstrap
+                            .as_ref()
+                            .map(|r| r.stderr.trim())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("launchctl not available");
+                return Err(format!("launchctl bootstrap failed: {err}").into());
+            }
+        }
+    }
+
+    save_metadata(
+        user_home,
+        &AutoStartMetadata {
+            enabled: true,
+            platform: AutoStartPlatform::Darwin.as_str().into(),
+            service_path: plist_str.clone(),
+            created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            config: config.clone(),
+            task_version: None,
+        },
+    )?;
+
+    Ok(plist_str)
+}
+
+fn disable_macos(user_home: &Path) {
+    let plist_path = get_plist_path(user_home);
+    let plist_str = plist_path.to_string_lossy().into_owned();
+    let domain = format!("gui/{}", current_unix_uid());
+    run_quiet(&[
+        "launchctl".into(),
+        "bootout".into(),
+        domain,
+        plist_str.clone(),
+    ]);
+    run_quiet(&["launchctl".into(), "unload".into(), plist_str]);
+    if plist_path.exists() {
+        let _ = fs::remove_file(&plist_path);
+    }
+    remove_metadata(user_home);
+}
+
+fn status_macos(user_home: &Path) -> AutoStartStatus {
+    let plist_path = get_plist_path(user_home);
+    let file_exists = plist_path.exists();
+    let is_loaded = probe(&["launchctl".into(), "list".into()])
+        .is_some_and(|(_, stdout)| stdout.contains(PLIST_LABEL));
+    map_mac_status(file_exists, is_loaded, &plist_path)
+}
+
+fn enable_linux(
+    user_home: &Path,
+    exe_path: &Path,
+    config: &AutoStartConfig,
+    skip_start: bool,
+) -> storage::Result<String> {
+    let service_path = get_service_path(user_home);
+    if let Some(parent) = service_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let path_env = env::var("PATH").ok();
+    fs::write(
+        &service_path,
+        generate_systemd_service(config, user_home, exe_path, path_env.as_deref()),
+    )?;
+
+    let reload = run_sync(&[
+        "systemctl".into(),
+        "--user".into(),
+        "daemon-reload".into(),
+    ]);
+    if reload.as_ref().is_none_or(|r| r.exit_code != 0) {
+        let err = reload
+            .as_ref()
+            .map(|r| r.stderr.trim().to_string())
+            .unwrap_or_else(|| "systemctl not found".into());
+        return Err(format!("systemctl daemon-reload failed: {err}").into());
+    }
+
+    let enable = run_sync(&[
+        "systemctl".into(),
+        "--user".into(),
+        "enable".into(),
+        "ppm.service".into(),
+    ]);
+    if enable.as_ref().is_none_or(|r| r.exit_code != 0) {
+        let err = enable
+            .as_ref()
+            .map(|r| r.stderr.trim().to_string())
+            .unwrap_or_else(|| "systemctl not found".into());
+        return Err(format!("systemctl enable failed: {err}").into());
+    }
+
+    if !skip_start {
+        let start = run_sync(&[
+            "systemctl".into(),
+            "--user".into(),
+            "start".into(),
+            "ppm.service".into(),
+        ]);
+        if let Some(r) = start {
+            if r.exit_code != 0 {
+                eprintln!(
+                    "[autostart] systemctl --user start ppm.service failed (exit {}): {}",
+                    r.exit_code,
+                    r.stderr.trim()
+                );
+            }
+        }
+    }
+
+    let user = env::var("USER").unwrap_or_default();
+    let linger = run_sync(&["loginctl".into(), "enable-linger".into(), user.clone()]);
+    if let Some(r) = linger {
+        if r.exit_code != 0 {
+            let reason = r.stderr.trim();
+            let who = if user.is_empty() { "this user" } else { &user };
+            eprintln!(
+                "[autostart] loginctl enable-linger failed (exit {}) — PPM will not start until {who} logs in{}",
+                r.exit_code,
+                if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {reason}")
+                }
+            );
+        }
+    }
+
+    let service_str = service_path.to_string_lossy().into_owned();
+    save_metadata(
+        user_home,
+        &AutoStartMetadata {
+            enabled: true,
+            platform: AutoStartPlatform::Linux.as_str().into(),
+            service_path: service_str.clone(),
+            created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            config: config.clone(),
+            task_version: None,
+        },
+    )?;
+    Ok(service_str)
+}
+
+fn disable_linux(user_home: &Path) {
+    run_quiet(&[
+        "systemctl".into(),
+        "--user".into(),
+        "stop".into(),
+        "ppm.service".into(),
+    ]);
+    run_quiet(&[
+        "systemctl".into(),
+        "--user".into(),
+        "disable".into(),
+        "ppm.service".into(),
+    ]);
+    let service_path = get_service_path(user_home);
+    if service_path.exists() {
+        let _ = fs::remove_file(&service_path);
+    }
+    run_quiet(&[
+        "systemctl".into(),
+        "--user".into(),
+        "daemon-reload".into(),
+    ]);
+    remove_metadata(user_home);
+}
+
+fn status_linux(user_home: &Path) -> AutoStartStatus {
+    let service_path = get_service_path(user_home);
+    let file_exists = service_path.exists();
+    let is_enabled = probe(&[
+        "systemctl".into(),
+        "--user".into(),
+        "is-enabled".into(),
+        "ppm.service".into(),
+    ])
+    .is_some_and(|(_, stdout)| stdout.trim() == "enabled");
+    let is_active = probe(&[
+        "systemctl".into(),
+        "--user".into(),
+        "is-active".into(),
+        "ppm.service".into(),
+    ])
+    .is_some_and(|(_, stdout)| stdout.trim() == "active");
+
+    let details = if !file_exists {
+        "Not configured"
+    } else if is_enabled && is_active {
+        "Enabled and running"
+    } else if is_enabled {
+        "Enabled but not running"
+    } else {
+        "Service file exists but not enabled"
+    };
+
+    AutoStartStatus {
+        enabled: is_enabled,
+        running: is_active,
+        platform: "linux (systemd)".into(),
+        service_path: file_exists.then(|| service_path.to_string_lossy().into_owned()),
+        details: details.into(),
+    }
+}
+
+fn enable_windows(
+    user_home: &Path,
+    exe_path: &Path,
+    config: &AutoStartConfig,
+) -> storage::Result<String> {
+    let vbs_path = get_vbs_path(user_home);
+    let xml_path = get_task_xml_path(user_home);
+    if let Some(parent) = vbs_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let vbs_str = vbs_path.to_string_lossy().into_owned();
+    let xml_str = xml_path.to_string_lossy().into_owned();
+
+    fs::write(&vbs_path, generate_vbs_wrapper(&build_watchdog_command(exe_path)))?;
+    // Task Scheduler requires UTF-16LE with BOM (0xFF 0xFE).
+    let xml = generate_task_xml(&vbs_str, &get_current_windows_user_id());
+    fs::write(&xml_path, encode_utf16le_bom(&xml))?;
+
+    let create_cmd = build_schtasks_create_command(&xml_str);
+    let result = run_sync(&create_cmd);
+    if result.as_ref().is_none_or(|r| r.exit_code != 0) {
+        // Rollback both files so nothing half-registered remains on disk.
+        let _ = fs::remove_file(&vbs_path);
+        let _ = fs::remove_file(&xml_path);
+        let err = result
+            .as_ref()
+            .map(|r| {
+                let s = r.stderr.trim();
+                if s.is_empty() {
+                    r.stdout.trim()
+                } else {
+                    s
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or("schtasks not available");
+        return Err(format!("schtasks create failed: {err}").into());
+    }
+
+    // Remove any legacy HKCU\...\Run entry.
+    run_quiet(&build_reg_delete_command());
+
+    save_metadata(
+        user_home,
+        &AutoStartMetadata {
+            enabled: true,
+            platform: AutoStartPlatform::Win32.as_str().into(),
+            service_path: vbs_str.clone(),
+            created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            config: config.clone(),
+            task_version: Some(WINDOWS_TASK_VERSION),
+        },
+    )?;
+    Ok(vbs_str)
+}
+
+fn disable_windows(user_home: &Path) {
+    run_quiet(&build_schtasks_delete_command());
+    run_quiet(&build_reg_delete_command());
+    let vbs_path = get_vbs_path(user_home);
+    if vbs_path.exists() {
+        let _ = fs::remove_file(&vbs_path);
+    }
+    let xml_path = get_task_xml_path(user_home);
+    if xml_path.exists() {
+        let _ = fs::remove_file(&xml_path);
+    }
+    remove_metadata(user_home);
+}
+
+fn status_windows(user_home: &Path) -> AutoStartStatus {
+    let vbs_path = get_vbs_path(user_home);
+    let file_exists = vbs_path.exists();
+    let task_exists = probe(&build_schtasks_query_command())
+        .is_some_and(|(code, stdout)| code == 0 && stdout.contains(TASK_NAME));
+
+    AutoStartStatus {
+        enabled: task_exists,
+        running: false,
+        platform: "windows (Task Scheduler)".into(),
+        service_path: file_exists.then(|| vbs_path.to_string_lossy().into_owned()),
+        details: if task_exists {
+            "Registered (will run at next logon)".into()
+        } else {
+            "Not configured".into()
+        },
+    }
+}
+
+// ─── Public API ──────────────────────────────────────────────────────────────
+
+pub fn enable_autostart(
+    user_home: &Path,
+    exe_path: &Path,
+    platform: AutoStartPlatform,
+    config: &AutoStartConfig,
+    skip_start: bool,
+) -> storage::Result<String> {
+    if let Some(ov) = isolated_home_override(user_home) {
+        return Ok(skip_isolated("enable", &ov));
+    }
+    match platform {
+        AutoStartPlatform::Darwin => enable_macos(user_home, exe_path, config, skip_start),
+        AutoStartPlatform::Linux => enable_linux(user_home, exe_path, config, skip_start),
+        AutoStartPlatform::Win32 => enable_windows(user_home, exe_path, config),
+    }
+}
+
+pub fn disable_autostart(
+    user_home: &Path,
+    platform: AutoStartPlatform,
+) -> storage::Result<String> {
+    if let Some(ov) = isolated_home_override(user_home) {
+        return Ok(skip_isolated("disable", &ov));
+    }
+    match platform {
+        AutoStartPlatform::Darwin => disable_macos(user_home),
+        AutoStartPlatform::Linux => disable_linux(user_home),
+        AutoStartPlatform::Win32 => disable_windows(user_home),
+    }
+    Ok("Auto-start disabled. PPM will no longer start on boot.".into())
+}
+
+pub fn get_autostart_status(
+    user_home: &Path,
+    platform: AutoStartPlatform,
+) -> AutoStartStatus {
+    match platform {
+        AutoStartPlatform::Darwin => status_macos(user_home),
+        AutoStartPlatform::Linux => status_linux(user_home),
+        AutoStartPlatform::Win32 => status_windows(user_home),
+    }
+}
+
+/// Detect an outdated Linux systemd unit (missing `Type=notify` or still using `Restart=on-failure`).
+pub fn is_autostart_unit_stale(user_home: &Path, platform: AutoStartPlatform) -> bool {
+    if platform != AutoStartPlatform::Linux {
+        return false;
+    }
+    let path = get_service_path(user_home);
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    !content.contains("Type=notify") || content.contains("Restart=on-failure")
+}
+
+/// Return the config of a Windows task registered with an older `taskVersion`, or `None`.
+pub fn stale_windows_task_config(user_home: &Path) -> Option<AutoStartConfig> {
+    let meta = load_metadata(user_home)?;
+    if !meta.enabled || meta.platform != "win32" {
+        return None;
+    }
+    (meta.task_version.unwrap_or(1) < WINDOWS_TASK_VERSION).then_some(meta.config)
+}
+
+// ─── CLI dispatch (`ppm-server autostart ...`) ───────────────────────────────
+
+pub fn run_autostart_cli(args: &[String]) -> storage::Result<()> {
+    let sub = args.get(2).map(String::as_str).unwrap_or("");
+    let rest = args.get(3..).unwrap_or(&[]);
+
+    let mut platform_override: Option<AutoStartPlatform> = None;
+    let mut port: u16 = 8080;
+    let mut host: String = "0.0.0.0".into();
+    let mut share = false;
+    let mut profile: Option<String> = None;
+    let mut minimal = false;
+    let mut skip_start = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-p" | "--port" => {
+                i += 1;
+                let v = rest.get(i).ok_or("--port requires a value")?;
+                port = v.parse::<u16>().map_err(|_| format!("Invalid port: {v}"))?;
+            }
+            "--host" => {
+                i += 1;
+                host = rest.get(i).ok_or("--host requires a value")?.clone();
+            }
+            "-s" | "--share" => share = true,
+            "--profile" => {
+                i += 1;
+                profile = Some(rest.get(i).ok_or("--profile requires a value")?.clone());
+            }
+            "--minimal" => minimal = true,
+            "--skip-start" => skip_start = true,
+            "--json" => as_json = true,
+            "--platform" => {
+                i += 1;
+                let v = rest.get(i).ok_or("--platform requires a value")?;
+                platform_override = Some(
+                    AutoStartPlatform::parse(v)
+                        .ok_or_else(|| format!("Unsupported platform: {v}"))?,
+                );
+            }
+            other => return Err(format!("Unknown autostart flag: {other}").into()),
+        }
+        i += 1;
+    }
+
+    let platform = platform_override
+        .or_else(AutoStartPlatform::current)
+        .ok_or("Auto-start not supported on this platform")?;
+    let user_home = user_home_dir()?;
+
+    match sub {
+        "enable" => {
+            let exe_path = env::current_exe()?;
+            let cfg = AutoStartConfig {
+                port,
+                host,
+                share,
+                profile,
+                minimal,
+            };
+            let result = enable_autostart(&user_home, &exe_path, platform, &cfg, skip_start)?;
+            if as_json {
+                println!("{}", json!({ "ok": true, "result": result }));
+            } else {
+                println!("  ✓  {result}");
+            }
+            Ok(())
+        }
+        "disable" => {
+            let msg = disable_autostart(&user_home, platform)?;
+            if as_json {
+                println!("{}", json!({ "ok": true, "result": msg }));
+            } else {
+                println!("  ✓  {msg}");
+            }
+            Ok(())
+        }
+        "status" => {
+            let st = get_autostart_status(&user_home, platform);
+            if as_json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                println!("  Platform:  {}", st.platform);
+                println!("  Enabled:   {}", if st.enabled { "yes" } else { "no" });
+                println!("  Running:   {}", if st.running { "yes" } else { "no" });
+                if let Some(ref p) = st.service_path {
+                    println!("  Service:   {p}");
+                }
+                println!("  Details:   {}", st.details);
+            }
+            Ok(())
+        }
+        "check-stale" => {
+            let linux_stale = is_autostart_unit_stale(&user_home, platform);
+            let win_stale = if platform == AutoStartPlatform::Win32 {
+                stale_windows_task_config(&user_home)
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                json!({
+                    "linuxStale": linux_stale,
+                    "staleWindowsConfig": win_stale,
+                })
+            );
+            Ok(())
+        }
+        other => Err(format!("Unknown autostart subcommand: {other}").into()),
+    }
+}
+
+// ─── Escaping helpers ────────────────────────────────────────────────────────
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn shell_escape(s: &str) -> String {
+    if s.chars().any(|c| c == '"' || c.is_whitespace()) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cfg() -> AutoStartConfig {
+        AutoStartConfig {
+            port: 3210,
+            host: "0.0.0.0".into(),
+            share: false,
+            profile: None,
+            minimal: false,
+        }
+    }
+
+    #[test]
+    fn build_exec_and_watchdog_commands_match_ts_shape() {
+        let exe = Path::new("/opt/ppm/ppm-server");
+        assert_eq!(
+            build_exec_command(exe, &sample_cfg()),
+            vec!["/opt/ppm/ppm-server", "__supervise__", "3210", "0.0.0.0"]
+        );
+        let full = AutoStartConfig {
+            port: 8413,
+            host: "127.0.0.1".into(),
+            share: true,
+            profile: Some("dev".into()),
+            minimal: true,
+        };
+        assert_eq!(
+            build_exec_command(exe, &full),
+            vec![
+                "/opt/ppm/ppm-server",
+                "__supervise__",
+                "8413",
+                "127.0.0.1",
+                "dev",
+                "--share",
+                "--minimal"
+            ]
+        );
+        assert_eq!(
+            build_watchdog_command(exe),
+            vec!["/opt/ppm/ppm-server", "__ensure_supervisor__"]
+        );
+    }
+
+    #[test]
+    fn generate_systemd_unit_has_notify_restart_always_and_bun_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bun_bin = dir.path().join(".bun").join("bin");
+        fs::create_dir_all(&bun_bin).unwrap();
+        let bun_name = if cfg!(windows) { "bun.exe" } else { "bun" };
+        fs::write(bun_bin.join(bun_name), "#!/bin/sh\n").unwrap();
+
+        let unit = generate_systemd_service(
+            &sample_cfg(),
+            dir.path(),
+            Path::new("/opt/ppm/ppm-server"),
+            None,
+        );
+        assert!(unit.contains("Type=notify"));
+        assert!(unit.contains("NotifyAccess=all"));
+        assert!(unit.contains("Restart=always"));
+        assert!(unit.contains("RestartSec=3"));
+        assert!(unit.contains("TimeoutStartSec=60"));
+        assert!(unit.contains("TimeoutStopSec=10"));
+        assert!(unit.contains("KillMode=mixed"));
+        assert!(unit.contains("ExecStart=/opt/ppm/ppm-server __supervise__ 3210 0.0.0.0"));
+        assert!(unit.contains(&format!("Environment=\"PATH={}:/usr/local/bin:/usr/bin:/bin\"", bun_bin.to_string_lossy())));
+        assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn generate_plist_and_build_launchd_path_preserve_order_and_omit_abandon() {
+        let path = build_launchd_path(Some("/opt/homebrew/bin:/Users/me/.nvm/bin:/usr/bin"));
+        let parts: Vec<&str> = path.split(':').collect();
+        assert!(
+            parts.iter().position(|&p| p == "/opt/homebrew/bin").unwrap()
+                < parts.iter().position(|&p| p == "/Users/me/.nvm/bin").unwrap()
+        );
+        assert_eq!(parts.iter().filter(|&&p| p == "/opt/homebrew/bin").count(), 1);
+        assert_eq!(parts.iter().filter(|&&p| p == "/usr/bin").count(), 1);
+        assert!(parts.contains(&"/usr/sbin"));
+        assert!(!parts.contains(&""));
+
+        let fallback = build_launchd_path(None);
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            assert!(fallback.split(':').any(|p| p == d));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let plist = generate_plist(
+            &sample_cfg(),
+            dir.path(),
+            Path::new("/opt/ppm/ppm-server"),
+            Some("/custom/bin:/usr/bin"),
+        );
+        assert!(plist.starts_with("<?xml version=\"1.0\""));
+        assert!(plist.contains("<string>com.hienlh.ppm</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
+        assert!(!plist.contains("<key>AbandonProcessGroup</key>"));
+        assert!(!plist.contains("<key>SuccessfulExit</key>"));
+        assert!(plist.contains("ppm-launchd.log</string>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>\n    <integer>10</integer>"));
+    }
+
+    #[test]
+    fn generate_vbs_and_windows_task_xml_and_utf16le_bom_match_ts() {
+        let vbs = generate_vbs_wrapper(&[
+            r"C:\b\ppm.exe".into(),
+            "__ensure_supervisor__".into(),
+        ]);
+        assert!(vbs.contains(r#"CreateObject("WScript.Shell")"#));
+        assert!(vbs.contains(r#"objShell.Run """C:\\b\\ppm.exe"" __ensure_supervisor__", 0, False"#));
+        assert!(!vbs.contains("__supervise__"));
+
+        assert_eq!(
+            get_windows_user_id_from(Some("alice"), Some("MYPC"), Some("BOX")),
+            r"MYPC\alice"
+        );
+        assert_eq!(
+            get_windows_user_id_from(Some("alice"), None, Some("BOX")),
+            r"BOX\alice"
+        );
+        assert_eq!(get_windows_user_id_from(Some("alice"), None, None), "alice");
+
+        let xml = generate_task_xml(r"C:\a&b\run-ppm.vbs", r"MYPC\alice");
+        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
+        assert!(xml.contains(r"<UserId>MYPC\alice</UserId>"));
+        assert!(xml.contains("<Interval>PT2M</Interval>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<Priority>5</Priority>"));
+        assert!(xml.contains("<Command>wscript.exe</Command>"));
+        assert!(xml.contains(r#"<Arguments>"C:\a&amp;b\run-ppm.vbs"</Arguments>"#));
+
+        let encoded = encode_utf16le_bom(&xml);
+        assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = encoded[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), xml);
+    }
+
+    #[test]
+    fn mac_status_split_and_should_start_via_service_match_ts() {
+        let p = Path::new("/tmp/ppm.plist");
+        let unloaded = map_mac_status(true, false, p);
+        assert!(unloaded.enabled);
+        assert!(!unloaded.running);
+        assert_eq!(unloaded.details, "Plist exists but not loaded");
+
+        let absent = map_mac_status(false, false, p);
+        assert!(!absent.enabled);
+        assert_eq!(absent.service_path, None);
+
+        assert!(should_start_via_service(AutoStartPlatform::Darwin, false, false, false));
+        assert!(should_start_via_service(AutoStartPlatform::Darwin, true, true, false));
+        assert!(should_start_via_service(AutoStartPlatform::Linux, true, false, false));
+        assert!(!should_start_via_service(AutoStartPlatform::Linux, false, false, false));
+        assert!(!should_start_via_service(AutoStartPlatform::Linux, true, true, false));
+        assert!(!should_start_via_service(AutoStartPlatform::Win32, true, false, false));
+        assert!(!should_start_via_service(AutoStartPlatform::Darwin, true, false, true));
+        assert!(!should_start_via_service(AutoStartPlatform::Linux, true, false, true));
+    }
+
+    #[test]
+    fn stale_linux_unit_and_stale_windows_task_detection_work_in_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_autostart_unit_stale(dir.path(), AutoStartPlatform::Linux));
+        let unit = get_service_path(dir.path());
+        fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        fs::write(&unit, "[Service]\nType=notify\nRestart=always\n").unwrap();
+        assert!(!is_autostart_unit_stale(dir.path(), AutoStartPlatform::Linux));
+        fs::write(&unit, "[Service]\nType=simple\nRestart=always\n").unwrap();
+        assert!(is_autostart_unit_stale(dir.path(), AutoStartPlatform::Linux));
+        fs::write(&unit, "[Service]\nType=notify\nRestart=on-failure\n").unwrap();
+        assert!(is_autostart_unit_stale(dir.path(), AutoStartPlatform::Linux));
+        assert!(!is_autostart_unit_stale(dir.path(), AutoStartPlatform::Darwin));
+
+        // Windows stale task version
+        assert_eq!(stale_windows_task_config(dir.path()), None);
+        save_metadata(
+            dir.path(),
+            &AutoStartMetadata {
+                enabled: true,
+                platform: AutoStartPlatform::Win32.as_str().into(),
+                service_path: r"C:\u\.ppm-rs\run-ppm.vbs".into(),
+                created_at: "2026-12-03T00:00:00.000Z".into(),
+                config: sample_cfg(),
+                task_version: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(stale_windows_task_config(dir.path()), Some(sample_cfg()));
+
+        save_metadata(
+            dir.path(),
+            &AutoStartMetadata {
+                enabled: true,
+                platform: AutoStartPlatform::Win32.as_str().into(),
+                service_path: r"C:\u\.ppm-rs\run-ppm.vbs".into(),
+                created_at: "2026-12-03T00:00:00.000Z".into(),
+                config: sample_cfg(),
+                task_version: Some(WINDOWS_TASK_VERSION),
+            },
+        )
+        .unwrap();
+        assert_eq!(stale_windows_task_config(dir.path()), None);
+    }
+}

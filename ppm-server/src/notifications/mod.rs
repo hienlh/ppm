@@ -13,7 +13,7 @@ pub(crate) mod settings;
 pub(crate) mod telegram;
 
 #[allow(unused_imports)]
-pub use dispatcher::{broadcast, DetailStyle, Options, Outcome, Payload};
+pub use dispatcher::{broadcast, broadcast_standalone, DetailStyle, Options, Outcome, Payload};
 pub use format::{escape_html, extension_deep_link, notification_path};
 pub use routes::routes;
 

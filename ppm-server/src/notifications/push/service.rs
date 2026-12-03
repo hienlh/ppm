@@ -3,8 +3,9 @@
 //! own VAPID key, and nobody needs a Firebase project. The Android app registers an FCM token in the same list.
 use super::super::http;
 use super::{crypto, fcm, store};
-use crate::{api, Server};
+use crate::{api, storage, Server};
 use serde_json::{json, Value};
+use std::path::Path;
 
 /// Who push services may contact about this sender. RFC 8292 asks for a mailto: or https: URL.
 const VAPID_SUBJECT: &str = "https://github.com/hienlh/ppm";
@@ -136,31 +137,77 @@ fn payload_for(m: &Message, url: &str) -> Value {
     v
 }
 
+#[derive(Clone, Copy)]
+enum StoreTarget<'a> {
+    Server(&'a Server),
+    Standalone(&'a Path),
+}
+
+async fn run_store<T, F>(target: StoreTarget<'_>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut rusqlite::Connection) -> Result<T, String> + Send + 'static,
+{
+    match target {
+        StoreTarget::Server(s) => api::db(s.clone(), move |db| {
+            f(db).map_err(|e| api::Failure(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))
+        })
+        .await
+        .map_err(|e| e.1),
+        StoreTarget::Standalone(home) => {
+            let home = home.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let mut db = storage::open(&home).map_err(|e| e.to_string())?;
+                f(&mut db)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+}
+
 /// Send to every subscribed device, or only `only`. Never fails: what went wrong is in each device's `lastError`.
 pub async fn send(s: &Server, message: &Message, only: Option<&str>) -> SendResult {
+    let tunnel_url = s.network.tunnel_service.get_tunnel_url(&s.home);
+    send_with_target(StoreTarget::Server(s), message, only, tunnel_url.as_deref()).await
+}
+
+/// Standalone variant for CLI paths (e.g. watchdog `GiveUp`) when no `Server` is running.
+pub async fn send_standalone(home: &Path, message: &Message, tunnel_url: Option<&str>) -> SendResult {
+    send_with_target(StoreTarget::Standalone(home), message, None, tunnel_url).await
+}
+
+async fn send_with_target(
+    target: StoreTarget<'_>,
+    message: &Message,
+    only: Option<&str>,
+    tunnel_url: Option<&str>,
+) -> SendResult {
     let only = only.filter(|i| !i.is_empty()).map(str::to_owned);
-    let loaded = api::db(s.clone(), move |db| {
-        let targets: Vec<store::Sub> = store::list(db).into_iter().filter(|d| only.as_deref().is_none_or(|i| d.id() == i)).collect();
+    let loaded = run_store(target, move |db| {
+        let targets: Vec<store::Sub> = store::list(db)
+            .into_iter()
+            .filter(|d| only.as_deref().is_none_or(|i| d.id() == i))
+            .collect();
         if targets.is_empty() {
             return Ok(None);
         }
-        let keys = store::vapid(db).map_err(|e| api::Failure(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let keys = store::vapid(db)?;
         Ok(Some((targets, keys, fcm::load(db))))
     })
     .await;
     let (targets, keys, fcm_config) = match loaded {
         Ok(Some(v)) => v,
         Ok(None) => return SendResult::default(),
-        Err(f) => {
-            eprintln!("[web-push] push not sent: {}", f.1);
+        Err(err) => {
+            eprintln!("[web-push] push not sent: {err}");
             return SendResult::default();
         }
     };
-    let tunnel_url = s.network.tunnel_service.get_tunnel_url(&s.home);
     let outcomes = futures_util::future::join_all(targets.iter().map(|sub| async {
         match sub {
-            store::Sub::Fcm(f) => deliver_fcm(s, f, message, fcm_config.as_ref(), tunnel_url.as_deref()).await,
-            store::Sub::Web(w) => deliver_web(s, w, message, &keys, tunnel_url.as_deref()).await,
+            store::Sub::Fcm(f) => deliver_fcm(target, f, message, fcm_config.as_ref(), tunnel_url).await,
+            store::Sub::Web(w) => deliver_web(target, w, message, &keys, tunnel_url).await,
         }
     }))
     .await;
@@ -181,17 +228,32 @@ enum Outcome {
     Removed,
 }
 
-async fn record(s: &Server, id: &str, outcome: store::Outcome) {
+async fn record(target: StoreTarget<'_>, id: &str, outcome: store::Outcome) {
     let id = id.to_owned();
-    if let Err(f) = api::db(s.clone(), move |db| Ok(store::record_outcome(db, &id, outcome)?)).await {
-        eprintln!("[web-push] could not record a delivery: {}", f.1);
+    if let Err(err) = run_store(target, move |db| {
+        store::record_outcome(db, &id, outcome).map_err(|e| e.to_string())
+    })
+    .await
+    {
+        eprintln!("[web-push] could not record a delivery: {err}");
     }
 }
 
-async fn forget(s: &Server, id: &str) {
+async fn forget(target: StoreTarget<'_>, id: &str) {
     let id = id.to_owned();
-    if let Err(f) = api::db(s.clone(), move |db| Ok(store::remove(db, store::Match { id: Some(&id), ..Default::default() })?)).await {
-        eprintln!("[web-push] could not remove a device: {}", f.1);
+    if let Err(err) = run_store(target, move |db| {
+        store::remove(
+            db,
+            store::Match {
+                id: Some(&id),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    {
+        eprintln!("[web-push] could not remove a device: {err}");
     }
 }
 
@@ -202,37 +264,37 @@ fn warn_changed(label: &str, id: &str, before: Option<&str>, now: &str, what: &s
     }
 }
 
-async fn deliver_fcm(s: &Server, sub: &store::Fcm, message: &Message, config: Option<&fcm::Config>, tunnel_url: Option<&str>) -> Outcome {
+async fn deliver_fcm(target: StoreTarget<'_>, sub: &store::Fcm, message: &Message, config: Option<&fcm::Config>, tunnel_url: Option<&str>) -> Outcome {
     let url = if sub.origin.is_empty() { message.path.clone() } else { target_url(&sub.origin, &message.path, tunnel_url) };
     match fcm::send(config, &sub.token, &payload_for(message, &url)).await {
         fcm::Sent::Removed(status) => {
-            forget(s, &sub.id).await;
+            forget(target, &sub.id).await;
             eprintln!("[web-push] Firebase device removed (HTTP {status}): \"{}\" id={}", sub.label, sub.id);
             Outcome::Removed
         }
         fcm::Sent::Failed(error) => {
-            record(s, &sub.id, store::Outcome::Error(error.clone())).await;
+            record(target, &sub.id, store::Outcome::Error(error.clone())).await;
             warn_changed(&sub.label, &sub.id, sub.last_error.as_deref(), &error, &error);
             Outcome::Failed
         }
         fcm::Sent::Sent => {
-            record(s, &sub.id, store::Outcome::Success).await;
+            record(target, &sub.id, store::Outcome::Success).await;
             Outcome::Sent
         }
     }
 }
 
-async fn deliver_web(s: &Server, sub: &store::Web, message: &Message, keys: &crypto::VapidKeys, tunnel_url: Option<&str>) -> Outcome {
+async fn deliver_web(target: StoreTarget<'_>, sub: &store::Web, message: &Message, keys: &crypto::VapidKeys, tunnel_url: Option<&str>) -> Outcome {
     if sub.vapid_key != keys.public_key {
         // The push service would refuse it (403). Opening PPM on that device subscribes it again.
         let error = "Subscribed with an old key — turn push on again on that device";
         warn_changed(&sub.label, &sub.id, sub.last_error.as_deref(), error, "subscribed with an old VAPID key — skipped until it subscribes again");
-        record(s, &sub.id, store::Outcome::Error(error.into())).await;
+        record(target, &sub.id, store::Outcome::Error(error.into())).await;
         return Outcome::Failed;
     }
     let failed = |error: String| async move {
         let error = clip(&error, 200);
-        record(s, &sub.id, store::Outcome::Error(error.clone())).await;
+        record(target, &sub.id, store::Outcome::Error(error.clone())).await;
         warn_changed(&sub.label, &sub.id, sub.last_error.as_deref(), &error, &error);
         Outcome::Failed
     };
@@ -258,19 +320,19 @@ async fn deliver_web(s: &Server, sub: &store::Web, message: &Message, keys: &cry
         Err(e) => failed(e).await,
         // 404/410: the browser unsubscribed or the subscription expired. It will never work again.
         Ok(r) if r.status == 404 || r.status == 410 => {
-            forget(s, &sub.id).await;
+            forget(target, &sub.id).await;
             eprintln!("[web-push] Subscription removed (HTTP {}): device \"{}\" id={}", r.status, sub.label, sub.id);
             Outcome::Removed
         }
         Ok(r) if !(200..300).contains(&r.status) => {
             let said = clip(String::from_utf8_lossy(&r.body).trim(), 200);
             let error = format!("{}{}", r.status, if said.is_empty() { String::new() } else { format!(" {said}") });
-            record(s, &sub.id, store::Outcome::Error(error.clone())).await;
+            record(target, &sub.id, store::Outcome::Error(error.clone())).await;
             warn_changed(&sub.label, &sub.id, sub.last_error.as_deref(), &error, &format!("push service answered {error}"));
             Outcome::Failed
         }
         Ok(_) => {
-            record(s, &sub.id, store::Outcome::Success).await;
+            record(target, &sub.id, store::Outcome::Success).await;
             Outcome::Sent
         }
     }

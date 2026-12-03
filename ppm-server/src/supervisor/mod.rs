@@ -4,12 +4,14 @@
 //!
 //! Clean hook traits (`MemoryGuardHook`, `ProcessRecycleHook`, `TunnelHook`) are left for the
 //! follow-up memory-guard, memory-watchdog, and recycle slices.
+pub mod autostart;
 pub mod edge;
 pub mod sd_notify;
 pub mod self_replace;
 pub mod start_reason;
 pub mod state;
 pub mod stopped_page;
+pub mod watchdog;
 
 use crate::{
     assistant::restart_news::StartReason,
@@ -454,7 +456,12 @@ impl Supervisor {
                         "WARN",
                         &format!("Port {preferred} held by stale PPM process (PID {holder}) — reclaiming"),
                     );
-                    kill_process_tree(holder);
+                    let protected: Vec<u32> = self
+                        .protected_pids()
+                        .into_iter()
+                        .filter(|&p| p != holder)
+                        .collect();
+                    kill_process_tree_protecting(holder, &protected);
                     tokio::time::sleep(Duration::from_millis(800)).await;
                 }
             }
@@ -487,7 +494,12 @@ impl Supervisor {
                     "WARN",
                     &format!("Port {preferred} held by orphaned PPM process (PID {holder}) — reclaiming"),
                 );
-                kill_process_tree(holder);
+                let protected: Vec<u32> = self
+                    .protected_pids()
+                    .into_iter()
+                    .filter(|&p| p != holder)
+                    .collect();
+                kill_process_tree_protecting(holder, &protected);
                 tokio::time::sleep(Duration::from_millis(800)).await;
                 if self.is_hard_shutdown() || self.is_port_bindable(preferred, host).await {
                     return preferred;
@@ -696,7 +708,7 @@ impl Supervisor {
     async fn request_server_shutdown(&self, pid: u32, why: &str, timeout_ms: u64) {
         self.note_ordered_stop(Some(pid), why);
         let protected = self.protected_pids();
-        request_pid_shutdown(pid, &protected, timeout_ms).await;
+        request_pid_shutdown(&self.home, pid, &protected, timeout_ms).await;
     }
 
     async fn soft_stop(self: Arc<Self>) {
@@ -968,7 +980,7 @@ impl Supervisor {
                 Some(pid),
                 "the supervisor shut down (ppm stop --kill, or its service stopping)",
             );
-            request_pid_shutdown(pid, &protected, 2_000).await;
+            request_pid_shutdown(&self.home, pid, &protected, 2_000).await;
         }
 
         let _ = self.shutdown_done_tx.send(true);
@@ -1185,6 +1197,22 @@ impl Supervisor {
             }
 
             drop_stale_restart_request(&self.home, now_ms());
+            #[cfg(windows)]
+            {
+                let reap_home = self.home.clone();
+                let protected = self.protected_pids();
+                let reaped = tokio::task::spawn_blocking(move || {
+                    crate::win_proc_tree::lineage::reap_tracked_descendants(&reap_home, &protected)
+                })
+                .await
+                .unwrap_or(0);
+                if reaped > 0 {
+                    self.log(
+                        "INFO",
+                        &format!("Reaped {reaped} orphaned server descendant(s) before spawn"),
+                    );
+                }
+            }
             let _ = fs::remove_file(server_port_file(&self.home));
 
             #[cfg(test)]
@@ -1622,8 +1650,9 @@ impl Supervisor {
                             );
                             sup.note_ordered_stop(Some(pid), "the health check found it not answering");
                             let protected = sup.protected_pids();
+                            let kill_home = sup.home.clone();
                             tokio::spawn(async move {
-                                kill_unresponsive_pid(pid, &protected).await;
+                                kill_unresponsive_pid(&kill_home, pid, &protected).await;
                             });
                         }
                     }
@@ -1708,6 +1737,13 @@ impl Supervisor {
                     break;
                 }
                 sup.process_recycle.on_tick(std::process::id(), srv_pid);
+                #[cfg(windows)]
+                if let Some(pid) = srv_pid {
+                    let snap_home = sup.home.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::win_proc_tree::lineage::snapshot_server_descendants(&snap_home, pid);
+                    });
+                }
                 if gap >= RESUME_GAP_MS {
                     sup.log(
                         "WARN",
@@ -1890,6 +1926,86 @@ pub async fn run_supervisor(
     let exe_path = std::env::current_exe()?;
     let cfg = SupervisorConfig::from_env();
 
+    // Linux systemd self-heal: if started under systemd with an outdated unit (missing Type=notify
+    // or using Restart=on-failure), regenerate it and restart through a separate systemd-run scope.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        if let Ok(user_home) = autostart::user_home_dir() {
+            if !autostart::is_isolated_home(&user_home)
+                && autostart::is_autostart_unit_stale(&user_home, autostart::AutoStartPlatform::Linux)
+            {
+                write_log_line(
+                    &home,
+                    "INFO",
+                    "Stale systemd unit detected — regenerating and restarting through systemd for proper process tracking",
+                );
+                let cfg_auto = autostart::AutoStartConfig {
+                    port: opts.port,
+                    host: opts.host.clone(),
+                    share: opts.share,
+                    profile: opts.profile.clone(),
+                    minimal: opts.minimal,
+                };
+                match autostart::enable_autostart(
+                    &user_home,
+                    &exe_path,
+                    autostart::AutoStartPlatform::Linux,
+                    &cfg_auto,
+                    true,
+                ) {
+                    Ok(_) => {
+                        let _ = std::process::Command::new("systemd-run")
+                            .args([
+                                "--user", "--scope", "--quiet", "--collect", "--",
+                                "systemctl", "--user", "restart", "ppm.service",
+                            ])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        write_log_line(&home, "WARN", &format!("Systemd self-heal failed (non-fatal): {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Windows task self-heal: re-register tasks created by an older definition so they carry
+    // the 2-minute watchdog trigger (`__ensure_supervisor__`) and Priority 5.
+    #[cfg(windows)]
+    if let Ok(user_home) = autostart::user_home_dir() {
+        if !autostart::is_isolated_home(&user_home) {
+            if let Some(stale_cfg) = autostart::stale_windows_task_config(&user_home) {
+                match autostart::enable_autostart(
+                    &user_home,
+                    &exe_path,
+                    autostart::AutoStartPlatform::Win32,
+                    &stale_cfg,
+                    true,
+                ) {
+                    Ok(_) => {
+                        write_log_line(
+                            &home,
+                            "INFO",
+                            "Autostart task re-registered with the watchdog trigger (PPM is started again within 2 minutes if it goes down)",
+                        );
+                    }
+                    Err(e) => {
+                        write_log_line(
+                            &home,
+                            "WARN",
+                            &format!("Autostart task re-registration failed (non-fatal): {e}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let mut server_args = vec!["__serve__".into(), "0".into(), "127.0.0.1".into()];
     if let Some(ref p) = opts.profile {
         server_args.push(p.clone());
@@ -1908,6 +2024,9 @@ pub async fn run_supervisor(
             opts.share
         ),
     );
+    // Raise before spawning any child so edge and server inherit normal CPU/memory/I/O priority.
+    #[cfg(windows)]
+    crate::win_proc_tree::priority::log_priority_raise("supervisor");
 
     let _ = fs::write(pid_file(&home), std::process::id().to_string());
     let prev_status = read_status(&home);
@@ -2379,6 +2498,53 @@ fn select_verified_delayed_kill_targets(
     out
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+struct DelayedKillCandidate<H> {
+    pid: u32,
+    identity: Option<String>,
+    handle: Option<H>,
+}
+
+/// Dispatch delayed force-kills ONLY through a verified stable signaling handle (`Some(handle)`).
+///
+/// Any candidate whose identity is missing, exited, unreadable, rotated, protected, excluded, or
+/// lacks a stable signaling handle (`handle: None`) is skipped — never falling back to a separate
+/// numeric `kill(pid)` call that could race with PID reassignment.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn dispatch_delayed_unix_kills<H>(
+    candidates: Vec<DelayedKillCandidate<H>>,
+    current: &HashMap<u32, Option<String>>,
+    self_pid: u32,
+    protected: &[u32],
+    exclude_root: Option<u32>,
+    mut signal_handle: impl FnMut(u32, H),
+) -> Vec<u32> {
+    let snapshot_pairs: Vec<(u32, Option<String>)> = candidates
+        .iter()
+        .map(|c| (c.pid, c.identity.clone()))
+        .collect();
+    let verified = select_verified_delayed_kill_targets(
+        &snapshot_pairs,
+        current,
+        self_pid,
+        protected,
+        exclude_root,
+    );
+    let mut by_pid: HashMap<u32, DelayedKillCandidate<H>> =
+        candidates.into_iter().map(|c| (c.pid, c)).collect();
+    let mut dispatched = Vec::new();
+    for pid in verified {
+        let Some(candidate) = by_pid.remove(&pid) else {
+            continue;
+        };
+        if let Some(handle) = candidate.handle {
+            signal_handle(pid, handle);
+            dispatched.push(pid);
+        }
+    }
+    dispatched
+}
+
 #[cfg(unix)]
 struct PinnedUnixTarget {
     pid: u32,
@@ -2493,67 +2659,217 @@ fn kill_pinned_unix_targets(
     protected: &[u32],
     exclude_root: Option<u32>,
 ) {
-    let snapshot_pairs: Vec<(u32, Option<String>)> = targets
-        .iter()
-        .map(|t| (t.pid, t.identity.clone()))
-        .collect();
     let mut current: HashMap<u32, Option<String>> = HashMap::with_capacity(targets.len());
     for t in &targets {
         current.insert(t.pid, read_unix_process_identity(t.pid));
     }
-    let verified = select_verified_delayed_kill_targets(
-        &snapshot_pairs,
-        &current,
-        self_pid,
-        protected,
-        exclude_root,
-    );
-    let mut by_pid: HashMap<u32, PinnedUnixTarget> =
-        targets.into_iter().map(|t| (t.pid, t)).collect();
-    for pid in verified {
-        let Some(target) = by_pid.remove(&pid) else {
-            continue;
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(fd) = target.pidfd {
-            let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::KILL);
-            continue;
-        }
-        // Fallback when pidfd is unavailable: re-verify pinned identity immediately before killing.
-        if let Some(expected) = target.identity.as_deref() {
-            if read_unix_process_identity(pid).as_deref() == Some(expected) {
-                if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
-                    let _ = platform::kill_pid(pid_t);
-                }
-            }
-        }
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: Vec<DelayedKillCandidate<std::os::fd::OwnedFd>> = targets
+            .into_iter()
+            .map(|t| DelayedKillCandidate {
+                pid: t.pid,
+                identity: t.identity,
+                handle: t.pidfd,
+            })
+            .collect();
+        dispatch_delayed_unix_kills(
+            candidates,
+            &current,
+            self_pid,
+            protected,
+            exclude_root,
+            |_pid, fd| {
+                let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::KILL);
+            },
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Without a kernel-bound handle (e.g. Linux pidfd), skip delayed numeric kills rather
+        // than risking a check-then-kill PID-reuse race. Direct children are still stopped and
+        // reaped through their owned `Child` handle.
+        let candidates: Vec<DelayedKillCandidate<()>> = targets
+            .into_iter()
+            .map(|t| DelayedKillCandidate {
+                pid: t.pid,
+                identity: t.identity,
+                handle: None,
+            })
+            .collect();
+        dispatch_delayed_unix_kills(
+            candidates,
+            &current,
+            self_pid,
+            protected,
+            exclude_root,
+            |_pid, ()| {},
+        );
     }
 }
 
-pub fn kill_process_tree(root_pid: u32) {
+/// Dispatch immediate tree-kills (no wait window, e.g. reclaiming an occupied port or reaping
+/// leftover PIDs at startup). Uses the stable signaling handle (`pidfd`) when available and falls
+/// back to an identity-verified immediate signal on Unix platforms without `pidfd` (such as macOS),
+/// matching TS `windows-process-tree.ts:190-191` while still rejecting exited, reused, protected,
+/// or unidentified PIDs.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn dispatch_immediate_unix_kills<H>(
+    candidates: Vec<DelayedKillCandidate<H>>,
+    current: &HashMap<u32, Option<String>>,
+    self_pid: u32,
+    protected: &[u32],
+    mut signal_handle: impl FnMut(u32, H),
+    mut signal_pid: impl FnMut(u32),
+) -> Vec<u32> {
+    let snapshot_pairs: Vec<(u32, Option<String>)> = candidates
+        .iter()
+        .map(|c| (c.pid, c.identity.clone()))
+        .collect();
+    let verified = select_verified_delayed_kill_targets(
+        &snapshot_pairs,
+        current,
+        self_pid,
+        protected,
+        None,
+    );
+    let mut by_pid: HashMap<u32, DelayedKillCandidate<H>> =
+        candidates.into_iter().map(|c| (c.pid, c)).collect();
+    let mut dispatched = Vec::new();
+    for pid in verified {
+        let Some(candidate) = by_pid.remove(&pid) else {
+            continue;
+        };
+        if let Some(handle) = candidate.handle {
+            signal_handle(pid, handle);
+        } else {
+            signal_pid(pid);
+        }
+        dispatched.push(pid);
+    }
+    dispatched
+}
+
+#[cfg(unix)]
+fn kill_immediate_unix_targets(
+    targets: Vec<PinnedUnixTarget>,
+    self_pid: u32,
+    protected: &[u32],
+) {
+    let mut current: HashMap<u32, Option<String>> = HashMap::with_capacity(targets.len());
+    for t in &targets {
+        current.insert(t.pid, read_unix_process_identity(t.pid));
+    }
+    let fallback_kill = |pid: u32| {
+        if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
+            let _ = platform::kill_pid(pid_t);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: Vec<DelayedKillCandidate<std::os::fd::OwnedFd>> = targets
+            .into_iter()
+            .map(|t| DelayedKillCandidate {
+                pid: t.pid,
+                identity: t.identity,
+                handle: t.pidfd,
+            })
+            .collect();
+        dispatch_immediate_unix_kills(
+            candidates,
+            &current,
+            self_pid,
+            protected,
+            |_pid, fd| {
+                let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::KILL);
+            },
+            fallback_kill,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let candidates: Vec<DelayedKillCandidate<()>> = targets
+            .into_iter()
+            .map(|t| DelayedKillCandidate {
+                pid: t.pid,
+                identity: t.identity,
+                handle: None,
+            })
+            .collect();
+        dispatch_immediate_unix_kills(
+            candidates,
+            &current,
+            self_pid,
+            protected,
+            |_pid, ()| {},
+            fallback_kill,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn kill_windows_tree_lineage_safe(root_pid: u32, protected: &[u32]) {
+    let self_pid = std::process::id();
+    if root_pid <= 1 || root_pid == self_pid {
+        return;
+    }
+    if let Some(entries) = crate::win_proc_tree::reaper::read_windows_process_list() {
+        let procs: HashMap<u32, crate::win_proc_tree::lineage::ProcInfo> = entries
+            .into_iter()
+            .map(|e| {
+                (
+                    e.pid,
+                    crate::win_proc_tree::lineage::ProcInfo {
+                        ppid: e.ppid,
+                        ticks: if e.create_time_100ns > 0 {
+                            e.create_time_100ns.to_string()
+                        } else {
+                            String::new()
+                        },
+                    },
+                )
+            })
+            .collect();
+        let own = crate::win_proc_tree::lineage::self_and_ancestors(self_pid, &procs);
+        if own.contains(&root_pid) {
+            return;
+        }
+    }
+    let Ok(pinned) = crate::terminal::proc_id::win::PinnedProcess::open(root_pid, false) else {
+        return;
+    };
+    let root_ticks = pinned.creation_time_100ns();
+    let descendants = crate::win_proc_tree::lineage::collect_live_verified_descendants(
+        root_pid,
+        root_ticks,
+        protected,
+    );
+    crate::win_proc_tree::lineage::kill_verified_targets(&descendants);
+    let _ = pinned.terminate();
+}
+
+pub fn kill_process_tree_protecting(root_pid: u32, protected: &[u32]) {
     let self_pid = std::process::id();
     #[cfg(unix)]
     {
         let targets = snapshot_unix_process_tree(root_pid);
-        kill_pinned_unix_targets(targets, self_pid, &[], None);
+        kill_immediate_unix_targets(targets, self_pid, protected);
     }
     #[cfg(windows)]
     {
-        if root_pid > 1 && root_pid != self_pid {
-            if let Some(pid_t) = parse_positive_pid(&json!(root_pid)) {
-                let _ = platform::kill_pid(pid_t);
-            }
-        }
+        let _ = self_pid;
+        kill_windows_tree_lineage_safe(root_pid, protected);
     }
 }
 
-async fn request_pid_shutdown(pid: u32, protected: &[u32], timeout_ms: u64) {
+async fn request_pid_shutdown(home: &Path, pid: u32, protected: &[u32], timeout_ms: u64) {
     let self_pid = std::process::id();
     if pid <= 1 || pid == self_pid {
         return;
     }
     #[cfg(unix)]
     {
+        let _ = home;
         let targets = snapshot_unix_process_tree(pid);
         if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
             let _ = platform::terminate_pid(pid_t);
@@ -2570,11 +2886,14 @@ async fn request_pid_shutdown(pid: u32, protected: &[u32], timeout_ms: u64) {
     }
     #[cfg(windows)]
     {
-        let _ = (protected, timeout_ms);
-        // Family 3 upgrades this to creation-time lineage tree kill + tracked orphan reap.
-        if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
-            let _ = platform::kill_pid(pid_t);
-        }
+        let _ = timeout_ms;
+        let protected = protected.to_vec();
+        let home = home.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            kill_windows_tree_lineage_safe(pid, &protected);
+            let _ = crate::win_proc_tree::lineage::reap_tracked_descendants(&home, &protected);
+        })
+        .await;
     }
 }
 
@@ -2609,9 +2928,33 @@ async fn stop_and_reap_child(
         }
         #[cfg(windows)]
         {
-            let _ = (protected, timeout_ms);
+            let _ = timeout_ms;
+            let protected_vec = protected.to_vec();
+            let descendants = tokio::task::spawn_blocking(move || {
+                let Ok(pinned) = crate::terminal::proc_id::win::PinnedProcess::open(pid, false)
+                else {
+                    return Vec::new();
+                };
+                crate::win_proc_tree::lineage::collect_live_verified_descendants(
+                    pid,
+                    pinned.creation_time_100ns(),
+                    &protected_vec,
+                )
+            })
+            .await
+            .unwrap_or_default();
             let _ = child.start_kill();
             let _ = child.wait().await;
+            let home_buf = home.to_path_buf();
+            let protected_vec = protected.to_vec();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::win_proc_tree::lineage::kill_verified_targets(&descendants);
+                let _ = crate::win_proc_tree::lineage::reap_tracked_descendants(
+                    &home_buf,
+                    &protected_vec,
+                );
+            })
+            .await;
             return;
         }
     }
@@ -2619,13 +2962,14 @@ async fn stop_and_reap_child(
     let _ = child.wait().await;
 }
 
-async fn kill_unresponsive_pid(pid: u32, protected: &[u32]) {
+async fn kill_unresponsive_pid(home: &Path, pid: u32, protected: &[u32]) {
     let self_pid = std::process::id();
     if pid <= 1 || pid == self_pid {
         return;
     }
     #[cfg(unix)]
     {
+        let _ = home;
         let targets = snapshot_unix_process_tree(pid);
         if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
             let _ = platform::terminate_pid(pid_t);
@@ -2635,10 +2979,13 @@ async fn kill_unresponsive_pid(pid: u32, protected: &[u32]) {
     }
     #[cfg(windows)]
     {
-        let _ = protected;
-        if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
-            let _ = platform::kill_pid(pid_t);
-        }
+        let protected = protected.to_vec();
+        let home = home.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            kill_windows_tree_lineage_safe(pid, &protected);
+            let _ = crate::win_proc_tree::lineage::reap_tracked_descendants(&home, &protected);
+        })
+        .await;
     }
 }
 
@@ -2976,5 +3323,91 @@ mod tests {
             None,
         );
         assert_eq!(targets_with_root, vec![104, 103, 100]);
+    }
+
+    #[test]
+    fn delayed_kill_skips_descendant_without_stable_handle_and_never_dispatches_numeric_kill() {
+        let candidates = vec![
+            // Root already reaped via owned Child handle
+            DelayedKillCandidate { pid: 100, identity: Some("1000".into()), handle: Some("fd-100") },
+            // Surviving descendant WITH a stable handle -> dispatched via handle
+            DelayedKillCandidate { pid: 103, identity: Some("1030".into()), handle: Some("fd-103") },
+            // Surviving descendant WITHOUT a stable handle -> MUST be skipped (no numeric kill)
+            DelayedKillCandidate { pid: 104, identity: Some("1040".into()), handle: None },
+            // Exited descendant whose PID was reused -> MUST be skipped even if handle present
+            DelayedKillCandidate { pid: 101, identity: Some("1010".into()), handle: Some("fd-101") },
+        ];
+        let mut current: HashMap<u32, Option<String>> = HashMap::new();
+        current.insert(100, Some("1000".into()));
+        current.insert(103, Some("1030".into()));
+        current.insert(104, Some("1040".into()));
+        current.insert(101, Some("9999".into())); // reused!
+
+        let mut signaled: Vec<(u32, &str)> = Vec::new();
+        let dispatched = dispatch_delayed_unix_kills(
+            candidates,
+            &current,
+            50,
+            &[],
+            Some(100),
+            |pid, handle| signaled.push((pid, handle)),
+        );
+        assert_eq!(dispatched, vec![103]);
+        assert_eq!(signaled, vec![(103, "fd-103")]);
+
+        // When NO descendant has a stable handle, zero kills are dispatched.
+        let no_handles: Vec<DelayedKillCandidate<()>> = vec![
+            DelayedKillCandidate { pid: 103, identity: Some("1030".into()), handle: None },
+            DelayedKillCandidate { pid: 104, identity: Some("1040".into()), handle: None },
+        ];
+        let mut called = 0usize;
+        let dispatched_none = dispatch_delayed_unix_kills(
+            no_handles,
+            &current,
+            50,
+            &[],
+            Some(100),
+            |_pid, ()| called += 1,
+        );
+        assert!(dispatched_none.is_empty());
+        assert_eq!(called, 0);
+    }
+
+    #[test]
+    fn immediate_kill_signals_verified_targets_without_handle_while_delayed_skips_them() {
+        // Simulates macOS (no pidfd handle) and mixed Linux targets on immediate port-reclaim kill.
+        let candidates = vec![
+            DelayedKillCandidate { pid: 100, identity: Some("1000".into()), handle: None },
+            DelayedKillCandidate { pid: 103, identity: Some("1030".into()), handle: Some("fd-103") },
+            DelayedKillCandidate { pid: 104, identity: Some("1040".into()), handle: None },
+            // Reused PID -> MUST still be skipped!
+            DelayedKillCandidate { pid: 101, identity: Some("1010".into()), handle: None },
+            // Protected PID -> MUST still be skipped!
+            DelayedKillCandidate { pid: 107, identity: Some("1070".into()), handle: None },
+            // Unidentified PID -> MUST still be skipped!
+            DelayedKillCandidate { pid: 105, identity: None, handle: None },
+        ];
+        let mut current: HashMap<u32, Option<String>> = HashMap::new();
+        current.insert(100, Some("1000".into()));
+        current.insert(103, Some("1030".into()));
+        current.insert(104, Some("1040".into()));
+        current.insert(101, Some("9999".into())); // reused
+        current.insert(107, Some("1070".into())); // protected
+        current.insert(105, Some("1050".into())); // snapshot had None
+
+        let mut via_handle = Vec::new();
+        let mut via_pid = Vec::new();
+        let dispatched = dispatch_immediate_unix_kills(
+            candidates,
+            &current,
+            50,
+            &[107],
+            |pid, h| via_handle.push((pid, h)),
+            |pid| via_pid.push(pid),
+        );
+        // Bottom-up: 104 (pid), 103 (handle), 100 (root via pid); 101/105/107 skipped.
+        assert_eq!(dispatched, vec![104, 103, 100]);
+        assert_eq!(via_handle, vec![(103, "fd-103")]);
+        assert_eq!(via_pid, vec![104, 100]);
     }
 }

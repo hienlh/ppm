@@ -74,6 +74,8 @@ async fn proxy_connection(mut client: TcpStream, home: PathBuf) {
 
 /// Entry point for `<bin> __edge__ <publicPort> <host>`.
 pub async fn run_edge(home: PathBuf, public_port: u16, host: String) -> storage::Result<()> {
+    #[cfg(windows)]
+    crate::win_proc_tree::priority::log_priority_raise("edge");
     if public_port == 0 {
         return Err("Invalid public port: 0".into());
     }
