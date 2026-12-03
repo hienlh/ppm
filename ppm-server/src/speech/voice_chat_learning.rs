@@ -256,13 +256,40 @@ impl ChatLearningTracker {
                 let Some(delta) = event["content"].as_str() else {
                     return None;
                 };
-                f.text.push_str(delta);
-                let trimmed_start = f.text.trim_start_matches(is_js_space);
-                if trimmed_start.contains('\n') {
-                    f.open = false;
-                } else if f.text.encode_utf16().count() >= MAX_CAPTURE_UNITS {
+                // Only the opening line (before the first `\n` after leading whitespace) is ever
+                // consumed; never retain trailing body text from the chunk or an overflowed buffer.
+                if let Some(start) = f.text.char_indices().find(|(_, c)| !is_js_space(*c)).map(|(i, _)| i) {
+                    if let Some(nl) = delta.find('\n') {
+                        if start > 0 {
+                            f.text.drain(..start);
+                        }
+                        f.text.push_str(&delta[..nl]);
+                        f.open = false;
+                    } else if f.text.encode_utf16().count() + delta.encode_utf16().count() >= MAX_CAPTURE_UNITS {
+                        f.open = false;
+                        f.overflowed = true;
+                        f.text.clear();
+                    } else {
+                        f.text.push_str(delta);
+                    }
+                } else if let Some(start) = delta.char_indices().find(|(_, c)| !is_js_space(*c)).map(|(i, _)| i) {
+                    if let Some(rel_nl) = delta[start..].find('\n') {
+                        f.text.clear();
+                        f.text.push_str(&delta[start..start + rel_nl]);
+                        f.open = false;
+                    } else if f.text.encode_utf16().count() + delta.encode_utf16().count() >= MAX_CAPTURE_UNITS {
+                        f.open = false;
+                        f.overflowed = true;
+                        f.text.clear();
+                    } else {
+                        f.text.push_str(delta);
+                    }
+                } else if f.text.encode_utf16().count() + delta.encode_utf16().count() >= MAX_CAPTURE_UNITS {
                     f.open = false;
                     f.overflowed = true;
+                    f.text.clear();
+                } else {
+                    f.text.push_str(delta);
                 }
                 None
             }
@@ -470,6 +497,7 @@ mod tests {
         t.on_lifecycle(&Lifecycle::Stream { session_id: "c1".into(), event: json!({"type": "text", "content": "Hiểu là: florb → "}) }, now + 30);
         t.on_lifecycle(&Lifecycle::Migrated { old_session_id: "c1".into(), new_session_id: "c1-new".into() }, now + 35);
         t.on_lifecycle(&Lifecycle::Stream { session_id: "c1-new".into(), event: json!({"type": "text", "content": "FlorbSync\nChecking."}) }, now + 40);
+        assert_eq!(t.followed.get("c1-new").expect("c1-new followed").text, "Hiểu là: florb → FlorbSync");
         // turn_still_running=true must wait for final end.
         assert!(t
             .on_lifecycle(
@@ -548,6 +576,7 @@ mod tests {
             now + 80,
         );
         t.on_lifecycle(&Lifecycle::Stream { session_id: "c3".into(), event: json!({"type": "text", "content": format!("Hiểu là: florb → FlorbSync{}", " ".repeat(600))}) }, now + 85);
+        assert!(t.followed.get("c3").is_some_and(|f| f.overflowed && f.text.is_empty()));
         assert!(t
             .on_lifecycle(
                 &Lifecycle::TurnEnded {
@@ -561,6 +590,81 @@ mod tests {
                     stop: None,
                 },
                 now + 90,
+            )
+            .is_none());
+
+        // Large streamed chunk with newline retains ONLY the opening line in Followed.text (not the trailing body).
+        let msg_big = sample_voice_msg("check florb now", true);
+        t.on_lifecycle(
+            &Lifecycle::UserMessage {
+                session_id: "c4".into(),
+                project_name: "voicedemo".into(),
+                text: msg_big.clone(),
+                origin: "ws".into(),
+                trace_origin: None,
+                image_count: 0,
+            },
+            now + 100,
+        );
+        t.on_lifecycle(&Lifecycle::Stream { session_id: "c4".into(), event: json!({"type": "text", "content": "\n  "}) }, now + 101);
+        t.on_lifecycle(
+            &Lifecycle::Stream {
+                session_id: "c4".into(),
+                event: json!({"type": "text", "content": format!("  Hiểu là: florb → FlorbSync\n\n{}", "body ".repeat(2000))}),
+            },
+            now + 102,
+        );
+        let kept = &t.followed.get("c4").expect("c4 followed").text;
+        assert_eq!(kept, "Hiểu là: florb → FlorbSync");
+        let pending_big = t
+            .on_lifecycle(
+                &Lifecycle::TurnEnded {
+                    session_id: "c4".into(),
+                    outcome: Outcome::Done,
+                    final_text: None,
+                    error: None,
+                    cancelled_by: None,
+                    turn_still_running: false,
+                    origin: Some("ws".into()),
+                    stop: None,
+                },
+                now + 105,
+            )
+            .expect("must still emit pending learning for opening line");
+        assert_eq!(pending_big.pairs, vec![UnderstoodPair { heard: "florb".into(), meant: "FlorbSync".into() }]);
+
+        // Opening line containing JS line separator U+2028 is treated as an ordinary answer (not learned).
+        t.on_lifecycle(
+            &Lifecycle::UserMessage {
+                session_id: "c5".into(),
+                project_name: "voicedemo".into(),
+                text: msg_big,
+                origin: "ws".into(),
+                trace_origin: None,
+                image_count: 0,
+            },
+            now + 110,
+        );
+        t.on_lifecycle(
+            &Lifecycle::Stream {
+                session_id: "c5".into(),
+                event: json!({"type": "text", "content": "Understood as: florb → FlorbSync\u{2028}next\nOrdinary body."}),
+            },
+            now + 112,
+        );
+        assert!(t
+            .on_lifecycle(
+                &Lifecycle::TurnEnded {
+                    session_id: "c5".into(),
+                    outcome: Outcome::Done,
+                    final_text: None,
+                    error: None,
+                    cancelled_by: None,
+                    turn_still_running: false,
+                    origin: Some("ws".into()),
+                    stop: None,
+                },
+                now + 115,
             )
             .is_none());
     }

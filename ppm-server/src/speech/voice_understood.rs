@@ -21,8 +21,9 @@ pub struct UnderstoodPair {
     pub meant: String,
 }
 
+// Match JS non-dotAll `.`: excludes all four ECMAScript LineTerminators (\n, \r, U+2028, U+2029).
 static LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?iu)^[\s>*_]*(?:Hiểu\s+là|Understood\s+as)\s*[*_]*\s*:\s*[*_]*\s*(.+)$").unwrap()
+    Regex::new(r"(?iu)^[\s>*_]*(?:Hiểu\s+là|Understood\s+as)\s*[*_]*\s*:\s*[*_]*\s*([^\n\r\u{2028}\u{2029}]+)$").unwrap()
 });
 static ARROW_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*(?:→|->|=>)\s*").unwrap());
 static LEAD_QUOTES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^[\s"'`“”‘’*_]+"#).unwrap());
@@ -169,5 +170,34 @@ mod tests {
         assert_eq!(pairs, vec![UnderstoodPair { heard: "BXQ".into(), meant: "VortexApi".into() }]);
         assert_eq!(rest, "Checking logs now.");
         assert_eq!(format_understood_pairs(&pairs), "BXQ → VortexApi");
+    }
+
+    #[test]
+    fn rejects_js_line_terminators_inside_tail_and_preserves_ordinary_answer() {
+        for rejected in [
+            "Understood as: florb → FlorbSync\u{2028}next",
+            "Understood as: florb → FlorbSync\u{2029}next",
+            "Understood as: florb → FlorbSync\rnext",
+            "Understood as: florb → FlorbSync\r",
+            "Understood as: florb\u{2028}→ FlorbSync",
+            "Hiểu là: florb → FlorbSync\nMore body",
+        ] {
+            assert_eq!(parse_understood_pairs(rejected), None, "must reject: {rejected:?}");
+        }
+        // split_understood_line returns None so the ordinary answer is preserved untouched.
+        for ordinary in [
+            "Understood as: florb → FlorbSync\u{2028}next",
+            "Understood as: florb → FlorbSync\u{2028}next\nMore body",
+            "Understood as: florb → FlorbSync\u{2029}next\nMore body",
+            "Understood as: florb → FlorbSync\r\nMore body",
+        ] {
+            assert_eq!(split_understood_line(ordinary, true), None, "must preserve ordinary answer: {ordinary:?}");
+            assert_eq!(split_understood_line(ordinary, false), None, "must preserve streaming ordinary answer: {ordinary:?}");
+        }
+        // JS \s* before the captured tail still accepts leading U+2028, matching TS voice-understood.ts.
+        assert_eq!(
+            parse_understood_pairs("Understood as: \u{2028}florb → FlorbSync"),
+            Some(vec![UnderstoodPair { heard: "florb".into(), meant: "FlorbSync".into() }])
+        );
     }
 }
