@@ -20,4 +20,5 @@ pub mod effort;
 pub mod history;
 pub mod socket;
 pub mod sessions;
+pub mod branches;
 pub mod bookmarks;

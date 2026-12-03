@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -212,7 +212,7 @@ pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS cursor_sessions(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,cli_id TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS chat_receipts(project TEXT NOT NULL,session TEXT NOT NULL,client_id TEXT NOT NULL,content TEXT NOT NULL,PRIMARY KEY(project,session,client_id));
         CREATE TABLE IF NOT EXISTS chat_recovery_turns(session TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,turn TEXT NOT NULL,user TEXT NOT NULL,answer TEXT NOT NULL,tools TEXT NOT NULL,UNIQUE(session,turn));
-        CREATE TABLE IF NOT EXISTS chat_branches(child TEXT PRIMARY KEY,parent TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS chat_branches(child TEXT PRIMARY KEY,parent TEXT NOT NULL,fork_msg_id TEXT,fork_ordinal INTEGER,root_id TEXT,kind TEXT,created_at TEXT NOT NULL DEFAULT (datetime('now')));
         CREATE TABLE IF NOT EXISTS session_designs(session_id TEXT PRIMARY KEY,design_slug TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_sessions(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE,title TEXT NOT NULL,created TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_session_backing_paths(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,path TEXT NOT NULL);
@@ -254,6 +254,14 @@ pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
         for sql in objects { db.execute_batch(&sql)?; }
         db.execute_batch("COMMIT; PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON")?;
     }
+    // `chat_branches` began as (child, parent); the edit-version tree needs the rest. A row from before them keeps NULLs:
+    // no `kind` reads as an explicit fork (never collapsed) and no `fork_ordinal` is skipped by the version map, as in the reference.
+    for (column, definition) in [("fork_msg_id", "TEXT"), ("fork_ordinal", "INTEGER"), ("root_id", "TEXT"), ("kind", "TEXT"), ("created_at", "TEXT")] {
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_branches') WHERE name=?1)", [column], |r| r.get::<_, bool>(0))? {
+            db.execute(&format!("ALTER TABLE chat_branches ADD COLUMN {column} {definition}"), [])?;
+        }
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_chat_branches_root ON chat_branches(root_id); CREATE INDEX IF NOT EXISTS idx_chat_branches_parent_ord ON chat_branches(parent, fork_ordinal);")?;
     db.execute_batch(include_str!("org/schema.sql"))?;
     db.execute_batch(include_str!("assistant/schema.sql"))?;
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name='outbound_error')", [], |r| r.get::<_, bool>(0))? {
@@ -517,5 +525,34 @@ mod tests {
             .query_row("SELECT outbound_error FROM assistant_cards WHERE id='c-old'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(kept.as_deref(), Some("400 Bad Request"));
+    }
+
+    #[test]
+    fn open_known_gives_an_old_chat_branches_table_the_edit_tree_columns_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ppm-rs.db");
+        {
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE chat_branches(child TEXT PRIMARY KEY,parent TEXT NOT NULL);
+                 INSERT INTO chat_branches VALUES('child-1','parent-1');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let upgraded = open(dir.path()).expect("upgrade a database with the two-column chat_branches");
+        let row: (String, String, Option<i64>, Option<String>, Option<String>, Option<String>) = upgraded
+            .query_row("SELECT child,parent,fork_ordinal,root_id,kind,fork_msg_id FROM chat_branches", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("child-1".into(), "parent-1".into(), None, None, None, None));
+        // and a row recorded afterwards is complete, creation time included, which an ALTERed column cannot default
+        crate::chat::branches::record_branch(&upgraded, "child-2", "parent-1", "m", 2, "edit").unwrap();
+        let created: Option<String> = upgraded.query_row("SELECT created_at FROM chat_branches WHERE child='child-2'", [], |r| r.get(0)).unwrap();
+        assert!(created.is_some_and(|c| !c.is_empty()));
+        drop(upgraded);
+        // a second open (columns already there) is a no-op
+        open(dir.path()).expect("reopen");
     }
 }

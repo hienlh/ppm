@@ -41,7 +41,7 @@ pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
     if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}
     Ok(project_transcript_dir(path)?.join(format!("{id}.jsonl")))
 }
-fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
+pub(crate) fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
     if uuid::Uuid::parse_str(id).is_err() {
         return Ok(Vec::new());
     }
@@ -205,7 +205,7 @@ async fn read(
             end=index("before").unwrap_or(total).min(total);start=end.saturating_sub(limit);
             if start>0{start=(start.saturating_sub(limit)..=start).rev().find(|n|all[*n]["role"]=="user").unwrap_or(start);}
         }
-        Ok(api::ok(json!({"messages":all[start..end],"start":start,"total":total,"predecessorId":start.checked_sub(1).map(|n|&all[n]["id"]),"userOrdinalOffset":all[..start].iter().filter(|m|m["role"]=="user").count(),"versionMap":{}})))
+        Ok(api::ok(json!({"messages":all[start..end],"start":start,"total":total,"predecessorId":start.checked_sub(1).map(|n|&all[n]["id"]),"userOrdinalOffset":all[..start].iter().filter(|m|m["role"]=="user").count(),"versionMap":super::branches::resolve_version_map(db,&id)?})))
     }).await
 }
 

@@ -193,6 +193,17 @@ struct ListedRow {
     rowid: i64,
     title: String,
     json: Value,
+    /// When the chat was last active, in ms: its transcript's mtime (the reference's `updatedAt`), else its creation time.
+    activity: Option<i64>,
+}
+
+/// The reference's `updatedAt ?? createdAt` as a time: the transcript's modification time when there is one.
+fn activity_ms(created_at: &str, transcript: Option<&std::path::Path>) -> Option<i64> {
+    transcript
+        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .or_else(|| created_at.parse::<jiff::Timestamp>().ok().map(|t| t.as_millisecond()))
 }
 
 pub(crate) fn list_sessions_inner(
@@ -315,6 +326,7 @@ pub(crate) fn list_sessions_inner(
             .as_deref()
             .filter(|t| !t.trim_matches(is_ecmascript_whitespace).is_empty())
             .map(str::to_owned);
+        let mut transcript_file: Option<std::path::PathBuf> = None;
         let raw_title = match row.provider.as_str() {
             "claude" => {
                 if uuid::Uuid::parse_str(&row.live_id).is_err() {
@@ -346,6 +358,7 @@ pub(crate) fn list_sessions_inner(
                 let Some(jsonl) = found_jsonl else {
                     continue;
                 };
+                transcript_file = Some(jsonl.clone());
                 st_title
                     .or_else(|| super::history::read_claude_transcript_title(&jsonl))
                     .or_else(|| {
@@ -370,6 +383,7 @@ pub(crate) fn list_sessions_inner(
                 let Some(rollout_path) = rollout_path else {
                     continue;
                 };
+                transcript_file = Some(rollout_path.clone());
                 st_title
                     .or_else(|| super::rollout::read_rollout_title(rollout_path))
                     .unwrap_or_else(|| "Codex session".into())
@@ -412,12 +426,14 @@ pub(crate) fn list_sessions_inner(
             "tag": row.tag,
             "archive": row.archive,
         });
+        let activity = activity_ms(&row.created_at, transcript_file.as_deref());
         items.push(ListedRow {
             pinned: row.pinned,
             created_at: row.created_at,
             rowid: row.rowid,
             title,
             json: json_row,
+            activity,
         });
     }
 
@@ -444,12 +460,14 @@ pub(crate) fn list_sessions_inner(
                     "tag": tag,
                     "archive": archive,
                 });
+                let activity = activity_ms(&created_at, None);
                 items.push(ListedRow {
                     pinned,
                     created_at,
                     rowid: 0,
                     title,
                     json: json_row,
+                    activity,
                 });
             }
         }
@@ -477,12 +495,14 @@ pub(crate) fn list_sessions_inner(
                 "tag": tag,
                 "archive": archive,
             });
+            let activity = activity_ms(&created_at, None);
             items.push(ListedRow {
                 pinned,
                 created_at,
                 rowid: 0,
                 title,
                 json: json_row,
+                activity,
             });
         }
     }
@@ -511,15 +531,28 @@ pub(crate) fn list_sessions_inner(
                 "tag": tag,
                 "archive": archive,
             });
+            let activity = activity_ms(&created_at, None);
             items.push(ListedRow {
                 pinned,
                 created_at,
                 rowid: 0,
                 title,
                 json: json_row,
+                activity,
             });
         }
     }
+
+    // Edit-message branch trees show one row each, their most recently active node. A pinned chat is never collapsed.
+    let edits = super::branches::edit_parents(db)?;
+    let items = super::branches::collapse_trees_to_heads(
+        &edits,
+        items,
+        |r| r.json["id"].as_str().unwrap_or(""),
+        |r| r.pinned,
+        |r| r.activity,
+    );
+    let mut items = items;
 
     if !search_q.is_empty() {
         let q_lower = search_q.to_lowercase();
@@ -809,6 +842,51 @@ mod tests {
         )
         .unwrap();
         assert!(q_hidden["sessions"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn edit_branch_trees_show_their_most_recently_active_version_and_a_fork_stays_its_own_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("ppm-home");
+        let proj = tmp.path().join("demo");
+        let claude_base = tmp.path().join("claude-cfg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        let db = crate::storage::open(&home).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy().as_ref()]).unwrap();
+        let cdir = crate::chat::history::project_transcript_dir_in(&claude_base, &proj.to_string_lossy());
+        fs::create_dir_all(&cdir).unwrap();
+        let (original, edit, edit_of_edit, fork, other) = (
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            "aaaaaaaa-0000-4000-8000-000000000002",
+            "aaaaaaaa-0000-4000-8000-000000000003",
+            "aaaaaaaa-0000-4000-8000-000000000004",
+            "aaaaaaaa-0000-4000-8000-000000000005",
+        );
+        // created order: original, edit, edit_of_edit, fork, other; modified order makes `edit` the newest of its group
+        let modified = [(original, 10u64), (edit, 40), (edit_of_edit, 30), (fork, 20), (other, 5)];
+        for (n, (id, at)) in modified.iter().enumerate() {
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo',?2,?3)", rusqlite::params![id, format!("Chat {n}"), format!("2026-12-03T00:00:0{n}.000Z")]).unwrap();
+            let file = cdir.join(format!("{id}.jsonl"));
+            fs::write(&file, format!("{}\n", json!({"type":"user","message":{"content":format!("Chat {n}")}}))).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + at)).unwrap();
+        }
+        super::super::branches::record_branch(&db, edit, original, "m", 2, "edit").unwrap();
+        super::super::branches::record_branch(&db, edit_of_edit, original, "m", 2, "edit").unwrap();
+        super::super::branches::record_branch(&db, fork, original, "m", 2, "fork").unwrap();
+        let list = |db: &rusqlite::Connection, q: &str| -> Vec<String> {
+            let res = list_sessions_inner(db, &home, "demo", None, q, 50, 0, Some(&claude_base)).unwrap();
+            res["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_owned()).collect()
+        };
+        // newest created first: other, fork, then the one head of the original's edit group (edit: modified last)
+        assert_eq!(list(&db, ""), [other, fork, edit]);
+        // the search runs over the heads, so a title only a collapsed node has finds nothing
+        assert!(list(&db, "Chat 0").is_empty());
+        assert_eq!(list(&db, "Chat 1"), [edit]);
+        // a pinned node is never folded into its group
+        db.execute("INSERT INTO session_pins(session_id,pinned_at) VALUES(?1,'2026-12-03')", [original]).unwrap();
+        assert_eq!(list(&db, ""), [original, other, fork, edit]);
     }
 
     #[test]
