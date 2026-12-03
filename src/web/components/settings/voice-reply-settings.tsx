@@ -136,6 +136,10 @@ export function VoiceReplySettings() {
                   <Button variant="ghost" className={TEXT_BUTTON} onClick={() => setAgreeing(false)}>Cancel</Button>
                 </div>
               </div>
+            ) : status.missingTool ? (
+              <p className="text-xs text-warning">
+                Installing needs <code>{status.missingTool}</code> on this host first, for example: <code>sudo apt install {status.missingTool}</code>
+              </p>
             ) : (
               <Button variant="outline" className={TEXT_BUTTON} onClick={() => { setAgreed(false); setAgreeing(true); }}>Install…</Button>
             )}

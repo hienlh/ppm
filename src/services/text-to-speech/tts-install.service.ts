@@ -44,6 +44,8 @@ export interface TtsStatus {
   license: TtsModel["license"];
   licenseAccepted: TtsLicenseAcceptance | null;
   job: TtsInstallJob | null;
+  /** A program the install needs that this host lacks (`bzip2`, for GNU tar to read `.tar.bz2`). */
+  missingTool: string | null;
 }
 
 let currentJob: TtsInstallJob | null = null;
@@ -73,7 +75,19 @@ export function getTtsStatus(platform: NodeJS.Platform = process.platform, arch:
     license: model.license,
     licenseAccepted: readAcceptance(),
     job: currentJob,
+    missingTool: missingArchiveTool(platform),
   };
+}
+
+/**
+ * The program the archives cannot be unpacked without, if this host lacks it. bsdtar (Windows 10+,
+ * macOS) reads bzip2 itself; GNU tar runs `bzip2`, which a minimal Linux install often does not have.
+ */
+export function missingArchiveTool(
+  platform: NodeJS.Platform = process.platform, which: (cmd: string) => string | null = (c) => Bun.which(c),
+): string | null {
+  if (platform === "win32" || platform === "darwin") return null;
+  return which("bzip2") ? null : "bzip2";
 }
 
 /**
@@ -201,6 +215,8 @@ export function startTtsInstall(modelId: string, acceptLicense: boolean, opts: T
   const model = ttsModelById(modelId);
   if (!model) throw new Error(`unknown voice model: ${modelId}`);
   if (!acceptLicense) throw new LicenseNotAcceptedError(model.license.name);
+  const missing = missingArchiveTool(opts.platform ?? process.platform);
+  if (missing) throw new Error(`Installing needs ${missing} on this host (for example: sudo apt install ${missing})`);
   const lib = opts.libAsset ?? ttsLibAsset(opts.platform ?? process.platform, opts.arch ?? process.arch);
   if (!lib) throw new Error(`sherpa-onnx publishes no library for ${opts.platform ?? process.platform}/${opts.arch ?? process.arch}`);
 

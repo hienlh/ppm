@@ -16,6 +16,7 @@ export interface TtsStatusView {
   license: { id: string; name: string; url: string };
   licenseAccepted: { model: string; license: string; at: string } | null;
   job: { phase: string; receivedBytes: number; totalBytes: number; done: boolean; error: string | null } | null;
+  missingTool: string | null;
   voices: TtsVoiceView[];
   restrictions: string[];
   /** Without ffmpeg a reply is a WAV: PPM plays it, Telegram gets no voice note. */

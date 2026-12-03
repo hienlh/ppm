@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _resetPpmDir } from "../../../../src/services/ppm-dir.ts";
 import {
-  _resetTtsInstallState, getTtsStatus, LicenseNotAcceptedError, startTtsInstall, tarCommand, uninstallTts,
+  _resetTtsInstallState, getTtsStatus, LicenseNotAcceptedError, missingArchiveTool, startTtsInstall, tarCommand, uninstallTts,
 } from "../../../../src/services/text-to-speech/tts-install.service.ts";
 import { sherpaLibraryName } from "../../../../src/services/text-to-speech/sherpa-onnx-ffi.ts";
 import { SUPERTONIC_MODEL_FILES } from "../../../../src/services/text-to-speech/tts-synth-protocol.ts";
@@ -56,6 +56,8 @@ function fakeFetch(served: Record<string, Uint8Array>): typeof fetch {
   }) as unknown as typeof fetch;
 }
 
+// GNU tar (Linux) needs bzip2 to build and read the fixtures; bsdtar does it itself.
+const bz2 = missingArchiveTool() === null;
 const okSynth = [process.execPath, "-e", `await Bun.stdin.text(); console.log(JSON.stringify({ ok: true, durationSec: 1, sampleRate: 44100, loadMs: 1, synthMs: 1 }))`];
 const badSynth = [process.execPath, "-e", `await Bun.stdin.text(); console.log(JSON.stringify({ ok: false, error: "cannot load the library" }))`];
 
@@ -75,13 +77,20 @@ async function settle(): Promise<void> {
 }
 
 describe("voice reply engine install", () => {
+  it("names bzip2 when a Linux host lacks it, since GNU tar cannot read .tar.bz2 without it", () => {
+    expect(missingArchiveTool("linux", () => null)).toBe("bzip2");
+    expect(missingArchiveTool("linux", () => "/usr/bin/bzip2")).toBeNull();
+    expect(missingArchiveTool("win32", () => null)).toBeNull();
+    expect(missingArchiveTool("darwin", () => null)).toBeNull();
+  });
+
   it("refuses to download before the model's license is accepted", () => {
     expect(() => startTtsInstall("supertonic-3", false)).toThrow(LicenseNotAcceptedError);
     expect(existsSync(ttsLicenseFile())).toBe(false);
     expect(getTtsStatus().job).toBeNull();
   });
 
-  it("downloads, checks, verifies and installs the library and the model, and records the agreement", async () => {
+  it.skipIf(!bz2)("downloads, checks, verifies and installs the library and the model, and records the agreement", async () => {
     const { lib, model, fetchFn } = await fixtures();
     startTtsInstall("supertonic-3", true, { fetchFn, libAsset: lib.asset, modelAsset: model.asset, synth: { command: okSynth }, now: () => new Date("2026-12-03T02:00:00Z") });
     await settle();
@@ -93,7 +102,7 @@ describe("voice reply engine install", () => {
     expect(JSON.parse(readFileSync(ttsLicenseFile(), "utf8"))).toEqual({ model: "supertonic-3", license: "openrail-m-2022-08-18", at: "2026-12-03T02:00:00.000Z" });
   });
 
-  it("installs nothing when a download does not match its hash", async () => {
+  it.skipIf(!bz2)("installs nothing when a download does not match its hash", async () => {
     const { lib, model, fetchFn } = await fixtures();
     startTtsInstall("supertonic-3", true, { fetchFn, libAsset: { ...lib.asset, sha256: "0".repeat(64) }, modelAsset: model.asset, synth: { command: okSynth } });
     await settle();
@@ -102,7 +111,7 @@ describe("voice reply engine install", () => {
     expect(existsSync(ttsModelDir("supertonic-3"))).toBe(false);
   });
 
-  it("swaps nothing in when the downloaded engine cannot read a word", async () => {
+  it.skipIf(!bz2)("swaps nothing in when the downloaded engine cannot read a word", async () => {
     const { lib, model, fetchFn } = await fixtures();
     startTtsInstall("supertonic-3", true, { fetchFn, libAsset: lib.asset, modelAsset: model.asset, synth: { command: badSynth } });
     await settle();
@@ -111,14 +120,14 @@ describe("voice reply engine install", () => {
     expect(existsSync(ttsModelDir("supertonic-3"))).toBe(false);
   });
 
-  it("refuses an archive whose top folder is not the pinned one", async () => {
+  it.skipIf(!bz2)("refuses an archive whose top folder is not the pinned one", async () => {
     const { lib, model, fetchFn } = await fixtures();
     startTtsInstall("supertonic-3", true, { fetchFn, libAsset: { ...lib.asset, root: "something-else" }, modelAsset: model.asset, synth: { command: okSynth } });
     await settle();
     expect(getTtsStatus().job?.error).toContain("unexpected archive layout");
   });
 
-  it("Remove deletes the engine, the model and the agreement", async () => {
+  it.skipIf(!bz2)("Remove deletes the engine, the model and the agreement", async () => {
     const { lib, model, fetchFn } = await fixtures();
     startTtsInstall("supertonic-3", true, { fetchFn, libAsset: lib.asset, modelAsset: model.asset, synth: { command: okSynth } });
     await settle();
