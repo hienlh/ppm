@@ -589,17 +589,33 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
         report.add_count("session_pins", count);
     }
 
-    // 3. session_branches -> chat_branches(child, parent)
+    // 3. session_branches -> chat_branches. The edit-version tree needs every column: the divergent message's user ordinal
+    // pairs the versions, `kind` says which rows collapse in the list (a row with none is a fork), and `created_at` + row
+    // order is the order a version group lists them in. `fork_ordinal` and `kind` are later additions to the source.
     if table_exists(ctx.source, "session_branches")? {
-        let mut stmt = ctx
-            .source
-            .prepare("SELECT child_id, parent_id FROM session_branches")?;
+        let pick = |name: &str| -> rusqlite::Result<String> {
+            Ok(if column_exists(ctx.source, "session_branches", name)? { name.to_owned() } else { "NULL".to_owned() })
+        };
+        let sql = format!(
+            "SELECT child_id, parent_id, {}, {}, {}, {}, {} FROM session_branches ORDER BY rowid",
+            pick("fork_msg_id")?, pick("fork_ordinal")?, pick("root_id")?, pick("kind")?, pick("created_at")?
+        );
+        let mut stmt = ctx.source.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         let mut count = 0usize;
         while let Some(r) = rows.next()? {
             ctx.tx.execute(
-                "INSERT OR REPLACE INTO chat_branches(child, parent) VALUES(?1, ?2)",
-                params![r.get::<_, String>(0)?, r.get::<_, String>(1)?],
+                "INSERT OR REPLACE INTO chat_branches(child, parent, fork_msg_id, fork_ordinal, root_id, kind, created_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, coalesce(?7, datetime('now')))",
+                params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ],
             )?;
             count += 1;
         }

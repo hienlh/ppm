@@ -94,6 +94,54 @@ fn fork_prefix(source: &std::path::Path, source_id: &str, project_path: &str, me
     Ok(out)
 }
 
+/// A fork of a chat an extension bound keeps that binding, owner and closed mark included, so editing a message or forking
+/// can never yield a chat more open than its source. Only a bindable row is a binding (a plain extension-created chat is
+/// not), and the copy names the fork and the time it was made, as the reference's `copyExtensionSessionBinding` does.
+fn carry_binding(c: &rusqlite::Connection, source: &str, fork: &str) -> rusqlite::Result<()> {
+    let row: Option<(String, String, bool)> = c
+        .query_row("SELECT owner,binding,closed FROM extension_sessions WHERE id=?1 AND bindable", [source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((owner, binding, closed)) = row else { return Ok(()) };
+    // A binding that does not read back is copied as it is: the fork is then as unreadable as its source, never more open.
+    let binding = match serde_json::from_str::<Value>(&binding) {
+        Ok(Value::Object(mut b)) => {
+            b.insert("sessionId".into(), json!(fork));
+            b.insert("updatedAt".into(), json!(jiff::Timestamp::now().to_string()));
+            Value::Object(b).to_string()
+        }
+        _ => binding,
+    };
+    c.execute("INSERT OR REPLACE INTO extension_sessions(id,owner,bindable,binding,closed) VALUES(?1,?2,1,?3,?4)", rusqlite::params![fork, owner, binding, closed])?;
+    Ok(())
+}
+
+/// Record the fork in the edit-version tree. Anchored on the divergent message's user ordinal (stable across forks): the
+/// edited message is the first user message after the fork point, so its ordinal is the user messages up to and including
+/// the fork point, plus one. All edits of one message share an identical prefix, so they are siblings under the one
+/// original at that ordinal, not a chain. A plain fork is a thread of its own and must never collapse with its source.
+fn record_fork_branch(server: &Server, c: &rusqlite::Connection, path: &str, source: &str, fork: &str, message: &str, is_edit: bool) -> Result<(), String> {
+    let messages = crate::chat::history::transcript(server, path, source).map_err(|e| e.1)?;
+    let position = messages.iter().position(|m| m["sdkUuid"].as_str().or_else(|| m["id"].as_str()) == Some(message));
+    let users_up_to_fork = position.map_or(0, |k| messages[..=k].iter().filter(|m| m["role"] == "user").count());
+    let ordinal = users_up_to_fork as i64 + 1;
+    let parent = crate::chat::branches::resolve_version_group(c, source, ordinal).map_err(|e| e.to_string())?.map_or_else(|| source.to_owned(), |g| g.ids[0].clone());
+    let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
+    crate::chat::branches::record_branch(&tx, fork, &parent, message, ordinal, if is_edit { "edit" } else { "fork" }).map_err(|e| e.to_string())?;
+    if is_edit {
+        // An edited version shows the group root's clean title: a provider names a fork "<title> (fork)", which would compound.
+        let root_title: Option<String> = tx
+            .query_row("SELECT title FROM session_titles WHERE session_id=?1", [&parent], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .or_else(|| super::turns::session_file(path, &parent).ok().and_then(|f| crate::chat::history::read_claude_transcript_title(&f)));
+        if let Some(t) = root_title {
+            tx.execute("INSERT INTO session_titles(session_id,title) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", rusqlite::params![fork, t]).map_err(|e| e.to_string())?;
+            tx.execute("UPDATE chat_sessions SET title=?1 WHERE id=?2", rusqlite::params![t, fork]).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, String)>, RawQuery(raw): RawQuery, body: Bytes) -> Result<(StatusCode, Json<Value>), Failure> {
     let q = super::query_first(raw.as_deref());
     let provider = q.get("providerId").cloned().unwrap_or_else(|| "claude".into());
@@ -105,6 +153,7 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
         _ => return Err(not_found("Provider not found")),
     };
     let home = s.home.clone();
+    let server = s.clone();
     let created = db(s.clone(), move |c| {
         let path = chat_project_path(c, &home, &name)?;
         let assistant = name == crate::assistant::sessions::PROJECT;
@@ -112,6 +161,7 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
         let design: Option<String> = if assistant { None } else { c.query_row("SELECT design_slug FROM session_designs WHERE session_id=?1", [&source], |r| r.get(0)).optional()? };
         let title = inherited.clone().unwrap_or_else(|| "Forked Chat".into());
         let now: String = c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0))?;
+        let mut fork_file: Option<std::path::PathBuf> = None;
         let (id, created_at) = if let Some(message) = message_id.as_deref() {
             if codex {
                 return Err(failed(StatusCode::BAD_REQUEST, "Cannot fork at message: this build cannot fork a Codex thread"));
@@ -121,6 +171,7 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
             let text = fork_prefix(&from, &source, &path, message, &new_id, &now, inherited.as_deref()).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {e}")))?;
             let to = from.with_file_name(format!("{new_id}.jsonl"));
             std::fs::write(&to, text).map_err(|e| failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            fork_file = Some(to);
             c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),?3,?4)", rusqlite::params![new_id, name, title, now])?;
             if assistant {
                 c.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'claude',?2,?3)", rusqlite::params![new_id, title, now])?;
@@ -143,13 +194,19 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
         if let Some(slug) = design {
             c.execute("INSERT OR REPLACE INTO session_designs(session_id,design_slug) VALUES (?1,?2)", rusqlite::params![id, slug])?;
         }
-        if message_id.is_some() {
-            c.execute("INSERT OR REPLACE INTO chat_branches(child,parent) VALUES (?1,?2)", rusqlite::params![id, source])?;
-            if is_edit {
-                // An edit keeps the original's clean title.
-                if let Some(t) = &inherited {
-                    c.execute("UPDATE chat_sessions SET title=?1 WHERE id=?2", rusqlite::params![t, id])?;
-                }
+        if let Err(e) = carry_binding(c, &source, &id) {
+            // Rather than leave behind an ordinary chat where a bound one was meant.
+            let _ = c.execute("DELETE FROM chat_sessions WHERE id=?1", [&id]);
+            let _ = c.execute("DELETE FROM assistant_sessions WHERE id=?1", [&id]);
+            if let Some(file) = &fork_file {
+                let _ = std::fs::remove_file(file);
+            }
+            return Err(failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+        if let Some(message) = message_id.as_deref() {
+            // Bookkeeping only: a failure here must not break the fork the user just performed.
+            if let Err(e) = record_fork_branch(&server, c, &path, &source, &id, message, is_edit) {
+                eprintln!("[chat] recordBranch failed: {e}");
             }
         }
         let provider = if codex { "codex" } else { "claude" };
@@ -159,4 +216,59 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
     .await?;
     super::announce_list(&s, created["projectName"].as_str().unwrap_or(""), None);
     Ok((StatusCode::CREATED, crate::api::ok(created)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> (tempfile::TempDir, rusqlite::Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = crate::storage::open(tmp.path()).unwrap();
+        c.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/tmp/demo',0)", []).unwrap();
+        for id in ["src", "fork"] {
+            c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','T','2026-12-03')", [id]).unwrap();
+        }
+        (tmp, c)
+    }
+
+    fn binding_of(c: &rusqlite::Connection, id: &str) -> Option<(String, bool, Value, bool)> {
+        c.query_row("SELECT owner,bindable,binding,closed FROM extension_sessions WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, serde_json::from_str::<Value>(&r.get::<_, String>(2)?).unwrap(), r.get(3)?))
+        })
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_fork_of_a_bound_chat_keeps_the_owner_the_binding_and_the_closed_mark_under_its_own_id() {
+        let (_tmp, c) = db();
+        let binding = json!({"sessionId":"src","extensionId":"ext-1","instructions":"stay in scope","toolsets":["a"],"toolPolicy":{"allow":[]},"updatedAt":"2020-01-01T00:00:00Z"});
+        c.execute("INSERT INTO extension_sessions(id,owner,bindable,binding,closed) VALUES('src','ext-1',1,?1,1)", [binding.to_string()]).unwrap();
+        carry_binding(&c, "src", "fork").unwrap();
+        let (owner, bindable, copy, closed) = binding_of(&c, "fork").expect("the fork is bound");
+        assert_eq!((owner.as_str(), bindable, closed), ("ext-1", true, true));
+        assert_eq!(copy["sessionId"], "fork");
+        assert_ne!(copy["updatedAt"], "2020-01-01T00:00:00Z");
+        for key in ["extensionId", "instructions", "toolsets", "toolPolicy"] {
+            assert_eq!(copy[key], binding[key], "{key}");
+        }
+        // the source is untouched
+        assert_eq!(binding_of(&c, "src").unwrap().2, binding);
+    }
+
+    #[test]
+    fn a_chat_that_is_not_a_binding_is_not_copied_and_an_unreadable_binding_is_copied_as_it_is() {
+        let (_tmp, c) = db();
+        carry_binding(&c, "src", "fork").unwrap();
+        assert_eq!(binding_of(&c, "fork"), None);
+        // created by an extension but never bindable: the reference copies only binding rows
+        c.execute("INSERT INTO extension_sessions(id,owner,bindable,binding) VALUES('src','ext-1',0,'{}')", []).unwrap();
+        carry_binding(&c, "src", "fork").unwrap();
+        assert_eq!(binding_of(&c, "fork"), None);
+        c.execute("UPDATE extension_sessions SET bindable=1, binding='not json' WHERE id='src'", []).unwrap();
+        carry_binding(&c, "src", "fork").unwrap();
+        let raw: String = c.query_row("SELECT binding FROM extension_sessions WHERE id='fork'", [], |r| r.get(0)).unwrap();
+        assert_eq!(raw, "not json");
+    }
 }

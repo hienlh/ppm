@@ -1335,6 +1335,16 @@ mod tests {
         let cx_title: String = db.query_row("SELECT title FROM chat_sessions WHERE id='cx-old'", [], |r| r.get(0)).unwrap();
         assert_eq!(cx_title, "Renamed Codex");
         assert_eq!(report.skipped.get("orphan_sessions"), Some(&1));
+        // the whole branch row comes across: the edit tree needs its ordinal, root and kind, not only child and parent
+        let branch: (String, String, Option<String>, Option<i64>, Option<String>, Option<String>, String) = db
+            .query_row("SELECT child,parent,fork_msg_id,fork_ordinal,root_id,kind,created_at FROM chat_branches", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            })
+            .unwrap();
+        assert_eq!(
+            branch,
+            ("fork-1".into(), "cl-1".into(), Some("m1".into()), Some(1), Some("cl-1".into()), Some("fork".into()), "2026-12-02".into())
+        );
 
         // 4. Accounts + path rewriting (to final dest_home, NOT temp dir!) + empty AES-GCM refresh_token
         let claude_creds_enc: String = db

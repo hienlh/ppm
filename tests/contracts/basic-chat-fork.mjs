@@ -80,10 +80,15 @@ const same = (label, a, b) => {
   }
   return check(label, false, { ts: x, rs: y });
 };
+/** Every chat a fork made, in creation order on each side, so the two sides' ids can be given the same names. */
+const created = { ts: [], rs: [] };
 const fork = async (label, source, query = "", body, opts = {}) => {
   const ids = { SRC: source, NEVER: never, RENAMED: renamed };
   const rs = {};
-  for (const side of ["ts", "rs"]) rs[side] = await call(side, base + source[side] + "/fork" + query, "POST", body, opts);
+  for (const side of ["ts", "rs"]) {
+    rs[side] = await call(side, base + source[side] + "/fork" + query, "POST", body, opts);
+    if (rs[side].status === 201 && rs[side].body?.data?.id) created[side].push(rs[side].body.data.id);
+  }
   const [a, b] = [view("ts", rs.ts, ids), view("rs", rs.rs, ids)];
   same("POST fork " + label + " -> " + rs.ts.status, a, b);
   const files = {};
@@ -107,12 +112,45 @@ await fork("at the first message", src, "", { messageId: U(1) });
 await fork("at an assistant message id", src, "", { messageId: "msg_2" });
 await fork("at a message that is not there", src, "", { messageId: "no-such-uuid" });
 await fork("at a message of a chat with no conversation", never, "", { messageId: U(1) });
-await fork("in edit mode", src, "?mode=edit", { messageId: U(2) });
+const edit1 = await fork("in edit mode", src, "?mode=edit", { messageId: U(2) });
 await fork("in edit mode of a renamed chat", renamed, "?mode=edit", {});
 await fork("with an unknown provider", src, "?providerId=nope", {});
 // A Codex fork is not compared: the reference answers "Provider not found" where no Codex is installed, this server always has one.
 await fork("with a body that is not JSON", src, "", "{not json");
 await fork("with a body that is a string", src, "", "just text");
+
+// Versions of one edited message: every edit is a sibling under the original at the same user ordinal, whichever version
+// was edited, and the history of any of them answers the same `versionMap`. Explicit forks sit in the tree too.
+{
+  const child = { ts: edit1.ts.body.data.id, rs: edit1.rs.body.data.id };
+  const second = {};
+  for (const side of ["ts", "rs"]) {
+    const records = lines(side, child[side]);
+    const r = await call(side, base + child[side] + "/fork?mode=edit", "POST", { messageId: records[1].uuid });
+    check("a second edit, of the first edit, is made (" + side + ")", r.status === 201, r.body);
+    second[side] = r.body.data.id;
+    created[side].push(second[side]);
+  }
+  const names = (side) => new Map([[src[side], "SRC"], [never[side], "NEVER"], [renamed[side], "RENAMED"], ...created[side].map((id, i) => [id, "F" + i])]);
+  const masked = (side, v) => {
+    let text = JSON.stringify(v ?? null);
+    for (const [id, name] of names(side)) text = text.split(id).join(name);
+    return JSON.parse(text);
+  };
+  for (const [label, ids] of [["the source", src], ["the first edit", child], ["the second edit", second], ["a chat with no versions", never]]) {
+    const got = {};
+    for (const side of ["ts", "rs"]) got[side] = masked(side, (await call(side, base + ids[side] + "/messages")).body?.data?.versionMap);
+    same("versionMap read from " + label, got.ts, got.rs);
+  }
+  // the list shows one row for the source's edits (the most recently active) and every explicit fork; compared by id only
+  // because the two lists name and time their rows differently (docs/deviations.md)
+  const listed = {};
+  for (const side of ["ts", "rs"]) {
+    const known = names(side);
+    listed[side] = ((await call(side, "/api/project/proj/chat/sessions?limit=200")).body?.data?.sessions ?? []).map((s) => known.get(s.id)).filter(Boolean).sort();
+  }
+  same("the chats of the fork tree the list shows", listed.ts, listed.rs);
+}
 
 // the answer to a fork of an unknown chat, and of an unknown project
 {
