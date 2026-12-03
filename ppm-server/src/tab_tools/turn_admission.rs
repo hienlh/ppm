@@ -56,13 +56,10 @@ pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, msg
     if msg["type"] != "message" {
         return Admitted::Pass;
     }
-    let raw_refs = match msg.get("turnRefs") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(a)) if a.is_empty() => {
-            msg["turnRefs"] = Value::Null;
-            None
-        }
-        Some(raw) => Some(raw.clone()),
+    let (raw_refs, clear_empty_refs) = match msg.get("turnRefs") {
+        None | Some(Value::Null) => (None, false),
+        Some(Value::Array(a)) if a.is_empty() => (None, true),
+        Some(raw) => (Some(raw.clone()), false),
     };
     let refs = if let Some(raw) = raw_refs {
         let names: HashSet<String> = api::db(server.clone(), |db| Ok(db.prepare("SELECT name FROM projects")?.query_map([], |r| r.get::<_, String>(0))?.flatten().collect()))
@@ -82,7 +79,21 @@ pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, msg
         None
     };
 
-    if let Some(typed) = msg.get("content").and_then(Value::as_str).map(str::to_owned) {
+    let typed = match msg.get("content") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Admitted::Reject(json!({
+                "type": "error",
+                "message": "Message content is required"
+            }));
+        }
+    };
+    if clear_empty_refs {
+        msg["turnRefs"] = Value::Null;
+    }
+
+    if let Some(typed) = typed {
         let tagged = if own_project == "__assistant__" {
             crate::schedules::neutralize_ppm_tags(&typed)
         } else {
@@ -111,6 +122,8 @@ pub(crate) async fn admit(server: &Server, own_project: &str, session: &str, msg
         if safe != typed {
             msg["content"] = json!(safe);
         }
+    } else if let Some(ref refs) = refs {
+        msg["content"] = json!(turn_refs::encode_turn_refs("", refs, own_project));
     }
     msg["_blocksEncoded"] = json!(true);
 
@@ -168,5 +181,88 @@ mod tests {
         let long = json!({"type":"message","clientMessageId":"x".repeat(129)});
         let Admitted::Reject(f) = rejection(&long, json!([]), "m") else { panic!() };
         assert!(f.get("clientMessageId").is_none() && f.get("content").is_none() && f["replyTo"].is_null());
+    }
+
+    fn sample_ref(project: &str) -> Value {
+        json!({
+            "version": 1,
+            "projectName": project,
+            "providerId": "claude",
+            "sessionId": "sess-00000001",
+            "turnId": "u:turn-00000001",
+            "n": 2,
+            "title": "Other chat",
+            "prompt": "Check logs",
+            "at": "2026-12-03T00:00:00.000Z"
+        })
+    }
+
+    #[tokio::test]
+    async fn refs_only_message_encodes_block_and_records_grant_for_omitted_and_null_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        api::db(server.clone(), |db| {
+            db.execute("INSERT INTO projects(name, path) VALUES ('other', '/tmp/other')", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let scope = turn_grants::GrantScope::begin();
+
+        for (session, mut msg) in [
+            ("chat-refs-omitted", json!({"type": "message", "turnRefs": [sample_ref("other")]})),
+            ("chat-refs-null", json!({"type": "message", "content": null, "turnRefs": [sample_ref("other")]})),
+        ] {
+            let outcome = admit(&server, "app", session, &mut msg, &scope, false).await;
+            assert!(matches!(outcome, Admitted::Pass), "{session} should pass");
+            let encoded = msg["content"].as_str().expect("refs-only message must encode content");
+            let (body, decoded) = turn_refs::decode_turn_refs(encoded);
+            assert_eq!(body, "", "{session} body");
+            let decoded = decoded.expect("encoded turn-refs block must decode");
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].project, "other");
+            assert_eq!(decoded[0].session, "sess-00000001");
+            assert_eq!(decoded[0].turn, "u:turn-00000001");
+            assert_eq!(msg["_blocksEncoded"], json!(true));
+            assert!(turn_grants::ledger_exists(&server.home, session), "{session} ledger must exist");
+            let home = server.home.clone();
+            let sid = session.to_owned();
+            let found = api::db(server.clone(), move |db| {
+                Ok(turn_grants::find(db, &home, &sid, Some("other"), "sess-00000001", "u:turn-00000001"))
+            })
+            .await
+            .unwrap();
+            assert!(found.is_some(), "{session} cross-project grant must be recorded");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_non_string_content_is_rejected_without_recording_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        api::db(server.clone(), |db| {
+            db.execute("INSERT INTO projects(name, path) VALUES ('other', '/tmp/other')", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let scope = turn_grants::GrantScope::begin();
+
+        for (session, bad) in [
+            ("chat-bad-num", json!(123)),
+            ("chat-bad-obj", json!({"nested": true})),
+            ("chat-bad-arr", json!(["a"])),
+            ("chat-bad-bool", json!(true)),
+        ] {
+            let mut msg = json!({"type": "message", "content": bad, "turnRefs": [sample_ref("other")]});
+            let before = msg.clone();
+            let outcome = admit(&server, "app", session, &mut msg, &scope, false).await;
+            let Admitted::Reject(frame) = outcome else {
+                panic!("{session} must reject malformed content");
+            };
+            assert_eq!(frame, json!({"type": "error", "message": "Message content is required"}));
+            assert_eq!(msg, before, "{session} rejected frame must stay untouched");
+            assert!(!turn_grants::ledger_exists(&server.home, session), "{session} must not record any grant");
+        }
     }
 }
