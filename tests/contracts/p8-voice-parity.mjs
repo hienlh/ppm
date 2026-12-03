@@ -566,7 +566,7 @@ async function runSide(side) {
     return r.body?.data ?? {};
   }
   function normLearning(data) {
-    return (data.learning ?? []).map((x) => ({
+    return (data.projectLearning ?? []).map((x) => ({
       from: x.from,
       to: x.to,
       hits: x.hits,
@@ -575,7 +575,7 @@ async function runSide(side) {
     }));
   }
   function normLearned(data) {
-    return (data.learned ?? []).map((x) => ({
+    return (data.projectLearned ?? []).map((x) => ({
       word: x.word,
       from: x.from,
       source: x.source ?? null,
@@ -592,7 +592,7 @@ async function runSide(side) {
   await sendWsMessage("voicedemo", chatD1, dBody, `d1-${side}`);
   const afterD1Data = await waitFor(async () => {
     const d = await readVoiceProj();
-    return (d.learning ?? []).some((x) => x.to === "FlorbSync" && x.hits === 1) ? d : null;
+    return (d.projectLearning ?? []).some((x) => x.to === "FlorbSync" && x.hits === 1) ? d : null;
   }, `${side} D1 chat learning candidate`);
   const afterD1 = { learning: normLearning(afterD1Data), learned: normLearned(afterD1Data) };
 
@@ -600,7 +600,7 @@ async function runSide(side) {
   await sendWsMessage("voicedemo", chatD1, dDupBody, `d2-${side}`);
   const afterD2Data = await waitFor(async () => {
     const d = await readVoiceProj();
-    return (d.learning ?? []).some((x) => x.to === "FlorbProbe" && x.hits === 1) ? d : null;
+    return (d.projectLearning ?? []).some((x) => x.to === "FlorbProbe" && x.hits === 1) ? d : null;
   }, `${side} D2 same-chat dedup probe`);
   const afterD2 = { learning: normLearning(afterD2Data), learned: normLearned(afterD2Data) };
 
@@ -608,7 +608,7 @@ async function runSide(side) {
   await sendWsMessage("voicedemo", chatD2, dBody, `d3-${side}`);
   const afterD3Data = await waitFor(async () => {
     const d = await readVoiceProj();
-    return (d.learning ?? []).some((x) => x.to === "FlorbSync" && x.hits === 2 && x.chats === 2) ? d : null;
+    return (d.projectLearning ?? []).some((x) => x.to === "FlorbSync" && x.hits === 2 && x.chats === 2) ? d : null;
   }, `${side} D3 second distinct chat`);
   const afterD3 = { learning: normLearning(afterD3Data), learned: normLearned(afterD3Data) };
 
@@ -616,7 +616,7 @@ async function runSide(side) {
   await sendWsMessage("voicedemo", chatD3, dBody, `d4-${side}`);
   const afterD4Data = await waitFor(async () => {
     const d = await readVoiceProj();
-    return (d.learned ?? []).some((x) => x.word === "FlorbSync" && x.source === "chat" && x.hits === 3) ? d : null;
+    return (d.projectLearned ?? []).some((x) => x.word === "FlorbSync" && x.source === "chat" && x.hits === 3) ? d : null;
   }, `${side} D4 third distinct chat promotion`);
   const afterD4 = { learning: normLearning(afterD4Data), learned: normLearned(afterD4Data) };
 
