@@ -170,7 +170,7 @@ fn stringify_result(content: &Ordered) -> String {
 
 // ---- one record as a message (`parseSessionMessage`)
 
-fn strip_teammate_xml(text: &str) -> String {
+pub(crate) fn strip_teammate_xml(text: &str) -> String {
     static BLOCK: OnceLock<Regex> = OnceLock::new();
     static BLANKS: OnceLock<Regex> = OnceLock::new();
     if !text.contains("<teammate-message") {
