@@ -56,17 +56,18 @@ pub fn is_waiting(card: &Value) -> bool {
     card["status"] == "open" && card["kind"].as_str().is_some_and(|k| WAITING_CARD_KINDS.contains(&k))
 }
 
-/// Cards in any state whose id starts with `prefix` (hex digits and dashes only), newest first.
-pub fn list_with_id_prefix(db: &Connection, prefix: &str, limit: usize) -> Vec<Value> {
+/// Cards in any state whose id starts with `prefix` (hex digits and dashes only), newest first. A read that fails is an
+/// error, never an empty list: the reference lets it throw.
+pub fn list_with_id_prefix(db: &Connection, prefix: &str, limit: usize) -> rusqlite::Result<Vec<Value>> {
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-') {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     cards_where(db, "c.id LIKE ?1 ORDER BY c.created_at DESC LIMIT ?2", params![format!("{prefix}%"), limit as i64])
 }
 
 /// Cards the user answered or dismissed themselves, the latest answer first. `resolved` is in: Allow or Deny pressed on
 /// Telegram ends a tool card that way.
-pub fn list_user_answered(db: &Connection, limit: usize) -> Vec<Value> {
+pub fn list_user_answered(db: &Connection, limit: usize) -> rusqlite::Result<Vec<Value>> {
     cards_where(
         db,
         "c.status IN ('answered','dismissed','resolved') AND json_extract(c.answer_json,'$.by')='user' ORDER BY json_extract(c.answer_json,'$.at') DESC, c.rowid DESC LIMIT ?1",
@@ -75,17 +76,14 @@ pub fn list_user_answered(db: &Connection, limit: usize) -> Vec<Value> {
 }
 
 /// Cards one chat filed after `after` (ms), oldest first: what it did once a card was answered.
-pub fn list_session_after(db: &Connection, session: &str, after: i64, limit: usize) -> Vec<Value> {
+pub fn list_session_after(db: &Connection, session: &str, after: i64, limit: usize) -> rusqlite::Result<Vec<Value>> {
     cards_where(db, "c.session_id=?1 AND c.created_at>?2 ORDER BY c.created_at LIMIT ?3", params![session, after, limit as i64])
 }
 
-fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> Vec<Value> {
-    let run = || -> rusqlite::Result<Vec<Value>> {
-        let mut stmt = db.prepare(&format!("{SELECT} WHERE {clause}"))?;
-        let rows = stmt.query_map(args, render)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    };
-    run().unwrap_or_default()
+fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = db.prepare(&format!("{SELECT} WHERE {clause}"))?;
+    let rows = stmt.query_map(args, render)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
@@ -605,5 +603,21 @@ pub(crate) mod tests {
         assert!(read(&db, "old-open").unwrap().is_some());
         assert!(read(&db, "old-pending").unwrap().is_some());
         assert!(read(&db, "fresh-answered").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_read_is_an_error_not_an_empty_list() {
+        let db = memory_db();
+        let insert = "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, wake, payload_json, answer_json, created_at, updated_at) \
+                      VALUES(?1, 'needs_decision', '/proj', 's1', 'T', 'B', 'answered', 'none', '{}', ?2, 1, 1)";
+        // Nothing answered yet: a genuine empty result.
+        assert!(list_user_answered(&db, 10).unwrap().is_empty());
+        db.execute(insert, params!["good", r#"{"by":"user","at":5}"#]).unwrap();
+        assert_eq!(list_user_answered(&db, 10).unwrap().len(), 1);
+        // One legacy row with a malformed answer: SQLite's json_extract fails, and so does the read.
+        db.execute(insert, params!["bad", "{bad"]).unwrap();
+        assert!(list_user_answered(&db, 10).is_err());
+        // A prefix that cannot be an id is still an empty result, not a failure.
+        assert!(list_with_id_prefix(&db, "zz", 5).unwrap().is_empty());
     }
 }

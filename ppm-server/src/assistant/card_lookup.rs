@@ -31,11 +31,11 @@ const HIDDEN_NOTE: &str = "This project shows card titles only on Telegram, and 
 /// What the tool reads from the world.
 pub(crate) struct Deps<'a> {
     /// Cards whose id starts with the prefix, newest first.
-    pub by_prefix: &'a dyn Fn(&str, usize) -> Vec<Value>,
+    pub by_prefix: &'a dyn Fn(&str, usize) -> Result<Vec<Value>, String>,
     /// The cards the user answered or dismissed, latest answer first.
-    pub latest_answered: &'a dyn Fn(usize) -> Vec<Value>,
+    pub latest_answered: &'a dyn Fn(usize) -> Result<Vec<Value>, String>,
     /// Cards one chat filed after a time, oldest first.
-    pub filed_after: &'a dyn Fn(&str, i64, usize) -> Vec<Value>,
+    pub filed_after: &'a dyn Fn(&str, i64, usize) -> Result<Vec<Value>, String>,
     pub detail: &'a dyn Fn(&Value) -> Detail,
     pub zone: Option<&'a str>,
     /// Whether this Assistant session's answer can reach the phone.
@@ -134,7 +134,7 @@ fn brief(card: &Value, hidden: bool, zone: Option<&str>) -> Value {
     Value::Object(m)
 }
 
-fn whole(card: &Value, deps: &Deps, hidden: bool) -> Value {
+fn whole(card: &Value, deps: &Deps, hidden: bool) -> Result<Value, String> {
     let zone = deps.zone;
     let p = &card["payload"];
     let at = |ms: &Value| json!(answer_time_text(ms.as_i64().unwrap_or(0), zone));
@@ -209,7 +209,7 @@ fn whole(card: &Value, deps: &Deps, hidden: bool) -> Value {
     }
     // What the same chat filed once the card was answered: often its reaction to the answer.
     if let (Some(session), true) = (card["sessionId"].as_str().filter(|s| !s.is_empty()), truthy(&card["answer"])) {
-        let later: Vec<Value> = (deps.filed_after)(session, card["answer"]["at"].as_i64().unwrap_or(0), LATER_CARDS)
+        let later: Vec<Value> = (deps.filed_after)(session, card["answer"]["at"].as_i64().unwrap_or(0), LATER_CARDS)?
             .into_iter()
             .filter(|c| c["id"] != card["id"])
             .map(|c| json!({"id": c["id"], "kind": kind(&c), "title": c["title"], "status": c["status"], "created": at(&c["createdAt"])}))
@@ -221,7 +221,7 @@ fn whole(card: &Value, deps: &Deps, hidden: bool) -> Value {
     if !after.is_empty() {
         shown.insert("afterwards".into(), Value::Object(after));
     }
-    Value::Object(shown)
+    Ok(Value::Object(shown))
 }
 
 /// An id or its start, as the cards list, the Telegram footer and the answered block show it: `^[0-9a-f][0-9a-f-]{3,35}$`.
@@ -250,7 +250,7 @@ pub(crate) fn lookup(args: &Value, deps: &Deps) -> Result<Value, String> {
                 _ => return Err(format!("`limit` must be a whole number from 1 to {MAX_LIMIT}.")),
             },
         };
-        let cards = (deps.latest_answered)(limit);
+        let cards = (deps.latest_answered)(limit)?;
         let mut out = Map::new();
         out.insert("answered".into(), Value::Array(cards.iter().map(|c| brief(c, hidden(c), zone)).collect()));
         if let Some(h) = hidden_note(&cards) {
@@ -269,7 +269,7 @@ pub(crate) fn lookup(args: &Value, deps: &Deps) -> Result<Value, String> {
     if !is_id_prefix(&reference) {
         return Err("`card` must be a card's id, or at least its first 4 characters (as the cards list shows them).".into());
     }
-    let found = (deps.by_prefix)(&reference, 6);
+    let found = (deps.by_prefix)(&reference, 6)?;
     if found.is_empty() {
         return Err(format!("No card has an id starting with {reference}. Leave `card` out to list the latest answers."));
     }
@@ -285,7 +285,7 @@ pub(crate) fn lookup(args: &Value, deps: &Deps) -> Result<Value, String> {
     }
     let card = exact.unwrap_or(&found[0]);
     let mut out = Map::new();
-    out.insert("card".into(), whole(card, deps, hidden(card)));
+    out.insert("card".into(), whole(card, deps, hidden(card))?);
     if let Some(h) = hidden_note(std::slice::from_ref(card)) {
         out.insert("hidden".into(), json!(h));
     }
@@ -302,9 +302,9 @@ pub(crate) async fn call(s: &Server, session_id: &str, args: &Value) -> Result<V
         let turn_from_phone = provenance.provenance(&id, None).started_by != StartedBy::UserPpm;
         let on_phone = answers_reach_phone(db, &id, turn_from_phone);
         let zone = assistant_zone(db);
-        let by_prefix = |prefix: &str, limit: usize| super::card_store::list_with_id_prefix(db, prefix, limit);
-        let latest = |limit: usize| super::card_store::list_user_answered(db, limit);
-        let after = |session: &str, at: i64, limit: usize| super::card_store::list_session_after(db, session, at, limit);
+        let by_prefix = |prefix: &str, limit: usize| super::card_store::list_with_id_prefix(db, prefix, limit).map_err(|e| e.to_string());
+        let latest = |limit: usize| super::card_store::list_user_answered(db, limit).map_err(|e| e.to_string());
+        let after = |session: &str, at: i64, limit: usize| super::card_store::list_session_after(db, session, at, limit).map_err(|e| e.to_string());
         let detail = |c: &Value| card_relay::detail_in(db, c);
         Ok(lookup(&args, &Deps { by_prefix: &by_prefix, latest_answered: &latest, filed_after: &after, detail: &detail, zone: zone.as_deref(), on_phone }))
     })
@@ -349,14 +349,14 @@ mod tests {
     }
 
     fn run(args: Value, all: &[Value], on_phone: bool, hide: bool) -> Result<Value, String> {
-        let by_prefix = |prefix: &str, limit: usize| all.iter().filter(|c| c["id"].as_str().unwrap().starts_with(prefix)).take(limit).cloned().collect::<Vec<_>>();
+        let by_prefix = |prefix: &str, limit: usize| Ok(all.iter().filter(|c| c["id"].as_str().unwrap().starts_with(prefix)).take(limit).cloned().collect::<Vec<_>>());
         let latest = |limit: usize| {
             let mut mine: Vec<Value> = all.iter().filter(|c| c["answer"]["by"] == "user").cloned().collect();
             mine.sort_by_key(|c| std::cmp::Reverse(c["answer"]["at"].as_i64().unwrap()));
-            mine.into_iter().take(limit).collect::<Vec<_>>()
+            Ok(mine.into_iter().take(limit).collect::<Vec<_>>())
         };
         let after = |session: &str, at: i64, limit: usize| {
-            all.iter().filter(|c| c["sessionId"] == session && c["createdAt"].as_i64().unwrap() > at).take(limit).cloned().collect::<Vec<_>>()
+            Ok(all.iter().filter(|c| c["sessionId"] == session && c["createdAt"].as_i64().unwrap() > at).take(limit).cloned().collect::<Vec<_>>())
         };
         let detail = |_: &Value| if hide { Detail::Title } else { Detail::Full };
         lookup(&args, &Deps { by_prefix: &by_prefix, latest_answered: &latest, filed_after: &after, detail: &detail, zone: Some("Asia/Saigon"), on_phone })
@@ -450,5 +450,25 @@ mod tests {
         assert!(!list["answered"].to_string().contains("Slack #dev"));
         // The same project typed in PPM shows everything.
         assert_eq!(run(json!({"card": MAIN}), &all(), false, true).unwrap()["card"]["choices"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_read_is_an_error_never_an_empty_answer() {
+        let ok = |_: &str, _: usize| Ok::<Vec<Value>, String>(vec![card(MAIN, json!({}))]);
+        let no_prefix = |_: &str, _: usize| Err::<Vec<Value>, String>("prefix read failed".into());
+        let no_latest = |_: usize| Err::<Vec<Value>, String>("latest read failed".into());
+        let ok_latest = |_: usize| Ok::<Vec<Value>, String>(Vec::new());
+        let no_after = |_: &str, _: i64, _: usize| Err::<Vec<Value>, String>("history read failed".into());
+        let ok_after = |_: &str, _: i64, _: usize| Ok::<Vec<Value>, String>(Vec::new());
+        let detail = |_: &Value| Detail::Full;
+        let go = |args: Value, by: &dyn Fn(&str, usize) -> Result<Vec<Value>, String>, latest: &dyn Fn(usize) -> Result<Vec<Value>, String>, after: &dyn Fn(&str, i64, usize) -> Result<Vec<Value>, String>| {
+            lookup(&args, &Deps { by_prefix: by, latest_answered: latest, filed_after: after, detail: &detail, zone: Some("Asia/Saigon"), on_phone: false })
+        };
+        assert_eq!(go(json!({"card": "ad8f1fb8"}), &no_prefix, &ok_latest, &ok_after).unwrap_err(), "prefix read failed");
+        assert_eq!(go(json!({}), &ok, &no_latest, &ok_after).unwrap_err(), "latest read failed");
+        assert_eq!(go(json!({"card": "ad8f1fb8"}), &ok, &ok_latest, &no_after).unwrap_err(), "history read failed");
+        // The same calls with every read succeeding are real answers, empty ones included.
+        assert!(go(json!({"card": "ad8f1fb8"}), &ok, &ok_latest, &ok_after).is_ok());
+        assert!(go(json!({}), &ok, &ok_latest, &ok_after).is_ok());
     }
 }
