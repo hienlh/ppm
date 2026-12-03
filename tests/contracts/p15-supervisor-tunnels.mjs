@@ -15,6 +15,8 @@
 // 8. `SIGUSR1` self-replace tunnel adoption (preserves tunnelPid/shareUrl, reaps orphan connector,
 //    spares `tunnel token` management process) + clean `SIGTERM` teardown.
 // 9. Refusal to adopt a non-cloudflared decoy PID (leaves decoy alive, spawns fresh tunnel).
+// 10. Contradictory DB profiles (`default` vs `dev` `ppm.dev.db`): startup, `retunnel`, and
+//     crash-retry all follow the selected profile DB (zero fake cloudflared starts for disabled dev).
 import { Database } from "bun:sqlite";
 import {
   chmodSync,
@@ -114,11 +116,12 @@ function readProcCmdline(pid) {
   }
 }
 
-function writeTunnelConfig(side, value) {
+function writeTunnelConfig(side, value, profile = null) {
   mkdirSync(HOMES[side], { recursive: true });
   const jsonStr = JSON.stringify(value);
   if (side === "ts") {
-    const db = new Database(join(HOMES.ts, "ppm.db"));
+    const dbName = profile ? `ppm.${profile}.db` : "ppm.db";
+    const db = new Database(join(HOMES.ts, dbName));
     try {
       db.run(
         "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')))",
@@ -128,7 +131,8 @@ function writeTunnelConfig(side, value) {
       db.close();
     }
   } else {
-    const db = new Database(join(HOMES.rs, "ppm-rs.db"));
+    const dbName = profile ? `ppm.${profile}.db` : "ppm-rs.db";
+    const db = new Database(join(HOMES.rs, dbName));
     try {
       db.run("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('tunnel', ?1)", [jsonStr]);
@@ -136,6 +140,14 @@ function writeTunnelConfig(side, value) {
       db.close();
     }
   }
+}
+
+function countFakeCfInvocations(home) {
+  const p = join(home, "fake-cf-invocations.log");
+  if (!existsSync(p)) return 0;
+  return readFileSync(p, "utf8")
+    .split("\n")
+    .filter((l) => l.trim().length > 0).length;
 }
 
 async function fetchHealth(port) {
@@ -253,7 +265,7 @@ function startMockHttpServer(targetPort) {
   };
 }
 
-function spawnSupervisor(side, mockPort, extraEnv = {}) {
+function spawnSupervisor(side, mockPort, extraEnv = {}, extraArgs = []) {
   const port = PORTS[side];
   const notifySocket = `/scratch/${side}-tunnels-notify.sock`;
   const env = {
@@ -273,8 +285,8 @@ function spawnSupervisor(side, mockPort, extraEnv = {}) {
   };
   delete env.INVOCATION_ID;
   const cmd = side === "ts"
-    ? ["/tools/bun", "/oracle/src/index.ts", "__supervise__", String(port), "127.0.0.1"]
-    : ["/tools/ppm-server", "__supervise__", String(port), "127.0.0.1"];
+    ? ["/tools/bun", "/oracle/src/index.ts", "__supervise__", String(port), "127.0.0.1", ...extraArgs]
+    : ["/tools/ppm-server", "__supervise__", String(port), "127.0.0.1", ...extraArgs];
   const proc = Bun.spawn(cmd, {
     stdin: "ignore",
     stdout: "ignore",
@@ -628,6 +640,73 @@ async function exerciseSide(side) {
       replacedShareUrl: typeof stDecoy?.shareUrl === "string" && stDecoy.shareUrl !== "https://decoy-stale.trycloudflare.com",
     };
 
+    // 10. Isolated contradictory-profile check: default DB enabled=true, dev DB (ppm.dev.db) enabled=false.
+    // Startup with `dev --share` must NOT spawn fake cloudflared; flipping via retunnel must follow dev DB;
+    // crashing cloudflared after disabling dev DB (with default DB enabled=true) must NOT respawn.
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    installFakeCloudflared(home);
+    writeTunnelConfig(side, { enabled: true }, null);
+    writeTunnelConfig(side, { enabled: false }, "dev");
+
+    const supDev = spawnSupervisor(side, mock.port, {}, ["dev", "--share"]);
+    trackedPids.add(supDev.pid);
+    const devUp = await waitFor(async () => {
+      const st = readStatus(side);
+      if (!st || st.supervisorPid !== supDev.pid || typeof st.pid !== "number") return false;
+      const h = await fetchHealth(port);
+      return h.status === 200 && h.body?.ok === true;
+    }, 15_000, 100);
+    await Bun.sleep(600);
+    trackCurrent();
+    const stDev1 = readStatus(side);
+    const invAtStartup = countFakeCfInvocations(home);
+
+    // Flip: default disabled, dev enabled -> retunnel MUST spawn tunnel from ppm.dev.db.
+    writeTunnelConfig(side, { enabled: false }, null);
+    writeTunnelConfig(side, { enabled: true }, "dev");
+    const devRetunnelClaimed = await sendRetunnel(side, supDev.pid);
+    const devStartedOnRetunnel = await waitFor(() => {
+      const st = readStatus(side);
+      return (
+        st &&
+        typeof st.tunnelPid === "number" &&
+        isAlive(st.tunnelPid) &&
+        typeof st.shareUrl === "string" &&
+        /^https:\/\/quick-\d+\.trycloudflare\.com$/.test(st.shareUrl)
+      );
+    }, 10_000, 60);
+    trackCurrent();
+    const stDev2 = readStatus(side);
+    const invAfterRetunnel = countFakeCfInvocations(home);
+
+    // Crash-retry path: default enabled=true, dev enabled=false (no retunnel), SIGKILL cloudflared ->
+    // backoff retry must read ppm.dev.db and spawn NO new cloudflared.
+    writeTunnelConfig(side, { enabled: true }, null);
+    writeTunnelConfig(side, { enabled: false }, "dev");
+    const crashedPid = stDev2?.tunnelPid;
+    if (typeof crashedPid === "number" && crashedPid > 0) {
+      try { process.kill(crashedPid, "SIGKILL"); } catch {}
+    }
+    await waitFor(() => !isAlive(crashedPid), 5_000, 50);
+    await Bun.sleep(1600);
+    const invAfterCrashRetry = countFakeCfInvocations(home);
+
+    process.kill(supDev.pid, "SIGTERM");
+    await waitFor(
+      () => !isAlive(supDev.pid) && !isAlive(stDev2?.pid) && !isAlive(stDev2?.edgePid),
+      8_000,
+      80,
+    );
+
+    out.contradictoryProfileIsolation = {
+      devServerReady: Boolean(devUp),
+      profileRecordedAsDev: stDev1?.profile === "dev",
+      noTunnelSpawnedWhenDevDisabled: invAtStartup === 0 && stDev1?.tunnelPid === null && stDev1?.shareUrl === null,
+      retunnelEnabledDevDespiteDefaultDisabled: Boolean(devRetunnelClaimed) && Boolean(devStartedOnRetunnel) && invAfterRetunnel === 1,
+      retryStayedOffWhenDevDisabledDespiteDefaultEnabled: invAfterCrashRetry === invAfterRetunnel,
+    };
+
     return out;
   } finally {
     mock.stop();
@@ -657,6 +736,7 @@ for (const section of [
   "upgradeAdoptAndReap",
   "cleanShutdown",
   "decoyRefusal",
+  "contradictoryProfileIsolation",
 ]) {
   check(`TS==RS ${section}`, JSON.stringify(tsOut[section]) === JSON.stringify(rsOut[section]), {
     ts: tsOut[section],

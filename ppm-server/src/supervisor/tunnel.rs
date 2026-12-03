@@ -283,16 +283,40 @@ pub fn cloudflared_log_path(home: &Path) -> PathBuf {
     home.join("cloudflared.log")
 }
 
-/// Fresh (non-cached) read of `settings.tunnel` from `<home>/ppm-rs.db`.
+/// Resolve the supervisor's SQLite database file for the given profile:
+/// - `None` (default) → `<home>/ppm-rs.db`
+/// - `Some(profile)` (e.g. `"dev"`) → `<home>/ppm.<profile>.db` (matching TS `ppm.<profile>.db`
+///   and `assistant::cli_reference::current_instance`).
+pub fn supervisor_db_path(home: &Path, profile: Option<&str>) -> Result<PathBuf, String> {
+    match profile.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(home.join("ppm-rs.db")),
+        Some(p) => {
+            if p.contains('/') || p.contains('\\') || p.contains("..") || p.contains('\0') {
+                return Err(format!("invalid database profile: {p:?}"));
+            }
+            Ok(home.join(format!("ppm.{p}.db")))
+        }
+    }
+}
+
+/// Fresh (non-cached) read of `settings.tunnel` from the supervisor's selected profile DB.
 ///
-/// - Absent DB file, absent `settings` table, or absent `tunnel` row → `Ok(resolve_tunnel_config(None))`
-///   (`enabled: true`, `mode: "quick"`), matching TS `resolveTunnelConfig(getConfigValue("tunnel"))`.
-/// - Existing DB that cannot be opened or queried (corrupt, unreadable, locked past busy timeout) →
-///   `Err(...)`, so startup logs an error and fails closed (`enabled: false`).
-pub fn read_tunnel_config_fresh(home: &Path) -> Result<ResolvedTunnelConfig, String> {
-    let db_path = home.join("ppm-rs.db");
-    if !db_path.exists() {
-        return Ok(resolve_tunnel_config(None));
+/// - Absent DB file (`ErrorKind::NotFound` via `symlink_metadata`), absent `settings` table, or
+///   absent `tunnel` row → `Ok(resolve_tunnel_config(None))` (`enabled: true`, `mode: "quick"`),
+///   matching TS `resolveTunnelConfig(getConfigValue("tunnel"))`.
+/// - Metadata permission errors (`EACCES`), dangling symlinks, or existing DBs that cannot be
+///   opened/queried → `Err(...)`, so startup logs an error and fails closed (`enabled: false`).
+pub fn read_tunnel_config_fresh(
+    home: &Path,
+    profile: Option<&str>,
+) -> Result<ResolvedTunnelConfig, String> {
+    let db_path = supervisor_db_path(home, profile)?;
+    match fs::symlink_metadata(&db_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(resolve_tunnel_config(None));
+        }
+        Err(e) => return Err(format!("cannot stat {}: {e}", db_path.display())),
     }
     let conn = rusqlite::Connection::open_with_flags(
         &db_path,
@@ -911,7 +935,7 @@ impl TunnelController {
             };
         }
 
-        let cfg = match read_tunnel_config_fresh(&sup.home) {
+        let cfg = match read_tunnel_config_fresh(&sup.home, sup.opts.profile.as_deref()) {
             Ok(c) => c,
             Err(e) => {
                 sup.log(
@@ -1054,7 +1078,7 @@ impl TunnelController {
     /// Handle `retunnel` command: refresh config from DB, reset probe & retry budgets, and either
     /// restart or tear down the tunnel without restarting the server (`supervisor.ts:2651-2680`).
     pub fn handle_retunnel(self: &Arc<Self>, sup: Arc<Supervisor>, public_port: u16) {
-        let cfg = match read_tunnel_config_fresh(&sup.home) {
+        let cfg = match read_tunnel_config_fresh(&sup.home, sup.opts.profile.as_deref()) {
             Ok(c) => c,
             Err(e) => {
                 sup.log(
@@ -1762,7 +1786,7 @@ impl TunnelController {
                 st.tunnel_port = Some(port);
             }
 
-            let config = match read_tunnel_config_fresh(&sup.home) {
+            let config = match read_tunnel_config_fresh(&sup.home, sup.opts.profile.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
                     sup.log(
@@ -2146,7 +2170,7 @@ mod tests {
     fn read_tunnel_config_fresh_defaults_enabled_when_db_or_row_absent_and_errors_on_corrupt_db() {
         let dir = tempfile::tempdir().unwrap();
         // 1. No ppm-rs.db at all -> defaults to enabled=true, mode=quick
-        let c1 = read_tunnel_config_fresh(dir.path()).unwrap();
+        let c1 = read_tunnel_config_fresh(dir.path(), None).unwrap();
         assert!(c1.enabled);
         assert_eq!(c1.mode, "quick");
 
@@ -2154,7 +2178,7 @@ mod tests {
         let db_path = dir.path().join("ppm-rs.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         drop(conn);
-        let c2 = read_tunnel_config_fresh(dir.path()).unwrap();
+        let c2 = read_tunnel_config_fresh(dir.path(), None).unwrap();
         assert!(c2.enabled);
         assert_eq!(c2.mode, "quick");
 
@@ -2162,7 +2186,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])
             .unwrap();
-        let c3 = read_tunnel_config_fresh(dir.path()).unwrap();
+        let c3 = read_tunnel_config_fresh(dir.path(), None).unwrap();
         assert!(c3.enabled);
 
         // 4. Explicit enabled=false -> false
@@ -2171,7 +2195,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let c4 = read_tunnel_config_fresh(dir.path()).unwrap();
+        let c4 = read_tunnel_config_fresh(dir.path(), None).unwrap();
         assert!(!c4.enabled);
 
         // 5. Full named config
@@ -2189,15 +2213,66 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let c5 = read_tunnel_config_fresh(dir.path()).unwrap();
+        let c5 = read_tunnel_config_fresh(dir.path(), None).unwrap();
         assert!(c5.enabled);
         assert_eq!(c5.mode, "named");
         assert_eq!(c5.hostname.as_deref(), Some("ppm.example.com"));
         assert_eq!(c5.token.as_deref(), Some("tok-abc"));
 
-        // 6. Corrupt DB file -> Err (startup fails closed to enabled=false)
+        // 6. Contradictory profile DB: default enabled=true, dev profile ppm.dev.db enabled=false
+        let dev_db_path = dir.path().join("ppm.dev.db");
+        let dev_conn = rusqlite::Connection::open(&dev_db_path).unwrap();
+        dev_conn
+            .execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])
+            .unwrap();
+        dev_conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('tunnel', '{\"enabled\":false}')",
+                [],
+            )
+            .unwrap();
+        drop(dev_conn);
+        let c_dev = read_tunnel_config_fresh(dir.path(), Some("dev")).unwrap();
+        assert!(!c_dev.enabled, "dev profile must read ppm.dev.db, not ppm-rs.db");
+        assert!(read_tunnel_config_fresh(dir.path(), None).unwrap().enabled);
+
+        // 7. Invalid profile name -> Err (never escapes home)
+        assert!(read_tunnel_config_fresh(dir.path(), Some("../escape")).is_err());
+
+        // 8. Corrupt DB file -> Err (startup fails closed to enabled=false)
         fs::write(&db_path, b"not a valid sqlite database file").unwrap();
-        assert!(read_tunnel_config_fresh(dir.path()).is_err());
+        assert!(read_tunnel_config_fresh(dir.path(), None).is_err());
+
+        // 9. Permission error on directory stat -> Err (never misread as absent DB -> enabled=true)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = tempfile::tempdir().unwrap();
+            let sub = locked.path().join("restricted");
+            fs::create_dir(&sub).unwrap();
+            // Create a DB with enabled=false inside the restricted directory.
+            let sub_db = sub.join("ppm-rs.db");
+            let sc = rusqlite::Connection::open(&sub_db).unwrap();
+            sc.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])
+                .unwrap();
+            sc.execute(
+                "INSERT INTO settings (key, value) VALUES ('tunnel', '{\"enabled\":false}')",
+                [],
+            )
+            .unwrap();
+            drop(sc);
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+            let res = read_tunnel_config_fresh(&sub, None);
+            // Restore permissions before asserting so tempdir always cleans up.
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+            // Skip assertion only when running as root (uid 0 bypasses DAC permissions).
+            if rustix::process::geteuid().as_raw() != 0 {
+                assert!(
+                    res.is_err(),
+                    "metadata EACCES must fail closed (Err), not default to enabled=true; got {res:?}"
+                );
+            }
+        }
     }
 
     #[test]
