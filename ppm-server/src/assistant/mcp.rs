@@ -493,6 +493,11 @@ mod tests {
         const NON_ASSISTANT_SESSIONS_TOOLS: &[&str] = &[
             "report_to_assistant",
             "report_withdraw",
+            "manager_spec_status",
+            "manager_spec_review",
+            "manager_spec_task",
+            "manager_spec_run",
+            "manager_spec_setup",
             "session_schedule_create",
             "session_schedule_list",
             "session_schedule_delete",

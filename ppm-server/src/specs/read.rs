@@ -81,7 +81,175 @@ pub(super) fn load(s: &Server, name: &str, path: &str, slug: &str) -> Result<Val
         };
         docs[phase] = json!(load_file(&dir, &format!("{base}.md"), s)?);
     }
-    Ok(json!({"state":state,"docs":docs,"runs":s.spec_runs.active(name,slug),"taskRuns":s.spec_runs.tasks(name,slug),"runLive":s.spec_schedulers.live(name,slug)}))
+    let drawing_hash = match state["designSlug"].as_str().filter(|v| !v.is_empty()) {
+        Some(dslug) => drawing_hash(s, path, dslug)?,
+        None => None,
+    };
+    Ok(json!({
+        "state": state,
+        "docs": docs,
+        "runs": s.spec_runs.active(name, slug),
+        "taskRuns": s.spec_runs.tasks(name, slug),
+        "runLive": s.spec_schedulers.live(name, slug),
+        "drawingHash": drawing_hash
+    }))
+}
+
+fn map_walk_io_err(e: std::io::Error) -> Failure {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => Failure(StatusCode::FORBIDDEN, e.to_string()),
+        std::io::ErrorKind::NotFound => Failure(StatusCode::NOT_FOUND, e.to_string()),
+        _ => internal(e),
+    }
+}
+
+/// Port of TS `drawingHash` (`src/services/specs/spec-design-link.ts` + `safeWalkDesignTree`).
+///
+/// Missing/unresolvable design folders answer `Ok(None)`, matching TS's `try { resolveDesignDir }`.
+/// Once the design root resolves, traversal/read errors propagate (`Err(Failure)`) instead of
+/// masquerading as an empty drawing, and file contents stream through a fixed-size buffer with no
+/// per-file byte limit (matching TS `readDesignFileSafe(entry.abs)` without `maxBytes`).
+pub(super) fn drawing_hash(
+    s: &Server,
+    project_path: &str,
+    design_slug: &str,
+) -> Result<Option<String>, Failure> {
+    let Ok(real_root) =
+        crate::design_comments::store::resolve_design_dir(s, project_path, design_slug)
+    else {
+        return Ok(None);
+    };
+    let mut hasher = Sha256::new();
+    let mut files = 0usize;
+    let mut buf = [0u8; 64 * 1024];
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        s: &Server,
+        real_root: &std::path::Path,
+        dir_abs: &std::path::Path,
+        rel_dir: &str,
+        depth: usize,
+        hasher: &mut Sha256,
+        files: &mut usize,
+        buf: &mut [u8],
+    ) -> Result<(), Failure> {
+        if depth > 32 {
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "Design tree nests deeper than 32 levels".into(),
+            ));
+        }
+        let entries = fs::read_dir(dir_abs).map_err(map_walk_io_err)?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(map_walk_io_err)?;
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            names.push(name);
+        }
+        names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        let dir_fd = crate::platform::open_dir_readonly(dir_abs).map_err(map_walk_io_err)?;
+        for name in names {
+            if depth == 0 && name == ".design" {
+                continue;
+            }
+            let abs = dir_abs.join(&name);
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let meta = match fs::symlink_metadata(&abs) {
+                Ok(m) => m,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(map_walk_io_err(e)),
+            };
+            if crate::storage::platform_win::is_symlink_or_reparse(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                let real = fs::canonicalize(&abs).map_err(map_walk_io_err)?;
+                if !crate::storage::platform_win::path_starts_with(&real, real_root) {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        format!("Entry resolves outside the design: {}", abs.display()),
+                    ));
+                }
+                if s.protected.refuses(&meta).map_err(internal)? {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        "Refusing to read a credential path".into(),
+                    ));
+                }
+                walk(s, real_root, &real, &rel, depth + 1, hasher, files, buf)?;
+            } else if meta.is_file() {
+                if rel == "design.json" {
+                    continue;
+                }
+                let real = fs::canonicalize(&abs).map_err(map_walk_io_err)?;
+                if !crate::storage::platform_win::path_starts_with(&real, real_root) {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        format!("Entry resolves outside the design: {}", abs.display()),
+                    ));
+                }
+                let mut fd =
+                    crate::platform::openat_file_nofollow(&dir_fd, &name).map_err(|e| {
+                        if crate::platform::is_eloop_or_notdir(&e) {
+                            return Failure(
+                                StatusCode::FORBIDDEN,
+                                format!("Not a regular file: {}", abs.display()),
+                            );
+                        }
+                        map_walk_io_err(e)
+                    })?;
+                let st = fd.metadata().map_err(map_walk_io_err)?;
+                if !st.is_file() {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        format!("Not a regular file: {}", abs.display()),
+                    ));
+                }
+                if s.protected.refuses(&st).map_err(internal)? {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        "Refusing to read a credential path".into(),
+                    ));
+                }
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0");
+                loop {
+                    let n = fd.read(buf).map_err(map_walk_io_err)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                hasher.update(b"\0");
+                *files += 1;
+            }
+        }
+        Ok(())
+    }
+    walk(
+        s,
+        &real_root,
+        &real_root,
+        "",
+        0,
+        &mut hasher,
+        &mut files,
+        &mut buf,
+    )?;
+    Ok((files > 0).then(|| format!("{:x}", hasher.finalize())))
 }
 pub(super) async fn view(input: Value) -> Result<Value, Failure> {
     let bytes = serde_json::to_vec(&input).map_err(internal)?;
@@ -127,25 +295,30 @@ pub(crate) async fn detail(s: Server, name: String, slug: String) -> Result<Valu
     view(input).await
 }
 
-pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
+pub(super) fn slugs(s: &Server, name: &str, path: &str) -> Result<Vec<String>, Failure> {
+    let project = Project::open(path.into(), &s.home, name, s.protected.clone())?;
+    let root = match folder(
+        &project.directory(".")?,
+        "specs",
+        "Spec folder missing",
+        "specs/ must be a real directory",
+    ) {
+        Err(Failure(StatusCode::NOT_FOUND, _)) => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut names: Vec<String> = crate::platform::read_dir_names_of_dirs(&root)
+        .map_err(internal)?
+        .into_iter()
+        .filter(|slug| valid(slug))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+pub(super) async fn list_summaries(s: Server, name: String) -> Result<Value, Failure> {
     let rows = api::db(s.clone(), move |db| {
         let path = api::project_path(db, &name)?;
-        let project = Project::open(path.clone().into(), &s.home, &name, s.protected.clone())?;
-        let root = match folder(
-            &project.directory(".")?,
-            "specs",
-            "Spec folder missing",
-            "specs/ must be a real directory",
-        ) {
-            Err(Failure(StatusCode::NOT_FOUND, _)) => return Ok(Vec::new()),
-            other => other?,
-        };
-        let mut names: Vec<String> = crate::platform::read_dir_names_of_dirs(&root)
-            .map_err(internal)?
-            .into_iter()
-            .filter(|slug| valid(slug))
-            .collect();
-        names.sort();
+        let names = slugs(&s, &name, &path)?;
         Ok(names
             .iter()
             .filter_map(|slug| load(&s, &name, &path, slug).ok())
@@ -153,7 +326,11 @@ pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> a
     })
     .await?;
     if rows.is_empty() {
-        return Ok(api::ok(json!([])));
+        return Ok(json!([]));
     }
-    Ok(api::ok(view(Value::Array(rows)).await?))
+    view(Value::Array(rows)).await
+}
+
+pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
+    Ok(api::ok(list_summaries(s, name).await?))
 }
