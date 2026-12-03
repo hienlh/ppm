@@ -20,7 +20,7 @@ impl Ctx<'_> {
     }
     /// Asks for `tool`; `Err` is the final "not approved" answer naming the call's own input.
     pub(crate) async fn approve(&self, tool: &'static str, input: Value, summary: Value) -> Result<(), Refusal> {
-        let verdict = self.ask(Ask { tool, input: input.clone(), summary, always_ask: None }).await;
+        let verdict = self.ask(Ask { tool, input: input.clone(), summary, connection_id: None, touches_private: false, always_ask: None }).await;
         match verdict {
             Verdict::Approved { .. } => Ok(()),
             _ => Err(not_approved_with(tool, &verdict, &input)),
@@ -29,7 +29,7 @@ impl Ctx<'_> {
     /// The same, for a family whose refusals name only `details` (not the whole input), and whose card may be a hard limit
     /// that asks even in Full mode (`always_ask`: why).
     pub(crate) async fn approve_for(&self, tool: &'static str, input: Value, summary: Value, details: Value, always_ask: Option<String>) -> Result<(), Refusal> {
-        let verdict = self.ask(Ask { tool, input, summary, always_ask }).await;
+        let verdict = self.ask(Ask { tool, input, summary, connection_id: None, touches_private: false, always_ask }).await;
         match verdict {
             Verdict::Approved { .. } => Ok(()),
             _ => Err(not_approved_with(tool, &verdict, &details)),

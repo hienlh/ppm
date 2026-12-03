@@ -41,6 +41,7 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.extend(chats);
     let managers: Vec<Value> = serde_json::from_str(include_str!("manager-tools.json")).expect("manager tool definitions");
     tools.extend(managers);
+    tools.push(serde_json::from_str(include_str!("terminal-type-tool.json")).expect("terminal_type definition"));
     if include_settings {
         let settings: Vec<Value> = serde_json::from_str(include_str!("settings-tools.json")).expect("settings tool definitions");
         tools.extend(settings);
@@ -97,10 +98,17 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
     let id=&msg["id"];
     let p=&msg["params"];
     let mut clean_before_call = false;
+    let mut provenance_before_call = None;
     if msg["method"].as_str() == Some("tools/call") {
         if let Some(name) = p["name"].as_str() {
             let turn_session = s.chats.assistant_canonical(&caller);
-            clean_before_call = s.assistant_provenance.is_clean_user_turn(&turn_session);
+            let prov = s.assistant_provenance.provenance(&turn_session, None);
+            clean_before_call = !prov.untrusted
+                && matches!(
+                    prov.started_by,
+                    super::provenance::StartedBy::UserPpm | super::provenance::StartedBy::UserTelegram
+                );
+            provenance_before_call = Some(prov);
             if own_tool_brings_outside_text(name) {
                 s.assistant_provenance.mark_untrusted(&turn_session, UntrustedReason::Read);
             }
@@ -154,6 +162,9 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Ok(text) => text_result(&text, false),
                 Err(error) => text_result(&error, true),
             }
+        }
+        Some("tools/call") if p["name"] == super::terminal_type_tool::TOOL => {
+            super::terminal_type_tool::call(&s, &caller, provenance_before_call.as_ref(), &p["arguments"]).await
         }
         Some("tools/call") if p["name"] == super::org_tools::TOOL => {
             match super::org_tools::call(&s, &p["arguments"]).await {
