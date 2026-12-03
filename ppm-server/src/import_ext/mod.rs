@@ -1,5 +1,6 @@
 //! Extended snapshot importers for the 10 cutover families.
 pub(crate) mod journal;
+pub(crate) mod manager;
 pub(crate) mod org;
 pub(crate) mod schedules;
 pub(crate) mod tasks;
@@ -47,6 +48,10 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     report.add_count("org_rules", o.rules);
     report.add_count("org_rules_history", o.rules_history);
     report.add_count("org_settings", o.settings);
+    let m = manager::import_db(ctx.source, ctx.tx)?;
+    report.add_count("manager_chats", m.chats);
+    report.add_count("manager_approvals", m.approvals);
+    report.add_count("manager_project_settings", m.project_settings);
     Ok(())
 }
 
