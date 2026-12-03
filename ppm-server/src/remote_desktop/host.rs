@@ -893,6 +893,42 @@ fn clipboard_support_for_platform(plat: &str, session: Option<&LinuxSession>) ->
     json!({ "available": false, "action": action })
 }
 
+fn truncate_clipboard_utf16(text: &str, max_utf16: usize) -> String {
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let need = ch.len_utf16();
+        if units + need > max_utf16 {
+            return text[..end].to_string();
+        }
+        units += need;
+        end = idx + ch.len_utf8();
+    }
+    text.to_string()
+}
+
+fn decode_clipboard_output(stdout: &[u8], base64: bool) -> Option<String> {
+    let raw = String::from_utf8_lossy(stdout);
+    let text = if base64 {
+        use base64::Engine as _;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .ok()?;
+        let decoded = String::from_utf8_lossy(&bytes).into_owned();
+        if decoded.is_empty() {
+            return None;
+        }
+        decoded
+    } else {
+        raw.into_owned()
+    };
+    Some(truncate_clipboard_utf16(&text, MAX_CLIPBOARD_CHARS))
+}
+
 pub async fn read_host_clipboard() -> Option<String> {
     let session = detect_linux_session();
     let tool = clipboard_tool(session.as_ref())?;
@@ -917,48 +953,36 @@ pub async fn read_host_clipboard() -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let text = if tool.base64 {
-        use base64::Engine as _;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(trimmed)
-            .ok()?;
-        let decoded = String::from_utf8_lossy(&bytes).into_owned();
-        if decoded.is_empty() {
-            return None;
-        }
-        decoded
-    } else {
-        raw.into_owned()
-    };
-    if text.encode_utf16().count() > MAX_CLIPBOARD_CHARS {
-        return Some(text.chars().take(MAX_CLIPBOARD_CHARS).collect());
-    }
-    Some(text)
+    decode_clipboard_output(&out.stdout, tool.base64)
 }
 
-pub async fn write_host_clipboard(text: &str) -> bool {
-    let session = detect_linux_session();
-    let Some(tool) = clipboard_tool(session.as_ref()) else {
-        return false;
-    };
+async fn write_clipboard_with_tool(
+    tool: &ClipboardTool,
+    session: Option<&LinuxSession>,
+    text: &str,
+    timeout: Duration,
+) -> bool {
     if tool.write.is_empty() {
         return false;
     }
     if tool.base64 && (text.is_empty() || text.encode_utf16().count() > MAX_CLIPBOARD_CHARS) {
         return false;
     }
+    let payload = if tool.base64 {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .encode(text.as_bytes())
+            .into_bytes()
+    } else {
+        text.as_bytes().to_vec()
+    };
     let mut cmd = Command::new(&tool.write[0]);
     cmd.args(&tool.write[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Some(ref s) = session {
+    if let Some(s) = session {
         for (k, v) in linux_session_env(s) {
             cmd.env(k, v);
         }
@@ -966,22 +990,37 @@ pub async fn write_host_clipboard(text: &str) -> bool {
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = if tool.base64 {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .encode(text.as_bytes())
-                .into_bytes()
-        } else {
-            text.as_bytes().to_vec()
-        };
-        let _ = stdin.write_all(&payload).await;
-        let _ = stdin.shutdown().await;
+    let mut stdin = child.stdin.take();
+    let outcome = tokio::time::timeout(timeout, async {
+        if let Some(mut pipe) = stdin.take() {
+            if pipe.write_all(&payload).await.is_err() {
+                return false;
+            }
+            if pipe.shutdown().await.is_err() {
+                return false;
+            }
+            drop(pipe);
+        }
+        matches!(child.wait().await, Ok(st) if st.success())
+    })
+    .await;
+    match outcome {
+        Ok(true) => true,
+        Ok(false) | Err(_) => {
+            drop(stdin);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            false
+        }
     }
-    matches!(
-        tokio::time::timeout(CLIPBOARD_TIMEOUT, child.wait()).await,
-        Ok(Ok(st)) if st.success()
-    )
+}
+
+pub async fn write_host_clipboard(text: &str) -> bool {
+    let session = detect_linux_session();
+    let Some(tool) = clipboard_tool(session.as_ref()) else {
+        return false;
+    };
+    write_clipboard_with_tool(&tool, session.as_ref(), text, CLIPBOARD_TIMEOUT).await
 }
 
 // -----------------------------------------------------------------------------
@@ -2172,5 +2211,94 @@ mod win32_caps_tests {
         assert_eq!(freebsd["displays"], json!([]));
         assert_eq!(freebsd["videoReady"], false);
         assert_eq!(freebsd["inputReady"], false);
+    }
+
+    #[test]
+    fn clipboard_read_bounds_non_bmp_text_by_utf16_code_units() {
+        use base64::Engine as _;
+
+        // 32,769 emoji = 65,538 UTF-16 code units; must truncate to 32,768 emoji (65,536 units).
+        let emoji_over = "😀".repeat(32_769);
+        assert_eq!(emoji_over.encode_utf16().count(), 65_538);
+        let b64 = format!(
+            "{}\r\n",
+            base64::engine::general_purpose::STANDARD.encode(emoji_over.as_bytes())
+        );
+        let decoded = decode_clipboard_output(b64.as_bytes(), true).expect("base64 clipboard");
+        assert_eq!(decoded.chars().count(), 32_768);
+        assert_eq!(decoded.encode_utf16().count(), MAX_CLIPBOARD_CHARS);
+
+        // Plain (non-base64) path enforces the same UTF-16 bound.
+        let plain = decode_clipboard_output(emoji_over.as_bytes(), false).expect("plain clipboard");
+        assert_eq!(plain.chars().count(), 32_768);
+        assert_eq!(plain.encode_utf16().count(), MAX_CLIPBOARD_CHARS);
+
+        // Boundary where a surrogate pair would straddle unit 65,536 keeps valid UTF-8 <= 65,536.
+        let straddle = format!("a{}", "😀".repeat(32_768));
+        assert_eq!(straddle.encode_utf16().count(), 65_537);
+        let bounded = truncate_clipboard_utf16(&straddle, MAX_CLIPBOARD_CHARS);
+        assert_eq!(bounded.chars().count(), 32_768); // 'a' + 32,767 emoji
+        assert_eq!(bounded.encode_utf16().count(), 65_535);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clipboard_write_enforces_single_deadline_on_stalled_helper_and_fails_on_broken_pipe() {
+        // 32,768 emoji = 65,536 UTF-16 units (valid max), 131 KiB UTF-8 -> ~175 KiB base64 payload,
+        // larger than the OS pipe buffer so write_all blocks if the helper never reads stdin.
+        let large_valid = "😀".repeat(32_768);
+        assert_eq!(large_valid.encode_utf16().count(), MAX_CLIPBOARD_CHARS);
+
+        let stalled_tool = ClipboardTool {
+            read: Vec::new(),
+            write: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+            base64: true,
+            install: None,
+        };
+        let start = Instant::now();
+        let ok = write_clipboard_with_tool(
+            &stalled_tool,
+            None,
+            &large_valid,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(!ok, "stalled helper must time out and return false");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stalled helper exceeded deadline: {:?}",
+            start.elapsed()
+        );
+
+        // Helper that exits 0 without consuming stdin causes a broken pipe -> must return false.
+        let closed_stdin_tool = ClipboardTool {
+            read: Vec::new(),
+            write: vec!["sh".into(), "-c".into(), "exit 0".into()],
+            base64: true,
+            install: None,
+        };
+        let ok = write_clipboard_with_tool(
+            &closed_stdin_tool,
+            None,
+            &large_valid,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(!ok, "broken pipe on stdin must return false even if helper exits 0");
+
+        // Helper that consumes stdin succeeds and receives exact UTF-8 base64 payload.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let dest = tmp.path().to_string_lossy().into_owned();
+        let ok_tool = ClipboardTool {
+            read: Vec::new(),
+            write: vec!["sh".into(), "-c".into(), "cat > \"$1\"".into(), "_".into(), dest],
+            base64: true,
+            install: None,
+        };
+        let sample = "hello 😀 tiếng Việt";
+        let ok = write_clipboard_with_tool(&ok_tool, None, sample, Duration::from_secs(2)).await;
+        assert!(ok, "healthy helper must return true");
+        let written = std::fs::read(tmp.path()).unwrap();
+        assert_eq!(decode_clipboard_output(&written, true).as_deref(), Some(sample));
     }
 }
