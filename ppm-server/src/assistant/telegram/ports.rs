@@ -35,6 +35,8 @@ pub struct SendRequest {
     pub origin: &'static str,
     pub provider_id: String,
     pub images: Vec<Image>,
+    /// Quoted historical message or card attached as a `<ppm-reply-v1>` block.
+    pub reply_to: Option<crate::assistant::provenance::DecodedReply>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

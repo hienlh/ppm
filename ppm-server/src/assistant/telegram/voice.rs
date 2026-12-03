@@ -107,6 +107,7 @@ pub struct BundleData {
     pub update_ids: Vec<i64>,
     pub parts: Vec<String>,
     pub images: Vec<Image>,
+    pub quote: Option<super::reply_quote::TelegramQuote>,
     pub voice: Option<String>,
     pub words: Option<VoiceWordsAim>,
 }
