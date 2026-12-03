@@ -9,7 +9,7 @@ mod servers;
 pub(crate) use servers::list_drivers;
 mod server_routes;
 pub(crate) mod ppm_password;
-mod secret_box;
+pub(crate) mod secret_box;
 mod url;
 mod config;
 mod filter_pattern;
@@ -62,6 +62,11 @@ use serde_json::{json, Map, Value};
 use std::{collections::HashMap, path::Path};
 
 type Params = HashMap<String, String>;
+
+pub(crate) fn ensure_schema_for_import(db: &Connection) -> crate::storage::Result<()> {
+    servers::schema(db).map_err(|f| f.1)?;
+    Ok(())
+}
 
 pub fn routes() -> Router<Server> {
     Router::new()
