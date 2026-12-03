@@ -1,9 +1,9 @@
 //! A Claude transcript's lines as the chat's messages: the reference's `parseJsonlTranscript`.
 //!
 //! It is not `chat::history::parse_transcript` (the SDK-history reader): it keeps meta records, shows thinking as its own
-//! message, folds each tool result into the message that made the call, nests a subagent's events under its Agent card and
-//! stamps a compaction's figures on the summary that follows it. Subagent transcripts kept in `<session>/subagents/` are not
-//! merged back (see docs/deviations.md).
+//! message, folds each tool result into the message that made the call, nests a subagent's events under its Agent card,
+//! merges `<session>/subagents/*.jsonl` transcripts when `Options::session_dir` is given, and stamps a compaction's figures
+//! on the summary that follows it.
 use super::appearance::js_trim;
 use regex::Regex;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -323,7 +323,7 @@ fn parse_message(entry: &Value, ordered_message: Option<&Ordered>) -> Msg {
     }
 }
 
-fn is_truthy(v: &Value) -> bool {
+pub(crate) fn is_truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -331,6 +331,16 @@ fn is_truthy(v: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         _ => true,
     }
+}
+
+/// Parse one JSONL record line into a `Msg` (preserving key order for `tool_result` blocks).
+pub(crate) fn parse_entry_line(trimmed: &str, entry: &Value) -> Msg {
+    let ordered: Option<Ordered> = if trimmed.contains("tool_result") {
+        serde_json::from_str::<Ordered>(trimmed).ok()
+    } else {
+        None
+    };
+    parse_message(entry, ordered.as_ref().and_then(|o| o.get("message")))
 }
 
 // ---- folding results into their calls, and subagent events into their cards
@@ -496,6 +506,9 @@ pub(crate) struct Options<'a> {
     pub before_uuid: Option<&'a str>,
     /// Keep only the stretch since the last compaction summary passed.
     pub one_segment: bool,
+    /// Per-session directory (`<session>.jsonl` without `.jsonl`) whose `subagents/` transcripts
+    /// are merged into Agent/Task cards.
+    pub session_dir: Option<&'a std::path::Path>,
 }
 
 pub(crate) fn parse(lines: &[String], opts: &Options) -> Vec<Msg> {
@@ -518,11 +531,13 @@ pub(crate) fn parse(lines: &[String], opts: &Options) -> Vec<Msg> {
         if !entry["uuid"].as_str().is_some_and(|u| !u.is_empty()) || !is_truthy(&entry["message"]) {
             continue;
         }
-        let ordered: Option<Ordered> = if trimmed.contains("tool_result") { serde_json::from_str::<Ordered>(trimmed).ok() } else { None };
-        parsed.push(parse_message(&entry, ordered.as_ref().and_then(|o| o.get("message"))));
+        parsed.push(parse_entry_line(trimmed, &entry));
     }
     let mut merged = merge_tool_results(parsed);
     nest_across_messages(&mut merged);
+    if let Some(dir) = opts.session_dir {
+        super::subagent_merge::merge_subagent_children_msgs(dir, &mut merged);
+    }
     let found = compactions(lines);
     if !found.is_empty() {
         for msg in merged.iter_mut() {

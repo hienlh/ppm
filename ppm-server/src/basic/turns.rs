@@ -873,8 +873,11 @@ pub(crate) fn read_lines(file: &mut File, from: u64, to: u64) -> std::io::Result
 }
 
 /// One turn's messages from its lines, each compaction shown as one marker.
-pub(crate) fn parse_turn(lines: &[String], summaries: &HashSet<String>) -> Vec<Value> {
-    let parsed = super::jsonl_parse::parse(lines, &super::jsonl_parse::Options { before_uuid: None, one_segment: false });
+pub(crate) fn parse_turn(lines: &[String], summaries: &HashSet<String>, session_dir: Option<&std::path::Path>) -> Vec<Value> {
+    let parsed = super::jsonl_parse::parse(
+        lines,
+        &super::jsonl_parse::Options { before_uuid: None, one_segment: false, session_dir },
+    );
     let mut out: Vec<Value> = Vec::new();
     for msg in parsed {
         if msg.compaction.is_none() && !summaries.contains(&msg.id) {
@@ -902,7 +905,8 @@ fn read_turn(path: &std::path::Path, from: u64, to: u64, summaries: &HashSet<Str
 
 fn read_turn_capped(path: &std::path::Path, from: u64, to: u64, summaries: &HashSet<String>, cap: u64) -> std::io::Result<Vec<Value>> {
     let mut file = File::open(path)?;
-    Ok(parse_turn(&read_lines(&mut file, from, to.min(from.saturating_add(cap)))?, summaries))
+    let session_dir = path.with_extension("");
+    Ok(parse_turn(&read_lines(&mut file, from, to.min(from.saturating_add(cap)))?, summaries, Some(&session_dir)))
 }
 
 async fn window(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Result<Json<Value>, TurnError> {

@@ -27,6 +27,7 @@ pub mod settings_ai;
 pub mod settings_config;
 pub mod settings_mcp;
 pub mod settings_store;
+pub mod subagent_merge;
 pub mod system_info;
 pub mod system_procs;
 pub mod tags;

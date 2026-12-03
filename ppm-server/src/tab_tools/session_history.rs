@@ -280,7 +280,8 @@ fn read_against_capped(path: &std::path::Path, view: &View, running: bool, ids: 
             }
             lines.extend(part);
         }
-        let messages = if view.provider == "codex" { codex_turns::rollout_messages(&lines) } else { turns::parse_turn(&lines, &view.summaries) };
+        let session_dir = path.with_extension("");
+        let messages = if view.provider == "codex" { codex_turns::rollout_messages(&lines) } else { turns::parse_turn(&lines, &view.summaries, Some(&session_dir)) };
         out.turns.push((all[index].clone(), messages));
     }
     Ok(view.unchanged(path).then_some(out))

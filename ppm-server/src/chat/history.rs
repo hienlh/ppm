@@ -141,6 +141,9 @@ pub(crate) fn parse_transcript(s:&Server,path:&std::path::Path,id:&str)->Result<
         }
         history.push(m)
     }
+    let session_dir = path.with_extension("");
+    crate::basic::subagent_merge::merge_subagent_children_values(&session_dir, &mut history);
+    crate::basic::subagent_merge::apply_background_agent_status(&mut history);
     if config==json!({}) {config=Value::Null;}
     Ok(Some((history, config)))
 }

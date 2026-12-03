@@ -1,0 +1,865 @@
+//! Subagent transcript indexing, history merging, background-agent status stamping, and live nested
+//! subagent tailing for Claude sessions.
+//!
+//! Exact port of pinned TS (`b22b8718`):
+//! - `src/services/team-member-activity/subagent-transcript-index.ts` (`listSubagentTranscripts`, `groupSubagentsByCard`)
+//! - `src/services/subagent-transcript-merger.ts` (`createAgentTranscriptLineParser`, `parseAgentTranscriptTimed`, `mergeSubagentChildren`)
+//! - `src/shared/background-agent-status.ts` (`isAsyncAgentLaunchAck`, `parseTaskNotifications`, `applyBackgroundAgentStatus`)
+//! - `src/services/nested-subagent-spy.ts` (`NestedSubagentSpy`)
+use super::appearance::js_trim;
+use super::jsonl_parse::{is_truthy, parse_entry_line, Msg};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::UNIX_EPOCH,
+};
+
+/// Payload guards matching TS `subagent-transcript-merger.ts`.
+pub(crate) const MAX_CHILDREN_PER_AGENT: usize = 2000;
+const MAX_CHILD_OUTPUT_CHARS: usize = 50_000;
+/// Consistent with `ppm-rs` 50 MiB bounded transcript read limit (`docs/deviations.md`).
+const MAX_SUBAGENT_TRANSCRIPT_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_META_BYTES: u64 = 1024 * 1024;
+const LAUNCH_ACK: &str = "Async agent launched successfully";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubagentTranscriptEntry {
+    pub name: Option<String>,
+    pub agent_type: Option<String>,
+    pub description: Option<String>,
+    pub model: Option<String>,
+    pub tool_use_id: Option<String>,
+    pub agent_id: String,
+    pub parent_agent_id: Option<String>,
+    pub transcript_path: PathBuf,
+    pub size_bytes: u64,
+    pub modified_at_ms: i64,
+}
+
+fn non_empty_str(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Read every `*.meta.json` in `subagents_dir` paired with a sibling regular `*.jsonl` file.
+/// Uses `open_regular_nofollow` on both files so symlinks escaping the folder are skipped.
+pub(crate) fn list_subagent_transcripts(subagents_dir: &Path) -> Vec<SubagentTranscriptEntry> {
+    let Ok(rd) = std::fs::read_dir(subagents_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".meta.json"))
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    for file in files {
+        let Some(stem) = file.strip_suffix(".meta.json") else {
+            continue;
+        };
+        let transcript_path = subagents_dir.join(format!("{stem}.jsonl"));
+        let Ok(transcript_file) = crate::platform::open_regular_nofollow(&transcript_path) else {
+            continue;
+        };
+        let (size_bytes, modified_at_ms) = match transcript_file.metadata() {
+            Ok(st) if st.is_file() => {
+                let mtime = st
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                (st.len(), mtime)
+            }
+            _ => continue,
+        };
+
+        let meta: Value = crate::platform::open_regular_nofollow(&subagents_dir.join(&file))
+            .ok()
+            .and_then(|f| {
+                let mut raw = Vec::new();
+                f.take(MAX_META_BYTES).read_to_end(&mut raw).ok()?;
+                serde_json::from_slice::<Value>(&raw).ok()
+            })
+            .unwrap_or_else(|| json!({}));
+
+        let agent_id = stem.strip_prefix("agent-").unwrap_or(stem).to_owned();
+        out.push(SubagentTranscriptEntry {
+            name: non_empty_str(&meta["name"]),
+            agent_type: non_empty_str(&meta["agentType"]),
+            description: non_empty_str(&meta["description"]),
+            model: non_empty_str(&meta["model"]),
+            tool_use_id: non_empty_str(&meta["toolUseId"]),
+            agent_id,
+            parent_agent_id: non_empty_str(&meta["parentAgentId"]),
+            transcript_path,
+            size_bytes,
+            modified_at_ms,
+        });
+    }
+    out
+}
+
+/// Group every subagent transcript under its root session-level Agent/Task card's `toolUseId`.
+/// Entries in each group are ordered root first, then descendants by depth (stable on ties).
+/// Orphans (missing parent meta), roots without `toolUseId`, and cycles are dropped.
+pub(crate) fn group_subagents_by_card(
+    subagents_dir: &Path,
+) -> HashMap<String, Vec<SubagentTranscriptEntry>> {
+    let entries = list_subagent_transcripts(subagents_dir);
+    let by_id: HashMap<&str, &SubagentTranscriptEntry> =
+        entries.iter().map(|e| (e.agent_id.as_str(), e)).collect();
+
+    let root_of = |entry: &SubagentTranscriptEntry| -> Option<(String, usize)> {
+        let mut cur = entry;
+        let mut depth = 0usize;
+        let mut seen = HashSet::new();
+        while let Some(pid) = cur.parent_agent_id.as_deref().filter(|s| !s.is_empty()) {
+            if !seen.insert(cur.agent_id.as_str()) {
+                return None; // cyclic metas
+            }
+            let Some(&parent) = by_id.get(pid) else {
+                return None; // parent meta missing
+            };
+            cur = parent;
+            depth += 1;
+        }
+        cur.tool_use_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|id| (id.to_owned(), depth))
+    };
+
+    let mut groups: HashMap<String, Vec<(SubagentTranscriptEntry, usize)>> = HashMap::new();
+    for entry in &entries {
+        let Some((root_key, depth)) = root_of(entry) else {
+            continue;
+        };
+        groups
+            .entry(root_key)
+            .or_default()
+            .push((entry.clone(), depth));
+    }
+
+    let mut out = HashMap::with_capacity(groups.len());
+    for (key, mut list) in groups {
+        list.sort_by_key(|(_, depth)| *depth);
+        out.insert(key, list.into_iter().map(|(e, _)| e).collect());
+    }
+    out
+}
+
+/// One child event plus the transcript record time it came from (epoch ms).
+#[derive(Clone, Debug)]
+pub(crate) struct TimedChatEvent {
+    pub ts: i64,
+    pub ev: Value,
+}
+
+fn parse_iso_ms(text: &str) -> Option<i64> {
+    text.parse::<jiff::Timestamp>()
+        .ok()
+        .map(|t| t.as_millisecond())
+}
+
+/// Truncate a string at `max_units` UTF-16 code units (matching JS `str.length` / `str.slice`),
+/// returning `Some(truncated + "\n… [truncated]")` only when over the limit.
+fn truncate_child_output(s: &str, max_units: usize) -> Option<String> {
+    if s.len() <= max_units {
+        return None;
+    }
+    let mut units = 0usize;
+    let mut cut_byte = None;
+    for (byte_idx, ch) in s.char_indices() {
+        let w = ch.len_utf16();
+        if units + w > max_units {
+            cut_byte = Some(byte_idx);
+            break;
+        }
+        units += w;
+    }
+    let cut = cut_byte?;
+    let mut out = String::with_capacity(cut + 16);
+    out.push_str(&s[..cut]);
+    out.push_str("\n… [truncated]");
+    Some(out)
+}
+
+/// Incremental parser for one agent transcript (`createAgentTranscriptLineParser`).
+pub(crate) struct AgentTranscriptLineParser {
+    is_first_user: bool,
+    max_events: usize,
+    emitted: usize,
+    last_ts: i64,
+}
+
+impl AgentTranscriptLineParser {
+    pub(crate) fn new(mid_file: bool, max_events: usize) -> Self {
+        Self {
+            is_first_user: !mid_file,
+            max_events,
+            emitted: 0,
+            last_ts: 0,
+        }
+    }
+
+    pub(crate) fn feed(&mut self, line: &str) -> Vec<TimedChatEvent> {
+        let mut out = Vec::new();
+        let trimmed = js_trim(line);
+        if trimmed.is_empty() || self.emitted >= self.max_events {
+            return out;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            return out;
+        };
+        let kind = entry["type"].as_str().unwrap_or("");
+        if kind != "user" && kind != "assistant" {
+            return out;
+        }
+        if !is_truthy(&entry["message"]) {
+            return out;
+        }
+        // First user record is the spawn prompt — skipped unless it carries a tool_result,
+        // BEFORE updating `last_ts` so untimed following records inherit 0 (matches TS).
+        if kind == "user" && self.is_first_user {
+            self.is_first_user = false;
+            let has_tool_result = entry["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"));
+            if !has_tool_result {
+                return out;
+            }
+        }
+        if let Some(ts) = entry["timestamp"].as_str().and_then(parse_iso_ms) {
+            self.last_ts = ts;
+        }
+        let parsed = parse_entry_line(trimmed, &entry);
+        for mut ev in parsed.events.unwrap_or_default() {
+            if self.emitted >= self.max_events {
+                break;
+            }
+            if ev["type"] == "tool_result" {
+                if let Some(truncated) = ev["output"]
+                    .as_str()
+                    .and_then(|s| truncate_child_output(s, MAX_CHILD_OUTPUT_CHARS))
+                {
+                    ev["output"] = Value::String(truncated);
+                }
+            }
+            out.push(TimedChatEvent { ts: self.last_ts, ev });
+            self.emitted += 1;
+        }
+        out
+    }
+}
+
+/// Parse one whole agent transcript into timed child events (file order, bounded at 50 MiB).
+pub(crate) fn parse_agent_transcript_timed(path: &Path) -> Vec<TimedChatEvent> {
+    let Ok(file) = crate::platform::open_regular_nofollow(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_SUBAGENT_TRANSCRIPT_BYTES {
+        return Vec::new();
+    }
+    let mut parser = AgentTranscriptLineParser::new(false, MAX_CHILDREN_PER_AGENT);
+    let mut out = Vec::new();
+    let reader = BufReader::new(file.take(meta.len()));
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        out.extend(parser.feed(&line));
+        if parser.emitted >= parser.max_events {
+            break;
+        }
+    }
+    out
+}
+
+fn merge_events_with_groups(
+    events: &mut [Value],
+    groups: &HashMap<String, Vec<SubagentTranscriptEntry>>,
+) {
+    for ev in events.iter_mut() {
+        if ev["type"] != "tool_use"
+            || !matches!(ev["tool"].as_str(), Some("Agent" | "Task"))
+        {
+            continue;
+        }
+        let Some(tool_use_id) = ev["toolUseId"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(group) = groups.get(tool_use_id) else {
+            continue;
+        };
+        ev["transcriptAvailable"] = json!(true);
+        let mut timed = Vec::new();
+        for agent in group {
+            timed.extend(parse_agent_transcript_timed(&agent.transcript_path));
+        }
+        // Rust's slice sort is stable: same-timestamp events keep transcript order.
+        timed.sort_by_key(|t| t.ts);
+        if !timed.is_empty() {
+            ev["children"] = Value::Array(timed.into_iter().map(|t| t.ev).collect());
+        }
+    }
+}
+
+/// Attach `<session_dir>/subagents/*.jsonl` children to matching Agent/Task `tool_use` events on `Msg`s.
+pub(crate) fn merge_subagent_children_msgs(session_dir: &Path, messages: &mut [Msg]) {
+    let groups = group_subagents_by_card(&session_dir.join("subagents"));
+    if groups.is_empty() {
+        return;
+    }
+    for msg in messages.iter_mut() {
+        if let Some(events) = msg.events.as_mut() {
+            merge_events_with_groups(events, &groups);
+        }
+    }
+}
+
+/// Attach `<session_dir>/subagents/*.jsonl` children to matching Agent/Task `tool_use` events on JSON messages.
+pub(crate) fn merge_subagent_children_values(session_dir: &Path, messages: &mut [Value]) {
+    let groups = group_subagents_by_card(&session_dir.join("subagents"));
+    if groups.is_empty() {
+        return;
+    }
+    for msg in messages.iter_mut() {
+        if let Some(events) = msg.get_mut("events").and_then(Value::as_array_mut) {
+            merge_events_with_groups(events, &groups);
+        }
+    }
+}
+
+// ---- Background agent status (`src/shared/background-agent-status.ts`) ----
+
+pub(crate) fn is_async_agent_launch_ack(output: Option<&str>) -> bool {
+    output.is_some_and(|s| s.contains(LAUNCH_ACK))
+}
+
+fn is_terminal_agent_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "stopped")
+}
+
+pub(crate) fn parse_task_notifications(content: &str) -> HashMap<String, &'static str> {
+    static NOTIF_RE: OnceLock<Regex> = OnceLock::new();
+    static TOOL_ID_RE: OnceLock<Regex> = OnceLock::new();
+    static STATUS_RE: OnceLock<Regex> = OnceLock::new();
+    let mut out = HashMap::new();
+    if !content.contains("<task-notification>") {
+        return out;
+    }
+    let notif_re = NOTIF_RE
+        .get_or_init(|| Regex::new(r"(?s)<task-notification>(.*?)</task-notification>").unwrap());
+    let id_re =
+        TOOL_ID_RE.get_or_init(|| Regex::new(r"(?s)<tool-use-id>(.*?)</tool-use-id>").unwrap());
+    let status_re = STATUS_RE.get_or_init(|| Regex::new(r"(?s)<status>(.*?)</status>").unwrap());
+    for caps in notif_re.captures_iter(content) {
+        let body = &caps[1];
+        let Some(tool_use_id) = id_re
+            .captures(body)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(status) = status_re
+            .captures(body)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim())
+        else {
+            continue;
+        };
+        if !is_terminal_agent_status(status) {
+            continue;
+        }
+        let canonical = match status {
+            "completed" => "completed",
+            "failed" => "failed",
+            "stopped" => "stopped",
+            _ => continue,
+        };
+        out.insert(tool_use_id.to_owned(), canonical);
+    }
+    out
+}
+
+/// Stamp `bgStatus` onto backgrounded Agent/Task `tool_use` events from `<task-notification>` user messages.
+pub(crate) fn apply_background_agent_status(messages: &mut [Value]) {
+    let mut statuses: HashMap<String, &'static str> = HashMap::new();
+    for msg in messages.iter() {
+        if msg["role"] != "user" {
+            continue;
+        }
+        let Some(content) = msg["content"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        for (id, status) in parse_task_notifications(content) {
+            statuses.insert(id, status);
+        }
+    }
+    if statuses.is_empty() {
+        return;
+    }
+    for msg in messages.iter_mut() {
+        let Some(events) = msg.get_mut("events").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for ev in events.iter_mut() {
+            if ev["type"] != "tool_use"
+                || !matches!(ev["tool"].as_str(), Some("Agent" | "Task"))
+            {
+                continue;
+            }
+            if let Some(status) = ev["toolUseId"].as_str().and_then(|id| statuses.get(id)) {
+                ev["bgStatus"] = json!(status);
+            }
+        }
+    }
+}
+
+// ---- Live nested subagent spy (`src/services/nested-subagent-spy.ts`) ----
+
+struct TranscriptTail {
+    bytes_read: u64,
+    /// Unterminated trailing bytes kept raw so a split multi-byte UTF-8 char survives across chunks.
+    pending: Vec<u8>,
+    parser: AgentTranscriptLineParser,
+}
+
+struct CardSpy {
+    tails: HashMap<String, TranscriptTail>,
+}
+
+/// Tails nested subagent transcripts (`parentAgentId` set) under `<session_dir>/subagents/` for
+/// open top-level Agent/Task cards and emits child events stamped with `parentToolUseId = card_id`.
+pub(crate) struct NestedSubagentSpy {
+    subagents_dir: PathBuf,
+    cards: HashMap<String, CardSpy>,
+    card_order: Vec<String>,
+}
+
+fn read_appended(path: &Path, tail: &mut TranscriptTail) -> Option<Vec<u8>> {
+    let mut file = crate::platform::open_regular_nofollow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.len().min(MAX_SUBAGENT_TRANSCRIPT_BYTES);
+    if size <= tail.bytes_read {
+        return None;
+    }
+    let to_read = (size - tail.bytes_read) as usize;
+    file.seek(SeekFrom::Start(tail.bytes_read)).ok()?;
+    let mut buf = vec![0u8; to_read];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    tail.bytes_read += n as u64;
+    if n == 0 { None } else { Some(buf) }
+}
+
+fn drain_lines(tail: &mut TranscriptTail, chunk: Vec<u8>) -> Vec<String> {
+    let all = if tail.pending.is_empty() {
+        chunk
+    } else {
+        let mut combined = std::mem::take(&mut tail.pending);
+        combined.extend_from_slice(&chunk);
+        combined
+    };
+    let Some(last_nl) = all.iter().rposition(|&b| b == b'\n') else {
+        tail.pending = all;
+        return Vec::new();
+    };
+    tail.pending = all[last_nl + 1..].to_vec();
+    String::from_utf8_lossy(&all[..last_nl])
+        .split('\n')
+        .map(str::to_owned)
+        .collect()
+}
+
+fn stamp_parent_tool_use_id(mut ev: Value, card_tool_use_id: &str) -> Value {
+    if matches!(
+        ev["type"].as_str(),
+        Some("text" | "thinking" | "tool_use" | "tool_result")
+    ) {
+        ev["parentToolUseId"] = json!(card_tool_use_id);
+    }
+    ev
+}
+
+impl NestedSubagentSpy {
+    pub(crate) fn new(session_dir: PathBuf) -> Self {
+        Self {
+            subagents_dir: session_dir.join("subagents"),
+            cards: HashMap::new(),
+            card_order: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+    }
+
+    pub(crate) fn start_card(&mut self, card_tool_use_id: &str) {
+        if self.cards.contains_key(card_tool_use_id) {
+            return;
+        }
+        self.cards.insert(
+            card_tool_use_id.to_owned(),
+            CardSpy { tails: HashMap::new() },
+        );
+        self.card_order.push(card_tool_use_id.to_owned());
+    }
+
+    /// One poll across all open cards: scan `subagents/` once, drain appended lines from nested agents.
+    pub(crate) fn tick(&mut self) -> Vec<Value> {
+        if self.cards.is_empty() {
+            return Vec::new();
+        }
+        let groups = group_subagents_by_card(&self.subagents_dir);
+        if groups.is_empty() {
+            return Vec::new();
+        }
+        let mut emitted = Vec::new();
+        for card_id in &self.card_order {
+            let Some(card) = self.cards.get_mut(card_id) else {
+                continue;
+            };
+            let Some(group) = groups.get(card_id) else {
+                continue;
+            };
+            for agent in group {
+                // Depth-1 (the card's own agent) is already streamed live by the CLI.
+                if agent.parent_agent_id.is_none() {
+                    continue;
+                }
+                let tail = card.tails.entry(agent.agent_id.clone()).or_insert_with(|| {
+                    TranscriptTail {
+                        bytes_read: 0,
+                        pending: Vec::new(),
+                        parser: AgentTranscriptLineParser::new(false, MAX_CHILDREN_PER_AGENT),
+                    }
+                });
+                let Some(chunk) = read_appended(&agent.transcript_path, tail) else {
+                    continue;
+                };
+                for line in drain_lines(tail, chunk) {
+                    for timed in tail.parser.feed(&line) {
+                        emitted.push(stamp_parent_tool_use_id(timed.ev, card_id));
+                    }
+                }
+            }
+        }
+        emitted
+    }
+
+    /// Final drain and stop for one open card.
+    pub(crate) fn stop_card(&mut self, card_tool_use_id: &str) -> Vec<Value> {
+        if !self.cards.contains_key(card_tool_use_id) {
+            return Vec::new();
+        }
+        let drained = self.tick();
+        self.cards.remove(card_tool_use_id);
+        self.card_order.retain(|id| id != card_tool_use_id);
+        drained
+    }
+
+    /// Final drain and stop for every open card in the session.
+    pub(crate) fn stop_all(&mut self) -> Vec<Value> {
+        if self.cards.is_empty() {
+            return Vec::new();
+        }
+        let drained = self.tick();
+        self.cards.clear();
+        self.card_order.clear();
+        drained
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    fn write_agent(dir: &Path, id: &str, meta: Value, lines: &[Value]) {
+        fs::write(
+            dir.join(format!("agent-{id}.meta.json")),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let mut body = String::new();
+        for l in lines {
+            body.push_str(&serde_json::to_string(l).unwrap());
+            body.push('\n');
+        }
+        fs::write(dir.join(format!("agent-{id}.jsonl")), body).unwrap();
+    }
+
+    #[test]
+    fn group_subagents_by_card_matches_ts_all_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // 1. Chain r -> c -> g keyed by root's toolUseId, root first then by depth
+        write_agent(dir, "r", json!({"toolUseId": "toolu_card", "spawnDepth": 1}), &[]);
+        write_agent(dir, "c", json!({"parentAgentId": "r", "spawnDepth": 2}), &[]);
+        write_agent(dir, "g", json!({"parentAgentId": "c", "spawnDepth": 3}), &[]);
+        let groups = group_subagents_by_card(dir);
+        let ids: Vec<&str> = groups["toolu_card"].iter().map(|e| e.agent_id.as_str()).collect();
+        assert_eq!(ids, vec!["r", "c", "g"]);
+        assert!(groups["toolu_card"][0].parent_agent_id.is_none());
+        assert_eq!(groups["toolu_card"][1].parent_agent_id.as_deref(), Some("r"));
+
+        // 2. Separate cards + nested agent with local toolUseId still attaches to root card
+        let tmp2 = tempfile::tempdir().unwrap();
+        write_agent(tmp2.path(), "a", json!({"toolUseId": "toolu_a"}), &[]);
+        write_agent(tmp2.path(), "b", json!({"toolUseId": "toolu_b"}), &[]);
+        write_agent(tmp2.path(), "a2", json!({"toolUseId": "toolu_local", "parentAgentId": "a"}), &[]);
+        let g2 = group_subagents_by_card(tmp2.path());
+        assert_eq!(
+            g2["toolu_a"].iter().map(|e| e.agent_id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "a2"]
+        );
+        assert_eq!(
+            g2["toolu_b"].iter().map(|e| e.agent_id.as_str()).collect::<Vec<_>>(),
+            vec!["b"]
+        );
+        assert!(!g2.contains_key("toolu_local"));
+
+        // 3. Drops orphans, roots without toolUseId, and cycles
+        let tmp3 = tempfile::tempdir().unwrap();
+        write_agent(tmp3.path(), "orphan", json!({"parentAgentId": "missing"}), &[]);
+        write_agent(tmp3.path(), "noid", json!({}), &[]);
+        write_agent(tmp3.path(), "x", json!({"parentAgentId": "y"}), &[]);
+        write_agent(tmp3.path(), "y", json!({"parentAgentId": "x"}), &[]);
+        assert!(group_subagents_by_card(tmp3.path()).is_empty());
+
+        // 4. Missing dir returns empty
+        assert!(group_subagents_by_card(&tmp3.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn merge_subagent_children_interleaves_nested_by_timestamp_and_stamps_available() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+
+        // Depth-1 agent with spawn prompt skipped
+        write_agent(
+            &sub,
+            "a1",
+            json!({"agentType": "general-purpose", "toolUseId": "toolu_parent1"}),
+            &[
+                json!({"type": "user", "uuid": "u0", "message": {"role": "user", "content": "You are an agent, do things"}}),
+                json!({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "tool_use", "id": "toolu_c1", "name": "Bash", "input": {"command": "echo hi"}}]}}),
+                json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_c1", "content": "hi"}]}}),
+                json!({"type": "assistant", "uuid": "a2", "message": {"content": [{"type": "text", "text": "done"}]}}),
+            ],
+        );
+        // Meta without matching transcript — must be ignored
+        fs::write(
+            sub.join("agent-a2.meta.json"),
+            json!({"toolUseId": "toolu_ghost"}).to_string(),
+        )
+        .unwrap();
+        // Empty transcript on disk — transcriptAvailable stamped without touching children
+        write_agent(&sub, "empty", json!({"toolUseId": "toolu_empty"}), &[]);
+
+        // Nested chain n1 (depth 1) -> n2 (depth 2) interleaved by timestamp
+        write_agent(
+            &sub,
+            "n1",
+            json!({"agentType": "reviewer", "toolUseId": "toolu_parent2", "spawnDepth": 1}),
+            &[
+                json!({"type": "user", "uuid": "u0", "timestamp": "2026-09-07T07:07:40.000Z", "message": {"role": "user", "content": "spawn prompt n1"}}),
+                json!({"type": "assistant", "uuid": "a1", "timestamp": "2026-09-07T07:07:41.000Z", "message": {"content": [{"type": "tool_use", "id": "toolu_skill", "name": "Skill", "input": {"skill": "code-review"}}]}}),
+                json!({"type": "user", "uuid": "u1", "timestamp": "2026-09-07T07:20:00.000Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_skill", "content": "review done"}]}}),
+                json!({"type": "assistant", "uuid": "a2", "timestamp": "2026-09-07T07:20:01.000Z", "message": {"content": [{"type": "text", "text": "all good"}]}}),
+            ],
+        );
+        write_agent(
+            &sub,
+            "n2",
+            json!({"agentType": "general-purpose", "parentAgentId": "n1", "spawnDepth": 2}),
+            &[
+                json!({"type": "user", "uuid": "u0", "timestamp": "2026-09-07T07:10:00.000Z", "message": {"role": "user", "content": "spawn prompt n2"}}),
+                json!({"type": "assistant", "uuid": "a1", "timestamp": "2026-09-07T07:10:01.000Z", "message": {"content": [{"type": "tool_use", "id": "toolu_grep", "name": "Grep", "input": {"pattern": "foo"}}]}}),
+                json!({"type": "user", "uuid": "u1", "timestamp": "2026-09-07T07:10:02.000Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_grep", "content": "match"}]}}),
+            ],
+        );
+
+        let mut messages = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "events": [
+                {"type": "tool_use", "tool": "Agent", "toolUseId": "toolu_parent1", "input": {}, "children": [{"type": "text", "content": "stale"}]},
+                {"type": "tool_use", "tool": "Agent", "toolUseId": "toolu_ghost", "input": {}},
+                {"type": "tool_use", "tool": "Task", "toolUseId": "toolu_empty", "input": {}},
+                {"type": "tool_use", "tool": "Agent", "toolUseId": "toolu_parent2", "input": {}}
+            ]
+        })];
+        merge_subagent_children_values(tmp.path(), &mut messages);
+
+        let evs = messages[0]["events"].as_array().unwrap();
+        // parent1: replaced stale children, skipped spawn prompt
+        assert_eq!(evs[0]["transcriptAvailable"], true);
+        let c1 = evs[0]["children"].as_array().unwrap();
+        assert_eq!(c1.len(), 3);
+        assert_eq!(c1[0]["tool"], "Bash");
+        assert_eq!(c1[1]["output"], "hi");
+        assert_eq!(c1[2]["content"], "done");
+
+        // ghost: ignored
+        assert!(evs[1].get("transcriptAvailable").is_none());
+        assert!(evs[1].get("children").is_none());
+
+        // empty: transcriptAvailable stamped, children untouched
+        assert_eq!(evs[2]["transcriptAvailable"], true);
+        assert!(evs[2].get("children").is_none());
+
+        // parent2: depth-1 and depth-2 interleaved in timestamp order, both spawn prompts skipped
+        assert_eq!(evs[3]["transcriptAvailable"], true);
+        let c2 = evs[3]["children"].as_array().unwrap();
+        let summary: Vec<String> = c2
+            .iter()
+            .map(|c| match c["type"].as_str().unwrap() {
+                "tool_use" => format!("use:{}", c["tool"].as_str().unwrap()),
+                "tool_result" => format!("res:{}", c["toolUseId"].as_str().unwrap()),
+                other => other.to_owned(),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec!["use:Skill", "use:Grep", "res:toolu_grep", "res:toolu_skill", "text"]
+        );
+        assert!(!c2.iter().any(|c| c["content"].as_str().is_some_and(|s| s.contains("spawn prompt"))));
+    }
+
+    #[test]
+    fn agent_line_parser_mid_file_and_truncation() {
+        let t1 = "2026-10-01T10:00:00.000Z";
+        let l1 = json!({"type": "user", "timestamp": t1, "message": {"role": "user", "content": "You are an agent"}}).to_string();
+        let l2 = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_x", "name": "Bash", "input": {"command": "ls"}}]}}).to_string();
+
+        let mut whole = AgentTranscriptLineParser::new(false, MAX_CHILDREN_PER_AGENT);
+        let evs: Vec<_> = [l1.as_str(), l2.as_str()].into_iter().flat_map(|l| whole.feed(l)).collect();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].ts, 0);
+
+        let mut mid = AgentTranscriptLineParser::new(true, MAX_CHILDREN_PER_AGENT);
+        let evs2: Vec<_> = [l1.as_str(), l2.as_str()].into_iter().flat_map(|l| mid.feed(l)).collect();
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].ts, parse_iso_ms(t1).unwrap());
+
+        // Truncates >50k tool_result output
+        let big = "a".repeat(50_010);
+        let l3 = json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_x", "content": big}]}}).to_string();
+        let res = mid.feed(&l3);
+        let out = res[0].ev["output"].as_str().unwrap();
+        assert!(out.ends_with("\n… [truncated]"));
+        assert_eq!(out.len(), 50_000 + "\n… [truncated]".len());
+    }
+
+    #[test]
+    fn background_agent_status_matches_ts() {
+        assert!(is_async_agent_launch_ack(Some("Async agent launched successfully. agentId: abc")));
+        assert!(!is_async_agent_launch_ack(Some("Done researching")));
+        assert!(!is_async_agent_launch_ack(None));
+
+        let mut msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "events": [
+                    {"type": "tool_use", "tool": "Agent", "toolUseId": "toolu_bg1", "input": {}},
+                    {"type": "tool_use", "tool": "Task", "toolUseId": "toolu_bg2", "input": {}},
+                    {"type": "tool_use", "tool": "Agent", "toolUseId": "toolu_still", "input": {}}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": "<task-notification><tool-use-id>toolu_bg1</tool-use-id><status>completed</status></task-notification>\n<task-notification><tool-use-id>toolu_bg2</tool-use-id><status>failed</status></task-notification><task-notification><tool-use-id>toolu_still</tool-use-id><status>running</status></task-notification>"
+            }),
+        ];
+        apply_background_agent_status(&mut msgs);
+        let evs = msgs[0]["events"].as_array().unwrap();
+        assert_eq!(evs[0]["bgStatus"], "completed");
+        assert_eq!(evs[1]["bgStatus"], "failed");
+        assert!(evs[2].get("bgStatus").is_none());
+    }
+
+    #[test]
+    fn nested_subagent_spy_streams_deltas_handles_split_utf8_and_late_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spy = NestedSubagentSpy::new(tmp.path().to_path_buf());
+        spy.start_card("toolu_CARD");
+        // Missing subagents dir is a silent no-op
+        assert!(spy.tick().is_empty());
+
+        let sub = tmp.path().join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+        // Depth-1 agent (its own events must never leak through nested spy)
+        write_agent(
+            &sub,
+            "d1",
+            json!({"toolUseId": "toolu_CARD"}),
+            &[
+                json!({"type": "user", "message": {"role": "user", "content": "spawn d1"}}),
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "depth1 text"}]}}),
+            ],
+        );
+        // Depth-2 agent starts with spawn prompt
+        let d2_path = sub.join("agent-d2.jsonl");
+        write_agent(
+            &sub,
+            "d2",
+            json!({"parentAgentId": "d1"}),
+            &[json!({"type": "user", "message": {"role": "user", "content": "spawn d2"}})],
+        );
+        assert!(spy.tick().is_empty());
+
+        // Split multi-byte UTF-8 char "ế" in "tiếng Việt" across two appends
+        let full = format!(
+            "{}\n",
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "tiếng Việt"}]}})
+        );
+        let raw = full.as_bytes();
+        let e_pos = full.find('ế').unwrap() + 1; // cut inside 3-byte char
+        OpenOptions::new().append(true).open(&d2_path).unwrap().write_all(&raw[..e_pos]).unwrap();
+        assert!(spy.tick().is_empty());
+
+        OpenOptions::new().append(true).open(&d2_path).unwrap().write_all(&raw[e_pos..]).unwrap();
+        let got = spy.tick();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["type"], "text");
+        assert_eq!(got[0]["content"], "tiếng Việt");
+        assert_eq!(got[0]["parentToolUseId"], "toolu_CARD");
+
+        // Final write drained by stop_card, then subsequent writes ignored
+        let last = format!(
+            "{}\n",
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_g", "name": "Grep", "input": {"pattern": "x"}}]}}),
+        );
+        OpenOptions::new().append(true).open(&d2_path).unwrap().write_all(last.as_bytes()).unwrap();
+        let drained = spy.stop_card("toolu_CARD");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0]["tool"], "Grep");
+        assert_eq!(drained[0]["parentToolUseId"], "toolu_CARD");
+        assert!(spy.is_empty());
+
+        let after = format!(
+            "{}\n",
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "after stop"}]}}),
+        );
+        OpenOptions::new().append(true).open(&d2_path).unwrap().write_all(after.as_bytes()).unwrap();
+        assert!(spy.tick().is_empty());
+    }
+}
