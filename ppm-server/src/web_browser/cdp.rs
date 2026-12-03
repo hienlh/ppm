@@ -917,14 +917,17 @@ pub async fn start_chrome(
     ))
 }
 
-pub fn chrome_memory_mb(pid: u32) -> Option<u64> {
+fn read_process_memory_mb_f64(pid: u32) -> Option<f64> {
+    if pid == 0 {
+        return None;
+    }
     #[cfg(target_os = "linux")]
     {
         let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:") {
                 let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                return Some(kb / 1024);
+                return Some((kb as f64) / 1024.0);
             }
         }
         None
@@ -939,14 +942,14 @@ pub fn chrome_memory_mb(pid: u32) -> Option<u64> {
             return None;
         }
         let kb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
-        Some(kb / 1024)
+        Some((kb as f64) / 1024.0)
     }
     #[cfg(windows)]
     {
         use std::ffi::c_void;
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         #[repr(C)]
-        struct ProcessMemoryCounters {
+        struct ProcessMemoryCountersEx {
             cb: u32,
             page_fault_count: u32,
             peak_working_set_size: usize,
@@ -957,14 +960,23 @@ pub fn chrome_memory_mb(pid: u32) -> Option<u64> {
             quota_non_paged_pool_usage: usize,
             pagefile_usage: usize,
             peak_pagefile_usage: usize,
+            private_usage: usize,
         }
+        #[cfg(target_pointer_width = "64")]
+        const _: () = assert!(std::mem::size_of::<ProcessMemoryCountersEx>() == 80);
+        #[cfg(target_pointer_width = "64")]
+        const _: () = assert!(std::mem::offset_of!(ProcessMemoryCountersEx, private_usage) == 72);
         #[link(name = "kernel32")]
         extern "system" {
-            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+            fn OpenProcess(
+                dwDesiredAccess: u32,
+                bInheritHandle: i32,
+                dwProcessId: u32,
+            ) -> *mut c_void;
             fn CloseHandle(hObject: *mut c_void) -> i32;
             fn K32GetProcessMemoryInfo(
                 process: *mut c_void,
-                ppsmem_counters: *mut ProcessMemoryCounters,
+                ppsmem_counters: *mut ProcessMemoryCountersEx,
                 cb: u32,
             ) -> i32;
         }
@@ -972,8 +984,8 @@ pub fn chrome_memory_mb(pid: u32) -> Option<u64> {
         if handle.is_null() {
             return None;
         }
-        let mut counters = ProcessMemoryCounters {
-            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        let mut counters = ProcessMemoryCountersEx {
+            cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
             page_fault_count: 0,
             peak_working_set_size: 0,
             working_set_size: 0,
@@ -983,13 +995,80 @@ pub fn chrome_memory_mb(pid: u32) -> Option<u64> {
             quota_non_paged_pool_usage: 0,
             pagefile_usage: 0,
             peak_pagefile_usage: 0,
+            private_usage: 0,
         };
         let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
         unsafe {
             CloseHandle(handle);
         }
-        (ok != 0).then_some((counters.working_set_size as u64) / (1024 * 1024))
+        (ok != 0).then_some((counters.private_usage as f64) / (1024.0 * 1024.0))
     }
+}
+
+#[cfg(test)]
+fn decode_win_private_usage_bytes_64(bytes: &[u8]) -> Option<u64> {
+    const COUNTERS_EX_SIZE_64: usize = 80;
+    const OFFSET_PRIVATE_USAGE_64: usize = 72;
+    if bytes.len() < COUNTERS_EX_SIZE_64 {
+        return None;
+    }
+    let slice: [u8; 8] = bytes[OFFSET_PRIVATE_USAGE_64..OFFSET_PRIVATE_USAGE_64 + 8]
+        .try_into()
+        .ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+fn collect_chrome_pids(browser_pid: u32, process_info: Option<&Value>) -> Vec<u32> {
+    let mut pids = vec![browser_pid];
+    if let Some(entries) = process_info
+        .and_then(|v| v.get("processInfo"))
+        .and_then(Value::as_array)
+    {
+        for entry in entries {
+            if let Some(id) = entry
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+            {
+                if !pids.contains(&id) {
+                    pids.push(id);
+                }
+            }
+        }
+    }
+    pids
+}
+
+fn sum_process_memory_mb(
+    pids: &[u32],
+    mut read_one: impl FnMut(u32) -> Option<f64>,
+) -> Option<u64> {
+    let mut total = 0.0_f64;
+    let mut measured = false;
+    for &pid in pids {
+        if let Some(mb) = read_one(pid) {
+            total += mb;
+            measured = true;
+        }
+    }
+    measured.then(|| total.round() as u64)
+}
+
+/// Total MB across every Chrome process reported by `SystemInfo.getProcessInfo` (falling back to
+/// `browser_pid` alone), matching TS `chromeMemoryMB`: private bytes on Windows, VmRSS on Linux.
+pub async fn chrome_memory_mb(cdp: &CdpConnection, browser_pid: u32) -> Option<u64> {
+    let info = cdp
+        .send_timeout(
+            "SystemInfo.getProcessInfo",
+            json!({}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .ok();
+    let pids = collect_chrome_pids(browser_pid, info.as_ref());
+    sum_process_memory_mb(&pids, read_process_memory_mb_f64)
 }
 
 #[cfg(test)]
@@ -1516,5 +1595,43 @@ mod tests {
 
         let _ = bystander.kill().await;
         let _ = bystander.wait().await;
+    }
+
+    #[test]
+    fn chrome_memory_sums_processes_and_decodes_windows_private_usage() {
+        // 80-byte 64-bit PROCESS_MEMORY_COUNTERS_EX: PrivateUsage lives at offset 72.
+        let mut raw = [0u8; 80];
+        let private_bytes: u64 = 128 * 1024 * 1024 + 600 * 1024; // ~128.586 MiB -> rounds to 129
+        raw[0..4].copy_from_slice(&80u32.to_le_bytes());
+        raw[16..24].copy_from_slice(&(12u64 * 1024 * 1024).to_le_bytes()); // WorkingSetSize ignored
+        raw[72..80].copy_from_slice(&private_bytes.to_le_bytes());
+        assert_eq!(decode_win_private_usage_bytes_64(&raw), Some(private_bytes));
+        assert_eq!(decode_win_private_usage_bytes_64(&raw[..72]), None);
+
+        // Multi-process PID collection deduplicates browser_pid and skips invalid/zero ids.
+        let info = json!({
+            "processInfo": [
+                { "id": 100 },
+                { "id": 101 },
+                { "id": 101 },
+                { "id": 0 },
+                { "id": -5 },
+                { "id": 102 }
+            ]
+        });
+        let pids = collect_chrome_pids(100, Some(&info));
+        assert_eq!(pids, vec![100, 101, 102]);
+
+        let mb = sum_process_memory_mb(&pids, |pid| match pid {
+            100 => Some((private_bytes as f64) / (1024.0 * 1024.0)),
+            101 => Some(40.1),
+            _ => None, // exited child skipped, remaining processes still summed
+        });
+        assert_eq!(mb, Some(169));
+        assert_eq!(sum_process_memory_mb(&[999], |_| None), None);
+        assert_eq!(read_process_memory_mb_f64(0), None);
+        // Self process memory is measurable on Linux and Windows.
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(read_process_memory_mb_f64(std::process::id()).is_some_and(|v| v > 0.0));
     }
 }

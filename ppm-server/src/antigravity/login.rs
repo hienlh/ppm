@@ -12,6 +12,7 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
+#[cfg(not(windows))]
 use crate::platform::{terminate_pid, ProcessId};
 use serde_json::{json, Value};
 use std::{
@@ -32,7 +33,10 @@ struct FlowInner {
     status: Value,
     submitting: bool,
     cancel_tx: Option<oneshot::Sender<()>>,
+    #[cfg(not(windows))]
     pid: Option<u32>,
+    #[cfg(windows)]
+    tree: Option<Arc<Mutex<crate::win_proc_tree::CliProcessTree>>>,
     home: PathBuf,
     relogin: bool,
 }
@@ -92,6 +96,7 @@ fn flow(s: &Server, id: &str) -> Option<Flow> {
         .cloned()
 }
 
+#[cfg(not(windows))]
 fn kill_pid(pid: Option<u32>) {
     if let Some(p) = pid.and_then(ProcessId::from_u32) {
         let _ = terminate_pid(p);
@@ -113,7 +118,10 @@ async fn cancel(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
         if inner.submitting {
             return Ok(api::ok(json!({"cancelled":true})));
         }
+        #[cfg(not(windows))]
         let pid = inner.pid.take();
+        #[cfg(windows)]
+        let tree = inner.tree.take();
         let cancel_tx = inner.cancel_tx.take();
         let remove_home = inner.status["state"] != "done"
             && !inner.relogin
@@ -125,6 +133,11 @@ async fn cancel(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
         if let Some(tx) = cancel_tx {
             let _ = tx.send(());
         }
+        #[cfg(windows)]
+        if let Some(t) = tree {
+            t.lock().unwrap().terminate();
+        }
+        #[cfg(not(windows))]
         kill_pid(pid);
         if remove_home {
             let _ = std::fs::remove_dir_all(home);
@@ -272,6 +285,10 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
             return Err(api::bad(e.to_string()));
         }
     };
+    #[cfg(windows)]
+    let cli_tree = Arc::new(Mutex::new(crate::win_proc_tree::CliProcessTree::attach(
+        child.id(),
+    )));
 
     let (tx, mut output) = mpsc::channel(16);
     tokio::spawn(drain(child.stdout.take().unwrap(), tx.clone()));
@@ -312,6 +329,9 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
     let url = match url {
         Ok(url) => url,
         Err(e) => {
+            #[cfg(windows)]
+            cli_tree.lock().unwrap().terminate();
+            #[cfg(not(windows))]
             kill_pid(child.id());
             let _ = child.start_kill();
             if prior.is_none() {
@@ -328,7 +348,10 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
         status: json!({"state":"pending"}),
         submitting: false,
         cancel_tx: Some(cancel_tx),
+        #[cfg(not(windows))]
         pid: child.id(),
+        #[cfg(windows)]
+        tree: Some(cli_tree.clone()),
         home: home.clone(),
         relogin: is_relogin,
     }));
@@ -343,6 +366,9 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
     tokio::spawn(async move {
         let submission = tokio::select! {
             _ = &mut cancel_rx => {
+                #[cfg(windows)]
+                cli_tree.lock().unwrap().terminate();
+                #[cfg(not(windows))]
                 kill_pid(child.id());
                 let _ = child.start_kill();
                 let _ = child.wait().await;
@@ -460,6 +486,9 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
             error("Login timed out")
         };
 
+        #[cfg(windows)]
+        cli_tree.lock().unwrap().terminate();
+        #[cfg(not(windows))]
         kill_pid(child.id());
         let _ = child.start_kill();
         drop(child);
@@ -472,7 +501,14 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
             let mut st = inner.lock().unwrap();
             st.status = result.clone();
             st.submitting = false;
-            st.pid = None;
+            #[cfg(not(windows))]
+            {
+                st.pid = None;
+            }
+            #[cfg(windows)]
+            {
+                st.tree = None;
+            }
             st.cancel_tx = None;
         }
         if let Some(tx) = reply {

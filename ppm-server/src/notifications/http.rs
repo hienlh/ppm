@@ -69,7 +69,13 @@ pub async fn send_capped(
     follow: bool,
     max_bytes: u64,
 ) -> Result<Reply, String> {
-    let mut config = format!("request = {}\nurl = {}\n", quote(method)?, quote(url)?);
+    // `request = "HEAD"` leaves curl waiting for `Content-Length` body bytes (exit 18 / timeout);
+    // `head` sets CURLOPT_NOBODY and `no-include` suppresses response headers from stdout.
+    let mut config = if method.eq_ignore_ascii_case("HEAD") {
+        format!("head\nno-include\nurl = {}\n", quote(url)?)
+    } else {
+        format!("request = {}\nurl = {}\n", quote(method)?, quote(url)?)
+    };
     for (name, value) in headers {
         if value.contains(['\r', '\n', '\0']) || name.contains(['\r', '\n', '\0', ':']) {
             return Err("Invalid header".into());
@@ -230,5 +236,39 @@ mod tests {
     fn quoting_keeps_a_body_on_one_config_line() {
         assert_eq!(quote("a\"b\\c\nd").unwrap(), "\"a\\\"b\\\\c\\nd\"");
         assert!(quote("a\0").is_err());
+    }
+
+    #[tokio::test]
+    async fn head_request_handles_nonzero_content_length_and_respects_max_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let n = sock.read(&mut req).await.unwrap();
+                assert!(
+                    std::str::from_utf8(&req[..n]).unwrap().starts_with("HEAD "),
+                    "expected HEAD request"
+                );
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 50000000\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let url = format!("http://{addr}/ppm-windows-x64.zip");
+        // Under the archive cap: HEAD succeeds with status 200 and empty body.
+        let ok_reply = send_capped("HEAD", &url, &[], None, 5, true, 256 * 1024 * 1024)
+            .await
+            .expect("HEAD within max_bytes should succeed");
+        assert_eq!(ok_reply.status, 200);
+        assert!(ok_reply.body.is_empty());
+        // Below declared Content-Length: curl still enforces --max-filesize.
+        let over_cap = send_capped("HEAD", &url, &[], None, 5, true, 4 * 1024 * 1024).await;
+        assert!(over_cap.is_err(), "HEAD over max_bytes should fail");
+        srv.await.unwrap();
     }
 }

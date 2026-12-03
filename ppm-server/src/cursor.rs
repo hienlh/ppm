@@ -189,8 +189,17 @@ pub async fn list_models() -> Vec<Value> {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
+    #[cfg(windows)]
+    let mut cli_tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
     let output = match tokio::time::timeout(MODELS_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
+        Ok(Ok(out)) => {
+            #[cfg(windows)]
+            {
+                let leftovers = cli_tree.snapshot_leftovers();
+                cli_tree.finish_and_reap("cursor-list-models", leftovers);
+            }
+            out
+        }
         _ => return Vec::new(),
     };
     let text = String::from_utf8_lossy(&output.stdout);

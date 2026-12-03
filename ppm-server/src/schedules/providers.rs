@@ -193,6 +193,8 @@ pub(super) async fn drive_cursor(
     }
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let mut cli_tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
     if let Some(mut stderr) = child.stderr.take() {
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
@@ -215,6 +217,8 @@ pub(super) async fn drive_cursor(
     let mut timed_out = false;
     let mut result_subtype: Option<&'static str> = None;
 
+    #[cfg(windows)]
+    let mut leftovers = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let drove = tokio::time::timeout_at(deadline, async {
         while let Ok(Some(line)) = lines.next_line().await {
@@ -244,6 +248,10 @@ pub(super) async fn drive_cursor(
             }
         }
         drop(lines);
+        #[cfg(windows)]
+        {
+            leftovers = cli_tree.snapshot_leftovers();
+        }
         child.wait().await
     })
     .await;
@@ -252,9 +260,17 @@ pub(super) async fn drive_cursor(
         Err(_) => {
             timed_out = true;
             errors.push(format!("Timed out after {timeout_ms}ms (aborted)"));
+            #[cfg(windows)]
+            {
+                cli_tree.terminate();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+            #[cfg(not(windows))]
             terminate_child_bounded(&mut child).await;
         }
         Ok(Ok(status)) => {
+            #[cfg(windows)]
+            cli_tree.finish_and_reap(target.session_id.clone(), leftovers);
             result_subtype = Some(if status.success() {
                 "success"
             } else {
@@ -262,6 +278,8 @@ pub(super) async fn drive_cursor(
             });
         }
         Ok(Err(e)) => {
+            #[cfg(windows)]
+            cli_tree.terminate();
             errors.push(e.to_string());
             result_subtype = Some("error_during_execution");
         }
@@ -291,6 +309,7 @@ pub(super) async fn drive_cursor(
     })
 }
 
+#[cfg(not(windows))]
 async fn terminate_child_bounded(child: &mut tokio::process::Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;

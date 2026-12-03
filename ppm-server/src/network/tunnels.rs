@@ -195,7 +195,7 @@ async fn stop_by_pid(State(s): State<Server>, Path(raw_pid): Path<String>) -> Re
             .into_response();
     }
 
-    if !is_cloudflared_pid(pid) {
+    if !is_cloudflared_pid(pid).await {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": "PID is no longer a cloudflared process" })),

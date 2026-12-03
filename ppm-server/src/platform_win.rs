@@ -201,7 +201,6 @@ pub(crate) fn mtime_ns_i128(meta: &fs::Metadata) -> i128 {
     }
 }
 
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WinVolume {
     Disk(u8),
@@ -211,7 +210,6 @@ enum WinVolume {
     Relative,
 }
 
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone)]
 struct WinPath {
     volume: WinVolume,
@@ -220,7 +218,6 @@ struct WinPath {
     folded_components: Vec<String>,
 }
 
-#[cfg(any(windows, test))]
 fn collect_win_segments<'a>(
     segments: impl Iterator<Item = &'a str>,
     is_verbatim: bool,
@@ -260,7 +257,6 @@ fn collect_win_segments<'a>(
     (raw_components, folded_components)
 }
 
-#[cfg(any(windows, test))]
 fn parse_win_path(raw: &str) -> WinPath {
     let is_sep = |b: u8| b == b'\\' || b == b'/';
     let bytes = raw.as_bytes();
@@ -357,7 +353,6 @@ fn parse_win_path(raw: &str) -> WinPath {
     }
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn win_path_starts_with_str(path: &str, root: &str) -> bool {
     let p = parse_win_path(path);
     let r = parse_win_path(root);
@@ -366,7 +361,6 @@ pub(crate) fn win_path_starts_with_str(path: &str, root: &str) -> bool {
         && p.folded_components.starts_with(&r.folded_components)
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn win_path_strip_prefix_str(path: &str, root: &str) -> Option<Vec<String>> {
     let p = parse_win_path(path);
     let r = parse_win_path(root);
@@ -418,6 +412,66 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     }
 }
 
+pub(crate) fn parse_pathext(raw: Option<&str>) -> Vec<String> {
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+    let src = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PATHEXT);
+    let exts: Vec<String> = src
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            if e.starts_with('.') {
+                e.to_owned()
+            } else {
+                format!(".{e}")
+            }
+        })
+        .collect();
+    if exts.is_empty() {
+        DEFAULT_PATHEXT.split(';').map(str::to_owned).collect()
+    } else {
+        exts
+    }
+}
+
+pub(crate) fn find_file_with_pathext(
+    base: &Path,
+    pathext: Option<&str>,
+    require_exec: bool,
+) -> Option<PathBuf> {
+    let check = |p: &Path| {
+        if require_exec {
+            is_executable(p)
+        } else {
+            fs::metadata(p).is_ok_and(|m| m.is_file())
+        }
+    };
+    if base.extension().is_some() {
+        return check(base).then(|| base.to_path_buf());
+    }
+    let Some(name) = base.file_name().and_then(|n| n.to_str()) else {
+        return check(base).then(|| base.to_path_buf());
+    };
+    let parent = base.parent().unwrap_or_else(|| Path::new(""));
+    for ext in parse_pathext(pathext) {
+        let lower = ext.to_ascii_lowercase();
+        let candidate_lower = parent.join(format!("{name}{lower}"));
+        if check(&candidate_lower) {
+            return Some(candidate_lower);
+        }
+        if lower != ext {
+            let candidate = parent.join(format!("{name}{ext}"));
+            if check(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    check(base).then(|| base.to_path_buf())
+}
+
 pub(crate) fn which_in_path(program: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = search_path
         .map(std::ffi::OsString::from)
@@ -434,40 +488,37 @@ pub(crate) fn which_in_path(program: &str, search_path: Option<&OsStr>) -> Optio
     }
     #[cfg(windows)]
     {
-        let has_ext = Path::new(program).extension().is_some();
-        let exts: Vec<String> = if has_ext {
-            Vec::new()
-        } else {
-            let pathext =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-            pathext
-                .split(';')
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
+        let pathext = std::env::var("PATHEXT").ok();
         for dir in std::env::split_paths(&path_var) {
-            if has_ext {
-                let candidate = dir.join(program);
-                if is_executable(&candidate) {
-                    return Some(candidate);
-                }
-            } else {
-                for ext in &exts {
-                    let candidate = dir.join(format!("{program}{ext}"));
-                    if is_executable(&candidate) {
-                        return Some(candidate);
-                    }
-                }
-                let exact = dir.join(program);
-                if is_executable(&exact) {
-                    return Some(exact);
-                }
+            if let Some(found) =
+                find_file_with_pathext(&dir.join(program), pathext.as_deref(), true)
+            {
+                return Some(found);
             }
         }
         None
     }
+}
+
+/// Ensure a socket handle cannot be inherited by Windows child processes.
+///
+/// Both `std` and `mio` create sockets with `WSA_FLAG_NO_HANDLE_INHERIT`, so listener and
+/// outgoing sockets start non-inheritable. However, `std::net::TcpListener::accept` (and
+/// `mio`'s Windows accept, which delegates to it) calls raw Winsock `accept()` without
+/// calling `SetHandleInformation(HANDLE_FLAG_INHERIT, 0)`, and `std::process::Command`
+/// spawns with `bInheritHandles = TRUE` without `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+/// Clearing `HANDLE_FLAG_INHERIT` on accepted sockets guarantees they never leak into
+/// spawned child processes even when `accept()` returns an inheritable handle.
+#[cfg(windows)]
+pub(crate) fn clear_socket_inherit<S: std::os::windows::io::AsRawSocket>(socket: &S) -> bool {
+    use std::ffi::c_void;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+    let raw = socket.as_raw_socket() as usize as *mut c_void;
+    unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, 0) != 0 }
 }
 
 pub(crate) fn mtime_ns_u128(meta: &fs::Metadata) -> u128 {
@@ -1531,5 +1582,66 @@ mod tests {
         create_private_dir_all(&home).unwrap();
         // Calling on an existing regular file must still fail.
         assert!(create_private_dir_all(&db).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sockets_are_non_inheritable_and_clear_socket_inherit_clears_flag() {
+        use std::ffi::c_void;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::windows::io::AsRawSocket;
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetHandleInformation(h_object: *mut c_void, lpdw_flags: *mut u32) -> i32;
+            fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+        }
+        let is_inheritable = |raw: u64| -> Option<bool> {
+            let mut flags: u32 = 0;
+            let ok = unsafe { GetHandleInformation(raw as usize as *mut c_void, &mut flags) };
+            (ok != 0).then_some((flags & HANDLE_FLAG_INHERIT) != 0)
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(is_inheritable(listener.as_raw_socket()), Some(false));
+
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        assert_eq!(is_inheritable(client.as_raw_socket()), Some(false));
+
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(clear_socket_inherit(&accepted));
+        assert_eq!(is_inheritable(accepted.as_raw_socket()), Some(false));
+
+        // Prove clear_socket_inherit actively strips HANDLE_FLAG_INHERIT when set.
+        let set_ok = unsafe {
+            SetHandleInformation(
+                accepted.as_raw_socket() as usize as *mut c_void,
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        };
+        assert_ne!(set_ok, 0);
+        assert_eq!(is_inheritable(accepted.as_raw_socket()), Some(true));
+        assert!(clear_socket_inherit(&accepted));
+        assert_eq!(is_inheritable(accepted.as_raw_socket()), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_sockets_have_cloexec_on_listener_and_accepted_stream() {
+        use std::net::{TcpListener, TcpStream};
+        fn is_cloexec(s: &impl std::os::fd::AsFd) -> bool {
+            rustix::io::fcntl_getfd(s)
+                .map(|flags| flags.contains(rustix::io::FdFlags::CLOEXEC))
+                .unwrap_or(false)
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(is_cloexec(&listener));
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        assert!(is_cloexec(&client));
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(is_cloexec(&accepted));
     }
 }

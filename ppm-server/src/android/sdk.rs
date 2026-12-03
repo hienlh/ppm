@@ -23,9 +23,7 @@ pub fn is_android_enabled() -> bool {
 }
 
 fn user_home() -> PathBuf {
-    env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/"))
+    crate::platform::user_home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub fn resolve_path_lexical(p: &Path) -> PathBuf {
@@ -94,9 +92,76 @@ fn looks_like_sdk(dir: &Path) -> bool {
     dir.join("emulator").exists() || dir.join("platform-tools").exists()
 }
 
+fn current_sdk_platform() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+fn default_sdk_locations_for(
+    platform: &str,
+    home: &Path,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    match platform {
+        "darwin" => vec![home.join("Library").join("Android").join("sdk")],
+        "win32" => {
+            let base = local_app_data
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join("AppData").join("Local"));
+            vec![base.join("Android").join("Sdk")]
+        }
+        _ => vec![home.join("Android").join("Sdk"), home.join("android-sdk")],
+    }
+}
+
 fn default_sdk_locations() -> Vec<PathBuf> {
     let h = user_home();
-    vec![h.join("Android").join("Sdk"), h.join("android-sdk")]
+    let local_app_data = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    default_sdk_locations_for(current_sdk_platform(), &h, local_app_data.as_deref())
+}
+
+fn exe_name(name: &str, platform: &str) -> String {
+    if platform == "win32" {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn bat_name(name: &str, platform: &str) -> String {
+    if platform == "win32" {
+        format!("{name}.bat")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn sdk_tool_candidates(
+    root: Option<&Path>,
+    path_adb: Option<PathBuf>,
+    platform: &str,
+) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let emulator_path = root.map(|r| r.join("emulator").join(exe_name("emulator", platform)));
+    let adb_path = root
+        .map(|r| r.join("platform-tools").join(exe_name("adb", platform)))
+        .filter(|p| p.exists())
+        .or(path_adb);
+    let cmdline_bin = root.map(|r| r.join("cmdline-tools").join("latest").join("bin"));
+    let avdmanager_path = cmdline_bin
+        .as_ref()
+        .map(|b| b.join(bat_name("avdmanager", platform)));
+    let sdkmanager_path = cmdline_bin
+        .as_ref()
+        .map(|b| b.join(bat_name("sdkmanager", platform)));
+    (emulator_path, adb_path, avdmanager_path, sdkmanager_path)
 }
 
 async fn run_probe(path: &Path, args: &[&str]) -> Option<String> {
@@ -182,17 +247,8 @@ pub async fn discover_sdk(configured_root: Option<&str>) -> AndroidSdk {
         source = "path";
     }
 
-    let emulator_path = root.as_ref().map(|r| r.join("emulator").join("emulator"));
-    let adb_path = root
-        .as_ref()
-        .map(|r| r.join("platform-tools").join("adb"))
-        .filter(|p| p.exists())
-        .or(path_adb);
-    let cmdline_bin = root
-        .as_ref()
-        .map(|r| r.join("cmdline-tools").join("latest").join("bin"));
-    let avdmanager_path = cmdline_bin.as_ref().map(|b| b.join("avdmanager"));
-    let sdkmanager_path = cmdline_bin.as_ref().map(|b| b.join("sdkmanager"));
+    let (emulator_path, adb_path, avdmanager_path, sdkmanager_path) =
+        sdk_tool_candidates(root.as_deref(), path_adb, current_sdk_platform());
 
     let (emulator, adb, avdmanager, sdkmanager) = tokio::join!(
         describe_tool(emulator_path, &["-version"], |o| {
@@ -615,4 +671,72 @@ pub async fn capabilities_json(
         "authRequired": auth_required,
         "canCreateAvd": can_create_avd,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_sdk_locations_match_platform_conventions() {
+        let home = Path::new("/users/alice");
+        assert_eq!(
+            default_sdk_locations_for("win32", home, Some(Path::new("/local/appdata"))),
+            vec![PathBuf::from("/local/appdata/Android/Sdk")]
+        );
+        assert_eq!(
+            default_sdk_locations_for("win32", home, None),
+            vec![PathBuf::from("/users/alice/AppData/Local/Android/Sdk")]
+        );
+        assert_eq!(
+            default_sdk_locations_for("win32", home, Some(Path::new(""))),
+            vec![PathBuf::from("/users/alice/AppData/Local/Android/Sdk")]
+        );
+        assert_eq!(
+            default_sdk_locations_for("darwin", home, None),
+            vec![PathBuf::from("/users/alice/Library/Android/sdk")]
+        );
+        assert_eq!(
+            default_sdk_locations_for("linux", home, None),
+            vec![
+                PathBuf::from("/users/alice/Android/Sdk"),
+                PathBuf::from("/users/alice/android-sdk"),
+            ]
+        );
+    }
+
+    #[test]
+    fn sdk_tool_candidates_use_exe_and_bat_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sdk = tmp.path().join("Sdk");
+        fs::create_dir_all(sdk.join("emulator")).unwrap();
+        fs::create_dir_all(sdk.join("platform-tools")).unwrap();
+        fs::create_dir_all(sdk.join("cmdline-tools/latest/bin")).unwrap();
+        fs::write(sdk.join("platform-tools/adb.exe"), b"mz").unwrap();
+
+        let (emu, adb, avdm, sdkm) =
+            sdk_tool_candidates(Some(&sdk), Some(PathBuf::from("/path/adb.exe")), "win32");
+        assert_eq!(emu, Some(sdk.join("emulator/emulator.exe")));
+        assert_eq!(adb, Some(sdk.join("platform-tools/adb.exe")));
+        assert_eq!(
+            avdm,
+            Some(sdk.join("cmdline-tools/latest/bin/avdmanager.bat"))
+        );
+        assert_eq!(
+            sdkm,
+            Some(sdk.join("cmdline-tools/latest/bin/sdkmanager.bat"))
+        );
+
+        // When platform-tools/adb.exe is absent, falls back to PATH adb.
+        fs::remove_file(sdk.join("platform-tools/adb.exe")).unwrap();
+        let (_, fallback_adb, _, _) =
+            sdk_tool_candidates(Some(&sdk), Some(PathBuf::from("/path/adb.exe")), "win32");
+        assert_eq!(fallback_adb, Some(PathBuf::from("/path/adb.exe")));
+
+        // Linux keeps bare tool filenames without extensions.
+        let (l_emu, _, l_avdm, l_sdkm) = sdk_tool_candidates(Some(&sdk), None, "linux");
+        assert_eq!(l_emu, Some(sdk.join("emulator/emulator")));
+        assert_eq!(l_avdm, Some(sdk.join("cmdline-tools/latest/bin/avdmanager")));
+        assert_eq!(l_sdkm, Some(sdk.join("cmdline-tools/latest/bin/sdkmanager")));
+    }
 }

@@ -39,13 +39,33 @@ fn merge(base: &mut Value, patch: &Value) {
         *base = patch.clone();
     }
 }
+fn is_cli_on_path_for(
+    binary: &std::ffi::OsStr,
+    path_env: &std::ffi::OsStr,
+    win32: bool,
+    pathext: Option<&str>,
+) -> bool {
+    let bin_path = std::path::Path::new(binary);
+    if bin_path.is_absolute() {
+        return if win32 {
+            crate::storage::platform_win::find_file_with_pathext(bin_path, pathext, false).is_some()
+        } else {
+            bin_path.is_file()
+        };
+    }
+    if win32 {
+        return std::env::split_paths(path_env).any(|dir| {
+            crate::storage::platform_win::find_file_with_pathext(&dir.join(bin_path), pathext, false)
+                .is_some()
+        });
+    }
+    std::env::split_paths(path_env).any(|dir| dir.join(bin_path).is_file())
+}
+
 fn is_cli_on_path(default_bin: &str, env_var: &str, path_env: &std::ffi::OsStr) -> bool {
     let binary = std::env::var_os(env_var).unwrap_or_else(|| default_bin.into());
-    let bin_path = std::path::Path::new(&binary);
-    if bin_path.is_absolute() {
-        return bin_path.is_file();
-    }
-    std::env::split_paths(path_env).any(|dir| dir.join(&binary).is_file())
+    let pathext = std::env::var("PATHEXT").ok();
+    is_cli_on_path_for(&binary, path_env, cfg!(windows), pathext.as_deref())
 }
 
 fn is_claude_available() -> bool {
@@ -580,5 +600,64 @@ mod tests {
         assert!(is_cli_on_path("claude", "PPM_RS_NONEXISTENT_TEST_ENV", &joined));
         assert!(is_cli_on_path("codex", "PPM_RS_NONEXISTENT_TEST_ENV", &joined));
         assert!(!is_cli_on_path("cursor-agent", "PPM_RS_NONEXISTENT_TEST_ENV", &joined));
+    }
+
+    #[test]
+    fn cli_discovery_resolves_pathext_on_windows_and_exact_on_unix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("winbin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("claude.exe"), b"mz").unwrap();
+        std::fs::write(bin_dir.join("codex.cmd"), b"@echo off\r\n").unwrap();
+        std::fs::create_dir_all(bin_dir.join("ghost.exe")).unwrap();
+        let joined = std::env::join_paths([&bin_dir]).unwrap();
+
+        // Windows resolves bare names via PATHEXT (both explicit and default).
+        assert!(is_cli_on_path_for(
+            std::ffi::OsStr::new("claude"),
+            &joined,
+            true,
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
+        assert!(is_cli_on_path_for(
+            std::ffi::OsStr::new("codex"),
+            &joined,
+            true,
+            None
+        ));
+        assert!(is_cli_on_path_for(
+            std::ffi::OsStr::new("claude.exe"),
+            &joined,
+            true,
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
+        // Absolute path without extension resolves via PATHEXT on Windows.
+        let abs_no_ext = bin_dir.join("claude");
+        assert!(is_cli_on_path_for(
+            abs_no_ext.as_os_str(),
+            std::ffi::OsStr::new(""),
+            true,
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
+        // Directories with matching PATHEXT names are rejected.
+        assert!(!is_cli_on_path_for(
+            std::ffi::OsStr::new("ghost"),
+            &joined,
+            true,
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
+        // Unix keeps exact filename matching (no PATHEXT expansion).
+        assert!(!is_cli_on_path_for(
+            std::ffi::OsStr::new("claude"),
+            &joined,
+            false,
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
+        assert!(!is_cli_on_path_for(
+            std::ffi::OsStr::new("codex"),
+            &joined,
+            false,
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
     }
 }

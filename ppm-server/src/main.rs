@@ -60,6 +60,8 @@ mod speech;
 mod remote_desktop;
 mod static_files;
 mod supervisor;
+#[cfg(any(windows, test))]
+pub(crate) mod win_proc_tree;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -228,6 +230,8 @@ async fn run() -> storage::Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let port = listener.local_addr()?.port();
+    #[cfg(windows)]
+    win_proc_tree::priority::log_priority_raise("server");
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     extensions::catalog::seed(&db)?;
     let _ = vault::service::sweep_files(&db, &home);
@@ -345,6 +349,28 @@ async fn run() -> storage::Result<()> {
             web_browser::cdp::kill_orphan_chrome(&wb_home).await;
         });
     }
+    #[cfg(windows)]
+    {
+        let reap_home = (*root.home).clone();
+        let snap_home = (*root.home).clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                win_proc_tree::lineage::reap_tracked_descendants(&reap_home, &[])
+            })
+            .await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let h = snap_home.clone();
+                let pid = std::process::id();
+                let _ = tokio::task::spawn_blocking(move || {
+                    win_proc_tree::lineage::snapshot_server_descendants(&h, pid);
+                })
+                .await;
+            }
+        });
+    }
     assistant::chat_control::install((*root).clone());
     let devices=root.devices.clone();
     let chats=root.chats.clone();
@@ -388,7 +414,26 @@ async fn run() -> storage::Result<()> {
     if publish_server_port {
         let _ = std::fs::write(supervisor::state::server_port_file(&root.home), port.to_string());
     }
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    #[cfg(windows)]
+    {
+        use axum::serve::ListenerExt;
+        let listener = listener.tap_io(|stream| {
+            storage::platform_win::clear_socket_inherit(stream);
+        });
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
+    }
+    #[cfg(not(windows))]
+    {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
+    }
     Ok(())
 }
 

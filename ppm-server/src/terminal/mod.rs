@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::broadcast;
-mod proc_id;
+pub(crate) mod proc_id;
 pub(crate) mod run;
 #[cfg(target_os = "linux")]
 struct ShellHandle(std::os::fd::OwnedFd);
