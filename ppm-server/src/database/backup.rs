@@ -1141,7 +1141,7 @@ pub(crate) fn resolve_cli_db_path(
     global_profile: Option<&str>,
     sub_profile: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let env_val = crate::storage::active_profile();
+    let env_val = crate::storage::env_profile_raw();
     let effective = resolve_command_profile(global_profile, sub_profile, env_val.as_deref())?;
     crate::storage::db_path_for(home, effective.as_deref()).map_err(|e| e.to_string())
 }
@@ -1868,10 +1868,18 @@ mod tests {
             dir.path().join("ppm.dev.db")
         );
 
-        // Conflicting global/env vs subcommand profile is rejected; invalid names are rejected.
+        // Conflicting global/env vs subcommand profile is rejected; invalid and whitespace-padded names are rejected.
         assert!(resolve_command_profile(Some("dev"), Some("prod"), None).is_err());
         assert!(resolve_command_profile(None, Some("default"), Some("dev")).is_err());
         assert!(resolve_command_profile(Some("../evil"), None, None).is_err());
+        assert!(resolve_command_profile(Some("   "), None, None).is_err());
+        assert!(resolve_command_profile(Some(" dev "), None, None).is_err());
+        assert!(resolve_command_profile(None, Some("   "), None).is_err());
+        assert!(resolve_command_profile(None, Some(" dev "), None).is_err());
+        assert!(resolve_command_profile(None, None, Some("   ")).is_err());
+        assert!(resolve_command_profile(None, None, Some(" dev ")).is_err());
+        assert!(crate::storage::resolve_profile_name(Some("   ")).is_err());
+        assert!(crate::storage::resolve_profile_name(Some(" dev ")).is_err());
         assert!(extract_global_profile_argv(&["ppm".into(), "--profile".into(), "--json".into()]).is_err());
     }
 }

@@ -233,15 +233,16 @@ async fn run() -> storage::Result<()> {
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("restore") {
-        let home = storage::data_home()?;
+        let home_path = storage::data_home_path()?;
         let (sub_profile, _) = database::backup::parse_cli_profile_and_positionals(&args[2..])
             .map_err(|e| -> storage::Error { e.into() })?;
         let db_path = database::backup::resolve_cli_db_path(
-            &home,
+            &home_path,
             global_profile.as_deref(),
             sub_profile.as_deref(),
         )
         .map_err(|e| -> storage::Error { e.into() })?;
+        let _ = storage::data_home()?;
         database::backup::run_restore_cli(&args[2..], &db_path)
             .map_err(|e| -> storage::Error { e.into() })?;
         return Ok(());
@@ -254,12 +255,19 @@ async fn run() -> storage::Result<()> {
         return supervisor::edge::run_edge(home, edge_opts.public_port, edge_opts.host).await;
     }
     let serve_opts = supervisor::parse_serve_args(&args);
-    let chosen_profile = serve_opts
-        .as_ref()
-        .and_then(|so| so.profile.clone())
-        .or(global_profile);
-    if let Some(p) = chosen_profile {
-        storage::set_db_profile(Some(p))?;
+    let serve_profile = serve_opts.as_ref().and_then(|so| so.profile.as_deref());
+    if global_profile.is_some() || serve_profile.is_some() {
+        let env_val = storage::env_profile_raw();
+        let effective = database::backup::resolve_command_profile(
+            global_profile.as_deref(),
+            serve_profile,
+            env_val.as_deref(),
+        )
+        .map_err(|e| -> storage::Error { e.into() })?;
+        storage::set_db_profile(effective.as_deref())?;
+    } else {
+        // Validate any raw `PPM_PROFILE` env value before touching the database.
+        let _ = storage::active_profile_resolved()?;
     }
     let (bind_addr, publish_server_port, minimal_mode) = if let Some(ref so) = serve_opts {
         let ip = supervisor::edge::parse_bind_ip(&so.host);

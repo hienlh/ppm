@@ -12,19 +12,18 @@ use std::{
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
 const SCHEMA_VERSION: i64 = 1;
-static DB_PROFILE: OnceLock<String> = OnceLock::new();
+// `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
+// `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
+static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Validate and normalize a DB profile name matching TS `profile-argv.ts`:
+/// Validate and normalize a raw DB profile name matching TS `profile-argv.ts` (never trims):
 /// `None`, `""`, and `"default"` select the default database (`ppm-rs.db`).
 /// Otherwise 1..=32 ASCII `[A-Za-z0-9][A-Za-z0-9._-]*` with no `".."`.
 pub fn resolve_profile_name(profile: Option<&str>) -> Result<Option<String>> {
-    let raw = match profile {
-        Some(s) => s.trim(),
-        None => "",
-    };
+    let raw = profile.unwrap_or("");
     if raw.is_empty() || raw == "default" {
         return Ok(None);
     }
@@ -44,20 +43,27 @@ pub fn resolve_profile_name(profile: Option<&str>) -> Result<Option<String>> {
     Ok(Some(raw.to_owned()))
 }
 
-/// Set the active DB profile for this server process (`"dev"` -> `ppm.dev.db`, `None`/`"default"` -> `ppm-rs.db`).
-pub fn set_db_profile(profile: Option<String>) -> Result<()> {
-    if let Some(valid) = resolve_profile_name(profile.as_deref())? {
-        let _ = DB_PROFILE.set(valid);
-    }
+/// Set the explicit DB profile for this server process (`Some("dev")` -> `ppm.dev.db`,
+/// `Some("default")`/`Some("")`/`None` -> explicit default `ppm-rs.db`, overriding `PPM_PROFILE`).
+pub fn set_db_profile(profile: Option<&str>) -> Result<()> {
+    let resolved = resolve_profile_name(profile)?;
+    let _ = DB_PROFILE.set(resolved);
     Ok(())
 }
 
-/// Raw active DB profile from `set_db_profile` or `PPM_PROFILE` (before `"default"` normalization).
-pub fn active_profile() -> Option<String> {
-    DB_PROFILE
-        .get()
-        .cloned()
-        .or_else(|| env::var("PPM_PROFILE").ok().filter(|v| !v.trim().is_empty()))
+/// Effective raw profile selection: explicit `set_db_profile` wins (even when explicit default),
+/// otherwise falls back to raw `PPM_PROFILE` (validated by `resolve_profile_name`).
+pub fn active_profile_resolved() -> Result<Option<String>> {
+    if let Some(explicit) = DB_PROFILE.get() {
+        return Ok(explicit.clone());
+    }
+    let env_val = env::var("PPM_PROFILE").ok();
+    resolve_profile_name(env_val.as_deref())
+}
+
+/// Raw `PPM_PROFILE` env value (if present and non-empty), for CLI resolution helpers.
+pub fn env_profile_raw() -> Option<String> {
+    env::var("PPM_PROFILE").ok().filter(|v| !v.is_empty())
 }
 
 /// Database filename for `profile`: `ppm-rs.db` by default (including `"default"`), `ppm.<profile>.db` otherwise.
@@ -75,7 +81,8 @@ pub fn db_path_for(home: &Path, profile: Option<&str>) -> Result<PathBuf> {
 
 /// Full path of the active database inside `home`.
 pub fn db_path(home: &Path) -> Result<PathBuf> {
-    db_path_for(home, active_profile().as_deref())
+    let resolved = active_profile_resolved()?;
+    db_path_for(home, resolved.as_deref())
 }
 
 /// Resolves and validates the `PPM_RS_HOME` path without creating it on disk.
