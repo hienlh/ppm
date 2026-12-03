@@ -1,16 +1,21 @@
-//! Slice (d) Family 1 — settings & preference CLI commands (`b22b8718`):
+//! Slice (d) Family 1 — settings & preference CLI commands (`b22b8718`, with the `update_channel`
+//! and `memory_wait` / `session_set_mode` additions of `76b70b9d1` where the guard lists name
+//! them):
 //! - `ppm theme` (6): `get`, `set`, `list`, `import`, `remove`, `rename`
 //! - `ppm ai` (5): `get`, `set`, `providers`, `probe`, `models`
 //! - `ppm keybindings` (3): `list`, `set`, `reset`
 //! - `ppm proxy` (3): `get`, `set`, `key generate`
 //! - `ppm device-name` (1)
 //! - `ppm settings` (6): `files get|set`, `query-audit get|set|clear`, `trace set`
+//!
+//! Each family declares its Commander tree in `family()`; `cmdr` does the parsing, the usage
+//! errors and the help pages, and `run()` dispatches on the matched path.
 
 use super::{
-    ai_chat_refusal_text, coerce_config_value, config_key_has_prefix, encode_uri_component, fail,
-    flatten_config, get_nested_value, has_help_flag, js_value_string, pretty_json, print_banner,
-    print_banner_unless_json, refuse_in_ai_chat, settings_request, ConfigValueType, C_CYAN, C_DIM,
-    C_GREEN, C_RESET, C_YELLOW, DEFAULT_TIMEOUT,
+    ai_chat_refusal_text, cmdr, coerce_config_value, config_key_has_prefix, encode_uri_component,
+    fail, flatten_config, get_nested_value, js_field, js_truthy, js_value_string, pretty_json,
+    print_banner, refuse_in_ai_chat, settings_request, ConfigValueType, C_CYAN, C_DIM, C_GREEN,
+    C_RESET, C_YELLOW, DEFAULT_TIMEOUT,
 };
 use crate::{
     assistant::private_paths::resolve as lexical_resolve,
@@ -20,10 +25,252 @@ use crate::{
     },
     cli::client::{in_ai_chat, CliClient, CliContext},
 };
+use cmdr::{Cmd, Matches};
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path, time::Duration};
 
 const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The Commander tree of the family `name` (`theme`, `ai`, …).
+pub(super) fn family(name: &str) -> Cmd {
+    match name {
+        "theme" => Cmd::new("theme", "Show, pick, import or remove PPM's themes")
+            .sub(Cmd::new("get", "Show the theme in use").opt("--json", "Print JSON"))
+            .sub(
+                Cmd::new(
+                    "set <theme>",
+                    "Use a theme: aurora, slate, precision, or an imported theme's id or name",
+                )
+                .opt("--mode <mode>", "light, dark or system (default: keep the current one)"),
+            )
+            .sub(
+                Cmd::new("list", "List the built-in styles and the imported themes")
+                    .opt("--json", "Print JSON"),
+            )
+            .sub(
+                Cmd::new(
+                    "import <fileOrUrl>",
+                    "Import a VS Code color theme from a JSON file, or from a URL (JSON or .vsix)",
+                )
+                .opt("--name <name>", "Name to show it under"),
+            )
+            .sub(Cmd::new("remove <id>", "Delete an imported theme"))
+            .sub(Cmd::new("rename <id> <name>", "Rename an imported theme")),
+        "ai" => Cmd::new("ai", "Show or change the AI provider settings")
+            .sub(
+                Cmd::new(
+                    "get [key]",
+                    "Show the AI settings, or one of them (e.g. default_provider, providers.claude.model); secrets are never shown",
+                )
+                .opt("--json", "Print JSON"),
+            )
+            .sub(Cmd::new(
+                "set <key> <value>",
+                "Change one AI setting (e.g. default_provider codex, providers.claude.effort high, ppm_tools.open_url false)",
+            ))
+            .sub(
+                Cmd::new("providers", "Which providers chat can use now, and why one cannot")
+                    .opt("--json", "Print JSON"),
+            )
+            .sub(Cmd::new(
+                "probe <provider>",
+                "Check a provider again now, ahead of its next scheduled try",
+            ))
+            .sub(
+                Cmd::new("models <provider>", "List the models a provider offers")
+                    .opt("--json", "Print JSON"),
+            ),
+        "keybindings" => Cmd::new("keybindings", "List or change PPM's keyboard shortcuts")
+            .sub(
+                Cmd::new("list", "List the shortcuts changed from their defaults")
+                    .opt("--json", "Print JSON"),
+            )
+            .sub(Cmd::new(
+                "set <command> <keys>",
+                "Bind a command to keys, e.g. open-chat Mod+Shift+L (Mod is Ctrl, or Cmd on a Mac)",
+            ))
+            .sub(Cmd::new(
+                "reset [command]",
+                "Put one shortcut, or every one, back to its default",
+            )),
+        "proxy" => Cmd::new(
+            "proxy",
+            "Show or change the API proxy that lends your accounts to other tools",
+        )
+        .sub(
+            Cmd::new(
+                "get",
+                "Show the proxy's state and endpoints; the auth key only as its first characters",
+            )
+            .opt("--reveal", "Print the whole auth key")
+            .opt("--json", "Print JSON"),
+        )
+        .sub(Cmd::new(
+            "set <setting> <value>",
+            "Switch the proxy on or off: set enabled true|false",
+        ))
+        .sub(Cmd::new("key", "Manage the proxy's auth key").sub(Cmd::new(
+            "generate",
+            "Replace the auth key with a new random one; the old key stops working",
+        ))),
+        "device-name" => Cmd::new(
+            "device-name <name>",
+            "Name this machine, as PPM's title and PPM Cloud show it (\"\" clears it)",
+        ),
+        "settings" => Cmd::new("settings", "PPM's file filters and how long it keeps its logs")
+            .sub(
+                Cmd::new("files", "The file filters every project uses unless it sets its own")
+                    .sub(Cmd::new("get", "Show the global file filters").opt("--json", "Print JSON"))
+                    .sub(
+                        Cmd::new(
+                            "set",
+                            "Replace the global file filters; a list option replaces that whole list (\"\" empties it)",
+                        )
+                        .opt("--exclude <globs...>", "Globs hidden from the file tree")
+                        .opt("--search-exclude <globs...>", "Globs left out of search")
+                        .opt("--use-ignore-files <bool>", "Honour .gitignore: true or false"),
+                    ),
+            )
+            .sub(
+                Cmd::new("query-audit", "The log of every database statement PPM ran")
+                    .sub(
+                        Cmd::new("get", "Show how long the log is kept and what it holds")
+                            .opt("--json", "Print JSON"),
+                    )
+                    .sub(
+                        Cmd::new("set", "Change how long the log is kept")
+                            .opt("--retention-days <n>", "Days to keep a statement (at least 1)")
+                            .opt("--max-size-mb <n>", "Size the log is cut back to (at least 10)"),
+                    )
+                    .sub(
+                        Cmd::new("clear", "Delete every recorded statement (cannot be undone)")
+                            .opt("--yes", "Confirm the deletion"),
+                    ),
+            )
+            .sub(
+                Cmd::new("trace", "The session trace: what every chat turn did").sub(
+                    Cmd::new("set", "Change how long the session trace is kept")
+                        .opt("--retention-days <n>", "Days to keep a session's trace")
+                        .opt("--max-size-mb <n>", "Size the trace is cut back to"),
+                ),
+            ),
+        other => unreachable!("not a slice (d) family 1 command: {other}"),
+    }
+}
+
+/// Runs a matched command: the banner (the root `preAction` hook), then the action.
+pub(super) async fn run(ctx: CliContext, m: Matches) {
+    if !m.flag("--json") {
+        print_banner();
+    }
+    let path: Vec<&str> = m.path.iter().map(String::as_str).collect();
+    let mut client = CliClient::new(ctx);
+    let c = &mut client;
+    match path.as_slice() {
+        ["theme", "get"] => theme_get(c, &m).await,
+        ["theme", "set"] => theme_set(c, &m).await,
+        ["theme", "list"] => theme_list(c, &m).await,
+        ["theme", "import"] => theme_import(c, &m).await,
+        ["theme", "remove"] => theme_remove(c, &m).await,
+        ["theme", "rename"] => theme_rename(c, &m).await,
+        ["ai", "get"] => ai_get(c, &m).await,
+        ["ai", "set"] => ai_set(c, &m).await,
+        ["ai", "providers"] => ai_providers(c, &m).await,
+        ["ai", "probe"] => ai_probe(c, &m).await,
+        ["ai", "models"] => ai_models(c, &m).await,
+        ["keybindings", "list"] => keybindings_list(c, &m).await,
+        ["keybindings", "set"] => keybindings_set(c, &m).await,
+        ["keybindings", "reset"] => keybindings_reset(c, &m).await,
+        ["proxy", "get"] => proxy_get(c, &m).await,
+        ["proxy", "set"] => proxy_set(c, &m).await,
+        ["proxy", "key", "generate"] => proxy_key_generate(c).await,
+        ["device-name"] => device_name(c, &m).await,
+        ["settings", "files", "get"] => files_get(c, &m).await,
+        ["settings", "files", "set"] => files_set(c, &m).await,
+        ["settings", "query-audit", "get"] => audit_get(c, &m).await,
+        ["settings", "query-audit", "set"] => audit_set(c, &m).await,
+        ["settings", "query-audit", "clear"] => audit_clear(c, &m).await,
+        ["settings", "trace", "set"] => trace_set(c, &m).await,
+        other => unreachable!("cmdr matched a path no handler owns: {other:?}"),
+    }
+}
+
+async fn call(
+    client: &mut CliClient,
+    method: &str,
+    sub: &str,
+    body: Option<Value>,
+    timeout: Duration,
+) -> Value {
+    settings_request(client, method, sub, body, timeout, None)
+        .await
+        .unwrap_or_else(|e| fail(&e))
+}
+
+fn arg<'a>(m: &'a Matches, i: usize) -> &'a str {
+    m.arg(i).expect("cmdr checked the required operands")
+}
+
+// =========================================================================
+// JS conversions the commands rely on
+// =========================================================================
+
+/// `Object.entries(obj)` order: array-index keys ascending first, then the rest as inserted.
+pub(super) fn js_ordered(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
+    fn index(k: &str) -> Option<u32> {
+        let canonical = k == "0" || (!k.starts_with('0') && !k.is_empty());
+        if !canonical || !k.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        k.parse::<u32>().ok().filter(|n| *n != u32::MAX)
+    }
+    let mut indexed: Vec<(u32, (&String, &Value))> = Vec::new();
+    let mut named: Vec<(&String, &Value)> = Vec::new();
+    for (k, v) in map {
+        match index(k) {
+            Some(n) => indexed.push((n, (k, v))),
+            None => named.push((k, v)),
+        }
+    }
+    indexed.sort_by_key(|(n, _)| *n);
+    indexed.into_iter().map(|(_, kv)| kv).chain(named).collect()
+}
+
+/// `(bytes ?? 0) / 1024 / 1024).toFixed(1)` + " MB": `toFixed` rounds an exact tie up, where
+/// Rust's formatter rounds it to even (0.25 → "0.3" in JS, "0.2" in Rust).
+fn format_mb(bytes: Option<f64>) -> String {
+    format!("{} MB", to_fixed1(bytes.unwrap_or(0.0) / 1024.0 / 1024.0))
+}
+
+fn to_fixed1(x: f64) -> String {
+    if x < 0.0 {
+        return format!("-{}", to_fixed1(-x));
+    }
+    let wide = format!("{x:.60}");
+    let frac = wide.split('.').nth(1).unwrap_or("");
+    let tie = frac.as_bytes().get(1) == Some(&b'5') && frac[2..].bytes().all(|b| b == b'0');
+    let x = if tie { f64::from_bits(x.to_bits() + 1) } else { x };
+    format!("{x:.1}")
+}
+
+/// `Array.prototype.join(", ")`: `null` and a missing element join as nothing.
+fn js_join(list: Option<&Vec<Value>>) -> String {
+    list.into_iter()
+        .flatten()
+        .map(|v| if v.is_null() { String::new() } else { js_value_string(v) })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn pad_end(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(utf16_len(text))))
+}
+
+/// A JS array index key never exceeds what this prints; used by the list helpers' tests only.
+#[cfg(test)]
+fn keys_of(entries: &[(&String, &Value)]) -> Vec<String> {
+    entries.iter().map(|(k, _)| (*k).clone()).collect()
+}
 
 // =========================================================================
 // `ppm theme`
@@ -33,26 +280,26 @@ const BUILTIN_STYLES: &[&str] = &["aurora", "slate", "precision"];
 const THEME_MODES: &[&str] = &["light", "dark", "system"];
 
 fn describe_theme(t: &Value) -> String {
-    let style = t["style"].as_str().unwrap_or("aurora");
-    let mode = t["mode"].as_str().unwrap_or("system");
-    let label = if style == "custom" {
-        t["customThemeId"].as_str().unwrap_or("custom")
+    let label = if js_field(t, "style") == "custom" {
+        t.get("customThemeId")
+            .filter(|v| !v.is_null())
+            .map(js_value_string)
+            .unwrap_or_else(|| "custom".into())
     } else {
-        style
+        js_field(t, "style")
     };
-    format!("{label} ({mode})")
+    format!("{label} ({})", js_field(t, "mode"))
 }
 
-async fn current_theme(client: &mut CliClient) -> Result<Value, String> {
-    let res = settings_request(client, "GET", "/theme", None, DEFAULT_TIMEOUT, None).await?;
-    Ok(res["theme"].clone())
+async fn current_theme(client: &mut CliClient) -> Value {
+    call(client, "GET", "/theme", None, DEFAULT_TIMEOUT).await["theme"].clone()
 }
 
-async fn theme_for(client: &mut CliClient, name: &str, mode: &str) -> Result<Value, String> {
+async fn theme_for(client: &mut CliClient, name: &str, mode: &str) -> Value {
     if BUILTIN_STYLES.contains(&name) {
-        return Ok(json!({ "style": name, "mode": mode }));
+        return json!({ "style": name, "mode": mode });
     }
-    let imported = settings_request(client, "GET", "/themes", None, DEFAULT_TIMEOUT, None).await?;
+    let imported = call(client, "GET", "/themes", None, DEFAULT_TIMEOUT).await;
     let list = imported.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let lower = name.to_lowercase();
     let found = list
@@ -63,305 +310,130 @@ async fn theme_for(client: &mut CliClient, name: &str, mode: &str) -> Result<Val
                 .find(|t| t["name"].as_str().is_some_and(|n| n.to_lowercase() == lower))
         });
     let Some(found) = found else {
-        return Err(format!(
+        fail(&format!(
             "No theme \"{name}\". Built-in: {}; imported: see `ppm theme list`",
             BUILTIN_STYLES.join(", ")
         ));
     };
-    let id = found["id"].as_str().unwrap_or("");
-    Ok(json!({ "style": "custom", "mode": mode, "customThemeId": id }))
+    json!({ "style": "custom", "mode": mode, "customThemeId": found["id"] })
 }
 
-fn is_http_url(raw: &str) -> bool {
-    raw.len() >= 7
-        && (raw[..7].eq_ignore_ascii_case("http://")
-            || raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")))
-}
-
-fn print_theme_help() {
-    println!(
-        "Usage: ppm theme [options] [command]\n\n\
-         Show, pick, import or remove PPM's themes\n\n\
-         Options:\n\
-         \x20 -h, --help                    display help for command\n\n\
-         Commands:\n\
-         \x20 get [options]                 Show the theme in use\n\
-         \x20 set [options] <theme>         Use a theme: aurora, slate, precision, or an imported theme's id or name\n\
-         \x20 list [options]                List the built-in styles and the imported themes\n\
-         \x20 import [options] <fileOrUrl>  Import a VS Code color theme from a JSON file, or from a URL (JSON or .vsix)\n\
-         \x20 remove <id>                   Delete an imported theme\n\
-         \x20 rename <id> <name>            Rename an imported theme\n\
-         \x20 help [command]                display help for command"
-    );
-}
-
-pub(super) async fn cmd_theme(ctx: CliContext, args: &[String]) {
-    let Some(sub) = args.first().map(String::as_str) else {
-        print_theme_help();
-        return;
-    };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" | "help" => print_theme_help(),
-        "get" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm theme get [options]\n\n\
-                     Show the theme in use\n\n\
-                     Options:\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let as_json = parse_json_only(rest);
-            print_banner_unless_json(as_json);
-            let mut client = CliClient::new(ctx);
-            let t = current_theme(&mut client).await.unwrap_or_else(|e| fail(&e));
-            if as_json {
-                println!("{}", pretty_json(&t));
-            } else {
-                println!("{}", describe_theme(&t));
-            }
-        }
-        "set" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm theme set [options] <theme>\n\n\
-                     Use a theme: aurora, slate, precision, or an imported theme's id or name\n\n\
-                     Options:\n\
-                     \x20 --mode <mode>  light, dark or system (default: keep the current one)\n\
-                     \x20 -h, --help     display help for command"
-                );
-                return;
-            }
-            let mut mode_opt: Option<String> = None;
-            let mut positionals: Vec<String> = Vec::new();
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--mode" => {
-                        let Some(v) = rest.get(i + 1) else {
-                            fail("option '--mode <mode>' argument missing");
-                        };
-                        mode_opt = Some(v.clone());
-                        i += 2;
-                    }
-                    s if s.starts_with("--mode=") => {
-                        mode_opt = Some(s["--mode=".len()..].to_owned());
-                        i += 1;
-                    }
-                    s if s.starts_with('-') && s != "-" => fail(&format!("unknown option '{s}'")),
-                    _ => {
-                        positionals.push(rest[i].clone());
-                        i += 1;
-                    }
-                }
-            }
-            let Some(name) = positionals.first() else {
-                fail("missing required argument 'theme'");
-            };
-            if positionals.len() > 1 {
-                fail(&format!("too many arguments: '{}'", positionals[1]));
-            }
-            print_banner();
-            if let Some(ref m) = mode_opt {
-                if !THEME_MODES.contains(&m.as_str()) {
-                    fail(&format!("--mode must be one of: {}", THEME_MODES.join(", ")));
-                }
-            }
-            let mut client = CliClient::new(ctx);
-            let mode = match mode_opt {
-                Some(m) => m,
-                None => current_theme(&mut client)
-                    .await
-                    .unwrap_or_else(|e| fail(&e))["mode"]
-                    .as_str()
-                    .unwrap_or("system")
-                    .to_owned(),
-            };
-            let body = theme_for(&mut client, name, &mode)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            let saved = settings_request(&mut client, "PUT", "/theme", Some(body), DEFAULT_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            println!("{C_GREEN}Theme:{C_RESET} {}", describe_theme(&saved["theme"]));
-        }
-        "list" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm theme list [options]\n\n\
-                     List the built-in styles and the imported themes\n\n\
-                     Options:\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let as_json = parse_json_only(rest);
-            print_banner_unless_json(as_json);
-            let mut client = CliClient::new(ctx);
-            let imported = settings_request(&mut client, "GET", "/themes", None, DEFAULT_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            let list = imported.as_array().map(Vec::as_slice).unwrap_or(&[]);
-            if as_json {
-                let items: Vec<Value> = list
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "id": t["id"],
-                            "name": t["name"],
-                            "mode": t["mode"],
-                        })
-                    })
-                    .collect();
-                println!(
-                    "{}",
-                    pretty_json(&json!({
-                        "builtin": BUILTIN_STYLES,
-                        "imported": items,
-                    }))
-                );
-                return;
-            }
-            println!(
-                "Built-in: {} (each in light, dark or system)",
-                BUILTIN_STYLES.join(", ")
-            );
-            if list.is_empty() {
-                println!("{C_DIM}No imported themes.{C_RESET}");
-            }
-            for t in list {
-                println!(
-                    "{}  {}  {C_DIM}{}{C_RESET}",
-                    t["id"].as_str().unwrap_or(""),
-                    t["name"].as_str().unwrap_or(""),
-                    t["mode"].as_str().unwrap_or(""),
-                );
-            }
-        }
-        "import" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm theme import [options] <fileOrUrl>\n\n\
-                     Import a VS Code color theme from a JSON file, or from a URL (JSON or .vsix)\n\n\
-                     Options:\n\
-                     \x20 --name <name>  Name to show it under\n\
-                     \x20 -h, --help     display help for command"
-                );
-                return;
-            }
-            let mut name_opt: Option<String> = None;
-            let mut positionals: Vec<String> = Vec::new();
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--name" => {
-                        let Some(v) = rest.get(i + 1) else {
-                            fail("option '--name <name>' argument missing");
-                        };
-                        name_opt = Some(v.clone());
-                        i += 2;
-                    }
-                    s if s.starts_with("--name=") => {
-                        name_opt = Some(s["--name=".len()..].to_owned());
-                        i += 1;
-                    }
-                    s if s.starts_with('-') && s != "-" => fail(&format!("unknown option '{s}'")),
-                    _ => {
-                        positionals.push(rest[i].clone());
-                        i += 1;
-                    }
-                }
-            }
-            let Some(source) = positionals.first() else {
-                fail("missing required argument 'fileOrUrl'");
-            };
-            if positionals.len() > 1 {
-                fail(&format!("too many arguments: '{}'", positionals[1]));
-            }
-            print_banner();
-            let url = is_http_url(source);
-            let value = if url {
-                source.clone()
-            } else {
-                let abs = lexical_resolve(Path::new(source));
-                fs::read_to_string(&abs)
-                    .unwrap_or_else(|e| fail(&format!("Failed to read {}: {e}", abs.display())))
-            };
-            let mut body = json!({
-                "source": if url { "url" } else { "upload" },
-                "value": value,
-            });
-            if let Some(n) = name_opt.filter(|s| !s.is_empty()) {
-                body["name"] = json!(n);
-            }
-            let mut client = CliClient::new(ctx);
-            let res = settings_request(&mut client, "POST", "/themes", Some(body), LONG_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            for t in res["themes"].as_array().into_iter().flatten() {
-                println!(
-                    "{C_GREEN}Imported:{C_RESET} {}  {} ({})",
-                    t["id"].as_str().unwrap_or(""),
-                    t["name"].as_str().unwrap_or(""),
-                    t["mode"].as_str().unwrap_or(""),
-                );
-            }
-        }
-        "remove" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm theme remove <id>\n\n\
-                     Delete an imported theme\n\n\
-                     Options:\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let id = exact_one_positional(rest, "id");
-            print_banner();
-            let mut client = CliClient::new(ctx);
-            let sub_path = format!("/themes/{}", encode_uri_component(&id));
-            settings_request(&mut client, "DELETE", &sub_path, None, DEFAULT_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            println!("{C_GREEN}Removed:{C_RESET} {id}");
-        }
-        "rename" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm theme rename <id> <name>\n\n\
-                     Rename an imported theme\n\n\
-                     Options:\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let [id, name] = exact_two_positionals(rest, "<id> <name>");
-            print_banner();
-            let mut client = CliClient::new(ctx);
-            let sub_path = format!("/themes/{}", encode_uri_component(&id));
-            let t = settings_request(
-                &mut client,
-                "PATCH",
-                &sub_path,
-                Some(json!({ "name": name })),
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            println!(
-                "{C_GREEN}Renamed:{C_RESET} {} → {}",
-                t["id"].as_str().unwrap_or(&id),
-                t["name"].as_str().unwrap_or(&name),
-            );
-        }
-        other => fail(&format!("unknown command '{other}'")),
+async fn theme_get(client: &mut CliClient, m: &Matches) {
+    let t = current_theme(client).await;
+    if m.flag("--json") {
+        println!("{}", pretty_json(&t));
+    } else {
+        println!("{}", describe_theme(&t));
     }
+}
+
+async fn theme_set(client: &mut CliClient, m: &Matches) {
+    let given = m.value("--mode");
+    if let Some(mode) = given {
+        if !THEME_MODES.contains(&mode) {
+            fail(&format!("--mode must be one of: {}", THEME_MODES.join(", ")));
+        }
+    }
+    let mode = match given {
+        Some(mode) => mode.to_owned(),
+        None => js_field(&current_theme(client).await, "mode"),
+    };
+    let body = theme_for(client, arg(m, 0), &mode).await;
+    let saved = call(client, "PUT", "/theme", Some(body), DEFAULT_TIMEOUT).await;
+    println!("{C_GREEN}Theme:{C_RESET} {}", describe_theme(&saved["theme"]));
+}
+
+async fn theme_list(client: &mut CliClient, m: &Matches) {
+    let imported = call(client, "GET", "/themes", None, DEFAULT_TIMEOUT).await;
+    let list = imported.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if m.flag("--json") {
+        // `imported.map(({ id, name, mode }) => ({ id, name, mode }))`: an absent field is dropped.
+        let items: Vec<Value> = list
+            .iter()
+            .map(|t| {
+                let mut o = Map::new();
+                for k in ["id", "name", "mode"] {
+                    if let Some(v) = t.get(k) {
+                        o.insert(k.into(), v.clone());
+                    }
+                }
+                Value::Object(o)
+            })
+            .collect();
+        println!(
+            "{}",
+            pretty_json(&json!({ "builtin": BUILTIN_STYLES, "imported": items }))
+        );
+        return;
+    }
+    println!("Built-in: {} (each in light, dark or system)", BUILTIN_STYLES.join(", "));
+    if list.is_empty() {
+        println!("{C_DIM}No imported themes.{C_RESET}");
+    }
+    for t in list {
+        println!(
+            "{}  {}  {C_DIM}{}{C_RESET}",
+            js_field(t, "id"),
+            js_field(t, "name"),
+            js_field(t, "mode")
+        );
+    }
+}
+
+/// Node's `fs.readFileSync` error text for the failures a typo produces.
+fn node_read_error(e: &std::io::Error, abs: &Path) -> String {
+    match e.raw_os_error() {
+        Some(2) => format!("ENOENT: no such file or directory, open '{}'", abs.display()),
+        Some(13) => format!("EACCES: permission denied, open '{}'", abs.display()),
+        Some(21) => "EISDIR: illegal operation on a directory, read".to_owned(),
+        _ => e.to_string(),
+    }
+}
+
+async fn theme_import(client: &mut CliClient, m: &Matches) {
+    let source = arg(m, 0);
+    let lower = source.to_ascii_lowercase();
+    let url = lower.starts_with("http://") || lower.starts_with("https://");
+    let value = if url {
+        source.to_owned()
+    } else {
+        let abs = lexical_resolve(Path::new(source));
+        match fs::read(&abs) {
+            // Node's utf8 decoder replaces what is not valid.
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => fail(&node_read_error(&e, &abs)),
+        }
+    };
+    let mut body = json!({ "source": if url { "url" } else { "upload" }, "value": value });
+    if let Some(name) = m.value("--name").filter(|n| !n.is_empty()) {
+        body["name"] = json!(name);
+    }
+    let res = call(client, "POST", "/themes", Some(body), LONG_TIMEOUT).await;
+    for t in res["themes"].as_array().into_iter().flatten() {
+        println!(
+            "{C_GREEN}Imported:{C_RESET} {}  {} ({})",
+            js_field(t, "id"),
+            js_field(t, "name"),
+            js_field(t, "mode")
+        );
+    }
+}
+
+async fn theme_remove(client: &mut CliClient, m: &Matches) {
+    let id = arg(m, 0);
+    let sub = format!("/themes/{}", encode_uri_component(id));
+    call(client, "DELETE", &sub, None, DEFAULT_TIMEOUT).await;
+    println!("{C_GREEN}Removed:{C_RESET} {id}");
+}
+
+async fn theme_rename(client: &mut CliClient, m: &Matches) {
+    let sub = format!("/themes/{}", encode_uri_component(arg(m, 0)));
+    let t = call(client, "PATCH", &sub, Some(json!({ "name": arg(m, 1) })), DEFAULT_TIMEOUT).await;
+    println!(
+        "{C_GREEN}Renamed:{C_RESET} {} → {}",
+        js_field(&t, "id"),
+        js_field(&t, "name")
+    );
 }
 
 // =========================================================================
@@ -399,8 +471,9 @@ const AI_PROVIDER_FIELDS: &[(&str, ConfigValueType)] = &[
     ("model_auto_compact_token_limit", ConfigValueType::Number),
 ];
 
+/// `EXPOSURE_CONFIG_KEYS` (`config-write-guard.ts`, `76b70b9d1`: `update_channel` joined the
+/// list after `b22b8718`) and `AI_CHAT_PERSISTENCE_KEYS` (`ai-setting-write.ts`).
 const EXPOSURE_AND_PERSISTENCE_KEYS: &[&str] = &[
-    // EXPOSURE_CONFIG_KEYS (`config-write-guard.ts`)
     "auth",
     "host",
     "port",
@@ -418,71 +491,25 @@ const EXPOSURE_AND_PERSISTENCE_KEYS: &[&str] = &[
     "ai.tab_tools",
     "web_browser",
     "update_channel",
-    // AI_CHAT_PERSISTENCE_KEYS (`ai-setting-write.ts`)
     "ai.providers.*.system_prompt",
     "ai.providers.*.inherit_claude_mcp",
     "ai.session_collab",
 ];
 
-/// Exact 56 PPM tools from `b22b8718:src/shared/ppm-tools.ts`.
-const PPM_TOOLS: &[&str] = &[
-    "open_file",
-    "open_preview",
-    "open_url",
-    "open_branch_review",
-    "read_terminal",
-    "run_in_terminal",
-    "search_sessions",
-    "list_session_turns",
-    "read_session_turns",
-    "memory_search",
-    "memory_read",
-    "memory_write",
-    "memory_forget",
-    "journal_append",
-    "journal_read",
-    "journal_write_section",
-    "work_stats",
-    "db_query",
-    "open_query",
-    "db_execute",
-    "create_session",
-    "send_to_session",
-    "session_status",
-    "design_screenshot",
-    "session_schedule_create",
-    "session_schedule_list",
-    "session_schedule_delete",
-    "session_schedule_set_enabled",
-    "session_schedule_propose_script",
-    "session_schedule_claim",
-    "vault_list",
-    "vault_read",
-    "vault_propose",
-    "ppm_task_list",
-    "ppm_task_get",
-    "ppm_task_project",
-    "ppm_task_create",
-    "ppm_task_update",
-    "ppm_task_close",
-    "ppm_task_reorder",
-    "ppm_task_undo",
-    "ppm_task_project_update",
-    "ppm_task_notify_manager",
-    "report_withdraw",
-    "session_set_mode",
-    "memory_wait",
-    "spec_status",
-    "spec_create",
-    "spec_submit",
-    "spec_open_design",
-    "task_start",
-    "task_done",
-    "task_red",
-    "task_green",
-    "suite_check",
-    "spec_run_sessions",
-];
+/// `PPM_TOOLS` of `76b70b9d1:src/shared/ppm-tools.ts`, in its order (the chat's tool-name list).
+fn is_ppm_tool(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("../../chat/tool-names.json"))
+                .expect("tool-names.json is a list of names")
+        })
+        .iter()
+        .any(|n| n == name)
+        // `76b70b9d1` adds `memory_wait` and `session_set_mode` (MEMORY_WAIT_TOOLS, CHAT_MODE_TOOLS);
+        // the Rust list gains them with their own work, and a switch named here is accepted either way.
+        || matches!(name, "memory_wait" | "session_set_mode")
+}
 
 pub(crate) fn ai_key(raw: &str) -> &str {
     raw.strip_prefix("ai.").unwrap_or(raw)
@@ -536,7 +563,7 @@ pub(crate) fn plan_ai_setting_write(
     }
     if parts.len() == 2 && parts[0] == "ppm_tools" {
         let tool = parts[1];
-        if !PPM_TOOLS.contains(&tool) {
+        if !is_ppm_tool(tool) {
             return Err(format!("\"{tool}\" is not one of PPM's tools"));
         }
         let v = typed(Some(ConfigValueType::Boolean))?;
@@ -552,19 +579,13 @@ pub(crate) fn plan_ai_setting_write(
         let providers = current["providers"].as_object();
         if !providers.is_some_and(|p| p.contains_key(id)) {
             let configured: Vec<&str> = providers
-                .map(|p| p.keys().map(String::as_str).collect())
+                .map(|p| js_ordered(p).into_iter().map(|(k, _)| k.as_str()).collect())
                 .unwrap_or_default();
-            return Err(format!(
-                "No provider \"{id}\" (configured: {})",
-                configured.join(", ")
-            ));
+            return Err(format!("No provider \"{id}\" (configured: {})", configured.join(", ")));
         }
         let Some(&(_, ty)) = AI_PROVIDER_FIELDS.iter().find(|(k, _)| *k == field) else {
             let allowed: Vec<&str> = AI_PROVIDER_FIELDS.iter().map(|(k, _)| *k).collect();
-            return Err(format!(
-                "\"{field}\" is not a provider setting ({})",
-                allowed.join(", ")
-            ));
+            return Err(format!("\"{field}\" is not a provider setting ({})", allowed.join(", ")));
         };
         let v = typed(Some(ty))?;
         return Ok((json!({ "providers": { id: { field: v.clone() } } }), v));
@@ -574,262 +595,122 @@ pub(crate) fn plan_ai_setting_write(
     ))
 }
 
-async fn ai_settings(client: &mut CliClient) -> Result<Value, String> {
-    let raw = settings_request(client, "GET", "/ai", None, DEFAULT_TIMEOUT, None).await?;
-    Ok(redact_secret_value("ai", &raw))
+async fn ai_settings(client: &mut CliClient) -> Value {
+    let raw = call(client, "GET", "/ai", None, DEFAULT_TIMEOUT).await;
+    redact_secret_value("ai", &raw)
 }
 
 fn print_probe_status(s: &Value) {
-    let id = s["id"].as_str().unwrap_or("");
-    let registered = s["registered"] == true;
-    let state = if registered {
+    let state = if js_truthy(&s["registered"]) {
         format!("{C_GREEN}available{C_RESET}")
     } else {
         format!("{C_YELLOW}unavailable{C_RESET}")
     };
-    let reason = s["reason"]
-        .as_str()
-        .filter(|r| !r.is_empty())
-        .map(|r| format!("  {C_DIM}{r}{C_RESET}"))
-        .unwrap_or_default();
-    let next = s["nextProbeAt"]
-        .as_str()
-        .filter(|n| !n.is_empty())
-        .map(|n| format!("  {C_DIM}(next try {n}){C_RESET}"))
-        .unwrap_or_default();
-    println!("{id:<8} {state}{reason}{next}");
-}
-
-fn print_ai_help() {
-    println!(
-        "Usage: ppm ai [options] [command]\n\n\
-         Show or change the AI provider settings\n\n\
-         Options:\n\
-         \x20 -h, --help                 display help for command\n\n\
-         Commands:\n\
-         \x20 get [options] [key]        Show the AI settings, or one of them (e.g. default_provider, providers.claude.model); secrets are never shown\n\
-         \x20 set <key> <value>          Change one AI setting (e.g. default_provider codex, providers.claude.effort high, ppm_tools.open_url false)\n\
-         \x20 providers [options]        Which providers chat can use now, and why one cannot\n\
-         \x20 probe <provider>           Check a provider again now, ahead of its next scheduled try\n\
-         \x20 models [options] <provider>  List the models a provider offers\n\
-         \x20 help [command]             display help for command"
-    );
-}
-
-pub(super) async fn cmd_ai(ctx: CliContext, args: &[String]) {
-    let Some(sub) = args.first().map(String::as_str) else {
-        print_ai_help();
-        return;
+    let reason = if js_truthy(&s["reason"]) {
+        format!("  {C_DIM}{}{C_RESET}", js_field(s, "reason"))
+    } else {
+        String::new()
     };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" | "help" => print_ai_help(),
-        "get" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm ai get [options] [key]\n\n\
-                     Show the AI settings, or one of them (e.g. default_provider, providers.claude.model); secrets are never shown\n\n\
-                     Options:\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
+    let next = if js_truthy(&s["nextProbeAt"]) {
+        format!("  {C_DIM}(next try {}){C_RESET}", js_field(s, "nextProbeAt"))
+    } else {
+        String::new()
+    };
+    println!("{} {state}{reason}{next}", pad_end(&js_field(s, "id"), 8));
+}
+
+async fn ai_get(client: &mut CliClient, m: &Matches) {
+    let settings = ai_settings(client).await;
+    let json_out = m.flag("--json");
+    // `if (key)`: an empty key is no key.
+    if let Some(raw_key) = m.arg(0).filter(|k| !k.is_empty()) {
+        let flat = flatten_config(&settings);
+        let k = ai_key(raw_key);
+        let value = match flat.get(k).filter(|v| !v.is_null()) {
+            Some(v) => v.clone(),
+            None => {
+                let prefix = format!("{k}.");
+                Value::Object(flat.into_iter().filter(|(p, _)| p.starts_with(&prefix)).collect())
             }
-            let mut as_json = false;
-            let mut positionals: Vec<String> = Vec::new();
-            for tok in rest {
-                match tok.as_str() {
-                    "--json" => as_json = true,
-                    s if s.starts_with('-') && s != "-" => fail(&format!("unknown option '{s}'")),
-                    _ => positionals.push(tok.clone()),
-                }
-            }
-            if positionals.len() > 1 {
-                fail(&format!("too many arguments: '{}'", positionals[1]));
-            }
-            print_banner_unless_json(as_json);
-            let mut client = CliClient::new(ctx);
-            let settings = ai_settings(&mut client).await.unwrap_or_else(|e| fail(&e));
-            if let Some(raw_key) = positionals.first() {
-                let flat = flatten_config(&settings);
-                let k = ai_key(raw_key);
-                let value = match flat.get(k).filter(|v| !v.is_null()) {
-                    Some(v) => v.clone(),
-                    None => {
-                        let prefix = format!("{k}.");
-                        let sub_map: Map<String, Value> = flat
-                            .into_iter()
-                            .filter(|(p, _)| p.starts_with(&prefix))
-                            .collect();
-                        if sub_map.is_empty() {
-                            fail(&format!("No AI setting \"{k}\""));
-                        }
-                        Value::Object(sub_map)
-                    }
-                };
-                if as_json || value.is_object() {
-                    println!("{}", pretty_json(&value));
-                } else {
-                    println!("{k} = {}", js_value_string(&value));
-                }
-                return;
-            }
-            if as_json {
-                println!("{}", pretty_json(&settings));
-                return;
-            }
-            let mut entries: Vec<(String, Value)> = flatten_config(&settings).into_iter().collect();
-            entries.sort_by(|(a, _), (b, _)| {
-                a.to_ascii_lowercase()
-                    .cmp(&b.to_ascii_lowercase())
-                    .then_with(|| a.cmp(b))
-            });
-            for (k, v) in entries {
-                let formatted = if v.is_array() {
-                    serde_json::to_string(&v).unwrap_or_else(|_| v.to_string())
-                } else {
-                    js_value_string(&v)
-                };
-                println!("{C_CYAN}{k}{C_RESET} = {formatted}");
-            }
+        };
+        // `typeof value === "object"` holds for a list as well as a group.
+        let is_object = value.is_object() || value.is_array();
+        let empty = match &value {
+            Value::Object(o) => o.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            _ => false,
+        };
+        if is_object && empty {
+            fail(&format!("No AI setting \"{k}\""));
         }
-        "set" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm ai set <key> <value>\n\n\
-                     Change one AI setting (e.g. default_provider codex, providers.claude.effort high, ppm_tools.open_url false)\n\n\
-                     Options:\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let [key, value] = exact_two_positionals(rest, "<key> <value>");
-            print_banner();
-            let ai_chat = in_ai_chat();
-            if let Some(refusal) = ai_setting_refusal(&key, ai_chat) {
-                fail(&refusal);
-            }
-            let mut client = CliClient::new(ctx);
-            let current = ai_settings(&mut client).await.unwrap_or_else(|e| fail(&e));
-            let (body, typed_val) = plan_ai_setting_write(&key, &value, &current, ai_chat)
-                .unwrap_or_else(|e| fail(&e));
-            settings_request(&mut client, "PUT", "/ai", Some(body), DEFAULT_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            println!(
-                "{C_GREEN}Updated:{C_RESET} ai.{} = {}",
-                ai_key(&key),
-                js_value_string(&typed_val)
-            );
+        if json_out || is_object {
+            println!("{}", pretty_json(&value));
+        } else {
+            println!("{k} = {}", js_value_string(&value));
         }
-        "providers" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm ai providers [options]\n\n\
-                     Which providers chat can use now, and why one cannot\n\n\
-                     Options:\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let as_json = parse_json_only(rest);
-            print_banner_unless_json(as_json);
-            let mut client = CliClient::new(ctx);
-            let statuses = settings_request(
-                &mut client,
-                "GET",
-                "/ai/providers/status",
-                None,
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            if as_json {
-                println!("{}", pretty_json(&statuses));
-            } else {
-                let list = statuses.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                if list.is_empty() {
-                    println!("{C_DIM}No provider is probed; Claude is always available.{C_RESET}");
-                } else {
-                    for s in list {
-                        print_probe_status(s);
-                    }
-                }
-            }
-        }
-        "probe" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm ai probe <provider>\n\n\
-                     Check a provider again now, ahead of its next scheduled try\n\n\
-                     Options:\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let id = exact_one_positional(rest, "provider");
-            print_banner();
-            let mut client = CliClient::new(ctx);
-            let sub_path = format!("/ai/providers/{}/probe", encode_uri_component(&id));
-            let res = settings_request(
-                &mut client,
-                "POST",
-                &sub_path,
-                Some(json!({})),
-                LONG_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            print_probe_status(&res);
-        }
-        "models" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm ai models [options] <provider>\n\n\
-                     List the models a provider offers\n\n\
-                     Options:\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let mut as_json = false;
-            let mut positionals: Vec<String> = Vec::new();
-            for tok in rest {
-                match tok.as_str() {
-                    "--json" => as_json = true,
-                    s if s.starts_with('-') && s != "-" => fail(&format!("unknown option '{s}'")),
-                    _ => positionals.push(tok.clone()),
-                }
-            }
-            let Some(id) = positionals.first() else {
-                fail("missing required argument 'provider'");
-            };
-            if positionals.len() > 1 {
-                fail(&format!("too many arguments: '{}'", positionals[1]));
-            }
-            print_banner_unless_json(as_json);
-            let mut client = CliClient::new(ctx);
-            let sub_path = format!("/ai/providers/{}/models", encode_uri_component(id));
-            let models = settings_request(&mut client, "GET", &sub_path, None, LONG_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            if as_json {
-                println!("{}", pretty_json(&models));
-            } else {
-                for m in models.as_array().into_iter().flatten() {
-                    println!(
-                        "{}  {C_DIM}{}{C_RESET}",
-                        m["value"].as_str().unwrap_or(""),
-                        m["label"].as_str().unwrap_or(""),
-                    );
-                }
-            }
-        }
-        other => fail(&format!("unknown command '{other}'")),
+        return;
+    }
+    if json_out {
+        println!("{}", pretty_json(&settings));
+        return;
+    }
+    let cmp = cmdr::locale_compare_fn();
+    let mut entries: Vec<(String, Value)> = flatten_config(&settings).into_iter().collect();
+    entries.sort_by(|(a, _), (b, _)| cmp(a, b));
+    for (k, v) in entries {
+        let shown = if v.is_array() {
+            serde_json::to_string(&v).unwrap_or_else(|_| v.to_string())
+        } else {
+            js_value_string(&v)
+        };
+        println!("{C_CYAN}{k}{C_RESET} = {shown}");
+    }
+}
+
+async fn ai_set(client: &mut CliClient, m: &Matches) {
+    let (key, value) = (arg(m, 0), arg(m, 1));
+    let ai_chat = in_ai_chat();
+    // Refused before anything is asked of PPM: a secret on a command line is already a leak.
+    if let Some(refusal) = ai_setting_refusal(key, ai_chat) {
+        fail(&refusal);
+    }
+    let current = ai_settings(client).await;
+    let (body, typed) =
+        plan_ai_setting_write(key, value, &current, ai_chat).unwrap_or_else(|e| fail(&e));
+    call(client, "PUT", "/ai", Some(body), DEFAULT_TIMEOUT).await;
+    println!("{C_GREEN}Updated:{C_RESET} ai.{} = {}", ai_key(key), js_value_string(&typed));
+}
+
+async fn ai_providers(client: &mut CliClient, m: &Matches) {
+    let statuses = call(client, "GET", "/ai/providers/status", None, DEFAULT_TIMEOUT).await;
+    if m.flag("--json") {
+        println!("{}", pretty_json(&statuses));
+        return;
+    }
+    let list = statuses.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if list.is_empty() {
+        println!("{C_DIM}No provider is probed; Claude is always available.{C_RESET}");
+    }
+    for s in list {
+        print_probe_status(s);
+    }
+}
+
+async fn ai_probe(client: &mut CliClient, m: &Matches) {
+    let sub = format!("/ai/providers/{}/probe", encode_uri_component(arg(m, 0)));
+    let res = call(client, "POST", &sub, Some(json!({})), LONG_TIMEOUT).await;
+    print_probe_status(&res);
+}
+
+async fn ai_models(client: &mut CliClient, m: &Matches) {
+    let sub = format!("/ai/providers/{}/models", encode_uri_component(arg(m, 0)));
+    let models = call(client, "GET", &sub, None, LONG_TIMEOUT).await;
+    if m.flag("--json") {
+        println!("{}", pretty_json(&models));
+        return;
+    }
+    for model in models.as_array().into_iter().flatten() {
+        println!("{}  {C_DIM}{}{C_RESET}", js_field(model, "value"), js_field(model, "label"));
     }
 }
 
@@ -837,6 +718,9 @@ pub(super) async fn cmd_ai(ctx: CliContext, args: &[String]) {
 // `ppm keybindings`
 // =========================================================================
 
+const KEYBINDINGS_WHERE: &str = "Settings → Keyboard Shortcuts";
+
+/// `/^[a-z0-9][a-z0-9-]{0,63}$/`
 fn is_valid_command_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     (1..=64).contains(&bytes.len())
@@ -846,385 +730,145 @@ fn is_valid_command_id(id: &str) -> bool {
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn print_keybindings_help() {
-    println!(
-        "Usage: ppm keybindings [options] [command]\n\n\
-         List or change PPM's keyboard shortcuts\n\n\
-         Options:\n\
-         \x20 -h, --help          display help for command\n\n\
-         Commands:\n\
-         \x20 list [options]      List the shortcuts changed from their defaults\n\
-         \x20 set <command> <keys>  Bind a command to keys, e.g. open-chat Mod+Shift+L (Mod is Ctrl, or Cmd on a Mac)\n\
-         \x20 reset [command]     Put one shortcut, or every one, back to its default\n\
-         \x20 help [command]      display help for command"
-    );
+async fn keybindings_list(client: &mut CliClient, m: &Matches) {
+    let overrides = call(client, "GET", "/keybindings", None, DEFAULT_TIMEOUT).await;
+    if m.flag("--json") {
+        println!("{}", pretty_json(&overrides));
+        return;
+    }
+    let map = overrides.as_object().cloned().unwrap_or_default();
+    if map.is_empty() {
+        println!("{C_DIM}Every shortcut is at its default.{C_RESET}");
+    }
+    for (id, keys) in js_ordered(&map) {
+        println!("{id}  {}", js_value_string(keys));
+    }
 }
 
-pub(super) async fn cmd_keybindings(ctx: CliContext, args: &[String]) {
-    const WHERE: &str = "Settings → Keyboard Shortcuts";
-    let Some(sub) = args.first().map(String::as_str) else {
-        print_keybindings_help();
-        return;
-    };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" | "help" => print_keybindings_help(),
-        "list" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm keybindings list [options]\n\n\
-                     List the shortcuts changed from their defaults\n\n\
-                     Options:\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let as_json = parse_json_only(rest);
-            print_banner_unless_json(as_json);
-            let mut client = CliClient::new(ctx);
-            let overrides = settings_request(&mut client, "GET", "/keybindings", None, DEFAULT_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            if as_json {
-                println!("{}", pretty_json(&overrides));
-            } else {
-                let Some(map) = overrides.as_object() else {
-                    println!("{C_DIM}Every shortcut is at its default.{C_RESET}");
-                    return;
-                };
-                if map.is_empty() {
-                    println!("{C_DIM}Every shortcut is at its default.{C_RESET}");
-                } else {
-                    for (id, keys) in map {
-                        println!("{id}  {}", js_value_string(keys));
-                    }
-                }
-            }
-        }
-        "set" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm keybindings set <command> <keys>\n\n\
-                     Bind a command to keys, e.g. open-chat Mod+Shift+L (Mod is Ctrl, or Cmd on a Mac)\n\n\
-                     Options:\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let [command, keys] = exact_two_positionals(rest, "<command> <keys>");
-            print_banner();
-            refuse_in_ai_chat("A keyboard shortcut", WHERE);
-            if !is_valid_command_id(&command) {
-                fail(&format!(
-                    "\"{command}\" is not a command id (e.g. open-chat, toggle-sidebar)"
-                ));
-            }
-            let trimmed = js_trim(&keys);
-            if trimmed.is_empty() || utf16_len(&keys) > 60 {
-                fail("Give the keys as e.g. Mod+Shift+L");
-            }
-            let mut client = CliClient::new(ctx);
-            let mut body = Map::new();
-            body.insert(command.clone(), Value::String(trimmed.to_owned()));
-            settings_request(
-                &mut client,
-                "PUT",
-                "/keybindings",
-                Some(Value::Object(body)),
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            println!("{C_GREEN}Bound:{C_RESET} {command} → {trimmed}");
-        }
-        "reset" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm keybindings reset [command]\n\n\
-                     Put one shortcut, or every one, back to its default\n\n\
-                     Options:\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let mut positionals: Vec<String> = Vec::new();
-            for tok in rest {
-                if tok.starts_with('-') && tok != "-" {
-                    fail(&format!("unknown option '{tok}'"));
-                }
-                positionals.push(tok.clone());
-            }
-            if positionals.len() > 1 {
-                fail(&format!("too many arguments: '{}'", positionals[1]));
-            }
-            print_banner();
-            refuse_in_ai_chat("A keyboard shortcut", WHERE);
-            let command = positionals.into_iter().next();
-            let mut client = CliClient::new(ctx);
-            let ids: Vec<String> = match &command {
-                Some(c) => vec![c.clone()],
-                None => {
-                    let overrides = settings_request(
-                        &mut client,
-                        "GET",
-                        "/keybindings",
-                        None,
-                        DEFAULT_TIMEOUT,
-                        None,
-                    )
-                    .await
-                    .unwrap_or_else(|e| fail(&e));
-                    overrides
-                        .as_object()
-                        .map(|m| m.keys().cloned().collect())
-                        .unwrap_or_default()
-                }
-            };
-            if ids.is_empty() {
-                println!("{C_DIM}Every shortcut is already at its default.{C_RESET}");
-                return;
-            }
-            let mut body = Map::new();
-            for id in &ids {
-                body.insert(id.clone(), Value::Null);
-            }
-            settings_request(
-                &mut client,
-                "PUT",
-                "/keybindings",
-                Some(Value::Object(body)),
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            let label = command.unwrap_or_else(|| format!("{} shortcut(s)", ids.len()));
-            println!("{C_GREEN}Reset:{C_RESET} {label}");
-        }
-        other => fail(&format!("unknown command '{other}'")),
+async fn keybindings_set(client: &mut CliClient, m: &Matches) {
+    let (command, keys) = (arg(m, 0), arg(m, 1));
+    refuse_in_ai_chat("A keyboard shortcut", KEYBINDINGS_WHERE);
+    if !is_valid_command_id(command) {
+        fail(&format!("\"{command}\" is not a command id (e.g. open-chat, toggle-sidebar)"));
     }
+    let trimmed = js_trim(keys);
+    if trimmed.is_empty() || utf16_len(keys) > 60 {
+        fail("Give the keys as e.g. Mod+Shift+L");
+    }
+    let mut body = Map::new();
+    body.insert(command.to_owned(), Value::String(trimmed.to_owned()));
+    call(client, "PUT", "/keybindings", Some(Value::Object(body)), DEFAULT_TIMEOUT).await;
+    println!("{C_GREEN}Bound:{C_RESET} {command} → {trimmed}");
+}
+
+async fn keybindings_reset(client: &mut CliClient, m: &Matches) {
+    refuse_in_ai_chat("A keyboard shortcut", KEYBINDINGS_WHERE);
+    // `command ? [command] : …`: an empty operand is no operand.
+    let command = m.arg(0).filter(|c| !c.is_empty());
+    let ids: Vec<String> = match command {
+        Some(c) => vec![c.to_owned()],
+        None => {
+            let overrides = call(client, "GET", "/keybindings", None, DEFAULT_TIMEOUT).await;
+            overrides
+                .as_object()
+                .map(|o| js_ordered(o).into_iter().map(|(k, _)| k.clone()).collect())
+                .unwrap_or_default()
+        }
+    };
+    if ids.is_empty() {
+        println!("{C_DIM}Every shortcut is already at its default.{C_RESET}");
+        return;
+    }
+    let body: Map<String, Value> = ids.iter().map(|id| (id.clone(), Value::Null)).collect();
+    call(client, "PUT", "/keybindings", Some(Value::Object(body)), DEFAULT_TIMEOUT).await;
+    let label = command.map(str::to_owned).unwrap_or_else(|| format!("{} shortcut(s)", ids.len()));
+    println!("{C_GREEN}Reset:{C_RESET} {label}");
 }
 
 // =========================================================================
 // `ppm proxy`
 // =========================================================================
 
-fn print_proxy_status(p: &Value) {
-    let enabled = p["enabled"] == true;
-    let auth_key = p["authKey"].as_str().unwrap_or("(none)");
-    let anthropic = p["proxyEndpoint"]
-        .as_str()
-        .or_else(|| p["localEndpoint"].as_str())
-        .unwrap_or("");
-    let openai = p["openAiEndpoint"]
-        .as_str()
-        .or_else(|| p["localOpenAiEndpoint"].as_str())
-        .unwrap_or("");
-    let requests = p["requestCount"].as_u64().unwrap_or(0);
-    println!("Enabled:   {}", if enabled { "yes" } else { "no" });
-    println!("Auth key:  {auth_key}");
-    println!("Anthropic: {anthropic}");
-    println!("OpenAI:    {openai}");
-    println!("Requests:  {requests}");
-}
+const PROXY_WHERE: &str = "Settings → API Proxy";
 
-fn print_proxy_help() {
-    println!(
-        "Usage: ppm proxy [options] [command]\n\n\
-         Show or change the API proxy that lends your accounts to other tools\n\n\
-         Options:\n\
-         \x20 -h, --help             display help for command\n\n\
-         Commands:\n\
-         \x20 get [options]          Show the proxy's state and endpoints; the auth key only as its first characters\n\
-         \x20 set <setting> <value>  Switch the proxy on or off: set enabled true|false\n\
-         \x20 key                    Manage the proxy's auth key\n\
-         \x20 help [command]         display help for command"
-    );
-}
-
-pub(super) async fn cmd_proxy(ctx: CliContext, args: &[String]) {
-    const WHERE: &str = "Settings → API Proxy";
-    let Some(sub) = args.first().map(String::as_str) else {
-        print_proxy_help();
-        return;
-    };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" | "help" => print_proxy_help(),
-        "get" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm proxy get [options]\n\n\
-                     Show the proxy's state and endpoints; the auth key only as its first characters\n\n\
-                     Options:\n\
-                     \x20 --reveal    Print the whole auth key\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let mut reveal = false;
-            let mut as_json = false;
-            for tok in rest {
-                match tok.as_str() {
-                    "--reveal" => reveal = true,
-                    "--json" => as_json = true,
-                    other => fail(&format!("unknown option '{other}'")),
-                }
-            }
-            print_banner_unless_json(as_json);
-            if reveal {
-                refuse_in_ai_chat("Revealing the proxy's auth key", WHERE);
-            }
-            let mut client = CliClient::new(ctx);
-            let sub_path = if reveal { "/proxy?reveal=1" } else { "/proxy" };
-            let status = settings_request(&mut client, "GET", sub_path, None, DEFAULT_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            if as_json {
-                println!("{}", pretty_json(&status));
-            } else {
-                print_proxy_status(&status);
-            }
-        }
-        "set" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm proxy set <setting> <value>\n\n\
-                     Switch the proxy on or off: set enabled true|false\n\n\
-                     Options:\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let [setting, value] = exact_two_positionals(rest, "<setting> <value>");
-            print_banner();
-            refuse_in_ai_chat("The API proxy", WHERE);
-            if setting != "enabled" {
-                fail("Only \"enabled\" can be set here; give the key with `ppm proxy key generate`");
-            }
-            if value != "true" && value != "false" {
-                fail("enabled takes true or false");
-            }
-            let mut client = CliClient::new(ctx);
-            let status = settings_request(
-                &mut client,
-                "PUT",
-                "/proxy",
-                Some(json!({ "enabled": value == "true" })),
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            println!(
-                "{C_GREEN}Proxy:{C_RESET} {}",
-                if status["enabled"] == true { "on" } else { "off" }
-            );
-        }
-        "key" => {
-            let Some(ksub) = rest.first().map(String::as_str) else {
-                println!(
-                    "Usage: ppm proxy key [options] [command]\n\n\
-                     Manage the proxy's auth key\n\n\
-                     Options:\n\
-                     \x20 -h, --help  display help for command\n\n\
-                     Commands:\n\
-                     \x20 generate    Replace the auth key with a new random one; the old key stops working"
-                );
-                return;
-            };
-            let krest = &rest[1..];
-            match ksub {
-                "-h" | "--help" | "help" => {
-                    println!(
-                        "Usage: ppm proxy key [options] [command]\n\n\
-                         Manage the proxy's auth key\n\n\
-                         Options:\n\
-                         \x20 -h, --help  display help for command\n\n\
-                         Commands:\n\
-                         \x20 generate    Replace the auth key with a new random one; the old key stops working"
-                    );
-                }
-                "generate" => {
-                    if has_help_flag(krest) {
-                        println!(
-                            "Usage: ppm proxy key generate [options]\n\n\
-                             Replace the auth key with a new random one; the old key stops working\n\n\
-                             Options:\n\
-                             \x20 -h, --help  display help for command"
-                        );
-                        return;
-                    }
-                    if let Some(tok) = krest.first() {
-                        fail(&format!("unknown option '{tok}'"));
-                    }
-                    print_banner();
-                    refuse_in_ai_chat("The proxy's auth key", WHERE);
-                    let mut client = CliClient::new(ctx);
-                    let status = settings_request(
-                        &mut client,
-                        "PUT",
-                        "/proxy",
-                        Some(json!({ "generateKey": true })),
-                        DEFAULT_TIMEOUT,
-                        None,
-                    )
-                    .await
-                    .unwrap_or_else(|e| fail(&e));
-                    println!(
-                        "{C_GREEN}New auth key:{C_RESET} {} (see it whole with `ppm proxy get --reveal`)",
-                        status["authKey"].as_str().unwrap_or("null")
-                    );
-                }
-                other => fail(&format!("unknown command '{other}'")),
-            }
-        }
-        other => fail(&format!("unknown command '{other}'")),
+/// `a ?? b` on two fields of a parsed answer, as the template literal prints it.
+fn js_coalesce(p: &Value, first: &str, second: &str) -> String {
+    match p.get(first).filter(|v| !v.is_null()) {
+        Some(v) => js_value_string(v),
+        None => js_field(p, second),
     }
+}
+
+fn print_proxy_status(p: &Value) {
+    let auth_key = p
+        .get("authKey")
+        .filter(|v| !v.is_null())
+        .map(js_value_string)
+        .unwrap_or_else(|| "(none)".into());
+    println!("Enabled:   {}", if js_truthy(&p["enabled"]) { "yes" } else { "no" });
+    println!("Auth key:  {auth_key}");
+    println!("Anthropic: {}", js_coalesce(p, "proxyEndpoint", "localEndpoint"));
+    println!("OpenAI:    {}", js_coalesce(p, "openAiEndpoint", "localOpenAiEndpoint"));
+    println!("Requests:  {}", js_field(p, "requestCount"));
+}
+
+async fn proxy_get(client: &mut CliClient, m: &Matches) {
+    let reveal = m.flag("--reveal");
+    if reveal {
+        refuse_in_ai_chat("Revealing the proxy's auth key", PROXY_WHERE);
+    }
+    let sub = if reveal { "/proxy?reveal=1" } else { "/proxy" };
+    let status = call(client, "GET", sub, None, DEFAULT_TIMEOUT).await;
+    if m.flag("--json") {
+        println!("{}", pretty_json(&status));
+    } else {
+        print_proxy_status(&status);
+    }
+}
+
+async fn proxy_set(client: &mut CliClient, m: &Matches) {
+    let (setting, value) = (arg(m, 0), arg(m, 1));
+    refuse_in_ai_chat("The API proxy", PROXY_WHERE);
+    if setting != "enabled" {
+        fail("Only \"enabled\" can be set here; give the key with `ppm proxy key generate`");
+    }
+    if value != "true" && value != "false" {
+        fail("enabled takes true or false");
+    }
+    let status =
+        call(client, "PUT", "/proxy", Some(json!({ "enabled": value == "true" })), DEFAULT_TIMEOUT)
+            .await;
+    println!("{C_GREEN}Proxy:{C_RESET} {}", if js_truthy(&status["enabled"]) { "on" } else { "off" });
+}
+
+async fn proxy_key_generate(client: &mut CliClient) {
+    refuse_in_ai_chat("The proxy's auth key", PROXY_WHERE);
+    let status =
+        call(client, "PUT", "/proxy", Some(json!({ "generateKey": true })), DEFAULT_TIMEOUT).await;
+    println!(
+        "{C_GREEN}New auth key:{C_RESET} {} (see it whole with `ppm proxy get --reveal`)",
+        js_field(&status, "authKey")
+    );
 }
 
 // =========================================================================
 // `ppm device-name`
 // =========================================================================
 
-pub(super) async fn cmd_device_name(ctx: CliContext, args: &[String]) {
-    if has_help_flag(args) {
-        println!(
-            "Usage: ppm device-name <name>\n\n\
-             Name this machine, as PPM's title and PPM Cloud show it (\"\" clears it)\n\n\
-             Options:\n\
-             \x20 -h, --help  display help for command"
-        );
-        return;
-    }
-    let name = exact_one_positional(args, "name");
-    print_banner();
-    let mut client = CliClient::new(ctx);
-    let r = settings_request(
-        &mut client,
+async fn device_name(client: &mut CliClient, m: &Matches) {
+    let r = call(
+        client,
         "PUT",
         "/device-name",
-        Some(json!({ "device_name": name })),
+        Some(json!({ "device_name": arg(m, 0) })),
         DEFAULT_TIMEOUT,
-        None,
     )
-    .await
-    .unwrap_or_else(|e| fail(&e));
-    let shown = r["device_name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("(none)");
-    let synced = if r["cloud_synced"] == true {
-        " (PPM Cloud updated)"
-    } else {
-        ""
-    };
+    .await;
+    let shown = if js_truthy(&r["device_name"]) { js_field(&r, "device_name") } else { "(none)".into() };
+    let synced = if js_truthy(&r["cloud_synced"]) { " (PPM Cloud updated)" } else { "" };
     println!("{C_GREEN}Device name:{C_RESET} {shown}{synced}");
-    if let Some(err) = r["cloud_error"].as_str().filter(|s| !s.is_empty()) {
-        println!("{C_YELLOW}PPM Cloud not updated:{C_RESET} {err}");
+    if js_truthy(&r["cloud_error"]) {
+        println!("{C_YELLOW}PPM Cloud not updated:{C_RESET} {}", js_field(&r, "cloud_error"));
     }
 }
 
@@ -1232,537 +876,128 @@ pub(super) async fn cmd_device_name(ctx: CliContext, args: &[String]) {
 // `ppm settings`
 // =========================================================================
 
-fn parse_whole(raw: &str, name: &str) -> i64 {
+/// `Number(raw)` that must be a whole number (`Number.isInteger`): `""` is 0, `0x10` is 16.
+fn whole(raw: &str, name: &str) -> Value {
     let trimmed = js_trim(raw);
-    let n = if trimmed.is_empty() {
-        Some(0.0)
-    } else {
-        js_number(trimmed)
-    };
+    let n = if trimmed.is_empty() { Some(0.0) } else { js_number(trimmed) };
     match n {
-        Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => {
-            f as i64
+        Some(f) if f.is_finite() && f.fract() == 0.0 => {
+            if f.abs() < 9.007_199_254_740_992e15 {
+                json!(f as i64)
+            } else {
+                json!(f)
+            }
         }
         _ => fail(&format!("{name} takes a whole number, got \"{raw}\"")),
     }
 }
 
-fn format_mb(bytes: Option<f64>) -> String {
-    format!("{:.1} MB", bytes.unwrap_or(0.0) / 1024.0 / 1024.0)
-}
-
-fn parse_limits_args(args: &[String]) -> Map<String, Value> {
-    let mut retention: Option<String> = None;
-    let mut max_size: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--retention-days" => {
-                let Some(v) = args.get(i + 1) else {
-                    fail("option '--retention-days <n>' argument missing");
-                };
-                retention = Some(v.clone());
-                i += 2;
-            }
-            s if s.starts_with("--retention-days=") => {
-                retention = Some(s["--retention-days=".len()..].to_owned());
-                i += 1;
-            }
-            "--max-size-mb" => {
-                let Some(v) = args.get(i + 1) else {
-                    fail("option '--max-size-mb <n>' argument missing");
-                };
-                max_size = Some(v.clone());
-                i += 2;
-            }
-            s if s.starts_with("--max-size-mb=") => {
-                max_size = Some(s["--max-size-mb=".len()..].to_owned());
-                i += 1;
-            }
-            other => fail(&format!("unknown option '{other}'")),
-        }
-    }
+/// `limits(opts)`: `--retention-days` and/or `--max-size-mb`, at least one.
+fn limits(m: &Matches) -> Value {
     let mut body = Map::new();
-    if let Some(ref r) = retention {
-        body.insert("retention_days".into(), json!(parse_whole(r, "--retention-days")));
+    if let Some(v) = m.value("--retention-days") {
+        body.insert("retention_days".into(), whole(v, "--retention-days"));
     }
-    if let Some(ref m) = max_size {
-        body.insert("max_size_mb".into(), json!(parse_whole(m, "--max-size-mb")));
+    if let Some(v) = m.value("--max-size-mb") {
+        body.insert("max_size_mb".into(), whole(v, "--max-size-mb"));
     }
     if body.is_empty() {
         fail("Give --retention-days and/or --max-size-mb");
     }
-    body
+    Value::Object(body)
 }
 
-fn print_settings_help() {
+async fn files_get(client: &mut CliClient, m: &Matches) {
+    let f = call(client, "GET", "/files", None, DEFAULT_TIMEOUT).await;
+    if m.flag("--json") {
+        println!("{}", pretty_json(&f));
+        return;
+    }
+    let list = |key: &str| {
+        let joined = js_join(f[key].as_array());
+        if joined.is_empty() { "(none)".to_owned() } else { joined }
+    };
+    println!("Hidden from the file tree: {}", list("filesExclude"));
+    println!("Left out of search:        {}", list("searchExclude"));
     println!(
-        "Usage: ppm settings [options] [command]\n\n\
-         PPM's file filters and how long it keeps its logs\n\n\
-         Options:\n\
-         \x20 -h, --help      display help for command\n\n\
-         Commands:\n\
-         \x20 files           The file filters every project uses unless it sets its own\n\
-         \x20 query-audit     The log of every database statement PPM ran\n\
-         \x20 trace           The session trace: what every chat turn did\n\
-         \x20 help [command]  display help for command"
+        "Honour .gitignore:         {}",
+        if js_truthy(&f["useIgnoreFiles"]) { "yes" } else { "no" }
     );
 }
 
-pub(super) async fn cmd_settings(ctx: CliContext, args: &[String]) {
-    let Some(group) = args.first().map(String::as_str) else {
-        print_settings_help();
-        return;
+async fn files_set(client: &mut CliClient, m: &Matches) {
+    // `v.filter((g) => g.trim() !== "")`
+    let globs = |globs: &[String]| -> Value {
+        Value::Array(
+            globs
+                .iter()
+                .filter(|g| !js_trim(g).is_empty())
+                .map(|g| Value::String(g.clone()))
+                .collect(),
+        )
     };
-    let rest = &args[1..];
-    match group {
-        "-h" | "--help" | "help" => print_settings_help(),
-        "files" => cmd_settings_files(ctx, rest).await,
-        "query-audit" => cmd_settings_query_audit(ctx, rest).await,
-        "trace" => cmd_settings_trace(ctx, rest).await,
-        other => fail(&format!("unknown command '{other}'")),
+    let mut body = Map::new();
+    if let Some(v) = m.many("--exclude") {
+        body.insert("filesExclude".into(), globs(v));
     }
+    if let Some(v) = m.many("--search-exclude") {
+        body.insert("searchExclude".into(), globs(v));
+    }
+    if let Some(v) = m.value("--use-ignore-files") {
+        if v != "true" && v != "false" {
+            fail("--use-ignore-files takes true or false");
+        }
+        body.insert("useIgnoreFiles".into(), Value::Bool(v == "true"));
+    }
+    if body.is_empty() {
+        fail("Give --exclude, --search-exclude and/or --use-ignore-files");
+    }
+    call(client, "PATCH", "/files", Some(Value::Object(body)), DEFAULT_TIMEOUT).await;
+    println!("{C_GREEN}Updated:{C_RESET} the global file filters");
 }
 
-async fn cmd_settings_files(ctx: CliContext, args: &[String]) {
-    let help = "Usage: ppm settings files [options] [command]\n\n\
-                The file filters every project uses unless it sets its own\n\n\
-                Options:\n\
-                \x20 -h, --help      display help for command\n\n\
-                Commands:\n\
-                \x20 get [options]   Show the global file filters\n\
-                \x20 set [options]   Replace the global file filters; a list option replaces that whole list (\"\" empties it)";
-    let Some(sub) = args.first().map(String::as_str) else {
-        println!("{help}");
+async fn audit_get(client: &mut CliClient, m: &Matches) {
+    let a = call(client, "GET", "/query-audit", None, DEFAULT_TIMEOUT).await;
+    if m.flag("--json") {
+        println!("{}", pretty_json(&a));
         return;
-    };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" | "help" => println!("{help}"),
-        "get" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm settings files get [options]\n\n\
-                     Show the global file filters\n\n\
-                     Options:\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let as_json = parse_json_only(rest);
-            print_banner_unless_json(as_json);
-            let mut client = CliClient::new(ctx);
-            let f = settings_request(&mut client, "GET", "/files", None, DEFAULT_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            if as_json {
-                println!("{}", pretty_json(&f));
-                return;
-            }
-            let join_list = |arr: Option<&Vec<Value>>| -> String {
-                let items: Vec<&str> = arr
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                if items.is_empty() {
-                    "(none)".into()
-                } else {
-                    items.join(", ")
-                }
-            };
-            println!("Hidden from the file tree: {}", join_list(f["filesExclude"].as_array()));
-            println!("Left out of search:        {}", join_list(f["searchExclude"].as_array()));
-            println!(
-                "Honour .gitignore:         {}",
-                if f["useIgnoreFiles"] == true { "yes" } else { "no" }
-            );
-        }
-        "set" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm settings files set [options]\n\n\
-                     Replace the global file filters; a list option replaces that whole list (\"\" empties it)\n\n\
-                     Options:\n\
-                     \x20 --exclude <globs...>        Globs hidden from the file tree\n\
-                     \x20 --search-exclude <globs...> Globs left out of search\n\
-                     \x20 --use-ignore-files <bool>   Honour .gitignore: true or false\n\
-                     \x20 -h, --help                  display help for command"
-                );
-                return;
-            }
-            let mut exclude: Option<Vec<String>> = None;
-            let mut search_exclude: Option<Vec<String>> = None;
-            let mut use_ignore: Option<String> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--exclude" => {
-                        let vals = take_variadic(rest, &mut i, "--exclude <globs...>");
-                        exclude.get_or_insert_with(Vec::new).extend(vals);
-                    }
-                    s if s.starts_with("--exclude=") => {
-                        exclude
-                            .get_or_insert_with(Vec::new)
-                            .push(s["--exclude=".len()..].to_owned());
-                        i += 1;
-                    }
-                    "--search-exclude" => {
-                        let vals = take_variadic(rest, &mut i, "--search-exclude <globs...>");
-                        search_exclude.get_or_insert_with(Vec::new).extend(vals);
-                    }
-                    s if s.starts_with("--search-exclude=") => {
-                        search_exclude
-                            .get_or_insert_with(Vec::new)
-                            .push(s["--search-exclude=".len()..].to_owned());
-                        i += 1;
-                    }
-                    "--use-ignore-files" => {
-                        let Some(v) = rest.get(i + 1) else {
-                            fail("option '--use-ignore-files <bool>' argument missing");
-                        };
-                        use_ignore = Some(v.clone());
-                        i += 2;
-                    }
-                    s if s.starts_with("--use-ignore-files=") => {
-                        use_ignore = Some(s["--use-ignore-files=".len()..].to_owned());
-                        i += 1;
-                    }
-                    other => fail(&format!("unknown option '{other}'")),
-                }
-            }
-            print_banner();
-            let mut body = Map::new();
-            if let Some(globs) = exclude {
-                let cleaned: Vec<Value> = globs
-                    .into_iter()
-                    .filter(|g| !js_trim(g).is_empty())
-                    .map(Value::String)
-                    .collect();
-                body.insert("filesExclude".into(), Value::Array(cleaned));
-            }
-            if let Some(globs) = search_exclude {
-                let cleaned: Vec<Value> = globs
-                    .into_iter()
-                    .filter(|g| !js_trim(g).is_empty())
-                    .map(Value::String)
-                    .collect();
-                body.insert("searchExclude".into(), Value::Array(cleaned));
-            }
-            if let Some(flag) = use_ignore {
-                if flag != "true" && flag != "false" {
-                    fail("--use-ignore-files takes true or false");
-                }
-                body.insert("useIgnoreFiles".into(), Value::Bool(flag == "true"));
-            }
-            if body.is_empty() {
-                fail("Give --exclude, --search-exclude and/or --use-ignore-files");
-            }
-            let mut client = CliClient::new(ctx);
-            settings_request(
-                &mut client,
-                "PATCH",
-                "/files",
-                Some(Value::Object(body)),
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            println!("{C_GREEN}Updated:{C_RESET} the global file filters");
-        }
-        other => fail(&format!("unknown command '{other}'")),
     }
+    println!(
+        "Kept for {} days, at most {} MB; now {} statements, {}",
+        js_field(&a, "retention_days"),
+        js_field(&a, "max_size_mb"),
+        js_field(&a, "entry_count"),
+        format_mb(a["size_bytes"].as_f64()),
+    );
 }
 
-async fn cmd_settings_query_audit(ctx: CliContext, args: &[String]) {
-    let help = "Usage: ppm settings query-audit [options] [command]\n\n\
-                The log of every database statement PPM ran\n\n\
-                Options:\n\
-                \x20 -h, --help      display help for command\n\n\
-                Commands:\n\
-                \x20 get [options]   Show how long the log is kept and what it holds\n\
-                \x20 set [options]   Change how long the log is kept\n\
-                \x20 clear [options] Delete every recorded statement (cannot be undone)";
-    let Some(sub) = args.first().map(String::as_str) else {
-        println!("{help}");
-        return;
-    };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" | "help" => println!("{help}"),
-        "get" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm settings query-audit get [options]\n\n\
-                     Show how long the log is kept and what it holds\n\n\
-                     Options:\n\
-                     \x20 --json      Print JSON\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let as_json = parse_json_only(rest);
-            print_banner_unless_json(as_json);
-            let mut client = CliClient::new(ctx);
-            let a = settings_request(&mut client, "GET", "/query-audit", None, DEFAULT_TIMEOUT, None)
-                .await
-                .unwrap_or_else(|e| fail(&e));
-            if as_json {
-                println!("{}", pretty_json(&a));
-                return;
-            }
-            println!(
-                "Kept for {} days, at most {} MB; now {} statements, {}",
-                js_value_string(&a["retention_days"]),
-                js_value_string(&a["max_size_mb"]),
-                js_value_string(&a["entry_count"]),
-                format_mb(a["size_bytes"].as_f64()),
-            );
-        }
-        "set" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm settings query-audit set [options]\n\n\
-                     Change how long the log is kept\n\n\
-                     Options:\n\
-                     \x20 --retention-days <n>  Days to keep a statement (at least 1)\n\
-                     \x20 --max-size-mb <n>     Size the log is cut back to (at least 10)\n\
-                     \x20 -h, --help            display help for command"
-                );
-                return;
-            }
-            let body = parse_limits_args(rest);
-            print_banner();
-            let mut client = CliClient::new(ctx);
-            let a = settings_request(
-                &mut client,
-                "PUT",
-                "/query-audit",
-                Some(Value::Object(body)),
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            println!(
-                "{C_GREEN}Updated:{C_RESET} kept for {} days, at most {} MB",
-                js_value_string(&a["retention_days"]),
-                js_value_string(&a["max_size_mb"]),
-            );
-        }
-        "clear" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm settings query-audit clear [options]\n\n\
-                     Delete every recorded statement (cannot be undone)\n\n\
-                     Options:\n\
-                     \x20 --yes       Confirm the deletion\n\
-                     \x20 -h, --help  display help for command"
-                );
-                return;
-            }
-            let mut yes = false;
-            for tok in rest {
-                match tok.as_str() {
-                    "--yes" => yes = true,
-                    other => fail(&format!("unknown option '{other}'")),
-                }
-            }
-            print_banner();
-            refuse_in_ai_chat("Clearing the query audit log", "Settings → Storage");
-            if !yes {
-                fail("This deletes every recorded statement. Run it again with --yes to go ahead.");
-            }
-            let mut client = CliClient::new(ctx);
-            let r = settings_request(
-                &mut client,
-                "DELETE",
-                "/query-audit/logs",
-                None,
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            println!(
-                "{C_GREEN}Cleared:{C_RESET} {} statements",
-                js_value_string(&r["deleted"])
-            );
-        }
-        other => fail(&format!("unknown command '{other}'")),
-    }
+async fn audit_set(client: &mut CliClient, m: &Matches) {
+    let a = call(client, "PUT", "/query-audit", Some(limits(m)), DEFAULT_TIMEOUT).await;
+    println!(
+        "{C_GREEN}Updated:{C_RESET} kept for {} days, at most {} MB",
+        js_field(&a, "retention_days"),
+        js_field(&a, "max_size_mb"),
+    );
 }
 
-async fn cmd_settings_trace(ctx: CliContext, args: &[String]) {
-    let help = "Usage: ppm settings trace [options] [command]\n\n\
-                The session trace: what every chat turn did\n\n\
-                Options:\n\
-                \x20 -h, --help      display help for command\n\n\
-                Commands:\n\
-                \x20 set [options]   Change how long the session trace is kept";
-    let Some(sub) = args.first().map(String::as_str) else {
-        println!("{help}");
-        return;
-    };
-    let rest = &args[1..];
-    match sub {
-        "-h" | "--help" | "help" => println!("{help}"),
-        "set" => {
-            if has_help_flag(rest) {
-                println!(
-                    "Usage: ppm settings trace set [options]\n\n\
-                     Change how long the session trace is kept\n\n\
-                     Options:\n\
-                     \x20 --retention-days <n>  Days to keep a session's trace\n\
-                     \x20 --max-size-mb <n>     Size the trace is cut back to\n\
-                     \x20 -h, --help            display help for command"
-                );
-                return;
-            }
-            // Note: refuseInAiChat runs before limits(opts) in TS, after Commander option parsing.
-            let mut retention_opt: Option<String> = None;
-            let mut max_size_opt: Option<String> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--retention-days" => {
-                        let Some(v) = rest.get(i + 1) else {
-                            fail("option '--retention-days <n>' argument missing");
-                        };
-                        retention_opt = Some(v.clone());
-                        i += 2;
-                    }
-                    s if s.starts_with("--retention-days=") => {
-                        retention_opt = Some(s["--retention-days=".len()..].to_owned());
-                        i += 1;
-                    }
-                    "--max-size-mb" => {
-                        let Some(v) = rest.get(i + 1) else {
-                            fail("option '--max-size-mb <n>' argument missing");
-                        };
-                        max_size_opt = Some(v.clone());
-                        i += 2;
-                    }
-                    s if s.starts_with("--max-size-mb=") => {
-                        max_size_opt = Some(s["--max-size-mb=".len()..].to_owned());
-                        i += 1;
-                    }
-                    other => fail(&format!("unknown option '{other}'")),
-                }
-            }
-            print_banner();
-            refuse_in_ai_chat("The session trace limits", "Settings → Storage");
-            let mut body = Map::new();
-            if let Some(ref r) = retention_opt {
-                body.insert("retention_days".into(), json!(parse_whole(r, "--retention-days")));
-            }
-            if let Some(ref m) = max_size_opt {
-                body.insert("max_size_mb".into(), json!(parse_whole(m, "--max-size-mb")));
-            }
-            if body.is_empty() {
-                fail("Give --retention-days and/or --max-size-mb");
-            }
-            let mut client = CliClient::new(ctx);
-            let t = settings_request(
-                &mut client,
-                "PUT",
-                "/session-trace",
-                Some(Value::Object(body)),
-                DEFAULT_TIMEOUT,
-                None,
-            )
-            .await
-            .unwrap_or_else(|e| fail(&e));
-            println!(
-                "{C_GREEN}Updated:{C_RESET} kept for {} days, at most {} MB (now {})",
-                js_value_string(&t["retention_days"]),
-                js_value_string(&t["max_size_mb"]),
-                format_mb(t["sizeBytes"].as_f64()),
-            );
-        }
-        other => fail(&format!("unknown command '{other}'")),
+async fn audit_clear(client: &mut CliClient, m: &Matches) {
+    refuse_in_ai_chat("Clearing the query audit log", "Settings → Storage");
+    if !m.flag("--yes") {
+        fail("This deletes every recorded statement. Run it again with --yes to go ahead.");
     }
+    let r = call(client, "DELETE", "/query-audit/logs", None, DEFAULT_TIMEOUT).await;
+    println!("{C_GREEN}Cleared:{C_RESET} {} statements", js_field(&r, "deleted"));
 }
 
-// =========================================================================
-// Argument parsing helpers
-// =========================================================================
-
-fn parse_json_only(args: &[String]) -> bool {
-    let mut as_json = false;
-    for tok in args {
-        match tok.as_str() {
-            "--json" => as_json = true,
-            other => fail(&format!("unknown option '{other}'")),
-        }
-    }
-    as_json
-}
-
-fn exact_one_positional(args: &[String], name: &str) -> String {
-    let mut out = Vec::new();
-    let mut past_sep = false;
-    for tok in args {
-        if !past_sep && tok == "--" {
-            past_sep = true;
-            continue;
-        }
-        if !past_sep && tok.starts_with('-') && tok != "-" {
-            fail(&format!("unknown option '{tok}'"));
-        }
-        out.push(tok.clone());
-    }
-    if out.is_empty() {
-        fail(&format!("missing required argument '{name}'"));
-    }
-    if out.len() > 1 {
-        fail(&format!("too many arguments: '{}'", out[1]));
-    }
-    out.into_iter().next().unwrap()
-}
-
-fn exact_two_positionals(args: &[String], usage_names: &str) -> [String; 2] {
-    let mut out = Vec::new();
-    let mut past_sep = false;
-    for tok in args {
-        if !past_sep && tok == "--" {
-            past_sep = true;
-            continue;
-        }
-        if !past_sep && tok.starts_with('-') && tok != "-" {
-            fail(&format!("unknown option '{tok}'"));
-        }
-        out.push(tok.clone());
-    }
-    if out.len() < 2 {
-        fail(&format!("missing required arguments '{usage_names}'"));
-    }
-    if out.len() > 2 {
-        fail(&format!("too many arguments: '{}'", out[2]));
-    }
-    let mut it = out.into_iter();
-    [it.next().unwrap(), it.next().unwrap()]
-}
-
-fn take_variadic(args: &[String], i: &mut usize, opt_label: &str) -> Vec<String> {
-    *i += 1;
-    let start = *i;
-    let mut vals = Vec::new();
-    while *i < args.len() {
-        let tok = &args[*i];
-        // Stop at the next flag (unless this is the very first token and it's empty string `""`).
-        if tok.starts_with('-') && tok != "-" {
-            break;
-        }
-        vals.push(tok.clone());
-        *i += 1;
-    }
-    if *i == start {
-        fail(&format!("option '{opt_label}' argument missing"));
-    }
-    vals
+async fn trace_set(client: &mut CliClient, m: &Matches) {
+    refuse_in_ai_chat("The session trace limits", "Settings → Storage");
+    let t = call(client, "PUT", "/session-trace", Some(limits(m)), DEFAULT_TIMEOUT).await;
+    println!(
+        "{C_GREEN}Updated:{C_RESET} kept for {} days, at most {} MB (now {})",
+        js_field(&t, "retention_days"),
+        js_field(&t, "max_size_mb"),
+        format_mb(t["sizeBytes"].as_f64()),
+    );
 }
 
 #[cfg(test)]
@@ -1798,11 +1033,13 @@ mod tests {
         assert!(refusal4.contains("Settings → Tools"));
 
         // Valid writes plan minimal merge bodies
-        let (body, val) = plan_ai_setting_write("ai.providers.claude.effort", "low", &current, false).unwrap();
+        let (body, val) =
+            plan_ai_setting_write("ai.providers.claude.effort", "low", &current, false).unwrap();
         assert_eq!(body, json!({ "providers": { "claude": { "effort": "low" } } }));
         assert_eq!(val, json!("low"));
 
-        let (body, val) = plan_ai_setting_write("providers.claude.max_turns", "250", &current, false).unwrap();
+        let (body, val) =
+            plan_ai_setting_write("providers.claude.max_turns", "250", &current, false).unwrap();
         assert_eq!(body, json!({ "providers": { "claude": { "max_turns": 250 } } }));
         assert_eq!(val, json!(250));
 
@@ -1810,9 +1047,17 @@ mod tests {
         assert_eq!(body, json!({ "ppm_tools": { "open_url": false } }));
         assert_eq!(val, json!(false));
 
-        let (body, val) = plan_ai_setting_write("session_collab.maxDepth", "4", &current, false).unwrap();
+        let (body, val) =
+            plan_ai_setting_write("session_collab.maxDepth", "4", &current, false).unwrap();
         assert_eq!(body, json!({ "session_collab": { "maxDepth": 4 } }));
         assert_eq!(val, json!(4));
+
+        // The tools of the later references are PPM's tools too.
+        for tool in ["memory_wait", "session_set_mode"] {
+            assert!(plan_ai_setting_write(&format!("ppm_tools.{tool}"), "true", &current, false).is_ok());
+        }
+        // `ai.` is prepended, so a top-level exposure key such as `update_channel` never matches here.
+        assert!(ai_setting_refusal("update_channel", true).is_none());
 
         // Rejects unknown tool / provider / field / bad type
         assert!(plan_ai_setting_write("ppm_tools.bogus", "true", &current, false)
@@ -1840,5 +1085,40 @@ mod tests {
         assert!(!is_valid_command_id("café"));
         assert!(!is_valid_command_id(&"a".repeat(65)));
         assert!(is_valid_command_id(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn object_keys_come_out_in_js_order() {
+        let map: Map<String, Value> =
+            serde_json::from_str(r#"{"b":1,"10":2,"a":3,"2":4,"01":5,"4294967295":6}"#).unwrap();
+        assert_eq!(keys_of(&js_ordered(&map)), ["2", "10", "b", "a", "01", "4294967295"]);
+    }
+
+    #[test]
+    fn to_fixed_rounds_an_exact_tie_up_like_js() {
+        assert_eq!(to_fixed1(0.25), "0.3");
+        assert_eq!(to_fixed1(0.75), "0.8");
+        assert_eq!(to_fixed1(1.25), "1.3");
+        assert_eq!(to_fixed1(0.05), "0.1"); // 0.05 is just above the tie in binary
+        assert_eq!(to_fixed1(0.15), "0.1"); // …and 0.15 just below
+        assert_eq!(to_fixed1(0.0), "0.0");
+        assert_eq!(format_mb(Some(262144.0)), "0.3 MB");
+        assert_eq!(format_mb(None), "0.0 MB");
+    }
+
+    #[test]
+    fn sorting_uses_icu_not_ascii() {
+        let cmp = cmdr::locale_compare_fn();
+        let mut keys = vec!["a.b", "a_b", "a1", "A_b", "ab"];
+        keys.sort_by(|a, b| cmp(a, b));
+        // Node: [ 'a_b', 'A_b', 'a.b', 'a1', 'ab' ]
+        assert_eq!(keys, ["a_b", "A_b", "a.b", "a1", "ab"]);
+    }
+
+    #[test]
+    fn join_and_pad_follow_js() {
+        assert_eq!(js_join(Some(&vec![json!("a"), Value::Null, json!("")])), "a, , ");
+        assert_eq!(js_join(Some(&vec![json!("")])), "");
+        assert_eq!(pad_end("é", 3), "é  ");
     }
 }

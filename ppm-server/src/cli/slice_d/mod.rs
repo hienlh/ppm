@@ -7,6 +7,7 @@
 //! - `src/cli/utils/settings-request.ts` (`ppmApiRequest`, `settingsRequest`)
 //! - `src/cli/utils/config-key-path.ts` (`flattenConfig`, `getNestedValue`, `coerceConfigValue`)
 
+mod cmdr;
 mod settings;
 
 use super::{
@@ -57,29 +58,20 @@ pub(crate) fn owns_command(cmd: &str) -> bool {
 }
 
 pub(crate) async fn dispatch(ctx: CliContext, cmd: &str, args: &[String]) {
-    match cmd {
-        "theme" => settings::cmd_theme(ctx, args).await,
-        "ai" => settings::cmd_ai(ctx, args).await,
-        "keybindings" => settings::cmd_keybindings(ctx, args).await,
-        "proxy" => settings::cmd_proxy(ctx, args).await,
-        "device-name" => settings::cmd_device_name(ctx, args).await,
-        "settings" => settings::cmd_settings(ctx, args).await,
-        other => fail(&format!("unknown command '{other}'")),
-    }
+    let root = cmdr::Cmd::program(
+        "ppm",
+        "Personal Project Manager — mobile-first web IDE",
+        VERSION,
+    )
+    .sub(settings::family(cmd));
+    let mut argv = vec![cmd.to_owned()];
+    argv.extend(args.iter().cloned());
+    let matched = cmdr::parse(&root, &argv).unwrap_or_else(|exit| exit.emit());
+    settings::run(ctx, matched).await
 }
 
 pub(crate) fn print_banner() {
     println!("  PPM v{VERSION}\n");
-}
-
-pub(crate) fn print_banner_unless_json(as_json: bool) {
-    if !as_json {
-        print_banner();
-    }
-}
-
-pub(crate) fn has_help_flag(args: &[String]) -> bool {
-    args.iter().any(|a| a == "-h" || a == "--help")
 }
 
 pub(crate) fn fail(message: &str) -> ! {
@@ -255,6 +247,22 @@ pub(crate) fn coerce_config_value(
 
 pub(crate) fn js_value_string(v: &Value) -> String {
     js_string(v)
+}
+
+/// A field interpolated into a JS template string: absent prints as `undefined`, `null` as `null`.
+pub(crate) fn js_field(v: &Value, key: &str) -> String {
+    v.get(key).map(js_string).unwrap_or_else(|| "undefined".into())
+}
+
+/// JS truthiness of a parsed JSON value.
+pub(crate) fn js_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
 }
 
 pub(crate) fn pretty_json(v: &Value) -> String {
