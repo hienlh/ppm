@@ -819,6 +819,27 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
             }
         })
     };
+    // Match TS `assistant-cards-startup.ts`: prune closed non-pending cards past 90 days and
+    // settle any open approval/question cards whose provider request died on restart before
+    // serving HTTP or waking the Assistant.
+    match open(&s) {
+        Ok(mut db) => {
+            let now = now_ms();
+            match card_store::prune_old_card_rows(&db, now.saturating_sub(card_store::CARD_RETENTION_MS)) {
+                Ok(n) if n > 0 => eprintln!("[assistant-cards] {n} card(s) older than 90 days and no longer waiting removed"),
+                Ok(_) => {}
+                Err(e) => eprintln!("[assistant-cards] could not prune old cards: {e}"),
+            }
+            match card_store::sweep_gone_request_cards(&mut db, now, |sid| s.chats.live_card_state(sid)) {
+                Ok(swept) if !swept.is_empty() => {
+                    eprintln!("[assistant-cards] {} approval or question card(s) no longer waiting after a restart", swept.len());
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[assistant-cards] could not settle the cards a restart left: {e}"),
+            }
+        }
+        Err(e) => eprintln!("[assistant-cards] could not open database for startup sweep: {e}"),
+    }
     queue.tick();
 
     let digest = Digest::new(digest_deps(&s, queue.clone()));

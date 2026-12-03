@@ -16,6 +16,7 @@ import {
   buildExtractors,
   classifyStderr,
   compareChatSessions,
+  compareOrgRules,
   compareRequired,
   fetchAllSessions,
   formatErrorCategory,
@@ -725,6 +726,246 @@ register("actual CLI --phase compare never leaks JSON password or multiline PEM 
     rsSrv.stop(true);
     rmSync(fx, { recursive: true, force: true });
   }
+});
+
+register("compareOrgRules accepts documented TS b22b8718 cold-start 409 only when RS matches backup layers & managers and fails closed otherwise", () => {
+  const rsGlobalLayer = ex.orgLayer(
+    okObj({ detail: { layer: { lines: 1, pendingHash: null, approved: "global rule", accepted: "global rule", proposed: null } } }),
+  );
+  const rsProjLayer = ex.orgLayer(
+    okObj({ detail: { layer: { lines: 1, pendingHash: null, approved: "project p1 rule", accepted: "project p1 rule", proposed: null } } }),
+  );
+  const rsProjLayerLost = ex.orgLayer(
+    okObj({ detail: { layer: { lines: 0, pendingHash: null, approved: null, accepted: null, proposed: null } } }),
+  );
+  const preBootOrg = {
+    enabled: true,
+    globalLayer: {
+      approvedSha: rsGlobalLayer.value.approvedSha,
+      acceptedSha: rsGlobalLayer.value.acceptedSha,
+      proposedSha: null,
+      pendingHash: null,
+    },
+    managers: [
+      { projectName: "p1", sessionId: "m1" },
+      { projectName: "p2", sessionId: "m2" },
+    ],
+    projectLayers: {
+      p1: {
+        approvedSha: rsProjLayer.value.approvedSha,
+        acceptedSha: rsProjLayer.value.acceptedSha,
+        proposedSha: null,
+        pendingHash: null,
+      },
+    },
+  };
+  const tsOff = ex.org(okObj({ enabled: false, projects: [] }));
+  const rsOn = ex.org(
+    okObj({
+      enabled: true,
+      projects: [
+        { name: "p1", manager: { sessionId: "m1" }, departments: [], members: [] },
+        { name: "p2", manager: { sessionId: "m2" }, departments: [], members: [] },
+      ],
+    }),
+  );
+  const http409 = { status: 409, ok: false, json: { ok: false, error: "The agent org chart is turned off" } };
+  // Merged still has bytes > 0 from the surviving global layer even if p1's layer is dropped!
+  const rsMergedGlobalOnly = ex.orgMerged(okObj({ view: { lines: 1, bytes: 11, text: "global rule" } }));
+
+  const okRes = compareOrgRules({
+    preBootTsOrg: preBootOrg,
+    preBootRsOrg: preBootOrg,
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: {
+      globalLayer: ex.orgLayer(http409),
+      "merged:p1": ex.orgMerged(http409),
+      "projectLayer:p1": ex.orgLayer(http409),
+    },
+    rsRules: {
+      globalLayer: rsGlobalLayer,
+      "merged:p1": rsMergedGlobalOnly,
+      "projectLayer:p1": rsProjLayer,
+    },
+    tsRuleHttpStatuses: [409, 409, 409],
+  });
+  assert.equal(okRes.pass, true, `expected PASS, got ${JSON.stringify(okRes)}`);
+
+  // Negative fixture 1: global-only merged output (bytes > 0) when p1 lost its approved layer -> MUST FAIL!
+  const badLostProjectLayer = compareOrgRules({
+    preBootTsOrg: preBootOrg,
+    preBootRsOrg: preBootOrg,
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: {
+      globalLayer: ex.orgLayer(http409),
+      "merged:p1": ex.orgMerged(http409),
+      "projectLayer:p1": ex.orgLayer(http409),
+    },
+    rsRules: {
+      globalLayer: rsGlobalLayer,
+      "merged:p1": rsMergedGlobalOnly,
+      "projectLayer:p1": rsProjLayerLost,
+    },
+    tsRuleHttpStatuses: [409, 409, 409],
+  });
+  assert.equal(badLostProjectLayer.pass, false, "must fail when project layer is lost despite non-empty global merged output");
+
+  // Negative fixture 2: swapped manager assignments (same count = 2, p1->m2, p2->m1) -> MUST FAIL!
+  const rsSwappedMgrs = ex.org(
+    okObj({
+      enabled: true,
+      projects: [
+        { name: "p1", manager: { sessionId: "m2" }, departments: [], members: [] },
+        { name: "p2", manager: { sessionId: "m1" }, departments: [], members: [] },
+      ],
+    }),
+  );
+  const badSwappedMgrs = compareOrgRules({
+    preBootTsOrg: preBootOrg,
+    preBootRsOrg: preBootOrg,
+    aOrg: tsOff,
+    bOrg: rsSwappedMgrs,
+    tsRules: {
+      globalLayer: ex.orgLayer(http409),
+      "merged:p1": ex.orgMerged(http409),
+      "projectLayer:p1": ex.orgLayer(http409),
+    },
+    rsRules: {
+      globalLayer: rsGlobalLayer,
+      "merged:p1": rsMergedGlobalOnly,
+      "projectLayer:p1": rsProjLayer,
+    },
+    tsRuleHttpStatuses: [409, 409, 409],
+  });
+  assert.equal(badSwappedMgrs.pass, false, "must fail when manager assignments are swapped with identical count");
+
+  // Positive fixture: mixed-case project names ("Zoo" vs "alpha") where SQLite ORDER BY p.name
+  // yields ["Zoo", "alpha"] while API/localeCompare order yields ["alpha", "Zoo"] -> MUST PASS!
+  const mixedPreBootOrg = {
+    ...preBootOrg,
+    managers: [
+      { projectName: "Zoo", sessionId: "m-zoo" },
+      { projectName: "alpha", sessionId: "m-alpha" },
+    ],
+  };
+  const rsMixedCase = ex.org(
+    okObj({
+      enabled: true,
+      projects: [
+        { name: "alpha", manager: { sessionId: "m-alpha" }, departments: [], members: [] },
+        { name: "Zoo", manager: { sessionId: "m-zoo" }, departments: [], members: [] },
+      ],
+    }),
+  );
+  const okMixedCase = compareOrgRules({
+    preBootTsOrg: mixedPreBootOrg,
+    preBootRsOrg: mixedPreBootOrg,
+    aOrg: tsOff,
+    bOrg: rsMixedCase,
+    tsRules: {
+      globalLayer: ex.orgLayer(http409),
+      "merged:p1": ex.orgMerged(http409),
+      "projectLayer:p1": ex.orgLayer(http409),
+    },
+    rsRules: {
+      globalLayer: rsGlobalLayer,
+      "merged:p1": rsMergedGlobalOnly,
+      "projectLayer:p1": rsProjLayer,
+    },
+    tsRuleHttpStatuses: [409, 409, 409],
+  });
+  assert.equal(okMixedCase.pass, true, `mixed-case project names must not false-DIFF, got ${JSON.stringify(okMixedCase)}`);
+
+  // Fail closed when TS errored 500 instead of 409
+  const badTs500 = compareOrgRules({
+    preBootTsOrg: preBootOrg,
+    preBootRsOrg: preBootOrg,
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: { globalLayer: ex.orgLayer(http500), "projectLayer:p1": ex.orgLayer(http409) },
+    rsRules: { globalLayer: rsGlobalLayer, "projectLayer:p1": rsProjLayer },
+    tsRuleHttpStatuses: [500, 409],
+  });
+  assert.equal(badTs500.pass, false);
+
+  // Fail closed when persisted DB actually had org disabled
+  const badDisabled = compareOrgRules({
+    preBootTsOrg: { ...preBootOrg, enabled: false },
+    preBootRsOrg: { ...preBootOrg, enabled: false },
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: { globalLayer: ex.orgLayer(http409), "projectLayer:p1": ex.orgLayer(http409) },
+    rsRules: { globalLayer: rsGlobalLayer, "projectLayer:p1": rsProjLayer },
+    tsRuleHttpStatuses: [409, 409],
+  });
+  assert.equal(badDisabled.pass, false);
+});
+
+register("assistantCardsBundle normalizes boot-swept timestamps only for pre-boot open request cards swept to gone", () => {
+  const floor = 1_796_287_000_000;
+  const bootSweep = { openRequestCardIds: new Set(["card-q-1"]), bootFloorMs: floor };
+  const baseCard = {
+    id: "card-q-1",
+    kind: "question",
+    projectName: "ppm",
+    sessionId: "s1",
+    title: "Q",
+    body: "B",
+    payload: { requestId: "r1" },
+    outbound: "sent",
+    okOffered: false,
+    createdAt: floor - 5000,
+  };
+  const makeBundle = (card, openList = []) =>
+    ex.assistantCardsBundle(
+      okObj({ cards: [card] }),
+      okObj({ cards: openList }),
+      okObj({ total: openList.length, byProject: {} }),
+      okObj({ main: null }),
+      okObj({ enabled: true }),
+      bootSweep,
+    );
+
+  // Both sides swept card-q-1 to gone with slightly different boot timestamps -> PASS
+  const tsSwept = makeBundle({
+    ...baseCard,
+    status: "gone",
+    updatedAt: floor + 100,
+    answer: { by: "ppm", channel: "ppm", at: floor + 100, note: "No longer waiting" },
+  });
+  const rsSwept = makeBundle({
+    ...baseCard,
+    status: "gone",
+    updatedAt: floor + 350,
+    answer: { by: "ppm", channel: "ppm", at: floor + 350, note: "No longer waiting" },
+  });
+  assert.equal(compareRequired(tsSwept, rsSwept, (v) => `${v.cards.length}c/${v.open.length}o`, () => "ok").pass, true);
+
+  // RS forgot to sweep (still open, null answer) -> FAIL
+  const rsUnswept = makeBundle(
+    { ...baseCard, status: "open", updatedAt: floor - 5000, answer: null },
+    [{ ...baseCard, status: "open", updatedAt: floor - 5000, answer: null }],
+  );
+  assert.equal(compareRequired(tsSwept, rsUnswept, (v) => `${v.cards.length}c/${v.open.length}o`, () => "ok").pass, false);
+
+  // Non-pre-boot card with differing answer timestamps -> still FAIL
+  const otherTs = makeBundle({
+    ...baseCard,
+    id: "card-other",
+    status: "gone",
+    updatedAt: floor + 100,
+    answer: { by: "ppm", channel: "ppm", at: floor + 100, note: "No longer waiting" },
+  });
+  const otherRs = makeBundle({
+    ...baseCard,
+    id: "card-other",
+    status: "gone",
+    updatedAt: floor + 350,
+    answer: { by: "ppm", channel: "ppm", at: floor + 350, note: "No longer waiting" },
+  });
+  assert.equal(compareRequired(otherTs, otherRs, (v) => `${v.cards.length}c/${v.open.length}o`, () => "ok").pass, false);
 });
 
 if (!bunTest) {

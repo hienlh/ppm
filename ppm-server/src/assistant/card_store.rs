@@ -13,6 +13,9 @@ use tokio::sync::broadcast;
 /// Kinds that wait on the user while open: the waiting counts are made of these.
 pub const WAITING_CARD_KINDS: [&str; 6] = ["needs_decision", "urgent", "approval", "question", "rules_change", "budget"];
 
+/// Retention window for settled, non-pending cards pruned on startup (`assistant-cards-db.ts::CARD_RETENTION_MS`).
+pub const CARD_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
 const SELECT: &str = "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key";
 
 /// One change of a card, as the card listeners (the wake queue, the Telegram relay) hear it: `created`, `changed`,
@@ -370,6 +373,70 @@ pub async fn answer_open_request_card(
     announce_moved(s, moved).await
 }
 
+/// Deletes closed, non-pending cards older than `before` (TS `assistant-cards-db.ts::pruneOldCardRows`).
+pub fn prune_old_card_rows(db: &Connection, before: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM assistant_cards WHERE created_at < ?1 AND status <> 'open' AND wake <> 'pending'",
+        [before],
+    )
+}
+
+/// Settles open `approval` or `question` cards whose request is no longer live after a restart
+/// (TS `assistant-card-actions.ts:144-154::sweepGoneRequestCards`).
+///
+/// `live_state(session_id)` returns `Some((showing_request_id, queued_cards))` when the chat is
+/// live, or `None` otherwise. Matches TS's predicate: a card is preserved when its session is live
+/// and either shows the same `requestId` OR has any queued card (`queued_cards > 0`), since queued
+/// request IDs are not visible through `liveState`.
+pub fn sweep_gone_request_cards<F>(
+    db: &mut Connection,
+    now: i64,
+    mut live_state: F,
+) -> rusqlite::Result<Vec<Value>>
+where
+    F: FnMut(&str) -> Option<(Option<String>, usize)>,
+{
+    let rows: Vec<(String, Option<String>, Option<String>)> = {
+        let mut stmt = db.prepare(
+            "SELECT id, session_id, payload_json FROM assistant_cards \
+             WHERE status = 'open' AND kind IN ('approval', 'question') \
+             ORDER BY created_at, kind, rowid",
+        )?;
+        let collected = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collected
+    };
+    let answer = json!({
+        "by": "ppm",
+        "channel": "ppm",
+        "at": now,
+        "note": "No longer waiting",
+    });
+    let mut swept = Vec::new();
+    for (id, session_id, payload_json) in rows {
+        let request_id = payload_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.get("requestId").and_then(Value::as_str).map(str::to_owned));
+        let keep = session_id.as_deref().and_then(&mut live_state).is_some_and(
+            |(showing, queued)| {
+                queued > 0 || (showing.is_some() && showing == request_id)
+            },
+        );
+        if keep {
+            continue;
+        }
+        let moved = cas(db, &id, "open", "gone", Some(&answer), now)?;
+        if moved.ok {
+            if let Some(card) = moved.card {
+                swept.push(card);
+            }
+        }
+    }
+    Ok(swept)
+}
+
 #[cfg(test)]
 pub(crate) fn memory_db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
@@ -440,5 +507,71 @@ pub(crate) mod tests {
         let card_b_after = read(&db, "card-b").unwrap().unwrap();
         assert_eq!(card_b_after["status"], "resolved");
         assert_eq!(card_b_after["answer"]["approved"], true);
+    }
+
+    #[test]
+    fn sweep_gone_request_cards_marks_unmatched_approval_and_question_gone_and_preserves_others() {
+        let mut db = memory_db();
+        let insert = "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, answer_json, created_at, updated_at) \
+                      VALUES(?1, ?2, '/proj', ?3, 'Title', 'Body', ?4, ?5, ?6, ?7, ?7)";
+        // Unmatched open approval & question -> must move to gone.
+        db.execute(insert, params!["c-appr-dead", "approval", "s-dead", "open", json!({"requestId":"r-dead-1"}).to_string(), None::<String>, 100]).unwrap();
+        db.execute(insert, params!["c-q-dead", "question", "s-dead", "open", json!({"requestId":"r-dead-2"}).to_string(), None::<String>, 200]).unwrap();
+        // Live open approval matching the shown requestId -> must stay open.
+        db.execute(insert, params!["c-appr-live", "approval", "s-live", "open", json!({"requestId":"r-live"}).to_string(), None::<String>, 300]).unwrap();
+        // Open question with a DIFFERENT requestId in a live session that has queuedCards > 0 -> must stay open (TS assistant-card-actions.ts:149).
+        db.execute(insert, params!["c-q-queued-other", "question", "s-queued", "open", json!({"requestId":"r-different-id"}).to_string(), None::<String>, 350]).unwrap();
+        // Open question with mismatched requestId in a live session with queuedCards == 0 -> must move to gone.
+        db.execute(insert, params!["c-q-live-mismatch", "question", "s-live", "open", json!({"requestId":"r-stale-in-live"}).to_string(), None::<String>, 360]).unwrap();
+        // Non-request open cards -> must stay open.
+        db.execute(insert, params!["c-dec-open", "needs_decision", "s-dead", "open", "{}", None::<String>, 400]).unwrap();
+        db.execute(insert, params!["c-urg-open", "urgent", "s-dead", "open", "{}", None::<String>, 500]).unwrap();
+        // Already resolved question card -> must keep its original answer untouched.
+        let orig_ans = json!({"by":"user","channel":"chat","at":550,"approved":true,"note":"Answered in the chat"}).to_string();
+        db.execute(insert, params!["c-q-resolved", "question", "s-dead", "resolved", json!({"requestId":"r-done"}).to_string(), Some(&orig_ans), 600]).unwrap();
+
+        let swept = sweep_gone_request_cards(&mut db, 9999, |sid| match sid {
+            "s-live" => Some((Some("r-live".into()), 0)),
+            "s-queued" => Some((Some("r-front-other".into()), 1)),
+            _ => None,
+        })
+        .unwrap();
+        let swept_ids: Vec<&str> = swept.iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(swept_ids, vec!["c-appr-dead", "c-q-dead", "c-q-live-mismatch"]);
+
+        for id in ["c-appr-dead", "c-q-dead", "c-q-live-mismatch"] {
+            let c = read(&db, id).unwrap().unwrap();
+            assert_eq!(c["status"], "gone");
+            assert_eq!(c["updatedAt"], 9999);
+            assert_eq!(c["answer"], json!({"by":"ppm","channel":"ppm","at":9999,"note":"No longer waiting"}));
+        }
+        assert_eq!(read(&db, "c-appr-live").unwrap().unwrap()["status"], "open");
+        assert_eq!(read(&db, "c-q-queued-other").unwrap().unwrap()["status"], "open");
+        assert_eq!(read(&db, "c-dec-open").unwrap().unwrap()["status"], "open");
+        assert_eq!(read(&db, "c-urg-open").unwrap().unwrap()["status"], "open");
+        let resolved = read(&db, "c-q-resolved").unwrap().unwrap();
+        assert_eq!(resolved["status"], "resolved");
+        assert_eq!(resolved["answer"]["at"], 550);
+    }
+
+    #[test]
+    fn prune_old_card_rows_deletes_only_expired_closed_non_pending_cards() {
+        let db = memory_db();
+        let insert = "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, wake, payload_json, created_at, updated_at) \
+                      VALUES(?1, 'needs_decision', '/proj', 's1', 'T', 'B', ?2, ?3, '{}', ?4, ?4)";
+        let now = 200 * 24 * 60 * 60 * 1000_i64;
+        let old = now - CARD_RETENTION_MS - 1000;
+        let fresh = now - 1000;
+        db.execute(insert, params!["old-answered", "answered", "none", old]).unwrap();
+        db.execute(insert, params!["old-open", "open", "none", old]).unwrap();
+        db.execute(insert, params!["old-pending", "answered", "pending", old]).unwrap();
+        db.execute(insert, params!["fresh-answered", "answered", "none", fresh]).unwrap();
+
+        let pruned = prune_old_card_rows(&db, now - CARD_RETENTION_MS).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(read(&db, "old-answered").unwrap().is_none());
+        assert!(read(&db, "old-open").unwrap().is_some());
+        assert!(read(&db, "old-pending").unwrap().is_some());
+        assert!(read(&db, "fresh-answered").unwrap().is_some());
     }
 }

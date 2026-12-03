@@ -252,6 +252,47 @@ function urlOrigin(raw) {
  * Pure row extractors shared by the live comparison run and regression tests.
  */
 export function buildExtractors({ maskPathStr, maskPathsDeep }) {
+  const isBootSweptAnswer = (ans, floorMs) => {
+    if (!isPlainObject(ans)) return false;
+    const keys = Object.keys(ans).sort();
+    if (keys.length !== 4 || keys[0] !== "at" || keys[1] !== "by" || keys[2] !== "channel" || keys[3] !== "note") {
+      return false;
+    }
+    return (
+      ans.by === "ppm" &&
+      ans.channel === "ppm" &&
+      ans.note === "No longer waiting" &&
+      Number.isInteger(ans.at) &&
+      ans.at >= floorMs
+    );
+  };
+
+  const extractCardRow = (c, bootSweep) => {
+    const swept =
+      bootSweep &&
+      bootSweep.openRequestCardIds?.has(c?.id) &&
+      c?.status === "gone" &&
+      Number.isInteger(c?.updatedAt) &&
+      c.updatedAt >= bootSweep.bootFloorMs &&
+      isBootSweptAnswer(c?.answer, bootSweep.bootFloorMs);
+    const normAnswer = swept ? { ...c.answer, at: "<boot-swept>" } : (c?.answer ?? null);
+    return {
+      id: c?.id ?? null,
+      kind: c?.kind ?? null,
+      status: c?.status ?? null,
+      projectName: c?.projectName ?? null,
+      sessionId: c?.sessionId ?? null,
+      outbound: c?.outbound ?? null,
+      okOffered: Boolean(c?.okOffered),
+      createdAt: c?.createdAt ?? null,
+      updatedAt: swept ? "<boot-swept>" : (c?.updatedAt ?? null),
+      titleSha: sha16(c?.title ?? ""),
+      bodySha: sha16(c?.body ?? ""),
+      payloadSha: hashValue(maskPathsDeep(c?.payload ?? null)),
+      answerSha: hashValue(normAnswer),
+    };
+  };
+
   return {
     projects: (resp) =>
       requireOk(resp, (data) => {
@@ -584,28 +625,14 @@ export function buildExtractors({ maskPathStr, maskPathsDeep }) {
         };
       }),
 
-    assistantCardsBundle: (cardsResp, openResp, waitingResp, mainResp, settingsResp) =>
+    assistantCardsBundle: (cardsResp, openResp, waitingResp, mainResp, settingsResp, bootSweep = null) =>
       combineChecks({
         cards: requireOk(cardsResp, (data) => {
           const arr = arrayOrField(data, "cards");
           if (!arr.ok) return arr;
           return {
             ok: true,
-            value: arr.value.map((c) => ({
-              id: c?.id ?? null,
-              kind: c?.kind ?? null,
-              status: c?.status ?? null,
-              projectName: c?.projectName ?? null,
-              sessionId: c?.sessionId ?? null,
-              outbound: c?.outbound ?? null,
-              okOffered: Boolean(c?.okOffered),
-              createdAt: c?.createdAt ?? null,
-              updatedAt: c?.updatedAt ?? null,
-              titleSha: sha16(c?.title ?? ""),
-              bodySha: sha16(c?.body ?? ""),
-              payloadSha: hashValue(maskPathsDeep(c?.payload ?? null)),
-              answerSha: hashValue(c?.answer ?? null),
-            })),
+            value: arr.value.map((c) => extractCardRow(c, bootSweep)),
           };
         }),
         open: requireOk(openResp, (data) => {
@@ -613,21 +640,7 @@ export function buildExtractors({ maskPathStr, maskPathsDeep }) {
           if (!arr.ok) return arr;
           return {
             ok: true,
-            value: arr.value.map((c) => ({
-              id: c?.id ?? null,
-              kind: c?.kind ?? null,
-              status: c?.status ?? null,
-              projectName: c?.projectName ?? null,
-              sessionId: c?.sessionId ?? null,
-              outbound: c?.outbound ?? null,
-              okOffered: Boolean(c?.okOffered),
-              createdAt: c?.createdAt ?? null,
-              updatedAt: c?.updatedAt ?? null,
-              titleSha: sha16(c?.title ?? ""),
-              bodySha: sha16(c?.body ?? ""),
-              payloadSha: hashValue(maskPathsDeep(c?.payload ?? null)),
-              answerSha: hashValue(c?.answer ?? null),
-            })),
+            value: arr.value.map((c) => extractCardRow(c, bootSweep)),
           };
         }),
         waiting: requireOk(waitingResp, (data) =>
@@ -978,6 +991,116 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
   };
 }
 
+/**
+ * Compares `/api/org` and `/api/org/rules/*` with explicit handling for the documented
+ * TS b22b8718 cold-start bug (`config.service.ts:285` `assembleConfig` checks `key in DEFAULT_CONFIG`,
+ * which omits `agent_org`, dropping persisted `agent_org.enabled=true` -> HTTP 409 on cold start).
+ * When that exact bug fires on TS while persisted DB `agent_org.enabled === true`, Rust MUST still
+ * return valid HTTP 200 responses matching the pre-boot backup's `org_rules` and manager count.
+ */
+export function compareOrgRules({
+  preBootTsOrg,
+  preBootRsOrg,
+  aOrg,
+  bOrg,
+  tsRules = {},
+  rsRules = {},
+  tsRuleHttpStatuses = [],
+}) {
+  const fmtOrg = (v) =>
+    `${v.org.enabled ? "on" : "off"}(${Array.isArray(v.org.projects) ? v.org.projects.filter((p) => p.managerId).length : 0}mgr)`;
+  const tsCombined = combineChecks({ org: aOrg, ...tsRules });
+  const rsCombined = combineChecks({ org: bOrg, ...rsRules });
+
+  const tsDroppedPersistedOrg =
+    preBootTsOrg?.enabled === true &&
+    preBootRsOrg?.enabled === true &&
+    aOrg.valid &&
+    aOrg.value.enabled === false &&
+    tsRuleHttpStatuses.length > 0 &&
+    tsRuleHttpStatuses.every((st) => st === 409);
+
+  if (tsDroppedPersistedOrg) {
+    if (!rsCombined.valid) {
+      return {
+        pass: false,
+        ts: "off(409)",
+        rs: rsCombined.reason,
+        details: `TS b22b8718 dropped persisted agent_org on cold start, and Rust failed: ${rsCombined.reason}`,
+      };
+    }
+    const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+    const canonicalizeManagers = (list) =>
+      (Array.isArray(list) ? list : [])
+        .map((m) => ({ projectName: m?.projectName ?? null, sessionId: m?.sessionId ?? null }))
+        .sort(
+          (a, b) =>
+            cmpStr(String(a.projectName ?? ""), String(b.projectName ?? "")) ||
+            cmpStr(String(a.sessionId ?? ""), String(b.sessionId ?? "")),
+        );
+    const rsManagers = canonicalizeManagers(
+      Array.isArray(bOrg.value.projects)
+        ? bOrg.value.projects
+            .filter((p) => p.managerId)
+            .map((p) => ({ projectName: p.projectName ?? null, sessionId: p.managerId }))
+        : [],
+    );
+    const expectedManagers = canonicalizeManagers(preBootTsOrg.managers);
+    const gl = rsRules.globalLayer?.value;
+    const expectedGlobal = preBootTsOrg.globalLayer ?? {
+      approvedSha: null,
+      acceptedSha: null,
+      proposedSha: null,
+      pendingHash: null,
+    };
+    const mismatch = [];
+    if (bOrg.value.enabled !== true) mismatch.push("rs.org.enabled!=true");
+    if (stableJson(rsManagers) !== stableJson(expectedManagers)) {
+      mismatch.push(`managers ${firstDiff(expectedManagers, rsManagers) ?? "mismatch"}`);
+    }
+    for (const f of ["approvedSha", "acceptedSha", "proposedSha", "pendingHash"]) {
+      if (!gl || (gl[f] ?? null) !== (expectedGlobal[f] ?? null)) {
+        mismatch.push(`global.${f} rs=${gl?.[f] ?? "missing"} backup=${expectedGlobal[f] ?? null}`);
+      }
+    }
+    const expectedProjectLayers = isPlainObject(preBootTsOrg.projectLayers) ? preBootTsOrg.projectLayers : {};
+    for (const [pName, expectedLayer] of Object.entries(expectedProjectLayers).sort(([a], [b]) => a.localeCompare(b))) {
+      const actual = rsRules[`projectLayer:${pName}`]?.value;
+      if (!actual) {
+        mismatch.push(`projectLayer:${pName} missing`);
+        continue;
+      }
+      for (const f of ["approvedSha", "acceptedSha", "proposedSha", "pendingHash"]) {
+        if ((actual[f] ?? null) !== (expectedLayer[f] ?? null)) {
+          mismatch.push(`projectLayer:${pName}.${f} rs=${actual[f] ?? null} backup=${expectedLayer[f] ?? null}`);
+        }
+      }
+    }
+    if (mismatch.length === 0) {
+      return {
+        pass: true,
+        ts: "off(409)",
+        rs: fmtOrg(rsCombined.value),
+        details:
+          "RS honors persisted agent_org.enabled=true & matches backup org_rules/managers (TS b22b8718 assembleConfig drops agent_org on cold start -> 409)",
+      };
+    }
+    return {
+      pass: false,
+      ts: "off(409)",
+      rs: fmtOrg(rsCombined.value),
+      details: `RS org-rules diverged from backup: ${mismatch.join("; ")}`,
+    };
+  }
+
+  return compareRequired(
+    tsCombined,
+    rsCombined,
+    fmtOrg,
+    () => "org chart, global layer & merged project rules match",
+  );
+}
+
 // ---- SQLite helpers for pre-boot & token reads ----
 
 function tableExists(db, name) {
@@ -1112,7 +1235,85 @@ function readPreBootSnapshot(db, side) {
     },
   };
 
-  return { schedulesEnabled, assistantWatches, jiraWatchersEnabled, outwardFlags };
+  const agentOrg = obj(readKvJson(db, kv, "agent_org"));
+  const hashRuleRow = (r) => ({
+    approvedSha: r?.approved != null ? sha16(r.approved) : null,
+    acceptedSha: r?.accepted != null ? sha16(r.accepted) : null,
+    proposedSha: r?.proposed != null ? sha16(r.proposed) : null,
+    pendingHash: r?.pending_hash ?? null,
+  });
+  const globalRuleRow = tableExists(db, "org_rules")
+    ? db
+        .query("SELECT approved, accepted, proposed, pending_hash FROM org_rules WHERE scope_kind = 'global' AND scope_id = '*' LIMIT 1")
+        .get()
+    : null;
+  let managers = [];
+  if (tableExists(db, "manager_chats") && tableExists(db, "projects")) {
+    if (side === "ts" && tableExists(db, "session_metadata")) {
+      managers = db
+        .query(
+          "SELECT p.name AS projectName, coalesce(nullif(sm.migrated_to, ''), m.session_id) AS sessionId \
+           FROM manager_chats m JOIN projects p ON p.path = m.project_key \
+           LEFT JOIN session_metadata sm ON sm.session_id = m.session_id \
+           WHERE m.session_id IS NOT NULL ORDER BY p.name",
+        )
+        .all()
+        .map((r) => ({ projectName: String(r.projectName), sessionId: String(r.sessionId) }));
+    } else if (
+      side === "rs" &&
+      tableExists(db, "codex_sessions") &&
+      tableExists(db, "antigravity_sessions") &&
+      tableExists(db, "cursor_sessions")
+    ) {
+      managers = db
+        .query(
+          "SELECT p.name AS projectName, coalesce(cs.thread_id, ag.acp_id, cur.cli_id, m.session_id) AS sessionId \
+           FROM manager_chats m JOIN projects p ON p.path = m.project_key \
+           LEFT JOIN codex_sessions cs ON cs.id = m.session_id \
+           LEFT JOIN antigravity_sessions ag ON ag.id = m.session_id \
+           LEFT JOIN cursor_sessions cur ON cur.id = m.session_id \
+           WHERE m.session_id IS NOT NULL ORDER BY p.name",
+        )
+        .all()
+        .map((r) => ({ projectName: String(r.projectName), sessionId: String(r.sessionId) }));
+    } else {
+      managers = db
+        .query(
+          "SELECT p.name AS projectName, m.session_id AS sessionId \
+           FROM manager_chats m JOIN projects p ON p.path = m.project_key \
+           WHERE m.session_id IS NOT NULL ORDER BY p.name",
+        )
+        .all()
+        .map((r) => ({ projectName: String(r.projectName), sessionId: String(r.sessionId) }));
+    }
+  }
+  const projectLayers = {};
+  if (tableExists(db, "org_rules") && tableExists(db, "projects")) {
+    const rows = db
+      .query(
+        "SELECT p.name AS name, r.approved, r.accepted, r.proposed, r.pending_hash \
+         FROM org_rules r JOIN projects p ON p.path = r.scope_id \
+         WHERE r.scope_kind = 'project' ORDER BY p.name",
+      )
+      .all();
+    for (const r of rows) {
+      projectLayers[String(r.name)] = hashRuleRow(r);
+    }
+  }
+  const org = {
+    enabled: agentOrg.enabled === true,
+    globalLayer: hashRuleRow(globalRuleRow),
+    managers,
+    projectLayers,
+  };
+  const openRequestCardIds = tableExists(db, "assistant_cards")
+    ? db
+        .query("SELECT id FROM assistant_cards WHERE status = 'open' AND kind IN ('approval', 'question') ORDER BY id")
+        .all()
+        .map((r) => String(r.id))
+    : [];
+
+  return { schedulesEnabled, assistantWatches, jiraWatchersEnabled, outwardFlags, org, openRequestCardIds };
 }
 
 function neutralizeOutwardDb(db, side) {
@@ -1186,6 +1387,7 @@ async function runCli() {
       const tsToken = readAuthToken(tsDb, "ts");
       const rsToken = readAuthToken(rsDb, "rs");
       const preBoot = {
+        preBootAt: Date.now(),
         authToken: {
           match: Boolean(tsToken && rsToken && tsToken === rsToken),
           tsPresent: Boolean(tsToken),
@@ -1481,25 +1683,44 @@ async function runCli() {
     const bOrg = ex.org(org.rs);
     const extraTs = {};
     const extraRs = {};
+    const tsRuleHttpStatuses = [];
+    const rawRsProjects = Array.isArray(projectsResp.rs?.json?.data) ? projectsResp.rs.json.data : [];
+    const projectPathByName = new Map(
+      rawRsProjects
+        .filter((p) => typeof p?.name === "string" && typeof p?.path === "string")
+        .map((p) => [p.name, p.path]),
+    );
     if ((aOrg.valid && aOrg.value.enabled) || (bOrg.valid && bOrg.value.enabled)) {
       const glob = await getBoth("/api/org/rules/layer?kind=global&id=*");
+      tsRuleHttpStatuses.push(glob.ts.status);
       extraTs.globalLayer = ex.orgLayer(glob.ts);
       extraRs.globalLayer = ex.orgLayer(glob.rs);
       for (const p of projectNames) {
         const m = await getBoth(`/api/org/rules/merged?project=${encodeURIComponent(p)}`);
+        tsRuleHttpStatuses.push(m.ts.status);
         extraTs[`merged:${p}`] = ex.orgMerged(m.ts);
         extraRs[`merged:${p}`] = ex.orgMerged(m.rs);
+      }
+      for (const pName of Object.keys(preBoot?.ts?.org?.projectLayers ?? {}).sort()) {
+        const pPath = projectPathByName.get(pName);
+        if (!pPath) continue;
+        const pl = await getBoth(`/api/org/rules/layer?kind=project&id=${encodeURIComponent(pPath)}`);
+        tsRuleHttpStatuses.push(pl.ts.status);
+        extraTs[`projectLayer:${pName}`] = ex.orgLayer(pl.ts);
+        extraRs[`projectLayer:${pName}`] = ex.orgLayer(pl.rs);
       }
     }
     pushCmp(
       "org-rules",
-      compareRequired(
-        combineChecks({ org: aOrg, ...extraTs }),
-        combineChecks({ org: bOrg, ...extraRs }),
-        (v) =>
-          `${v.org.enabled ? "on" : "off"}(${Array.isArray(v.org.projects) ? v.org.projects.filter((p) => p.managerId).length : 0}mgr)`,
-        () => "org chart, global layer & merged project rules match",
-      ),
+      compareOrgRules({
+        preBootTsOrg: preBoot?.ts?.org ?? null,
+        preBootRsOrg: preBoot?.rs?.org ?? null,
+        aOrg,
+        bOrg,
+        tsRules: extraTs,
+        rsRules: extraRs,
+        tsRuleHttpStatuses,
+      }),
     );
   }
 
@@ -1541,11 +1762,18 @@ async function runCli() {
       getBoth("/api/assistant/main-session"),
       getBoth("/api/assistant/settings"),
     ]);
+    const bootSweep =
+      Array.isArray(preBoot?.ts?.openRequestCardIds) && preBoot.ts.openRequestCardIds.length > 0
+        ? {
+            openRequestCardIds: new Set(preBoot.ts.openRequestCardIds),
+            bootFloorMs: Number(preBoot.preBootAt ?? 0),
+          }
+        : null;
     pushCmp(
       "assistant-cards",
       compareRequired(
-        ex.assistantCardsBundle(cards.ts, openCards.ts, waiting.ts, mainSess.ts, aSet.ts),
-        ex.assistantCardsBundle(cards.rs, openCards.rs, waiting.rs, mainSess.rs, aSet.rs),
+        ex.assistantCardsBundle(cards.ts, openCards.ts, waiting.ts, mainSess.ts, aSet.ts, bootSweep),
+        ex.assistantCardsBundle(cards.rs, openCards.rs, waiting.rs, mainSess.rs, aSet.rs, bootSweep),
         (v) => `${v.cards.length}c/${v.open.length}o`,
         () => "cards, open cards, waiting, main-session & settings match",
       ),
