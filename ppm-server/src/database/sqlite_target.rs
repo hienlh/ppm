@@ -116,7 +116,7 @@ impl Target {
 
     /// `honour_flag` false opens a read-only saved connection writable: "Run with write access (once)".
     pub(super) fn open_as(&self, read_only: bool, honour_flag: bool) -> Result<Connection, Failure> {
-        self.open_as_inner(read_only, honour_flag, None)
+        self.open_as_inner(read_only, honour_flag, None, None)
     }
 
     #[cfg(test)]
@@ -126,7 +126,17 @@ impl Target {
         honour_flag: bool,
         hook: impl FnOnce(),
     ) -> Result<Connection, Failure> {
-        self.open_as_inner(read_only, honour_flag, Some(Box::new(hook)))
+        self.open_as_inner(read_only, honour_flag, Some(Box::new(hook)), None)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn open_as_with_sqlite_opener(
+        &self,
+        read_only: bool,
+        honour_flag: bool,
+        opener: impl FnOnce(&Path, OpenFlags) -> rusqlite::Result<Connection>,
+    ) -> Result<Connection, Failure> {
+        self.open_as_inner(read_only, honour_flag, None, Some(Box::new(opener)))
     }
 
     fn open_as_inner(
@@ -134,6 +144,7 @@ impl Target {
         read_only: bool,
         honour_flag: bool,
         after_judge: Option<Box<dyn FnOnce() + '_>>,
+        sqlite_opener: Option<Box<dyn FnOnce(&Path, OpenFlags) -> rusqlite::Result<Connection> + '_>>,
     ) -> Result<Connection, Failure> {
         let held;
         let file: &File = match &self.held {
@@ -149,9 +160,35 @@ impl Target {
         let read_only = read_only || (honour_flag && self.readonly);
         let flags = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE };
         let db = if let Some(native) = &self.native_path {
-            self.open_pinned_sqlite(file, native, flags)?
+            self.open_pinned_sqlite(file, native, flags, sqlite_opener)?
         } else {
-            Connection::open_with_flags(descriptor_path(file), flags)?
+            let open_path = descriptor_path(file);
+            let db = match sqlite_opener {
+                Some(open_fn) => open_fn(&open_path, flags)?,
+                None => Connection::open_with_flags(&open_path, flags)?,
+            };
+            #[cfg(all(unix, ppm_bundled_sqlite))]
+            {
+                use std::os::fd::AsRawFd;
+                let fail = || Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into());
+                let (checked_dev, checked_ino, _) =
+                    crate::storage::platform_win::file_identity_handle(file).map_err(|_| fail())?;
+                let (sql_dev, sql_ino, sql_nlink) =
+                    unix_sqlite_fd_identity(&db, Some(file.as_raw_fd())).map_err(|_| fail())?;
+                if (self.saved.is_some() && sql_nlink == 0) || (sql_dev, sql_ino) != (checked_dev, checked_ino) {
+                    drop(db);
+                    return Err(fail());
+                }
+            }
+            #[cfg(all(unix, not(ppm_bundled_sqlite)))]
+            {
+                let fail = || Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into());
+                if self.saved.is_some() && !matches!(unix_sqlite_has_moved(&db), Ok(false)) {
+                    drop(db);
+                    return Err(fail());
+                }
+            }
+            db
         };
         // `held` stays alive through `PRAGMA journal_mode = WAL` and `PRAGMA foreign_keys = ON`
         // (keeping Windows non-`FILE_SHARE_DELETE` pinning active across initial write-mode setup).
@@ -165,7 +202,13 @@ impl Target {
     /// Opens SQLite bound to the already-judged `file` handle and `native` canonical path,
     /// failing closed before any `PRAGMA` or SQL runs if identity or path binding cannot be
     /// verified across SQLite's open.
-    fn open_pinned_sqlite(&self, file: &File, native: &Path, flags: OpenFlags) -> Result<Connection, Failure> {
+    fn open_pinned_sqlite(
+        &self,
+        file: &File,
+        native: &Path,
+        flags: OpenFlags,
+        sqlite_opener: Option<Box<dyn FnOnce(&Path, OpenFlags) -> rusqlite::Result<Connection> + '_>>,
+    ) -> Result<Connection, Failure> {
         let fail = || Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into());
         let (checked_dev, checked_ino, checked_nlink) =
             crate::storage::platform_win::file_identity_handle(file).map_err(|_| fail())?;
@@ -180,6 +223,7 @@ impl Target {
 
         #[cfg(windows)]
         {
+            let _ = sqlite_opener;
             // `file` was opened without `FILE_SHARE_DELETE` (and with `FILE_FLAG_OPEN_REPARSE_POINT`),
             // so the Windows kernel prevents renaming, deleting, or replacing `native` (and every
             // ancestor directory) for as long as `file` remains open.
@@ -212,7 +256,32 @@ impl Target {
             if path_nlink == 0 || (path_dev, path_ino) != (checked_dev, checked_ino) {
                 return Err(fail());
             }
-            let db = Connection::open_with_flags(&fd_link, flags)?;
+            let db = match sqlite_opener {
+                Some(open_fn) => open_fn(Path::new(&fd_link), flags)?,
+                None => Connection::open_with_flags(&fd_link, flags)?,
+            };
+            // Inspect SQLite's own open file descriptor directly when compiled against the
+            // audited bundled amalgamation; otherwise fall back to public `SQLITE_FCNTL_HAS_MOVED`
+            // without touching private SQLite struct layout.
+            #[cfg(ppm_bundled_sqlite)]
+            {
+                let (sql_dev, sql_ino, sql_nlink) =
+                    match unix_sqlite_fd_identity(&db, Some(file.as_raw_fd())) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            drop(db);
+                            return Err(fail());
+                        }
+                    };
+                if sql_nlink == 0 || (sql_dev, sql_ino) != (checked_dev, checked_ino) {
+                    drop(db);
+                    return Err(fail());
+                }
+            }
+            if !matches!(unix_sqlite_has_moved(&db), Ok(false)) {
+                drop(db);
+                return Err(fail());
+            }
             let live_after = fs::read_link(&fd_link).map_err(|_| fail())?;
             let (_, _, handle_nlink) =
                 crate::storage::platform_win::file_identity_handle(file).map_err(|_| fail())?;
@@ -260,8 +329,30 @@ impl Target {
                 Ok(())
             };
             check_unix_binding()?;
-            let db = Connection::open_with_flags(native, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-            if check_unix_binding().is_err() {
+            let open_flags = flags | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let db = match sqlite_opener {
+                Some(open_fn) => open_fn(native, open_flags)?,
+                None => Connection::open_with_flags(native, open_flags)?,
+            };
+            #[cfg(ppm_bundled_sqlite)]
+            {
+                use std::os::fd::AsRawFd;
+                let (sql_dev, sql_ino, sql_nlink) =
+                    match unix_sqlite_fd_identity(&db, Some(file.as_raw_fd())) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            drop(db);
+                            return Err(fail());
+                        }
+                    };
+                if sql_nlink == 0 || (sql_dev, sql_ino) != (checked_dev, checked_ino) {
+                    drop(db);
+                    return Err(fail());
+                }
+            }
+            if !matches!(unix_sqlite_has_moved(&db), Ok(false))
+                || check_unix_binding().is_err()
+            {
                 drop(db);
                 return Err(fail());
             }
@@ -721,6 +812,165 @@ pub(super) async fn with_file<T: Send + 'static>(
     .map_err(|e| bad(e.to_string()))?
 }
 
+/// Exact locked bundled SQLite amalgamation audited for `UnixFilePrefix`
+/// (`libsqlite3-sys 0.40.0` `sqlite3/sqlite3.c`: `pMethod`, `pVfs`, `pInode`, `h`).
+/// Any future `libsqlite3-sys` bump fails this compile-time check until the new bundled
+/// `struct unixFile` prefix is re-audited and these constants are updated.
+#[cfg(all(unix, ppm_bundled_sqlite))]
+const AUDITED_SQLITE_VERSION_NUMBER: i32 = 3_054_001;
+#[cfg(all(unix, ppm_bundled_sqlite))]
+const AUDITED_SQLITE_SOURCE_ID: &std::ffi::CStr =
+    c"2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
+
+#[cfg(all(unix, ppm_bundled_sqlite))]
+const _: () = {
+    assert!(rusqlite::ffi::SQLITE_VERSION_NUMBER == AUDITED_SQLITE_VERSION_NUMBER);
+    let expected = AUDITED_SQLITE_SOURCE_ID.to_bytes();
+    let actual = rusqlite::ffi::SQLITE_SOURCE_ID.to_bytes();
+    assert!(expected.len() == actual.len());
+    let mut i = 0;
+    while i < expected.len() {
+        assert!(expected[i] == actual[i]);
+        i += 1;
+    }
+};
+
+/// Confirms at runtime that the linked SQLite library is the exact audited bundled amalgamation
+/// before any `UnixFilePrefix` access is attempted.
+#[cfg(all(unix, ppm_bundled_sqlite))]
+fn is_verified_audited_sqlite() -> bool {
+    use rusqlite::ffi;
+    use std::ffi::CStr;
+    unsafe {
+        if ffi::sqlite3_libversion_number() != AUDITED_SQLITE_VERSION_NUMBER {
+            return false;
+        }
+        let src = ffi::sqlite3_sourceid();
+        !src.is_null() && CStr::from_ptr(src) == AUDITED_SQLITE_SOURCE_ID
+    }
+}
+
+/// Prefix of SQLite's Unix `unixFile` struct in the locked bundled `libsqlite3-sys 0.40.0`
+/// amalgamation (`sqlite3/sqlite3.c`: `pMethod`, `pVfs`, `pInode`, `h`).
+/// Compiled and used ONLY under `ppm_bundled_sqlite` (never against an external system `libsqlite3`),
+/// and gated at runtime by exact `sqlite3_libversion_number()` + `sqlite3_sourceid()`, VFS identity
+/// `"unix"`, `szOsFile`, alignment, non-null `pMethod`, matching `pVfs`, non-negative `h` distinct
+/// from `exclude_fd`, and `fstat(h)` as a regular file.
+/// (`p_inode` is intentionally not required to be non-null because macOS non-POSIX locking
+/// styles such as flock/AFP/dotlock leave `pInode == NULL` while still setting `h`.)
+#[cfg(all(unix, ppm_bundled_sqlite))]
+#[repr(C)]
+struct UnixFilePrefix {
+    p_method: *const rusqlite::ffi::sqlite3_io_methods,
+    p_vfs: *const rusqlite::ffi::sqlite3_vfs,
+    p_inode: *const std::ffi::c_void,
+    h: std::ffi::c_int,
+}
+
+/// Returns whether SQLite reports `SQLITE_FCNTL_HAS_MOVED` on `"main"` (100% public C API).
+#[cfg(unix)]
+fn unix_sqlite_has_moved(db: &Connection) -> std::io::Result<bool> {
+    use rusqlite::ffi;
+    use std::{ffi::c_void, io};
+
+    let mut moved: std::ffi::c_int = 1;
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            db.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&mut moved as *mut std::ffi::c_int).cast::<c_void>(),
+        )
+    };
+    if rc != ffi::SQLITE_OK {
+        return Err(io::Error::other("sqlite HAS_MOVED check failed"));
+    }
+    Ok(moved != 0)
+}
+
+/// Returns `(dev, ino, nlink)` for SQLite's own open file descriptor on `"main"` without
+/// taking ownership, duplicating, or closing the descriptor (closing any dup on POSIX drops
+/// `fcntl` advisory locks held on the inode).
+/// Only compiled for the audited bundled SQLite amalgamation (`ppm_bundled_sqlite`).
+#[cfg(all(unix, ppm_bundled_sqlite))]
+fn unix_sqlite_fd_identity(
+    db: &Connection,
+    exclude_fd: Option<std::os::fd::RawFd>,
+) -> std::io::Result<(u64, u64, u64)> {
+    use rusqlite::ffi;
+    use rustix::fs::{FileType, RawMode};
+    use std::{
+        ffi::{c_void, CStr},
+        io,
+        mem::{align_of, size_of},
+        os::fd::BorrowedFd,
+        ptr,
+    };
+
+    let err = |msg: &'static str| io::Error::other(msg);
+    if !is_verified_audited_sqlite() {
+        return Err(err("sqlite runtime does not match audited bundled amalgamation"));
+    }
+    let (file_ptr, vfs_ptr) = unsafe {
+        let handle = db.handle();
+        let mut file_ptr: *mut ffi::sqlite3_file = ptr::null_mut();
+        let rc_file = ffi::sqlite3_file_control(
+            handle,
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&mut file_ptr as *mut *mut ffi::sqlite3_file).cast::<c_void>(),
+        );
+        if rc_file != ffi::SQLITE_OK || file_ptr.is_null() {
+            return Err(err("sqlite file pointer unavailable"));
+        }
+        let mut vfs_ptr: *mut ffi::sqlite3_vfs = ptr::null_mut();
+        let rc_vfs = ffi::sqlite3_file_control(
+            handle,
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_VFS_POINTER,
+            (&mut vfs_ptr as *mut *mut ffi::sqlite3_vfs).cast::<c_void>(),
+        );
+        if rc_vfs != ffi::SQLITE_OK || vfs_ptr.is_null() {
+            return Err(err("sqlite vfs pointer unavailable"));
+        }
+        let unix_vfs = ffi::sqlite3_vfs_find(c"unix".as_ptr());
+        if unix_vfs.is_null() || vfs_ptr != unix_vfs {
+            return Err(err("sqlite connection is not using the standard unix VFS"));
+        }
+        let vfs_name = (*vfs_ptr).zName;
+        if vfs_name.is_null() || CStr::from_ptr(vfs_name).to_bytes() != b"unix" {
+            return Err(err("unexpected sqlite VFS name"));
+        }
+        if (*vfs_ptr).szOsFile < 0 || ((*vfs_ptr).szOsFile as usize) < size_of::<UnixFilePrefix>() {
+            return Err(err("sqlite unix VFS file struct smaller than UnixFilePrefix"));
+        }
+        (file_ptr, vfs_ptr.cast_const())
+    };
+
+    if !(file_ptr as usize).is_multiple_of(align_of::<UnixFilePrefix>()) {
+        return Err(err("misaligned sqlite file pointer"));
+    }
+
+    let fd = unsafe {
+        let prefix = &*file_ptr.cast::<UnixFilePrefix>();
+        if prefix.p_method.is_null() || prefix.p_vfs != vfs_ptr || prefix.h < 0 {
+            return Err(err("sqlite unixFile header mismatch"));
+        }
+        prefix.h
+    };
+    if exclude_fd.is_some_and(|held_fd| fd == held_fd) {
+        return Err(err("sqlite fd unexpectedly matched caller held descriptor"));
+    }
+
+    // Borrow SQLite's own descriptor for a single `fstat` without owning, duping, or closing it.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let st = rustix::fs::fstat(borrowed).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(st.st_mode as RawMode) != FileType::RegularFile {
+        return Err(err("sqlite descriptor is not a regular file"));
+    }
+    Ok((st.st_dev as u64, st.st_ino as u64, st.st_nlink as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,5 +1252,138 @@ mod tests {
         assert_eq!(label, "pinned");
         drop(db);
         drop(held);
+    }
+
+    #[cfg(all(unix, ppm_bundled_sqlite))]
+    #[test]
+    fn unix_sqlite_fd_identity_matches_opened_file_and_distinguishes_siblings() {
+        assert!(
+            is_verified_audited_sqlite(),
+            "bundled Unix build must link the exact audited SQLite amalgamation"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db_a = dir.path().join("a.sqlite");
+        let db_b = dir.path().join("b.sqlite");
+        let empty = dir.path().join("empty.sqlite");
+        seed_delete_mode_db(&db_a, "a");
+        seed_delete_mode_db(&db_b, "b");
+        fs::write(&empty, b"").unwrap();
+
+        let (dev_a, ino_a, _) = crate::storage::platform_win::file_identity_path(&db_a, false).unwrap();
+        let (dev_b, ino_b, _) = crate::storage::platform_win::file_identity_path(&db_b, false).unwrap();
+        let (dev_e, ino_e, _) = crate::storage::platform_win::file_identity_path(&empty, false).unwrap();
+        assert_ne!((dev_a, ino_a), (dev_b, ino_b));
+
+        let conn_a = Connection::open_with_flags(&db_a, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let conn_b = Connection::open_with_flags(&db_b, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let conn_e = Connection::open_with_flags(&empty, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let (got_dev_a, got_ino_a, nlink_a) = unix_sqlite_fd_identity(&conn_a, None).unwrap();
+        let (got_dev_b, got_ino_b, nlink_b) = unix_sqlite_fd_identity(&conn_b, None).unwrap();
+        let (got_dev_e, got_ino_e, nlink_e) = unix_sqlite_fd_identity(&conn_e, None).unwrap();
+        assert_eq!((got_dev_a, got_ino_a), (dev_a, ino_a));
+        assert_eq!((got_dev_b, got_ino_b), (dev_b, ino_b));
+        assert_eq!((got_dev_e, got_ino_e), (dev_e, ino_e));
+        assert!(nlink_a >= 1 && nlink_b >= 1 && nlink_e >= 1);
+        assert_eq!(unix_sqlite_has_moved(&conn_a).unwrap(), false);
+
+        // In-memory connections have no Unix file descriptor and must fail closed.
+        let mem = Connection::open_in_memory().unwrap();
+        assert!(unix_sqlite_fd_identity(&mem, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_transient_swap_restored_before_post_open_check_is_rejected_by_sqlite_fd_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let ppm_home = dir.path().join("ppm");
+        fs::create_dir_all(&ppm_home).unwrap();
+        let s = crate::test_server(&ppm_home);
+
+        let slot = dir.path().join("slot.sqlite");
+        let aside = dir.path().join("slot_aside.sqlite");
+        let decoy = dir.path().join("decoy.sqlite");
+        seed_delete_mode_db(&slot, "real");
+        seed_delete_mode_db(&decoy, "decoy");
+        let native = fs::canonicalize(&slot).unwrap();
+        let (dev, ino, _) = crate::storage::platform_win::file_identity_path(&native, false).unwrap();
+
+        // Positive control first: an unswapped open succeeds and reads `"real"` (ensuring
+        // `unix_sqlite_fd_identity` actually passes on genuine opens rather than always failing).
+        let target = Target::saved_target_native(
+            &s,
+            7,
+            "transient",
+            &slot.to_string_lossy(),
+            native.clone(),
+            Some((dev, ino)),
+            false,
+        );
+        let ok_db = target.open_as(true, true).expect("unswapped pinned open must succeed");
+        let ok_label: String = ok_db
+            .query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok_label, "real");
+        drop(ok_db);
+
+        // Simulate a local adversary who swaps `decoy` into `slot` only while SQLite opens `slot`,
+        // then restores `real` back to `slot` BEFORE the post-open checks run:
+        // - `held` fd still points to `real` at `slot`
+        // - `stat(slot)` sees `real`
+        // - `db.path()` equals `slot`
+        // Only inspecting SQLite's own file descriptor catches that SQLite opened `decoy`.
+        let slot_swap = slot.clone();
+        let aside_swap = aside.clone();
+        let decoy_swap = decoy.clone();
+        let res = target.open_as_with_sqlite_opener(false, true, |_open_path, flags| {
+            fs::rename(&slot_swap, &aside_swap).unwrap();
+            fs::rename(&decoy_swap, &slot_swap).unwrap();
+            let db = Connection::open_with_flags(&slot_swap, flags)?;
+            fs::rename(&slot_swap, &decoy_swap).unwrap();
+            fs::rename(&aside_swap, &slot_swap).unwrap();
+            Ok(db)
+        });
+        assert!(
+            res.is_err(),
+            "post-open SQLite fd identity check must reject a transiently swapped decoy even when path & held handle match"
+        );
+        assert_eq!(
+            read_journal_and_label(&decoy),
+            ("delete".into(), "decoy".into()),
+            "decoy DB must never receive PRAGMA journal_mode=WAL"
+        );
+        assert_eq!(
+            read_journal_and_label(&slot),
+            ("delete".into(), "real".into()),
+            "original DB must remain untouched when open fails closed"
+        );
+
+        // Also cover the non-pinned `descriptor_path(file)` door on Unix (positive control + swap).
+        let target_unpinned = Target::saved_target(&s, 8, "transient-unpinned", &slot.to_string_lossy(), false);
+        let ok_unpinned = target_unpinned.open_as(true, true).expect("unswapped non-pinned open must succeed");
+        let ok_unpinned_label: String = ok_unpinned
+            .query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok_unpinned_label, "real");
+        drop(ok_unpinned);
+        let slot_swap2 = slot.clone();
+        let aside_swap2 = aside.clone();
+        let decoy_swap2 = decoy.clone();
+        let res_unpinned = target_unpinned.open_as_with_sqlite_opener(false, true, |_open_path, flags| {
+            fs::rename(&slot_swap2, &aside_swap2).unwrap();
+            fs::rename(&decoy_swap2, &slot_swap2).unwrap();
+            let db = Connection::open_with_flags(&slot_swap2, flags)?;
+            fs::rename(&slot_swap2, &decoy_swap2).unwrap();
+            fs::rename(&aside_swap2, &slot_swap2).unwrap();
+            Ok(db)
+        });
+        assert!(
+            res_unpinned.is_err(),
+            "non-pinned Unix SQLite open must also reject a transiently swapped decoy"
+        );
+        assert_eq!(
+            read_journal_and_label(&decoy),
+            ("delete".into(), "decoy".into()),
+            "decoy DB must never receive PRAGMA journal_mode=WAL on non-pinned door"
+        );
     }
 }
