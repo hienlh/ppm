@@ -4,9 +4,15 @@
 //! `src/services/smart-approval/`.
 
 pub(crate) mod classifier;
+pub(crate) mod context;
+pub(crate) mod decision;
 pub(crate) mod hard_limit_shell;
 pub(crate) mod hard_limits;
 pub(crate) mod hard_limits_in_bypass;
+pub(crate) mod judge;
+pub(crate) mod judge_cache;
+mod judge_check;
+pub(crate) mod judge_service;
 mod js_re;
 pub(crate) mod pr_discussion;
 pub(crate) mod project_settings;
@@ -18,7 +24,11 @@ pub(crate) mod types;
 pub(crate) mod upgrade;
 
 #[cfg(test)]
+mod judge_tests;
+#[cfg(test)]
 mod tests;
+
+pub(crate) use judge_check::run_smart_judge_check_cli;
 
 /// Classifier-only CLI harness (`ppm-server __smart_check__`) used by paired contract tests to
 /// compare every pinned classifier, hard-limit, smart-shell, project-settings, and waiver case
