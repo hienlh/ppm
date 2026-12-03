@@ -46,9 +46,10 @@ impl LastRequests {
 
     /// A person's words when there are any; else the message that started the turn, labelled.
     pub(crate) fn for_judge(&self) -> Option<(String, String)> {
+        // TS tests `lastPersonRequest` by truthiness: an empty one falls back, whitespace does not.
         match &self.person {
-            Some(text) => Some((text.clone(), "the user".into())),
-            None => self.last.clone(),
+            Some(text) if !text.is_empty() => Some((text.clone(), "the user".into())),
+            _ => self.last.clone(),
         }
     }
 }
@@ -381,6 +382,17 @@ mod tests {
         r.note(&json!({"type": "approval_response", "content": "x"}));
         r.note(&json!({"type": "message", "content": "go on", "_providerContinue": true}));
         assert_eq!(r.last, Some(("nightly".into(), "a schedule".into())));
+    }
+
+    #[test]
+    fn an_empty_person_message_is_no_request_but_whitespace_is() {
+        let mut r = LastRequests::default();
+        r.note(&json!({"type": "message", "content": "", "_fromUserSocket": true}));
+        r.note(&json!({"type": "message", "content": "review the build", "origin": "schedule"}));
+        assert_eq!(r.for_judge(), Some(("review the build".into(), "a schedule".into())));
+        r.note(&json!({"type": "message", "content": "  ", "_fromUserSocket": true}));
+        r.note(&json!({"type": "message", "content": "nightly", "origin": "schedule"}));
+        assert_eq!(r.for_judge(), Some(("  ".into(), "the user".into())));
     }
 
     #[test]
