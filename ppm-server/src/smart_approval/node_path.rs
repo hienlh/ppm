@@ -268,8 +268,11 @@ mod tests {
         ("C:\\r", "...\\.\\..x", "C:\\r\\...\\..x"),
         ("C:\\r", "a/b/../../..", "C:\\"),
     ] {
-        assert_eq!(win32_resolve(&[root, p], "C:\\cwd", &|_| None), want, "{root} + {p}");
+        // Node printed these on Linux, where `process.cwd()` names no drive.
+        assert_eq!(win32_resolve(&[root, p], "/cwd", &|_| None), want, "{root} + {p}");
     }
+    // A rooted path with no drive takes the drive of the current folder.
+    assert_eq!(win32_resolve(&["\\\\srv", "x"], "C:\\cwd", &|_| None), "C:\\srv\\x");
     for (root, p, want) in [
         ("/r", "../../x", "/x"),
         ("/r/", "./a//b/", "/r/a/b"),
