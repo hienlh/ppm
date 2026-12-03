@@ -585,7 +585,7 @@ async function runSide(side) {
   }
 
   const dBody = `[Voice message (0:05), transcribed below; the audio needs no opening: ${voiceItem.path}]\n${VOICE_NOTE}\nLEARN_CHAT_FLORB check florb and florb2 and alreadyWord and routes and sk-123456789012345678901234`;
-  const dDupBody = `[Voice message (0:05), transcribed below; the audio needs no opening: ${voiceItem.path}]\n${VOICE_NOTE}\nLEARN_CHAT_FLORB_DUP check florb and florbprobe again`;
+  const dDupBody = `[Voice message (0:05), transcribed below; the audio needs no opening: ${voiceItem.path}]\n${VOICE_NOTE}\nLEARN_CHAT_FLORB_DUP check florb and fprobe again`;
   const dOffBody = `[Voice message (0:05), transcribed below; the audio needs no opening: ${voiceItem.path}]\n${VOICE_NOTE}\nLEARN_CHAT_OFF_TEST check zork`;
 
   // D1: Chat 1 counts florb -> FlorbSync (hits=1, chats=1) and filters secret/plural/not-in-transcript/already-spelled.

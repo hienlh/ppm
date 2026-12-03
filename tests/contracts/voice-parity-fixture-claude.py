@@ -109,7 +109,7 @@ for line in sys.stdin:
             })
 
         if "LEARN_CHAT_FLORB_DUP" in text_in:
-            reply_text = "Hiểu là: florb → FlorbSync; florbprobe → FlorbProbe\n\nStill checking FlorbSync."
+            reply_text = "Hiểu là: florb → FlorbSync; fprobe → FlorbProbe\n\nStill checking FlorbSync."
         elif "LEARN_CHAT_FLORB" in text_in:
             reply_text = "Hiểu là: florb → FlorbSync; sk-123456789012345678901234 → SecretKey; routes → route; ghost → GhostTerm; florb2 → alreadyWord\n\nGot it, checking FlorbSync now."
         elif "LEARN_CHAT_OFF_TEST" in text_in:
