@@ -301,11 +301,35 @@ async fn drive_claude(
     conn.initialize().await.map_err(|e| e.to_string())?;
     if !resume {
         let id = session.to_owned();
-        let _ = api::db(s.clone(), move |db| {
-            db.execute("INSERT OR IGNORE INTO claude_started_sessions(id) SELECT id FROM chat_sessions WHERE id=?", [id])?;
+        let fallback_title = format!("Schedule: {}", schedule["name"].as_str().unwrap_or(""));
+        if let Err(e) = api::db(s.clone(), move |db| {
+            let tx = db.transaction()?;
+            tx.execute("INSERT OR IGNORE INTO claude_started_sessions(id) SELECT id FROM chat_sessions WHERE id=?", [&id])?;
+            // Match TS `ClaudeAgentSdkProvider.sendMessage` (`claude-agent-sdk.ts:1317-1318`) and
+            // `chat/socket.rs`: persist the opening `"Schedule: <name>"` title into `session_titles`
+            // on the first turn so transcript `firstPrompt` never overrides it (a user rename wins
+            // via `INSERT OR IGNORE`). Both writes commit atomically so a title-write failure rolls
+            // back the started marker and propagates before sending the prompt.
+            let title = tx
+                .query_row("SELECT title FROM chat_sessions WHERE id=?", [&id], |r| r.get::<_, String>(0))
+                .optional()?
+                .unwrap_or(fallback_title);
+            if !title.trim_matches(crate::chat::sessions::is_ecmascript_whitespace).is_empty()
+                && title != "New Chat"
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_titles(session_id,title) VALUES(?,?)",
+                    rusqlite::params![&id, title],
+                )?;
+            }
+            tx.commit()?;
             Ok(())
         })
-        .await;
+        .await
+        {
+            let _ = conn.cancel().await;
+            return Err(e.1);
+        }
     }
     let timeout_ms = schedule["timeout_ms"].as_u64().unwrap_or(1_800_000);
     let prompt = schedule["prompt"].as_str().unwrap_or("");
@@ -1420,5 +1444,339 @@ for line in sys.stdin:
         assert_eq!(st, "error");
         assert_eq!(err.as_deref(), Some("Timed out after 500ms (aborted)"));
         assert_eq!(std::fs::read_to_string(&cancel_flag).ok().as_deref(), Some("cancelled"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_prompt_schedule_persists_opening_title_over_transcript_prompt_and_across_rotation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        let unreg = dir.path().join("unregistered");
+        let claude_base = dir.path().join("claude-config");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&unreg).unwrap();
+        std::fs::create_dir_all(&claude_base).unwrap();
+
+        let server = crate::test_server(&home);
+        let sched_id: i64 = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('sched',?,0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Renamed','0 0 1 1 *','claude',?,'write the report','bypassPermissions',10000,1,'prompt')",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+
+        // Fake Claude CLI that answers `initialize`, writes a real Claude `.jsonl` transcript with
+        // the opening user prompt, and returns a normal (or >80% context to trigger rotation) reply.
+        let fake_claude = dir.path().join("fake-claude-sched.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, re, sys
+
+claude_base = {claude_base:?}
+sid = None
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a in ("--session-id", "--resume") and i + 1 < len(args):
+        sid = args[i + 1]
+
+cwd = os.path.realpath(os.getcwd())
+slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+tdir = os.path.join(claude_base, "projects", slug)
+os.makedirs(tdir, exist_ok=True)
+tpath = os.path.join(tdir, f"{{sid}}.jsonl")
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    frame = json.loads(raw)
+    ftype = frame.get("type")
+    if ftype == "control_request":
+        print(json.dumps({{
+            "type": "control_response",
+            "response": {{"subtype": "success", "request_id": frame["request_id"], "response": {{}}}}
+        }}), flush=True)
+    elif ftype == "user":
+        prompt = frame["message"]["content"]
+        with open(tpath, "a", encoding="utf-8") as f:
+            f.write(json.dumps({{
+                "type": "user",
+                "sessionId": sid,
+                "uuid": "u-1",
+                "cwd": cwd,
+                "timestamp": "2026-12-03T12:00:00.000Z",
+                "message": {{"role": "user", "content": prompt}},
+            }}) + "\n")
+        input_tokens = 900 if prompt == "TRIGGER_ROTATE" else 100
+        print(json.dumps({{
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {{
+                "model": "claude-test",
+                "usage": {{"input_tokens": input_tokens}},
+                "content": [{{"type": "text", "text": f"Reply to: {{prompt}}"}}],
+            }},
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": f"Reply to: {{prompt}}",
+            "total_cost_usd": 0.001,
+            "modelUsage": {{"claude-test": {{"contextWindow": 1000}}}},
+        }}), flush=True)
+        break
+"#,
+            claude_base = claude_base.to_str().unwrap(),
+        );
+        std::fs::write(&fake_claude, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_claude).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_claude, perms).unwrap();
+
+        let clis = ProviderClis {
+            claude: fake_claude.as_os_str().to_os_string(),
+            codex: "/no-codex".into(),
+            cursor: None,
+            agy: None,
+            agy_available: false,
+        };
+
+        let start_run = |id: i64, prompt: &str| {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("UPDATE schedules SET prompt=?1 WHERE id=?2", rusqlite::params![prompt, id])
+                .unwrap();
+            let sched = super::super::store::get(&db, id).unwrap().unwrap();
+            db.execute(
+                "INSERT INTO schedule_runs(schedule_id, status, session_id, started_at) VALUES(?1, 'running', ?2, ?3)",
+                rusqlite::params![id, sched["session_id"].as_str(), super::super::store::iso_now()],
+            )
+            .unwrap();
+            (sched, db.last_insert_rowid())
+        };
+
+        let listed_title = |project: &str, sid: &str| -> Option<String> {
+            let db = server._db_anchor.lock().unwrap();
+            let listed = crate::chat::sessions::list_sessions_inner(
+                &db,
+                &home,
+                project,
+                None,
+                "",
+                50,
+                0,
+                Some(&claude_base),
+            )
+            .unwrap();
+            listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"].as_str() == Some(sid))
+                .and_then(|s| s["title"].as_str())
+                .map(str::to_owned)
+        };
+
+        // 1. First run writes the transcript (`write the report`), persists `Schedule: Renamed` into
+        //    `session_titles`, and `list_sessions_inner` returns `Schedule: Renamed` (not `write the report`).
+        let (sched1, run1) = start_run(sched_id, "write the report");
+        execute_with_provider_clis(&server, &sched1, run1, &clis).await;
+        let sid1: String = {
+            let db = server._db_anchor.lock().unwrap();
+            let (st, err, sid): (String, Option<String>, String) = db
+                .query_row(
+                    "SELECT status, error, session_id FROM schedule_runs WHERE id=?",
+                    [run1],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "done", "err={err:?}");
+            let stored: Option<String> = db
+                .query_row("SELECT title FROM session_titles WHERE session_id=?", [&sid], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert_eq!(stored.as_deref(), Some("Schedule: Renamed"));
+            sid
+        };
+        assert_eq!(listed_title("sched", &sid1).as_deref(), Some("Schedule: Renamed"));
+
+        // 2. A user rename survives a resumed run (`resume = true`) AND triggers rotation (>80% ctx).
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "UPDATE session_titles SET title='User Custom Name' WHERE session_id=?",
+                [&sid1],
+            )
+            .unwrap();
+        }
+        let (sched2, run2) = start_run(sched_id, "TRIGGER_ROTATE");
+        execute_with_provider_clis(&server, &sched2, run2, &clis).await;
+        assert_eq!(listed_title("sched", &sid1).as_deref(), Some("User Custom Name"));
+        let rotated_sid: String = {
+            let db = server._db_anchor.lock().unwrap();
+            db.query_row(
+                "SELECT rotated_to_session_id FROM schedule_runs WHERE id=?",
+                [run2],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .expect("expected rotation above 80%")
+        };
+        assert_ne!(rotated_sid, sid1);
+
+        // 3. First run on the rotated session persists `Schedule: Renamed` into `session_titles` too.
+        let (sched3, run3) = start_run(sched_id, "after rotation prompt");
+        execute_with_provider_clis(&server, &sched3, run3, &clis).await;
+        assert_eq!(listed_title("sched", &rotated_sid).as_deref(), Some("Schedule: Renamed"));
+
+        // 4. An explicit rename set BEFORE the first turn is preserved (`INSERT OR IGNORE`).
+        let pre_renamed_sid: String = {
+            let db = server._db_anchor.lock().unwrap();
+            let (sid, _) = insert_provider_session(&db, "sched", "Schedule: Renamed", "claude").unwrap();
+            db.execute(
+                "INSERT INTO session_titles(session_id,title) VALUES(?1,'Pre-Run Rename')",
+                [&sid],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE schedules SET session_id=?1 WHERE id=?2",
+                rusqlite::params![&sid, sched_id],
+            )
+            .unwrap();
+            sid
+        };
+        let (sched4, run4) = start_run(sched_id, "first prompt on pre-renamed");
+        execute_with_provider_clis(&server, &sched4, run4, &clis).await;
+        assert_eq!(listed_title("sched", &pre_renamed_sid).as_deref(), Some("Pre-Run Rename"));
+
+        // 5. Unregistered project schedule still records `Schedule: <name>` in `session_titles`
+        //    (matching TS `setSessionTitle(sessionId, meta.title)`), visible once registered later.
+        let unreg_sched_id: i64 = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Unreg Job','0 0 1 1 *','claude',?,'unreg prompt','bypassPermissions',10000,1,'prompt')",
+                [unreg.to_str().unwrap()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        let (sched5, run5) = start_run(unreg_sched_id, "unreg prompt");
+        execute_with_provider_clis(&server, &sched5, run5, &clis).await;
+        let unreg_sid: String = {
+            let db = server._db_anchor.lock().unwrap();
+            let sid: String = db
+                .query_row("SELECT session_id FROM schedule_runs WHERE id=?", [run5], |r| r.get(0))
+                .unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('unreg',?,1)",
+                [unreg.to_str().unwrap()],
+            )
+            .unwrap();
+            sid
+        };
+        assert_eq!(listed_title("unreg", &unreg_sid).as_deref(), Some("Schedule: Unreg Job"));
+
+        // 6. A SQLite failure on `session_titles` insert rolls back `claude_started_sessions`,
+        //    aborts before sending the prompt, and a subsequent retry saves the title cleanly.
+        let retry_sched_id: i64 = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Retry Job','0 0 1 1 *','claude',?,'retry prompt','bypassPermissions',10000,1,'prompt')",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            let id = db.last_insert_rowid();
+            db.execute(
+                "CREATE TRIGGER fail_schedule_title_insert BEFORE INSERT ON session_titles
+                 BEGIN
+                   SELECT RAISE(ABORT, 'title write blocked');
+                 END",
+                [],
+            )
+            .unwrap();
+            id
+        };
+        let (sched6a, run6a) = start_run(retry_sched_id, "retry prompt");
+        execute_with_provider_clis(&server, &sched6a, run6a, &clis).await;
+        let retry_sid: String = {
+            let db = server._db_anchor.lock().unwrap();
+            let (st, err, sid): (String, Option<String>, String) = db
+                .query_row(
+                    "SELECT status, error, session_id FROM schedule_runs WHERE id=?",
+                    [run6a],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "error", "expected error when session_titles insert fails");
+            assert!(
+                err.as_deref().unwrap_or("").contains("title write blocked"),
+                "expected propagated SQLite error, got {err:?}"
+            );
+            let started: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!started, "claude_started_sessions must roll back on title write failure");
+            let stored: Option<String> = db
+                .query_row("SELECT title FROM session_titles WHERE session_id=?", [&sid], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert!(stored.is_none());
+            // Verify prompt was NOT sent before the DB transaction succeeded (no transcript created).
+            let tdir = crate::chat::history::project_transcript_dir_in(&claude_base, proj.to_str().unwrap());
+            assert!(
+                !tdir.join(format!("{sid}.jsonl")).exists(),
+                "prompt must not be sent when session_titles write fails"
+            );
+            db.execute("DROP TRIGGER fail_schedule_title_insert", []).unwrap();
+            sid
+        };
+        // Retry now succeeds, writes both started marker and title, and lists as `Schedule: Retry Job`.
+        let (sched6b, run6b) = start_run(retry_sched_id, "retry prompt");
+        execute_with_provider_clis(&server, &sched6b, run6b, &clis).await;
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let (st, err, sid): (String, Option<String>, String) = db
+                .query_row(
+                    "SELECT status, error, session_id FROM schedule_runs WHERE id=?",
+                    [run6b],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "done", "retry failed: err={err:?}");
+            assert_eq!(sid, retry_sid);
+            let started: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(started);
+            let stored: Option<String> = db
+                .query_row("SELECT title FROM session_titles WHERE session_id=?", [&sid], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert_eq!(stored.as_deref(), Some("Schedule: Retry Job"));
+        }
+        assert_eq!(listed_title("sched", &retry_sid).as_deref(), Some("Schedule: Retry Job"));
     }
 }
