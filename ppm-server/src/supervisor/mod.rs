@@ -4,6 +4,7 @@
 //!
 //! Clean hook traits (`MemoryGuardHook`, `ProcessRecycleHook`, `TunnelHook`) are left for the
 //! follow-up memory-guard, memory-watchdog, and recycle slices.
+pub mod autostart;
 pub mod edge;
 pub mod sd_notify;
 pub mod self_replace;
@@ -1887,6 +1888,86 @@ pub async fn run_supervisor(
 
     let exe_path = std::env::current_exe()?;
     let cfg = SupervisorConfig::from_env();
+
+    // Linux systemd self-heal: if started under systemd with an outdated unit (missing Type=notify
+    // or using Restart=on-failure), regenerate it and restart through a separate systemd-run scope.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        if let Ok(user_home) = autostart::user_home_dir() {
+            if !autostart::is_isolated_home(&user_home)
+                && autostart::is_autostart_unit_stale(&user_home, autostart::AutoStartPlatform::Linux)
+            {
+                write_log_line(
+                    &home,
+                    "INFO",
+                    "Stale systemd unit detected — regenerating and restarting through systemd for proper process tracking",
+                );
+                let cfg_auto = autostart::AutoStartConfig {
+                    port: opts.port,
+                    host: opts.host.clone(),
+                    share: opts.share,
+                    profile: opts.profile.clone(),
+                    minimal: opts.minimal,
+                };
+                match autostart::enable_autostart(
+                    &user_home,
+                    &exe_path,
+                    autostart::AutoStartPlatform::Linux,
+                    &cfg_auto,
+                    true,
+                ) {
+                    Ok(_) => {
+                        let _ = std::process::Command::new("systemd-run")
+                            .args([
+                                "--user", "--scope", "--quiet", "--collect", "--",
+                                "systemctl", "--user", "restart", "ppm.service",
+                            ])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        write_log_line(&home, "WARN", &format!("Systemd self-heal failed (non-fatal): {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Windows task self-heal: re-register tasks created by an older definition so they carry
+    // the 2-minute watchdog trigger (`__ensure_supervisor__`) and Priority 5.
+    #[cfg(windows)]
+    if let Ok(user_home) = autostart::user_home_dir() {
+        if !autostart::is_isolated_home(&user_home) {
+            if let Some(stale_cfg) = autostart::stale_windows_task_config(&user_home) {
+                match autostart::enable_autostart(
+                    &user_home,
+                    &exe_path,
+                    autostart::AutoStartPlatform::Win32,
+                    &stale_cfg,
+                    true,
+                ) {
+                    Ok(_) => {
+                        write_log_line(
+                            &home,
+                            "INFO",
+                            "Autostart task re-registered with the watchdog trigger (PPM is started again within 2 minutes if it goes down)",
+                        );
+                    }
+                    Err(e) => {
+                        write_log_line(
+                            &home,
+                            "WARN",
+                            &format!("Autostart task re-registration failed (non-fatal): {e}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     let mut server_args = vec!["__serve__".into(), "0".into(), "127.0.0.1".into()];
     if let Some(ref p) = opts.profile {
