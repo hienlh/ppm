@@ -1036,79 +1036,6 @@ where
 // CLI subcommands (`ppm backup` / `ppm restore`, TS `backup-cmd.ts`)
 // ---------------------------------------------------------------------------
 
-/// Extract leading global `--profile` / `--instance` flags before the first subcommand,
-/// matching TS `src/cli/utils/profile-argv.ts::extractProfileArgv`.
-pub(crate) fn extract_global_profile_argv(
-    argv: &[String],
-) -> Result<(Vec<String>, Option<String>), String> {
-    if argv.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-    let mut out = vec![argv[0].clone()];
-    let mut profile: Option<String> = None;
-    let mut i = 1;
-    while i < argv.len() {
-        let tok = argv[i].as_str();
-        if tok == "--" || !tok.starts_with('-') {
-            break;
-        }
-        let (flag, inline_val) = match tok.split_once('=') {
-            Some((f, v)) => (f, Some(v)),
-            None => (tok, None),
-        };
-        if flag != "--profile" && flag != "--instance" {
-            out.push(argv[i].clone());
-            i += 1;
-            continue;
-        }
-        let value = match inline_val {
-            Some(v) => {
-                i += 1;
-                v.to_owned()
-            }
-            None => {
-                let Some(next) = argv.get(i + 1) else {
-                    return Err(format!("{flag} needs a value"));
-                };
-                if next.starts_with('-') {
-                    return Err(format!("{flag} needs a value"));
-                }
-                i += 2;
-                next.clone()
-            }
-        };
-        if flag == "--profile" {
-            profile = Some(value);
-        }
-    }
-    out.extend_from_slice(&argv[i..]);
-    Ok((out, profile))
-}
-
-/// Resolve the effective DB profile for a CLI command, matching TS `resolveCliProfile` + `commandProfile`.
-/// Global `--profile` overrides `PPM_PROFILE` (including `--profile default` -> `None`).
-/// A subcommand `--profile` must agree with any already-chosen profile.
-pub(crate) fn resolve_command_profile(
-    global_flag: Option<&str>,
-    sub_flag: Option<&str>,
-    env_profile: Option<&str>,
-) -> Result<Option<String>, String> {
-    let base_raw = global_flag.or(env_profile);
-    let chosen = crate::storage::resolve_profile_name(base_raw).map_err(|e| e.to_string())?;
-    let Some(own) = sub_flag.filter(|s| !s.is_empty()) else {
-        return Ok(chosen);
-    };
-    let named = crate::storage::resolve_profile_name(Some(own)).map_err(|e| e.to_string())?;
-    if let Some(ref c) = chosen {
-        if named.as_deref() != Some(c.as_str()) {
-            return Err(format!(
-                "Two profiles were given: \"{c}\" (before the command or PPM_PROFILE) and \"{own}\" (--profile). Use one."
-            ));
-        }
-    }
-    Ok(named)
-}
-
 pub(crate) fn parse_cli_profile_and_positionals(
     args: &[String],
 ) -> Result<(Option<String>, Vec<String>), String> {
@@ -1134,16 +1061,6 @@ pub(crate) fn parse_cli_profile_and_positionals(
         }
     }
     Ok((profile, positionals))
-}
-
-pub(crate) fn resolve_cli_db_path(
-    home: &Path,
-    global_profile: Option<&str>,
-    sub_profile: Option<&str>,
-) -> Result<PathBuf, String> {
-    let env_val = crate::storage::env_profile_raw();
-    let effective = resolve_command_profile(global_profile, sub_profile, env_val.as_deref())?;
-    crate::storage::db_path_for(home, effective.as_deref()).map_err(|e| e.to_string())
 }
 
 pub(crate) fn run_backup_cli(args: &[String], db_path: &Path) -> Result<BackupResult, String> {
@@ -1216,7 +1133,7 @@ fn run_restore_cli_with(
                         "name": e.name,
                         "path": e.path.to_string_lossy(),
                         "bytes": e.bytes,
-                        "date": e.date.to_rfc3339(),
+                        "date": e.date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                         "reason": e.reason.as_str(),
                     })
                 })
@@ -1833,24 +1750,26 @@ mod tests {
 
     #[test]
     fn global_cli_profile_dispatch_and_default_profile_semantics() {
+        use crate::cli::profile_argv::{extract_profile_argv, resolve_command_profile};
+
         let argv: Vec<String> = ["ppm-server", "--profile", "dev", "backup", "--json"]
             .into_iter()
             .map(String::from)
             .collect();
-        let (stripped, global) = extract_global_profile_argv(&argv).unwrap();
-        assert_eq!(stripped, vec!["ppm-server", "backup", "--json"]);
-        assert_eq!(global.as_deref(), Some("dev"));
+        let parsed = extract_profile_argv(&argv).unwrap();
+        assert_eq!(parsed.argv, vec!["ppm-server", "backup", "--json"]);
+        assert_eq!(parsed.profile.as_deref(), Some("dev"));
 
         // Global `--profile=default` overrides `PPM_PROFILE=dev` and selects `ppm-rs.db`.
         let argv_def: Vec<String> = ["ppm-server", "--profile=default", "restore", "--list"]
             .into_iter()
             .map(String::from)
             .collect();
-        let (stripped_def, global_def) = extract_global_profile_argv(&argv_def).unwrap();
-        assert_eq!(stripped_def, vec!["ppm-server", "restore", "--list"]);
-        assert_eq!(global_def.as_deref(), Some("default"));
+        let parsed_def = extract_profile_argv(&argv_def).unwrap();
+        assert_eq!(parsed_def.argv, vec!["ppm-server", "restore", "--list"]);
+        assert_eq!(parsed_def.profile.as_deref(), Some("default"));
         assert_eq!(
-            resolve_command_profile(global_def.as_deref(), None, Some("dev")).unwrap(),
+            resolve_command_profile(parsed_def.profile.as_deref(), None, Some("dev")).unwrap(),
             None
         );
 
@@ -1880,6 +1799,6 @@ mod tests {
         assert!(resolve_command_profile(None, None, Some(" dev ")).is_err());
         assert!(crate::storage::resolve_profile_name(Some("   ")).is_err());
         assert!(crate::storage::resolve_profile_name(Some(" dev ")).is_err());
-        assert!(extract_global_profile_argv(&["ppm".into(), "--profile".into(), "--json".into()]).is_err());
+        assert!(extract_profile_argv(&["ppm".into(), "--profile".into(), "--json".into()]).is_err());
     }
 }

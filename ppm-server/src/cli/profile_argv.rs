@@ -89,7 +89,6 @@ pub fn resolve_cli_profile(
 }
 
 /// Checks a command's own `--profile` flag against the pre-subcommand/env profile.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_profile(
     own: Option<&str>,
     chosen: Option<&str>,
@@ -106,6 +105,17 @@ pub fn command_profile(
         }
     }
     Ok(named)
+}
+
+/// Resolves the effective DB profile from a pre-subcommand `--profile`, a subcommand `--profile`,
+/// and `PPM_PROFILE` (`resolveCliProfile` + `commandProfile`).
+pub fn resolve_command_profile(
+    global_flag: Option<&str>,
+    sub_flag: Option<&str>,
+    env_profile: Option<&str>,
+) -> Result<Option<String>, String> {
+    let chosen = resolve_cli_profile(global_flag, env_profile)?;
+    command_profile(sub_flag, chosen.as_deref())
 }
 
 #[cfg(test)]
@@ -153,5 +163,18 @@ mod tests {
 
         assert_eq!(command_profile(Some("dev"), Some("dev")), Ok(Some("dev".into())));
         assert!(command_profile(Some("prod"), Some("dev")).is_err());
+
+        // Explicit global `default` overrides `PPM_PROFILE=dev`; whitespace-padded names are rejected.
+        assert_eq!(
+            resolve_command_profile(Some("default"), None, Some("dev")),
+            Ok(None)
+        );
+        assert!(resolve_command_profile(None, Some("default"), Some("dev")).is_err());
+        assert!(resolve_command_profile(Some("   "), None, None).is_err());
+        assert!(resolve_command_profile(Some(" dev "), None, None).is_err());
+        assert!(resolve_command_profile(None, Some("   "), None).is_err());
+        assert!(resolve_command_profile(None, Some(" dev "), None).is_err());
+        assert!(resolve_command_profile(None, None, Some("   ")).is_err());
+        assert!(resolve_command_profile(None, None, Some(" dev ")).is_err());
     }
 }

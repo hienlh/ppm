@@ -217,8 +217,15 @@ fn main() -> storage::Result<()> {
 #[tokio::main]
 async fn run() -> storage::Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
-    let (args, global_profile) = database::backup::extract_global_profile_argv(&raw_args)
-        .map_err(|e| -> storage::Error { e.into() })?;
+    let parsed_argv = match cli::profile_argv::extract_profile_argv(&raw_args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
+    };
+    let args = parsed_argv.argv.clone();
+    let global_profile = parsed_argv.profile.clone();
     if args.get(1).map(String::as_str) == Some("check-claude") {
         let cli = args.get(2).ok_or("expected Claude CLI path")?;
         claude::check(std::path::Path::new(cli), &std::env::current_dir()?).await?;
@@ -233,37 +240,8 @@ async fn run() -> storage::Result<()> {
         import::run_cli(&args[2..], &home)?;
         return Ok(());
     }
-    if args.get(1).map(String::as_str) == Some("backup") {
-        let home = storage::data_home_path()?;
-        let (sub_profile, _) = database::backup::parse_cli_profile_and_positionals(&args[2..])
-            .map_err(|e| -> storage::Error { e.into() })?;
-        let db_path = database::backup::resolve_cli_db_path(
-            &home,
-            global_profile.as_deref(),
-            sub_profile.as_deref(),
-        )
-        .map_err(|e| -> storage::Error { e.into() })?;
-        database::backup::run_backup_cli(&args[2..], &db_path)
-            .map_err(|e| -> storage::Error { e.into() })?;
-        return Ok(());
-    }
-    if args.get(1).map(String::as_str) == Some("restore") {
-        let home_path = storage::data_home_path()?;
-        let (sub_profile, _) = database::backup::parse_cli_profile_and_positionals(&args[2..])
-            .map_err(|e| -> storage::Error { e.into() })?;
-        let db_path = database::backup::resolve_cli_db_path(
-            &home_path,
-            global_profile.as_deref(),
-            sub_profile.as_deref(),
-        )
-        .map_err(|e| -> storage::Error { e.into() })?;
-        let _ = storage::data_home()?;
-        database::backup::run_restore_cli(&args[2..], &db_path)
-            .map_err(|e| -> storage::Error { e.into() })?;
-        return Ok(());
-    }
-    if cli::is_cli_invocation(&args) {
-        return cli::run(&raw_args).await;
+    if cli::is_cli_subcommand(&parsed_argv.argv) {
+        return cli::run_parsed(parsed_argv).await;
     }
     let home = storage::data_home()?;
     if let Some(sup_opts) = supervisor::parse_supervise_args(&args) {
@@ -279,7 +257,7 @@ async fn run() -> storage::Result<()> {
     let serve_profile = serve_opts.as_ref().and_then(|so| so.profile.as_deref());
     if global_profile.is_some() || serve_profile.is_some() {
         let env_val = storage::env_profile_raw();
-        let effective = database::backup::resolve_command_profile(
+        let effective = cli::profile_argv::resolve_command_profile(
             global_profile.as_deref(),
             serve_profile,
             env_val.as_deref(),
@@ -947,8 +925,10 @@ pub(crate) fn open_offline_server(
     let db_id =
         platform::file_identity_from_path(&home.join(db_file)).map_err(|e| e.to_string())?;
     let user_home = platform::user_home_dir().unwrap_or_else(|| home.to_path_buf());
-    let protected =
-        std::sync::Arc::new(protected::Protected::new(home, &user_home).map_err(|e| e.to_string())?);
+    let protected = std::sync::Arc::new(
+        protected::Protected::new_for_db(home, &user_home, &home.join(db_file))
+            .map_err(|e| e.to_string())?,
+    );
     let mut tok_bytes = [0u8; 16];
     platform::fill_random_bytes(&mut tok_bytes).map_err(|e| e.to_string())?;
     let direct_token: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();

@@ -376,7 +376,10 @@ pub(crate) async fn cmd_start(ctx: &CliContext, args: &[String]) {
         Ok(p) => p,
         Err(e) => fail(&e),
     };
-    let db_file = storage::db_file_name(effective_profile.as_deref());
+    let db_file = match storage::db_file_name(effective_profile.as_deref()) {
+        Ok(f) => f,
+        Err(e) => fail(&e.to_string()),
+    };
     start_daemon(
         &ctx.home,
         &db_file,
@@ -991,7 +994,10 @@ pub(crate) async fn cmd_restart(ctx: &CliContext, args: &[String]) {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let db_file = storage::db_file_name(saved_profile.as_deref());
+        let db_file = match storage::db_file_name(saved_profile.as_deref()) {
+            Ok(f) => f,
+            Err(e) => fail(&e.to_string()),
+        };
         start_daemon(
             &ctx.home,
             &db_file,

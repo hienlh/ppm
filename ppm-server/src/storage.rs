@@ -16,48 +16,13 @@ const SCHEMA_VERSION: i64 = 3;
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
 
-static SERVER_DB_FILE: OnceLock<String> = OnceLock::new();
-
-pub fn set_server_db_file(name: String) {
-    let _ = SERVER_DB_FILE.set(name);
-}
-
-pub fn server_db_file() -> &'static str {
-    SERVER_DB_FILE.get().map(String::as_str).unwrap_or("ppm-rs.db")
-}
-
-pub fn db_file_name(profile: Option<&str>) -> String {
-    match profile {
-        Some(p) if !p.is_empty() => format!("ppm.{p}.db"),
-        _ => "ppm-rs.db".to_owned(),
-    }
-}
-
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Validate and normalize a raw DB profile name matching TS `profile-argv.ts` (never trims):
-/// `None`, `""`, and `"default"` select the default database (`ppm-rs.db`).
-/// Otherwise 1..=32 ASCII `[A-Za-z0-9][A-Za-z0-9._-]*` with no `".."`.
+/// Validate and normalize a raw DB profile name via the single CLI profile parser
+/// (`cli::profile_argv::resolve_cli_profile`, matching TS `profile-argv.ts`).
 pub fn resolve_profile_name(profile: Option<&str>) -> Result<Option<String>> {
-    let raw = profile.unwrap_or("");
-    if raw.is_empty() || raw == "default" {
-        return Ok(None);
-    }
-    let bytes = raw.as_bytes();
-    if bytes.len() > 32
-        || !bytes[0].is_ascii_alphanumeric()
-        || raw.contains("..")
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(format!(
-            "Invalid profile name \"{raw}\": letters, digits, \".\", \"_\" and \"-\", up to 32 characters, starting with a letter or digit"
-        )
-        .into());
-    }
-    Ok(Some(raw.to_owned()))
+    crate::cli::profile_argv::resolve_cli_profile(profile, None).map_err(Into::into)
 }
 
 /// Set the explicit DB profile for this server process (`Some("dev")` -> `ppm.dev.db`,
@@ -160,17 +125,8 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
     let path = db_path(home)?;
     open_at(&path, known)
 }
-fn validate_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<(PathBuf, bool)> {
-    if db_file.is_empty()
-        || db_file == "."
-        || db_file == ".."
-        || db_file.contains(['/', '\\', '\0'])
-    {
-        return Err("unsafe database file".into());
-    }
-    open_at(&home.join(db_file), known)
-}
-pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
+
+fn validate_db_path(path: &Path, known: Option<(u64, u64)>) -> Result<bool> {
     let home = path.parent().ok_or("database path must have a parent directory")?;
     let base = path
         .file_name()
@@ -201,6 +157,19 @@ pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
             _ => (),
         }
     }
+    Ok(known_match)
+}
+
+fn validate_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<(PathBuf, bool)> {
+    if db_file.is_empty()
+        || db_file == "."
+        || db_file == ".."
+        || db_file.contains(['/', '\\', '\0'])
+    {
+        return Err("unsafe database file".into());
+    }
+    let path = home.join(db_file);
+    let known_match = validate_db_path(&path, known)?;
     Ok((path, known_match))
 }
 
@@ -218,7 +187,12 @@ pub fn open_db_file_readonly(home: &Path, db_file: &str) -> Result<Connection> {
 }
 
 pub fn open_db_file(home: &Path, db_file: &str, known: Option<(u64, u64)>) -> Result<Connection> {
-    let (path, known_match) = validate_db_file(home, db_file, known)?;
+    let (path, _) = validate_db_file(home, db_file, known)?;
+    open_at(&path, known)
+}
+
+pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
+    let known_match = validate_db_path(path, known)?;
     let db = Connection::open(path)?;
     // Set busy_timeout before any pragma or statement so concurrent openers never fail in 0 ms.
     db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
