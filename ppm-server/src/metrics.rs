@@ -325,6 +325,8 @@ mod win_host {
             user: *mut FileTime,
         ) -> i32;
         fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+        fn K32GetPerformanceInfo(info: *mut c_void, cb: u32) -> i32;
+        fn GetTickCount64() -> u64;
     }
 
     fn per_core_cpus() -> Option<Vec<(u64, u64)>> {
@@ -410,6 +412,24 @@ mod win_host {
         }
         Ok((status.ull_total_phys / 1024, status.ull_avail_phys / 1024))
     }
+
+    pub(super) fn read_windows_commit() -> Option<super::WindowsCommit> {
+        let mut buf = [0u8; super::PERF_INFO_SIZE];
+        buf[..4].copy_from_slice(&(super::PERF_INFO_SIZE as u32).to_le_bytes());
+        let ok = unsafe {
+            K32GetPerformanceInfo(buf.as_mut_ptr().cast::<c_void>(), super::PERF_INFO_SIZE as u32)
+        };
+        if ok == 0 {
+            return None;
+        }
+        super::parse_performance_information(&buf)
+    }
+
+    pub(super) fn uptime_sec() -> Option<u64> {
+        let ms = unsafe { GetTickCount64() };
+        let secs = (ms.saturating_add(500)) / 1000;
+        (secs > 0).then_some(secs)
+    }
 }
 
 #[cfg(windows)]
@@ -426,7 +446,195 @@ pub(crate) fn cpus() -> io::Result<Vec<(u64, u64)>> {
     Ok(vec![(0, 0); cores + 1])
 }
 
-fn memory_kb() -> io::Result<(u64, u64)> {
+// ---- commit-charge figures (`system-commit.ts`, `assistant-system-windows-memory.ts`)
+
+/// 64-bit Windows `PERFORMANCE_INFORMATION` byte layout (verified against MinGW `<psapi.h>`).
+pub(crate) const PERF_INFO_SIZE: usize = 104;
+const PERF_COMMIT_TOTAL: usize = 8;
+const PERF_COMMIT_LIMIT: usize = 16;
+const PERF_COMMIT_PEAK: usize = 24;
+const PERF_PAGE_SIZE: usize = 80;
+const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+
+/// Free commit at or under this share of the limit is exhausted (`system-commit.ts`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const EXHAUSTED_SHARE: f64 = 0.05;
+/// Free commit at or under this many MB is exhausted (`system-commit.ts`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const EXHAUSTED_MB: i64 = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SystemCommit {
+    pub free_mb: i64,
+    pub limit_mb: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) struct WindowsCommit {
+    pub commit_used_mb: i64,
+    pub commit_limit_mb: i64,
+    pub commit_peak_mb: i64,
+    pub page_size: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct MemoryExtras {
+    committed_mb: Option<f64>,
+    commit_limit_mb: Option<f64>,
+    swap_total_mb: Option<f64>,
+    swap_used_mb: Option<f64>,
+}
+
+fn js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+fn round1(n: f64) -> f64 {
+    js_round(n * 10.0) / 10.0
+}
+
+fn json_num(n: f64) -> Value {
+    if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e15 {
+        json!(n as i64)
+    } else {
+        json!(n)
+    }
+}
+
+fn meminfo_kb(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?;
+        let mut parts = rest.split_whitespace();
+        let val = parts.next()?.parse::<u64>().ok()?;
+        (parts.next() == Some("kB")).then_some(val)
+    })
+}
+
+/// Free commit figures from `/proc/meminfo` (`parseLinuxMeminfo` in `system-commit.ts`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_linux_meminfo_commit(text: &str) -> Option<SystemCommit> {
+    let total = meminfo_kb(text, "MemTotal:")?;
+    let available = meminfo_kb(text, "MemAvailable:")?;
+    let swap_total = meminfo_kb(text, "SwapTotal:").unwrap_or(0);
+    let swap_free = meminfo_kb(text, "SwapFree:").unwrap_or(0);
+    Some(SystemCommit {
+        free_mb: js_round((available.saturating_add(swap_free)) as f64 / 1024.0) as i64,
+        limit_mb: js_round((total.saturating_add(swap_total)) as f64 / 1024.0) as i64,
+    })
+}
+
+/// Commit and swap fields from `/proc/meminfo` (`memory-linux.ts:enrichMemory`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_linux_meminfo_extras(text: &str) -> MemoryExtras {
+    let committed_mb = meminfo_kb(text, "Committed_AS:").map(|kb| round1(kb as f64 / 1024.0));
+    let commit_limit_mb = meminfo_kb(text, "CommitLimit:").map(|kb| round1(kb as f64 / 1024.0));
+    let swap_total_kb = meminfo_kb(text, "SwapTotal:");
+    let swap_free_kb = meminfo_kb(text, "SwapFree:").unwrap_or(0);
+    let swap_total_mb = swap_total_kb.map(|kb| round1(kb as f64 / 1024.0));
+    let swap_used_mb =
+        swap_total_kb.map(|total| round1(total.saturating_sub(swap_free_kb) as f64 / 1024.0));
+    MemoryExtras {
+        committed_mb,
+        commit_limit_mb,
+        swap_total_mb,
+        swap_used_mb,
+    }
+}
+
+/// Commit figures from a filled 64-bit `PERFORMANCE_INFORMATION` buffer
+/// (`parsePerformanceInformation` in `assistant-system-windows-memory.ts`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn parse_performance_information(buf: &[u8]) -> Option<WindowsCommit> {
+    if buf.len() < PERF_INFO_SIZE {
+        return None;
+    }
+    let read_u64 = |off: usize| -> Option<u64> {
+        let bytes: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    };
+    let page_size = read_u64(PERF_PAGE_SIZE)?;
+    if page_size == 0 {
+        return None;
+    }
+    let mb = |off: usize| -> Option<i64> {
+        let pages = read_u64(off)?;
+        Some(js_round((pages as f64 * page_size as f64) / BYTES_PER_MIB) as i64)
+    };
+    Some(WindowsCommit {
+        commit_used_mb: mb(PERF_COMMIT_TOTAL)?,
+        commit_limit_mb: mb(PERF_COMMIT_LIMIT)?,
+        commit_peak_mb: mb(PERF_COMMIT_PEAK)?,
+        page_size,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn windows_commit_to_system_commit(c: &WindowsCommit) -> Option<SystemCommit> {
+    if c.commit_limit_mb <= 0 {
+        return None;
+    }
+    Some(SystemCommit {
+        free_mb: (c.commit_limit_mb - c.commit_used_mb).max(0),
+        limit_mb: c.commit_limit_mb,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn commit_exhausted(c: Option<&SystemCommit>) -> bool {
+    c.is_some_and(|c| {
+        c.free_mb <= EXHAUSTED_MB || (c.free_mb as f64) <= (c.limit_mb as f64) * EXHAUSTED_SHARE
+    })
+}
+
+/// `"4.4 of 51.9 GB free"`, matching `describeCommit` in `system-commit.ts`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn describe_commit(c: &SystemCommit) -> String {
+    format!(
+        "{:.1} of {:.1} GB free",
+        c.free_mb as f64 / 1024.0,
+        c.limit_mb as f64 / 1024.0
+    )
+}
+
+/// Free system commit right now (`readSystemCommit` in `system-commit.ts`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn read_system_commit() -> Option<SystemCommit> {
+    #[cfg(windows)]
+    {
+        win_host::read_windows_commit().and_then(|c| windows_commit_to_system_commit(&c))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|raw| parse_linux_meminfo_commit(&raw))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn host_uptime_sec() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/uptime").ok()?;
+        let secs = raw.split_whitespace().next()?.parse::<f64>().ok()?;
+        (secs.is_finite() && secs > 0.0).then(|| js_round(secs) as u64)
+    }
+    #[cfg(windows)]
+    {
+        win_host::uptime_sec()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+fn memory_snapshot() -> io::Result<(u64, u64, MemoryExtras)> {
     #[cfg(target_os = "linux")]
     {
         let raw = std::fs::read_to_string("/proc/meminfo")?;
@@ -437,19 +645,34 @@ fn memory_kb() -> io::Result<(u64, u64)> {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0)
         };
-        Ok((kb("MemTotal:"), kb("MemAvailable:")))
+        Ok((
+            kb("MemTotal:"),
+            kb("MemAvailable:"),
+            parse_linux_meminfo_extras(&raw),
+        ))
     }
     #[cfg(target_os = "macos")]
     {
-        darwin_host::memory_kb()
+        let (t, a) = darwin_host::memory_kb()?;
+        Ok((t, a, MemoryExtras::default()))
     }
     #[cfg(windows)]
     {
-        win_host::memory_kb()
+        let (t, a) = win_host::memory_kb()?;
+        let extras = match win_host::read_windows_commit() {
+            Some(c) if c.commit_limit_mb > 0 => MemoryExtras {
+                committed_mb: Some(c.commit_used_mb as f64),
+                commit_limit_mb: Some(c.commit_limit_mb as f64),
+                swap_total_mb: None,
+                swap_used_mb: None,
+            },
+            _ => MemoryExtras::default(),
+        };
+        Ok((t, a, extras))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        Ok((0, 0))
+        Ok((0, 0, MemoryExtras::default()))
     }
 }
 
@@ -494,16 +717,40 @@ pub(crate) fn sample(previous: &[(u64, u64)], model: &str) -> io::Result<(Value,
             }
         })
         .collect();
-    let (total, available) = memory_kb()?;
+    let (total, available, extras) = memory_snapshot()?;
     let used = total.saturating_sub(available);
     let mb = |v: u64| (v as f64 / 1024.0).round();
     let cpu = busy.first().copied().unwrap_or_default();
     let rate = json!({"inBps":0,"outBps":0,"available":false});
+    let mut cpu_obj = serde_json::Map::new();
+    cpu_obj.insert("total".into(), json!(cpu));
+    cpu_obj.insert("cores".into(), json!(busy.get(1..).unwrap_or_default()));
+    cpu_obj.insert("model".into(), json!(model));
+    if let Some(up) = host_uptime_sec() {
+        cpu_obj.insert("uptimeSec".into(), json!(up));
+    }
+    let mut mem_obj = serde_json::Map::new();
+    mem_obj.insert("totalMB".into(), json!(mb(total)));
+    mem_obj.insert("usedMB".into(), json!(mb(used)));
+    mem_obj.insert("availableMB".into(), json!(mb(available)));
+    mem_obj.insert("percent".into(), json!(100.0 * used as f64 / total.max(1) as f64));
+    if let Some(v) = extras.committed_mb {
+        mem_obj.insert("committedMB".into(), json_num(v));
+    }
+    if let Some(v) = extras.commit_limit_mb {
+        mem_obj.insert("commitLimitMB".into(), json_num(v));
+    }
+    if let Some(v) = extras.swap_total_mb {
+        mem_obj.insert("swapTotalMB".into(), json_num(v));
+    }
+    if let Some(v) = extras.swap_used_mb {
+        mem_obj.insert("swapUsedMB".into(), json_num(v));
+    }
     Ok((
         json!({"ts":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "platform":PLATFORM,"tier":"light","intervalMs":5000,
-        "system":{"cpu":{"total":cpu,"cores":busy.get(1..).unwrap_or_default(),"model":model},
-          "mem":{"totalMB":mb(total),"usedMB":mb(used),"availableMB":mb(available),"percent":100.0*used as f64/total.max(1) as f64},
+        "system":{"cpu":Value::Object(cpu_obj),
+          "mem":Value::Object(mem_obj),
           "disk":rate,"net":rate,"gpus":[],"processCount":0},"groups":[],"processes":[],
         "processColumns":{"disk":false,"gpu":false,"net":false,"swap":false},
         "total":{"cpu":cpu,"ramMB":mb(used),"processCount":0},"warnings":[]}),
@@ -628,5 +875,91 @@ mod tests {
             !snap["system"]["cpu"]["cores"].as_array().unwrap().is_empty(),
             "snap={snap}"
         );
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            assert!(snap["system"]["mem"]["committedMB"].as_f64().unwrap_or(0.0) > 0.0, "snap={snap}");
+            assert!(snap["system"]["mem"]["commitLimitMB"].as_f64().unwrap_or(0.0) > 0.0, "snap={snap}");
+            assert!(snap["system"]["cpu"]["uptimeSec"].as_u64().unwrap_or(0) > 0, "snap={snap}");
+            let commit = read_system_commit().expect("read_system_commit on linux/windows");
+            assert!(commit.limit_mb > 0);
+        }
+    }
+
+    #[test]
+    fn parse_linux_meminfo_commit_and_extras_match_ts_oracle() {
+        let meminfo = "\
+MemTotal:       16777216 kB
+MemFree:         2097152 kB
+MemAvailable:    8388608 kB
+SwapTotal:       4194304 kB
+SwapFree:        3145728 kB
+CommitLimit:    12582912 kB
+Committed_AS:    6291456 kB
+";
+        let commit = parse_linux_meminfo_commit(meminfo).expect("linux commit");
+        assert_eq!(commit, SystemCommit { free_mb: 11264, limit_mb: 20480 });
+        let extras = parse_linux_meminfo_extras(meminfo);
+        assert_eq!(extras.committed_mb, Some(6144.0));
+        assert_eq!(extras.commit_limit_mb, Some(12288.0));
+        assert_eq!(extras.swap_total_mb, Some(4096.0));
+        assert_eq!(extras.swap_used_mb, Some(1024.0));
+
+        assert_eq!(parse_linux_meminfo_commit("MemTotal: 1024 kB\n"), None);
+    }
+
+    #[test]
+    fn parse_performance_information_and_commit_exhaustion_match_ts_oracle() {
+        let mut buf = [0u8; PERF_INFO_SIZE];
+        buf[..4].copy_from_slice(&(PERF_INFO_SIZE as u32).to_le_bytes());
+        // 4 KiB pages: 1_048_576 pages = 4096 MiB.
+        let page_size: u64 = 4096;
+        let pages_for_mb = |mb: u64| mb * 256;
+        buf[PERF_COMMIT_TOTAL..PERF_COMMIT_TOTAL + 8]
+            .copy_from_slice(&pages_for_mb(48_640).to_le_bytes());
+        buf[PERF_COMMIT_LIMIT..PERF_COMMIT_LIMIT + 8]
+            .copy_from_slice(&pages_for_mb(53_146).to_le_bytes());
+        buf[PERF_COMMIT_PEAK..PERF_COMMIT_PEAK + 8]
+            .copy_from_slice(&pages_for_mb(50_000).to_le_bytes());
+        buf[PERF_PAGE_SIZE..PERF_PAGE_SIZE + 8].copy_from_slice(&page_size.to_le_bytes());
+
+        let parsed = parse_performance_information(&buf).expect("valid perf info");
+        assert_eq!(
+            parsed,
+            WindowsCommit {
+                commit_used_mb: 48_640,
+                commit_limit_mb: 53_146,
+                commit_peak_mb: 50_000,
+                page_size: 4096,
+            }
+        );
+        let sc = windows_commit_to_system_commit(&parsed).expect("system commit");
+        assert_eq!(sc, SystemCommit { free_mb: 4_506, limit_mb: 53_146 });
+        assert!(!commit_exhausted(Some(&sc)));
+        assert_eq!(describe_commit(&sc), "4.4 of 51.9 GB free");
+
+        // Exhaustion thresholds: <= 2048 MB or <= 5% of limit.
+        assert!(!commit_exhausted(None));
+        assert!(commit_exhausted(Some(&SystemCommit { free_mb: 2048, limit_mb: 65_536 })));
+        assert!(commit_exhausted(Some(&SystemCommit { free_mb: 3000, limit_mb: 60_000 })));
+        assert!(!commit_exhausted(Some(&SystemCommit { free_mb: 3001, limit_mb: 60_000 })));
+
+        // Truncated or zero-page-size buffers return None.
+        assert_eq!(parse_performance_information(&buf[..PERF_INFO_SIZE - 1]), None);
+        let mut zero_ps = buf;
+        zero_ps[PERF_PAGE_SIZE..PERF_PAGE_SIZE + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(parse_performance_information(&zero_ps), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_commit_and_uptime_succeed() {
+        let win_commit = win_host::read_windows_commit().expect("K32GetPerformanceInfo");
+        assert!(win_commit.page_size >= 4096);
+        assert!(win_commit.commit_limit_mb > 0);
+        assert!(win_commit.commit_used_mb > 0);
+        assert!(win_commit.commit_peak_mb >= win_commit.commit_used_mb);
+        let sys_commit = read_system_commit().expect("read_system_commit");
+        assert_eq!(sys_commit.limit_mb, win_commit.commit_limit_mb);
+        assert!(host_uptime_sec().unwrap_or(0) > 0);
     }
 }

@@ -1779,6 +1779,7 @@ pub(crate) fn check_file_privacy(file: &File) -> io::Result<WindowsPrivacyCheck>
 
 /// Sends a named POSIX signal (`TERM`, `KILL`, `STOP`, `CONT`, `HUP`, `INT`, `USR1`, `USR2`).
 /// On Windows, `TERM` and `KILL` terminate the target process and POSIX-only signals return `Unsupported`.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn send_named_signal(pid: ProcessId, sig_name: &str) -> io::Result<()> {
     #[cfg(unix)]
     {
