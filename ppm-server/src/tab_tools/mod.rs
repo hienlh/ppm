@@ -13,7 +13,7 @@ mod open;
 mod open_branch_review;
 mod open_url;
 mod session_history;
-mod terminal;
+pub(crate) mod terminal;
 mod terminal_text;
 mod turn_admission;
 mod turn_grants;

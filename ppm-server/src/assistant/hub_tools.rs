@@ -706,6 +706,8 @@ pub(crate) async fn call_answer_approval(s: &Server, caller: &str, args: Value) 
             tool: ANSWER_APPROVAL,
             input,
             summary,
+            connection_id: None,
+            touches_private: false,
             always_ask: Some("it answers another chat's card, whose action the user has not seen".into()),
         },
     )

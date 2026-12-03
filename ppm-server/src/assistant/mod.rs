@@ -8,6 +8,7 @@ pub(crate) mod cli_reference;
 pub(crate) mod hub_tools;
 pub(crate) mod org_tools;
 pub(crate) mod manager_tools;
+pub(crate) mod terminal_type_tool;
 pub(crate) mod system_tools;
 pub(crate) mod tunnel_tools;
 pub(crate) mod chat_read_tools;

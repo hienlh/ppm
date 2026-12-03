@@ -125,6 +125,17 @@ pub(crate) enum Outcome {
     Refused { reason: &'static str, message: String },
 }
 
+/// Maps an Assistant `ppm:session_collab` approval payload to the Full-mode session tool name
+/// (`FULL_MODE_SESSION_TOOLS` in `assistant-full-mode.ts`, `assistantFullModeAllows` in `collab-env.ts`).
+/// Only `create` and `message` cards are answered by Full mode; pair-limit, escalation, and schedule cards keep asking.
+fn full_mode_session_tool(input: &Value) -> Option<&'static str> {
+    match input["kind"].as_str() {
+        Some("create") => Some("create_session"),
+        Some("message") => Some("send_to_session"),
+        _ => None,
+    }
+}
+
 pub(crate) async fn request(
     s: &Server,
     project: &str,
@@ -137,6 +148,25 @@ pub(crate) async fn request(
             reason: "unattended",
             message: crate::assistant::full_mode::UNATTENDED_REFUSAL.into(),
         };
+    }
+    if project == crate::assistant::sessions::PROJECT {
+        if let Some(tool) = full_mode_session_tool(&input) {
+            let mut rest = input.clone();
+            if let Some(map) = rest.as_object_mut() {
+                map.remove("kind");
+            }
+            let origin = s.chats.turn_origin(project, session);
+            let action = crate::assistant::full_mode::FullModeAction {
+                tool,
+                input: &rest,
+                connection_id: None,
+                touches_private: false,
+                always_ask: None,
+            };
+            if crate::assistant::approval_broker::try_full_mode(s, session, origin, &action).await {
+                return Outcome::Allowed("allow_once".into());
+            }
+        }
     }
     if s.collab_approvals
         .0
@@ -302,4 +332,19 @@ pub(super) async fn answer(State(s): State<Server>, Path(id): Path<String>, body
     })
     .await;
     Ok(api::ok(json!({"answer":answer})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_mode_session_tool_matches_only_create_and_message() {
+        assert_eq!(full_mode_session_tool(&json!({"kind": "create"})), Some("create_session"));
+        assert_eq!(full_mode_session_tool(&json!({"kind": "message"})), Some("send_to_session"));
+        for kind in ["escalation", "pair_limit", "schedule", "other"] {
+            assert_eq!(full_mode_session_tool(&json!({"kind": kind})), None, "{kind}");
+        }
+        assert_eq!(full_mode_session_tool(&json!({})), None);
+    }
 }

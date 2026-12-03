@@ -181,14 +181,75 @@ fn below(child: &Path, parent: &Path, separator: &str) -> String {
         .join(separator)
 }
 
-/// Where a terminal started, as the chat sees it.
-fn place(dir: &Path, project: Option<&Path>) -> String {
+/// A project name as a device reported it: one line, quoted, short (`deviceProject` in `terminal-tools.ts`).
+fn device_project(name: &str) -> String {
+    serde_json::to_string(&cut_units(&device_error(Some(name)), 100)).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// How one `run_with_options` call differs from `run_in_terminal`'s own (`TerminalRunOptions`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReadHint {
+    Default,
+    AssistantUi,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RunOptions {
+    pub max_chars: usize,
+    pub dock_current: bool,
+    pub read_hint: ReadHint,
+    /// Pre-validated canonical working directory, passed directly to `create_marked` without JSON round-tripping.
+    pub cwd_override: Option<PathBuf>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            max_chars: RUN_IN_TERMINAL_MAX_CHARS,
+            dock_current: false,
+            read_hint: ReadHint::Default,
+            cwd_override: None,
+        }
+    }
+}
+
+pub(crate) fn resolve_path(base: &Path, input: &Path) -> PathBuf {
+    resolve(base, input)
+}
+
+pub(crate) fn inside_dir(child: &Path, parent: &Path) -> bool {
+    inside(child, parent)
+}
+
+pub(crate) fn expand_user_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        home()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        resolve(&home(), Path::new(rest))
+    } else {
+        resolve(&std::env::current_dir().unwrap_or_else(|_| "/".into()), Path::new(raw))
+    }
+}
+
+/// Where a terminal started, as the chat sees it; `name` names the project when the chat has none of its own.
+fn place_named(dir: &Path, project: Option<&Path>, name: Option<&str>) -> String {
     let dir = resolve(dir, Path::new(""));
     if let Some(root) = project.map(|p| resolve(p, Path::new(""))) {
         if inside(&dir, &root) {
             // One spelling on every OS, as the reference writes it; `cwd` takes it back as written.
             let rel = below(&dir, &root, "/");
-            return if rel.is_empty() { "started in the project folder".into() } else { format!("started in {rel} (inside the project)") };
+            let project_label = match name {
+                Some(n) => format!("project {}", serde_json::to_string(n).unwrap_or_else(|_| format!("\"{n}\""))),
+                None => "the project".into(),
+            };
+            if !rel.is_empty() {
+                return format!("started in {rel} (inside {project_label})");
+            }
+            return if name.is_some() {
+                format!("started in the folder of {project_label}")
+            } else {
+                "started in the project folder".into()
+            };
         }
     }
     let home = home();
@@ -198,6 +259,11 @@ fn place(dir: &Path, project: Option<&Path>) -> String {
         return if rel.is_empty() { "started in ~".into() } else { format!("started in ~{}{rel}", std::path::MAIN_SEPARATOR) };
     }
     format!("started in {}", dir.to_string_lossy())
+}
+
+/// Where a terminal started, as the chat sees it.
+fn place(dir: &Path, project: Option<&Path>) -> String {
+    place_named(dir, project, None)
 }
 
 fn cut_line(line: &str) -> String {
@@ -363,15 +429,15 @@ fn control(c: char) -> bool {
     (c as u32) <= 0x1f || (0x7f..=0x9f).contains(&(c as u32))
 }
 
-fn command_error(command: &Value) -> Option<String> {
+pub(crate) fn command_error_max(command: &Value, max_chars: usize) -> Option<String> {
     let Some(command) = command.as_str().filter(|c| !c.trim().is_empty()) else {
         return Some("`command` is required: the shell command to type.".into());
     };
     let trimmed = command.trim();
-    if units(trimmed) > RUN_IN_TERMINAL_MAX_CHARS {
+    if units(trimmed) > max_chars {
         return Some(format!(
             "`command` is longer than {} characters; write it to a script file and type the command that runs it.",
-            number(RUN_IN_TERMINAL_MAX_CHARS)
+            number(max_chars)
         ));
     }
     if trimmed.chars().any(control) {
@@ -385,6 +451,11 @@ fn command_error(command: &Value) -> Option<String> {
         );
     }
     None
+}
+
+#[cfg(test)]
+fn command_error(command: &Value) -> Option<String> {
+    command_error_max(command, RUN_IN_TERMINAL_MAX_CHARS)
 }
 
 fn start_dir(cwd: &Value, project: Option<&Listed>) -> Result<PathBuf, String> {
@@ -445,14 +516,29 @@ fn startup_question(line: &str) -> bool {
     enclosed('[', ']', &["y", "n"]) || enclosed('(', ')', &["y", "n", "yes", "no"])
 }
 
-async fn run(s: &Server, session: &str, ai: &Value, project: Option<&Listed>, args: &Value) -> Value {
-    if let Some(invalid) = command_error(&args["command"]) {
+pub(crate) async fn run_with_options(
+    s: &Server,
+    session: &str,
+    ai: &Value,
+    project: Option<&Listed>,
+    args: &Value,
+    opts: RunOptions,
+) -> Value {
+    if let Some(invalid) = command_error_max(&args["command"], opts.max_chars) {
         return text_result(&invalid, true);
     }
     let command = args["command"].as_str().unwrap_or_default().trim().to_owned();
-    let dir = match start_dir(&args["cwd"], project) {
-        Ok(d) => d,
-        Err(e) => return text_result(&e, true),
+    let dir = if let Some(validated) = opts.cwd_override {
+        match std::fs::metadata(&validated) {
+            Ok(m) if m.is_dir() => validated,
+            Ok(_) => return text_result(&format!("{} is a file, not a folder.", validated.display()), true),
+            Err(_) => return text_result(&format!("There is no folder at {}.", validated.display()), true),
+        }
+    } else {
+        match start_dir(&args["cwd"], project) {
+            Ok(d) => d,
+            Err(e) => return text_result(&e, true),
+        }
     };
     let created = {
         let (terminals, home, dir) = (s.terminals.clone(), s.home.clone(), dir.clone());
@@ -463,11 +549,14 @@ async fn run(s: &Server, session: &str, ai: &Value, project: Option<&Listed>, ar
         Err(e) => return text_result(&format!("PPM could not start a shell in {}: {e}", dir.display()), true),
     };
     let started = Instant::now();
-    let request = json!({"tool": "run_in_terminal", "terminalId": id, "projectName": project.map(|p| p.name.clone()), "cwd": dir.to_string_lossy()});
+    let mut request = json!({"tool": "run_in_terminal", "terminalId": id, "projectName": project.map(|p| p.name.clone()), "cwd": dir.to_string_lossy()});
+    if opts.dock_current {
+        request["dock"] = json!("current");
+    }
     let outcome = tab_open_broker().request(session, &request, Some(RUN_IN_TERMINAL_WAIT), None).await;
     // A device that did not answer in time may still show it; any other failure shows nothing.
-    let confirmed = match &outcome {
-        Outcome::Failed { reason, .. } if reason.as_str() == "timeout" => false,
+    let (confirmed, shown_project) = match &outcome {
+        Outcome::Failed { reason, .. } if reason.as_str() == "timeout" => (false, None),
         Outcome::Failed { message, .. } => {
             s.terminals.kill(&id);
             return text_result(&format!("{message} Nothing was typed; give the user the command to run instead."), true);
@@ -482,7 +571,7 @@ async fn run(s: &Server, session: &str, ai: &Value, project: Option<&Listed>, ar
                 true,
             );
         }
-        Outcome::Answered(_) => true,
+        Outcome::Answered(result) => (true, result["shownProject"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)),
     };
     if !shell_settled(s, &id, started).await {
         s.terminals.kill(&id);
@@ -495,7 +584,10 @@ async fn run(s: &Server, session: &str, ai: &Value, project: Option<&Listed>, ar
         // Replaying a terminal's output is CPU work, bounded but not short: off the async threads.
         tokio::task::spawn_blocking(move || screen(&server, &id).lines).await.unwrap_or_default()
     };
-    let hint = super::tool_on(ai, "read_terminal").then(|| format!("read_terminal (`terminal` \"{terminal}\")"));
+    let hint = match opts.read_hint {
+        ReadHint::Default => super::tool_on(ai, "read_terminal").then(|| format!("read_terminal (`terminal` \"{terminal}\")")),
+        ReadHint::AssistantUi => Some(format!("ui_get_state, then ui_read_tab on that terminal's tab (terminal {terminal})")),
+    };
     if startup_question(lines.last().map_or("", String::as_str)) {
         return text_result(
             &format!(
@@ -508,19 +600,29 @@ async fn run(s: &Server, session: &str, ai: &Value, project: Option<&Listed>, ar
     if let Err(refused) = type_command(&s.terminals, &id, &command).await {
         return refused;
     }
-    let where_ = if confirmed {
-        "in the dock of the user's device".to_owned()
-    } else {
+    let where_ = if !confirmed {
         format!("for the user's device, which did not confirm within {} s that it shows it", RUN_IN_TERMINAL_WAIT.as_secs())
+    } else if opts.dock_current {
+        match shown_project.as_deref() {
+            Some(shown) => format!("in the dock of the user's device, under the project it shows ({})", device_project(shown)),
+            None => "in the dock of the user's device, which shows no project".into(),
+        }
+    } else {
+        "in the dock of the user's device".into()
     };
+    let named = opts.dock_current.then(|| project.map(|p| p.name.as_str())).flatten();
     text_result(
         &format!(
             "Typed the command into a new terminal ({terminal}, {}) {where_}. Nothing runs until the user presses Enter there, so tell them it is waiting for them.{}",
-            place(&dir, project.map(|p| Path::new(&p.path))),
+            place_named(&dir, project.map(|p| Path::new(&p.path)), named),
             hint.map(|h| format!(" Once they have run it, read what it printed with {h}.")).unwrap_or_default()
         ),
         false,
     )
+}
+
+async fn run(s: &Server, session: &str, ai: &Value, project: Option<&Listed>, args: &Value) -> Value {
+    run_with_options(s, session, ai, project, args, RunOptions::default()).await
 }
 
 /// Types `command` into the terminal, with no Enter. When it cannot be (the terminal closed or its shell exited after it
@@ -606,6 +708,9 @@ mod tests {
         assert_eq!(place(Path::new("/p/app"), Some(Path::new("/p/app"))), "started in the project folder");
         assert_eq!(place(Path::new("/p/app/src/x"), Some(Path::new("/p/app/"))), "started in src/x (inside the project)");
         assert_eq!(place(Path::new("/p/appx"), Some(Path::new("/p/app"))), "started in /p/appx");
+        assert_eq!(place_named(Path::new("/p/app"), Some(Path::new("/p/app")), Some("api")), "started in the folder of project \"api\"");
+        assert_eq!(place_named(Path::new("/p/app/src/x"), Some(Path::new("/p/app")), Some("api")), "started in src/x (inside project \"api\")");
+        assert_eq!(device_project("web\nui"), "\"web ui\"");
     }
 
     #[test]

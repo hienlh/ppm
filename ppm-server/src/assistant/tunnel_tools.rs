@@ -607,6 +607,8 @@ async fn port_forward_start(
         tool: "port_forward_start",
         input: json!({ "port": port, "via": via }),
         summary: forward_start_summary(port, via, tailnet.as_deref(), dns_name.as_deref()),
+        connection_id: None,
+        touches_private: false,
         always_ask: forward_start_always_ask(via),
     };
     let verdict = broker::request(s, super::ASSISTANT_PROJECT, session, ask).await;
@@ -649,6 +651,8 @@ async fn port_forward_stop(
         tool: "port_forward_stop",
         input: json!({ "port": target.port, "pid": target.pid }),
         summary: forward_stop_summary(&target),
+        connection_id: None,
+        touches_private: false,
         always_ask: None,
     };
     let verdict = broker::request(s, super::ASSISTANT_PROJECT, session, ask).await;
@@ -736,6 +740,8 @@ async fn public_link_set(
             link.hostname.as_deref(),
             link.url.as_deref(),
         ),
+        connection_id: None,
+        touches_private: false,
         always_ask: public_link_always_ask(enabled),
     };
     let verdict = broker::request(s, super::ASSISTANT_PROJECT, session, ask).await;

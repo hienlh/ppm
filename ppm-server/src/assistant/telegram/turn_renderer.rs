@@ -36,6 +36,8 @@ pub struct Deps {
     pub show_tool_calls: Arc<dyn Fn() -> bool + Send + Sync>,
     /// The final answer reached the chat.
     pub on_delivered: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Every message this renderer sends (drafts and final pages), so `own_answers` records them.
+    pub on_message: Option<Arc<dyn Fn(i64) + Send + Sync>>,
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Checks absolute paths in the final answer before formatting so they become `/files?path=` links.
     pub prime_paths: Option<Arc<dyn Fn(String) -> super::ports::BoxFut<()> + Send + Sync>>,
@@ -62,6 +64,8 @@ pub fn short_tool_name(tool: &str) -> String {
 struct St {
     md: String,
     footer: String,
+    /// Draft-only line saying whom a waiting session tool waits on; never part of the final answer.
+    status: Option<String>,
     ids: Vec<i64>,
     shown: Vec<Option<String>>,
     final_sent: usize,
@@ -124,6 +128,18 @@ impl Renderer {
         }
         self.draft();
     }
+    /// A line under the draft saying what the turn waits on (plain text), or `None` to remove it.
+    /// Never part of the final answer.
+    pub fn waiting(&self, note: Option<String>) {
+        {
+            let mut st = self.0.st.lock().unwrap();
+            if st.finished || st.status == note {
+                return;
+            }
+            st.status = note;
+        }
+        self.draft();
+    }
     /// Ends the turn; `footer_html` is already escaped (and redacted).
     pub fn finish(&self, footer_html: &str) {
         {
@@ -182,6 +198,22 @@ impl Inner {
             html.push_str(&format!("{}{}", if html.is_empty() { "" } else { "\n\n" }, st.footer));
         }
         let mut pages = if html.is_empty() { vec![] } else { split_telegram_html(&html, PAGE_MAX) };
+        // The waiting line only ever edits the last page: one that would not fit is left out rather
+        // than opening a page (a new message) of its own.
+        if !final_ {
+            if let Some(ref status) = st.status {
+                let line = format!("⏳ <i>{}</i>", escape_html(status));
+                let last = pages.last().map(String::as_str).unwrap_or("");
+                let with_line = if last.is_empty() { line } else { format!("{last}\n\n{line}") };
+                if with_line.encode_utf16().count() + PLACEHOLDER.encode_utf16().count() + 1 <= PAGE_MAX {
+                    if let Some(tail) = pages.last_mut() {
+                        *tail = with_line;
+                    } else {
+                        pages.push(with_line);
+                    }
+                }
+            }
+        }
         if final_ {
             return if pages.is_empty() { vec![EMPTY_ANSWER.into()] } else { pages };
         }
@@ -315,12 +347,17 @@ impl Inner {
             Err(f) => Err(outcome_of(&Err(f), attempts)),
             Ok(sent) => {
                 self.deps.queue.note_sent(&self.deps.chat_id);
-                if let (true, Some(id)) = (remember, sent["message_id"].as_i64()) {
-                    let mut st = self.st.lock().unwrap();
-                    st.ids.push(id);
-                    st.shown.push(Some(html.to_owned()));
-                    drop(st);
-                    self.deps.state.add(&self.deps.chat_id, Kind::Render, id);
+                if let Some(id) = sent["message_id"].as_i64() {
+                    if let Some(cb) = &self.deps.on_message {
+                        cb(id);
+                    }
+                    if remember {
+                        let mut st = self.st.lock().unwrap();
+                        st.ids.push(id);
+                        st.shown.push(Some(html.to_owned()));
+                        drop(st);
+                        self.deps.state.add(&self.deps.chat_id, Kind::Render, id);
+                    }
                 }
                 Ok(())
             }
@@ -374,6 +411,7 @@ mod tests {
                 origin: origin.into(),
                 show_tool_calls: Arc::new(|| true),
                 on_delivered: Some(Arc::new(move || *delivered.lock().unwrap() += 1)),
+                on_message: None,
                 now_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
                 prime_paths: None,
                 silent,
@@ -476,6 +514,7 @@ mod tests {
             origin: "telegram".into(),
             show_tool_calls: Arc::new(|| true),
             on_delivered: None,
+            on_message: None,
             now_ms: Arc::new(|| 0),
             prime_paths: Some(Arc::new(move |_md| {
                 let p = path_for_prime.clone();
