@@ -58,6 +58,8 @@ impl ResolvedCard {
 pub(super) struct Cards {
     provider: VecDeque<Value>,
     ppm: VecDeque<Value>,
+    /// Epoch ms when the currently visible `state["pendingApproval"]` card took the slot (`approvalHeldAt`).
+    shown_since: Option<i64>,
     /// Exclusive claim state for each in-flight provider approval request.
     claims: HashMap<String, ClaimPhase>,
     /// Decisions the provider took whose durable card write is not stored yet. Each has one writer, the task
@@ -191,6 +193,13 @@ fn password_kind(card: &Value) -> Option<&'static str> {
     }
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn is_ppm(card: &Value) -> bool {
     matches!(
         card["tool"].as_str(),
@@ -258,6 +267,10 @@ impl Cards {
 
     pub(super) fn queued_count(&self) -> usize {
         self.provider.len() + self.ppm.len()
+    }
+
+    pub(super) fn shown_since(&self) -> Option<i64> {
+        self.shown_since
     }
 
     pub(super) fn find(&self, state: &Value, id: &str) -> Option<Value> {
@@ -380,6 +393,7 @@ impl Cards {
         let current = &mut state["pendingApproval"];
         if current.is_null() {
             *current = card.clone();
+            self.shown_since = Some(now_ms());
         } else if is_ppm(&card) {
             Self::publish_queued(state, &card);
             self.ppm.push_back(card);
@@ -387,6 +401,7 @@ impl Cards {
         } else if is_ppm(current) {
             self.ppm
                 .push_front(std::mem::replace(current, card.clone()));
+            self.shown_since = Some(now_ms());
         } else {
             Self::publish_queued(state, &card);
             self.provider.push_back(card);
@@ -424,6 +439,7 @@ impl Cards {
         // A closed chat shows nothing more: what is left queued is in flight and ends on its own.
         let next = if self.closing.is_some() { None } else { self.provider.pop_front().or_else(|| self.ppm.pop_front()) };
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
+        self.shown_since = next.as_ref().map(|_| now_ms());
         if let Some(card) = &next {
             Self::publish_shown(state, events, card.clone());
         }
@@ -474,6 +490,7 @@ impl Cards {
         if !state["pendingApproval"].is_null() && !kept(&state["pendingApproval"]) {
             let id = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
             state["pendingApproval"] = Value::Null;
+            self.shown_since = None;
             if let Some(id) = id {
                 Self::publish_resolved(state, events, &id, ResolvedCard::ended(false, reason, announce_ws));
             }
@@ -618,5 +635,26 @@ mod tests {
         let resolved = received.try_recv().unwrap();
         assert_eq!(resolved, json!({"type":"approval_resolved","requestId":"a","approved":false,"answers":null}));
         assert!(received.try_recv().is_err());
+        assert_eq!(cards.shown_since(), None);
+    }
+
+    #[test]
+    fn shown_since_stays_stable_while_card_is_held_and_updates_on_promotion() {
+        let (events, _rx) = broadcast::channel(8);
+        let mut cards = Cards::default();
+        let mut state = json!({"sessionId": "s1", "pendingApproval": null});
+        assert_eq!(cards.shown_since(), None);
+        cards.offer(&mut state, &events, json!({"requestId":"r1","tool":"Bash"}));
+        let t1 = cards.shown_since().expect("timestamp recorded on offer");
+        cards.offer(&mut state, &events, json!({"requestId":"r2","tool":"AskUserQuestion"}));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(cards.shown_since(), Some(t1), "queued card and elapsed time must not move shown_since");
+        cards.finish(&mut state, &events, "r1", Some(ResolvedCard::answered(true, Some("ws".into()), None)));
+        let t2 = cards.shown_since().expect("timestamp recorded when next card promoted");
+        assert!(t2 > t1, "promoted card gets a fresh shown_since ({t2} > {t1})");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert_eq!(cards.shown_since(), Some(t2));
+        cards.finish(&mut state, &events, "r2", Some(ResolvedCard::answered(true, Some("ws".into()), None)));
+        assert_eq!(cards.shown_since(), None);
     }
 }

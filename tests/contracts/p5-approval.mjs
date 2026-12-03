@@ -3,9 +3,11 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
+const rsPort = Number(process.env.PPM_RS_PORT || 8303);
+const tsPort = Number(process.env.PPM_TS_PORT || 8305);
 for (const [port, home, file, sql] of [
-  [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+  [tsPort, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [rsPort, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ]) {
   assert(home.startsWith("/scratch/"));
   const db = new Database(home + "/" + file, { readonly: true });
@@ -48,7 +50,27 @@ for (const [port, home, file, sql] of [
             assert.equal(f.tool,"Bash");
             if(requestId)assert.equal(f.requestId,requestId);
             requestId=f.requestId;
-            if(cards.size===2)observer.send(JSON.stringify({type:"approval_response",requestId,approved}));
+            if(cards.size===2){
+              if(mode==="default" && !approved){
+                (async()=>{
+                  const [,st1]=await request("/api/chat/sessions/status?project=review");
+                  const row1=st1.data.sessions.find(s=>s.sessionId===body.data.id);
+                  assert(row1?.pending,"global status must expose pending approval while held");
+                  assert.equal(row1.pending.kind,"approval");
+                  assert.equal(row1.pending.tool,"Bash");
+                  assert.equal(row1.pending.requestId,requestId);
+                  assert.equal(typeof row1.pending.since,"string");
+                  await Bun.sleep(60);
+                  const [,st2]=await request("/api/chat/sessions/status?project=review");
+                  const row2=st2.data.sessions.find(s=>s.sessionId===body.data.id);
+                  assert.equal(row2?.pending?.since,row1.pending.since,"pending.since must remain stable across polls");
+                  console.log("PASS port",port,"GET /api/chat/sessions/status pending.since stays stable while card is held");
+                  observer.send(JSON.stringify({type:"approval_response",requestId,approved}));
+                })().catch(err=>{clearTimeout(timer);reject(err);});
+              }else{
+                observer.send(JSON.stringify({type:"approval_response",requestId,approved}));
+              }
+            }
           }
           if(index===0 && !approved && f.type==="tool_result") assert.equal(f.isError,true);
           if(index===0 && f.type==="done"){clearTimeout(timer);resolve();}

@@ -519,9 +519,52 @@ impl Chats {
             let state=handle.state.lock().unwrap();
             let phase=state["phase"].as_str().unwrap_or("idle");
             if phase=="idle"{continue}
-            out.push(json!({"sessionId":id,"phase":phase,"projectName":chat_project}));
+            let canonical=handle.preview.lock().unwrap().canonical.clone();
+            let sid=canonical.as_deref().unwrap_or(id);
+            out.push(json!({"sessionId":sid,"phase":phase,"projectName":chat_project}));
         }
         out.sort_by(|a,b|a["sessionId"].as_str().cmp(&b["sessionId"].as_str()));
+        out
+    }
+    /// Snapshot of every live session for `GET /api/chat/sessions/status` (`ws/chat.ts::listSessionLiveState`).
+    /// Keyed by both canonical (migrated) and original session id so lookup succeeds under either.
+    pub(crate) fn list_live_status(&self) -> HashMap<String, LiveSessionState> {
+        let entries: Vec<(String, Handle)> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, h)| (k.clone(), h.clone()))
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut out = HashMap::with_capacity(entries.len());
+        for (key, handle) in entries {
+            let Some((_, raw_id)) = key.rsplit_once('/') else { continue };
+            let state = handle.state.lock().unwrap();
+            let phase = state["phase"].as_str().unwrap_or("idle").to_owned();
+            let pending_val = &state["pendingApproval"];
+            let canonical = handle.preview.lock().unwrap().canonical.clone();
+            let shown_since = handle.cards.lock().unwrap().shown_since();
+            let pending = (!pending_val.is_null()).then(|| PendingCardState {
+                tool: pending_val["tool"].as_str().unwrap_or("").to_owned(),
+                request_id: pending_val["requestId"].as_str().unwrap_or("").to_owned(),
+                since: shown_since.unwrap_or(now),
+            });
+            let live = LiveSessionState {
+                phase,
+                provider_id: handle.provider.as_str().to_owned(),
+                pending,
+            };
+            if let Some(canon) = canonical {
+                if canon != raw_id {
+                    out.insert(canon, live.clone());
+                }
+            }
+            out.insert(raw_id.to_owned(), live);
+        }
         out
     }
     /// Snapshot of every live chat handle for `chats_attention` (TS `chatControl().listLive()`).
@@ -2309,6 +2352,20 @@ pub(crate) struct LiveAttention {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCardState {
+    pub tool: String,
+    pub request_id: String,
+    pub since: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveSessionState {
+    pub phase: String,
+    pub provider_id: String,
+    pub pending: Option<PendingCardState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveStopInfo {
     pub running: bool,
     pub turn_id: Option<String>,
@@ -2654,12 +2711,6 @@ impl Chats {
             }
         }
         None
-    }
-    /// What an open chat shows now (phase, pending approval), or None for a chat nobody has opened.
-    pub(crate) fn state_of(&self, project: &str, id: &str) -> Option<Value> {
-        let handle = self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned()?;
-        let state = handle.state.lock().unwrap().clone();
-        Some(state)
     }
 }
 /// Whether a Claude chat's conversation is on disk (a chat never started has none).
@@ -5331,6 +5382,8 @@ async fn run(
                 turn.emit(json!({"type":"error","message":e.to_string()}));
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
                 if provider==Provider::Codex {turn.emit(done);} else {turn.claude_done(done);}
+            } else {
+                turn.trace.lock().unwrap().end_if_unfinished();
             }
             {
                 let mut preview = turn.preview.lock().unwrap();
@@ -5346,6 +5399,7 @@ async fn run(
             }
         }
     }
+    turn.trace.lock().unwrap().end(false);
     if let Some(live) = turn.acp.take() {
         live.client.close().await;
     }
@@ -6904,6 +6958,7 @@ impl Turn {
                             }
                         }
                         Some("cancel") => {
+                            self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));
                             keep_alive = false;
                             self.queue_paused = !self.queue.is_empty();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
@@ -7288,6 +7343,7 @@ impl Turn {
                     };
                     match v["type"].as_str() {
                         Some("cancel") => {
+                            self.trace.lock().unwrap().server(json!({"type":"turn_aborted","reason":"ws_cancel"}));
                             cancelled = true;
                             self.queue_paused = !self.queue.is_empty();
                             let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });

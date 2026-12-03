@@ -676,6 +676,167 @@ pub(crate) fn last_turn_stop(rows: &[(String, i64, Option<String>, Option<String
     stop
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnStopRow {
+    pub kind: String,
+    pub ts: i64,
+    pub message: Option<String>,
+    pub subtype: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TraceTurnOutcome {
+    Done { at: i64 },
+    Cancelled { at: i64 },
+    Error { at: i64, message: String, subtype: Option<String> },
+    MaxTurns { at: i64, message: String, subtype: Option<String> },
+    Unfinished { at: i64 },
+}
+
+impl TraceTurnOutcome {
+    pub(crate) fn at(&self) -> i64 {
+        match self {
+            Self::Done { at }
+            | Self::Cancelled { at }
+            | Self::Error { at, .. }
+            | Self::MaxTurns { at, .. }
+            | Self::Unfinished { at } => *at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct TraceTurnStatus {
+    pub last: Option<TraceTurnOutcome>,
+    pub last_answer_at: Option<i64>,
+    pub last_user_message_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecentTrace {
+    pub trace_id: String,
+    pub updated_at: i64,
+    pub provider_id: Option<String>,
+}
+
+const USER_CANCEL_REASON: &str = "ws_cancel";
+
+/// Exact Rust twin of TS `turn-stop-reader.ts::lastTurnOutcome` over newest-first `TurnStopRow`s.
+pub(crate) fn last_turn_outcome(rows: &[TurnStopRow]) -> Option<TraceTurnOutcome> {
+    if rows.is_empty() {
+        return None;
+    }
+    let boundary = rows.iter().position(|r| r.kind == "user_message");
+    let turn = match boundary {
+        Some(idx) => &rows[..idx],
+        None => rows,
+    };
+    if let Some(cancel_at) = turn
+        .iter()
+        .position(|r| r.kind == "turn_aborted" && r.reason.as_deref() == Some(USER_CANCEL_REASON))
+    {
+        let quiet_since = turn[..cancel_at]
+            .iter()
+            .all(|r| matches!(r.kind.as_str(), "done" | "error" | "run_failed" | "turn_aborted"));
+        let finished_before = turn[cancel_at + 1..].iter().any(|r| r.kind == "done");
+        if quiet_since && !finished_before {
+            return Some(TraceTurnOutcome::Cancelled { at: turn[cancel_at].ts });
+        }
+    }
+    let tuples: Vec<(String, i64, Option<String>, Option<String>)> = rows
+        .iter()
+        .map(|r| (r.kind.clone(), r.ts, r.message.clone(), r.subtype.clone()))
+        .collect();
+    if let Some(stop) = last_turn_stop(&tuples) {
+        return Some(if stop.subtype.as_deref() == Some("error_max_turns") {
+            TraceTurnOutcome::MaxTurns {
+                at: stop.at,
+                message: stop.message,
+                subtype: stop.subtype,
+            }
+        } else {
+            TraceTurnOutcome::Error {
+                at: stop.at,
+                message: stop.message,
+                subtype: stop.subtype,
+            }
+        });
+    }
+    let newest = rows.iter().find(|r| r.kind != "turn_aborted");
+    if let Some(row) = newest {
+        if row.kind == "done" {
+            return Some(TraceTurnOutcome::Done { at: row.ts });
+        }
+        return Some(TraceTurnOutcome::Unfinished { at: row.ts });
+    }
+    Some(TraceTurnOutcome::Unfinished { at: rows[0].ts })
+}
+
+/// Every non-browser trace with an event newer than `since_ms` (`chat-session-status-sources.ts::recentTraces`).
+pub(crate) fn recent_traces(db: &Connection, since_ms: i64) -> rusqlite::Result<Vec<RecentTrace>> {
+    let mut stmt = db.prepare(
+        "SELECT trace_id, MAX(ts) AS updated_at, MAX(provider_id) AS provider_id
+           FROM session_events
+          WHERE ts > ?1 AND source != 'browser'
+          GROUP BY trace_id",
+    )?;
+    let rows = stmt
+        .query_map([since_ms], |r| {
+            Ok(RecentTrace {
+                trace_id: r.get(0)?,
+                updated_at: r.get(1)?,
+                provider_id: r.get(2)?,
+            })
+        })?
+        .collect();
+    rows
+}
+
+/// Exact Rust twin of TS `turn-stop-reader.ts::readTurnStatusForTrace`.
+pub(crate) fn read_turn_status_for_trace(db: &Connection, trace_id: &str) -> rusqlite::Result<TraceTurnStatus> {
+    use rusqlite::OptionalExtension;
+    let mut stmt = db.prepare(
+        "SELECT type, ts,
+                CASE WHEN type IN ('error', 'run_failed') THEN json_extract(payload_json, '$.message') END AS message,
+                CASE WHEN type = 'done' THEN json_extract(payload_json, '$.resultSubtype') END AS subtype,
+                CASE WHEN type = 'turn_aborted' THEN json_extract(payload_json, '$.reason') END AS reason
+           FROM session_events
+          WHERE trace_id = ?1
+            AND type IN ('user_message', 'done', 'run_failed', 'turn_aborted', 'error', 'text', 'thinking', 'tool_use')
+            AND json_extract(payload_json, '$.parentToolUseId') IS NULL
+          ORDER BY seq DESC
+          LIMIT 64",
+    )?;
+    let rows: Vec<TurnStopRow> = stmt
+        .query_map([trace_id], |r| {
+            Ok(TurnStopRow {
+                kind: r.get(0)?,
+                ts: r.get(1)?,
+                message: r.get(2)?,
+                subtype: r.get(3)?,
+                reason: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let newest_of = |kind: &str| -> rusqlite::Result<Option<i64>> {
+        db.query_row(
+            "SELECT ts FROM session_events
+              WHERE trace_id = ?1 AND type = ?2 AND json_extract(payload_json, '$.parentToolUseId') IS NULL
+              ORDER BY seq DESC
+              LIMIT 1",
+            params![trace_id, kind],
+            |r| r.get(0),
+        )
+        .optional()
+    };
+    Ok(TraceTurnStatus {
+        last: last_turn_outcome(&rows),
+        last_answer_at: newest_of("done")?,
+        last_user_message_at: newest_of("user_message")?,
+    })
+}
+
 /// Every chat whose turn ended at or after `since_ms`, newest first (`turn-ends-query.ts::turnEndsSince`).
 pub(crate) fn turn_ends_since(
     home: &FsPath,
@@ -829,6 +990,8 @@ const MAX_BACKLOG_JOBS: usize = 20_000;
 enum Job {
     Row(std::path::PathBuf, Row),
     Flush,
+    /// Commit buffered rows and notify the caller so status readers see just-finished turns immediately.
+    Sync(std::sync::mpsc::SyncSender<()>),
     /// Nothing to write: wakes the writer for a rename waiting beside the queue.
     Wake,
 }
@@ -841,7 +1004,7 @@ impl Job {
                 256 + home.as_os_str().len() + r.trace_id.len() + r.origin.len() + r.kind.len() + r.payload_json.len()
                     + r.turn_id.as_ref().map_or(0, String::len)
             }
-            Job::Flush | Job::Wake => 0,
+            Job::Flush | Job::Sync(_) | Job::Wake => 0,
         }
     }
 }
@@ -925,6 +1088,14 @@ static WRITER: LazyLock<Writer> = LazyLock::new(|| {
 
 fn submit(job: Job) {
     WRITER.submit(job);
+}
+
+/// Wait briefly for the trace writer to commit all currently queued rows (best-effort, bounded timeout).
+pub(crate) fn flush_sync() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if WRITER.tx.try_send(Job::Sync(tx)).is_ok() {
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
 }
 
 fn warn(message: &str) {
@@ -1049,6 +1220,11 @@ fn write_loop(
             Job::Flush => {
                 commit(&mut buffer);
                 deadline = None;
+            }
+            Job::Sync(done) => {
+                commit(&mut buffer);
+                deadline = None;
+                let _ = done.send(());
             }
         }
     }
@@ -1253,7 +1429,24 @@ impl Block {
     }
 }
 
+struct ActiveRun {
+    home: std::path::PathBuf,
+    ids: std::collections::HashSet<String>,
+    active: bool,
+}
+
+static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ACTIVE_RUNS: LazyLock<Mutex<HashMap<u64, ActiveRun>>> = LazyLock::new(Mutex::default);
+
+/// Whether this process currently has an active traced turn for `id` (`trace-recorder.ts::isTurnRunning`).
+pub(crate) fn is_turn_running(home: &FsPath, id: &str) -> bool {
+    let runs = ACTIVE_RUNS.lock().unwrap();
+    runs.values()
+        .any(|r| r.active && r.home == home && r.ids.contains(id))
+}
+
 struct Run {
+    run_id: u64,
     trace_id: String,
     origin: String,
     /// The turn the next provider event belongs to; `None` between turns.
@@ -1267,6 +1460,27 @@ struct Run {
     /// The provider has sent something in this run, and has said `done` at least once.
     heard: bool,
     answered: bool,
+}
+
+impl Run {
+    fn sync_active(&self) {
+        let is_active = self.turn.is_some() || !self.pending.is_empty();
+        if let Some(entry) = ACTIVE_RUNS.lock().unwrap().get_mut(&self.run_id) {
+            entry.active = is_active;
+        }
+    }
+
+    fn add_active_id(&self, id: &str) {
+        if let Some(entry) = ACTIVE_RUNS.lock().unwrap().get_mut(&self.run_id) {
+            entry.ids.insert(id.to_owned());
+        }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        ACTIVE_RUNS.lock().unwrap().remove(&self.run_id);
+    }
 }
 
 /// One chat's trace: the run its provider stream is (possibly many turns long), the turn now running, and the rows
@@ -1337,8 +1551,20 @@ impl Recorder {
         let mut payload = user_message_payload(msg);
         let opened = self.run.is_none();
         if opened {
+            let run_id = NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ids = std::collections::HashSet::new();
+            ids.insert(self.session.clone());
+            ACTIVE_RUNS.lock().unwrap().insert(
+                run_id,
+                ActiveRun {
+                    home: self.home.clone(),
+                    ids,
+                    active: true,
+                },
+            );
             // The writer files it under its root: no lookup here, so a cold run never waits on the database.
             self.run = Some(Run {
+                run_id,
                 trace_id: self.session.clone(),
                 origin: origin.to_owned(),
                 turn: Some(turn.clone()),
@@ -1359,6 +1585,7 @@ impl Recorder {
             } else {
                 run.pending.push_back(turn.clone());
             }
+            run.sync_active();
             if payload.get("priority").is_none() {
                 payload["priority"] = json!("next");
             }
@@ -1441,11 +1668,13 @@ impl Recorder {
         if kind == "session_migrated" {
             if let Some(new) = event["newSessionId"].as_str() {
                 // Follow-ups, aborts and the next run all arrive under the new id from here on.
+                run.add_active_id(new);
                 WRITER.alias(&self.home, new, &run.trace_id.clone());
             }
         } else if kind == "done" {
             run.turn = None;
             run.answered = true;
+            run.sync_active();
             submit(Job::Flush);
         }
     }
@@ -1489,6 +1718,13 @@ impl Recorder {
             self.row(&run.trace_id, &run.origin, Some(turn), "server", now_ms(), json!({"type": "run_closed", "reason": reason}));
         }
         submit(Job::Flush);
+    }
+
+    /// Close the run only if a turn is still open without `done` (e.g. provider exited mid-turn).
+    pub(crate) fn end_if_unfinished(&mut self) {
+        if self.run.as_ref().is_some_and(|r| r.turn.is_some() || !r.pending.is_empty()) {
+            self.end(false);
+        }
     }
 
     /// A Claude stream closed by a Stop. The reference's provider still finishes its stream: it says the CLI never
@@ -1929,6 +2165,168 @@ mod tests {
             .unwrap();
         assert_eq!(old_alias, 0);
         assert_eq!(keep_alias, 1);
+    }
+
+    #[test]
+    fn last_turn_outcome_matches_ts_all_cases() {
+        fn make_rows(spec: &[(&str, Option<&str>, Option<&str>, Option<&str>)]) -> Vec<TurnStopRow> {
+            let mut clock = 1_000i64;
+            let mut out: Vec<TurnStopRow> = spec
+                .iter()
+                .map(|&(kind, msg, sub, reason)| {
+                    let ts = clock;
+                    clock += 1;
+                    TurnStopRow {
+                        kind: kind.into(),
+                        ts,
+                        message: msg.map(str::to_owned),
+                        subtype: sub.map(str::to_owned),
+                        reason: reason.map(str::to_owned),
+                    }
+                })
+                .collect();
+            out.reverse();
+            out
+        }
+
+        // 1. empty
+        assert_eq!(last_turn_outcome(&[]), None);
+        // 2. done
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[("user_message", None, None, None), ("text", None, None, None), ("done", None, None, None)])),
+            Some(TraceTurnOutcome::Done { at: 1002 })
+        );
+        // 3. cancelled with done after
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("text", None, None, None),
+                ("tool_use", None, None, None),
+                ("turn_aborted", None, None, Some("ws_cancel")),
+                ("done", None, None, None),
+            ])),
+            Some(TraceTurnOutcome::Cancelled { at: 1003 })
+        );
+        // 4. cancelled with nothing after
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("thinking", None, None, None),
+                ("turn_aborted", None, None, Some("ws_cancel")),
+            ])),
+            Some(TraceTurnOutcome::Cancelled { at: 1002 })
+        );
+        // 5. done, not cancelled, when Stop pressed after done
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("text", None, None, None),
+                ("done", None, None, None),
+                ("turn_aborted", None, None, Some("ws_cancel")),
+            ])),
+            Some(TraceTurnOutcome::Done { at: 1002 })
+        );
+        // 6. not cancelled when model kept producing after abort
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("turn_aborted", None, None, Some("ws_cancel")),
+                ("text", None, None, None),
+                ("done", None, None, None),
+            ])),
+            Some(TraceTurnOutcome::Done { at: 1003 })
+        );
+        // 7. abort for another reason is not a cancel
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("text", None, None, None),
+                ("turn_aborted", None, None, Some("idle_timeout")),
+                ("done", None, None, None),
+            ])),
+            Some(TraceTurnOutcome::Done { at: 1003 })
+        );
+        // 8. earlier turn cancel does not leak
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("turn_aborted", None, None, Some("ws_cancel")),
+                ("done", None, None, None),
+                ("user_message", None, None, None),
+                ("text", None, None, None),
+                ("done", None, None, None),
+            ])),
+            Some(TraceTurnOutcome::Done { at: 1005 })
+        );
+        // 9. max_turns
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("tool_use", None, None, None),
+                ("error", Some("Reached maximum number of turns (500)"), None, None),
+                ("done", None, Some("error_max_turns"), None),
+            ])),
+            Some(TraceTurnOutcome::MaxTurns {
+                at: 1003,
+                message: "Reached maximum number of turns (500)".into(),
+                subtype: Some("error_max_turns".into()),
+            })
+        );
+        // 10. run_failed error
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("text", None, None, None),
+                ("run_failed", Some("spawn ENOENT"), None, None),
+            ])),
+            Some(TraceTurnOutcome::Error {
+                at: 1002,
+                message: "spawn ENOENT".into(),
+                subtype: None,
+            })
+        );
+        // 11. unfinished
+        assert_eq!(
+            last_turn_outcome(&make_rows(&[
+                ("user_message", None, None, None),
+                ("text", None, None, None),
+                ("tool_use", None, None, None),
+            ])),
+            Some(TraceTurnOutcome::Unfinished { at: 1002 })
+        );
+    }
+
+    #[test]
+    fn is_turn_running_tracks_active_migrated_and_dropped_runs_and_flush_sync_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(!is_turn_running(home, "orig-run"));
+        {
+            let mut trace = Recorder::new(home.to_path_buf(), "orig-run".into(), "codex", Default::default(), Box::new(Vec::new));
+            trace.user_message(&json!({"content": "hi"}), "ws");
+            assert!(is_turn_running(home, "orig-run"));
+            trace.observe(&json!({"type": "session_migrated", "oldSessionId": "orig-run", "newSessionId": "thread-run"}));
+            assert!(is_turn_running(home, "orig-run"));
+            assert!(is_turn_running(home, "thread-run"));
+            trace.observe(&json!({"type": "done", "sessionId": "thread-run"}));
+            assert!(!is_turn_running(home, "orig-run"));
+            assert!(!is_turn_running(home, "thread-run"));
+            // Start a second turn and drop without calling `end` — Drop must still clear ACTIVE_RUNS.
+            trace.user_message(&json!({"content": "follow up"}), "ws");
+            assert!(is_turn_running(home, "thread-run"));
+        }
+        assert!(!is_turn_running(home, "orig-run"));
+        assert!(!is_turn_running(home, "thread-run"));
+        flush_sync();
+        let db = open(home).unwrap();
+        let recent = recent_traces(&db, 0).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].trace_id, "orig-run");
+        assert_eq!(recent[0].provider_id.as_deref(), Some("codex"));
+        let st = read_turn_status_for_trace(&db, "orig-run").unwrap();
+        assert!(matches!(st.last, Some(TraceTurnOutcome::Unfinished { .. })));
+        assert!(st.last_answer_at.is_some());
+        assert!(st.last_user_message_at.unwrap() >= st.last_answer_at.unwrap());
     }
 
 }
