@@ -2377,6 +2377,53 @@ fn select_verified_delayed_kill_targets(
     out
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+struct DelayedKillCandidate<H> {
+    pid: u32,
+    identity: Option<String>,
+    handle: Option<H>,
+}
+
+/// Dispatch delayed force-kills ONLY through a verified stable signaling handle (`Some(handle)`).
+///
+/// Any candidate whose identity is missing, exited, unreadable, rotated, protected, excluded, or
+/// lacks a stable signaling handle (`handle: None`) is skipped — never falling back to a separate
+/// numeric `kill(pid)` call that could race with PID reassignment.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn dispatch_delayed_unix_kills<H>(
+    candidates: Vec<DelayedKillCandidate<H>>,
+    current: &HashMap<u32, Option<String>>,
+    self_pid: u32,
+    protected: &[u32],
+    exclude_root: Option<u32>,
+    mut signal_handle: impl FnMut(u32, H),
+) -> Vec<u32> {
+    let snapshot_pairs: Vec<(u32, Option<String>)> = candidates
+        .iter()
+        .map(|c| (c.pid, c.identity.clone()))
+        .collect();
+    let verified = select_verified_delayed_kill_targets(
+        &snapshot_pairs,
+        current,
+        self_pid,
+        protected,
+        exclude_root,
+    );
+    let mut by_pid: HashMap<u32, DelayedKillCandidate<H>> =
+        candidates.into_iter().map(|c| (c.pid, c)).collect();
+    let mut dispatched = Vec::new();
+    for pid in verified {
+        let Some(candidate) = by_pid.remove(&pid) else {
+            continue;
+        };
+        if let Some(handle) = candidate.handle {
+            signal_handle(pid, handle);
+            dispatched.push(pid);
+        }
+    }
+    dispatched
+}
+
 #[cfg(unix)]
 struct PinnedUnixTarget {
     pid: u32,
@@ -2491,40 +2538,52 @@ fn kill_pinned_unix_targets(
     protected: &[u32],
     exclude_root: Option<u32>,
 ) {
-    let snapshot_pairs: Vec<(u32, Option<String>)> = targets
-        .iter()
-        .map(|t| (t.pid, t.identity.clone()))
-        .collect();
     let mut current: HashMap<u32, Option<String>> = HashMap::with_capacity(targets.len());
     for t in &targets {
         current.insert(t.pid, read_unix_process_identity(t.pid));
     }
-    let verified = select_verified_delayed_kill_targets(
-        &snapshot_pairs,
-        &current,
-        self_pid,
-        protected,
-        exclude_root,
-    );
-    let mut by_pid: HashMap<u32, PinnedUnixTarget> =
-        targets.into_iter().map(|t| (t.pid, t)).collect();
-    for pid in verified {
-        let Some(target) = by_pid.remove(&pid) else {
-            continue;
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(fd) = target.pidfd {
-            let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::KILL);
-            continue;
-        }
-        // Fallback when pidfd is unavailable: re-verify pinned identity immediately before killing.
-        if let Some(expected) = target.identity.as_deref() {
-            if read_unix_process_identity(pid).as_deref() == Some(expected) {
-                if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
-                    let _ = platform::kill_pid(pid_t);
-                }
-            }
-        }
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: Vec<DelayedKillCandidate<std::os::fd::OwnedFd>> = targets
+            .into_iter()
+            .map(|t| DelayedKillCandidate {
+                pid: t.pid,
+                identity: t.identity,
+                handle: t.pidfd,
+            })
+            .collect();
+        dispatch_delayed_unix_kills(
+            candidates,
+            &current,
+            self_pid,
+            protected,
+            exclude_root,
+            |_pid, fd| {
+                let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::KILL);
+            },
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Without a kernel-bound handle (e.g. Linux pidfd), skip delayed numeric kills rather
+        // than risking a check-then-kill PID-reuse race. Direct children are still stopped and
+        // reaped through their owned `Child` handle.
+        let candidates: Vec<DelayedKillCandidate<()>> = targets
+            .into_iter()
+            .map(|t| DelayedKillCandidate {
+                pid: t.pid,
+                identity: t.identity,
+                handle: None,
+            })
+            .collect();
+        dispatch_delayed_unix_kills(
+            candidates,
+            &current,
+            self_pid,
+            protected,
+            exclude_root,
+            |_pid, ()| {},
+        );
     }
 }
 
@@ -2974,5 +3033,53 @@ mod tests {
             None,
         );
         assert_eq!(targets_with_root, vec![104, 103, 100]);
+    }
+
+    #[test]
+    fn delayed_kill_skips_descendant_without_stable_handle_and_never_dispatches_numeric_kill() {
+        let candidates = vec![
+            // Root already reaped via owned Child handle
+            DelayedKillCandidate { pid: 100, identity: Some("1000".into()), handle: Some("fd-100") },
+            // Surviving descendant WITH a stable handle -> dispatched via handle
+            DelayedKillCandidate { pid: 103, identity: Some("1030".into()), handle: Some("fd-103") },
+            // Surviving descendant WITHOUT a stable handle -> MUST be skipped (no numeric kill)
+            DelayedKillCandidate { pid: 104, identity: Some("1040".into()), handle: None },
+            // Exited descendant whose PID was reused -> MUST be skipped even if handle present
+            DelayedKillCandidate { pid: 101, identity: Some("1010".into()), handle: Some("fd-101") },
+        ];
+        let mut current: HashMap<u32, Option<String>> = HashMap::new();
+        current.insert(100, Some("1000".into()));
+        current.insert(103, Some("1030".into()));
+        current.insert(104, Some("1040".into()));
+        current.insert(101, Some("9999".into())); // reused!
+
+        let mut signaled: Vec<(u32, &str)> = Vec::new();
+        let dispatched = dispatch_delayed_unix_kills(
+            candidates,
+            &current,
+            50,
+            &[],
+            Some(100),
+            |pid, handle| signaled.push((pid, handle)),
+        );
+        assert_eq!(dispatched, vec![103]);
+        assert_eq!(signaled, vec![(103, "fd-103")]);
+
+        // When NO descendant has a stable handle, zero kills are dispatched.
+        let no_handles: Vec<DelayedKillCandidate<()>> = vec![
+            DelayedKillCandidate { pid: 103, identity: Some("1030".into()), handle: None },
+            DelayedKillCandidate { pid: 104, identity: Some("1040".into()), handle: None },
+        ];
+        let mut called = 0usize;
+        let dispatched_none = dispatch_delayed_unix_kills(
+            no_handles,
+            &current,
+            50,
+            &[],
+            Some(100),
+            |_pid, ()| called += 1,
+        );
+        assert!(dispatched_none.is_empty());
+        assert_eq!(called, 0);
     }
 }
