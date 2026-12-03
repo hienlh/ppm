@@ -424,6 +424,244 @@ for (const side of SIDES) {
   );
 }
 
+// PTY hidden-password checks (real terminal): password must NOT echo before completion,
+// and terminal ECHO must be restored on exit (normal completion, cancel after password,
+// and Ctrl+C mid-password).
+async function runPtyScript(side, args, steps, extraEnv = {}) {
+  const cmd =
+    side === "ts"
+      ? ["/tools/bun", "/oracle/src/index.ts", ...args]
+      : ["/tools/ppm-server", ...args];
+  const py = `
+import json, os, pty, select, subprocess, sys, termios, time
+
+spec = json.loads(sys.argv[1])
+cmd = spec["cmd"]
+steps = spec["steps"]
+
+master, slave = pty.openpty()
+# Start with ECHO explicitly enabled on the PTY slave.
+attrs = termios.tcgetattr(slave)
+attrs[3] |= termios.ECHO
+termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+def child_setup():
+    os.setsid()
+    import fcntl
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    cmd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    close_fds=True,
+    preexec_fn=child_setup,
+)
+
+buf = ""
+snapshots = {}
+
+def drain(timeout):
+    global buf
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        rem = max(0.0, end - time.monotonic())
+        r, _, _ = select.select([master], [], [], min(rem, 0.05))
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk.decode("utf-8", "replace")
+        elif proc.poll() is not None:
+            # Drain any last buffered bytes
+            while True:
+                r2, _, _ = select.select([master], [], [], 0.02)
+                if not r2:
+                    break
+                try:
+                    c2 = os.read(master, 4096)
+                except OSError:
+                    break
+                if not c2:
+                    break
+                buf += c2.decode("utf-8", "replace")
+            break
+
+def wait_for_text(needle, timeout=8.0):
+    end = time.monotonic() + timeout
+    while needle not in buf and time.monotonic() < end:
+        drain(0.05)
+        if proc.poll() is not None:
+            break
+    return needle in buf
+
+matched = []
+for step in steps:
+    ok = True
+    if "wait" in step:
+        ok = wait_for_text(step["wait"], step.get("timeout", 8.0))
+        matched.append({"wait": step["wait"], "ok": ok})
+    if "snapshot" in step:
+        snapshots[step["snapshot"]] = buf
+    if "delayMs" in step:
+        drain(step["delayMs"] / 1000.0)
+    if "send" in step:
+        os.write(master, step["send"].encode("utf-8"))
+
+# Wait for process exit (bounded)
+deadline = time.monotonic() + 8.0
+while proc.poll() is None and time.monotonic() < deadline:
+    drain(0.05)
+if proc.poll() is None:
+    proc.kill()
+    proc.wait()
+drain(0.1)
+
+final_attrs = termios.tcgetattr(slave)
+echo_restored = bool(final_attrs[3] & termios.ECHO)
+os.close(master)
+os.close(slave)
+
+print(json.dumps({
+    "returncode": proc.returncode,
+    "echoRestored": echo_restored,
+    "matched": matched,
+    "snapshots": snapshots,
+    "output": buf,
+}))
+`;
+  const proc = Bun.spawn(["/usr/bin/python3", "-c", py, JSON.stringify({ cmd, steps })], {
+    env: baseEnv(extraEnv),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  if (exitCode !== 0) {
+    return { error: `python3 exit ${exitCode}: ${stderr}`, output: "", snapshots: {}, matched: [], echoRestored: false, returncode: -1 };
+  }
+  const parsed = JSON.parse(stdout.trim());
+  parsed.output = stripAnsi(parsed.output);
+  for (const k of Object.keys(parsed.snapshots || {})) {
+    parsed.snapshots[k] = stripAnsi(parsed.snapshots[k]);
+  }
+  return parsed;
+}
+
+for (const side of SIDES) {
+  const envKey = side === "ts" ? "PPM_HOME" : "PPM_RS_HOME";
+
+  // 1. Cancel via Ctrl+C AFTER typing password (at the --share prompt): password never shown, ECHO restored.
+  const cancelHome = `/scratch/pty-cancel-${side}`;
+  rmSync(cancelHome, { recursive: true, force: true });
+  mkdirSync(cancelHome, { recursive: true });
+  const cancelRes = await runPtyScript(
+    side,
+    ["init", "--port", "8597", "--scan", "/scratch/repos", "--auth"],
+    [
+      { wait: "Device name", send: "pty-cancel-box\r" },
+      { wait: "Set access password", send: "pty-hidden-secret-1\r" },
+      { wait: "Install cloudflared", snapshot: "beforeCancel", send: "\x03" },
+    ],
+    { [envKey]: cancelHome },
+  );
+  const cancelDbPath = join(cancelHome, side === "ts" ? "ppm.db" : "ppm-rs.db");
+  const savedTok = existsSync(cancelDbPath) ? readRawToken(side, cancelHome) : null;
+  check(
+    `${side}: PTY cancel after password hides secret pre-completion and restores ECHO`,
+    !cancelRes.error &&
+      cancelRes.matched.every((m) => m.ok) &&
+      !cancelRes.output.includes("pty-hidden-secret-1") &&
+      cancelRes.echoRestored === true &&
+      cancelRes.returncode !== 0 &&
+      savedTok !== "pty-hidden-secret-1" &&
+      (side === "ts" || !existsSync(cancelDbPath)),
+    {
+      error: cancelRes.error,
+      matched: cancelRes.matched,
+      leaked: cancelRes.output.includes("pty-hidden-secret-1"),
+      echoRestored: cancelRes.echoRestored,
+      returncode: cancelRes.returncode,
+      savedTok: savedTok === "pty-hidden-secret-1",
+      dbExists: existsSync(cancelDbPath),
+    },
+  );
+
+  // 2. Cancel via Ctrl+C MID-PASSWORD (before pressing Enter): password never shown, ECHO restored.
+  const midHome = `/scratch/pty-mid-${side}`;
+  rmSync(midHome, { recursive: true, force: true });
+  mkdirSync(midHome, { recursive: true });
+  const midRes = await runPtyScript(
+    side,
+    ["init", "--port", "8597", "--scan", "/scratch/repos", "--auth"],
+    [
+      { wait: "Device name", send: "pty-mid-box\r" },
+      { wait: "Set access password", send: "pty-mid-secret-2" },
+      { delayMs: 80, send: "\x03" },
+    ],
+    { [envKey]: midHome },
+  );
+  check(
+    `${side}: PTY Ctrl+C mid-password hides typed chars and restores ECHO`,
+    !midRes.error &&
+      midRes.matched.every((m) => m.ok) &&
+      !midRes.output.includes("pty-mid-secret-2") &&
+      midRes.echoRestored === true &&
+      midRes.returncode !== 0,
+    {
+      error: midRes.error,
+      matched: midRes.matched,
+      leaked: midRes.output.includes("pty-mid-secret-2"),
+      echoRestored: midRes.echoRestored,
+      returncode: midRes.returncode,
+    },
+  );
+}
+
+// 3. Rust PTY full completion: password hidden before completion, shown in final summary & saved, ECHO restored.
+{
+  const ptyDoneHome = "/scratch/pty-done-rs";
+  rmSync(ptyDoneHome, { recursive: true, force: true });
+  mkdirSync(ptyDoneHome, { recursive: true });
+  const doneRes = await runPtyScript(
+    "rs",
+    ["init", "--port", "8599", "--scan", "/scratch/repos", "--auth"],
+    [
+      { wait: "Device name", send: "pty-done-box\r" },
+      { wait: "Set access password", send: "pty-complete-secret-3\r" },
+      { wait: "Install cloudflared", snapshot: "preCompletion", send: "n\r" },
+      { wait: "Configure advanced AI", send: "n\r" },
+    ],
+    { PPM_RS_HOME: ptyDoneHome },
+  );
+  const pre = doneRes.snapshots?.preCompletion ?? "";
+  check(
+    "rs: PTY full init hides password pre-completion, persists token, and restores ECHO",
+    !doneRes.error &&
+      doneRes.matched.every((m) => m.ok) &&
+      doneRes.returncode === 0 &&
+      doneRes.echoRestored === true &&
+      !pre.includes("pty-complete-secret-3") &&
+      doneRes.output.includes("Access password: pty-complete-secret-3") &&
+      readRawToken("rs", ptyDoneHome) === "pty-complete-secret-3",
+    {
+      error: doneRes.error,
+      matched: doneRes.matched,
+      returncode: doneRes.returncode,
+      echoRestored: doneRes.echoRestored,
+      leakedPre: pre.includes("pty-complete-secret-3"),
+      tokOk: readRawToken("rs", ptyDoneHome) === "pty-complete-secret-3",
+    },
+  );
+}
+
 // =========================================================================
 // 2. `start`, guards, `stop` (soft), resume, `restart`, `down`
 // =========================================================================

@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     env, fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Write},
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -1281,15 +1281,205 @@ fn prompt_confirm<R: BufRead, W: Write>(
     }
 }
 
+#[cfg(unix)]
+mod tty_echo {
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions, Termios};
+    use std::{
+        cell::UnsafeCell,
+        ffi::c_int,
+        io,
+        os::fd::{AsFd, BorrowedFd},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+    const SIG_DFL: usize = 0;
+    const SIG_ERR: usize = usize::MAX;
+
+    extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+        fn raise(sig: c_int) -> c_int;
+    }
+
+    struct SavedTermiosCell(UnsafeCell<Option<Termios>>);
+    unsafe impl Sync for SavedTermiosCell {}
+
+    static SAVED_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SAVED_TERMIOS: SavedTermiosCell = SavedTermiosCell(UnsafeCell::new(None));
+
+    extern "C" fn restore_echo_on_signal(sig: c_int) {
+        if SAVED_ACTIVE.swap(false, Ordering::AcqRel) {
+            unsafe {
+                if let Some(ref orig) = *SAVED_TERMIOS.0.get() {
+                    let stdin = BorrowedFd::borrow_raw(0);
+                    let _ = tcsetattr(stdin, OptionalActions::Now, orig);
+                }
+            }
+        }
+        unsafe {
+            signal(sig, SIG_DFL);
+            raise(sig);
+        }
+    }
+
+    pub(super) struct EchoGuard {
+        orig: Termios,
+        prev_sigint: usize,
+        prev_sigterm: usize,
+    }
+
+    impl EchoGuard {
+        pub(super) fn disable_stdin_echo() -> Option<Self> {
+            let stdin = io::stdin();
+            let orig = tcgetattr(stdin.as_fd()).ok()?;
+            let mut no_echo = orig.clone();
+            no_echo
+                .local_modes
+                .remove(LocalModes::ECHO | LocalModes::ECHONL);
+
+            unsafe {
+                *SAVED_TERMIOS.0.get() = Some(orig.clone());
+            }
+            SAVED_ACTIVE.store(true, Ordering::Release);
+            let handler = restore_echo_on_signal as *const () as usize;
+            let prev_sigint = unsafe { signal(SIGINT, handler) };
+            let prev_sigterm = unsafe { signal(SIGTERM, handler) };
+
+            if tcsetattr(stdin.as_fd(), OptionalActions::Now, &no_echo).is_err() {
+                unsafe {
+                    if prev_sigint != SIG_ERR {
+                        signal(SIGINT, prev_sigint);
+                    }
+                    if prev_sigterm != SIG_ERR {
+                        signal(SIGTERM, prev_sigterm);
+                    }
+                    SAVED_ACTIVE.store(false, Ordering::Release);
+                    *SAVED_TERMIOS.0.get() = None;
+                }
+                return None;
+            }
+            Some(Self {
+                orig,
+                prev_sigint,
+                prev_sigterm,
+            })
+        }
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            let stdin = io::stdin();
+            let _ = tcsetattr(stdin.as_fd(), OptionalActions::Now, &self.orig);
+            unsafe {
+                if self.prev_sigint != SIG_ERR {
+                    signal(SIGINT, self.prev_sigint);
+                }
+                if self.prev_sigterm != SIG_ERR {
+                    signal(SIGTERM, self.prev_sigterm);
+                }
+                SAVED_ACTIVE.store(false, Ordering::Release);
+                *SAVED_TERMIOS.0.get() = None;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod tty_echo {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    static SAVED_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SAVED_MODE: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn restore_console_ctrl(_ctrl_type: u32) -> i32 {
+        if SAVED_ACTIVE.swap(false, Ordering::AcqRel) {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            if h != 0 && h != INVALID_HANDLE_VALUE {
+                let _ = SetConsoleMode(h, SAVED_MODE.load(Ordering::Acquire));
+            }
+        }
+        0
+    }
+
+    pub(super) struct EchoGuard {
+        handle: isize,
+        orig_mode: u32,
+    }
+
+    impl EchoGuard {
+        pub(super) fn disable_stdin_echo() -> Option<Self> {
+            unsafe {
+                let handle = GetStdHandle(STD_INPUT_HANDLE);
+                if handle == 0 || handle == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+                let mut orig_mode: u32 = 0;
+                if GetConsoleMode(handle, &mut orig_mode) == 0 {
+                    return None;
+                }
+                SAVED_MODE.store(orig_mode, Ordering::Release);
+                SAVED_ACTIVE.store(true, Ordering::Release);
+                let _ = SetConsoleCtrlHandler(Some(restore_console_ctrl), 1);
+                if SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) == 0 {
+                    let _ = SetConsoleCtrlHandler(Some(restore_console_ctrl), 0);
+                    SAVED_ACTIVE.store(false, Ordering::Release);
+                    return None;
+                }
+                Some(Self { handle, orig_mode })
+            }
+        }
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetConsoleMode(self.handle, self.orig_mode);
+                let _ = SetConsoleCtrlHandler(Some(restore_console_ctrl), 0);
+                SAVED_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
 fn prompt_password<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     prompt: &str,
+    hide_tty_echo: bool,
 ) -> String {
+    // Disable terminal echo BEFORE flushing the prompt so fast typers / PTY drivers
+    // cannot race input ahead of tcsetattr/SetConsoleMode.
+    let echo_guard = if hide_tty_echo {
+        tty_echo::EchoGuard::disable_stdin_echo()
+    } else {
+        None
+    };
     let _ = write!(writer, "  {prompt} ");
     let _ = writer.flush();
     let mut line = String::new();
-    match reader.read_line(&mut line) {
+    let res = reader.read_line(&mut line);
+    let hid = echo_guard.is_some();
+    drop(echo_guard);
+    if hid {
+        let _ = writeln!(writer);
+        let _ = writer.flush();
+    }
+    match res {
         Ok(0) | Err(_) => String::new(),
         Ok(_) => line.trim_end_matches(&['\r', '\n'][..]).to_owned(),
     }
@@ -1445,9 +1635,10 @@ pub(crate) fn scan_for_git_repos(root: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) async fn cmd_init(ctx: &CliContext, args: &[String]) {
+    let hide_tty_echo = io::stdin().is_terminal();
     let mut reader = BufReader::new(io::stdin());
     let mut writer = io::stdout();
-    if let Err(e) = run_init_with_io(ctx, args, &mut reader, &mut writer).await {
+    if let Err(e) = run_init_with_io(ctx, args, &mut reader, &mut writer, hide_tty_echo).await {
         fail(&e);
     }
 }
@@ -1457,6 +1648,7 @@ async fn run_init_with_io<R: BufRead, W: Write>(
     args: &[String],
     reader: &mut R,
     writer: &mut W,
+    hide_tty_echo: bool,
 ) -> Result<(), String> {
     let parsed = parse_init_args(args)?;
     if parsed.help {
@@ -1552,6 +1744,7 @@ async fn run_init_with_io<R: BufRead, W: Write>(
                 reader,
                 writer,
                 "Set access password (leave empty to auto-generate):",
+                hide_tty_echo,
             ),
         };
         if chosen.is_empty() {
@@ -2066,7 +2259,7 @@ mod tests {
         .collect();
         let mut input = io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
-        run_init_with_io(&ctx, &args, &mut input, &mut output)
+        run_init_with_io(&ctx, &args, &mut input, &mut output, false)
             .await
             .unwrap();
 
@@ -2132,7 +2325,7 @@ mod tests {
         for decline_input in ["n\n", ""] {
             let mut reader = io::Cursor::new(decline_input.as_bytes().to_vec());
             let mut out = Vec::<u8>::new();
-            run_init_with_io(&ctx, &[], &mut reader, &mut out)
+            run_init_with_io(&ctx, &[], &mut reader, &mut out, false)
                 .await
                 .unwrap();
             let out_str = String::from_utf8(out).unwrap();
@@ -2161,7 +2354,7 @@ mod tests {
         .collect();
         let mut empty = io::Cursor::new(Vec::<u8>::new());
         let mut out = Vec::<u8>::new();
-        run_init_with_io(&ctx, &yes_args, &mut empty, &mut out)
+        run_init_with_io(&ctx, &yes_args, &mut empty, &mut out, false)
             .await
             .unwrap();
         let (tok, enabled, port) = ctx.read_db_auth_and_port().unwrap();
@@ -2227,7 +2420,7 @@ mod tests {
         );
         let mut reader = io::Cursor::new(answers.into_bytes());
         let mut out = Vec::<u8>::new();
-        run_init_with_io(&ctx, &[], &mut reader, &mut out)
+        run_init_with_io(&ctx, &[], &mut reader, &mut out, false)
             .await
             .unwrap();
         let out_str = String::from_utf8(out).unwrap();
@@ -2259,7 +2452,7 @@ mod tests {
         let no_auth_answers = format!("y\nno-auth-box\n8557\n{}\nn\nn\nn\n", scan.display());
         let mut reader2 = io::Cursor::new(no_auth_answers.into_bytes());
         let mut out2 = Vec::<u8>::new();
-        run_init_with_io(&ctx, &[], &mut reader2, &mut out2)
+        run_init_with_io(&ctx, &[], &mut reader2, &mut out2, false)
             .await
             .unwrap();
         let out2_str = String::from_utf8(out2).unwrap();
