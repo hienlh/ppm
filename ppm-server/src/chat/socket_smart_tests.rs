@@ -64,6 +64,7 @@ async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path
     let mut turn = Turn {
         provider: Provider::Claude,
         acp: None,
+        claude_warm: None,
         cancel_origin: None,
         last_error: None,
         cards: cards.clone(),
