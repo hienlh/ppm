@@ -2061,25 +2061,32 @@ pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
         }
     }
 
-    let (available, latest) = upgrade::check_for_update().await;
+    // `update_channel` of this command's own database (`ppm config set update_channel beta`); a
+    // missing or unreadable database is the stable channel, as it is for the server's check.
+    let channel = storage::open_db_file_readonly(&ctx.home, &ctx.db_file)
+        .map(|db| upgrade::read_update_channel_from_db(&db))
+        .unwrap_or(upgrade::UpdateChannel::Stable);
+    let check = upgrade::check_for_update(channel).await;
+    let channel_name = check.channel.as_str();
+    let up_to_date = format!("  Already on the newest {channel_name} version (v{VERSION})");
     if check_only {
-        if available {
-            if let Some(ref ver) = latest {
-                println!("  Update available: v{VERSION} → v{ver}");
+        if check.available {
+            if let Some(ref ver) = check.latest {
+                println!("  Update available on the {channel_name} channel: v{VERSION} → v{ver}");
                 return;
             }
         }
-        println!("  Already on latest version (v{VERSION})");
+        println!("{up_to_date}");
         return;
     }
 
-    let Some(target_ver) = latest.filter(|_| available) else {
-        println!("  Already on latest version (v{VERSION})");
+    let Some(target_ver) = check.latest.filter(|_| check.available) else {
+        println!("{up_to_date}");
         return;
     };
 
     println!("  Upgrading from v{VERSION} to v{target_ver}...");
-    match upgrade::apply_binary_upgrade(&ctx.home).await {
+    match upgrade::apply_binary_upgrade(&ctx.home, channel).await {
         Ok(new_ver) => {
             println!("  ✓  Upgraded to v{new_ver}");
             let _ = record_restart_caller(&ctx.home, "upgrade", None);

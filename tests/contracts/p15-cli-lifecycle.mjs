@@ -902,7 +902,13 @@ for (const side of SIDES) {
     const upSame = await runCli(side, ["upgrade", "--check"]);
     check(
       `${side}: upgrade --check reports already on latest for 0.26.48`,
-      upSame.exitCode === 0 && upSame.stdout.includes("Already on latest version (v0.26.48)"),
+      upSame.exitCode === 0 &&
+        // TS b22b8718 has no update channel; Rust follows local/test (76b70b9d1), which names it.
+        upSame.stdout.includes(
+          side === "ts"
+            ? "Already on latest version (v0.26.48)"
+            : "Already on the newest stable version (v0.26.48)",
+        ),
       upSame,
     );
   }
@@ -912,10 +918,30 @@ for (const side of SIDES) {
     const upAvail = await runCli(side, ["upgrade", "--check"]);
     check(
       `${side}: upgrade --check reports available update 0.26.48 -> 0.26.100`,
-      upAvail.exitCode === 0 && upAvail.stdout.includes("Update available: v0.26.48 → v0.26.100"),
+      upAvail.exitCode === 0 &&
+        upAvail.stdout.includes(
+          side === "ts"
+            ? "Update available: v0.26.48 → v0.26.100"
+            : "Update available on the stable channel: v0.26.48 → v0.26.100",
+        ),
       upAvail,
     );
   }
+
+  // Rust follows local/test (76b70b9d1): `update_channel` of the command's own database picks the
+  // channel the check names. A `--profile`d command reads its own database, not the default one.
+  await runCli("rs", ["config", "set", "update_channel", "beta"]);
+  const upBeta = await runCli("rs", ["upgrade", "--check"]);
+  const upBetaDev = await runCli("rs", ["--profile", "dev", "upgrade", "--check"]);
+  await runCli("rs", ["config", "set", "update_channel", "stable"]);
+  check(
+    "rs: upgrade --check names the channel of the command's own database",
+    upBeta.exitCode === 0 &&
+      upBeta.stdout.includes("Update available on the beta channel: v0.26.48 → v0.26.100") &&
+      upBetaDev.exitCode === 0 &&
+      upBetaDev.stdout.includes("Update available on the stable channel: v0.26.48 → v0.26.100"),
+    { upBeta, upBetaDev },
+  );
 
   // Exercise full binary+web swap ONLY on the writable scratch copy `/scratch/upgrade-stage/ppm-server`.
   const upApply = await runCli("rs", ["upgrade"], {}, "/scratch/upgrade-stage/ppm-server");

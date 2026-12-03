@@ -977,6 +977,7 @@ pub(crate) fn open_offline_server(
         presence: Default::default(),
         notify_budget: Default::default(),
         unread_order: Default::default(),
+        memory_host: Default::default(),
         memory_waits: memory_guard::waits::MemoryWaits::for_home(home),
         memory_heavy_gate: Default::default(),
         spawn_tracker: Default::default(),
