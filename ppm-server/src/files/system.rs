@@ -70,9 +70,22 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/fs/raw", get(raw))
         .route("/api/fs/download/token", post(token))
 }
-pub(crate) fn resolve(input: &str) -> Result<PathBuf, Failure> {
+fn resolve_with_home(
+    input: &str,
+    home_env: Option<&std::ffi::OsStr>,
+    userprofile_env: Option<&std::ffi::OsStr>,
+    win32: bool,
+) -> Result<PathBuf, Failure> {
     let home = || {
-        std::env::var_os("HOME")
+        home_env
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                if win32 {
+                    userprofile_env.filter(|v| !v.is_empty())
+                } else {
+                    None
+                }
+            })
             .map(PathBuf::from)
             .ok_or_else(|| bad("HOME required"))
     };
@@ -99,6 +112,16 @@ pub(crate) fn resolve(input: &str) -> Result<PathBuf, Failure> {
         }
     }
     Ok(out)
+}
+pub(crate) fn resolve(input: &str) -> Result<PathBuf, Failure> {
+    let home_env = std::env::var_os("HOME");
+    let userprofile_env = std::env::var_os("USERPROFILE");
+    resolve_with_home(
+        input,
+        home_env.as_deref(),
+        userprofile_env.as_deref(),
+        cfg!(windows),
+    )
 }
 pub(crate) async fn with_path<T: Send + 'static>(
     s: Server,
@@ -320,5 +343,41 @@ async fn raw(
             }
             response
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn resolve_tilde_falls_back_to_userprofile_on_windows() {
+        let up = OsStr::new("/win/users/alice");
+        assert_eq!(
+            resolve_with_home("~", None, Some(up), true).unwrap(),
+            PathBuf::from("/win/users/alice")
+        );
+        assert_eq!(
+            resolve_with_home("~", Some(OsStr::new("")), Some(up), true).unwrap(),
+            PathBuf::from("/win/users/alice")
+        );
+        assert_eq!(
+            resolve_with_home("~/docs/../notes.txt", None, Some(up), true).unwrap(),
+            PathBuf::from("/win/users/alice/notes.txt")
+        );
+        assert_eq!(
+            resolve_with_home("~\\notes.txt", None, Some(up), true).unwrap(),
+            PathBuf::from("/win/users/alice/notes.txt")
+        );
+        // HOME takes precedence when non-empty.
+        assert_eq!(
+            resolve_with_home("~", Some(OsStr::new("/custom/home")), Some(up), true).unwrap(),
+            PathBuf::from("/custom/home")
+        );
+        // Non-Windows ignores USERPROFILE when HOME is unset.
+        assert!(resolve_with_home("~", None, Some(up), false).is_err());
+        // Missing both returns error on Windows too.
+        assert!(resolve_with_home("~", None, None, true).is_err());
     }
 }
