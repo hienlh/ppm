@@ -1,13 +1,12 @@
 {
   "name": "ppm-console-ui",
-  "version": "0.27.0-beta.1",
+  "version": "1.0.0",
   "minProtocol": 1,
-  "protocol": 1,
   "files": [
     {
       "path": "index.html",
       "size": 1116,
-      "sha256": "09a2aa73d14aec431fa8f0af5f17a944f36eaecf9b8453a1ba2dd13eec53989c"
+      "sha256": "d2386f2d14264a168feb196fe8a7450db762edf59770297ddd23997748fff113"
     },
     {
       "path": "viewer-6IgcOCM7.woff2",
@@ -25,6 +24,16 @@
       "sha256": "19f9c92546aa300c312235e3125af1b81394d8db9a4bc4a425cd5b641d2d54e1"
     },
     {
+      "path": "viewer-C1KpzCOp.css",
+      "size": 70133,
+      "sha256": "4cb57921b5d4e64d6fda4ab1c5c8c1f12539ca69ebaf7752169d0fe2a3e7d73f"
+    },
+    {
+      "path": "viewer-CRVrpysI.js",
+      "size": 519311,
+      "sha256": "4989d7f792dd1e7b1d7f2bf20952136ba605e31d5e9132e760295b6f2a21db01"
+    },
+    {
       "path": "viewer-DC-KSUi6.woff2",
       "size": 16512,
       "sha256": "824f485b5d26e2f2da3c2b236132ece1bc8e4e43373452950bb0e40548b4313f"
@@ -33,16 +42,6 @@
       "path": "viewer-DjL33-gN.woff2",
       "size": 7420,
       "sha256": "2317fa4bb293c9c0b110e18315d529235c47a0ddd3338cea3d8c7955e927899e"
-    },
-    {
-      "path": "viewer-DmupQf97.js",
-      "size": 518378,
-      "sha256": "f893f6245902c03d7e6110f305e52ad89c8e4d40dbd085f7923bd3aeb1726d0e"
-    },
-    {
-      "path": "viewer-Dw23xIkl.css",
-      "size": 69856,
-      "sha256": "a622ed482a314d4abf4eb0e92788c6da845e19b1c1d6f71194cac0d9e298569c"
     }
   ]
 }
