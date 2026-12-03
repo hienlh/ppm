@@ -218,7 +218,7 @@ pub(super) mod macos {
 // ---- Windows process handle + creation-time verification + Job Object ----
 
 #[cfg(windows)]
-pub(super) mod win {
+pub(crate) mod win {
     use std::ffi::c_void;
     use std::io;
 
@@ -348,13 +348,13 @@ pub(super) mod win {
         }
     }
 
-    pub(in crate::terminal) struct PinnedProcess {
+    pub(crate) struct PinnedProcess {
         handle: OwnedHandle,
         creation_time: Option<(u32, u32)>,
     }
 
     impl PinnedProcess {
-        pub(in crate::terminal) fn open(pid: u32, for_job: bool) -> io::Result<Self> {
+        pub(crate) fn open(pid: u32, for_job: bool) -> io::Result<Self> {
             let mut access =
                 PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
             if for_job {
@@ -366,6 +366,25 @@ pub(super) mod win {
                 handle,
                 creation_time,
             })
+        }
+
+        /// Opens `pid` and terminates it only if it is still live and its `FILETIME` creation
+        /// ticks match `expected_ticks` (when provided), preventing a reused PID from being hit.
+        pub(crate) fn terminate_if_matches(pid: u32, expected_ticks: Option<u64>) -> bool {
+            let Ok(proc) = Self::open(pid, false) else {
+                return false;
+            };
+            if let Some(expected) = expected_ticks {
+                if proc.creation_time_100ns() != Some(expected) {
+                    return false;
+                }
+            }
+            proc.terminate()
+        }
+
+        pub(crate) fn creation_time_100ns(&self) -> Option<u64> {
+            self.creation_time
+                .map(|(low, high)| (u64::from(high) << 32) | u64::from(low))
         }
 
         fn is_same_live(&self) -> bool {
@@ -380,7 +399,7 @@ pub(super) mod win {
             }
         }
 
-        pub(in crate::terminal) fn terminate(&self) -> bool {
+        pub(crate) fn terminate(&self) -> bool {
             if !self.is_same_live() {
                 return false;
             }
@@ -388,10 +407,10 @@ pub(super) mod win {
         }
     }
 
-    pub(in crate::terminal) struct JobObject(OwnedHandle);
+    pub(crate) struct JobObject(OwnedHandle);
 
     impl JobObject {
-        pub(in crate::terminal) fn create_and_assign(process: &PinnedProcess) -> Option<Self> {
+        pub(crate) fn create_and_assign(process: &PinnedProcess) -> Option<Self> {
             let handle =
                 OwnedHandle::from_raw(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })
                     .ok()?;
@@ -413,7 +432,7 @@ pub(super) mod win {
             }
         }
 
-        pub(in crate::terminal) fn terminate(&self) {
+        pub(crate) fn terminate(&self) {
             unsafe {
                 let _ = TerminateJobObject(self.0.as_raw(), 1);
             }
