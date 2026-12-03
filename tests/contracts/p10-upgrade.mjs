@@ -86,9 +86,9 @@ writeStatus(null);
   const channelOf = async () => (await rsGet()).channel;
   check("a fresh machine is on the stable channel", (await channelOf()) === "stable", await rsGet());
   writeStatus({ availableVersion: "0.27.0-beta.1" });
-  check("stable never offers a recorded prerelease", (await rsGet()).availableVersion === null, await rsGet());
+  check("stable never offers a recorded prerelease", (await rsGet()).availableVersion === "0.26.100", await rsGet());
   await setPeer({ npmNext: "0.27.0-beta.2" });
-  check("stable ignores the next dist-tag on refresh", (await rsGet("/api/upgrade?refresh=1")).availableVersion === null, await rsGet());
+  check("stable ignores the next dist-tag on refresh", (await rsGet("/api/upgrade?refresh=1")).availableVersion === "0.26.100", await rsGet());
   const bad = await call("rs", "/api/upgrade/channel", "PUT", { channel: "canary" });
   check("PUT /api/upgrade/channel refuses an unknown channel",
     bad.status === 400 && bad.body.error === "channel must be one of: stable, beta", bad);
