@@ -39,7 +39,11 @@ function peer() {
           : { update_id: nextUpdate++, callback_query: { id: "cq" + nextUpdate, ...body } };
         updates.push(update);
         for (const wake of waiters.splice(0)) wake();
-        return Response.json({ ok: true, update_id: update.update_id });
+        return Response.json({
+          ok: true,
+          update_id: update.update_id,
+          ...(update.message ? { message_id: update.message.message_id } : {}),
+        });
       }
       const fileMatch = /^\/file\/bot([^/]+)\/(.+)$/.exec(url.pathname);
       if (fileMatch && req.method === "GET") {
@@ -88,7 +92,8 @@ function peer() {
         }
         return Response.json({ ok: true, result: updates.filter((u) => u.update_id >= offset) });
       }
-      seen.push({ method, body });
+      const entry: any = { method, body };
+      seen.push(entry);
       const next = scripted[method]?.shift();
       if (next) return Response.json(next.body, { status: next.status });
       if (method === "getMe") return Response.json({ ok: true, result: { id: 1, is_bot: true, first_name: "Fixture", username: "fixture_bot" } });
@@ -97,7 +102,11 @@ function peer() {
         if (!f) return Response.json({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }, { status: 400 });
         return Response.json({ ok: true, result: { file_id: body.file_id, file_path: f.file_path, file_size: f.bytes.byteLength } });
       }
-      if (method === "sendMessage" || method === "sendDocument") return Response.json({ ok: true, result: { message_id: nextMessage++ } });
+      if (method === "sendMessage" || method === "sendDocument") {
+        const message_id = nextMessage++;
+        entry.message_id = message_id;
+        return Response.json({ ok: true, result: { message_id } });
+      }
       if (["answerCallbackQuery", "editMessageReplyMarkup", "editMessageText", "setMyCommands", "pinChatMessage", "unpinChatMessage", "deleteMessage"].includes(method)) return Response.json({ ok: true, result: true });
       return Response.json({ ok: false, error_code: 404, description: "Not Found" }, { status: 404 });
     },

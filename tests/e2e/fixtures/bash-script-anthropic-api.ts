@@ -36,6 +36,7 @@ export interface BashScriptApi {
   stop: () => void;
   requests: ScriptedRequest[];
   prompts: string[];
+  nextReplies: { match?: string; text: string }[];
 }
 
 const enc = new TextEncoder();
@@ -132,6 +133,7 @@ const resultText = (content: unknown): string =>
 export function startBashScriptApi(): BashScriptApi {
   const requests: ScriptedRequest[] = [];
   const prompts: string[] = [];
+  const nextReplies: { match?: string; text: string }[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -166,6 +168,11 @@ export function startBashScriptApi(): BashScriptApi {
         await Bun.sleep(8000);
         return reply({type:"text",text:"fixture completed without cancellation"});
       }
+      const nextIdx = nextReplies.findIndex((r) => !r.match || lastText.includes(r.match) || system.includes(r.match));
+      if (nextIdx >= 0) {
+        const [queued] = nextReplies.splice(nextIdx, 1);
+        return reply({ type: "text", text: queued!.text });
+      }
       let scriptAt = -1;
       let calls: ToolCall[] = [];
       messages.forEach((m, i) => {
@@ -186,11 +193,13 @@ export function startBashScriptApi(): BashScriptApi {
         record.answeredWith = calls[done]!;
         return reply({ type: "tool_use", call: calls[done]! });
       }
+      const lastEchoed = echoOf(lastText);
+      if (lastEchoed.length) return reply({ type: "text", text: lastEchoed.join("\n") });
       const echoed = echoOf(textOf(messages[scriptAt]?.content));
       if (echoed.length) return reply({ type: "text", text: echoed.join("\n") });
       const followup = JSON.stringify(messages).includes("fixture background follow-up");
       return reply({ type: "text", text: followup ? "FOLLOW-UP RECEIVED" : "DONE" });
     },
   });
-  return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests, prompts };
+  return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests, prompts, nextReplies };
 }

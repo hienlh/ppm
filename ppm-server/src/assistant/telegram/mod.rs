@@ -25,6 +25,7 @@ pub mod followup_format;
 pub mod inbound;
 pub mod markdown;
 pub mod mirror;
+pub mod own_answers;
 pub mod path_links;
 pub mod photos;
 pub mod poller;
@@ -32,6 +33,7 @@ pub mod ports;
 pub mod question_wizard;
 pub mod questions;
 pub mod redact;
+pub mod reply_quote;
 pub mod send_queue;
 pub mod settings;
 pub mod state;
@@ -52,6 +54,8 @@ pub mod typed_answers;
 pub mod voice;
 pub mod voice_card;
 pub mod voice_live;
+pub mod wait_notes;
+pub mod wake_gate;
 pub mod watch_relay;
 
 use crate::{

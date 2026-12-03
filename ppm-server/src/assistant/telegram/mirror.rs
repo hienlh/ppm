@@ -8,16 +8,19 @@ use super::{
     backend::Backend,
     cards_desk::CardsDesk,
     client::strip_html,
+    own_answers::{record_answer_message, rename_answer_session, AnswerTurn},
     ports::{ChatControl, Lifecycle, Outcome as TurnOutcome},
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
     state::Store,
     turn_renderer::{Deps as RenderDeps, Renderer},
+    wait_notes::{AssistantTelegramWaitNotes, WaitNotesDeps, WAIT_NOTE_AFTER_MS},
+    wake_gate::{Held, WakeTurnGate, MANAGER_NEWS_LINE, WATCH_NEWS_LINE},
 };
-use crate::notifications::escape_html;
+use crate::{assistant::wake::NEWS_OPENER, notifications::escape_html};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 use tokio::sync::broadcast;
 
@@ -58,6 +61,14 @@ struct Inner {
     chats: Mutex<HashMap<String, (i64, Vec<String>)>>,
     /// One renderer per session and chat while a turn is being written.
     turns: Mutex<HashMap<(String, String), Renderer>>,
+    /// The running turn of each session as its answer messages are recorded in `own_answers`.
+    answer_turns: Mutex<HashMap<String, AnswerTurn>>,
+    /// Holds wake turns until they say something other than `[no reply]`.
+    wake_gate: Mutex<WakeTurnGate>,
+    /// Draft-only wait lines while a turn sits in a `wait: true` session tool call.
+    wait_notes: OnceLock<AssistantTelegramWaitNotes>,
+    /// Whether the session's running turn has carried outside text (`assistant_provenance.is_untrusted`).
+    turn_untrusted: Mutex<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
     /// The approval and question cards; none until the bridge hands them over.
     approvals: Mutex<Option<ApprovalCards>>,
     /// The pinned card desk; database approval notices leave it when their approval resolves.
@@ -76,7 +87,7 @@ impl Mirror {
         store: Store,
         now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
-        Self(Arc::new(Inner {
+        let inner = Arc::new(Inner {
             backend,
             control,
             queue,
@@ -84,11 +95,26 @@ impl Mirror {
             now_ms,
             chats: Mutex::default(),
             turns: Mutex::default(),
+            answer_turns: Mutex::default(),
+            wake_gate: Mutex::default(),
+            wait_notes: OnceLock::new(),
+            turn_untrusted: Mutex::default(),
             approvals: Mutex::default(),
             desk: Mutex::default(),
             prime_paths: Mutex::default(),
             silence: Mutex::default(),
-        }))
+        });
+        let weak: Weak<Inner> = Arc::downgrade(&inner);
+        let wait_notes = AssistantTelegramWaitNotes::new(WaitNotesDeps {
+            renderers: Arc::new(move |session_id| {
+                weak.upgrade().map(|i| i.live(session_id)).unwrap_or_default()
+            }),
+            describe_chat: None,
+            after_ms: WAIT_NOTE_AFTER_MS,
+            set_timer: None,
+        });
+        let _ = inner.wait_notes.set(wait_notes);
+        Self(inner)
     }
 
     /// The cards the session's approvals and questions are shown on.
@@ -109,6 +135,18 @@ impl Mirror {
     /// Whether the user is at PPM, so mirrored lines and turns go out silently while they are.
     pub fn set_silence(&self, silence: Silence) {
         *self.0.silence.lock().unwrap() = Some(silence);
+    }
+
+    /// Checks whether a session's running turn carries outside text (`assistant_provenance.is_untrusted`).
+    pub fn set_turn_untrusted(&self, f: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
+        *self.0.turn_untrusted.lock().unwrap() = Some(f);
+    }
+
+    /// Describes a target session for draft wait lines (`“Title” in project`).
+    pub fn set_describe_chat(&self, f: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>) {
+        if let Some(wn) = self.0.wait_notes.get() {
+            wn.set_describe_chat(f);
+        }
     }
 
     /// Reads the bus until it closes or the task is aborted.
@@ -147,35 +185,60 @@ impl Mirror {
         let inner = &self.0;
         match event {
             Lifecycle::UserMessage { session_id, text, origin, image_count, .. } => {
-                let line = match origin.as_str() {
-                    "ws" => {
-                        let stripped = crate::speech::voice_hints::strip_trailing_user_blocks(&text);
-                        let plain = crate::speech::voice_hints::voice_plain_text(&stripped);
-                        format!(
-                            "🖥 <i>(PPM)</i> {}{}",
-                            escape_html(&redact_for_telegram(&strip_html(plain.trim()))),
-                            if image_count > 0 { format!(" <i>[+{image_count} image{}]</i>", if image_count == 1 { "" } else { "s" }) } else { String::new() }
-                        )
-                    }
-                    "watch" => "🔔 PPM: news about a watched chat".to_owned(),
+                let chats = inner.chats_for(&session_id);
+                if chats.is_empty() {
+                    return;
+                }
+                // A turn PPM started waits until it has something to say (see WakeTurnGate).
+                if origin == "watch" {
+                    let line = if text.contains(NEWS_OPENER) {
+                        MANAGER_NEWS_LINE
+                    } else {
+                        WATCH_NEWS_LINE
+                    };
+                    inner.wake_gate.lock().unwrap().hold(&session_id, Some(line.to_owned()));
+                    return;
+                }
+                // Record the answer turn while provenance is live, even before the first stream chunk.
+                let _ = inner.answer_turn(&session_id);
+                inner.check_trust(&session_id);
+                if origin != "ws" {
                     // A message from Telegram is already on the phone; schedules and sessions speak through their answer.
-                    _ => return,
-                };
-                let silence = inner.silence.lock().unwrap().clone();
-                let silent_flag: Option<Arc<dyn Fn() -> bool + Send + Sync>> = silence.map(|s| {
-                    if origin == "ws" { s.enabled } else { s.in_ppm }
-                });
-                for chat in inner.chats_for(&session_id) {
-                    let mut opts = SendTaskOptions::new("PPM line");
-                    opts.resend_once = false;
-                    opts.silent = silent_flag.clone();
-                    let task = send_message_task(&inner.queue, &chat, Message { html: line.clone(), markup: None, fallback_html: None, reply_to: None }, opts);
-                    inner.queue.enqueue(&chat, task);
+                    return;
+                }
+                let stripped = crate::speech::voice_hints::strip_trailing_user_blocks(&text);
+                let body = crate::speech::voice_hints::voice_plain_text(&stripped);
+                let line = format!(
+                    "🖥 <i>(PPM)</i> {}{}",
+                    escape_html(&redact_for_telegram(&strip_html(body.trim()))),
+                    if image_count > 0 { format!(" <i>[+{image_count} image{}]</i>", if image_count == 1 { "" } else { "s" }) } else { String::new() }
+                );
+                for chat in chats {
+                    inner.enqueue_line(&chat, line.clone(), "ws");
                 }
             }
             Lifecycle::Stream { session_id, event } => {
                 // A subagent's words are not the answer.
                 if event.get("parentToolUseId").is_some_and(|v| !v.is_null()) {
+                    return;
+                }
+                let held = inner.wake_gate.lock().unwrap().is_held(&session_id);
+                if held {
+                    match event["type"].as_str() {
+                        Some("tool_use") => {
+                            if let Some(tool) = event["tool"].as_str().or(event["name"].as_str()) {
+                                inner.wake_gate.lock().unwrap().tool(&session_id, tool);
+                            }
+                        }
+                        Some("text") => {
+                            let delta = event["content"].as_str().or(event["text"].as_str()).unwrap_or("");
+                            let released = inner.wake_gate.lock().unwrap().text(&session_id, delta);
+                            if let Some(h) = released {
+                                inner.release_wake(&session_id, h);
+                            }
+                        }
+                        _ => {}
+                    }
                     return;
                 }
                 match event["type"].as_str() {
@@ -185,7 +248,18 @@ impl Mirror {
                     }
                     Some("tool_use") => {
                         if let Some(tool) = event["tool"].as_str().or(event["name"].as_str()) {
+                            inner.check_trust(&session_id);
                             inner.each_renderer(&session_id, |r| r.tool(tool));
+                            if !inner.live(&session_id).is_empty() {
+                                if let Some(wn) = inner.wait_notes.get() {
+                                    wn.tool_started(&session_id, &event);
+                                }
+                            }
+                        }
+                    }
+                    Some("tool_result") => {
+                        if let Some(wn) = inner.wait_notes.get() {
+                            wn.tool_ended(event["toolUseId"].as_str());
                         }
                     }
                     _ => {}
@@ -195,6 +269,26 @@ impl Mirror {
                 // A message queued behind this one keeps the turn going: its answer is written when that ends.
                 if turn_still_running {
                     return;
+                }
+                if let Some(wn) = inner.wait_notes.get() {
+                    wn.turn_ended(&session_id);
+                }
+                let (was_held, released) = {
+                    let mut gate = inner.wake_gate.lock().unwrap();
+                    if gate.is_held(&session_id) {
+                        (true, gate.end_with_final(&session_id, outcome.clone(), final_text.as_deref()))
+                    } else {
+                        (false, None)
+                    }
+                };
+                if was_held {
+                    match released {
+                        Some(held) => inner.release_wake(&session_id, held),
+                        None => {
+                            inner.answer_turns.lock().unwrap().remove(&session_id);
+                            return;
+                        }
+                    }
                 }
                 let footer = match outcome {
                     TurnOutcome::Failed => format!("⚠️ {}", escape_html(&redact_for_telegram(error.as_deref().unwrap_or("The turn failed.")))),
@@ -212,19 +306,33 @@ impl Mirror {
                                 if footer.is_empty() {
                                     continue;
                                 }
-                                let r = inner.renderer(&chat, origin.as_deref());
+                                let r = inner.renderer(&session_id, &chat, origin.as_deref());
                                 r.finish(&footer);
                                 continue;
                             };
-                            let r = inner.renderer(&chat, origin.as_deref());
+                            let r = inner.renderer(&session_id, &chat, origin.as_deref());
                             r.text(text);
                             r
                         }
                     };
                     renderer.finish(&footer);
                 }
+                // The final pages go out after this, recorded against the turn as it was judged during it.
+                inner.answer_turns.lock().unwrap().remove(&session_id);
             }
             Lifecycle::Migrated { old_session_id, new_session_id } => {
+                inner.wake_gate.lock().unwrap().rename(&old_session_id, &new_session_id);
+                if let Some(wn) = inner.wait_notes.get() {
+                    wn.renamed(&old_session_id, &new_session_id);
+                }
+                rename_answer_session(&old_session_id, &new_session_id);
+                {
+                    let mut at = inner.answer_turns.lock().unwrap();
+                    if let Some(turn) = at.remove(&old_session_id) {
+                        turn.set_session_id(&new_session_id);
+                        at.insert(new_session_id.clone(), turn);
+                    }
+                }
                 let mut turns = inner.turns.lock().unwrap();
                 let moved: Vec<_> = turns.keys().filter(|(s, _)| *s == old_session_id).cloned().collect();
                 for key in moved {
@@ -269,9 +377,81 @@ impl Inner {
         chats
     }
 
-    fn renderer(&self, chat: &str, origin: Option<&str>) -> Renderer {
+    fn answer_turn(&self, session_id: &str) -> AnswerTurn {
+        let mut map = self.answer_turns.lock().unwrap();
+        map.entry(session_id.to_owned())
+            .or_insert_with(|| AnswerTurn::new(session_id, true))
+            .clone()
+    }
+
+    fn check_trust(&self, session_id: &str) {
+        let turn = self.answer_turns.lock().unwrap().get(session_id).cloned();
+        let Some(turn) = turn else { return };
+        if !turn.is_trusted() {
+            return;
+        }
+        let checker = self.turn_untrusted.lock().unwrap().clone();
+        let untrusted = checker.map(|f| f(session_id)).unwrap_or(true);
+        if untrusted {
+            turn.mark_untrusted();
+        }
+    }
+
+    fn enqueue_line(&self, chat: &str, html: String, origin: &str) {
+        let silence = self.silence.lock().unwrap().clone();
+        let silent_flag: Option<Arc<dyn Fn() -> bool + Send + Sync>> = silence.map(|s| {
+            if origin == "ws" { s.enabled } else { s.in_ppm }
+        });
+        let mut opts = SendTaskOptions::new("PPM line");
+        opts.resend_once = false;
+        opts.silent = silent_flag;
+        let task = send_message_task(&self.queue, chat, Message { html, markup: None, fallback_html: None, reply_to: None }, opts);
+        self.queue.enqueue(chat, task);
+    }
+
+    fn live(&self, session_id: &str) -> Vec<Renderer> {
+        let allowed = self.chats_for(session_id);
+        let turns = self.turns.lock().unwrap();
+        turns
+            .iter()
+            .filter(|((s, c), r)| s == session_id && allowed.contains(c) && !r.is_finished())
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+
+    fn release_wake(&self, session_id: &str, held: Held) {
+        let line = held.line.unwrap_or_else(|| WATCH_NEWS_LINE.to_owned());
+        for chat in self.chats_for(session_id) {
+            self.enqueue_line(&chat, line.clone(), "watch");
+            let key = (session_id.to_owned(), chat.clone());
+            let renderer = {
+                let mut turns = self.turns.lock().unwrap();
+                match turns.get(&key) {
+                    Some(r) if !r.is_finished() => r.clone(),
+                    _ => {
+                        let r = self.renderer(session_id, &chat, Some("watch"));
+                        r.start();
+                        turns.insert(key, r.clone());
+                        r
+                    }
+                }
+            };
+            for tool in &held.tools {
+                renderer.tool(tool);
+            }
+            if !held.text.is_empty() {
+                renderer.text(&held.text);
+            }
+        }
+    }
+
+    fn renderer(&self, session_id: &str, chat: &str, origin: Option<&str>) -> Renderer {
         let backend = self.backend.clone();
         let silence = self.silence.lock().unwrap().clone();
+        let turn = self.answer_turn(session_id);
+        self.check_trust(session_id);
+        let chat_for_msg = chat.to_owned();
+        let turn_for_msg = turn;
         Renderer::new(RenderDeps {
             queue: self.queue.clone(),
             state: self.store.clone(),
@@ -279,6 +459,9 @@ impl Inner {
             origin: origin.unwrap_or("ws").to_owned(),
             show_tool_calls: Arc::new(move || backend.show_tool_calls()),
             on_delivered: None,
+            on_message: Some(Arc::new(move |msg_id| {
+                record_answer_message(&chat_for_msg, msg_id, turn_for_msg.clone());
+            })),
             now_ms: self.now_ms.clone(),
             prime_paths: self.prime_paths.lock().unwrap().clone(),
             silent: turn_silence(origin, silence.as_ref()),
@@ -295,13 +478,14 @@ impl Inner {
                 match turns.get(&key) {
                     Some(r) if !r.is_finished() => r.clone(),
                     _ => {
-                        let r = self.renderer(&chat, origin.as_deref());
+                        let r = self.renderer(session_id, &chat, origin.as_deref());
                         r.start();
                         turns.insert(key, r.clone());
                         r
                     }
                 }
             };
+            self.check_trust(session_id);
             f(&renderer);
         }
     }
@@ -386,7 +570,14 @@ mod tests {
             });
         }
         r.queue.when_idle().await;
-        assert_eq!(r.fake.texts(), ["🖥 <i>(PPM)</i> deploy it <i>[+2 images]</i>", "🔔 PPM: news about a watched chat"]);
+        // Watch line is held by WakeTurnGate until the turn speaks something other than `[no reply]`.
+        assert_eq!(r.fake.texts(), ["🖥 <i>(PPM)</i> deploy it <i>[+2 images]</i>"]);
+        r.mirror.handle(text("Actual news"));
+        r.queue.when_idle().await;
+        assert_eq!(
+            r.fake.texts(),
+            ["🖥 <i>(PPM)</i> deploy it <i>[+2 images]</i>", "🔔 PPM: news about a watched chat", "Actual news …"]
+        );
     }
 
     #[tokio::test]
@@ -510,12 +701,15 @@ mod tests {
             in_ppm: Arc::new(move || p_ref.load(Ordering::SeqCst)),
         });
 
-        // ws line is silent whenever switch is on (even if in_ppm is false); watch line follows in_ppm.
+        // ws line is silent whenever switch is on (even if in_ppm is false); watch line follows in_ppm once released.
         r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), text: "from ppm".into(), origin: "ws".into(), trace_origin: None, image_count: 0 });
         r.mirror.handle(Lifecycle::UserMessage { session_id: "s1".into(), text: "news".into(), origin: "watch".into(), trace_origin: None, image_count: 0 });
+        r.mirror.handle(text("watch update"));
+        r.queue.when_idle().await;
+        r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("watch")));
         r.queue.when_idle().await;
         let sends = r.fake.sent("sendMessage");
-        assert_eq!(sends.len(), 2);
+        assert_eq!(sends.len(), 4);
         assert_eq!(sends[0]["disable_notification"], true, "ws mirrored line follows enabled()");
         assert!(sends[1].get("disable_notification").is_none(), "watch line follows in_ppm()");
 
@@ -526,10 +720,10 @@ mod tests {
         r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("ws")));
         r.queue.when_idle().await;
         let sends = r.fake.sent("sendMessage");
-        assert_eq!(sends.len(), 4);
-        assert_eq!(sends[2]["disable_notification"], true, "ws draft silent");
-        assert!(sends[3].get("disable_notification").is_none(), "ws final loud when away");
-        assert_eq!(r.fake.sent("deleteMessage").len(), 1);
+        assert_eq!(sends.len(), 6);
+        assert_eq!(sends[4]["disable_notification"], true, "ws draft silent");
+        assert!(sends[5].get("disable_notification").is_none(), "ws final loud when away");
+        assert_eq!(r.fake.sent("deleteMessage").len(), 2);
 
         // telegram turn stays loud even when enabled=true && in_ppm=true.
         in_ppm.store(true, Ordering::SeqCst);
@@ -539,8 +733,8 @@ mod tests {
         r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("telegram")));
         r.queue.when_idle().await;
         let sends = r.fake.sent("sendMessage");
-        assert_eq!(sends.len(), 5);
-        assert!(sends[4].get("disable_notification").is_none(), "telegram turn is never silent");
+        assert_eq!(sends.len(), 7);
+        assert!(sends[6].get("disable_notification").is_none(), "telegram turn is never silent");
 
         // unknown origin (None) follows in_ppm(): silent while at PPM, edits in place.
         *r.control.0.lock().unwrap() = None;
@@ -549,8 +743,161 @@ mod tests {
         r.mirror.handle(ended(TurnOutcome::Done, None, false, None));
         r.queue.when_idle().await;
         let sends = r.fake.sent("sendMessage");
-        assert_eq!(sends.len(), 6);
-        assert_eq!(sends[5]["disable_notification"], true);
-        assert_eq!(r.fake.sent("deleteMessage").len(), 1, "silent unknown-origin turn edits in place");
+        assert_eq!(sends.len(), 8);
+        assert_eq!(sends[7]["disable_notification"], true);
+        assert_eq!(r.fake.sent("deleteMessage").len(), 2, "silent unknown-origin turn edits in place");
+    }
+
+    #[tokio::test]
+    async fn wake_gate_suppresses_no_reply_and_releases_manager_news_in_order() {
+        let r = rig();
+        r.mirror.handle(Lifecycle::UserMessage {
+            session_id: "s1".into(),
+            text: NEWS_OPENER.into(),
+            origin: "watch".into(),
+            trace_origin: None,
+            image_count: 0,
+        });
+        r.mirror.handle(Lifecycle::Stream {
+            session_id: "s1".into(),
+            event: json!({"type":"tool_use","tool":"projects_list"}),
+        });
+        r.mirror.handle(text("[no "));
+        r.mirror.handle(text("reply]"));
+        r.mirror.handle(Lifecycle::TurnEnded {
+            session_id: "s1".into(),
+            outcome: TurnOutcome::Done,
+            final_text: Some("[no reply]".into()),
+            error: None,
+            cancelled_by: None,
+            turn_still_running: false,
+            origin: Some("watch".into()),
+            stop: None,
+        });
+        r.queue.when_idle().await;
+        assert!(r.fake.texts().is_empty(), "silent [no reply] wake turn sends zero Telegram messages");
+
+        // Real manager news releases MANAGER_NEWS_LINE, held tools, and text in order.
+        r.mirror.handle(Lifecycle::UserMessage {
+            session_id: "s1".into(),
+            text: NEWS_OPENER.into(),
+            origin: "watch".into(),
+            trace_origin: None,
+            image_count: 0,
+        });
+        r.mirror.handle(Lifecycle::Stream {
+            session_id: "s1".into(),
+            event: json!({"type":"tool_use","tool":"ppm_status"}),
+        });
+        r.mirror.handle(text("Both projects failed tests."));
+        r.queue.when_idle().await;
+        r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("watch")));
+        r.queue.when_idle().await;
+        let texts = r.fake.texts();
+        assert_eq!(texts[0], MANAGER_NEWS_LINE);
+        assert!(texts.last().unwrap().contains("Both projects failed tests."));
+        assert!(texts.last().unwrap().contains("ppm_status"));
+    }
+
+    #[tokio::test]
+    async fn mirror_records_own_answers_and_flips_trust_on_outside_tool() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fake = Fake::new();
+        let queue = SendQueue::new(Arc::new(unthrottled(&fake)), Options { can_send: Arc::new(|_| true), scale: |_| Duration::ZERO });
+        let backend = FakeBackend::default();
+        *backend.chats.lock().unwrap() = vec!["501".into()];
+        let control = Arc::new(Control(Mutex::new(Some("telegram".into()))));
+        let mirror = Mirror::new(
+            Arc::new(backend),
+            control,
+            queue.clone(),
+            Store::new(State::default(), Arc::new(|_| {})),
+            Arc::new(|| 0),
+        );
+        let untrusted = Arc::new(AtomicBool::new(false));
+        let u_ref = untrusted.clone();
+        mirror.set_turn_untrusted(Arc::new(move |_| u_ref.load(Ordering::SeqCst)));
+
+        // Clean turn: message recorded as trusted for session "own-mirror-s1".
+        mirror.handle(Lifecycle::UserMessage {
+            session_id: "own-mirror-s1".into(),
+            text: "hi".into(),
+            origin: "telegram".into(),
+            trace_origin: None,
+            image_count: 0,
+        });
+        mirror.handle(Lifecycle::Stream {
+            session_id: "own-mirror-s1".into(),
+            event: json!({"type":"text","content":"clean answer"}),
+        });
+        queue.when_idle().await;
+        // Fake::new() allocates message_id 101 to the first sendMessage.
+        let first_id = 101;
+        assert_eq!(fake.sent("sendMessage").len(), 1);
+        assert_eq!(
+            super::super::own_answers::answer_message("501", first_id),
+            Some(super::super::own_answers::AnswerSnapshot {
+                session_id: "own-mirror-s1".into(),
+                trusted: true,
+            })
+        );
+
+        // Mid-turn outside read flips the already-sent message to untrusted in place.
+        untrusted.store(true, Ordering::SeqCst);
+        mirror.handle(Lifecycle::Stream {
+            session_id: "own-mirror-s1".into(),
+            event: json!({"type":"tool_use","tool":"Read","toolUseId":"t1","input":{}}),
+        });
+        assert_eq!(
+            super::super::own_answers::answer_message("501", first_id),
+            Some(super::super::own_answers::AnswerSnapshot {
+                session_id: "own-mirror-s1".into(),
+                trusted: false,
+            })
+        );
+
+        // Migration renames recorded own answers to the new session id.
+        mirror.handle(Lifecycle::Migrated {
+            old_session_id: "own-mirror-s1".into(),
+            new_session_id: "own-mirror-s2".into(),
+        });
+        assert_eq!(
+            super::super::own_answers::answer_message("501", first_id),
+            Some(super::super::own_answers::AnswerSnapshot {
+                session_id: "own-mirror-s2".into(),
+                trusted: false,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn mirror_wait_notes_edit_draft_and_clear_on_tool_result() {
+        let r = rig();
+        let wn = r.mirror.0.wait_notes.get().unwrap();
+        wn.set_after_ms(10);
+        r.mirror.set_describe_chat(Arc::new(|id| (id == "child-1").then(|| "“Worker” in demo".into())));
+        r.mirror.handle(Lifecycle::Stream {
+            session_id: "s1".into(),
+            event: json!({"type":"tool_use","tool":"mcp__ppm-sessions__send_to_session","toolUseId":"w1","input":{"session_id":"child-1","wait":true}}),
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        r.queue.when_idle().await;
+        let edits: Vec<String> = r
+            .fake
+            .sent("editMessageText")
+            .iter()
+            .map(|b| b["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            edits.iter().any(|t| t.contains("⏳ <i>Waiting for the chat “Worker” in demo to answer…</i>")),
+            "expected wait note on draft: {edits:?}"
+        );
+        r.mirror.handle(Lifecycle::Stream {
+            session_id: "s1".into(),
+            event: json!({"type":"tool_result","toolUseId":"w1"}),
+        });
+        r.queue.when_idle().await;
+        let last_edit = r.fake.sent("editMessageText").last().unwrap()["text"].as_str().unwrap().to_owned();
+        assert!(!last_edit.contains("⏳"), "tool_result clears wait note: {last_edit}");
     }
 }
