@@ -574,6 +574,7 @@ mod tests {
         // Encrypt tokens/configs using TS account-crypto format (`account.key` in src_home)
         let enc_access = secrets::encrypt(src_home, "sk-ant-oat-secret-access").unwrap();
         let enc_refresh = secrets::encrypt(src_home, "sk-ant-ort-secret-refresh").unwrap();
+        let enc_empty_refresh = secrets::encrypt(src_home, "").unwrap();
         let enc_pg = secrets::encrypt(
             src_home,
             &json!({"type":"postgres","host":"db.example.internal","port":5432,"database":"app","user":"ro","password":"pg-secret-pw"}).to_string(),
@@ -696,10 +697,15 @@ mod tests {
         conn.execute("INSERT INTO session_branches VALUES('fork-1','cl-1','m1','cl-1','2026-12-02',1,'fork')", []).unwrap();
         conn.execute("INSERT INTO chat_drafts VALUES('/work/demo','cl-1','draft text','[]','2026-12-02',NULL)", []).unwrap();
 
-        // Accounts
+        // Accounts (one with refresh token, one setup-token with encrypted empty refresh_token)
         conn.execute(
             "INSERT INTO accounts VALUES('acc-1','Main','u@example.com',?1,?2,1900000000,'active',NULL,0,42,1800000000,1700000000,'{\"account\":{\"email\":\"u@example.com\"}}',1700000000,1950000000,0)",
             params![enc_access, enc_refresh],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES('acc-2','Setup','s@example.com',?1,?2,NULL,'active',NULL,0,1,NULL,1700000001,NULL,NULL,NULL,0)",
+            params![enc_access, enc_empty_refresh],
         )
         .unwrap();
         conn.execute(
@@ -833,6 +839,17 @@ mod tests {
             serde_json::from_str(&secrets::decrypt(&dest_home, &claude_creds_enc).unwrap()).unwrap();
         assert_eq!(claude_creds["accessToken"], json!("sk-ant-oat-secret-access"));
         assert_eq!(claude_creds["refreshToken"], json!("sk-ant-ort-secret-refresh"));
+
+        let setup_creds_enc: String = db
+            .query_row(
+                "SELECT credentials FROM managed_accounts WHERE provider='claude' AND id='acc-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let setup_creds: Value =
+            serde_json::from_str(&secrets::decrypt(&dest_home, &setup_creds_enc).unwrap()).unwrap();
+        assert_eq!(setup_creds["refreshToken"], json!(""));
 
         let codex_meta: Value = serde_json::from_str(
             &db.query_row(

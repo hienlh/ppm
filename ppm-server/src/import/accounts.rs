@@ -13,11 +13,15 @@ use rusqlite::params;
 use serde_json::{json, Value};
 
 fn looks_encrypted(value: &str) -> bool {
+    // TS `account-crypto.ts` stores `iv(24 hex):tag(32 hex):ct(even hex, may be empty for "")`.
     let parts: Vec<&str> = value.split(':').collect();
     parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        && parts[0].len() == 24
+        && parts[1].len() == 32
+        && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+        && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
+        && parts[2].len() % 2 == 0
+        && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn decrypt_ts_secret(ctx: &ImportCtx<'_>, raw: &str, label: &str) -> Result<String> {
