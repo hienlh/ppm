@@ -155,7 +155,9 @@ async fn codex_fork_thread(cli: &std::ffi::OsStr, cwd: &std::path::Path, thread:
     let mut rpc = crate::codex::Client::open_with_cli(cli, cwd, None, None, None, None, None, None).await.map_err(|e| e.to_string())?;
     let result = async {
         let forked = rpc.request("thread/fork", json!({"threadId": thread, "cwd": cwd})).await.map_err(|e| e.to_string())?;
-        let id = forked["thread"]["id"].as_str().or_else(|| forked["threadId"].as_str()).or_else(|| forked["id"].as_str()).ok_or("thread/fork returned no thread id")?.to_owned();
+        // The reference's `extractThreadId` (`thread.id ?? threadId ?? id`, where only null and a missing field fall through)
+        // followed by `if (!forkId) throw`: an empty id is refused before anything is rolled back or written.
+        let id = forked["thread"]["id"].as_str().or_else(|| forked["threadId"].as_str()).or_else(|| forked["id"].as_str()).filter(|id| !id.is_empty()).ok_or("thread/fork returned no thread id")?.to_owned();
         let total = forked["thread"]["turns"].as_array().map_or(turns_to_keep, Vec::len);
         let drop = total.saturating_sub(turns_to_keep);
         if drop > 0 {
@@ -226,56 +228,61 @@ async fn fork_with_cli(s: Server, name: String, source: String, raw: Option<Stri
         let design: Option<String> = if assistant { None } else { c.query_row("SELECT design_slug FROM session_designs WHERE session_id=?1", [source_key], |r| r.get(0)).optional()? };
         let title = inherited.clone().unwrap_or_else(|| "Forked Chat".into());
         let now: String = c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0))?;
+        // Every row of the fork, its title, design and binding, is written in one transaction: a failure anywhere (a binding
+        // that cannot be copied, say) leaves no half-made chat behind, under the PPM row id or the Codex thread id. Only the
+        // Claude transcript file lives outside the database, so it is removed when the transaction does not commit.
         let mut fork_file: Option<std::path::PathBuf> = None;
-        let (id, created_at) = if let Some((_, thread)) = &codex_fork {
-            // The chat is PPM's row; the copy Codex made is its thread, and the thread id is what the chat goes by.
-            let new_id = uuid::Uuid::new_v4().to_string();
+        let written = (|| -> Result<(String, String), Failure> {
             let tx = c.transaction()?;
-            tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),?3,?4)", rusqlite::params![new_id, name, title, now])?;
-            tx.execute("INSERT INTO codex_sessions(id,thread_id) VALUES (?1,?2)", rusqlite::params![new_id, thread])?;
-            if assistant {
-                tx.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'codex',?2,?3)", rusqlite::params![new_id, title, now])?;
+            let (id, created_at) = if let Some((_, thread)) = &codex_fork {
+                // The chat is PPM's row; the copy Codex made is its thread, and the thread id is what the chat goes by.
+                let new_id = uuid::Uuid::new_v4().to_string();
+                tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),?3,?4)", rusqlite::params![new_id, name, title, now])?;
+                tx.execute("INSERT INTO codex_sessions(id,thread_id) VALUES (?1,?2)", rusqlite::params![new_id, thread])?;
+                if assistant {
+                    tx.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'codex',?2,?3)", rusqlite::params![new_id, title, now])?;
+                }
+                (thread.clone(), now.clone())
+            } else if let Some(message) = message_id.as_deref() {
+                let new_id = uuid::Uuid::new_v4().to_string();
+                let from = super::turns::session_file(&path, &source).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {}", e.1)))?;
+                let text = fork_prefix(&from, &source, &path, message, &new_id, &now, inherited.as_deref()).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {e}")))?;
+                let to = from.with_file_name(format!("{new_id}.jsonl"));
+                std::fs::write(&to, text).map_err(|e| failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                fork_file = Some(to);
+                tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),?3,?4)", rusqlite::params![new_id, name, title, now])?;
+                if assistant {
+                    tx.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'claude',?2,?3)", rusqlite::params![new_id, title, now])?;
+                }
+                (new_id, now.clone())
+            } else if assistant {
+                let new_id = uuid::Uuid::new_v4().to_string();
+                let provider = if codex { "codex" } else { "claude" };
+                tx.execute("INSERT INTO assistant_sessions VALUES(?1,?2,?3,?4)", rusqlite::params![new_id, provider, title, now])?;
+                (new_id, now.clone())
+            } else {
+                crate::chat::sessions::insert_session(&tx, &name, &title, codex)?
+            };
+            if let Some(t) = &inherited {
+                tx.execute("INSERT INTO session_titles(session_id,title) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", rusqlite::params![id, t])?;
             }
-            tx.commit()?;
-            (thread.clone(), now.clone())
-        } else if let Some(message) = message_id.as_deref() {
-            let new_id = uuid::Uuid::new_v4().to_string();
-            let from = super::turns::session_file(&path, &source).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {}", e.1)))?;
-            let text = fork_prefix(&from, &source, &path, message, &new_id, &now, inherited.as_deref()).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {e}")))?;
-            let to = from.with_file_name(format!("{new_id}.jsonl"));
-            std::fs::write(&to, text).map_err(|e| failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            fork_file = Some(to);
-            c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),?3,?4)", rusqlite::params![new_id, name, title, now])?;
-            if assistant {
-                c.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'claude',?2,?3)", rusqlite::params![new_id, title, now])?;
+            if let Some(slug) = &design {
+                tx.execute("INSERT OR REPLACE INTO session_designs(session_id,design_slug) VALUES (?1,?2)", rusqlite::params![id, slug])?;
             }
-            (new_id, now.clone())
-        } else if assistant {
-            let new_id = uuid::Uuid::new_v4().to_string();
-            let provider = if codex { "codex" } else { "claude" };
-            c.execute("INSERT INTO assistant_sessions VALUES(?1,?2,?3,?4)", rusqlite::params![new_id, provider, title, now])?;
-            (new_id, now.clone())
-        } else {
-            let tx = c.transaction()?;
-            let made = crate::chat::sessions::insert_session(&tx, &name, &title, codex)?;
+            // A fork of a chat an extension bound is bound too, or it is not made: never an ordinary chat where a bound one was meant.
+            carry_binding(&tx, &source, &id).map_err(|e| failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             tx.commit()?;
-            made
+            Ok((id, created_at))
+        })();
+        let (id, created_at) = match written {
+            Ok(done) => done,
+            Err(e) => {
+                if let Some(file) = &fork_file {
+                    let _ = std::fs::remove_file(file);
+                }
+                return Err(e);
+            }
         };
-        if let Some(t) = &inherited {
-            c.execute("INSERT INTO session_titles(session_id,title) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", rusqlite::params![id, t])?;
-        }
-        if let Some(slug) = design {
-            c.execute("INSERT OR REPLACE INTO session_designs(session_id,design_slug) VALUES (?1,?2)", rusqlite::params![id, slug])?;
-        }
-        if let Err(e) = carry_binding(c, &source, &id) {
-            // Rather than leave behind an ordinary chat where a bound one was meant.
-            let _ = c.execute("DELETE FROM chat_sessions WHERE id=?1 OR id IN (SELECT id FROM codex_sessions WHERE thread_id=?1)", [&id]);
-            let _ = c.execute("DELETE FROM assistant_sessions WHERE id=?1", [&id]);
-            if let Some(file) = &fork_file {
-                let _ = std::fs::remove_file(file);
-            }
-            return Err(failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-        }
         if let Some(message) = message_id.as_deref() {
             // Bookkeeping only: a failure here must not break the fork the user just performed.
             if let Err(e) = record_fork_branch(&server, c, &path, &source, codex_fork.as_ref().map(|(thread, _)| thread.as_str()), &id, message, is_edit) {
@@ -347,7 +354,7 @@ mod tests {
 
     /// A stand-in for `codex app-server`: logs every frame it is sent and answers the three calls a fork makes.
     #[cfg(unix)]
-    fn fake_codex(dir: &std::path::Path, turns: usize, refuse_fork: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn fake_codex(dir: &std::path::Path, turns: usize, mode: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let log = dir.join("rpc.jsonl");
         let script = dir.join("fake-codex.py");
@@ -367,16 +374,16 @@ for line in sys.stdin:
     if method == "initialize":
         print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
     elif method == "thread/fork":
-        if {refuse}:
+        if {mode:?} == "refuse":
             print(json.dumps({{"id": mid, "error": {{"message": "thread is not rolled out yet"}}}}), flush=True)
         else:
-            print(json.dumps({{"id": mid, "result": {{"thread": {{"id": "thr-copy", "turns": [{{}}] * {turns}}}}}}}), flush=True)
+            print(json.dumps({{"id": mid, "result": {{"thread": {{"id": "" if {mode:?} == "empty" else "thr-copy", "turns": [{{}}] * {turns}}}}}}}), flush=True)
     elif method == "thread/rollback":
         print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
 "#,
                 log = log.to_str().unwrap(),
                 turns = turns,
-                refuse = if refuse_fork { "True" } else { "False" },
+                mode = mode,
             ),
         )
         .unwrap();
@@ -398,7 +405,7 @@ for line in sys.stdin:
         let cwd = dir.path().join("proj");
         std::fs::create_dir_all(&cwd).unwrap();
         // five turns in the copy, the anchor is in the second: three are dropped, from the copy and not from the source
-        let (cli, log) = fake_codex(dir.path(), 5, false);
+        let (cli, log) = fake_codex(dir.path(), 5, "ok");
         let id = codex_fork_thread(cli.as_os_str(), &cwd, "thr-source", 2).await.unwrap();
         assert_eq!(id, "thr-copy");
         let calls: Vec<Value> = frames(&log).into_iter().filter(|f| f["method"].as_str().is_some_and(|m| m.starts_with("thread/"))).collect();
@@ -413,11 +420,11 @@ for line in sys.stdin:
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("proj");
         std::fs::create_dir_all(&cwd).unwrap();
-        let (cli, log) = fake_codex(dir.path(), 2, false);
+        let (cli, log) = fake_codex(dir.path(), 2, "ok");
         assert_eq!(codex_fork_thread(cli.as_os_str(), &cwd, "thr-source", 2).await.unwrap(), "thr-copy");
         assert!(frames(&log).iter().all(|f| f["method"] != "thread/rollback"));
         let refused = tempfile::tempdir().unwrap();
-        let (cli, log) = fake_codex(refused.path(), 2, true);
+        let (cli, log) = fake_codex(refused.path(), 2, "refuse");
         let err = codex_fork_thread(cli.as_os_str(), &cwd, "thr-source", 1).await.unwrap_err();
         assert_eq!(err, "thread is not rolled out yet");
         assert!(frames(&log).iter().all(|f| f["method"] != "thread/rollback"));
@@ -425,19 +432,48 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn forking_a_codex_chat_at_a_message_makes_its_thread_a_chat_and_records_the_edit() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("ppm-home");
-        let proj = tmp.path().join("demo");
+    async fn an_empty_thread_id_from_codex_is_refused_before_anything_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // five turns in the copy and one to keep: a rollback would follow if the id were accepted
+        let (cli, log) = fake_codex(dir.path(), 5, "empty");
+        let err = codex_fork_thread(cli.as_os_str(), &cwd, "thr-source", 1).await.unwrap_err();
+        assert_eq!(err, "thread/fork returned no thread id");
+        assert!(frames(&log).iter().all(|f| f["method"] != "thread/rollback"));
+    }
+
+    /// A Codex chat with a rollout on disk, in a registered project or in the Assistant's, and a fake Codex to fork it.
+    #[cfg(unix)]
+    struct CodexChat {
+        home: std::path::PathBuf,
+        server: Server,
+        thread: &'static str,
+        anchor: String,
+        cli: std::path::PathBuf,
+        log: std::path::PathBuf,
+        name: &'static str,
+    }
+
+    #[cfg(unix)]
+    const THREAD: &str = "11111111-1111-4111-8111-111111111111";
+
+    #[cfg(unix)]
+    fn codex_chat(tmp: &std::path::Path, assistant: bool, mode: &str) -> CodexChat {
+        let home = tmp.join("ppm-home");
+        let proj = tmp.join("demo");
         std::fs::create_dir_all(&proj).unwrap();
         let server = crate::test_server(&home);
-        let thread = "11111111-1111-4111-8111-111111111111";
-        {
-            let c = crate::storage::open(&home).unwrap();
-            c.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy().as_ref()]).unwrap();
-            c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('ppm-src','demo','Codex chat','2026-12-03')", []).unwrap();
-            c.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('ppm-src',?1)", [thread]).unwrap();
+        let c = crate::storage::open(&home).unwrap();
+        let name = if assistant { crate::assistant::sessions::PROJECT } else { "demo" };
+        c.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy().as_ref()]).unwrap();
+        // the PPM row ('ppm-src') and the thread Codex knows the chat by are different ids
+        c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('ppm-src',nullif(?1,'__assistant__'),'Codex chat','2026-12-03')", [name]).unwrap();
+        c.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('ppm-src',?1)", [THREAD]).unwrap();
+        if assistant {
+            c.execute("INSERT INTO assistant_sessions VALUES('ppm-src','codex','Codex chat','2026-12-03')", []).unwrap();
         }
+        let cwd = crate::api::chat_project_path(&c, &home, name).unwrap();
         let sessions = home.join("codex-accounts/acct1/sessions/2026");
         std::fs::create_dir_all(&sessions).unwrap();
         let event = |kind: &str, extra: Value| {
@@ -446,7 +482,7 @@ for line in sys.stdin:
             json!({"type": "event_msg", "payload": payload}).to_string()
         };
         let rollout = [
-            json!({"type": "session_meta", "payload": {"id": thread, "cwd": proj.to_string_lossy()}}).to_string(),
+            json!({"type": "session_meta", "payload": {"id": THREAD, "cwd": cwd}}).to_string(),
             event("task_started", json!({"turn_id": "t1"})),
             event("user_message", json!({"message": "first question"})),
             event("agent_message", json!({"message": "first answer"})),
@@ -456,31 +492,53 @@ for line in sys.stdin:
             event("agent_message", json!({"message": "second answer"})),
             event("task_complete", json!({})),
         ];
-        std::fs::write(sessions.join(format!("rollout-2026-{thread}.jsonl")), rollout.join("\n") + "\n").unwrap();
-        let messages = crate::chat::rollout::read(&server, &proj.to_string_lossy(), thread).unwrap();
+        std::fs::write(sessions.join(format!("rollout-2026-{THREAD}.jsonl")), rollout.join("\n") + "\n").unwrap();
+        let messages = crate::chat::rollout::read(&server, &cwd, THREAD).unwrap();
         assert_eq!(messages.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "assistant", "user", "assistant"]);
         let anchor = messages[1]["id"].as_str().unwrap().to_owned();
+        let (cli, log) = fake_codex(tmp, 2, mode);
+        CodexChat { home, server, thread: THREAD, anchor, cli, log, name }
+    }
 
-        let (cli, log) = fake_codex(tmp.path(), 2, false);
-        let call = |source: &str, message: &str| {
-            fork_with_cli(server.clone(), "demo".into(), source.into(), Some("providerId=codex&mode=edit".into()), Bytes::from(json!({"messageId": message}).to_string()), cli.as_os_str())
-        };
+    #[cfg(unix)]
+    impl CodexChat {
+        async fn fork(&self, message: &str) -> Result<(StatusCode, Json<Value>), Failure> {
+            fork_with_cli(
+                self.server.clone(),
+                self.name.into(),
+                "ppm-src".into(),
+                Some("providerId=codex&mode=edit".into()),
+                Bytes::from(json!({"messageId": message}).to_string()),
+                self.cli.as_os_str(),
+            )
+            .await
+        }
+        fn db(&self) -> rusqlite::Connection {
+            crate::storage::open(&self.home).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forking_a_codex_chat_at_a_message_makes_its_thread_a_chat_and_records_the_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chat = codex_chat(tmp.path(), false, "ok");
 
         // an anchor that is not in the transcript is a 400 and Codex is never asked
-        let missing = call("ppm-src", "rollout-99").await.unwrap_err();
+        let missing = chat.fork("rollout-99").await.unwrap_err();
         assert_eq!((missing.0, missing.1.as_str()), (StatusCode::BAD_REQUEST, "Cannot fork at message: fork anchor message not found in transcript"));
-        assert!(frames(&log).is_empty());
+        assert!(frames(&chat.log).is_empty());
 
         // an edit at the first answer keeps one turn of two: the copy is rolled back by one
-        let (status, body) = call("ppm-src", &anchor).await.unwrap();
+        let (status, body) = chat.fork(&chat.anchor).await.unwrap();
         assert_eq!(status, StatusCode::CREATED);
         let data = &body.0["data"];
         assert_eq!((data["id"].as_str(), data["providerId"].as_str(), data["forkedFrom"].as_str()), (Some("thr-copy"), Some("codex"), Some("ppm-src")));
-        let calls: Vec<Value> = frames(&log).into_iter().filter(|f| f["method"].as_str().is_some_and(|m| m.starts_with("thread/"))).collect();
-        assert_eq!((calls[0]["method"].as_str(), calls[0]["params"]["threadId"].as_str()), (Some("thread/fork"), Some(thread)));
+        let calls: Vec<Value> = frames(&chat.log).into_iter().filter(|f| f["method"].as_str().is_some_and(|m| m.starts_with("thread/"))).collect();
+        assert_eq!((calls[0]["method"].as_str(), calls[0]["params"]["threadId"].as_str()), (Some("thread/fork"), Some(chat.thread)));
         assert_eq!((calls[1]["method"].as_str(), calls[1]["params"]["numTurns"].as_u64()), (Some("thread/rollback"), Some(1)));
 
-        let c = crate::storage::open(&home).unwrap();
+        let c = chat.db();
         // the copy's thread is a chat of the project, found by the id the list and history go by
         let row: (String, Option<String>) = c
             .query_row("SELECT s.project, c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE c.thread_id='thr-copy'", [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -488,8 +546,48 @@ for line in sys.stdin:
         assert_eq!(row, ("demo".into(), Some("thr-copy".into())));
         // the edit is in the tree under the source's thread, at the second user message
         let branch = crate::chat::branches::branch_row(&c, "thr-copy").unwrap().unwrap();
-        assert_eq!((branch.parent.as_str(), branch.fork_ordinal, branch.kind.as_deref(), branch.root_id.as_deref()), (thread, Some(2), Some("edit"), Some(thread)));
-        let map = crate::chat::branches::resolve_version_map(&c, thread).unwrap();
-        assert_eq!(map, json!({"2": {"ids": [thread, "thr-copy"], "currentIndex": 0}}));
+        assert_eq!((branch.parent.as_str(), branch.fork_ordinal, branch.kind.as_deref(), branch.root_id.as_deref()), (chat.thread, Some(2), Some("edit"), Some(chat.thread)));
+        let map = crate::chat::branches::resolve_version_map(&c, chat.thread).unwrap();
+        assert_eq!(map, json!({"2": {"ids": [chat.thread, "thr-copy"], "currentIndex": 0}}));
+    }
+
+    /// Every table a fork writes, as (table, rows) counted whatever their keys, so an orphan under any id shows.
+    #[cfg(unix)]
+    fn fork_tables(c: &rusqlite::Connection) -> Vec<(String, i64)> {
+        ["chat_sessions", "codex_sessions", "assistant_sessions", "session_titles", "session_designs", "extension_sessions", "chat_branches"]
+            .iter()
+            .map(|t| (t.to_string(), c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap()))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binding_that_cannot_be_copied_leaves_no_row_of_the_codex_fork_in_any_table() {
+        for assistant in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let chat = codex_chat(tmp.path(), assistant, "ok");
+            {
+                let c = chat.db();
+                // the source's own title and design (kept under its thread id), and a binding row to be copied
+                c.execute("INSERT INTO session_titles(session_id,title) VALUES(?1,'Source title')", [chat.thread]).unwrap();
+                if !assistant {
+                    c.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?1,'a-design')", [chat.thread]).unwrap();
+                }
+                c.execute("INSERT INTO extension_sessions(id,owner,bindable,binding) VALUES('ppm-src','ext-1',1,'{}')", []).unwrap();
+            }
+            let before = fork_tables(&chat.db());
+            // the copy fails after the chat, the title and the design were written
+            chat.db().execute_batch("CREATE TRIGGER no_binding_copy BEFORE INSERT ON extension_sessions BEGIN SELECT RAISE(ABORT,'injected binding failure'); END;").unwrap();
+            let err = chat.fork(&chat.anchor).await.unwrap_err();
+            assert_eq!((err.0, err.1.contains("injected binding failure")), (StatusCode::INTERNAL_SERVER_ERROR, true), "assistant={assistant}: {}", err.1);
+            // Codex was asked, so the failure is the binding's and not an earlier refusal
+            assert!(frames(&chat.log).iter().any(|f| f["method"] == "thread/fork"));
+            assert_eq!(fork_tables(&chat.db()), before, "assistant={assistant}");
+            let c = chat.db();
+            for (table, key) in [("chat_sessions", "id"), ("codex_sessions", "thread_id"), ("session_titles", "session_id"), ("session_designs", "session_id")] {
+                let n: i64 = c.query_row(&format!("SELECT count(*) FROM {table} WHERE {key}='thr-copy'"), [], |r| r.get(0)).unwrap();
+                assert_eq!(n, 0, "{table} assistant={assistant}");
+            }
+        }
     }
 }
