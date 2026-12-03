@@ -944,9 +944,17 @@ async fn apply_binary_upgrade(home: &Path) -> Result<String, String> {
     let asset_url = format!("{GH_RELEASE_BASE}/v{new_version}/{artifact_filename}");
     let sums_url = format!("{GH_RELEASE_BASE}/v{new_version}/SHA256SUMS");
 
-    let head_ok = http::send("HEAD", &asset_url, &[], None, FETCH_TIMEOUT_SECS, true)
-        .await
-        .is_ok_and(|r| (200..300).contains(&r.status));
+    let head_ok = http::send_capped(
+        "HEAD",
+        &asset_url,
+        &[],
+        None,
+        FETCH_TIMEOUT_SECS,
+        true,
+        ARCHIVE_MAX_BYTES,
+    )
+    .await
+    .is_ok_and(|r| (200..300).contains(&r.status));
     if !head_ok {
         return Err("Release asset not yet available on GitHub — try again shortly".into());
     }
