@@ -19,7 +19,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     env,
     fs::{self, OpenOptions},
     io::Write,
@@ -815,6 +815,35 @@ pub fn run_ensure_supervisor_with(
 
 // ─── CLI dispatch (`ppm-server __ensure_supervisor__ ...`) ───────────────────
 
+#[derive(Serialize)]
+struct CommitEval {
+    commit: Option<SystemCommit>,
+    exhausted: bool,
+    description: Option<String>,
+}
+
+fn eval_commit_json(raw: &str) -> storage::Result<String> {
+    let input: serde_json::Map<String, Value> = serde_json::from_str(raw)?;
+    let mut out = serde_json::Map::with_capacity(input.len());
+    for (k, v) in input {
+        let text = v
+            .as_str()
+            .ok_or_else(|| format!("--commit-json entry '{k}' must be a string"))?;
+        let commit = parse_linux_meminfo(text);
+        let exhausted = commit_exhausted(commit.as_ref());
+        let description = commit.as_ref().map(describe_commit);
+        out.insert(
+            k,
+            serde_json::to_value(CommitEval {
+                commit,
+                exhausted,
+                description,
+            })?,
+        );
+    }
+    Ok(serde_json::to_string(&Value::Object(out))?)
+}
+
 pub fn run_ensure_supervisor_cli(args: &[String]) -> storage::Result<()> {
     match args.get(2).map(String::as_str) {
         Some("--decide-json") => {
@@ -901,22 +930,7 @@ pub fn run_ensure_supervisor_cli(args: &[String]) -> storage::Result<()> {
         }
         Some("--commit-json") => {
             let raw = args.get(3).ok_or("--commit-json requires JSON argument")?;
-            let input: HashMap<String, String> = serde_json::from_str(raw)?;
-            let mut out = serde_json::Map::new();
-            for (k, text) in input {
-                let c = parse_linux_meminfo(&text);
-                let exhausted = commit_exhausted(c.as_ref());
-                let description = c.as_ref().map(describe_commit);
-                out.insert(
-                    k,
-                    json!({
-                        "commit": c,
-                        "exhausted": exhausted,
-                        "description": description,
-                    }),
-                );
-            }
-            println!("{}", Value::Object(out));
+            println!("{}", eval_commit_json(raw)?);
             Ok(())
         }
         _ => {
@@ -1223,5 +1237,14 @@ mod tests {
         assert_eq!(posts.len(), 1, "expected exactly one ntfy POST, got {}", posts.len());
         assert!(posts[0].contains("PPM is down"));
         assert!(posts[0].contains("5 times in 30 minutes"));
+    }
+
+    #[test]
+    fn commit_json_preserves_input_key_order_deterministically() {
+        let raw = r#"{"healthy":"MemTotal: 32768000 kB\nMemAvailable: 16384000 kB\nSwapTotal: 8192000 kB\nSwapFree: 8192000 kB\n","exhaustedMb":"MemTotal: 32768000 kB\nMemAvailable: 1024000 kB\nSwapTotal: 8192000 kB\nSwapFree: 512000 kB\n","exhaustedShare":"MemTotal: 104857600 kB\nMemAvailable: 4096000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n","missing":"MemTotal: 1024 kB\n"}"#;
+        let expected = r#"{"healthy":{"commit":{"freeMB":24000,"limitMB":40000},"exhausted":false,"description":"23.4 of 39.1 GB free"},"exhaustedMb":{"commit":{"freeMB":1500,"limitMB":40000},"exhausted":true,"description":"1.5 of 39.1 GB free"},"exhaustedShare":{"commit":{"freeMB":4000,"limitMB":102400},"exhausted":true,"description":"3.9 of 100.0 GB free"},"missing":{"commit":null,"exhausted":false,"description":null}}"#;
+        for _ in 0..20 {
+            assert_eq!(eval_commit_json(raw).unwrap(), expected);
+        }
     }
 }
