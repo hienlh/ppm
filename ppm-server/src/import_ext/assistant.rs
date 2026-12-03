@@ -21,7 +21,8 @@ pub(crate) struct Counts {
     pub settings: usize,
 }
 
-/// Rust `assistant_cards` has 14 columns; TS-only `outbound_error` is omitted cleanly.
+/// Rust `assistant_cards` has 15 columns (including `outbound_error`; `copy_table` omits it
+/// cleanly on older source DBs without the column).
 const CARDS_COLS: &[&str] = &[
     "id",
     "kind",
@@ -33,6 +34,7 @@ const CARDS_COLS: &[&str] = &[
     "status",
     "answer_json",
     "outbound",
+    "outbound_error",
     "wake",
     "telegram_refs_json",
     "created_at",
@@ -429,6 +431,82 @@ mod tests {
     use crate::storage;
 
     #[test]
+    fn imports_assistant_cards_outbound_error_and_accepts_older_source_without_column() {
+        // 1. Source with `outbound_error` column: non-null failure reason survives import verbatim.
+        {
+            let dst_dir = tempfile::tempdir().unwrap();
+            let src = Connection::open_in_memory().unwrap();
+            src.execute_batch(include_str!("../assistant/schema.sql")).unwrap();
+            src.execute(
+                "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,outbound,outbound_error,wake,created_at,updated_at)
+                 VALUES('c-err','needs_decision','/proj','mgr-1','Failed card','details','open','pending','400 Bad Request: message thread not found','none',1000,1001)",
+                [],
+            )
+            .unwrap();
+            src.execute(
+                "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,outbound,outbound_error,wake,created_at,updated_at)
+                 VALUES('c-ok','done','/proj','mgr-1','Sent card','details','open','sent',NULL,'none',1002,1003)",
+                [],
+            )
+            .unwrap();
+
+            let mut dst = storage::open(dst_dir.path()).unwrap();
+            let tx = dst.transaction().unwrap();
+            let counts = import_db(&src, &tx).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(counts.cards, 2);
+
+            let err_val: Option<String> = dst
+                .query_row("SELECT outbound_error FROM assistant_cards WHERE id='c-err'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(err_val.as_deref(), Some("400 Bad Request: message thread not found"));
+
+            let ok_val: Option<String> = dst
+                .query_row("SELECT outbound_error FROM assistant_cards WHERE id='c-ok'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ok_val, None);
+        }
+
+        // 2. Older source DB lacking `outbound_error` column imports cleanly with NULL.
+        {
+            let dst_dir = tempfile::tempdir().unwrap();
+            let src = Connection::open_in_memory().unwrap();
+            src.execute_batch(
+                "CREATE TABLE assistant_cards (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    project_key TEXT,
+                    session_id TEXT,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT,
+                    status TEXT NOT NULL,
+                    answer_json TEXT,
+                    outbound TEXT NOT NULL DEFAULT 'pending',
+                    wake TEXT NOT NULL DEFAULT 'none',
+                    telegram_refs_json TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,outbound,wake,created_at,updated_at)
+                 VALUES('c-legacy','needs_decision','/proj','mgr-1','Legacy card','details','open','sent','none',2000,2001);",
+            )
+            .unwrap();
+
+            let mut dst = storage::open(dst_dir.path()).unwrap();
+            let tx = dst.transaction().unwrap();
+            let counts = import_db(&src, &tx).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(counts.cards, 1);
+
+            let legacy_err: Option<String> = dst
+                .query_row("SELECT outbound_error FROM assistant_cards WHERE id='c-legacy'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(legacy_err, None);
+        }
+    }
+
+    #[test]
     fn imports_assistant_tables_sessions_main_settings_and_files() {
         let src_dir = tempfile::tempdir().unwrap();
         let dst_dir = tempfile::tempdir().unwrap();
@@ -439,9 +517,11 @@ mod tests {
 
         let src = Connection::open_in_memory().unwrap();
         src.execute_batch(include_str!("../assistant/schema.sql")).unwrap();
-        // Add TS-only outbound_error column to assistant_cards to verify it is dropped cleanly.
-        src.execute("ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT", [])
-            .unwrap();
+        // Add `outbound_error` conditionally in case an older schema template omitted it.
+        if !table_columns(&src, "assistant_cards").unwrap().contains("outbound_error") {
+            src.execute("ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT", [])
+                .unwrap();
+        }
         src.execute_batch(
             "CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE session_metadata(
@@ -540,6 +620,11 @@ mod tests {
             .query_row("SELECT project FROM chat_sessions WHERE id='asst-1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(proj, None);
+
+        let card_err: Option<String> = dst
+            .query_row("SELECT outbound_error FROM assistant_cards WHERE id='c-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(card_err.as_deref(), Some("old err"));
 
         assert_eq!(std::fs::read(dst_dir.path().join("card-files/abc.bin")).unwrap(), b"payload");
         assert_eq!(std::fs::read(dst_dir.path().join("assistant/ppm/notes.txt")).unwrap(), b"note");

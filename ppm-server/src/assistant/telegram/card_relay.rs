@@ -13,7 +13,7 @@ use super::{
     card_replies::{Actions, CardPress},
     cards_desk::{CardsDesk, DeskEntry},
     client::{Client, SendOptions},
-    followup_format::{place_link, OPEN_IN_PPM},
+    followup_format::{format_new_card_pointer, place_link, OPEN_IN_PPM},
     inbound::Action,
     ports::BoxFut,
     send_queue::{
@@ -720,9 +720,40 @@ impl Relay {
         let threaded_drop = self.threaded.clone();
         let chat_drop = chat.to_owned();
         let codes_drop = codes.clone();
+        let queue_drop = self.queue.clone();
+        let silent_drop = self.silent.clone();
+        let scrubber_drop = self.scrubber.clone();
+        let card_drop = card.clone();
+        let url_drop = url.clone();
         opts.on_dropped = Some(Arc::new(move |why| {
             codes_drop.drop_group(&group);
-            threaded_drop.lock().unwrap().remove(&format!("{id_f}\n{chat_drop}"));
+            // Not on the phone after all. A follow-up still to come names it instead; one that already
+            // counted on it sent nothing, so the line naming it goes now, under the user's reply.
+            let asked = threaded_drop.lock().unwrap().remove(&format!("{id_f}\n{chat_drop}"));
+            if asked == Some(true) {
+                if let Some((reply_to, loud)) = thread {
+                    let raw_title = card_drop["title"].as_str().unwrap_or("");
+                    let title = match &scrubber_drop {
+                        Some(sc) if sc.any() => sc.scrub(raw_title, None),
+                        _ => raw_title.to_owned(),
+                    };
+                    let formatted = format_new_card_pointer(
+                        card_drop["projectName"].as_str(),
+                        &[title],
+                        url_drop.as_deref(),
+                    );
+                    let mut p_opts = SendTaskOptions::new("card pointer");
+                    let silent_p = silent_drop.clone();
+                    p_opts.silent = Some(Arc::new(move || !loud && silent_p()));
+                    let message = Message {
+                        html: formatted.html,
+                        markup: formatted.markup,
+                        fallback_html: formatted.fallback_html,
+                        reply_to: Some(reply_to),
+                    };
+                    queue_drop.enqueue(&chat_drop, send_message_task(&queue_drop, &chat_drop, message, p_opts));
+                }
+            }
             store_f.failed(&id_f, why);
         }));
         let reply_to = thread.map(|(m, _)| m);
@@ -979,6 +1010,17 @@ impl Sink for Relay {
             self.queue.enqueue(&chat, edit_message_task(&chat, message_id, html.clone(), None, opts, true));
         }
     }
+
+    fn overdue(&self, card: &Value) {
+        let chats = (self.recipients)();
+        if chats.is_empty() {
+            return;
+        }
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        for chat in &chats {
+            self.send_notice(chat, card, url.as_deref(), "overdue", true);
+        }
+    }
 }
 
 // ---- the server's own pieces -------------------------------------------------------------------------------------
@@ -1032,9 +1074,27 @@ impl RelayStore for LiveStore {
     }
 
     fn failed(&self, card_id: &str, why: &str) {
-        // The Rust card table has no `outbound_error` column yet: the reason is in the log.
-        eprintln!("[telegram] card {card_id}: Telegram refused it: {why}");
+        let cut = slice_utf16(why, 300);
+        let at = now_ms();
+        let done = open(&self.0).and_then(|db| {
+            db.execute(
+                "UPDATE assistant_cards SET outbound_error=?, updated_at=? WHERE id=?",
+                params![cut, at, card_id],
+            )
+            .map_err(|e| e.to_string())
+        });
+        if let Err(e) = done {
+            eprintln!("[telegram] card {card_id}: could not record the failed send: {e}");
+        }
     }
+}
+
+fn slice_utf16(s: &str, max_units: usize) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    if units.len() <= max_units {
+        return s.to_owned();
+    }
+    String::from_utf16_lossy(&units[..max_units])
 }
 
 impl LiveStore {
@@ -1630,5 +1690,139 @@ mod tests {
             let html = msg["text"].as_str().unwrap();
             assert!(html.contains(&format!("<a href=\"{expected_href}\">{path}</a>")), "{html}");
         }
+    }
+
+    #[tokio::test]
+    async fn overdue_sends_loud_waiting_notice_without_recording_ref_or_desk() {
+        use crate::assistant::telegram::cards_desk::{
+            CardsDesk, CardsDeskDeps, DeskTiming, MemoryDeskStore,
+        };
+        let mut r = rig(vec!["5", "6"], Detail::Full);
+        *r.silent.lock().unwrap() = true;
+        r.relay.zone = Some(Arc::new(|| Some("UTC".into())));
+        r.relay.chat_link = Some(Arc::new(|_| Some("https://ppm.example/chat/mgr-1".into())));
+        let desk = CardsDesk::new(CardsDeskDeps {
+            queue: r.relay.queue.clone(),
+            codes: r.codes.clone(),
+            store: Arc::new(MemoryDeskStore::default()),
+            enabled: Arc::new(|| true),
+            clock: Arc::new(SystemClock),
+            restore: None,
+            timing: DeskTiming { debounce_ms: 0, max_wait_ms: 0, remove_delay_ms: 0, min_gap_ms: 0 },
+            scrubber: None,
+        });
+        r.relay.desk = Some(desk.clone());
+
+        let card = json!({
+            "id": "card-od1",
+            "kind": "approval",
+            "projectName": "ppm",
+            "sessionId": "mgr-1",
+            "title": "Run deploy script",
+            "body": "",
+            "payload": {"waitingSince": 3_900_000, "scheduledTurn": true},
+            "status": "open",
+            "createdAt": 1_000
+        });
+        r.relay.overdue(&card);
+        r.relay.queue.when_idle().await;
+
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent.len(), 2, "every reachable chat gets the overdue notice");
+        for msg in &sent {
+            let text = msg["text"].as_str().unwrap();
+            assert_eq!(
+                text,
+                "⏰ <b>Still waiting for you since 01:05</b>\nThe ppm manager chat (a scheduled run) has done nothing since: <b>Run deploy script</b>"
+            );
+            assert_ne!(msg["disable_notification"], true, "overdue always rings even while at PPM");
+            assert_eq!(
+                msg["reply_markup"]["inline_keyboard"][0][0]["url"],
+                "https://ppm.example/chat/mgr-1"
+            );
+        }
+        assert!(r.store.refs("card-od1").is_empty(), "overdue notice is not recorded as a card ref");
+        assert!(desk.waiting("5").is_empty(), "overdue notice is not added to the desk");
+    }
+
+    #[tokio::test]
+    async fn dropped_threaded_card_sends_pointer_only_when_followup_asked() {
+        use crate::assistant::telegram::client::fake::refused;
+        let mut r = rig(vec!["5"], Detail::Full);
+        *r.silent.lock().unwrap() = true;
+        let now = now_ms();
+        r.relay.chat_link = Some(Arc::new(|_| Some("https://ppm.example/chat/mgr-1".into())));
+        r.relay.answering = Some(Arc::new(move |_| {
+            vec![AnsweredReply {
+                origin: Origin::Telegram { chat_id: "5".into(), reply_to: Some(77), message_id: Some(88) },
+                replied_at: now,
+            }]
+        }));
+        let scrubber = crate::vault::scrubber::TurnSecretScrubber::default();
+        scrubber.hold("mgr-1", &[("API key".into(), "top-secret-token-999".into())]);
+        r.relay.scrubber = Some(scrubber);
+
+        // Case 1: follow-up asked `threaded_in` before the card dropped -> send_pointer fires under reply_to (loud).
+        r.fake.script("sendMessage", refused(400, "Bad Request: message is too long"));
+        let mut card1 = decision("c-drop-asked");
+        card1["sessionId"] = json!("mgr-1");
+        card1["createdAt"] = json!(now + 10);
+        card1["title"] = json!("Rotate top-secret-token-999 now");
+        r.relay.send(&[card1], None);
+        assert!(r.relay.threaded_in("c-drop-asked", "5"));
+        r.relay.queue.when_idle().await;
+
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent.len(), 2, "failed card attempt + fallback card pointer");
+        assert_eq!(sent[1]["reply_parameters"]["message_id"], 88);
+        assert_ne!(sent[1]["disable_notification"], true, "loud reply thread stays loud on pointer");
+        let ptr_text = sent[1]["text"].as_str().unwrap();
+        assert!(ptr_text.contains("↩ The manager answered with a new card:"), "{ptr_text}");
+        assert!(ptr_text.contains("[vault:API key]"), "vault value scrubbed in pointer: {ptr_text}");
+        assert!(!ptr_text.contains("top-secret-token-999"));
+        assert_eq!(sent[1]["reply_markup"]["inline_keyboard"][0][0]["url"], "https://ppm.example/chat/mgr-1");
+        assert_eq!(r.store.failed.lock().unwrap().as_slice(), &["c-drop-asked: 400 Bad Request: message is too long"]);
+
+        // Case 2: follow-up did NOT ask `threaded_in` yet -> no pointer sent; failure still recorded.
+        r.fake.script("sendMessage", refused(400, "Bad Request: dropped before ask"));
+        let mut card2 = decision("c-drop-unasked");
+        card2["sessionId"] = json!("mgr-1");
+        card2["createdAt"] = json!(now + 20);
+        r.relay.send(&[card2], None);
+        r.relay.queue.when_idle().await;
+
+        assert_eq!(r.fake.sent("sendMessage").len(), 3, "no pointer enqueued when threaded_in was not asked");
+        assert_eq!(
+            r.store.failed.lock().unwrap().last().map(String::as_str),
+            Some("c-drop-unasked: 400 Bad Request: dropped before ask")
+        );
+    }
+
+    #[test]
+    fn live_store_failed_persists_outbound_error_sliced_to_300_utf16_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        {
+            let db = open(&s).unwrap();
+            db.execute(
+                "INSERT INTO assistant_cards(id,kind,title,status,created_at,updated_at) VALUES('c-err','needs_decision','T','open',10,10)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = LiveStore(s.clone());
+        let long_why = format!("400 Bad Request: {}", "a".repeat(350));
+        store.failed("c-err", &long_why);
+
+        let db = open(&s).unwrap();
+        let (err, updated): (Option<String>, i64) = db
+            .query_row("SELECT outbound_error, updated_at FROM assistant_cards WHERE id='c-err'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let err = err.expect("outbound_error persisted");
+        assert_eq!(err.encode_utf16().count(), 300);
+        assert_eq!(err, long_why[..300]);
+        assert!(updated > 10);
     }
 }

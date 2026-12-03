@@ -10,7 +10,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -176,6 +176,9 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
     }
     db.execute_batch(include_str!("org/schema.sql"))?;
     db.execute_batch(include_str!("assistant/schema.sql"))?;
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name='outbound_error')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT", [])?;
+    }
     db.execute_batch(include_str!("vault/schema.sql"))?;
     db.execute_batch(include_str!("proxy/schema.sql"))?;
     db.execute_batch(include_str!("jira/schema.sql"))?;
@@ -374,5 +377,65 @@ mod tests {
             .unwrap();
         assert_eq!(title, "Old chat");
         writer.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[test]
+    fn open_known_adds_assistant_cards_outbound_error_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ppm-rs.db");
+        {
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE assistant_cards (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    project_key TEXT,
+                    session_id TEXT,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT,
+                    status TEXT NOT NULL,
+                    answer_json TEXT,
+                    outbound TEXT NOT NULL DEFAULT 'pending',
+                    wake TEXT NOT NULL DEFAULT 'none',
+                    telegram_refs_json TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO assistant_cards(id,kind,title,status,created_at,updated_at) VALUES('c-old','needs_decision','Legacy','open',1,1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let (dev, ino, _) = platform_win::file_identity_path(&db_path, true).unwrap();
+        let db_id = (dev, ino);
+
+        // Existing user_version = 1 DB missing outbound_error gets the column and preserves rows.
+        let upgraded = open_known(dir.path(), Some(db_id)).expect("upgrade v1 db missing outbound_error");
+        let has_col: bool = upgraded
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name='outbound_error')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_col);
+        let version: i64 = upgraded.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        upgraded
+            .execute("UPDATE assistant_cards SET outbound_error='400 Bad Request' WHERE id='c-old'", [])
+            .unwrap();
+        drop(upgraded);
+
+        // Re-running schema init on a DB that already holds outbound_error (e.g. from TS) is idempotent.
+        {
+            let reset = Connection::open(&db_path).unwrap();
+            reset.execute_batch("PRAGMA user_version = 0;").unwrap();
+        }
+        let reopened = open_known(dir.path(), Some(db_id)).expect("reopen db already holding outbound_error");
+        let kept: Option<String> = reopened
+            .query_row("SELECT outbound_error FROM assistant_cards WHERE id='c-old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some("400 Bad Request"));
     }
 }

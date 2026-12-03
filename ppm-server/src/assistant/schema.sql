@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS assistant_cards (
   status TEXT NOT NULL CHECK (status IN ('open','answered','dismissed','resolved','gone','info')),
   answer_json TEXT,
   outbound TEXT NOT NULL DEFAULT 'pending' CHECK (outbound IN ('pending','held','sent','skipped')),
+  outbound_error TEXT,
   wake TEXT NOT NULL DEFAULT 'none' CHECK (wake IN ('none','pending','delivered')),
   telegram_refs_json TEXT,
   created_at INTEGER NOT NULL,

@@ -1,6 +1,6 @@
 # Feature Gaps & Stub Audit (`ppm-rs` vs TypeScript `b22b8718`)
 
-Audited on `main@94ebcf09`, refreshed against `main@a8910735`, and re-audited completely on `main@103e0a4f` (final pre-test gap sweep) against read-only TypeScript reference `~/Projects/ppm` at `b22b8718`.
+Audited on `main@94ebcf09`, refreshed against `main@a8910735`, and re-audited completely on `main@103e0a4f` (final pre-test gap sweep, updated for `p15-tg-cards-rest`) against read-only TypeScript reference `~/Projects/ppm` at `b22b8718`.
 
 Sources combined:
 1. Full stub-marker grep across `ppm-server/src` and `ppm-walk/src`: `NOT_IMPLEMENTED`, `not available`, `not in this build` / `unavailable in this build`, `not supported`, `todo!`, `unimplemented!`, `TODO`/`FIXME`, `not ported`, `not yet`.
@@ -34,7 +34,7 @@ Sources combined:
 | `ppm-sessions` MCP 5 `manager_spec_*` tools (`status`, `review`, `task`, `run`, `setup`) | `collab/tools.json`, `specs/mcp.rs:195-305` | `src/services/manager-approvals/*.ts` (1,008L) | Assigned separately (Medium–large) | No |
 | `ppm-sessions` MCP 9 remaining `ppm_task_*` tools (`list`, `get`, `project`, `update`, `close`, `reorder`, `undo`, `project_update`, `notify_manager`) | `collab/tools.json`, `specs/mcp.rs:245,301`, `tasks/mcp_create.rs` | `src/services/ppm-tasks/tools/*.ts` (1,232L) | Assigned separately (Medium–large) | No |
 | `ppm-assistant` MCP 5 DB tools (`db_list_connections`, `db_query`, `db_connection_{save,delete,test}`) + 6 UI tools (`ui_close_tab`, `ui_reveal_path`, `ui_open_file_browser`, `ui_read_tab`, `ui_list_commands`, `ui_run_command`) | `assistant/mcp.rs`, `assistant/full_mode.rs` | `src/services/assistant-mcp/assistant-{db,ui}-*.ts` | In flight (`p15-assistant-db`, `p15-assistant-ui`) | No |
-| Telegram cards-rest, allowed-tools | `assistant/telegram/`, `chat/` | `assistant-telegram/` | In flight (`p15-tg-cards-rest`, `p8-allowed-tools`) | No |
+| Allowed-tools | `chat/` | `src/providers/` | In flight (`p8-allowed-tools`; `p15-tg-cards-rest` closed below) | No |
 | Remote Desktop live capture & input on macOS (`avfoundation`/`CGEvent`) and Windows (`gdigrab`/`SendInput`/helper) | `remote_desktop/session.rs:281-303`, `host.rs:996-1000`, `backend.rs:1948-1985` | `src/services/remote-desktop/remote-desktop-{capture-input,input-darwin,input-win32,displays-win32}.ts`, `win32-helper/` | Deferred platform-driver slice (Large) | **Yes** (`docs/deviations.md`, macOS & Windows rows) |
 
 ---
@@ -42,11 +42,11 @@ Sources combined:
 ## 3. Recently Closed on `main` (Since `a8910735`)
 
 - **Theme import (`source: "url"` & `"vsix"`)**: ported in `basic/appearance.rs` + `basic/theme_import.rs` (SSRF-safe HTTPS fetch + bounded VSIX extraction).
-- **Telegram Assistant parity**: `/team` deck (`assistant/telegram/team.rs`), silent-send card reminders (`card_reminders.rs`), DB/waiting notices (`db_notices.rs`), quiet-while-at-PPM turn silencing (`bridge.rs` → `mirror.rs`/`turn_renderer.rs`), follow-up path-link priming (`card_followups.rs` + `path_links.rs`), multi-photo card-reply album grouping (`inbound.rs`), rules-change `Approve`/`Revert` actions (`card_relay.rs`, `card_replies.rs`), and shared per-bot `getUpdates` connect coordinator (`notifications/connect.rs`, `assistant/telegram/connect.rs`).
+- **Telegram Assistant parity**: `/team` deck (`assistant/telegram/team.rs`), silent-send card reminders (`card_reminders.rs`), DB/waiting notices (`db_notices.rs`), quiet-while-at-PPM turn silencing (`bridge.rs` → `mirror.rs`/`turn_renderer.rs`), follow-up path-link priming (`card_followups.rs` + `path_links.rs`), multi-photo card-reply album grouping (`inbound.rs`), rules-change `Approve`/`Revert` actions (`card_relay.rs`, `card_replies.rs`), shared per-bot `getUpdates` connect coordinator (`notifications/connect.rs`, `assistant/telegram/connect.rs`), and `p15-tg-cards-rest` (`Relay::overdue`, `superseded_thread`, idempotent `assistant_cards.outbound_error` persistence & import, and `send_pointer` fallback on dropped threaded reply cards; paired in `p8-telegram-cards-rest`).
 - **Voice pipeline (8a/8b/8c)**. Closed across `speech/{voice,voice_hints,voice_understood,voice_chat_learning,gpu}.rs`, `voice_settings.rs`, `basic/chat_misc.rs`, `tab_tools/turn_admission.rs`, `assistant/chat_control.rs`, and `assistant/telegram/voice_live.rs`: Haiku clean-up & edit learning, auto-vocabulary, Whisper GPU preference/CPU retry, web card voice receipt HMAC verification, atomic Telegram enable persistence, `<ppm-voice-hints-v1>` encode/decode/attachment/stripping, and chat self-learning from `"Hiểu là: ..."` lines (`p8-voice-parity` Scenarios A–D).
 - **Assistant settings install tools**: `settings_install` & `settings_install_status` (`assistant/settings_install_tools.rs`, merged at `103e0a4f`).
 - **Schedule proposals & `p15-gaps`**: `schedules/proposals.rs`, 6 `session_schedule_*` tools, Codex `completeOnce` for commit messages, `ctx.ai.ask`, Codex prompt schedules, `create_session { design }`, and `card_followup.rs` plain-text preview.
-- **Stale doc comments**: `assistant/restart_news.rs:11-12` updated to match live `assistant/restart_scan.rs` wiring in `assistant/startup.rs:676-688`.
+- **Stale doc comments**: `assistant/restart_news.rs:11-12` updated to match live `assistant/restart_scan.rs` wiring in `assistant/startup.rs:676-688`, and `assistant/telegram/card_relay.rs` `outbound_error` comment updated.
 
 ---
 
