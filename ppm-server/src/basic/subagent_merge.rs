@@ -12,7 +12,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::OnceLock,
     time::UNIX_EPOCH,
@@ -21,8 +21,10 @@ use std::{
 /// Payload guards matching TS `subagent-transcript-merger.ts`.
 pub(crate) const MAX_CHILDREN_PER_AGENT: usize = 2000;
 const MAX_CHILD_OUTPUT_CHARS: usize = 50_000;
-/// Consistent with `ppm-rs` 50 MiB bounded transcript read limit (`docs/deviations.md`).
-const MAX_SUBAGENT_TRANSCRIPT_BYTES: u64 = 50 * 1024 * 1024;
+/// Bounded read chunk size so transcripts >50 MiB stream in fixed-size chunks without OOM.
+const READ_CHUNK_BYTES: usize = 1024 * 1024;
+/// Single-line memory guard for malformed/pathological >16 MiB lines without a newline.
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_META_BYTES: u64 = 1024 * 1024;
 const LAUNCH_ACK: &str = "Async agent launched successfully";
 
@@ -208,6 +210,10 @@ impl AgentTranscriptLineParser {
         }
     }
 
+    pub(crate) fn is_full(&self) -> bool {
+        self.emitted >= self.max_events
+    }
+
     pub(crate) fn feed(&mut self, line: &str) -> Vec<TimedChatEvent> {
         let mut out = Vec::new();
         let trimmed = js_trim(line);
@@ -258,26 +264,86 @@ impl AgentTranscriptLineParser {
     }
 }
 
-/// Parse one whole agent transcript into timed child events (file order, bounded at 50 MiB).
+/// Feed raw bytes from one chunk into a pending-line buffer, invoking `on_line` for each complete
+/// `\n`-terminated line. Oversized single lines (> `MAX_LINE_BYTES`) are discarded safely without
+/// unbounded allocation while preserving subsequent lines after the next `\n`.
+fn push_chunk_lines(
+    pending: &mut Vec<u8>,
+    dropping_oversized: &mut bool,
+    chunk: &[u8],
+    mut on_line: impl FnMut(&str),
+) {
+    let mut start = 0usize;
+    for (idx, &b) in chunk.iter().enumerate() {
+        if b != b'\n' {
+            continue;
+        }
+        let seg = &chunk[start..idx];
+        start = idx + 1;
+        if *dropping_oversized {
+            *dropping_oversized = false;
+            pending.clear();
+            continue;
+        }
+        if pending.is_empty() {
+            if seg.len() <= MAX_LINE_BYTES {
+                on_line(&String::from_utf8_lossy(seg));
+            }
+        } else if pending.len().saturating_add(seg.len()) <= MAX_LINE_BYTES {
+            pending.extend_from_slice(seg);
+            let line = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            on_line(&line);
+        } else {
+            pending.clear();
+        }
+    }
+    let rem = &chunk[start..];
+    if rem.is_empty() || *dropping_oversized {
+        return;
+    }
+    if pending.len().saturating_add(rem.len()) > MAX_LINE_BYTES {
+        pending.clear();
+        *dropping_oversized = true;
+    } else {
+        pending.extend_from_slice(rem);
+    }
+}
+
+/// Parse one whole agent transcript into timed child events (file order), streaming in bounded
+/// 1 MiB chunks so files beyond 50 MiB keep early and late events up to `MAX_CHILDREN_PER_AGENT`.
 pub(crate) fn parse_agent_transcript_timed(path: &Path) -> Vec<TimedChatEvent> {
-    let Ok(file) = crate::platform::open_regular_nofollow(path) else {
+    let Ok(mut file) = crate::platform::open_regular_nofollow(path) else {
         return Vec::new();
     };
     let Ok(meta) = file.metadata() else {
         return Vec::new();
     };
-    if !meta.is_file() || meta.len() > MAX_SUBAGENT_TRANSCRIPT_BYTES {
+    if !meta.is_file() {
         return Vec::new();
     }
     let mut parser = AgentTranscriptLineParser::new(false, MAX_CHILDREN_PER_AGENT);
     let mut out = Vec::new();
-    let reader = BufReader::new(file.take(meta.len()));
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        out.extend(parser.feed(&line));
-        if parser.emitted >= parser.max_events {
+    let mut pending = Vec::new();
+    let mut dropping_oversized = false;
+    let mut buf = vec![0u8; READ_CHUNK_BYTES];
+    loop {
+        if parser.is_full() {
             break;
         }
+        let Ok(n) = file.read(&mut buf) else { break };
+        if n == 0 {
+            break;
+        }
+        push_chunk_lines(&mut pending, &mut dropping_oversized, &buf[..n], |line| {
+            if !parser.is_full() {
+                out.extend(parser.feed(line));
+            }
+        });
+    }
+    if !parser.is_full() && !dropping_oversized && !pending.is_empty() {
+        let line = String::from_utf8_lossy(&pending).into_owned();
+        out.extend(parser.feed(&line));
     }
     out
 }
@@ -431,6 +497,7 @@ struct TranscriptTail {
     bytes_read: u64,
     /// Unterminated trailing bytes kept raw so a split multi-byte UTF-8 char survives across chunks.
     pending: Vec<u8>,
+    dropping_oversized: bool,
     parser: AgentTranscriptLineParser,
 }
 
@@ -446,42 +513,57 @@ pub(crate) struct NestedSubagentSpy {
     card_order: Vec<String>,
 }
 
-fn read_appended(path: &Path, tail: &mut TranscriptTail) -> Option<Vec<u8>> {
-    let mut file = crate::platform::open_regular_nofollow(path).ok()?;
-    let meta = file.metadata().ok()?;
+/// Stream any bytes appended to `path` since `tail.bytes_read` in bounded `READ_CHUNK_BYTES` chunks
+/// (no total-file cap), feeding complete lines into `tail.parser` and emitting child events.
+fn drain_appended(path: &Path, tail: &mut TranscriptTail, card_id: &str, emitted: &mut Vec<Value>) {
+    let Ok(mut file) = crate::platform::open_regular_nofollow(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
     if !meta.is_file() {
-        return None;
+        return;
     }
-    let size = meta.len().min(MAX_SUBAGENT_TRANSCRIPT_BYTES);
+    let size = meta.len();
     if size <= tail.bytes_read {
-        return None;
+        return;
     }
-    let to_read = (size - tail.bytes_read) as usize;
-    file.seek(SeekFrom::Start(tail.bytes_read)).ok()?;
-    let mut buf = vec![0u8; to_read];
-    let n = file.read(&mut buf).ok()?;
-    buf.truncate(n);
-    tail.bytes_read += n as u64;
-    if n == 0 { None } else { Some(buf) }
-}
-
-fn drain_lines(tail: &mut TranscriptTail, chunk: Vec<u8>) -> Vec<String> {
-    let all = if tail.pending.is_empty() {
-        chunk
-    } else {
-        let mut combined = std::mem::take(&mut tail.pending);
-        combined.extend_from_slice(&chunk);
-        combined
-    };
-    let Some(last_nl) = all.iter().rposition(|&b| b == b'\n') else {
-        tail.pending = all;
-        return Vec::new();
-    };
-    tail.pending = all[last_nl + 1..].to_vec();
-    String::from_utf8_lossy(&all[..last_nl])
-        .split('\n')
-        .map(str::to_owned)
-        .collect()
+    if tail.parser.is_full() {
+        tail.bytes_read = size;
+        tail.pending.clear();
+        tail.dropping_oversized = false;
+        return;
+    }
+    if file.seek(SeekFrom::Start(tail.bytes_read)).is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; READ_CHUNK_BYTES];
+    while tail.bytes_read < size && !tail.parser.is_full() {
+        let to_read = ((size - tail.bytes_read) as usize).min(READ_CHUNK_BYTES);
+        let Ok(n) = file.read(&mut buf[..to_read]) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        tail.bytes_read += n as u64;
+        push_chunk_lines(
+            &mut tail.pending,
+            &mut tail.dropping_oversized,
+            &buf[..n],
+            |line| {
+                for timed in tail.parser.feed(line) {
+                    emitted.push(stamp_parent_tool_use_id(timed.ev, card_id));
+                }
+            },
+        );
+    }
+    if tail.parser.is_full() {
+        tail.bytes_read = size;
+        tail.pending.clear();
+        tail.dropping_oversized = false;
+    }
 }
 
 fn stamp_parent_tool_use_id(mut ev: Value, card_tool_use_id: &str) -> Value {
@@ -544,17 +626,11 @@ impl NestedSubagentSpy {
                     TranscriptTail {
                         bytes_read: 0,
                         pending: Vec::new(),
+                        dropping_oversized: false,
                         parser: AgentTranscriptLineParser::new(false, MAX_CHILDREN_PER_AGENT),
                     }
                 });
-                let Some(chunk) = read_appended(&agent.transcript_path, tail) else {
-                    continue;
-                };
-                for line in drain_lines(tail, chunk) {
-                    for timed in tail.parser.feed(&line) {
-                        emitted.push(stamp_parent_tool_use_id(timed.ev, card_id));
-                    }
-                }
+                drain_appended(&agent.transcript_path, tail, card_id, &mut emitted);
             }
         }
         emitted
@@ -861,5 +937,102 @@ mod tests {
         );
         OpenOptions::new().append(true).open(&d2_path).unwrap().write_all(after.as_bytes()).unwrap();
         assert!(spy.tick().is_empty());
+    }
+
+    #[test]
+    fn over_50_mib_transcript_streams_early_and_late_events_in_history_and_live_final_drain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+
+        // Depth-1 root card + depth-2 nested agent whose transcript exceeds 50 MiB while staying
+        // well under MAX_CHILDREN_PER_AGENT (2000).
+        write_agent(&sub, "r1", json!({"toolUseId": "toolu_BIG"}), &[]);
+        fs::write(
+            sub.join("agent-n2.meta.json"),
+            json!({"parentAgentId": "r1"}).to_string(),
+        )
+        .unwrap();
+        let n2_path = sub.join("agent-n2.jsonl");
+        {
+            let mut f = fs::File::create(&n2_path).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({"type": "user", "timestamp": "2026-11-02T10:00:00.000Z", "message": {"role": "user", "content": "spawn prompt"}})
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({"type": "assistant", "timestamp": "2026-11-02T10:00:01.000Z", "message": {"content": [{"type": "tool_use", "id": "toolu_early", "name": "Read", "input": {"file_path": "a.rs"}}]}})
+            )
+            .unwrap();
+            // 54 x 1 MiB tool_result lines (~54 MiB total > 50 MiB, 54 events << 2000 cap).
+            let payload = "x".repeat(1024 * 1024);
+            let big_line = format!(
+                "{}\n",
+                json!({"type": "user", "timestamp": "2026-11-02T10:00:02.000Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_early", "content": payload}]}})
+            );
+            for _ in 0..54 {
+                f.write_all(big_line.as_bytes()).unwrap();
+            }
+            writeln!(
+                f,
+                "{}",
+                json!({"type": "assistant", "timestamp": "2026-11-02T10:00:03.000Z", "message": {"content": [{"type": "tool_use", "id": "toolu_late_hist", "name": "Grep", "input": {"pattern": "late"}}]}})
+            )
+            .unwrap();
+        }
+        assert!(
+            fs::metadata(&n2_path).unwrap().len() > 50 * 1024 * 1024,
+            "fixture must exceed 50 MiB"
+        );
+
+        // 1. History merge keeps early event, truncated middle outputs, and late event past 50 MiB.
+        let mut msgs = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "events": [{"type": "tool_use", "tool": "Agent", "toolUseId": "toolu_BIG", "input": {}}]
+        })];
+        merge_subagent_children_values(tmp.path(), &mut msgs);
+        let card = &msgs[0]["events"][0];
+        assert_eq!(card["transcriptAvailable"], true);
+        let children = card["children"].as_array().unwrap();
+        assert_eq!(children.len(), 56);
+        assert_eq!(children[0]["tool"], "Read");
+        assert_eq!(children[0]["toolUseId"], "toolu_early");
+        let mid_out = children[1]["output"].as_str().unwrap();
+        assert!(mid_out.ends_with("\n… [truncated]"));
+        assert_eq!(mid_out.len(), MAX_CHILD_OUTPUT_CHARS + "\n… [truncated]".len());
+        assert_eq!(children[55]["tool"], "Grep");
+        assert_eq!(children[55]["toolUseId"], "toolu_late_hist");
+
+        // 2. Live NestedSubagentSpy streams past 50 MiB and delivers a final-drain event appended past 54 MiB.
+        let mut spy = NestedSubagentSpy::new(tmp.path().to_path_buf());
+        spy.start_card("toolu_BIG");
+        let streamed = spy.tick();
+        assert_eq!(streamed.len(), 56);
+        assert_eq!(streamed[0]["tool"], "Read");
+        assert_eq!(streamed[0]["parentToolUseId"], "toolu_BIG");
+        assert_eq!(streamed[55]["tool"], "Grep");
+        assert_eq!(streamed[55]["parentToolUseId"], "toolu_BIG");
+
+        // Append one more event beyond 54 MiB and collect it via stop_card's final drain.
+        let final_line = format!(
+            "{}\n",
+            json!({"type": "assistant", "timestamp": "2026-11-02T10:00:04.000Z", "message": {"content": [{"type": "text", "text": "live final past 50MiB"}]}})
+        );
+        OpenOptions::new()
+            .append(true)
+            .open(&n2_path)
+            .unwrap()
+            .write_all(final_line.as_bytes())
+            .unwrap();
+        let drained = spy.stop_card("toolu_BIG");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0]["type"], "text");
+        assert_eq!(drained[0]["content"], "live final past 50MiB");
+        assert_eq!(drained[0]["parentToolUseId"], "toolu_BIG");
     }
 }
