@@ -65,7 +65,7 @@ pub(crate) fn is_chat_permission_mode(v: &Value) -> bool {
         .is_some_and(|s| CHAT_PERMISSION_MODES.contains(&s))
 }
 
-/// A list of short words as stored: strings only, trimmed, truncated at 100 UTF-16/char units,
+/// A list of short words as stored: strings only, trimmed, truncated at 100 UTF-16 units,
 /// no empties, case-insensitive dedup, capped at 30.
 pub(crate) fn clean_markers(raw: Option<&Value>) -> Vec<String> {
     let Some(arr) = raw.and_then(Value::as_array) else {
@@ -74,20 +74,12 @@ pub(crate) fn clean_markers(raw: Option<&Value>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for v in arr {
         let Some(s) = v.as_str() else { continue };
-        let trimmed = s.trim();
-        let mut units = 0usize;
-        let truncated: String = trimmed
-            .chars()
-            .take_while(|c| {
-                let next = units + c.len_utf16();
-                if next <= MAX_PRODUCTION_MARKER_LENGTH {
-                    units = next;
-                    true
-                } else {
-                    false
-                }
-            })
-            .collect();
+        // `v.trim().slice(0, 100)`: ECMAScript whitespace (U+FEFF yes, U+0085 no), UTF-16 units. A
+        // cut through a surrogate pair drops the half TS keeps (docs/deviations.md).
+        let truncated = crate::logs::jsutil::js_slice(
+            crate::basic::appearance::js_trim(s),
+            MAX_PRODUCTION_MARKER_LENGTH,
+        );
         if !truncated.is_empty()
             && !out
                 .iter()

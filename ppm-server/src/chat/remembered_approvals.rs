@@ -256,7 +256,7 @@ fn hard_limit_pattern(req: &ApprovalRequestShape<'_>) -> Option<ApprovalPattern>
             .as_object()
             .and_then(|o| o.get("command"))
             .and_then(Value::as_str)?;
-        let command = SPACES.replace_all(raw.trim(), " ").into_owned();
+        let command = SPACES.replace_all(crate::basic::appearance::js_trim(raw), " ").into_owned();
         if command.is_empty() {
             return None;
         }

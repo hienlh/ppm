@@ -538,11 +538,8 @@ fn judge_gh_argv(args: &[String], smart_policy: bool) -> ShellVerdict {
         _ => false,
     };
     if !ok {
-        return ShellVerdict::ask(
-            format!("gh {sub} {verb} is not a command PPM knows to only read")
-                .trim()
-                .to_owned(),
-        );
+        let text = format!("gh {sub} {verb} is not a command PPM knows to only read");
+        return ShellVerdict::ask(crate::basic::appearance::js_trim(&text).to_owned());
     }
     ShellVerdict::readonly(format!("gh {sub} {verb} only reads"))
 }

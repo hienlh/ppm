@@ -252,7 +252,7 @@ pub(crate) fn smart_shell_verdict(
             looks_read_only: false,
         };
     };
-    if command.trim().is_empty() || tool != "Bash" {
+    if crate::basic::appearance::js_trim(command).is_empty() || tool != "Bash" {
         return SmartShellVerdict {
             read_only: None,
             looks_read_only: false,

@@ -592,3 +592,17 @@ fn hard_limit_waivers_project_settings_bypass_switch_and_upgrade() {
         .unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(&smart_raw).unwrap(), json!({"enabled": true}));
 }
+
+#[test]
+fn production_markers_are_trimmed_as_ecmascript_trims() {
+    use super::project_settings::clean_markers;
+    // U+FEFF is ECMAScript whitespace and U+0085 is not; Rust's str::trim has it the other way round.
+    let hosts = serde_json::json!(["\u{feff}prod.example", "prod.example", "\u{85}", "\u{feff}only.example\u{3000}"]);
+    assert_eq!(clean_markers(Some(&hosts)), vec!["prod.example", "\u{85}", "only.example"]);
+    // A supplementary character across the 100-unit cut is dropped whole (TS keeps a lone surrogate).
+    let straddle = serde_json::json!([format!("{}\u{1f600}", "a".repeat(99)), format!("{}\u{1f600}", "b".repeat(98))]);
+    assert_eq!(
+        clean_markers(Some(&straddle)),
+        vec!["a".repeat(99), format!("{}\u{1f600}", "b".repeat(98))]
+    );
+}

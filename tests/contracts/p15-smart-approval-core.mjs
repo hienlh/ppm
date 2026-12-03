@@ -333,6 +333,48 @@ try {
     `kw=${JSON.stringify(tOk.json?.data?.productionKeywords?.slice(0, 4))} len=${tOk.json?.data?.productionKeywords?.length}`,
   );
 
+  // ECMAScript trim: U+FEFF is whitespace, U+0085 is not (Rust's str::trim has it the other way round).
+  const trimPatch = {
+    productionHosts: ["﻿prod.example", "prod.example", "\u0085", "﻿only.example　"],
+    productionKeywords: ["﻿live﻿", "LIVE", "\u0085", "᠎kw"],
+  };
+  const [tTrim, rTrim] = await Promise.all([
+    api(TS_PORT, tsTok, "PATCH", "/api/projects/alpha/settings", trimPatch),
+    api(RS_PORT, rsTok, "PATCH", "/api/projects/alpha/settings", trimPatch),
+  ]);
+  const [tTrimGet, rTrimGet] = await Promise.all([
+    api(TS_PORT, tsTok, "GET", "/api/projects/alpha/settings"),
+    api(RS_PORT, rsTok, "GET", "/api/projects/alpha/settings"),
+  ]);
+  const markers = (r) => ({ hosts: r.json?.data?.productionHosts, keywords: r.json?.data?.productionKeywords });
+  check(
+    "PATCH + readback trims markers as ECMAScript does (U+FEFF trimmed, U+0085 kept)",
+    tTrim.status === 200 && rTrim.status === 200
+      && deepEq(markers(tTrim), markers(rTrim)) && deepEq(markers(tTrimGet), markers(rTrimGet))
+      && deepEq(markers(tTrimGet), {
+        hosts: ["prod.example", "\u0085", "only.example"],
+        keywords: ["live", "\u0085", "᠎kw"],
+      }),
+    `ts=${JSON.stringify(markers(tTrimGet))} rs=${JSON.stringify(markers(rTrimGet))}`,
+  );
+
+  // A supplementary character across the 100-unit cut: TS keeps its lone high surrogate, which a Rust
+  // string cannot hold, so Rust drops the character (docs/deviations.md). Everything before it matches.
+  const straddle = { productionHosts: ["a".repeat(99) + "\u{1F600}", "b".repeat(98) + "\u{1F600}"] };
+  const [tStr, rStr] = await Promise.all([
+    api(TS_PORT, tsTok, "PATCH", "/api/projects/alpha/settings", straddle),
+    api(RS_PORT, rsTok, "PATCH", "/api/projects/alpha/settings", straddle),
+  ]);
+  const tHosts = tStr.json?.data?.productionHosts ?? [];
+  const rHosts = rStr.json?.data?.productionHosts ?? [];
+  check(
+    "PATCH cut through a surrogate pair: Rust drops the half TS keeps, and nothing else differs",
+    tStr.status === 200 && rStr.status === 200 && tHosts.length === 2 && rHosts.length === 2
+      && tHosts[0] === "a".repeat(99) + "\uD83D" && rHosts[0] === "a".repeat(99)
+      && tHosts[1] === "b".repeat(98) + "\u{1F600}" && rHosts[1] === tHosts[1],
+    `ts=${JSON.stringify(tHosts)} rs=${JSON.stringify(rHosts)}`,
+  );
+
   // Reset fields to null
   const [tNull, rNull] = await Promise.all([
     api(TS_PORT, tsTok, "PATCH", "/api/projects/alpha/settings", {

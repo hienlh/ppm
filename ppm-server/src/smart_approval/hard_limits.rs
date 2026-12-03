@@ -49,13 +49,13 @@ pub(crate) fn names_production(text: &str, markers: Option<&ProductionMarkers>) 
     let markers = markers?;
     let lower_text = text.to_lowercase();
     for host in &markers.hosts {
-        let h = host.trim();
+        let h = crate::basic::appearance::js_trim(host);
         if !h.is_empty() && lower_text.contains(&h.to_lowercase()) {
             return Some(h.to_owned());
         }
     }
     for word in &markers.keywords {
-        let w = word.trim();
+        let w = crate::basic::appearance::js_trim(word);
         if w.is_empty() {
             continue;
         }
