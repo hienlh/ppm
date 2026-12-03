@@ -10,17 +10,17 @@
 //!
 //! Never prints connection strings, passwords, or secrets.
 use super::{column_exists, table_exists, ImportCtx, ImportReport};
-use crate::{database::secret_box, protected::Protected, schedules::secrets, storage::Result};
+use crate::{database::secret_box, protected::Protected, storage::Result};
 use rusqlite::params;
 use serde_json::Value;
 use std::collections::HashSet;
 
 fn decrypt_ts_connection_config(ctx: &ImportCtx<'_>, raw: &str, name: &str) -> Result<String> {
-    if let Ok(plain) = secrets::decrypt(ctx.dest_home, raw) {
+    if let Ok(plain) = super::decrypt_with_readonly_key(ctx.dest_home, raw) {
         return Ok(plain);
     }
     if let Some(sh) = ctx.source_home {
-        if let Ok(plain) = secrets::decrypt(sh, raw) {
+        if let Ok(plain) = super::decrypt_with_readonly_key(sh, raw) {
             return Ok(plain);
         }
     }

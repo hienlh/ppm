@@ -8,7 +8,7 @@
 use super::{
     column_exists, copy_dir_recursive, rewrite_home_path, table_exists, ImportCtx, ImportReport,
 };
-use crate::{schedules::secrets, storage::Result};
+use crate::storage::Result;
 use rusqlite::params;
 use serde_json::{json, Value};
 
@@ -28,11 +28,11 @@ fn decrypt_ts_secret(ctx: &ImportCtx<'_>, raw: &str, label: &str) -> Result<Stri
     if raw.is_empty() || !looks_encrypted(raw) {
         return Ok(raw.to_string());
     }
-    if let Ok(plain) = secrets::decrypt(ctx.dest_home, raw) {
+    if let Ok(plain) = super::decrypt_with_readonly_key(ctx.dest_home, raw) {
         return Ok(plain);
     }
     if let Some(sh) = ctx.source_home {
-        if let Ok(plain) = secrets::decrypt(sh, raw) {
+        if let Ok(plain) = super::decrypt_with_readonly_key(sh, raw) {
             return Ok(plain);
         }
     }
@@ -112,7 +112,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 "accessToken": access_token,
                 "refreshToken": refresh_token,
             });
-            let sealed = secrets::encrypt(ctx.dest_home, &creds.to_string())?;
+            let sealed = crate::schedules::secrets::encrypt(ctx.dest_home, &creds.to_string())?;
             ctx.tx.execute(
                 "INSERT INTO managed_accounts(provider, id, metadata, credentials) VALUES('claude', ?1, ?2, ?3)
                  ON CONFLICT(provider, id) DO UPDATE SET metadata=excluded.metadata, credentials=excluded.credentials",
@@ -168,11 +168,15 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
             let creds_value = match creds_enc {
                 Some(ref raw) => {
                     let plain = decrypt_ts_secret(ctx, raw, &format!("Codex account {id}"))?;
-                    serde_json::from_str::<Value>(&plain).unwrap_or(Value::Null)
+                    serde_json::from_str::<Value>(&plain).map_err(|_| {
+                        format!(
+                            "invalid JSON credentials payload for Codex account {id} (payload redacted)"
+                        )
+                    })?
                 }
                 None => Value::Null,
             };
-            let sealed = secrets::encrypt(ctx.dest_home, &creds_value.to_string())?;
+            let sealed = crate::schedules::secrets::encrypt(ctx.dest_home, &creds_value.to_string())?;
             ctx.tx.execute(
                 "INSERT INTO managed_accounts(provider, id, metadata, credentials) VALUES('codex', ?1, ?2, ?3)
                  ON CONFLICT(provider, id) DO UPDATE SET metadata=excluded.metadata, credentials=excluded.credentials",
@@ -235,23 +239,27 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     Ok(())
 }
 
-/// Copies on-disk account directories after the DB transaction commits.
-/// Never moves or modifies `source_home`.
-pub(crate) fn copy_dirs(
+/// Stages on-disk account directories into `stage_root` before DB commit.
+/// Never moves or modifies `source_home`. Returns the top-level directory names staged.
+pub(crate) fn stage_dirs(
     source_home: Option<&std::path::Path>,
-    dest_home: &std::path::Path,
+    stage_root: &std::path::Path,
     report: &mut ImportReport,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let Some(sh) = source_home else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let mut staged = Vec::new();
     for dir_name in ["codex-accounts", "antigravity-accounts"] {
         let src_dir = sh.join(dir_name);
-        if src_dir.is_dir() {
-            let dst_dir = dest_home.join(dir_name);
-            let _files = copy_dir_recursive(&src_dir, &dst_dir, true)?;
-            report.copied_dirs.push(dir_name.into());
+        if let Ok(meta) = std::fs::symlink_metadata(&src_dir) {
+            if !crate::storage::platform_win::is_symlink_or_reparse(&meta) && meta.is_dir() {
+                let dst_dir = stage_root.join(dir_name);
+                let _files = copy_dir_recursive(&src_dir, &dst_dir, true)?;
+                staged.push(dir_name.into());
+                report.copied_dirs.push(dir_name.into());
+            }
         }
     }
-    Ok(())
+    Ok(staged)
 }
