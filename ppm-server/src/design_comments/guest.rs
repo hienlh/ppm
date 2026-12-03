@@ -140,7 +140,8 @@ async fn resolve(s: &Server, code: &str) -> Option<Resolved> {
 }
 
 async fn get_comments(State(s): State<Server>, Path(code): Path<String>, headers: HeaderMap) -> Response {
-    let client = limits::client_key(&headers);
+    let hosts = crate::design_share::address::cached_forwarded_hosts(&s);
+    let client = limits::client_key(&headers, &hosts);
     let wait = s.share_limits.take_read(Read::Api, &client);
     if wait > 0 {
         return too_many_requests(wait);
@@ -201,7 +202,8 @@ async fn guest_write(s: Server, method: &str, code: String, headers: HeaderMap, 
         return json_error(403, "Missing X-PPM-Request header", None);
     }
     let Some(key) = header_key(&headers) else { return json_error(400, "A reviewer key is needed", None) };
-    let client = limits::client_key(&headers);
+    let hosts = crate::design_share::address::cached_forwarded_hosts(&s);
+    let client = limits::client_key(&headers, &hosts);
     // Write spacing is per reviewer, not per address: behind the supervisor every LAN reviewer
     // shares one address, and a reply sent right after a colleague's comment is not a flood.
     let writer = format!("{client}:{key}");

@@ -52,15 +52,25 @@ pub struct TailscaleForward {
 struct LiveForward {
     info: TailscaleForward,
     hop: Arc<ForwardHop>,
-    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    stop_tx: Mutex<Option<oneshot::Sender<Option<oneshot::Sender<()>>>>>,
 }
 
 impl LiveForward {
     fn stop(&self) {
         if let Some(tx) = self.stop_tx.lock().unwrap().take() {
-            let _ = tx.send(());
+            let _ = tx.send(None);
         }
         self.hop.stop();
+    }
+
+    fn stop_with_ack(&self) -> Option<oneshot::Receiver<()>> {
+        let rx = self.stop_tx.lock().unwrap().take().map(|tx| {
+            let (done_tx, done_rx) = oneshot::channel();
+            let _ = tx.send(Some(done_tx));
+            done_rx
+        });
+        self.hop.stop();
+        rx
     }
 }
 
@@ -233,6 +243,21 @@ impl TailscaleForwards {
         } else {
             false
         }
+    }
+
+    /// Stops every active Tailscale port forward (clean server shutdown), awaiting exit up to 2s.
+    pub async fn stop_all_and_wait(&self) {
+        let entries: Vec<Arc<LiveForward>> = {
+            let mut guard = self.forwards.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        let rxs: Vec<_> = entries.iter().filter_map(|e| e.stop_with_ack()).collect();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+            for rx in rxs {
+                let _ = rx.await;
+            }
+        })
+        .await;
     }
 
     pub async fn start(
@@ -421,7 +446,7 @@ impl TailscaleForwards {
             pid,
             started_at: now_ms(),
         };
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = oneshot::channel::<Option<oneshot::Sender<()>>>();
         let live = Arc::new(LiveForward {
             info: info.clone(),
             hop: hop.clone(),
@@ -442,9 +467,12 @@ impl TailscaleForwards {
         tokio::spawn(async move {
             tokio::select! {
                 _ = child.wait() => {}
-                _ = stop_rx => {
+                res = stop_rx => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    if let Ok(Some(tx)) = res {
+                        let _ = tx.send(());
+                    }
                 }
             }
             held_ref.lock().unwrap().remove(&serve_port);

@@ -225,6 +225,7 @@ pub(crate) async fn answer(
     raw: axum::body::Bytes,
 ) -> Reply {
     let body = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
+    let required = crate::api::auth_enabled(&s).await;
     let mut store = s.db_approvals.pending.lock().unwrap();
     let gone = || {
         Failure(
@@ -241,7 +242,7 @@ pub(crate) async fn answer(
     let token = s.token.get();
     if approved && !token.is_empty() {
         if let Some((status, message)) =
-            super::super::ppm_password::refusal(body.get("password"), &token)
+            super::super::ppm_password::refusal_when(body.get("password"), &token, required)
         {
             return Err(if status == 403 {
                 Failure(StatusCode::FORBIDDEN, "Wrong password".into())

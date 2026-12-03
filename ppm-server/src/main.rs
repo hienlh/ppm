@@ -440,30 +440,68 @@ async fn run() -> storage::Result<()> {
             obj.insert("serverVersion".into(), json!(ops::upgrade::VERSION));
         });
     }
+    root.network.tunnel_service.adopt_from_status_on_startup(&root.home);
+    tokio::spawn(network::tailscale::ensure_service_on_startup((*root).clone()));
     if publish_server_port {
         let _ = std::fs::write(supervisor::state::server_port_file(&root.home), port.to_string());
     }
+    let shutdown_net = root.network.clone();
+    let shutdown_home = (*root.home).clone();
     #[cfg(windows)]
     {
         use axum::serve::ListenerExt;
         let listener = listener.tap_io(|stream| {
             storage::platform_win::clear_socket_inherit(stream);
         });
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await?;
+        tokio::select! {
+            res = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            ) => {
+                shutdown_net.shutdown(&shutdown_home).await;
+                res?;
+            }
+            _ = shutdown_signal() => {
+                shutdown_net.shutdown(&shutdown_home).await;
+            }
+        }
     }
     #[cfg(not(windows))]
     {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await?;
+        tokio::select! {
+            res = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            ) => {
+                shutdown_net.shutdown(&shutdown_home).await;
+                res?;
+            }
+            _ = shutdown_signal() => {
+                shutdown_net.shutdown(&shutdown_home).await;
+            }
+        }
     }
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// Method-not-allowed fallback for public `/api/*` routes mounted ahead of `authMiddleware`:
@@ -481,7 +519,7 @@ async fn api_unmatched_with_auth(
             .and_then(|x| x.to_str().ok())
             .and_then(|x| x.strip_prefix("Bearer ")),
     );
-    if !authed {
+    if !authed && api::auth_enabled(&s).await {
         return api::Failure(axum::http::StatusCode::UNAUTHORIZED, "Unauthorized".into())
             .into_response();
     }
@@ -1287,6 +1325,120 @@ mod router_fallback_tests {
             .unwrap();
         let (status, _, _) = send(&app, Method::GET, "/ws/nope", &[]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn with_authentication_off_http_api_routes_and_password_checks_need_no_token() {
+        let (_dir, server, app) = fixture_app();
+        // With auth enabled (default), protected HTTP APIs and unmatched methods on public routes require auth.
+        assert_eq!(send(&app, Method::GET, "/api/settings/proxy", &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&app, Method::POST, "/api/info", &[]).await.0, StatusCode::UNAUTHORIZED);
+
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO settings(key,value) VALUES('auth','{\"enabled\":false}')", [])
+            .unwrap();
+        // Protected HTTP routes and public-route method fallbacks now allow unauthenticated requests.
+        assert_eq!(send(&app, Method::GET, "/api/settings/proxy", &[]).await.0, StatusCode::OK);
+        assert_eq!(send(&app, Method::POST, "/api/info", &[]).await.0, StatusCode::NOT_FOUND);
+
+        // Password-gated routes skip the PPM password check when auth.enabled is false.
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/settings/auth/password")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"password":"newpass1","confirm":"newpass1"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Re-enabling auth restores 401 enforcement immediately.
+        server
+            ._db_anchor
+            .lock()
+            .unwrap()
+            .execute("UPDATE settings SET value='{\"enabled\":true}' WHERE key='auth'", [])
+            .unwrap();
+        assert_eq!(send(&app, Method::GET, "/api/settings/proxy", &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&app, Method::POST, "/api/info", &[]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn password_lockout_is_shared_between_password_change_and_db_export() {
+        let _guard = database::ppm_password::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        database::ppm_password::reset_for_tests();
+        let (_dir, _server, app) = fixture_app();
+        let auth = [("authorization", "Bearer test-token"), ("content-type", "application/json")];
+
+        // 3 wrong guesses on PUT /api/settings/auth/password
+        for _ in 0..3 {
+            let req = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings/auth/password")
+                .header(auth[0].0, auth[0].1)
+                .header(auth[1].0, auth[1].1)
+                .body(Body::from(r#"{"current":"wrong","password":"abcd","confirm":"abcd"}"#))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        // 4th wrong guess on POST /api/db/connections/export -> 403
+        let req4 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/db/connections/export")
+            .header(auth[0].0, auth[0].1)
+            .header(auth[1].0, auth[1].1)
+            .body(Body::from(r#"{"ppmPassword":"wrong"}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req4).await.unwrap().status(), StatusCode::FORBIDDEN);
+        // 5th wrong guess on POST /api/db/connections/export -> 429 (shared counter hits 5!)
+        let req5 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/db/connections/export")
+            .header(auth[0].0, auth[0].1)
+            .header(auth[1].0, auth[1].1)
+            .body(Body::from(r#"{"ppmPassword":"wrong"}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req5).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        // Now even the RIGHT password on PUT /api/settings/auth/password is locked out with 429!
+        let req6 = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/settings/auth/password")
+            .header(auth[0].0, auth[0].1)
+            .header(auth[1].0, auth[1].1)
+            .body(Body::from(r#"{"current":"test-token","password":"abcd","confirm":"abcd"}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req6).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        database::ppm_password::reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn proxy_settings_and_logs_environment_reflect_live_tunnel_url() {
+        let (_dir, server, app) = fixture_app();
+        std::fs::write(
+            server.home.join("status.json"),
+            r#"{"shareUrl":"https://unit-live.trycloudflare.com"}"#,
+        )
+        .unwrap();
+        let (st, _, body) = send(&app, Method::GET, "/api/settings/proxy", &[("authorization", "Bearer test-token")]).await;
+        assert_eq!(st, StatusCode::OK);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["data"]["tunnelUrl"], "https://unit-live.trycloudflare.com");
+        assert_eq!(parsed["data"]["proxyEndpoint"], "https://unit-live.trycloudflare.com/proxy/v1/messages");
+        assert_eq!(parsed["data"]["openAiEndpoint"], "https://unit-live.trycloudflare.com/proxy/v1/chat/completions");
+
+        let (st_env, _, body_env) = send(&app, Method::GET, "/api/logs/environment", &[("authorization", "Bearer test-token")]).await;
+        assert_eq!(st_env, StatusCode::OK);
+        let env_json: serde_json::Value = serde_json::from_str(&body_env).unwrap();
+        let tunnel_row = env_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == "Tunnel")
+            .unwrap();
+        assert_eq!(tunnel_row[1], "quick tunnel");
     }
 
     /// A real HTTP/1.1 upgrade over TCP; the status line is what the browser's handshake sees.

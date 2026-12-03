@@ -515,6 +515,34 @@ async fn link(State(s): State<Server>, raw: Bytes) -> api::Reply {
     })))
 }
 
+/// Updates the linked device's display name in PPM Cloud and persists it locally (`renameCloudDevice`).
+/// Returns `Ok(None)` when this machine is not linked to PPM Cloud.
+pub async fn rename_cloud_device(home: &Path, name: &str) -> Result<Option<CloudDevice>, String> {
+    let Some(device) = get_cloud_device(home) else {
+        return Ok(None);
+    };
+    let body = json!({ "name": name }).to_string();
+    let reply = cloud_fetch(
+        home,
+        "PUT",
+        &format!("/api/devices/{}", device.device_id),
+        Some(&body),
+    )
+    .await?;
+    if !(200..300).contains(&reply.status) {
+        return Err(format!(
+            "Failed to rename device in PPM Cloud (HTTP {})",
+            reply.status
+        ));
+    }
+    let renamed = CloudDevice {
+        name: name.to_owned(),
+        ..device
+    };
+    save_cloud_device(home, &renamed)?;
+    Ok(Some(renamed))
+}
+
 async fn unlink(State(s): State<Server>) -> api::Reply {
     if let Some(device) = get_cloud_device(&s.home) {
         let _ = cloud_fetch(

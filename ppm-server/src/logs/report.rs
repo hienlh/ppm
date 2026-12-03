@@ -259,7 +259,7 @@ async fn cloudflared_line(home: &Path) -> Option<String> {
 }
 
 /// `[label, value]` rows, in the order the report shows them (the page puts Browser after Host).
-pub async fn environment(home: &Path, tunnel_config: Option<&Value>) -> Value {
+pub async fn environment(home: &Path, tunnel_config: Option<&Value>, tunnel_running: bool) -> Value {
     let obj = tunnel_config.and_then(Value::as_object);
     let enabled = obj.and_then(|o| o.get("enabled")).and_then(Value::as_bool).unwrap_or(true);
     let non_empty = |k: &str| obj.and_then(|o| o.get(k)).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
@@ -272,7 +272,8 @@ pub async fn environment(home: &Path, tunnel_config: Option<&Value>) -> Value {
         }
     } else {
         let mode = if named { "named tunnel" } else { "quick tunnel" };
-        [binary, Some(format!("{mode}, not running"))].into_iter().flatten().collect::<Vec<_>>().join(", ")
+        let status = if tunnel_running { mode.to_string() } else { format!("{mode}, not running") };
+        [binary, Some(status)].into_iter().flatten().collect::<Vec<_>>().join(", ")
     };
     json!([["PPM", "v0.26.48"], ["Host", host_line()], ["Claude Agent SDK", SDK_VERSION], ["Tunnel", tunnel]])
 }

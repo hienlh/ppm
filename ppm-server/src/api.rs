@@ -74,6 +74,7 @@ pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Respo
         .get("Authorization")
         .and_then(|x| x.to_str().ok())
         .and_then(|x| x.strip_prefix("Bearer ")))
+        && auth_enabled(&s).await
     {
         return Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
@@ -354,9 +355,17 @@ pub fn first_token(query: Option<&str>) -> Option<String> {
     query.and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "token").map(|(_, v)| v.into_owned()))
 }
 
+/// `auth.enabled` in the settings row of an already-open database; a missing or unreadable value means on.
+pub fn auth_enabled_in(db: &rusqlite::Connection) -> bool {
+    crate::bootstrap::choices::read(db, "auth")
+        .ok()
+        .and_then(|v| v["enabled"].as_bool())
+        .unwrap_or(true)
+}
+
 /// `auth.enabled` in the settings; a missing or unreadable value means on.
 pub async fn auth_enabled(s: &Server) -> bool {
-    db(s.clone(), |db| Ok(crate::bootstrap::choices::read(db, "auth")?["enabled"].as_bool().unwrap_or(true)))
+    db(s.clone(), |db| Ok(auth_enabled_in(db)))
         .await
         .unwrap_or(true)
 }

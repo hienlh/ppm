@@ -61,7 +61,8 @@ pub fn live_chat_link(s: &Server, card: &Value, session_id: &str) -> Option<Stri
         let db = crate::storage::open_known(&s.home, Some(s.db_id)).ok()?;
         db.query_row("SELECT provider_id FROM manager_chats WHERE project_key=?", [key], |r| r.get::<_, String>(0)).ok()
     });
-    Some(format!("http://localhost:{}{}", crate::notifications::port(), notification_path(project, session_id, provider.as_deref(), None)))
+    let base = crate::notifications::cached_link_base(s);
+    Some(format!("{base}{}", notification_path(project, session_id, provider.as_deref(), None)))
 }
 
 type Flag = Arc<dyn Fn() -> bool + Send + Sync>;

@@ -56,6 +56,17 @@ impl NetworkState {
             cloud,
         }
     }
+
+    /// Stops server-owned network children and background cloud sync on graceful server exit.
+    /// Supervisor-managed tunnels (and recorded tunnels when `.restarting` is present) are left intact.
+    pub async fn shutdown(&self, home: &std::path::Path) {
+        tokio::join!(
+            self.tunnel_service.shutdown(home),
+            self.active_tunnels.stop_all_and_wait(),
+            self.tailscale_forwards.stop_all_and_wait(),
+        );
+        self.cloud.stop_heartbeat();
+    }
 }
 
 fn finish(r: Router<Server>) -> Router<Server> {
