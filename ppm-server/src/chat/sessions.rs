@@ -321,15 +321,25 @@ fn list_sessions_inner(
                     continue;
                 }
                 let file_name = format!("{}.jsonl", row.live_id);
+                let projects_root = claude_base.as_deref().map(|b| b.join("projects"));
                 let mut found_jsonl = resolve_claude_dir(&mut claude_dir_cache, &path)
                     .map(|d| d.join(&file_name))
-                    .filter(|p| p.is_file());
+                    .filter(|p| {
+                        super::history::open_claude_transcript_safe(p, projects_root.as_deref())
+                            .is_some()
+                    });
                 if found_jsonl.is_none() {
                     if let Some(ref bp) = row.backing_path {
                         if bp != &path {
                             found_jsonl = resolve_claude_dir(&mut claude_dir_cache, bp)
                                 .map(|d| d.join(&file_name))
-                                .filter(|p| p.is_file());
+                                .filter(|p| {
+                                    super::history::open_claude_transcript_safe(
+                                        p,
+                                        projects_root.as_deref(),
+                                    )
+                                    .is_some()
+                                });
                         }
                     }
                 }

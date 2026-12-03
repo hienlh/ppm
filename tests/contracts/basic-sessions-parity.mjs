@@ -4,7 +4,7 @@
 // 3. Codex row with NULL / empty session_titles -> rollout prompt shown, not "New Chat" (plus ghost Codex hidden)
 // 4. Antigravity disk-only session with no providerId filter -> listed on both
 // 5. Shared-context title (<ppm-shared-context>...</ppm-shared-context>\n\nReal Title) -> stripped on both
-import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { PORTS, tokens, compare, compareIds, compareSides, call, check, finish, turn, maskPaths } from "/contracts/basic-lib.mjs";
@@ -65,6 +65,11 @@ function codexTurn(side, project, id, text, timeout = 30000) {
 
 const claudeJsonl = (side, id) => {
   const slug = roots[side].replace(/[^a-zA-Z0-9]/g, "-");
+  return "/scratch/home/.claude/projects/" + slug + "/" + id + ".jsonl";
+};
+
+const otherClaudeJsonl = (side, id) => {
+  const slug = otherRoots[side].replace(/[^a-zA-Z0-9]/g, "-");
   return "/scratch/home/.claude/projects/" + slug + "/" + id + ".jsonl";
 };
 
@@ -206,10 +211,22 @@ for (const side of ["ts", "rs"]) {
 }
 summariesDb.close();
 
-// ---- 4b. Disk-only Claude CLI session (not in DB) + non-UUID agent file (ignored on both) ----
+// ---- 4b. Disk-only Claude CLI sessions (plain, /mcp command, command+prompt, intra-projects symlink) + non-UUID agent file ----
 const claudeDisk = {
   ts: "77777777-dddd-4ddd-8ddd-777777777777",
   rs: "88888888-dddd-4ddd-8ddd-888888888888",
+};
+const claudeDiskMcp = {
+  ts: "77777777-eeee-4eee-8eee-777777777771",
+  rs: "88888888-eeee-4eee-8eee-888888888881",
+};
+const claudeDiskCmdPrompt = {
+  ts: "77777777-eeee-4eee-8eee-777777777772",
+  rs: "88888888-eeee-4eee-8eee-888888888882",
+};
+const claudeMovedSymlink = {
+  ts: "77777777-ffff-4fff-8fff-777777777773",
+  rs: "88888888-ffff-4fff-8fff-888888888883",
 };
 for (const side of ["ts", "rs"]) {
   const cpath = claudeJsonl(side, claudeDisk[side]);
@@ -224,6 +241,73 @@ for (const side of ["ts", "rs"]) {
       message: { role: "user", content: "Disk Only Claude CLI Session" },
     }) + "\n",
   );
+  // Matches live UnlockEd/thangho98 `/mcp` CLI transcripts: caveat + <command-name>/mcp</command-name> + stdout
+  writeFileSync(
+    claudeJsonl(side, claudeDiskMcp[side]),
+    [
+      JSON.stringify({
+        type: "user",
+        sessionId: claudeDiskMcp[side],
+        uuid: "u-mcp-1",
+        cwd: roots[side],
+        timestamp: "2026-01-04T00:00:02.000Z",
+        message: { role: "user", content: "<local-command-caveat>Command run directly in Claude Code.</local-command-caveat>" },
+      }),
+      JSON.stringify({
+        type: "user",
+        sessionId: claudeDiskMcp[side],
+        uuid: "u-mcp-2",
+        cwd: roots[side],
+        timestamp: "2026-01-04T00:00:03.000Z",
+        message: { role: "user", content: "<command-name>/mcp</command-name>\n            <command-message>mcp</command-message>\n            <command-args></command-args>" },
+      }),
+      JSON.stringify({
+        type: "user",
+        sessionId: claudeDiskMcp[side],
+        uuid: "u-mcp-3",
+        cwd: roots[side],
+        timestamp: "2026-01-04T00:00:04.000Z",
+        message: { role: "user", content: "<local-command-stdout>Signed in and connected.</local-command-stdout>" },
+      }),
+    ].join("\n") + "\n",
+  );
+  // Leading slash command followed by real user prompt -> real prompt wins on both TS & Rust
+  writeFileSync(
+    claudeJsonl(side, claudeDiskCmdPrompt[side]),
+    [
+      JSON.stringify({
+        type: "user",
+        sessionId: claudeDiskCmdPrompt[side],
+        uuid: "u-cmd-1",
+        cwd: roots[side],
+        timestamp: "2026-01-04T00:00:05.000Z",
+        message: { role: "user", content: "<command-name>/recap</command-name>" },
+      }),
+      JSON.stringify({
+        type: "user",
+        sessionId: claudeDiskCmdPrompt[side],
+        uuid: "u-cmd-2",
+        cwd: roots[side],
+        timestamp: "2026-01-04T00:00:06.000Z",
+        message: { role: "user", content: "Actual Prompt After Command" },
+      }),
+    ].join("\n") + "\n",
+  );
+  // Moved chat symlink inside ~/.claude/projects/ (matches live thangho98 -> vgo symlinked transcript)
+  const otherTarget = otherClaudeJsonl(side, claudeMovedSymlink[side]);
+  mkdirSync(otherTarget.slice(0, otherTarget.lastIndexOf("/")), { recursive: true });
+  writeFileSync(
+    otherTarget,
+    JSON.stringify({
+      type: "user",
+      sessionId: claudeMovedSymlink[side],
+      uuid: "u-sym-1",
+      cwd: otherRoots[side],
+      timestamp: "2026-01-04T00:00:07.000Z",
+      message: { role: "user", content: "Moved Symlink Claude Chat" },
+    }) + "\n",
+  );
+  symlinkSync(otherTarget, claudeJsonl(side, claudeMovedSymlink[side]));
   writeFileSync(
     claudeJsonl(side, "agent-nonuuid"),
     JSON.stringify({
@@ -261,6 +345,9 @@ const normList = (side) => ({ status, body }) => {
     [agSub[side], "AG_SUB"],
     [agOtherWs[side], "AG_OTHER_WS"],
     [claudeDisk[side], "CLAUDE_DISK"],
+    [claudeDiskMcp[side], "CLAUDE_DISK_MCP"],
+    [claudeDiskCmdPrompt[side], "CLAUDE_DISK_CMD_PROMPT"],
+    [claudeMovedSymlink[side], "CLAUDE_MOVED_SYMLINK"],
   ]);
   const rows = (body?.data?.sessions ?? [])
     .map((s) => ({
@@ -281,15 +368,18 @@ check("unfiltered GET /chat/sessions matches TS == Rust", JSON.stringify(tsNorm)
 const expectedRows = [
   { id: "AG_DISK", providerId: "antigravity", title: "Disk Only Antigravity Title", pinned: false },
   { id: "CLAUDE_DISK", providerId: "claude", title: "Disk Only Claude CLI Session", pinned: false },
+  { id: "CLAUDE_DISK_CMD_PROMPT", providerId: "claude", title: "Actual Prompt After Command", pinned: false },
+  { id: "CLAUDE_DISK_MCP", providerId: "claude", title: "/mcp", pinned: false },
+  { id: "CLAUDE_MOVED_SYMLINK", providerId: "claude", title: "Moved Symlink Claude Chat", pinned: false },
   { id: "CODEX_NULL_LIVE", providerId: "codex", title: "Codex Prompt Without DB Title", pinned: false },
   { id: "CODEX_ORIG_LIVE", providerId: "codex", title: "assistant lifecycle fixture", pinned: false },
   { id: "LIVE_CLAUDE", providerId: "claude", title: "Real Title", pinned: false },
 ];
-check("unfiltered list contains exact 5 expected sessions (ghosts/subagents/other-ws/non-uuid hidden, disk-only Claude & AG included)", JSON.stringify(rsNorm.rows) === JSON.stringify(expectedRows), { expected: expectedRows, actual: rsNorm.rows });
+check("unfiltered list contains exact 8 expected sessions (ghosts/subagents/other-ws/non-uuid hidden, disk-only Claude /mcp + cmd+prompt + intra-projects symlink & AG included)", JSON.stringify(rsNorm.rows) === JSON.stringify(expectedRows), { expected: expectedRows, actual: rsNorm.rows });
 
-// Verify other project lists AG_OTHER_WS on both TS and Rust
+// Verify other project lists AG_OTHER_WS and CLAUDE_MOVED_SYMLINK identically on both TS and Rust
 const [tsOther, rsOther] = [await call("ts", "/api/project/other/chat/sessions?limit=200"), await call("rs", "/api/project/other/chat/sessions?limit=200")];
-check("other project lists conversation_summaries.db attributed Antigravity session identically on TS == Rust", JSON.stringify(normList("ts")(tsOther)) === JSON.stringify(normList("rs")(rsOther)) && normList("rs")(rsOther).rows.length === 1 && normList("rs")(rsOther).rows[0].id === "AG_OTHER_WS", { ts: normList("ts")(tsOther), rs: normList("rs")(rsOther) });
+check("other project lists conversation_summaries.db attributed Antigravity session and moved Claude target identically on TS == Rust", JSON.stringify(normList("ts")(tsOther)) === JSON.stringify(normList("rs")(rsOther)) && normList("rs")(rsOther).rows.map((r) => r.id).join(",") === "AG_OTHER_WS,CLAUDE_MOVED_SYMLINK", { ts: normList("ts")(tsOther), rs: normList("rs")(rsOther) });
 
 // Verify ?q= searches stripped title, NOT stripped shared-context wrapper
 const [tsQHit, rsQHit] = [await call("ts", c + "/sessions?q=Real"), await call("rs", c + "/sessions?q=Real")];

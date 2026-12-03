@@ -824,15 +824,62 @@ fn load_summary_entries(brain_dir: &Path) -> Option<HashMap<String, SummaryEntry
 static SUBAGENT_SCAN_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64, u128), Vec<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Maximum bytes buffered for a single JSONL line during subagent scanning.
+/// Lines larger than this are streamed past without allocating, keeping RSS strictly bounded
+/// even for >50 MiB / 200 MiB parent transcripts while still scanning the whole file.
+const MAX_SUBAGENT_SCAN_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+#[inline]
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Reads one `\n`-terminated line from `reader` into `buf` with a hard `max_bytes` cap.
+/// Returns `Ok(None)` at EOF, `Ok(Some(true))` for a complete line `<= max_bytes`, or
+/// `Ok(Some(false))` if the line exceeded `max_bytes` (in which case the remainder up to
+/// `\n`/EOF has been drained with zero extra allocation and `buf` retains the first `<= max_bytes`
+/// bytes read before overflow).
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut read_any = false;
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(read_any.then_some(!oversized));
+        }
+        read_any = true;
+        let nl = chunk.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(chunk.len(), |i| i + 1);
+        if !oversized {
+            if buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&chunk[..take]);
+            } else {
+                let keep = max_bytes.saturating_sub(buf.len()).min(take);
+                buf.extend_from_slice(&chunk[..keep]);
+                oversized = true;
+            }
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            return Ok(Some(!oversized));
+        }
+    }
+}
+
 /// Extracts subagent conversation IDs spawned via `invoke_subagent` from an Antigravity
-/// transcript using a single bounded streaming pass (`<= MAX_TRANSCRIPT_BYTES`), mirroring
-/// TS `antigravity-history.ts:extractSubagentIdsFromTranscript`. Results are cached by
-/// `(path, size, mtime)`.
+/// transcript by streaming line-by-line with a per-line memory cap (`MAX_SUBAGENT_SCAN_LINE_BYTES`),
+/// mirroring TS `antigravity-history.ts:extractSubagentIdsFromTranscript` even when the parent
+/// transcript exceeds `MAX_TRANSCRIPT_BYTES`. Results are cached by `(path, size, mtime)`.
 fn extract_subagent_ids_from_transcript(path: &Path, owner_id: &str) -> Vec<String> {
     let Ok((file, size)) = open_regular_nofollow(path) else {
         return Vec::new();
     };
-    if size == 0 || size > MAX_TRANSCRIPT_BYTES {
+    if size == 0 {
         return Vec::new();
     }
     let mtime_nanos = file
@@ -853,24 +900,42 @@ fn extract_subagent_ids_from_transcript(path: &Path, owner_id: &str) -> Vec<Stri
     let mut pending_is_subagent: VecDeque<bool> = VecDeque::new();
     let mut found: Vec<String> = Vec::new();
     let mut found_lower: HashSet<String> = HashSet::new();
-    let mut reader = BufReader::new(file.take(MAX_TRANSCRIPT_BYTES));
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
+        let Ok(Some(complete)) =
+            read_bounded_line(&mut reader, &mut line_buf, MAX_SUBAGENT_SCAN_LINE_BYTES)
+        else {
             break;
         };
-        if n == 0 {
-            break;
-        }
-        if pending_is_subagent.is_empty() && !line.contains("invoke_subagent") {
+        if !complete {
+            // Line exceeded per-line cap: if a preceding non-subagent tool call returned a huge
+            // GENERIC payload, keep the pending queue aligned without parsing the full line.
+            if !pending_is_subagent.is_empty() {
+                let prefix = &line_buf[..line_buf.len().min(4096)];
+                let is_generic = bytes_contains(prefix, b"\"type\":\"GENERIC\"")
+                    || bytes_contains(prefix, b"\"type\": \"GENERIC\"");
+                let is_user_src = bytes_contains(prefix, b"\"source\":\"USER\"")
+                    || bytes_contains(prefix, b"\"source\": \"USER\"");
+                if is_generic && !is_user_src {
+                    pending_is_subagent.pop_front();
+                }
+            }
+            if line_buf.capacity() > 64 * 1024 {
+                line_buf = Vec::new();
+            }
             continue;
         }
-        let t = line.trim();
-        if t.is_empty() {
+        if pending_is_subagent.is_empty() {
+            if !bytes_contains(&line_buf, b"invoke_subagent") {
+                continue;
+            }
+        } else if !bytes_contains(&line_buf, b"GENERIC")
+            && !bytes_contains(&line_buf, b"PLANNER_RESPONSE")
+        {
             continue;
         }
-        let Ok(step) = serde_json::from_str::<Value>(t) else {
+        let Ok(step) = serde_json::from_slice::<Value>(&line_buf) else {
             continue;
         };
         match step["type"].as_str() {
@@ -929,6 +994,13 @@ pub fn list_disk_sessions_for_project(
     project_path: &str,
 ) -> (Vec<(String, String, String, String)>, HashSet<String>) {
     let dirs = all_brain_dirs(db, ppm_home);
+    list_disk_sessions_in_dirs(&dirs, project_path)
+}
+
+fn list_disk_sessions_in_dirs(
+    dirs: &[PathBuf],
+    project_path: &str,
+) -> (Vec<(String, String, String, String)>, HashSet<String>) {
     let norm_project = normalize_path_for_match(project_path);
     let mut seen = HashSet::new();
     let mut spawned_subagents: HashSet<String> = HashSet::new();
@@ -938,10 +1010,10 @@ pub fn list_disk_sessions_for_project(
         LazyLock::new(|| Regex::new(r#"(?i)Command Working Directory:\s*((?:[^\r\n"\\]|\\\\)+)"#).unwrap());
 
     for brain_dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&brain_dir) else {
+        let Ok(entries) = std::fs::read_dir(brain_dir) else {
             continue;
         };
-        let summaries = load_summary_entries(&brain_dir);
+        let summaries = load_summary_entries(brain_dir);
         if let Some(ref map) = summaries {
             for (cid, sum) in map {
                 if sum.is_subagent
@@ -964,7 +1036,7 @@ pub fn list_disk_sessions_for_project(
             {
                 continue;
             }
-            let Some(loc) = find_transcript_path(&sid, std::slice::from_ref(&brain_dir)) else {
+            let Some(loc) = find_transcript_path(&sid, std::slice::from_ref(brain_dir)) else {
                 continue;
             };
             for sub_id in extract_subagent_ids_from_transcript(&loc.transcript_path, &sid) {
@@ -1150,5 +1222,103 @@ mod tests {
             after.saturating_sub(before) < 32 * 1024,
             "RSS grew too much on 200 MiB transcript: before={before}KiB after={after}KiB"
         );
+    }
+
+    #[test]
+    fn oversized_parent_transcript_still_recognizes_early_subagent_with_bounded_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let parent_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+        let child_early_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+        let child_after_big_line_id = "cccccccc-cccc-4ccc-8ccc-ccccccccccc3";
+        let logs = brain.join(parent_id).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+
+        // Early invoke_subagent in first KB, then a >2 MiB GENERIC line for a preceding tool call
+        // followed by a second invoke_subagent result, then padded past 50 MiB (55 MiB total).
+        let mut f = File::create(&path).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T00:00:00.000Z","content":"Command Working Directory: /scratch/huge-proj\n<USER_REQUEST>\nOversized Parent\n</USER_REQUEST>"})
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent"}]})
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"step_index":2,"type":"GENERIC","source":"SYSTEM","content":format!("Subagent started with conversationId: {child_early_id}")})
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file"},{"name":"invoke_subagent"}]})
+        )
+        .unwrap();
+        // Oversized (>2 MiB) GENERIC tool output for `read_file`
+        let big_blob = "x".repeat(MAX_SUBAGENT_SCAN_LINE_BYTES + 4096);
+        writeln!(
+            f,
+            "{{\"step_index\":4,\"type\":\"GENERIC\",\"source\":\"SYSTEM\",\"content\":\"{big_blob}\"}}"
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"step_index":5,"type":"GENERIC","source":"SYSTEM","content":format!("Subagent started with conversationId: {child_after_big_line_id}")})
+        )
+        .unwrap();
+        f.set_len(MAX_TRANSCRIPT_BYTES + 5 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let found = extract_subagent_ids_from_transcript(&path, parent_id);
+        assert_eq!(
+            found,
+            vec![child_early_id.to_string(), child_after_big_line_id.to_string()],
+            "oversized >50 MiB parent transcript must still recognize early and post-oversized-line subagents"
+        );
+
+        // Verify `read_bounded_line` enforces a strict per-line allocation bound deterministically
+        // (independent of concurrent test threads' process-wide VmRSS).
+        let cap = 4096usize;
+        let big_single_line = format!("{}\nafter\n", "z".repeat(cap * 16));
+        let mut cursor = BufReader::with_capacity(1024, std::io::Cursor::new(big_single_line.as_bytes()));
+        let mut buf = Vec::new();
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, cap).unwrap(), Some(false));
+        assert_eq!(buf.len(), cap);
+        assert!(buf.capacity() <= cap * 2, "bounded line buffer over-allocated: cap={}", buf.capacity());
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, cap).unwrap(), Some(true));
+        assert_eq!(buf, b"after\n");
+
+        // Also create on-disk child transcripts WITHOUT conversation_summaries.db and verify
+        // top-level listing hides both children while keeping the oversized parent visible.
+        for (cid, label) in [
+            (child_early_id, "Early Child"),
+            (child_after_big_line_id, "Late Child"),
+        ] {
+            let cdir = brain.join(cid).join(".system_generated").join("logs");
+            std::fs::create_dir_all(&cdir).unwrap();
+            std::fs::write(
+                cdir.join("transcript.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T00:01:00.000Z","content":format!("Command Working Directory: /scratch/huge-proj\n<USER_REQUEST>\n{label}\n</USER_REQUEST>")})
+                ),
+            )
+            .unwrap();
+        }
+        let (listed, excluded) =
+            list_disk_sessions_in_dirs(std::slice::from_ref(&brain), "/scratch/huge-proj");
+        let listed_ids: Vec<&str> = listed.iter().map(|(id, _, _, _)| id.as_str()).collect();
+        assert_eq!(listed_ids, vec![parent_id], "children must not leak into top-level list");
+        assert!(excluded.contains(child_early_id));
+        assert!(excluded.contains(child_after_big_line_id));
     }
 }

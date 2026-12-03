@@ -968,6 +968,40 @@ register("assistantCardsBundle normalizes boot-swept timestamps only for pre-boo
   assert.equal(compareRequired(otherTs, otherRs, (v) => `${v.cards.length}c/${v.open.length}o`, () => "ok").pass, false);
 });
 
+register("compareChatSessions reports every per-project mismatch even when aggregate totals and provider counts match", async () => {
+  const data = {
+    ts: {
+      "proj-a": [{ id: "s-a", title: "A", providerId: "claude" }],
+      "proj-b": [],
+      "proj-c": [{ id: "s-c", title: "Title TS", providerId: "claude" }],
+      "proj-d": [{ id: "s-d", title: "D", providerId: "codex", pinned: true }],
+      "proj-ok": [{ id: "s-ok", title: "OK", providerId: "antigravity" }],
+    },
+    rs: {
+      "proj-a": [],
+      "proj-b": [{ id: "s-b", title: "B", providerId: "claude" }],
+      "proj-c": [{ id: "s-c", title: "Title RS", providerId: "claude" }],
+      "proj-d": [{ id: "s-d", title: "D", providerId: "codex", pinned: false }],
+      "proj-ok": [{ id: "s-ok", title: "OK", providerId: "antigravity" }],
+    },
+  };
+  const res = await compareChatSessions({
+    targets: ["proj-a", "proj-b", "proj-c", "proj-d", "proj-ok"],
+    fetchPage: async (side, name) => okObj({ sessions: data[side][name], hasMore: false }),
+  });
+  // Aggregate totals (4 == 4) and aggregate provider totals (claude:2,codex:1,antigravity:1) match,
+  // yet 4 projects differ and ALL 4 must be reported in sessionsRow.details without truncation.
+  assert.equal(res.tsTotal, res.rsTotal);
+  assert.equal(res.sessionsRow.pass, false);
+  assert.equal(res.diffs.length, 4);
+  assert.match(res.sessionsRow.details, /mismatched=4\/5p/);
+  assert.match(res.sessionsRow.details, /proj-a\(ts=1 rs=0 miss=1\[claude:1\] extra=0 title=0 pin=0\)/);
+  assert.match(res.sessionsRow.details, /proj-b\(ts=0 rs=1 miss=0 extra=1\[claude:1\] title=0 pin=0\)/);
+  assert.match(res.sessionsRow.details, /proj-c\(ts=1 rs=1 miss=0 extra=0 title=1 pin=0\)/);
+  assert.match(res.sessionsRow.details, /proj-d\(ts=1 rs=1 miss=0 extra=0 title=0 pin=1\)/);
+  assert.equal(res.sessionsRow.details.includes("proj-ok"), false);
+});
+
 if (!bunTest) {
   for (const [name, fn] of pending) {
     await fn();

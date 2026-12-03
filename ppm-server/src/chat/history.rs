@@ -206,51 +206,112 @@ async fn read(
     }).await
 }
 
-fn claude_user_text(content: &Value) -> Option<String> {
-    if let Some(s) = content.as_str() {
-        return (!s.trim().is_empty()).then(|| s.to_owned());
-    }
-    let parts: Vec<&str> = content
-        .as_array()?
-        .iter()
-        .filter(|b| b["type"].as_str() == Some("text"))
-        .filter_map(|b| b["text"].as_str())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
-}
-
 fn clean_claude_prompt_title(raw: &str) -> Option<String> {
     let stripped = super::rollout::strip_message_blocks(&crate::basic::turns::strip_shared_context(raw));
-    let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.is_empty() {
+    let flat = stripped
+        .replace("\r\n", " ")
+        .replace(['\n', '\r'], " ");
+    let trimmed = flat.trim_matches(super::sessions::is_ecmascript_whitespace);
+    if trimmed.is_empty() {
         return None;
     }
-    if flat.chars().count() > 200 {
-        let mut s: String = flat.chars().take(200).collect();
+    if trimmed.chars().count() > 200 {
+        let head: String = trimmed.chars().take(200).collect();
+        let mut s = head
+            .trim_end_matches(super::sessions::is_ecmascript_whitespace)
+            .to_owned();
         s.push('…');
         Some(s)
     } else {
-        Some(flat)
+        Some(trimmed.to_owned())
     }
 }
 
-/// Reads the display title from a Claude Code `.jsonl` transcript (head 64 KiB + tail 64 KiB),
-/// matching `@anthropic-ai/claude-agent-sdk` + `claude-agent-sdk.ts:737` precedence:
-/// `customTitle` → `aiTitle` → `lastPrompt` → `summary` → `firstPrompt` → `queue-operation`.
-pub(crate) fn read_claude_transcript_title(path: &std::path::Path) -> Option<String> {
-    use std::io::{Seek, SeekFrom};
-    const WINDOW: u64 = 64 * 1024;
-    let mut file = crate::platform::open_regular_nofollow(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() == 0 {
+fn extract_tag_inner<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = s.find(open)? + open.len();
+    let end = s[start..].find(close)? + start;
+    Some(&s[start..end])
+}
+
+/// Mirrors `@anthropic-ai/claude-agent-sdk` `aTe`:
+/// `/^(?:\s*<[a-z][\w-]*[\s>]|\[Request interrupted by user[^\]]*\])/`
+fn is_claude_skipped_tag_or_interrupt(s: &str) -> bool {
+    let trimmed = s.trim_start_matches(super::sessions::is_ecmascript_whitespace);
+    if let Some(rest) = trimmed.strip_prefix("[Request interrupted by user") {
+        return rest.contains(']');
+    }
+    let Some(rest) = trimmed.strip_prefix('<') else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+    {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    let next = rest[i..].chars().next();
+    matches!(next, Some('>')) || next.is_some_and(super::sessions::is_ecmascript_whitespace)
+}
+
+/// Opens a Claude `.jsonl` transcript safely:
+/// - Regular non-symlink files are opened with `O_NOFOLLOW` (`open_regular_nofollow`).
+/// - Symlinks (such as chats moved between project folders inside `~/.claude/projects/`) are
+///   allowed ONLY when their canonical target stays strictly inside `projects_root` and ends
+///   with `.jsonl`, preventing symlink escapes to arbitrary host files.
+pub(crate) fn open_claude_transcript_safe(
+    path: &std::path::Path,
+    projects_root: Option<&std::path::Path>,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if !crate::storage::platform_win::is_symlink_or_reparse(&lmeta) {
+        if !lmeta.is_file() {
+            return None;
+        }
+        let file = crate::platform::open_regular_nofollow(path).ok()?;
+        let meta = file.metadata().ok()?;
+        return meta.is_file().then_some((file, meta));
+    }
+    let root = projects_root?;
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_target = std::fs::canonicalize(path).ok()?;
+    if !canon_target.starts_with(&canon_root)
+        || canon_target.extension().and_then(|e| e.to_str()) != Some("jsonl")
+    {
         return None;
     }
-    let file_len = meta.len();
+    let file = crate::platform::open_regular_nofollow(&canon_target).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some((file, meta))
+}
+
+/// Reads the display title from a Claude Code `.jsonl` transcript (head 64 KiB + tail 64 KiB),
+/// matching `@anthropic-ai/claude-agent-sdk` (`wl`/`Fm`/`Yi`/`PM`) + `claude-agent-sdk.ts:737`
+/// precedence: `customTitle` → `aiTitle` → `lastPrompt` → `summary` → `firstPrompt` →
+/// `<command-name>` fallback → `Image`/`Document` fallback → `queue-operation`.
+pub(crate) fn read_claude_transcript_title(path: &std::path::Path) -> Option<String> {
+    let projects_root = path
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|p| p.file_name().is_some_and(|n| n == "projects"));
+    let (mut file, meta) = open_claude_transcript_safe(path, projects_root)?;
+    read_claude_transcript_title_from_file(&mut file, meta.len())
+}
+
+fn read_claude_transcript_title_from_file(
+    file: &mut std::fs::File,
+    file_len: u64,
+) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    const WINDOW: u64 = 64 * 1024;
+    if file_len == 0 {
+        return None;
+    }
     let head_len = file_len.min(WINDOW) as usize;
     let mut head_buf = vec![0u8; head_len];
     file.read_exact(&mut head_buf).ok()?;
@@ -269,6 +330,8 @@ pub(crate) fn read_claude_transcript_title(path: &std::path::Path) -> Option<Str
     let mut head_ai: Option<String> = None;
     let mut head_summary: Option<String> = None;
     let mut first_prompt: Option<String> = None;
+    let mut command_fallback: Option<String> = None;
+    let mut media_fallback: Option<&'static str> = None;
     let mut queue_content: Option<String> = None;
 
     for line in head_str.lines() {
@@ -284,21 +347,87 @@ pub(crate) fn read_claude_transcript_title(path: &std::path::Path) -> Option<Str
         if let Some(s) = v["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             head_summary = Some(s.to_owned());
         }
-        if first_prompt.is_none()
-            && v["type"].as_str() == Some("user")
+        if v["type"].as_str() == Some("user")
             && v["isSidechain"] != true
             && v["isMeta"] != true
+            && v["isCompactSummary"] != true
         {
-            if let Some(text) = claude_user_text(&v["message"]["content"]) {
-                if let Some(clean) = clean_claude_prompt_title(&text) {
-                    first_prompt = Some(clean);
+            let content = &v["message"]["content"];
+            let mut has_tool_result = false;
+            let mut texts: Vec<&str> = Vec::new();
+            let mut record_media: Option<&'static str> = None;
+            if let Some(s) = content.as_str() {
+                texts.push(s);
+            } else if let Some(arr) = content.as_array() {
+                for b in arr {
+                    match b["type"].as_str() {
+                        Some("tool_result") => {
+                            has_tool_result = true;
+                            break;
+                        }
+                        Some("text") => {
+                            if let Some(t) = b["text"].as_str() {
+                                texts.push(t);
+                            }
+                        }
+                        Some("image") if record_media.is_none() => record_media = Some("Image"),
+                        Some("document") if record_media.is_none() => record_media = Some("Document"),
+                        _ => {}
+                    }
+                }
+            }
+            if !has_tool_result {
+                if media_fallback.is_none() {
+                    media_fallback = record_media;
+                }
+                if first_prompt.is_none() {
+                    for raw in texts {
+                        let stripped = super::rollout::strip_message_blocks(
+                            &crate::basic::turns::strip_shared_context(raw),
+                        );
+                        let flat = stripped.replace("\r\n", " ").replace(['\n', '\r'], " ");
+                        let c = flat.trim_matches(super::sessions::is_ecmascript_whitespace);
+                        if c.is_empty() {
+                            continue;
+                        }
+                        if let Some(cmd) = extract_tag_inner(c, "<command-name>", "</command-name>")
+                        {
+                            let cmd = cmd.trim_matches(super::sessions::is_ecmascript_whitespace);
+                            if command_fallback.is_none() && !cmd.is_empty() {
+                                command_fallback = Some(cmd.to_owned());
+                            }
+                            continue;
+                        }
+                        if let Some(bash) = extract_tag_inner(c, "<bash-input>", "</bash-input>") {
+                            first_prompt = Some(format!(
+                                "! {}",
+                                bash.trim_matches(super::sessions::is_ecmascript_whitespace)
+                            ));
+                            break;
+                        }
+                        if is_claude_skipped_tag_or_interrupt(c) {
+                            continue;
+                        }
+                        if let Some(clean) = clean_claude_prompt_title(c) {
+                            first_prompt = Some(clean);
+                            break;
+                        }
+                    }
                 }
             }
         }
         if queue_content.is_none() && v["type"].as_str() == Some("queue-operation") {
             if let Some(c) = v["content"].as_str() {
                 if let Some(clean) = clean_claude_prompt_title(c) {
-                    queue_content = Some(clean);
+                    if let Some(cmd) = extract_tag_inner(&clean, "<command-name>", "</command-name>")
+                    {
+                        let cmd = cmd.trim_matches(super::sessions::is_ecmascript_whitespace);
+                        if command_fallback.is_none() && !cmd.is_empty() {
+                            command_fallback = Some(cmd.to_owned());
+                        }
+                    } else if !is_claude_skipped_tag_or_interrupt(&clean) {
+                        queue_content = Some(clean);
+                    }
                 }
             }
         }
@@ -337,6 +466,8 @@ pub(crate) fn read_claude_transcript_title(path: &std::path::Path) -> Option<Str
         .or(tail_summary)
         .or(head_summary)
         .or(first_prompt)
+        .or(command_fallback)
+        .or_else(|| media_fallback.map(str::to_owned))
         .or(queue_content)
 }
 
@@ -346,6 +477,7 @@ pub(crate) fn list_disk_claude_sessions(dir: &std::path::Path) -> Vec<(String, S
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let projects_root = dir.parent();
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let fname_os = entry.file_name();
@@ -359,13 +491,11 @@ pub(crate) fn list_disk_claude_sessions(dir: &std::path::Path) -> Vec<(String, S
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        let Some((mut file, meta)) = open_claude_transcript_safe(&path, projects_root) else {
             continue;
         };
-        if crate::storage::platform_win::is_symlink_or_reparse(&meta) || !meta.is_file() {
-            continue;
-        }
-        let title = read_claude_transcript_title(&path).unwrap_or_else(|| "Chat".into());
+        let title = read_claude_transcript_title_from_file(&mut file, meta.len())
+            .unwrap_or_else(|| "Chat".into());
         let created_at = meta
             .modified()
             .ok()
@@ -474,5 +604,136 @@ mod tests {
             read_claude_transcript_title(&p2).as_deref(),
             Some("Renamed In Tail")
         );
+    }
+
+    #[test]
+    fn read_claude_transcript_title_matches_sdk_command_bash_caveat_and_media_fallbacks() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Disk-only Claude CLI `/mcp` command transcript (matches real UnlockEd & thangho98 cases):
+        // caveat + <command-name>/mcp</command-name> + stdout -> "/mcp"
+        let p_mcp = tmp.path().join("mcp.jsonl");
+        std::fs::write(
+            &p_mcp,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"type":"user","message":{"role":"user","content":"<local-command-caveat>Caveat text</local-command-caveat>"}}),
+                json!({"type":"user","message":{"role":"user","content":"<command-name>/mcp</command-name>\n            <command-message>mcp</command-message>\n            <command-args></command-args>"}}),
+                json!({"type":"user","message":{"role":"user","content":"<local-command-stdout>Signed in.</local-command-stdout>"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_claude_transcript_title(&p_mcp).as_deref(), Some("/mcp"));
+
+        // 2. Leading slash command followed by a real user prompt -> real prompt wins
+        let p_recap = tmp.path().join("recap-then-prompt.jsonl");
+        std::fs::write(
+            &p_recap,
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"type":"user","isCompactSummary":true,"message":{"role":"user","content":"Compacted summary ignored"}}),
+                json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ignored"},{"type":"text","text":"ignored with tool_result"}]}}),
+                json!({"type":"user","message":{"role":"user","content":"<command-name>/recap</command-name>"}}),
+                json!({"type":"user","message":{"role":"user","content":"[Request interrupted by user for tool use]"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_claude_transcript_title(&p_recap).as_deref(), Some("/recap"));
+
+        let p_recap2 = tmp.path().join("recap-then-real.jsonl");
+        std::fs::write(
+            &p_recap2,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"user","message":{"role":"user","content":"<command-name>/recap</command-name>"}}),
+                json!({"type":"user","message":{"role":"user","content":"Actual user question"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_claude_transcript_title(&p_recap2).as_deref(),
+            Some("Actual user question")
+        );
+
+        // 3. <bash-input> formats as "! <cmd>"
+        let p_bash = tmp.path().join("bash.jsonl");
+        std::fs::write(
+            &p_bash,
+            format!(
+                "{}\n",
+                json!({"type":"user","message":{"role":"user","content":"<bash-input> git status </bash-input>"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_claude_transcript_title(&p_bash).as_deref(),
+            Some("! git status")
+        );
+
+        // 4. Image / Document fallbacks (SDK `PM`)
+        let p_img = tmp.path().join("img.jsonl");
+        std::fs::write(
+            &p_img,
+            format!(
+                "{}\n",
+                json!({"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64"}}]}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_claude_transcript_title(&p_img).as_deref(), Some("Image"));
+
+        let p_doc = tmp.path().join("doc.jsonl");
+        std::fs::write(
+            &p_doc,
+            format!(
+                "{}\n",
+                json!({"type":"user","message":{"role":"user","content":[{"type":"document","source":{"type":"base64"}}]}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_claude_transcript_title(&p_doc).as_deref(), Some("Document"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_disk_claude_sessions_allows_intra_projects_symlink_and_rejects_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("projects");
+        let dir_a = projects.join("-proj-a");
+        let dir_b = projects.join("-proj-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let moved_id = "2493eb20-27ae-4198-b7ce-34062d7dd317";
+        let escape_id = "99999999-9999-4999-8999-999999999999";
+
+        // Target inside `<claude>/projects/<other-proj>` (moved chat symlink)
+        let target_in = dir_a.join(format!("{moved_id}.jsonl"));
+        std::fs::write(
+            &target_in,
+            format!(
+                "{}\n",
+                json!({"type":"user","message":{"role":"user","content":"Moved Chat Inside Projects"}}),
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target_in, dir_b.join(format!("{moved_id}.jsonl"))).unwrap();
+
+        // Target OUTSIDE `<claude>/projects` -> must be rejected
+        let outside = tmp.path().join("outside.jsonl");
+        std::fs::write(
+            &outside,
+            format!(
+                "{}\n",
+                json!({"type":"user","message":{"role":"user","content":"Escaped Secret"}}),
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, dir_b.join(format!("{escape_id}.jsonl"))).unwrap();
+
+        let listed = list_disk_claude_sessions(&dir_b);
+        assert_eq!(listed.len(), 1, "expected only intra-projects symlink, got {listed:?}");
+        assert_eq!(listed[0].0, moved_id);
+        assert_eq!(listed[0].1, "Moved Chat Inside Projects");
     }
 }
