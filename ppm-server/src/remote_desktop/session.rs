@@ -1548,24 +1548,35 @@ impl RemoteDesktopSession {
 
     #[cfg(any(windows, test))]
     pub(super) fn attach_input_block_notices(&self) {
+        if self.state.lock().unwrap().closed {
+            return;
+        }
         let ws = self.ws.clone();
-        let (initial, sub) = super::win32_input::on_input_block_change(move |blocked| {
+        let sub = super::win32_input::on_input_block_change(true, move |blocked| {
             ws.send_json(&json!({ "type": "inputBlocked", "blocked": blocked }));
         });
-        let send_initial = {
-            let mut st = self.state.lock().unwrap();
-            if st.closed {
-                false
-            } else {
-                st.input_block_sub = Some(sub);
-                true
-            }
-        };
-        if send_initial {
-            if let Some(blocked) = initial {
-                self.ws
-                    .send_json(&json!({ "type": "inputBlocked", "blocked": blocked }));
-            }
+        let mut st = self.state.lock().unwrap();
+        if !st.closed {
+            st.input_block_sub = Some(sub);
+        }
+    }
+
+    #[cfg(test)]
+    fn attach_input_block_notices_with_hook(&self, after_register: impl FnOnce()) {
+        if self.state.lock().unwrap().closed {
+            return;
+        }
+        let ws = self.ws.clone();
+        let sub = super::win32_input::on_input_block_change_with_hook(
+            true,
+            move |blocked| {
+                ws.send_json(&json!({ "type": "inputBlocked", "blocked": blocked }));
+            },
+            after_register,
+        );
+        let mut st = self.state.lock().unwrap();
+        if !st.closed {
+            st.input_block_sub = Some(sub);
         }
     }
 
@@ -2031,6 +2042,77 @@ mod tests {
         while ctrl_rx.try_recv().is_ok() {}
         publish_input_block(notice_for(Some(InputBlockReason::ElevatedWindow), Some(&elevated)));
         assert!(ctrl_rx.try_recv().is_err());
+        reset_input_block_for_tests();
+    }
+
+    #[test]
+    fn input_block_clear_between_register_and_initial_send_still_leaves_clear_last() {
+        use super::super::{
+            win32_input::{
+                block_test_lock, current_input_block, notice_for, publish_input_block,
+                reset_input_block_for_tests, InputBlockReason,
+            },
+            win32_integrity::{ForegroundProcess, INTEGRITY_HIGH},
+        };
+
+        let _lock = block_test_lock();
+        reset_input_block_for_tests();
+        let elevated = ForegroundProcess {
+            pid: 4242,
+            exe: Some("wireguard.exe".into()),
+            integrity: Some(INTEGRITY_HIGH),
+        };
+        publish_input_block(notice_for(Some(InputBlockReason::ElevatedWindow), Some(&elevated)));
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, _frame_rx) = mpsc::channel(2);
+        let ws = RemoteDesktopSocketHandle {
+            ctrl_tx,
+            frame_tx,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let sess = test_session(ws, 1_000);
+
+        let clear_thread: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+        sess.attach_input_block_notices_with_hook(|| {
+            // Fires after the subscriber is registered and `block_hub` is unlocked, but before
+            // the initial blocked snapshot is sent: wait until the clearing thread has updated
+            // hub state to `None` and is racing to deliver the clear to our subscriber.
+            let handle = std::thread::spawn(|| {
+                publish_input_block(None);
+            });
+            while current_input_block().is_some() {
+                std::thread::yield_now();
+            }
+            *clear_thread.lock().unwrap() = Some(handle);
+        });
+        clear_thread
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let mut frames = Vec::new();
+        while let Ok(msg) = ctrl_rx.try_recv() {
+            if let OutboundControl::Text(t) = msg {
+                frames.push(serde_json::from_str::<Value>(&t).unwrap());
+            }
+        }
+        assert_eq!(
+            frames,
+            vec![
+                json!({ "type": "inputBlocked", "blocked": { "reason": "elevated-window", "app": "wireguard.exe" } }),
+                json!({ "type": "inputBlocked", "blocked": null }),
+            ]
+        );
+        assert_eq!(
+            frames.last(),
+            Some(&json!({ "type": "inputBlocked", "blocked": null }))
+        );
+        let _ = sess.close("done");
         reset_input_block_for_tests();
     }
 }

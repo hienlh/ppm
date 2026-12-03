@@ -227,11 +227,20 @@ pub(crate) fn describe_input_block(
 
 type BlockListener = Arc<dyn Fn(Option<&InputBlockNotice>) + Send + Sync>;
 
+#[derive(Clone)]
+struct BlockSubscriber {
+    /// Serializes initial snapshot delivery with all subsequent notifications for this
+    /// subscriber and tracks the highest `seq` delivered so a slower thread can never regress it.
+    delivery: Arc<Mutex<u64>>,
+    listener: BlockListener,
+}
+
 #[derive(Default)]
 struct InputBlockHub {
+    seq: u64,
     current: Option<InputBlockNotice>,
     next_id: u64,
-    listeners: HashMap<u64, BlockListener>,
+    listeners: HashMap<u64, BlockSubscriber>,
 }
 
 fn block_hub() -> &'static Mutex<InputBlockHub> {
@@ -258,31 +267,77 @@ pub(crate) fn current_input_block() -> Option<InputBlockNotice> {
     block_hub().lock().unwrap().current.clone()
 }
 
-/// Register a listener for every change, including the change back to `None`, returning the
-/// current block state captured atomically under the same lock so no transition is missed or
-/// double-sent.
-pub(crate) fn on_input_block_change(
+fn subscribe_input_block_with_hook(
+    emit_initial: bool,
     listener: impl Fn(Option<&InputBlockNotice>) + Send + Sync + 'static,
-) -> (Option<InputBlockNotice>, InputBlockSubscription) {
-    let mut g = block_hub().lock().unwrap();
-    g.next_id += 1;
-    let id = g.next_id;
-    g.listeners.insert(id, Arc::new(listener));
-    (g.current.clone(), InputBlockSubscription { id })
+    after_register: impl FnOnce(),
+) -> InputBlockSubscription {
+    let listener: BlockListener = Arc::new(listener);
+    let delivery = Arc::new(Mutex::new(0u64));
+    // Hold this subscriber's delivery lock across registration and initial emission so any
+    // concurrent `publish_input_block` waits until the initial snapshot has been enqueued.
+    let mut last_seq = delivery.lock().unwrap();
+    let (id, init_seq, initial) = {
+        let mut g = block_hub().lock().unwrap();
+        g.next_id += 1;
+        let id = g.next_id;
+        g.listeners.insert(
+            id,
+            BlockSubscriber {
+                delivery: delivery.clone(),
+                listener: listener.clone(),
+            },
+        );
+        (id, g.seq, g.current.clone())
+    };
+    after_register();
+    if emit_initial {
+        if let Some(ref blocked) = initial {
+            let _ = catch_unwind(AssertUnwindSafe(|| listener(Some(blocked))));
+        }
+    }
+    *last_seq = init_seq;
+    drop(last_seq);
+    InputBlockSubscription { id }
+}
+
+/// Register a listener for every change, including the change back to `None`. When
+/// `emit_initial` is true and a block is currently active, the initial blocked notice is
+/// delivered strictly before any subsequent notification to this subscriber.
+pub(crate) fn on_input_block_change(
+    emit_initial: bool,
+    listener: impl Fn(Option<&InputBlockNotice>) + Send + Sync + 'static,
+) -> InputBlockSubscription {
+    subscribe_input_block_with_hook(emit_initial, listener, || {})
+}
+
+#[cfg(test)]
+pub(crate) fn on_input_block_change_with_hook(
+    emit_initial: bool,
+    listener: impl Fn(Option<&InputBlockNotice>) + Send + Sync + 'static,
+    after_register: impl FnOnce(),
+) -> InputBlockSubscription {
+    subscribe_input_block_with_hook(emit_initial, listener, after_register)
 }
 
 /// Report a state change; repeats are dropped and a failing listener never stops the others.
 pub(crate) fn publish_input_block(notice: Option<InputBlockNotice>) {
-    let listeners: Vec<BlockListener> = {
+    let (seq, subs): (u64, Vec<BlockSubscriber>) = {
         let mut g = block_hub().lock().unwrap();
         if g.current == notice {
             return;
         }
+        g.seq += 1;
         g.current = notice.clone();
-        g.listeners.values().cloned().collect()
+        (g.seq, g.listeners.values().cloned().collect())
     };
-    for listener in listeners {
-        let _ = catch_unwind(AssertUnwindSafe(|| listener(notice.as_ref())));
+    for sub in subs {
+        let mut last_seq = sub.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= *last_seq {
+            continue;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| (sub.listener)(notice.as_ref())));
+        *last_seq = seq;
     }
 }
 
@@ -297,6 +352,7 @@ pub(crate) fn block_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 pub(crate) fn reset_input_block_for_tests() {
     let mut g = block_hub().lock().unwrap();
+    g.seq = 0;
     g.current = None;
     g.listeners.clear();
 }
@@ -1032,9 +1088,8 @@ mod tests {
         reset_input_block_for_tests();
         let seen: Arc<Mutex<Vec<Option<InputBlockNotice>>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_c = seen.clone();
-        let (_, _panicky) = on_input_block_change(|_| panic!("socket gone"));
-        let (initial, sub) = on_input_block_change(move |n| seen_c.lock().unwrap().push(n.cloned()));
-        assert_eq!(initial, None);
+        let _panicky = on_input_block_change(false, |_| panic!("socket gone"));
+        let sub = on_input_block_change(false, move |n| seen_c.lock().unwrap().push(n.cloned()));
 
         publish_input_block(notice_for(Some(InputBlockReason::ElevatedWindow), Some(&wireguard)));
         publish_input_block(notice_for(Some(InputBlockReason::ElevatedWindow), Some(&wireguard)));
