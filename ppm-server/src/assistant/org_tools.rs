@@ -324,6 +324,7 @@ pub(crate) fn render_overview(
     requested_project: Option<&str>,
     detail_of: impl Fn(&str) -> &'static str,
     rule_lines_of: impl Fn(&str) -> u64,
+    on_telegram: bool,
 ) -> Result<String, String> {
     if view["enabled"] != true {
         return Err("The agent org chart is turned off.".into());
@@ -355,7 +356,7 @@ pub(crate) fn render_overview(
     for p in shown {
         let path = p["path"].as_str().unwrap_or("");
         let name = p["name"].as_str().unwrap_or("");
-        let full = detail_of(path) == "full";
+        let full = !on_telegram || detail_of(path) == "full";
         out.push(String::new());
         out.push(format!(
             "Project {}{}",
@@ -387,7 +388,32 @@ pub(crate) fn render_overview(
     Ok(clip(&out.join("\n"), MAX_OVERVIEW_CHARS))
 }
 
-pub(crate) async fn call(s: &Server, args: &Value) -> Result<String, String> {
+/// Whether the answer of `session`'s turn reaches a Telegram chat: the session is bound to one that is
+/// connected (the bridge mirrors every answer of a bound session), or the turn came from Telegram.
+/// When that cannot be read, the details stay hidden (`liveAnswersOnTelegram`).
+fn answers_on_telegram(db: &Connection, s: &Server, session: Option<&str>) -> bool {
+    use crate::assistant::{full_mode::TurnOrigin, sessions::PROJECT, telegram::{access, binding}};
+    let Some(session) = session else { return true };
+    let bound = match binding::chats_bound_to(db, session) {
+        Ok(chats) => chats,
+        Err(e) => {
+            eprintln!("[assistant-org] org_overview: could not tell whether {session} answers on Telegram, so title projects stay hidden: {e}");
+            return true;
+        }
+    };
+    for chat in bound {
+        match access::can_send_to(db, &chat) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => return true,
+        }
+    }
+    let canonical = s.chats.assistant_canonical(session);
+    s.chats.turn_origin(PROJECT, session).or_else(|| s.chats.turn_origin(PROJECT, &canonical)) == Some(TurnOrigin::Telegram)
+}
+
+pub(crate) async fn call(s: &Server, session: Option<&str>, args: &Value) -> Result<String, String> {
+    let session = session.filter(|v| !v.is_empty()).map(str::to_owned);
     let args = args.clone();
     let s2 = s.clone();
     api::db(s.clone(), move |db| {
@@ -407,6 +433,7 @@ pub(crate) async fn call(s: &Server, args: &Value) -> Result<String, String> {
             project.as_deref(),
             |path| team_detail(db, path),
             |sid| crate::org::rules::merged::count_rule_lines_in_db(db, sid),
+            answers_on_telegram(db, &s2, session.as_deref()),
         ))
     })
     .await
@@ -466,7 +493,7 @@ mod tests {
                 }
             ]
         });
-        let full = render_overview(&view, None, |_| "full", |id| if id == "mgr-1" { 3 } else { 1 }).unwrap();
+        let full = render_overview(&view, None, |_| "full", |id| if id == "mgr-1" { 3 } else { 1 }, false).unwrap();
         assert!(full.contains("Agent org chart. Root: PPM Assistant (session asst-main)."));
         assert!(full.contains("Project alpha\nDepartments: Ops"));
         assert!(full.contains("1. Manager · idle · session mgr-1"));
@@ -476,7 +503,11 @@ mod tests {
         assert!(full.contains("department Ops · 1 rule line"));
         assert!(full.contains("(1 archived agent not listed)"));
 
-        let title_only = render_overview(&view, None, |_| "title", |_| 0).unwrap();
+        let title_only = render_overview(&view, None, |_| "title", |_| 0, true).unwrap();
+        // A "title" project shows everything when the answer stays in PPM.
+        let in_ppm = render_overview(&view, None, |_| "title", |_| 0, false).unwrap();
+        assert!(in_ppm.contains("QL alpha") && in_ppm.contains("Ship fix"));
+        assert!(!in_ppm.contains("names and states only"));
         assert!(title_only.contains("(Telegram detail is \"title\": names and states only)"));
         assert!(!title_only.contains("QL alpha"));
         assert!(!title_only.contains("Ship fix"));

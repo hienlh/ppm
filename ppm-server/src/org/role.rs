@@ -9,6 +9,11 @@ pub(crate) struct Role {
     pub department: Option<String>,
     pub reports_to: String,
     pub rules: Option<String>,
+    /// Who made it, as a rules history row names an AI: `manager`, `agent` or `assistant`.
+    pub actor: &'static str,
+    /// The creating chat in words, for the note the user gets; empty for a manager chat, whose
+    /// chat title the caller fills in.
+    pub by_chat: String,
     department_id: Option<String>,
     key: String,
     superior: Option<String>,
@@ -105,6 +110,8 @@ impl Role {
             department,
             reports_to: String::new(),
             rules,
+            actor: "assistant",
+            by_chat: String::new(),
             department_id,
             key,
             superior: if is_assistant { None } else { Some(parent.into()) },
@@ -130,14 +137,25 @@ impl Role {
                 |r| r.get::<_, bool>(0),
             )?;
             if manager {
+                role.actor = "manager";
+                // The chart's title, never the chat's: the note reaches Telegram, where a "title" project hides chat titles.
+                role.by_chat = members::row_optional(db, parent)?
+                    .and_then(|m| m["title"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "The project's manager chat".into());
                 "The project's manager chat".into()
             } else {
-                members::row(db, parent)?["title"]
+                role.actor = "agent";
+                let title: String = members::row(db, parent)?["title"]
                     .as_str()
                     .unwrap_or("")
-                    .into()
+                    .into();
+                role.by_chat = title.clone();
+                title
             }
         };
+        if is_assistant {
+            role.by_chat = "PPM Assistant".into();
+        }
         Ok(role)
     }
     fn check(&self, db: &Connection, name: &str, prefix: &str) -> Result<(), Failure> {
@@ -175,60 +193,19 @@ impl Role {
                 now
             ],
         )?;
-        if let Some(rules) = &self.rules {
-            db.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,approved_at,updated_at) VALUES('self',?1,?2,?2,?3,?3)",params![child,rules,now])?;
-            db.execute("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES('self',?,?,'approved','user',?)",params![child,rules,now])?;
-        }
         Ok(())
     }
-}
-impl Role {
-    pub fn card(
-        &self,
-        project: &str,
-        asked_by: &str,
-        provider: &str,
-        mode: &str,
-        task: &str,
-    ) -> Value {
-        let mut facts = vec![
-            json!({"label":"Project","value":project}),
-            json!({"label":"Title","value":self.title}),
-            json!({"label":"Icon","value":self.icon}),
-        ];
-        if let Some(n) = &self.department {
-            facts.push(json!({"label":"Department","value":n}));
+    /// The project's key, for the note about the new agent.
+    pub fn project_key(&self) -> &str {
+        &self.key
+    }
+    /// Whether the role would still be accepted, checked again right before the agent is made
+    /// (`roleStillFits`): the chart may have changed since it was parsed. A message when not.
+    pub fn still_fits(&self, db: &Connection, project: &str) -> Result<Option<String>, Failure> {
+        match self.check(db, project, "The agent was not created") {
+            Ok(()) => Ok(None),
+            Err(Failure(status, message)) if status.is_client_error() => Ok(Some(message)),
+            Err(e) => Err(e),
         }
-        let provider = match provider {
-            "claude" => "Claude",
-            "codex" => "Codex",
-            other => other,
-        };
-        let label = match mode {
-            "plan" => "Plan",
-            "default" => "Ask",
-            "acceptEdits" => "Accept edits",
-            "bypassPermissions" => "Bypass permissions",
-            other => other,
-        };
-        facts.extend([
-            json!({"label":"Reports to","value":self.reports_to}),
-            json!({"label":"Asked by","value":asked_by}),
-            json!({"label":"Runs on","value":format!("{provider} · {label}")}),
-        ]);
-        let body = match &self.rules {
-            Some(rules) => {
-                json!({"label":"Task, then the rules it starts with","text":format!("{task}\n\n--- Rules for this agent ---\n{rules}"),"format":"text"})
-            }
-            None => json!({"label":"Task","text":task,"format":"text"}),
-        };
-        let mut summary = json!({"headline":format!("Create the agent \"{}\" in {project}: a chat with a lasting role in the team",self.title),"body":body});
-        if mode == "bypassPermissions" {
-            let warning="This agent runs every tool without asking: once it exists it will not ask you before acting.";
-            facts.push(json!({"label":"Warning","value":warning,"tone":"warning"}));
-            summary["warning"] = json!(warning);
-        }
-        summary["facts"] = json!(facts);
-        json!({"kind":"org","action":"create_agent","summary":summary})
     }
 }

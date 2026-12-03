@@ -342,28 +342,37 @@ async fn lifecycle(s: Server, id: String, action: &'static str) -> Reply {
     if !id_ok(&id) {
         return Err(api::bad("Invalid session id"));
     }
-    api::db(s.clone(),move|db|{
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;require(&tx)?;
-        let m=row(&tx,&id)?;let key=m["projectKey"].as_str().unwrap();let name=project_name(&tx,key)?;
-        let id=m["sessionId"].as_str().unwrap();let now=jiff::Timestamp::now().as_millisecond();
-        let archived=!m["archivedAt"].is_null();
-        if (archived && action=="archive") || (!archived && action=="restore"){return Ok(api::ok(json!({"member":m})));}
-        let up=m["superiorSessionId"].as_str().map(str::to_owned);
-        if action=="restore"{
-            capacity(&tx,key,&name)?;
-            let up=superior(&tx,key,id,up).ok().flatten();let dept=department(&tx,key,m["departmentId"].as_str().map(str::to_owned)).ok().flatten();
-            tx.execute("UPDATE org_members SET archived_at=NULL,updated_at=?,superior_session_id=?,department_id=? WHERE session_id=?",params![now,up,dept,id])?;
-        }else{
-            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id=?)",params![key,id],|r|r.get::<_,bool>(0))?{
-                let parent=up.filter(|up|row(&tx,up).is_ok_and(|p|p["archivedAt"].is_null() && p["projectKey"]==key));
-                tx.execute("UPDATE org_members SET superior_session_id=?,updated_at=? WHERE superior_session_id=?",params![parent,now,id])?;
-                tx.execute("UPDATE org_departments SET head_session_id=NULL WHERE head_session_id=?",[id])?;
-            }
-            if action=="remove"{tx.execute("DELETE FROM org_members WHERE session_id=?",[id])?;}else{tx.execute("UPDATE org_members SET archived_at=?,updated_at=? WHERE session_id=?",params![now,now,id])?;}
+    api::db(s.clone(), move |db| {
+        let (data, name) = lifecycle_tx(db, &id, action)?;
+        changed(&s, &[name]);
+        Ok(api::ok(data))
+    })
+    .await
+}
+/// Archive, restore or remove one member in one transaction; answers the reply data and the
+/// project's name. Archiving moves those who reported to it up to its superior.
+pub(crate) fn lifecycle_tx(db: &mut Connection, id: &str, action: &str) -> Result<(Value, String), Failure> {
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;require(&tx)?;
+    let m=row(&tx,id)?;let key=m["projectKey"].as_str().unwrap();let name=project_name(&tx,key)?;
+    let id=m["sessionId"].as_str().unwrap();let now=jiff::Timestamp::now().as_millisecond();
+    let archived=!m["archivedAt"].is_null();
+    if (archived && action=="archive") || (!archived && action=="restore"){return Ok((json!({"member":m}),name));}
+    let up=m["superiorSessionId"].as_str().map(str::to_owned);
+    if action=="restore"{
+        capacity(&tx,key,&name)?;
+        let up=superior(&tx,key,id,up).ok().flatten();let dept=department(&tx,key,m["departmentId"].as_str().map(str::to_owned)).ok().flatten();
+        tx.execute("UPDATE org_members SET archived_at=NULL,updated_at=?,superior_session_id=?,department_id=? WHERE session_id=?",params![now,up,dept,id])?;
+    }else{
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id=?)",params![key,id],|r|r.get::<_,bool>(0))?{
+            let parent=up.filter(|up|row(&tx,up).is_ok_and(|p|p["archivedAt"].is_null() && p["projectKey"]==key));
+            tx.execute("UPDATE org_members SET superior_session_id=?,updated_at=? WHERE superior_session_id=?",params![parent,now,id])?;
+            tx.execute("UPDATE org_departments SET head_session_id=NULL WHERE head_session_id=?",[id])?;
         }
-        let data=if action=="remove"{json!({"removed":true})}else{json!({"member":row(&tx,id)?})};
-        tx.commit()?;changed(&s,&[name]);Ok(api::ok(data))
-    }).await
+        if action=="remove"{tx.execute("DELETE FROM org_members WHERE session_id=?",[id])?;}else{tx.execute("UPDATE org_members SET archived_at=?,updated_at=? WHERE session_id=?",params![now,now,id])?;}
+    }
+    let data=if action=="remove"{json!({"removed":true})}else{json!({"member":row(&tx,id)?})};
+    tx.commit()?;
+    Ok((data,name))
 }
 
 pub(super) const ICONS: &[&str] = &[

@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     mcp_http::text_result,
     org::{
-        members::{self, MemberUpdateInput, MemberUpdatePatch},
+        members::{self, MemberUpdateInput},
         rules::propose::{self, ProposeCaller, ProposeError, ProposeOutcome},
     },
 };
@@ -193,40 +193,6 @@ async fn call_rules_propose(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MemberChange {
-    label: &'static str,
-    from: String,
-    to: String,
-}
-
-fn update_member_summary(
-    project_name: &str,
-    agent: &str,
-    asked_by: &str,
-    changes: &[MemberChange],
-) -> Value {
-    let mut facts = vec![
-        json!({"label": "Project", "value": project_name}),
-        json!({"label": "Asked by", "value": asked_by}),
-    ];
-    for c in changes {
-        facts.push(json!({"label": c.label, "value": format!("{} \u{2192} {}", c.from, c.to)}));
-    }
-    json!({
-        "headline": format!("Change the agent \"{agent}\" in {project_name}"),
-        "facts": facts,
-    })
-}
-
-fn same_member(a: &Value, b: &Value) -> bool {
-    a["updatedAt"] == b["updatedAt"]
-        && a["title"] == b["title"]
-        && a["icon"] == b["icon"]
-        && a["superiorSessionId"] == b["superiorSessionId"]
-        && a["departmentId"] == b["departmentId"]
-}
-
 fn session_title(db: &Connection, canonical_id: &str, raw_id: &str) -> Result<Option<String>, Failure> {
     Ok(db
         .query_row(
@@ -304,24 +270,122 @@ fn department_arg(
     }
 }
 
-enum PrepareUpdate {
-    Refuse(String),
-    NoOp,
-    Ask {
-        member_id: String,
-        member_snapshot: Value,
-        input: MemberUpdateInput,
-        patch: MemberUpdatePatch,
-        change_labels: Vec<&'static str>,
-        project_name: String,
-        summary: Value,
-    },
+/// The agent a call names, checked against who is calling (`orgMemberUpdateTool`'s first half).
+struct Target {
+    member: Value,
+    member_id: String,
+    project_key: String,
+    project_name: String,
+    manager_id: Option<String>,
+    by_chat: String,
+    archive: bool,
 }
 
-enum ApplyUpdate {
-    Stale,
-    Failed(String),
-    Updated,
+enum Updated {
+    Refuse(String),
+    NoOp,
+    Archived(Target),
+    Changed(Target, Vec<crate::org::OrgFieldChange>, String),
+}
+
+/// The chat that made a change, in words for the note: its agent title, never its chat title (the
+/// note reaches Telegram, where a "title" project hides chat titles).
+fn caller_name(
+    db: &Connection,
+    caller_canon: &str,
+    is_assistant: bool,
+    manager_id: Option<&str>,
+) -> Result<String, Failure> {
+    if is_assistant {
+        return Ok("PPM Assistant".to_owned());
+    }
+    if let Some(m) = members::row_optional(db, caller_canon)? {
+        if let Some(t) = m["title"].as_str() {
+            return Ok(t.to_owned());
+        }
+    }
+    Ok(if manager_id == Some(caller_canon) {
+        "The project's manager chat".to_owned()
+    } else {
+        "An agent".to_owned()
+    })
+}
+
+fn target_of(
+    db: &Connection,
+    caller: &str,
+    raw_session: &str,
+    args: &Value,
+    is_assistant: bool,
+) -> Result<Result<Target, String>, Failure> {
+    let not_active = || Ok(Err("That chat is not an active agent of a team.".to_owned()));
+    let caller_canon = members::canonical(db, caller)?;
+    let target_id = members::canonical(db, raw_session)?;
+    let Some(member) = members::row_optional(db, &target_id)? else {
+        return not_active();
+    };
+    if !member["archivedAt"].is_null() {
+        return not_active();
+    }
+    let member_id = members::canonical(db, member["sessionId"].as_str().unwrap_or(""))?;
+    if args.get("archive").is_some_and(|v| *v != json!(true)) {
+        return Ok(Err("`archive` takes only true: to archive the agent.".into()));
+    }
+    let archive = args.get("archive").is_some();
+    if !is_assistant {
+        let is_self = member_id == caller_canon;
+        if !is_self && !crate::org::oversees(db, &caller_canon, &member_id)? {
+            return Ok(Err(
+                "You may change only agents that report to you, directly or through others, and your own title and icon."
+                    .into(),
+            ));
+        }
+        if is_self
+            && (args.get("superior").is_some() || args.get("department").is_some() || archive)
+        {
+            return Ok(Err(
+                "An agent cannot change its own place in the chart or archive itself: ask the agent it reports to, or tell the user."
+                    .into(),
+            ));
+        }
+    }
+    let project_key = member["projectKey"].as_str().unwrap_or("").to_owned();
+    let project_name = crate::org::project_name_for_key(db, &project_key)?;
+    let manager_id: Option<String> = db
+        .query_row(
+            "SELECT session_id FROM manager_chats WHERE project_key=?",
+            [&project_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|m| members::canonical(db, &m))
+        .transpose()?;
+    let by_chat = caller_name(db, &caller_canon, is_assistant, manager_id.as_deref())?;
+    Ok(Ok(Target { member, member_id, project_key, project_name, manager_id, by_chat, archive }))
+}
+
+fn client_message(e: Failure, fallback: &str) -> String {
+    if e.0.is_client_error() { e.1 } else { fallback.to_owned() }
+}
+
+async fn announce_changed(s: &Server, t: &Target, changes: Vec<crate::org::OrgFieldChange>) {
+    crate::org::announce_org_changed(s, &[t.project_name.clone()]);
+    crate::org::announce_org_change(
+        s,
+        crate::org::OrgChange {
+            kind: crate::org::OrgChangeKind::AgentChanged,
+            project_name: t.project_name.clone(),
+            project_key: t.project_key.clone(),
+            agent_session_id: t.member_id.clone(),
+            agent_provider_id: t.member["providerId"].as_str().map(str::to_owned),
+            agent_title: t.member["title"].as_str().unwrap_or("").to_owned(),
+            by_chat: t.by_chat.clone(),
+            changes,
+            rules: None,
+            warning: None,
+        },
+    )
+    .await;
 }
 
 async fn call_member_update(
@@ -330,16 +394,11 @@ async fn call_member_update(
     caller: String,
     args: Value,
 ) -> Result<Value, Failure> {
+    use crate::org::OrgFieldChange;
     let is_assistant = project == crate::assistant::sessions::PROJECT;
     let org_on = api::db(s.clone(), |db| crate::org::enabled(db)).await?;
     if !org_on {
         return Ok(fail(ORG_OFF_MESSAGE));
-    }
-    if is_assistant {
-        let canon = s.chats.assistant_canonical(&caller);
-        if super::is_unattended_assistant(&s, &caller, &canon) {
-            return Ok(fail(crate::assistant::full_mode::UNATTENDED_REFUSAL));
-        }
     }
     let Some(raw_session) = args
         .get("session")
@@ -351,41 +410,28 @@ async fn call_member_update(
         return Ok(fail("`session` is required: the agent's session id."));
     };
 
-    let prepared = {
+    let done = {
         let caller = caller.clone();
         let args = args.clone();
         api::db(s.clone(), move |db| {
-            let caller_canon = members::canonical(db, &caller)?;
-            let target_id = members::canonical(db, &raw_session)?;
-            let Some(member) = members::row_optional(db, &target_id)? else {
-                return Ok(PrepareUpdate::Refuse(
-                    "That chat is not an active agent of a team.".into(),
-                ));
+            let target = match target_of(db, &caller, &raw_session, &args, is_assistant)? {
+                Ok(t) => t,
+                Err(msg) => return Ok(Updated::Refuse(msg)),
             };
-            if !member["archivedAt"].is_null() {
-                return Ok(PrepareUpdate::Refuse(
-                    "That chat is not an active agent of a team.".into(),
-                ));
-            }
-            let member_id = members::canonical(db, member["sessionId"].as_str().unwrap_or(""))?;
-            let project_key = member["projectKey"].as_str().unwrap_or("").to_owned();
-            let project_name = crate::org::project_name_for_key(db, &project_key)?;
-            if !is_assistant {
-                let is_self = member_id == caller_canon;
-                if !is_self && !crate::org::oversees(db, &caller_canon, &member_id)? {
-                    return Ok(PrepareUpdate::Refuse(
-                        "You may change only agents that report to you, directly or through others, and your own title and icon."
-                            .into(),
+            if target.archive {
+                if ["title", "icon", "superior", "department"].iter().any(|k| args.get(*k).is_some()) {
+                    return Ok(Updated::Refuse(
+                        "`archive` goes alone: archive the agent, or change its fields, in separate calls.".into(),
                     ));
                 }
-                if is_self && (args.get("superior").is_some() || args.get("department").is_some()) {
-                    return Ok(PrepareUpdate::Refuse(
-                        "An agent cannot change its own place in the chart: ask the agent it reports to, or tell the user."
-                            .into(),
-                    ));
-                }
+                return Ok(match members::lifecycle_tx(db, &target.member_id, "archive") {
+                    Ok(_) => Updated::Archived(target),
+                    Err(e) => Updated::Refuse(client_message(e, "The agent could not be archived.")),
+                });
             }
 
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let member = &target.member;
             let mut input = MemberUpdateInput::default();
             let mut any_field = false;
             if let Some(v) = args.get("title") {
@@ -404,50 +450,31 @@ async fn call_member_update(
                     input.superior_session_id = if trimmed.is_empty() {
                         Some(None)
                     } else {
-                        Some(Some(members::canonical(db, trimmed)?))
+                        Some(Some(members::canonical(&tx, trimmed)?))
                     };
                 } else {
-                    return Ok(PrepareUpdate::Refuse(
-                        "`superior` must be a session id, or null.".into(),
-                    ));
+                    return Ok(Updated::Refuse("`superior` must be a session id, or null.".into()));
                 }
                 any_field = true;
             }
             if let Some(v) = args.get("department") {
-                match department_arg(db, &project_key, &project_name, v)? {
+                match department_arg(&tx, &target.project_key, &target.project_name, v)? {
                     Ok(dept_id) => input.department_id = Some(dept_id),
-                    Err(msg) => return Ok(PrepareUpdate::Refuse(msg)),
+                    Err(msg) => return Ok(Updated::Refuse(msg)),
                 }
                 any_field = true;
             }
             if !any_field {
-                return Ok(PrepareUpdate::Refuse(
-                    "Give at least one of title, icon, superior or department to change.".into(),
+                return Ok(Updated::Refuse(
+                    "Give at least one of title, icon, superior or department to change, or archive: true.".into(),
                 ));
             }
-
-            let (_, patch) = match members::plan_update(db, &member_id, &input) {
+            let (current, patch) = match members::plan_update(&tx, &target.member_id, &input) {
                 Ok(p) => p,
-                Err(Failure(status, msg)) if status.is_client_error() => {
-                    return Ok(PrepareUpdate::Refuse(msg));
-                }
-                Err(_) => {
-                    return Ok(PrepareUpdate::Refuse(
-                        "The agent could not be changed.".into(),
-                    ));
-                }
+                Err(e) => return Ok(Updated::Refuse(client_message(e, "The agent could not be changed."))),
             };
 
-            let manager_id: Option<String> = db
-                .query_row(
-                    "SELECT session_id FROM manager_chats WHERE project_key=?",
-                    [&project_key],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .map(|m| members::canonical(db, &m))
-                .transpose()?;
-            let depts = crate::org::active_departments(db, &project_key)?;
+            let depts = crate::org::active_departments(&tx, &target.project_key)?;
             let dept_name = |dept_id: Option<&str>| -> String {
                 match dept_id {
                     None => "none".to_owned(),
@@ -458,11 +485,10 @@ async fn call_member_update(
                         .unwrap_or_else(|| "a department".to_owned()),
                 }
             };
-
             let member_title = member["title"].as_str().unwrap_or("");
             let member_icon = member["icon"].as_str().unwrap_or("");
             let member_sup = match member["superiorSessionId"].as_str() {
-                Some(s) => Some(members::canonical(db, s)?),
+                Some(s) => Some(members::canonical(&tx, s)?),
                 None => None,
             };
             let member_dept = member["departmentId"].as_str();
@@ -470,241 +496,89 @@ async fn call_member_update(
             let mut changes = Vec::new();
             if let Some(ref next_title) = patch.title {
                 if next_title != member_title {
-                    changes.push(MemberChange {
-                        label: "Title",
-                        from: member_title.to_owned(),
-                        to: next_title.clone(),
-                    });
+                    changes.push(OrgFieldChange { label: "Title", from: Some(member_title.to_owned()), to: next_title.clone() });
                 }
             }
             if let Some(ref next_icon) = patch.icon {
                 if next_icon != member_icon {
-                    changes.push(MemberChange {
-                        label: "Icon",
-                        from: if member_icon.is_empty() {
-                            ORG_DEFAULT_ICON
-                        } else {
-                            member_icon
-                        }
-                        .to_owned(),
-                        to: next_icon.clone(),
-                    });
+                    let from = if member_icon.is_empty() { ORG_DEFAULT_ICON } else { member_icon };
+                    changes.push(OrgFieldChange { label: "Icon", from: Some(from.to_owned()), to: next_icon.clone() });
                 }
             }
             if let Some(ref next_sup_opt) = patch.superior_session_id {
                 let next_sup = match next_sup_opt.as_deref() {
-                    Some(s) => Some(members::canonical(db, s)?),
+                    Some(s) => Some(members::canonical(&tx, s)?),
                     None => None,
                 };
                 if next_sup != member_sup {
-                    changes.push(MemberChange {
+                    changes.push(OrgFieldChange {
                         label: "Reports to",
-                        from: name_of(db, member_sup.as_deref(), manager_id.as_deref())?,
-                        to: name_of(db, next_sup.as_deref(), manager_id.as_deref())?,
+                        from: Some(name_of(&tx, member_sup.as_deref(), target.manager_id.as_deref())?),
+                        to: name_of(&tx, next_sup.as_deref(), target.manager_id.as_deref())?,
                     });
                 }
             }
             if let Some(ref next_dept) = patch.department_id {
                 if next_dept.as_deref() != member_dept {
-                    changes.push(MemberChange {
+                    changes.push(OrgFieldChange {
                         label: "Department",
-                        from: dept_name(member_dept),
+                        from: Some(dept_name(member_dept)),
                         to: dept_name(next_dept.as_deref()),
                     });
                 }
             }
             if changes.is_empty() {
-                return Ok(PrepareUpdate::NoOp);
+                return Ok(Updated::NoOp);
             }
-
-            let asked_by = if is_assistant {
-                "PPM Assistant".to_owned()
-            } else {
-                session_title(db, &caller_canon, &caller)?.unwrap_or_else(|| {
-                    format!(
-                        "Session {}",
-                        caller_canon.chars().take(8).collect::<String>()
-                    )
-                })
-            };
-            let summary = update_member_summary(&project_name, member_title, &asked_by, &changes);
-            let change_labels = changes.iter().map(|c| c.label).collect();
-            Ok(PrepareUpdate::Ask {
-                member_id,
-                member_snapshot: member,
-                input,
-                patch,
-                change_labels,
-                project_name,
-                summary,
-            })
-        })
-        .await?
-    };
-
-    let PrepareUpdate::Ask {
-        member_id,
-        member_snapshot,
-        input,
-        patch,
-        change_labels,
-        project_name,
-        summary,
-    } = prepared
-    else {
-        return Ok(match prepared {
-            PrepareUpdate::Refuse(msg) => fail(&msg),
-            PrepareUpdate::NoOp => json_result(
-                json!({
-                    "updated": false,
-                    "note": "The agent already has exactly that; nothing to change.",
-                }),
-                false,
-            ),
-            PrepareUpdate::Ask { .. } => unreachable!(),
-        });
-    };
-
-    let outcome = super::approvals::request(
-        &s,
-        &project,
-        &caller,
-        json!({
-            "kind": "org",
-            "action": "update_member",
-            "summary": summary,
-        }),
-        false,
-    )
-    .await;
-    if let super::approvals::Outcome::Refused { reason, message } = outcome {
-        return Ok(json_result(
-            json!({
-                "done": false,
-                "outcome": reason,
-                "note": format!("{message} The agent was not changed."),
-            }),
-            true,
-        ));
-    }
-
-    let final_title = patch
-        .title
-        .clone()
-        .unwrap_or_else(|| member_snapshot["title"].as_str().unwrap_or("").to_owned());
-
-    let applied = {
-        let member_id = member_id.clone();
-        api::db(s.clone(), move |db| {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let Some(now) = members::row_optional(&tx, &member_id)? else {
-                return Ok(ApplyUpdate::Stale);
-            };
-            if !now["archivedAt"].is_null() || !same_member(&now, &member_snapshot) {
-                return Ok(ApplyUpdate::Stale);
-            }
-            let (current, fresh_patch) = match members::plan_update(&tx, &member_id, &input) {
-                Ok(p) => p,
-                Err(Failure(status, msg)) if status.is_client_error() => {
-                    return Ok(ApplyUpdate::Failed(msg));
-                }
-                Err(_) => {
-                    return Ok(ApplyUpdate::Failed(
-                        "The agent could not be changed.".into(),
-                    ));
-                }
-            };
-            let stored_sid = current["sessionId"].as_str().unwrap_or(&member_id);
-            members::apply_patch_in_tx(&tx, stored_sid, &fresh_patch)?;
+            let stored_sid = current["sessionId"].as_str().unwrap_or(&target.member_id).to_owned();
+            members::apply_patch_in_tx(&tx, &stored_sid, &patch)?;
             tx.commit()?;
-            Ok(ApplyUpdate::Updated)
+            let final_title = patch.title.clone().unwrap_or_else(|| member_title.to_owned());
+            Ok(Updated::Changed(target, changes, final_title))
         })
         .await?
     };
 
-    match applied {
-        ApplyUpdate::Stale => Ok(json_result(
-            json!({
-                "done": false,
-                "outcome": "stale",
-                "note": "The agent changed (or went) while the card waited. Nothing was done; look at it again and ask again if it is still wanted.",
-            }),
-            true,
-        )),
-        ApplyUpdate::Failed(msg) => Ok(fail(&msg)),
-        ApplyUpdate::Updated => {
-            crate::org::announce_org_changed(&s, &[project_name]);
-            Ok(json_result(
-                json!({
-                    "updated": true,
-                    "agent": {
-                        "session": member_id,
-                        "title": final_title,
-                        "changed": change_labels,
-                    },
-                    "note": "The user allowed it and the chart now shows the change.",
-                }),
+    let (target, changes, final_title) = match done {
+        Updated::Refuse(msg) => return Ok(fail(&msg)),
+        Updated::NoOp => {
+            return Ok(json_result(
+                json!({"updated": false, "note": "The agent already has exactly that; nothing to change."}),
                 false,
             ))
         }
-    }
+        Updated::Archived(target) => {
+            let changes = vec![OrgFieldChange {
+                label: "Status",
+                from: Some("Active".into()),
+                to: "Archived (restore it on the chart; those who reported to it stay with its superior)".into(),
+            }];
+            let title = target.member["title"].as_str().unwrap_or("").to_owned();
+            announce_changed(&s, &target, changes).await;
+            return Ok(json_result(
+                json!({
+                    "updated": true,
+                    "agent": {"session": target.member_id, "title": title, "changed": ["Archived"]},
+                    "note": "The agent is archived: off the active team, its chat kept. Those who reported to it now report to its superior. The user was told and can restore it on the chart.",
+                }),
+                false,
+            ));
+        }
+        Updated::Changed(target, changes, final_title) => (target, changes, final_title),
+    };
+    let labels: Vec<&str> = changes.iter().map(|c| c.label).collect();
+    let answer = json!({
+        "updated": true,
+        "agent": {"session": target.member_id, "title": final_title, "changed": labels},
+        "note": "The chart now shows the change. The user was told on a card and can change it back on the chart.",
+    });
+    announce_changed(&s, &target, changes).await;
+    Ok(json_result(answer, false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn update_member_summary_formats_arrow_and_facts() {
-        let summary = update_member_summary(
-            "demo",
-            "Backend Dev",
-            "Project Manager",
-            &[
-                MemberChange {
-                    label: "Title",
-                    from: "Backend Dev".into(),
-                    to: "Senior Backend".into(),
-                },
-                MemberChange {
-                    label: "Icon",
-                    from: "bot".into(),
-                    to: "wrench".into(),
-                },
-            ],
-        );
-        assert_eq!(
-            summary["headline"],
-            "Change the agent \"Backend Dev\" in demo"
-        );
-        assert_eq!(
-            summary["facts"],
-            json!([
-                {"label": "Project", "value": "demo"},
-                {"label": "Asked by", "value": "Project Manager"},
-                {"label": "Title", "value": "Backend Dev \u{2192} Senior Backend"},
-                {"label": "Icon", "value": "bot \u{2192} wrench"},
-            ])
-        );
-    }
-
-    #[test]
-    fn same_member_checks_timestamp_and_fields() {
-        let a = json!({
-            "updatedAt": 1000,
-            "title": "Dev",
-            "icon": "bot",
-            "superiorSessionId": "mgr",
-            "departmentId": null,
-        });
-        assert!(same_member(&a, &a));
-        let mut b = a.clone();
-        b["title"] = json!("Lead");
-        assert!(!same_member(&a, &b));
-        let mut c = a.clone();
-        c["updatedAt"] = json!(1001);
-        assert!(!same_member(&a, &c));
-    }
 
     #[test]
     fn json_1space_matches_js_stringify_indent_1() {
