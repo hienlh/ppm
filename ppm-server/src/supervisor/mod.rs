@@ -86,8 +86,12 @@ const RESUME_GAP_MS: i64 = 90_000;
 
 // ─── Future-slice extension hooks ────────────────────────────────────────────
 
-/// Hook for the future memory-guard slice (`supervisor-memory-guard.ts`).
+/// Hook for the memory guard slice (`supervisor-memory-guard.ts`).
 pub trait MemoryGuardHook: Send + Sync {
+    /// Reads current system commit (`None` when unreadable or mocked as no-op).
+    fn read_commit(&self) -> Option<crate::metrics::SystemCommit> {
+        None
+    }
     /// Whether system commit is currently exhausted (defers health kills / OOM backoff).
     fn memory_exhausted(&self) -> bool {
         false
@@ -96,9 +100,24 @@ pub trait MemoryGuardHook: Send + Sync {
     fn health_miss_counts(&self, _now_ms: i64) -> bool {
         true
     }
+    /// Clears any low-memory health-miss grace window once a probe succeeds.
+    fn reset_health_grace(&self) {}
+    /// Backoff delay (ms) for the `n`th consecutive OOM restart (1-based).
+    fn oom_backoff_ms(&self, n: u32) -> u64 {
+        crate::memory_guard::supervisor::oom_backoff_ms(n)
+    }
+    /// Maximum time (ms) to wait for free commit to recover after an OOM exit.
+    fn max_memory_wait_ms(&self) -> u64 {
+        crate::memory_guard::supervisor::MAX_MEMORY_WAIT_MS
+    }
+    /// Polling interval (ms) while waiting for free commit to recover.
+    fn memory_poll_ms(&self) -> u64 {
+        crate::memory_guard::supervisor::MEMORY_POLL_MS
+    }
 }
 
 #[derive(Default)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct NoopMemoryGuardHook;
 impl MemoryGuardHook for NoopMemoryGuardHook {}
 
@@ -374,6 +393,8 @@ struct RuntimeState {
     no_server_child_cycles: u32,
     server_restarts: u32,
     last_server_crash_ms: i64,
+    oom_restarts: u32,
+    last_oom_restart_ms: i64,
     edge_pid: Option<u32>,
     edge_death_streak: u32,
     edge_last_private_mb: Option<u64>,
@@ -430,6 +451,13 @@ struct TestHooks {
     #[cfg_attr(not(unix), allow(dead_code))]
     edge_exe_override: Option<PathBuf>,
     edge_args_override: Option<Vec<String>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    server_exe_override: Option<PathBuf>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    server_args_override: Option<Vec<String>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    memory_guard_override: Option<Arc<dyn MemoryGuardHook>>,
+    server_start_reasons: Arc<Mutex<Vec<StartReason>>>,
     skip_edge: bool,
     server_spawn_count: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -553,6 +581,8 @@ impl Supervisor {
                 no_server_child_cycles: 0,
                 server_restarts: 0,
                 last_server_crash_ms: 0,
+                oom_restarts: 0,
+                last_oom_restart_ms: 0,
                 edge_pid: None,
                 edge_death_streak: 0,
                 edge_last_private_mb: None,
@@ -1784,9 +1814,16 @@ impl Supervisor {
             let _ = fs::remove_file(server_port_file(&self.home));
 
             #[cfg(test)]
-            self.test_hooks
-                .server_spawn_count
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            {
+                self.test_hooks
+                    .server_spawn_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.test_hooks
+                    .server_start_reasons
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(reason.clone());
+            }
 
             let mut child = match self.spawn_server_child(&reason).await {
                 Ok(c) => c,
@@ -2000,7 +2037,133 @@ impl Supervisor {
                     continue;
                 }
                 ServerExitDecision::RespawnAfterBackoff(crash_reason) => {
-                    let _ = self.memory_guard.memory_exhausted();
+                    // Out of memory: wait for commit to recover on its own backoff outside the
+                    // ordinary crash budget (`supervisor-memory-guard.ts`).
+                    if let Some(exit_commit) = self
+                        .memory_guard
+                        .read_commit()
+                        .filter(|c| crate::metrics::commit_exhausted(Some(c)))
+                    {
+                        let pulse = crate::memory_guard::pulse::read_pulse(&self.home, child_pid);
+                        let reason = crate::memory_guard::supervisor::oom_exit_reason(
+                            exit_code,
+                            &exit_signal,
+                            up_for_s,
+                            &exit_commit,
+                            pulse.as_ref(),
+                        );
+                        let now = now_ms();
+                        let oom_count = {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if now - inner.last_oom_restart_ms > STABLE_WINDOW_MS {
+                                inner.oom_restarts = 0;
+                            }
+                            inner.oom_restarts += 1;
+                            inner.oom_restarts
+                        };
+                        let delay_ms = self.memory_guard.oom_backoff_ms(oom_count);
+                        let max_wait_ms = self.memory_guard.max_memory_wait_ms();
+                        let poll_ms = self.memory_guard.memory_poll_ms().max(10);
+                        self.log(
+                            "ERROR",
+                            &format!(
+                                "Server went down with the machine out of memory ({}) — {}. Waiting {}s, then until memory is no longer exhausted (at most {} min), before restarting it",
+                                crate::metrics::describe_commit(&exit_commit),
+                                reason.detail.as_deref().unwrap_or("out of memory"),
+                                (delay_ms as f64 / 1000.0).round() as u64,
+                                max_wait_ms / 60_000,
+                            ),
+                        );
+                        let skip_sleep = {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if inner.hard_shutdown
+                                || inner.shutting_down
+                                || inner.state == SupervisorState::Stopped
+                            {
+                                true
+                            } else {
+                                inner.server_backoff_pending = true;
+                                false
+                            }
+                        };
+                        if !skip_sleep {
+                            let mut skipped = false;
+                            {
+                                let skip_notified = self.skip_backoff.notified();
+                                tokio::pin!(skip_notified);
+                                skip_notified.as_mut().enable();
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                    _ = skip_notified => { skipped = true; }
+                                }
+                            }
+                            let wait_start = Instant::now();
+                            let mut waited_for_memory = false;
+                            let mut stopped_during_wait = false;
+                            while !skipped
+                                && (wait_start.elapsed().as_millis() as u64) < max_wait_ms
+                            {
+                                let stop_now = {
+                                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    inner.hard_shutdown
+                                        || inner.shutting_down
+                                        || inner.state == SupervisorState::Stopped
+                                };
+                                if stop_now {
+                                    stopped_during_wait = true;
+                                    break;
+                                }
+                                if !self.memory_guard.memory_exhausted() {
+                                    break;
+                                }
+                                waited_for_memory = true;
+                                let skip_notified = self.skip_backoff.notified();
+                                tokio::pin!(skip_notified);
+                                skip_notified.as_mut().enable();
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
+                                    _ = skip_notified => { skipped = true; }
+                                }
+                            }
+                            let waited_ms = wait_start.elapsed().as_millis() as u64;
+                            if waited_for_memory && !stopped_during_wait {
+                                self.log(
+                                    "INFO",
+                                    &format!(
+                                        "Free memory {} after {}s — restarting the server",
+                                        if waited_ms >= max_wait_ms { "did not come back" } else { "came back" },
+                                        (waited_ms as f64 / 1000.0).round() as u64
+                                    ),
+                                );
+                            }
+                        }
+                        let (still_down, st_now) = {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.server_backoff_pending = false;
+                            inner.last_oom_restart_ms = now_ms();
+                            (inner.shutting_down, inner.state)
+                        };
+                        if still_down {
+                            if st_now == SupervisorState::Upgrading {
+                                if !self.wait_while_upgrading(&mut upgrade_failed_rx).await {
+                                    break;
+                                }
+                                next_reason = Some(upgrade_failed_reason());
+                                continue;
+                            }
+                            break;
+                        }
+                        if st_now == SupervisorState::Stopped {
+                            if !self.wait_while_stopped(&mut soft_stop_done_rx).await {
+                                break;
+                            }
+                            next_reason = Some(resume_after_stop_reason(&mut || self.take_request()));
+                            continue;
+                        }
+                        next_reason = Some(reason);
+                        continue;
+                    }
+
                     let now = now_ms();
                     let restarts = {
                         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2171,6 +2334,7 @@ impl Supervisor {
                 match probe_local_health(check_port, timeout).await {
                     Ok(()) => {
                         let home = sup.home.clone();
+                        sup.memory_guard.reset_health_grace();
                         let mut inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
                         inner.health_fail_count = 0;
                         inner.health_kill_mark = health_probe_answered(
@@ -2361,6 +2525,7 @@ impl Supervisor {
                     {
                         let mut inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
                         inner.server_restarts = 0;
+                        inner.oom_restarts = 0;
                         inner.health_fail_count = 0;
                     }
                     if st == SupervisorState::Paused {
@@ -2771,6 +2936,8 @@ pub async fn run_supervisor(
             no_server_child_cycles: 0,
             server_restarts: 0,
             last_server_crash_ms: 0,
+            oom_restarts: 0,
+            last_oom_restart_ms: 0,
             edge_pid: None,
             edge_death_streak: 0,
             edge_last_private_mb: None,
@@ -2787,7 +2954,7 @@ pub async fn run_supervisor(
         revive_tx,
         shutdown_done_tx,
         skip_backoff: Notify::new(),
-        memory_guard: Arc::new(NoopMemoryGuardHook),
+        memory_guard: Arc::new(crate::memory_guard::supervisor::LiveMemoryGuardHook::new()),
         process_recycle: Arc::new(LiveProcessRecycleHook::from_env()),
         tunnel: Arc::new(TunnelController::from_env()),
         share_host: Arc::new(ShareHostController::new()),
@@ -3711,7 +3878,13 @@ mod tests {
         port: u16,
         hooks: TestHooks,
     ) -> (Arc<Supervisor>, watch::Receiver<bool>) {
-        let (exe_path, server_args) = sleeper_command();
+        let (default_exe, default_server_args) = sleeper_command();
+        let exe_path = hooks.server_exe_override.clone().unwrap_or(default_exe);
+        let server_args = hooks.server_args_override.clone().unwrap_or(default_server_args);
+        let memory_guard: Arc<dyn MemoryGuardHook> = hooks
+            .memory_guard_override
+            .clone()
+            .unwrap_or_else(|| Arc::new(NoopMemoryGuardHook));
         let (resume_tx, _) = watch::channel(0u64);
         let (soft_stop_done_tx, _) = watch::channel(0u64);
         let (upgrade_failed_tx, _) = watch::channel(0u64);
@@ -3750,6 +3923,8 @@ mod tests {
                 no_server_child_cycles: 0,
                 server_restarts: 0,
                 last_server_crash_ms: 0,
+                oom_restarts: 0,
+                last_oom_restart_ms: 0,
                 edge_pid: None,
                 edge_death_streak: 0,
                 edge_last_private_mb: None,
@@ -3766,7 +3941,7 @@ mod tests {
             revive_tx,
             shutdown_done_tx,
             skip_backoff: Notify::new(),
-            memory_guard: Arc::new(NoopMemoryGuardHook),
+            memory_guard,
             process_recycle: Arc::new(NoopProcessRecycleHook),
             tunnel: Arc::new(TunnelController::new(tunnel::TunnelTimingConfig::default())),
             share_host: Arc::new(ShareHostController::new()),
@@ -4187,5 +4362,138 @@ mod tests {
             !is_pid_running(successor_pid),
             "test successor listener {successor_pid} should exit on cleanup"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oom_exit_waits_for_memory_skips_crash_budget_and_records_oom_reason() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct MockOomGuard {
+            exhausted: Arc<AtomicBool>,
+            poll_hits: Arc<AtomicUsize>,
+        }
+
+        impl MemoryGuardHook for MockOomGuard {
+            fn read_commit(&self) -> Option<crate::metrics::SystemCommit> {
+                if self.exhausted.load(Ordering::SeqCst) {
+                    Some(crate::metrics::SystemCommit {
+                        free_mb: 512,
+                        limit_mb: 32 * 1024,
+                    })
+                } else {
+                    Some(crate::metrics::SystemCommit {
+                        free_mb: 16 * 1024,
+                        limit_mb: 32 * 1024,
+                    })
+                }
+            }
+
+            fn memory_exhausted(&self) -> bool {
+                self.poll_hits.fetch_add(1, Ordering::SeqCst);
+                self.exhausted.load(Ordering::SeqCst)
+            }
+
+            fn oom_backoff_ms(&self, _n: u32) -> u64 {
+                20
+            }
+
+            fn max_memory_wait_ms(&self) -> u64 {
+                5_000
+            }
+
+            fn memory_poll_ms(&self) -> u64 {
+                20
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("first-run.flag");
+        let script = format!(
+            "if [ ! -f '{0}' ]; then : > '{0}'; exit 137; else exec sleep 30; fi",
+            marker.display()
+        );
+        let exhausted = Arc::new(AtomicBool::new(true));
+        let poll_hits = Arc::new(AtomicUsize::new(0));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let start_reasons = Arc::new(Mutex::new(Vec::<StartReason>::new()));
+
+        let (sup, shutdown_done_rx) = test_supervisor(
+            dir.path().to_path_buf(),
+            0,
+            TestHooks {
+                server_exe_override: Some(PathBuf::from("/bin/sh")),
+                server_args_override: Some(vec!["-c".into(), script]),
+                memory_guard_override: Some(Arc::new(MockOomGuard {
+                    exhausted: exhausted.clone(),
+                    poll_hits: poll_hits.clone(),
+                })),
+                server_start_reasons: start_reasons.clone(),
+                skip_edge: true,
+                server_spawn_count: spawn_count.clone(),
+                ..Default::default()
+            },
+        );
+
+        let lifecycle = tokio::spawn(sup.clone().run_lifecycle(false, None, None, shutdown_done_rx));
+
+        // Wait until first server exits 137 while commit is exhausted and the OOM wait polls >= 2 times.
+        let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while poll_hits.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < poll_deadline,
+                "supervisor did not enter OOM memory-wait polling loop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            spawn_count.load(Ordering::SeqCst),
+            1,
+            "supervisor must hold restart while memory stays exhausted"
+        );
+        {
+            let inner = sup.inner.lock().unwrap();
+            assert_eq!(inner.server_restarts, 0, "OOM exit must not consume crash budget");
+            assert_eq!(inner.oom_restarts, 1, "OOM exit must increment oom_restarts");
+        }
+
+        // Release memory exhaustion and verify the supervisor respawns with an `oom` StartReason.
+        exhausted.store(false, Ordering::SeqCst);
+        let respawn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while spawn_count.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < respawn_deadline,
+                "supervisor did not respawn after memory recovered"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let reasons = start_reasons.lock().unwrap().clone();
+        assert_eq!(reasons.len(), 2);
+        assert_eq!(reasons[1].kind, "oom");
+        assert!(
+            reasons[1]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("exit 137") && d.contains("0.5 of 32.0 GB of commit free")),
+            "unexpected OOM start reason detail: {:?}",
+            reasons[1].detail
+        );
+        assert_eq!(
+            sup.inner.lock().unwrap().server_restarts,
+            0,
+            "crash budget must remain 0 after OOM recovery"
+        );
+
+        sup.clone().shutdown().await;
+        let res = tokio::time::timeout(Duration::from_secs(5), lifecycle)
+            .await
+            .expect("supervisor did not exit on shutdown")
+            .expect("lifecycle panicked");
+        assert!(res.is_ok(), "expected clean shutdown exit, got {res:?}");
+
+        let log_text = fs::read_to_string(log_file(dir.path())).unwrap_or_default();
+        assert!(log_text.contains("Server went down with the machine out of memory"));
+        assert!(log_text.contains("Free memory came back"));
     }
 }

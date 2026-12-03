@@ -273,6 +273,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     !is_assistant && crate::collab::enabled(&ai, name)
                 } else if crate::vault::tools::is_vault_tool(name) {
                     crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
+                } else if name == crate::memory_guard::config::MEMORY_WAIT_TOOL {
+                    crate::memory_guard::config::memory_wait_tool_on(&ai)
                 } else {
                     crate::collab::enabled(&ai,name)
                 }
@@ -334,6 +336,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             super::manager_actions::call(s, project, session, tool, args).await
                         } else if crate::tasks::mcp_tools::is_task_tool(tool) {
                             crate::tasks::mcp_tools::call(s, project, session, tool, args).await
+                        } else if tool == crate::memory_guard::config::MEMORY_WAIT_TOOL {
+                            crate::memory_guard::waits::call_memory_wait_tool(s, project, session, args).await
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }
