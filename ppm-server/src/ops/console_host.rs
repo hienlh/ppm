@@ -135,11 +135,9 @@ pub(crate) fn read_path_stats(home: &Path) -> Value {
     out
 }
 
+/// `new Date().toISOString()`: always three fractional digits and a `Z`.
 fn iso_now() -> String {
-    let ms = jiff::Timestamp::now().as_millisecond();
-    jiff::Timestamp::from_millisecond(ms)
-        .unwrap_or_else(|_| jiff::Timestamp::now())
-        .to_string()
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 pub(crate) fn record_path_used(
