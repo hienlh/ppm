@@ -16,6 +16,18 @@ use std::{
 
 #[derive(Default, Clone)]
 pub struct Tokens(Arc<Mutex<HashMap<String, (String, String, String)>>>);
+impl Tokens {
+    /// The turn `session`'s CLI runs now belongs to `origin`. A CLI kept between turns (`chat/claude_warm.rs`) keeps
+    /// the token it was started with, while TS reads the chat's `turnOrigin` at each call: every token of the
+    /// session follows the turn.
+    pub fn set_turn_origin(&self, session: &str, origin: &str) {
+        for (owner_session, _, turn_origin) in self.0.lock().unwrap().values_mut() {
+            if owner_session == session {
+                *turn_origin = origin.to_owned();
+            }
+        }
+    }
+}
 pub struct Access {
     tokens: Tokens,
     token: String,
@@ -173,4 +185,24 @@ pub async fn handle(State(s): State<Server>, req: Request) -> Response {
         _ => return Json(err(id, -32601, "Method not found")).into_response(),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_cli_token_follows_the_origin_of_each_turn_of_its_chat_only() {
+        let home = tempfile::tempdir().unwrap();
+        let server = crate::test_server(home.path());
+        let bound = Access::new(&server, "chat-a", "ext.fixture", "extension").unwrap();
+        let other = Access::new(&server, "chat-b", "ext.fixture", "extension").unwrap();
+        let origin = |a: &Access| server.ext_tokens.0.lock().unwrap()[&a.token].2.clone();
+        // The extension's turn, then a person's turn in the same CLI: the token now answers "ws".
+        server.ext_tokens.set_turn_origin("chat-a", "ws");
+        assert_eq!(origin(&bound), "ws");
+        assert_eq!(origin(&other), "extension", "another chat's token is untouched");
+        server.ext_tokens.set_turn_origin("chat-a", "extension");
+        assert_eq!(origin(&bound), "extension");
+    }
 }

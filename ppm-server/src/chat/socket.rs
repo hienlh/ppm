@@ -4323,6 +4323,10 @@ impl Turn {
         let warm_print=super::claude_warm::SpawnPrint::new(&args,&warm_paths,warm_facts);
         let adopted=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_print.digest(login.token.as_deref()),&retry_args);
         let reused=adopted.is_some();
+        // A kept CLI calls the extension's tools with the token it was started with: that token must name this turn's origin.
+        if reused && extension_access.is_some() {
+            self.server.ext_tokens.set_turn_origin(&self.id,if msg["_extension"].is_string(){"extension"}else{"ws"});
+        }
         let mut warm_window=adopted.as_ref().map_or_else(super::claude_warm::WarmWindow::new,|p|super::claude_warm::WarmWindow::of(p.started(),Some(p.cache_ttl_ms)));
         let (mut conn,mut warm_keep)=match adopted {
             Some(parked)=>(parked.conn,Some(parked.keep)),
