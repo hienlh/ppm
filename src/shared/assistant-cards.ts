@@ -212,6 +212,8 @@ export interface AssistantCardPayload {
    * waiting on it (ms since the epoch). The chat has done nothing since.
    */
   waitingSince?: number;
+  /** Which reminder of a card unanswered too long was told last (0 the first). */
+  overdueRound?: number;
   /** An overdue card of a turn a schedule started: nobody is at that chat, and its schedule is stuck too. */
   scheduledTurn?: boolean;
   /** A Design chat's card (`answerInPpm: "design"`): the design that opens it. */

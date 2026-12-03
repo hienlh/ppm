@@ -23,6 +23,8 @@ import { getSessionProvider, resolveMigratedSession } from "../../services/db.se
 import { countSpawned } from "../../services/session-collab/session-links.service.ts";
 import { collabWaits } from "../../services/session-collab/collab-waits.ts";
 import { withdrawPpmCardsForMessage } from "./chat-ppm-card-withdrawal.ts";
+import { chatControl } from "../../services/chat-control/chat-control.ts";
+import { waitingCardReason } from "../../services/chat-control/waiting-card-reason.ts";
 import { turnRunning } from "./chat-turn-origin.ts";
 import { chatLifecycle } from "../../services/chat-control/chat-lifecycle.ts";
 import { createLogger } from "../../services/logger.ts";
@@ -244,6 +246,13 @@ export async function deliverToSession(input: DeliverToSessionInput): Promise<De
     // provider's own card, and never a card the loop guard keeps (said back to the sender).
     const withdrawal = withdrawPpmCardsForMessage(target, fromSession.kind === "assistant" ? "assistant" : "session", queuedForNextTurn);
     const kept = withdrawal.kept[0];
+    // Queued behind a card nothing withdraws (the provider's own: a Bash approval, a question):
+    // the sender is told which, and where the user can answer it.
+    let waitingBehindCard = kept ? `The chat waits on a card (${kept.tool}) the user has not answered; ${kept.reason}.` : undefined;
+    if (!waitingBehindCard && result.delivered === "queued" && !queuedForNextTurn) {
+      const live = chatControl()?.liveState(target);
+      if (live?.card) waitingBehindCard = waitingCardReason(live.card, live.cardShownAt);
+    }
     log.info(`session=${target} message from session=${fromSession.sessionId} ${result.delivered}`);
     // Server-side listeners hear this message as they hear one a device typed.
     chatLifecycle.emit("user_message", {
@@ -257,7 +266,7 @@ export async function deliverToSession(input: DeliverToSessionInput): Promise<De
         ? "inserted" : result.delivered,
       targetSessionId: target, clientMessageId, content,
       ...(turnBinding ? { turnBinding } : {}),
-      ...(kept ? { waitingBehindCard: `The chat waits on a card (${kept.tool}) the user has not answered; ${kept.reason}.` } : {}),
+      ...(waitingBehindCard ? { waitingBehindCard } : {}),
     };
   });
 }

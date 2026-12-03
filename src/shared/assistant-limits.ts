@@ -79,6 +79,12 @@ export const NOTEBOOK_USER_RESERVE_CHARS = 1000;
  * not the user is at PPM. A chat waiting on a card does nothing else until it is answered.
  */
 export const APPROVAL_OVERDUE_MS = 3 * 60_000;
+/**
+ * When a card still unanswered is told again, counted from when it was shown: after the first
+ * reminder at {@link APPROVAL_OVERDUE_MS}, at 20 minutes and at an hour. Each rings, quiet hours
+ * aside. One reminder was not enough: on 03/12/2026 a card waited an hour after its only one.
+ */
+export const APPROVAL_OVERDUE_REPEATS_MS: readonly number[] = [20 * 60_000, 60 * 60_000];
 
 /**
  * Cards one chat (a manager, or the PPM Assistant) may withdraw or replace in one turn. Past it the

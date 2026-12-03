@@ -98,7 +98,7 @@ import { traceServerEvent } from "../../services/session-trace/trace-recorder.ts
 import { readAiApprovedMarks } from "../../services/session-trace/ai-approved-reader.ts";
 import type { HardLimitHit } from "../../shared/hard-limit-category.ts";
 import type { ApprovalRuleRow } from "../../services/remembered-approvals/remembered-approvals-db.ts";
-import { APPROVAL_OVERDUE_MS } from "../../shared/assistant-limits.ts";
+import { APPROVAL_OVERDUE_MS, APPROVAL_OVERDUE_REPEATS_MS } from "../../shared/assistant-limits.ts";
 import { assistantProviderDefaults, onAssistantSettingsSaved, startupPermissionsChanged } from "../../services/assistant/assistant-settings.service.ts";
 import type { TurnReference } from "../../shared/chat-turn-ref.ts";
 import type { ReplyReference } from "../../shared/chat-reply.ts";
@@ -1388,12 +1388,14 @@ const overdueCards = createApprovalOverdueTimers({
   setTimer: (fn, ms) => setTimeout(fn, ms),
   clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
   now: () => Date.now(),
-  fire: (sessionId, requestId, shownAt) => {
+  // Told again at 20 minutes and an hour: the test's shortened first wait keeps only the first.
+  repeatsMs: () => (Number(process.env.PPM_APPROVAL_OVERDUE_MS) > 0 ? [] : APPROVAL_OVERDUE_REPEATS_MS),
+  fire: (sessionId, requestId, shownAt, round) => {
     const entry = activeSessions.get(sessionId);
     if (!entry || entry.pendingApprovalEvent?.requestId !== requestId) return;
     const scheduled = getSessionTurnOwnerForVault(sessionId) === "schedule";
-    log.info(`session=${sessionId} card ${requestId} unanswered for ${Math.round((Date.now() - shownAt) / 1000)}s${scheduled ? " (scheduled turn)" : ""}`);
-    chatLifecycle.emit("approval_overdue", { sessionId, requestId, shownAt, scheduled, ...cardPlace(entry) });
+    log.info(`session=${sessionId} card ${requestId} unanswered for ${Math.round((Date.now() - shownAt) / 1000)}s${scheduled ? " (scheduled turn)" : ""}${round ? ` (reminder ${round + 1})` : ""}`);
+    chatLifecycle.emit("approval_overdue", { sessionId, requestId, shownAt, scheduled, round, ...cardPlace(entry) });
   },
 });
 

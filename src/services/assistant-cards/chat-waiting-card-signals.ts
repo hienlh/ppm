@@ -81,11 +81,15 @@ export function promoteQueuedCard(p: ChatLifecycleEvents["approval_shown"], deps
   return true;
 }
 
-/** A card unanswered past `APPROVAL_OVERDUE_MS`: its mirror says since when, and rings once more. */
+/**
+ * A card unanswered past `APPROVAL_OVERDUE_MS`, and again at each later reminder: its mirror says
+ * since when, and rings once more each time. A round already told is not told twice.
+ */
 export function markOverdueCard(p: ChatLifecycleEvents["approval_overdue"], deps: WaitingCardDeps): void {
   const row = deps.openRequestCard(p.requestId);
-  if (!row || row.payload.waitingSince) return;
-  deps.cards.patchPayload(row.id, { waitingSince: p.shownAt, ...(p.scheduled ? { scheduledTurn: true } : {}) }, "overdue");
+  const round = p.round ?? 0;
+  if (!row || (row.payload.waitingSince && round <= (row.payload.overdueRound ?? 0))) return;
+  deps.cards.patchPayload(row.id, { waitingSince: p.shownAt, overdueRound: round, ...(p.scheduled ? { scheduledTurn: true } : {}) }, "overdue");
 }
 
 /** The request id an MCP sign-in card is kept under: one open card per project and server. */

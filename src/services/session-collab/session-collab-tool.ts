@@ -81,8 +81,9 @@ const WAIT = {
     + "not send it again unless the user stops that session instead. Tell the user which card in which session is "
     + "waiting for them. When that card is one of PPM's own (a session tool's card, a database change, a vault "
     + "unlock), your message withdraws it instead: nothing it asked for is done, and that session reads you and asks "
-    + "again if it still must. `waitingBehindCard` in the result says when the card was kept (the same request was "
-    + "already withdrawn twice in ten minutes) and your message waits behind it.",
+    + "again if it still must. `waitingBehindCard` in the result says why your message waits instead: the card was "
+    + "kept (the same request was already withdrawn twice in ten minutes), or it is the chat's own approval or "
+    + "question, which only the user answers. Then tell the user which card holds that chat and where to answer it.",
 };
 
 export function sessionCollabToolDefinitions() {

@@ -46,7 +46,8 @@ export interface ChatLifecycleEvents {
    * a schedule (no person is at the chat, and the schedule cannot run again until it is answered).
    */
   approval_overdue: {
-    sessionId: string; requestId: string; shownAt: number; scheduled: boolean;
+    /** `round`: 0 the first time, then 1, 2… for the later reminders (`APPROVAL_OVERDUE_REPEATS_MS`). */
+    sessionId: string; requestId: string; shownAt: number; scheduled: boolean; round?: number;
     projectName: string; providerId: string; projectPath?: string;
   };
   /**
