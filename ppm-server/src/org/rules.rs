@@ -1,4 +1,5 @@
 pub(crate) mod guard;
+pub(crate) mod propose;
 pub(super) mod write;
 mod managed_file;
 pub(crate) mod merged;
@@ -25,7 +26,7 @@ pub(crate) fn manager_rules_view(db:&Connection,key:&str)->Result<Value,Failure>
         "addedSince":added,"addedSinceUnder":under,"proposedDiff":proposed_diff}))
 }
 
-fn checked_id(db: &Connection, kind: &str, id: &str) -> Result<String, Failure> {
+pub(super) fn checked_id(db: &Connection, kind: &str, id: &str) -> Result<String, Failure> {
     if !matches!(kind, "global" | "project" | "dept" | "reports" | "self") {
         return Err(api::bad("Unknown rules layer"));
     }
@@ -49,6 +50,18 @@ fn checked_id(db: &Connection, kind: &str, id: &str) -> Result<String, Failure> 
     db.query_row(query, [id], |r| r.get(0))
         .optional()?
         .ok_or_else(|| missing(error))
+}
+
+pub(in crate::org) fn is_org_chat(db: &Connection, session_id: &str) -> Result<bool, Failure> {
+    subjects::is_org_chat(db, session_id)
+}
+
+pub(in crate::org) fn oversees(
+    db: &Connection,
+    caller: &str,
+    target: &str,
+) -> Result<bool, Failure> {
+    subjects::oversees(db, caller, target)
 }
 
 pub(super) async fn history(

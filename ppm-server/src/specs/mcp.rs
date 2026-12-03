@@ -231,14 +231,37 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 } else {
                     None
                 };
-                Ok((ai, bound, is_manager, task_create_off))
+                let (org_member_update_on, org_rules_propose_on) = if sessions {
+                    let org_sid = crate::org::members::canonical(db, &canonical_lookup)?;
+                    (
+                        crate::collab::org_tools::tool_on_for(
+                            db,
+                            crate::collab::org_tools::ORG_MEMBER_UPDATE_TOOL,
+                            &org_sid,
+                            is_assistant,
+                        )?,
+                        crate::collab::org_tools::tool_on_for(
+                            db,
+                            crate::collab::org_tools::ORG_RULES_PROPOSE_TOOL,
+                            &org_sid,
+                            is_assistant,
+                        )?,
+                    )
+                } else {
+                    (false, false)
+                };
+                Ok((ai, bound, is_manager, task_create_off, org_member_update_on, org_rules_propose_on))
             })
             .await;
-            let Ok((ai, bound, is_manager, task_create_off)) = settings else {
+            let Ok((ai, bound, is_manager, task_create_off, org_member_update_on, org_rules_propose_on)) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
             let enabled=|name:&str| if sessions {
-                if name == "report_to_assistant" {
+                if name == crate::collab::org_tools::ORG_MEMBER_UPDATE_TOOL {
+                    org_member_update_on
+                } else if name == crate::collab::org_tools::ORG_RULES_PROPOSE_TOOL {
+                    org_rules_propose_on
+                } else if name == "report_to_assistant" {
                     is_manager && !is_assistant
                 } else if name == "report_withdraw" {
                     is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
@@ -272,6 +295,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 if !enabled(tool) {
                     if sessions && (tool == "report_to_assistant" || (tool == "report_withdraw" && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
+                    } else if sessions && crate::collab::org_tools::is_org_tool(tool) {
+                        text_result(crate::collab::org_tools::ORG_OFF_MESSAGE, true)
                     } else if sessions && tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
                         text_result(
                             task_create_off
@@ -298,6 +323,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::assistant::report_tools::call_report(s, session, args).await
                         } else if tool == "report_withdraw" {
                             crate::assistant::report_tools::call_withdraw(s, session, args).await
+                        } else if crate::collab::org_tools::is_org_tool(tool) {
+                            crate::collab::org_tools::call(s, project, session, tool, args).await
                         } else if tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
                             crate::tasks::mcp_create::call(s, project, session, args).await
                         } else {

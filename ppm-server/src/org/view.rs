@@ -94,6 +94,12 @@ pub(super) fn people(
             members::row(db, up).is_ok_and(|r| r["archivedAt"].is_null() && r["projectKey"] == key)
         }) {
             json!({"kind":"member","sessionId":up})
+        } else if let Some(up) = superior.filter(|up| manager["sessionId"] == *up) {
+            json!({"kind":"manager","sessionId":up})
+        } else if let Some(up) = superior
+            .filter(|up| crate::collab::is_assistant_session(db, up).unwrap_or(false))
+        {
+            json!({"kind":"assistant","sessionId":up})
         } else if !manager.is_null() && manager["sessionId"] != m["sessionId"] {
             json!({"kind":"manager","sessionId":manager["sessionId"]})
         } else {

@@ -1,4 +1,5 @@
 pub(crate) mod assistant_guards;
+pub(crate) mod org_tools;
 pub(crate) mod schedules;
 pub(crate) mod unread;
 pub(crate) use assistant_guards::AssistantSendGuards;
@@ -32,7 +33,7 @@ fn valid(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
-pub(super) fn is_assistant_session(db: &Connection, id: &str) -> Result<bool, Failure> {
+pub(crate) fn is_assistant_session(db: &Connection, id: &str) -> Result<bool, Failure> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)",
         [id],

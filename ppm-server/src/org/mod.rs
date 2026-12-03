@@ -13,7 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-mod members;
+pub(crate) mod members;
 pub(crate) mod rules;
 pub(crate) use rules::guard::{
     check_manager_rules, seed_manager_rules, RulesGuard, RulesTarget,
@@ -206,6 +206,24 @@ pub(crate) fn forget_session_in_db(db: &Connection, ids: &[String]) -> Result<Ve
 
 pub(crate) fn announce_org_changed(s: &Server, names: &[String]) {
     changed(s, names);
+}
+pub(crate) fn project_name_for_key(db: &Connection, key: &str) -> Result<String, Failure> {
+    project_name(db, key)
+}
+pub(crate) fn is_org_chat(db: &Connection, session_id: &str) -> Result<bool, Failure> {
+    rules::is_org_chat(db, session_id)
+}
+pub(crate) fn oversees(db: &Connection, caller: &str, target: &str) -> Result<bool, Failure> {
+    rules::oversees(db, caller, target)
+}
+pub(crate) fn active_departments(db: &Connection, project_key: &str) -> Result<Vec<(String, String)>, Failure> {
+    let mut stmt = db.prepare(
+        "SELECT id, name FROM org_departments WHERE project_key=? AND archived_at IS NULL ORDER BY created_at, id",
+    )?;
+    let rows = stmt
+        .query_map([project_key], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 async fn settings(State(s): State<Server>, raw: Bytes) -> Reply {

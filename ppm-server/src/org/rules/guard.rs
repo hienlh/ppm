@@ -82,7 +82,7 @@ fn unreadable_message(reason: &str) -> &'static str {
     }
 }
 
-fn held_text(reason: &str, detail: Option<&str>) -> String {
+pub(super) fn held_text(reason: &str, detail: Option<&str>) -> String {
     if reason == "over_org_limit" {
         if let Some(detail) = detail.filter(|d| !d.is_empty()) {
             return format!("{} The change waits for you.", clean_card_body(detail, 400));
@@ -296,7 +296,7 @@ pub(super) fn write_project_rules_tx(
     Ok(())
 }
 
-fn insert_card_in(
+pub(super) fn insert_card_in(
     tx: &rusqlite::Transaction<'_>,
     kind: &str,
     status: &str,
@@ -612,7 +612,7 @@ async fn hold_locked(
     crate::assistant::announce_managers_for(s, &[t.project_name.clone()]).await;
 }
 
-enum CheckVerdict {
+pub(super) enum CheckVerdict {
     Accept,
     Hold {
         reason: &'static str,
@@ -687,7 +687,7 @@ fn parse_check_verdicts(raw_text: &str, added_len: usize, reaches_others: bool) 
     }
 }
 
-async fn check_added_lines(
+pub(super) async fn check_added_lines(
     s: &Server,
     approved: &str,
     accepted: &str,

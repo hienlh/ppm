@@ -19,21 +19,24 @@ fn icon(v: &Value) -> Result<&str, Failure> {
         Err(api::bad("That icon is not one an agent can carry"))
     }
 }
-pub(super) fn canonical(db: &Connection, id: &str) -> Result<String, Failure> {
+pub(crate) fn canonical(db: &Connection, id: &str) -> Result<String, Failure> {
     Ok(db.query_row(
         "SELECT coalesce((SELECT thread_id FROM codex_sessions WHERE id=?1),?1)",
         [id],
         |r| r.get(0),
     )?)
 }
-pub(super) fn row(db: &Connection, id: &str) -> Result<Value, Failure> {
-    db.query_row("SELECT * FROM org_members WHERE session_id IN (?1,(SELECT id FROM codex_sessions WHERE thread_id=?1),(SELECT thread_id FROM codex_sessions WHERE id=?1))",[id],|r|Ok(json!({
+pub(crate) fn row_optional(db: &Connection, id: &str) -> Result<Option<Value>, Failure> {
+    Ok(db.query_row("SELECT * FROM org_members WHERE session_id IN (?1,(SELECT id FROM codex_sessions WHERE thread_id=?1),(SELECT thread_id FROM codex_sessions WHERE id=?1))",[id],|r|Ok(json!({
         "sessionId":r.get::<_,String>("session_id")?,"projectKey":r.get::<_,String>("project_key")?,
         "providerId":r.get::<_,String>("provider_id")?,"title":r.get::<_,String>("title")?,"icon":r.get::<_,String>("icon")?,
         "superiorSessionId":r.get::<_,Option<String>>("superior_session_id")?,"departmentId":r.get::<_,Option<String>>("department_id")?,
         "createdByKind":r.get::<_,String>("created_by_kind")?,"createdBySession":r.get::<_,Option<String>>("created_by_session")?,
         "createdAt":r.get::<_,i64>("created_at")?,"updatedAt":r.get::<_,i64>("updated_at")?,"archivedAt":r.get::<_,Option<i64>>("archived_at")?
-    }))).optional()?.ok_or_else(||missing("That chat is not an agent"))
+    }))).optional()?)
+}
+pub(super) fn row(db: &Connection, id: &str) -> Result<Value, Failure> {
+    row_optional(db, id)?.ok_or_else(|| missing("That chat is not an agent"))
 }
 pub(super) fn capacity(db: &Connection, key: &str, name: &str) -> Result<(), Failure> {
     if db.query_row(
@@ -58,10 +61,15 @@ pub(super) fn superior(
     id: &str,
     req: Option<String>,
 ) -> Result<Option<String>, Failure> {
-    let Some(req) = req else { return Ok(None) };
+    let Some(req) = req.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     let target = canonical(db, &req)?;
     if target == id {
         return Err(api::bad("An agent cannot report to itself"));
+    }
+    if crate::collab::is_assistant_session(db, &target)? {
+        return Ok(Some(target));
     }
     let manager: Option<String> = db
         .query_row(
@@ -69,7 +77,9 @@ pub(super) fn superior(
             [key],
             |r| r.get(0),
         )
-        .optional()?;
+        .optional()?
+        .map(|s: String| canonical(db, &s))
+        .transpose()?;
     if manager.as_deref() == Some(id) {
         return Err(api::bad(
             "A project's manager chat reports only to the PPM Assistant",
@@ -100,6 +110,89 @@ pub(super) fn superior(
         member = next;
     }
     Ok(Some(target))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MemberUpdateInput {
+    pub title: Option<Value>,
+    pub icon: Option<Value>,
+    pub superior_session_id: Option<Option<String>>,
+    pub department_id: Option<Option<String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MemberUpdatePatch {
+    pub title: Option<String>,
+    pub icon: Option<String>,
+    pub superior_session_id: Option<Option<String>>,
+    pub department_id: Option<Option<String>>,
+}
+
+/// Validates and normalizes every field of a member update without writing (`org.planMemberUpdate`).
+pub(crate) fn plan_update(
+    db: &Connection,
+    session_id: &str,
+    input: &MemberUpdateInput,
+) -> Result<(Value, MemberUpdatePatch), Failure> {
+    require(db)?;
+    let member = row(db, session_id)?;
+    let key = member["projectKey"].as_str().unwrap_or("");
+    let id = canonical(db, member["sessionId"].as_str().unwrap_or(""))?;
+    let mut patch = MemberUpdatePatch::default();
+    if let Some(ref v) = input.title {
+        patch.title = Some(label(v, 60, TITLE)?);
+    }
+    if let Some(ref v) = input.icon {
+        patch.icon = Some(icon(v)?.to_owned());
+    }
+    if let Some(ref sup) = input.superior_session_id {
+        patch.superior_session_id = Some(superior(db, key, &id, sup.clone())?);
+    }
+    if let Some(ref dep) = input.department_id {
+        patch.department_id = Some(department(db, key, dep.clone())?);
+    }
+    Ok((member, patch))
+}
+
+/// Applies a validated patch in the caller's transaction (`org.updateMember`), returning whether anything changed.
+pub(crate) fn apply_patch_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    stored_session_id: &str,
+    patch: &MemberUpdatePatch,
+) -> Result<bool, Failure> {
+    let mut sets: Vec<&'static str> = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(ref t) = patch.title {
+        sets.push("title=?");
+        values.push(t.clone().into());
+    }
+    if let Some(ref ic) = patch.icon {
+        sets.push("icon=?");
+        values.push(ic.clone().into());
+    }
+    if let Some(ref sup) = patch.superior_session_id {
+        sets.push("superior_session_id=?");
+        values.push(match sup {
+            Some(s) => s.clone().into(),
+            None => rusqlite::types::Value::Null,
+        });
+    }
+    if let Some(ref dep) = patch.department_id {
+        sets.push("department_id=?");
+        values.push(match dep {
+            Some(d) => d.clone().into(),
+            None => rusqlite::types::Value::Null,
+        });
+    }
+    if sets.is_empty() {
+        return Ok(false);
+    }
+    sets.push("updated_at=?");
+    values.push(jiff::Timestamp::now().as_millisecond().into());
+    values.push(stored_session_id.to_owned().into());
+    let sql = format!("UPDATE org_members SET {} WHERE session_id=?", sets.join(","));
+    tx.execute(&sql, rusqlite::params_from_iter(values))?;
+    Ok(true)
 }
 fn links(b: &Value) -> Result<(Option<String>, Option<String>), Failure> {
     Ok((

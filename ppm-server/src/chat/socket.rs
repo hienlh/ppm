@@ -3648,6 +3648,7 @@ impl Turn {
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let is_manager = crate::assistant::report_tools::is_reporting_manager(db, &id).unwrap_or(false);
             let sessions_on = is_manager
+                || crate::org::enabled(db).unwrap_or(false)
                 || crate::collab::any_enabled(&ai)
                 || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
                 || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound)
@@ -4954,8 +4955,9 @@ impl Turn {
                 thread,
                 design,
                 extension,
-                // The session tools also carry the vault's and task-create's, as a Claude chat's do.
-                crate::collab::any_enabled(&ai)
+                // The session tools also carry the vault's, org's, and task-create's, as a Claude chat's do.
+                crate::org::enabled(db).unwrap_or(false)
+                    || crate::collab::any_enabled(&ai)
                     || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
                     || crate::vault::tools::any_enabled(&ai, project=="__assistant__", extension)
                     || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension),
@@ -5446,7 +5448,7 @@ impl Turn {
         let id = self.id.clone();
         let project = self.project.clone();
         let ppm_home = self.server.home.clone();
-        let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension) = api::db(self.server.clone(), move |db| {
+        let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension, org_on) = api::db(self.server.clone(), move |db| {
             db.execute(
                 "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
                 rusqlite::params![id, project],
@@ -5487,10 +5489,11 @@ impl Turn {
                 [&id],
                 |r| r.get::<_, bool>(0),
             )?;
+            let org_on = crate::org::enabled(db).unwrap_or(false);
             let dirs = all_brain_dirs(db, &ppm_home);
             let stored = stored_agy_models(db);
             let cfg = ai["providers"]["antigravity"].clone();
-            Ok((ai, cfg, acp_id, dirs, stored, design, extension))
+            Ok((ai, cfg, acp_id, dirs, stored, design, extension, org_on))
         })
         .await
         .map_err(|e| io::Error::other(e.1))?;
@@ -5613,7 +5616,7 @@ impl Turn {
 
             let ppm_tools = !design && !extension && self.project != "__assistant__";
             let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
-            let sessions_on = ppm_tools && (crate::collab::any_enabled(&ai) || crate::collab::schedules::any_enabled(&ai));
+            let sessions_on = ppm_tools && (org_on || crate::collab::any_enabled(&ai) || crate::collab::schedules::any_enabled(&ai));
             let mut spec_access = if specs_on || sessions_on {
                 Some(crate::specs::mcp::Access::new_scoped(
                     &self.server,

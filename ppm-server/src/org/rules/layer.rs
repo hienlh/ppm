@@ -16,6 +16,24 @@ pub(super) fn count_lines(text: &str) -> usize {
         .count()
 }
 
+pub(super) fn label(db: &Connection, kind: &str, id: &str) -> Result<String, Failure> {
+    Ok(match kind {
+        "global" => "Global".into(),
+        "project" => format!("Project {}", project_name(db, id)?),
+        "dept" => {
+            let n: String = db
+                .query_row("SELECT name FROM org_departments WHERE id=?", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .unwrap_or_else(|| "this department".into());
+            format!("Department {n}")
+        }
+        "reports" => format!("From {}", chat_label(db, id)?),
+        _ => "Own".into(),
+    })
+}
+
 pub(super) fn view(db: &Connection, kind: &str, id: &str) -> Result<Value, Failure> {
     let (label, who, edit) = match kind {
         "global" => (

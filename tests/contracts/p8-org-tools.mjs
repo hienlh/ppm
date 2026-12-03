@@ -233,6 +233,7 @@ async function runScenario(label, port, home, dbFile, tokenSql) {
 
   const eng = (await call("POST", "/api/org/departments", { project: "alpha", name: "Engineering" }))[1].data.department.id;
   normId(eng);
+  await Bun.sleep(5);
   const design = (await call("POST", "/api/org/departments", { project: "alpha", name: "Design" }))[1].data.department.id;
   normId(design);
 
@@ -656,17 +657,32 @@ async function runScenario(label, port, home, dbFile, tokenSql) {
     notes,
   });
 
-  // ---- 12. Turning org OFF mid-session refuses tools/call with ORG_OFF_MESSAGE ----
-  assert.equal((await call("PUT", "/api/org/settings", { enabled: false }))[0], 200);
+  // ---- 12. Turning org OFF mid-turn refuses waiting card + subsequent tools/call with ORG_OFF_MESSAGE ----
+  // Toggling org OFF while a live turn's card waits exercises BOTH:
+  //  (a) post-approval org-off refusal when the card is allowed, and
+  //  (b) live `/api/sessions-mcp` `tools/call` returning ORG_OFF_MESSAGE in the same CLI process
+  //      (works identically on TS's warm CLI and Rust's per-turn `--resume` CLI).
   const offRuntime = await chatTurn(
     "alpha",
-    lead,
+    mgr,
     [
+      orgCall("org_member_update", { session: worker, icon: "sparkles" }),
       orgCall("org_member_update", { session: worker, title: "While Off" }),
       orgCall("org_rules_propose", { scope: "self", text: "- While off", reason: "test" }),
     ].join("\n"),
+    {
+      onApproval: async (card) => {
+        assert.equal((await call("PUT", "/api/org/settings", { enabled: false }))[0], 200);
+        const [st] = await call("POST", `/api/sessions-collab/approvals/${card.requestId}`, { answer: "allow_once" });
+        assert.equal(st, 200);
+      },
+    },
   );
-  rec("gate: turning org OFF mid-session refuses both tools with ORG_OFF_MESSAGE", offRuntime.results);
+  assert.equal(offRuntime.cards.length, 1, "expected org card before turning org OFF");
+  assert.equal(offRuntime.results[0].text, "The agent org chart is turned off");
+  assert.ok(offRuntime.results[1].text.includes("The agent org chart is turned off in PPM"), offRuntime.results[1].text);
+  assert.ok(offRuntime.results[2].text.includes("The agent org chart is turned off in PPM"), offRuntime.results[2].text);
+  rec("gate: turning org OFF mid-turn refuses waiting card & tools/call with ORG_OFF_MESSAGE", offRuntime.results);
 
   return kit.log;
 }
