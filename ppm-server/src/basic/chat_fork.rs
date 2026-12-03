@@ -119,8 +119,14 @@ fn carry_binding(c: &rusqlite::Connection, source: &str, fork: &str) -> rusqlite
 /// edited message is the first user message after the fork point, so its ordinal is the user messages up to and including
 /// the fork point, plus one. All edits of one message share an identical prefix, so they are siblings under the one
 /// original at that ordinal, not a chain. A plain fork is a thread of its own and must never collapse with its source.
-fn record_fork_branch(server: &Server, c: &rusqlite::Connection, path: &str, source: &str, fork: &str, message: &str, is_edit: bool) -> Result<(), String> {
-    let messages = crate::chat::history::transcript(server, path, source).map_err(|e| e.1)?;
+fn record_fork_branch(server: &Server, c: &rusqlite::Connection, path: &str, source: &str, codex_source: Option<&str>, fork: &str, message: &str, is_edit: bool) -> Result<(), String> {
+    // A Codex chat is read from its rollout and keyed in the tree by its thread id, the id its list row and history go by.
+    let messages = match codex_source {
+        Some(thread) => crate::chat::rollout::read(server, path, thread),
+        None => crate::chat::history::transcript(server, path, source),
+    }
+    .map_err(|e| e.1)?;
+    let source = codex_source.unwrap_or(source);
     let position = messages.iter().position(|m| m["sdkUuid"].as_str().or_else(|| m["id"].as_str()) == Some(message));
     let users_up_to_fork = position.map_or(0, |k| messages[..=k].iter().filter(|m| m["role"] == "user").count());
     let ordinal = users_up_to_fork as i64 + 1;
@@ -136,13 +142,66 @@ fn record_fork_branch(server: &Server, c: &rusqlite::Connection, path: &str, sou
             .or_else(|| super::turns::session_file(path, &parent).ok().and_then(|f| crate::chat::history::read_claude_transcript_title(&f)));
         if let Some(t) = root_title {
             tx.execute("INSERT INTO session_titles(session_id,title) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", rusqlite::params![fork, t]).map_err(|e| e.to_string())?;
-            tx.execute("UPDATE chat_sessions SET title=?1 WHERE id=?2", rusqlite::params![t, fork]).map_err(|e| e.to_string())?;
+            tx.execute("UPDATE chat_sessions SET title=?1 WHERE id=?2 OR id IN (SELECT id FROM codex_sessions WHERE thread_id=?2)", rusqlite::params![t, fork]).map_err(|e| e.to_string())?;
         }
     }
     tx.commit().map_err(|e| e.to_string())
 }
 
+/// Codex has no "fork up to a message": `thread/fork` copies the whole thread, then `thread/rollback` drops the turns after
+/// the anchor (one user message per turn). A throwaway app-server serves it; the source's thread is never touched, since the
+/// rollback targets the copy. Answers the new thread's id.
+async fn codex_fork_thread(cli: &std::ffi::OsStr, cwd: &std::path::Path, thread: &str, turns_to_keep: usize) -> Result<String, String> {
+    let mut rpc = crate::codex::Client::open_with_cli(cli, cwd, None, None, None, None, None, None).await.map_err(|e| e.to_string())?;
+    let result = async {
+        let forked = rpc.request("thread/fork", json!({"threadId": thread, "cwd": cwd})).await.map_err(|e| e.to_string())?;
+        let id = forked["thread"]["id"].as_str().or_else(|| forked["threadId"].as_str()).or_else(|| forked["id"].as_str()).ok_or("thread/fork returned no thread id")?.to_owned();
+        let total = forked["thread"]["turns"].as_array().map_or(turns_to_keep, Vec::len);
+        let drop = total.saturating_sub(turns_to_keep);
+        if drop > 0 {
+            rpc.request("thread/rollback", json!({"threadId": id, "numTurns": drop})).await.map_err(|e| e.to_string())?;
+        }
+        Ok::<String, String>(id)
+    }
+    .await;
+    rpc.close().await;
+    result
+}
+
+/// The Codex half of a fork at a message, before any row is written: the source's thread id and the id of its copy cut at
+/// the anchor. A message that is not in the source's transcript is a 400, as is any refusal from Codex.
+async fn fork_codex_thread(s: &Server, name: &str, source: &str, message: &str, cli: &std::ffi::OsStr) -> Result<(String, String), Failure> {
+    let (server, home, project, source_id, anchor) = (s.clone(), s.home.clone(), name.to_owned(), source.to_owned(), message.to_owned());
+    let (thread, keep, cwd) = db(s.clone(), move |c| {
+        let cwd = chat_project_path(c, &home, &project)?;
+        let thread: Option<String> = c
+            .query_row(
+                "SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (c.id=?2 OR c.thread_id=?2)",
+                rusqlite::params![project, source_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let thread = thread.unwrap_or(source_id);
+        let messages = crate::chat::rollout::read(&server, &cwd, &thread)?;
+        let at = messages
+            .iter()
+            .position(|m| m["sdkUuid"].as_str().or_else(|| m["id"].as_str()) == Some(anchor.as_str()))
+            .ok_or_else(|| failed(StatusCode::BAD_REQUEST, "Cannot fork at message: fork anchor message not found in transcript"))?;
+        let keep = messages[..=at].iter().filter(|m| m["role"] == "user").count();
+        Ok((thread, keep, cwd))
+    })
+    .await?;
+    let fork = codex_fork_thread(cli, std::path::Path::new(&cwd), &thread, keep).await.map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {e}")))?;
+    Ok((thread, fork))
+}
+
 async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, String)>, RawQuery(raw): RawQuery, body: Bytes) -> Result<(StatusCode, Json<Value>), Failure> {
+    let cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
+    fork_with_cli(s, name, source, raw, body, &cli).await
+}
+
+async fn fork_with_cli(s: Server, name: String, source: String, raw: Option<String>, body: Bytes, cli: &std::ffi::OsStr) -> Result<(StatusCode, Json<Value>), Failure> {
     let q = super::query_first(raw.as_deref());
     let provider = q.get("providerId").cloned().unwrap_or_else(|| "claude".into());
     let is_edit = q.get("mode").is_some_and(|m| m == "edit");
@@ -152,20 +211,34 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
         "codex" => true,
         _ => return Err(not_found("Provider not found")),
     };
+    let codex_fork = match (codex, message_id.as_deref()) {
+        (true, Some(message)) => Some(fork_codex_thread(&s, &name, &source, message, cli).await?),
+        _ => None,
+    };
     let home = s.home.clone();
     let server = s.clone();
     let created = db(s.clone(), move |c| {
         let path = chat_project_path(c, &home, &name)?;
         let assistant = name == crate::assistant::sessions::PROJECT;
-        let inherited: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&source], |r| r.get(0)).optional()?;
-        let design: Option<String> = if assistant { None } else { c.query_row("SELECT design_slug FROM session_designs WHERE session_id=?1", [&source], |r| r.get(0)).optional()? };
+        // A Codex chat's title and design are kept under its thread id.
+        let source_key = codex_fork.as_ref().map_or(source.as_str(), |(thread, _)| thread.as_str());
+        let inherited: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [source_key], |r| r.get(0)).optional()?;
+        let design: Option<String> = if assistant { None } else { c.query_row("SELECT design_slug FROM session_designs WHERE session_id=?1", [source_key], |r| r.get(0)).optional()? };
         let title = inherited.clone().unwrap_or_else(|| "Forked Chat".into());
         let now: String = c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0))?;
         let mut fork_file: Option<std::path::PathBuf> = None;
-        let (id, created_at) = if let Some(message) = message_id.as_deref() {
-            if codex {
-                return Err(failed(StatusCode::BAD_REQUEST, "Cannot fork at message: this build cannot fork a Codex thread"));
+        let (id, created_at) = if let Some((_, thread)) = &codex_fork {
+            // The chat is PPM's row; the copy Codex made is its thread, and the thread id is what the chat goes by.
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let tx = c.transaction()?;
+            tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),?3,?4)", rusqlite::params![new_id, name, title, now])?;
+            tx.execute("INSERT INTO codex_sessions(id,thread_id) VALUES (?1,?2)", rusqlite::params![new_id, thread])?;
+            if assistant {
+                tx.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'codex',?2,?3)", rusqlite::params![new_id, title, now])?;
             }
+            tx.commit()?;
+            (thread.clone(), now.clone())
+        } else if let Some(message) = message_id.as_deref() {
             let new_id = uuid::Uuid::new_v4().to_string();
             let from = super::turns::session_file(&path, &source).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {}", e.1)))?;
             let text = fork_prefix(&from, &source, &path, message, &new_id, &now, inherited.as_deref()).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {e}")))?;
@@ -196,7 +269,7 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
         }
         if let Err(e) = carry_binding(c, &source, &id) {
             // Rather than leave behind an ordinary chat where a bound one was meant.
-            let _ = c.execute("DELETE FROM chat_sessions WHERE id=?1", [&id]);
+            let _ = c.execute("DELETE FROM chat_sessions WHERE id=?1 OR id IN (SELECT id FROM codex_sessions WHERE thread_id=?1)", [&id]);
             let _ = c.execute("DELETE FROM assistant_sessions WHERE id=?1", [&id]);
             if let Some(file) = &fork_file {
                 let _ = std::fs::remove_file(file);
@@ -205,7 +278,7 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
         }
         if let Some(message) = message_id.as_deref() {
             // Bookkeeping only: a failure here must not break the fork the user just performed.
-            if let Err(e) = record_fork_branch(&server, c, &path, &source, &id, message, is_edit) {
+            if let Err(e) = record_fork_branch(&server, c, &path, &source, codex_fork.as_ref().map(|(thread, _)| thread.as_str()), &id, message, is_edit) {
                 eprintln!("[chat] recordBranch failed: {e}");
             }
         }
@@ -270,5 +343,153 @@ mod tests {
         carry_binding(&c, "src", "fork").unwrap();
         let raw: String = c.query_row("SELECT binding FROM extension_sessions WHERE id='fork'", [], |r| r.get(0)).unwrap();
         assert_eq!(raw, "not json");
+    }
+
+    /// A stand-in for `codex app-server`: logs every frame it is sent and answers the three calls a fork makes.
+    #[cfg(unix)]
+    fn fake_codex(dir: &std::path::Path, turns: usize, refuse_fork: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("rpc.jsonl");
+        let script = dir.join("fake-codex.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open({log:?}, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    elif method == "thread/fork":
+        if {refuse}:
+            print(json.dumps({{"id": mid, "error": {{"message": "thread is not rolled out yet"}}}}), flush=True)
+        else:
+            print(json.dumps({{"id": mid, "result": {{"thread": {{"id": "thr-copy", "turns": [{{}}] * {turns}}}}}}}), flush=True)
+    elif method == "thread/rollback":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+"#,
+                log = log.to_str().unwrap(),
+                turns = turns,
+                refuse = if refuse_fork { "True" } else { "False" },
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        (script, log)
+    }
+
+    #[cfg(unix)]
+    fn frames(log: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(log).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_codex_fork_copies_the_thread_then_rolls_back_the_turns_after_the_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // five turns in the copy, the anchor is in the second: three are dropped, from the copy and not from the source
+        let (cli, log) = fake_codex(dir.path(), 5, false);
+        let id = codex_fork_thread(cli.as_os_str(), &cwd, "thr-source", 2).await.unwrap();
+        assert_eq!(id, "thr-copy");
+        let calls: Vec<Value> = frames(&log).into_iter().filter(|f| f["method"].as_str().is_some_and(|m| m.starts_with("thread/"))).collect();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!((calls[0]["method"].as_str(), calls[0]["params"]["threadId"].as_str()), (Some("thread/fork"), Some("thr-source")));
+        assert_eq!((calls[1]["method"].as_str(), calls[1]["params"]["threadId"].as_str(), calls[1]["params"]["numTurns"].as_u64()), (Some("thread/rollback"), Some("thr-copy"), Some(3)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_codex_fork_at_the_last_turn_rolls_nothing_back_and_a_refusal_comes_back_as_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (cli, log) = fake_codex(dir.path(), 2, false);
+        assert_eq!(codex_fork_thread(cli.as_os_str(), &cwd, "thr-source", 2).await.unwrap(), "thr-copy");
+        assert!(frames(&log).iter().all(|f| f["method"] != "thread/rollback"));
+        let refused = tempfile::tempdir().unwrap();
+        let (cli, log) = fake_codex(refused.path(), 2, true);
+        let err = codex_fork_thread(cli.as_os_str(), &cwd, "thr-source", 1).await.unwrap_err();
+        assert_eq!(err, "thread is not rolled out yet");
+        assert!(frames(&log).iter().all(|f| f["method"] != "thread/rollback"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forking_a_codex_chat_at_a_message_makes_its_thread_a_chat_and_records_the_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("ppm-home");
+        let proj = tmp.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let server = crate::test_server(&home);
+        let thread = "11111111-1111-4111-8111-111111111111";
+        {
+            let c = crate::storage::open(&home).unwrap();
+            c.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy().as_ref()]).unwrap();
+            c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('ppm-src','demo','Codex chat','2026-12-03')", []).unwrap();
+            c.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('ppm-src',?1)", [thread]).unwrap();
+        }
+        let sessions = home.join("codex-accounts/acct1/sessions/2026");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let event = |kind: &str, extra: Value| {
+            let mut payload = json!({ "type": kind });
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"type": "event_msg", "payload": payload}).to_string()
+        };
+        let rollout = [
+            json!({"type": "session_meta", "payload": {"id": thread, "cwd": proj.to_string_lossy()}}).to_string(),
+            event("task_started", json!({"turn_id": "t1"})),
+            event("user_message", json!({"message": "first question"})),
+            event("agent_message", json!({"message": "first answer"})),
+            event("task_complete", json!({})),
+            event("task_started", json!({"turn_id": "t2"})),
+            event("user_message", json!({"message": "second question"})),
+            event("agent_message", json!({"message": "second answer"})),
+            event("task_complete", json!({})),
+        ];
+        std::fs::write(sessions.join(format!("rollout-2026-{thread}.jsonl")), rollout.join("\n") + "\n").unwrap();
+        let messages = crate::chat::rollout::read(&server, &proj.to_string_lossy(), thread).unwrap();
+        assert_eq!(messages.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "assistant", "user", "assistant"]);
+        let anchor = messages[1]["id"].as_str().unwrap().to_owned();
+
+        let (cli, log) = fake_codex(tmp.path(), 2, false);
+        let call = |source: &str, message: &str| {
+            fork_with_cli(server.clone(), "demo".into(), source.into(), Some("providerId=codex&mode=edit".into()), Bytes::from(json!({"messageId": message}).to_string()), cli.as_os_str())
+        };
+
+        // an anchor that is not in the transcript is a 400 and Codex is never asked
+        let missing = call("ppm-src", "rollout-99").await.unwrap_err();
+        assert_eq!((missing.0, missing.1.as_str()), (StatusCode::BAD_REQUEST, "Cannot fork at message: fork anchor message not found in transcript"));
+        assert!(frames(&log).is_empty());
+
+        // an edit at the first answer keeps one turn of two: the copy is rolled back by one
+        let (status, body) = call("ppm-src", &anchor).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        let data = &body.0["data"];
+        assert_eq!((data["id"].as_str(), data["providerId"].as_str(), data["forkedFrom"].as_str()), (Some("thr-copy"), Some("codex"), Some("ppm-src")));
+        let calls: Vec<Value> = frames(&log).into_iter().filter(|f| f["method"].as_str().is_some_and(|m| m.starts_with("thread/"))).collect();
+        assert_eq!((calls[0]["method"].as_str(), calls[0]["params"]["threadId"].as_str()), (Some("thread/fork"), Some(thread)));
+        assert_eq!((calls[1]["method"].as_str(), calls[1]["params"]["numTurns"].as_u64()), (Some("thread/rollback"), Some(1)));
+
+        let c = crate::storage::open(&home).unwrap();
+        // the copy's thread is a chat of the project, found by the id the list and history go by
+        let row: (String, Option<String>) = c
+            .query_row("SELECT s.project, c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE c.thread_id='thr-copy'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(row, ("demo".into(), Some("thr-copy".into())));
+        // the edit is in the tree under the source's thread, at the second user message
+        let branch = crate::chat::branches::branch_row(&c, "thr-copy").unwrap().unwrap();
+        assert_eq!((branch.parent.as_str(), branch.fork_ordinal, branch.kind.as_deref(), branch.root_id.as_deref()), (thread, Some(2), Some("edit"), Some(thread)));
+        let map = crate::chat::branches::resolve_version_map(&c, thread).unwrap();
+        assert_eq!(map, json!({"2": {"ids": [thread, "thr-copy"], "currentIndex": 0}}));
     }
 }
