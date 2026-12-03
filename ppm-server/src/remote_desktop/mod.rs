@@ -7,6 +7,16 @@ pub(crate) mod host;
 pub(crate) mod quality;
 pub(crate) mod relay;
 pub(crate) mod session;
+#[cfg(any(windows, test))]
+pub(crate) mod win32_capture;
+#[cfg(any(windows, test))]
+pub(crate) mod win32_input;
+#[cfg(any(windows, test))]
+pub(crate) mod win32_integrity;
+#[cfg(any(windows, test))]
+pub(crate) mod win32_session;
+#[cfg(any(windows, test))]
+pub(crate) mod win32_session_row;
 
 use crate::{api, bootstrap::choices, Server};
 use axum::{
