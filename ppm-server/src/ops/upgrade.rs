@@ -382,19 +382,48 @@ fn payload_walk_name(is_windows: bool) -> &'static str {
     }
 }
 
-/// Best-effort removal of stale `*.old` artifacts a prior Windows upgrade left beside the binary.
-/// Runs at startup; locked or missing files never block boot. No-op off Windows.
+/// Best-effort recovery and removal of `*.old` artifacts a prior Windows upgrade left beside the
+/// binary. Runs at startup; locked or missing files never block boot. No-op off Windows.
+///
+/// If a prior upgrade died mid-swap after renaming `web/` or `ppm-walk.exe` to `*.old` (before
+/// moving the staged replacement into place), the missing live path is restored from its `*.old`
+/// backup before removing leftover backups or pruning stale stage directories.
 pub(crate) fn cleanup_stale_binary_upgrade_artifacts(exec_path: &Path, is_windows: bool) {
     if !is_windows {
         return;
     }
+    let recover_or_remove = |live: &Path, backup: &Path| -> bool {
+        if fs::symlink_metadata(backup).is_err() {
+            return true;
+        }
+        match fs::symlink_metadata(live) {
+            Ok(_) => {
+                remove_path_any(backup);
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::rename(backup, live).is_ok(),
+            Err(_) => false,
+        }
+    };
+
     let old_exec = PathBuf::from(format!("{}{OLD_SUFFIX}", exec_path.display()));
-    remove_path_any(&old_exec);
+    let mut recovered_all = recover_or_remove(exec_path, &old_exec);
     if let Some(bin_dir) = exec_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        remove_path_any(&bin_dir.join(format!("ppm.exe{OLD_SUFFIX}")));
-        remove_path_any(&bin_dir.join(format!("ppm-walk.exe{OLD_SUFFIX}")));
-        remove_path_any(&bin_dir.join(format!("web{OLD_SUFFIX}")));
-        cleanup_stale_stage_dirs(bin_dir, None);
+        recovered_all &= recover_or_remove(
+            &bin_dir.join("ppm.exe"),
+            &bin_dir.join(format!("ppm.exe{OLD_SUFFIX}")),
+        );
+        recovered_all &= recover_or_remove(
+            &bin_dir.join("ppm-walk.exe"),
+            &bin_dir.join(format!("ppm-walk.exe{OLD_SUFFIX}")),
+        );
+        recovered_all &= recover_or_remove(
+            &bin_dir.join("web"),
+            &bin_dir.join(format!("web{OLD_SUFFIX}")),
+        );
+        if recovered_all {
+            cleanup_stale_stage_dirs(bin_dir, None);
+        }
     }
 }
 
@@ -1538,6 +1567,114 @@ mod tests {
         assert_eq!(fs::read(&live_bin).unwrap(), b"new-win-bin");
         assert_eq!(fs::read(&live_walk).unwrap(), b"new-win-walk");
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"<html>new-win-web</html>");
+    }
+
+    #[test]
+    fn windows_startup_recovers_missing_web_and_helper_after_interrupted_swap() {
+        // 1. Simulated hard process death (panic unwind skips swap's in-process rollback) right
+        //    after `web -> web.old` and before `staged_web -> web`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let live_bin = dir.path().join("ppm.exe");
+            let live_walk = dir.path().join("ppm-walk.exe");
+            let live_web = dir.path().join("web");
+            let old_web = dir.path().join("web.old");
+
+            fs::write(&live_bin, b"orig-win-bin").unwrap();
+            fs::write(&live_walk, b"orig-win-walk").unwrap();
+            fs::create_dir_all(&live_web).unwrap();
+            fs::write(live_web.join("index.html"), b"<html>orig-win-web</html>").unwrap();
+
+            let payload = dir.path().join("payload-win");
+            fs::create_dir_all(payload.join("web")).unwrap();
+            fs::write(payload.join("ppm.exe"), b"new-win-bin").unwrap();
+            fs::write(payload.join("ppm-walk.exe"), b"new-win-walk").unwrap();
+            fs::write(payload.join("web/index.html"), b"<html>new-win-web</html>").unwrap();
+
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = swap_binary_and_web_for(&payload, &live_bin, &live_web, true, |step| {
+                    if step == "web" {
+                        panic!("simulated process death after web -> web.old");
+                    }
+                    Ok(())
+                });
+            }));
+            assert!(crashed.is_err());
+            assert!(!live_web.exists(), "live web/ must be absent right after mid-web death");
+            assert_eq!(
+                fs::read(old_web.join("index.html")).unwrap(),
+                b"<html>orig-win-web</html>"
+            );
+
+            // Model hard TerminateProcess leaving the staging dir behind too.
+            let stale_stage = dir.path().join(".ppm-upgrade-stage-deadbeef");
+            fs::create_dir_all(stale_stage.join("web")).unwrap();
+            fs::write(stale_stage.join("web/index.html"), b"<html>staged</html>").unwrap();
+
+            // Restarting the untouched previous `ppm.exe` recovers `web/` from `web.old` before pruning stage dirs.
+            cleanup_stale_binary_upgrade_artifacts(&live_bin, true);
+            assert_eq!(
+                fs::read(live_web.join("index.html")).unwrap(),
+                b"<html>orig-win-web</html>"
+            );
+            assert!(!old_web.exists());
+            assert!(!stale_stage.exists());
+            assert_eq!(fs::read(&live_bin).unwrap(), b"orig-win-bin");
+            assert_eq!(fs::read(&live_walk).unwrap(), b"orig-win-walk");
+        }
+
+        // 2. Simulated hard process death right after `ppm-walk.exe -> ppm-walk.exe.old` and
+        //    before `staged_walk -> ppm-walk.exe` (live web/ already holds new web, helper absent).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let live_bin = dir.path().join("ppm.exe");
+            let live_walk = dir.path().join("ppm-walk.exe");
+            let live_web = dir.path().join("web");
+            let old_walk = dir.path().join("ppm-walk.exe.old");
+            let old_web = dir.path().join("web.old");
+
+            fs::write(&live_bin, b"orig-win-bin").unwrap();
+            fs::write(&live_walk, b"orig-win-walk").unwrap();
+            fs::create_dir_all(&live_web).unwrap();
+            fs::write(live_web.join("index.html"), b"<html>orig-win-web</html>").unwrap();
+
+            let payload = dir.path().join("payload-win");
+            fs::create_dir_all(payload.join("web")).unwrap();
+            fs::write(payload.join("ppm.exe"), b"new-win-bin").unwrap();
+            fs::write(payload.join("ppm-walk.exe"), b"new-win-walk").unwrap();
+            fs::write(payload.join("web/index.html"), b"<html>new-win-web</html>").unwrap();
+
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = swap_binary_and_web_for(&payload, &live_bin, &live_web, true, |step| {
+                    if step == "walk" {
+                        panic!("simulated process death after ppm-walk.exe -> ppm-walk.exe.old");
+                    }
+                    Ok(())
+                });
+            }));
+            assert!(crashed.is_err());
+            assert!(!live_walk.exists(), "live ppm-walk.exe must be absent right after mid-walk death");
+            assert_eq!(fs::read(&old_walk).unwrap(), b"orig-win-walk");
+            assert!(live_web.exists());
+            assert!(old_web.exists());
+
+            let stale_stage = dir.path().join(".ppm-upgrade-stage-cafebabe");
+            fs::create_dir_all(&stale_stage).unwrap();
+            fs::write(stale_stage.join("ppm-walk.exe"), b"new-win-walk").unwrap();
+
+            // Restart recovers `ppm-walk.exe` from `.old`, cleans now-redundant `web.old` (since
+            // live `web/` is present), and prunes the stale stage dir.
+            cleanup_stale_binary_upgrade_artifacts(&live_bin, true);
+            assert_eq!(fs::read(&live_walk).unwrap(), b"orig-win-walk");
+            assert!(!old_walk.exists());
+            assert_eq!(
+                fs::read(live_web.join("index.html")).unwrap(),
+                b"<html>new-win-web</html>"
+            );
+            assert!(!old_web.exists());
+            assert!(!stale_stage.exists());
+            assert_eq!(fs::read(&live_bin).unwrap(), b"orig-win-bin");
+        }
     }
 
     #[test]
