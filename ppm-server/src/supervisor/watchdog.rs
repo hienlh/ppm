@@ -1,0 +1,1018 @@
+//! Supervisor watchdog (`__ensure_supervisor__`), pure decision table, leftover recovery,
+//! recorded-PID reuse guard, and system commit exhaustion checks
+//! (`b22b8718:src/services/supervisor-watchdog/*` and `src/services/system-commit.ts`).
+//!
+//! Designed to run at logon and every 2 minutes from Windows Task Scheduler (`run-ppm.vbs`):
+//! when PPM is already running, it reads `status.json` and the process entry and exits at once
+//! without opening SQLite or starting a Tokio runtime.
+use crate::{
+    assistant::restart_news::StartReason,
+    storage,
+    supervisor::{
+        autostart,
+        start_reason::{now_ms, write_restart_request},
+        state::{log_file, read_status, status_written_at},
+        is_pid_running, kill_process_tree_protecting, machine_uptime_s,
+    },
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+pub const MAX_STARTS: usize = 5;
+pub const START_WINDOW_MS: i64 = 30 * 60_000;
+pub const MAX_MEMORY_WAIT_MS: i64 = 10 * 60_000;
+/// An upgrade swaps supervisors: a status this fresh saying "upgrading" is a swap in progress.
+pub const UPGRADE_GRACE_MS: i64 = 3 * 60_000;
+/// Grace for clock and file-time granularity when comparing process start vs status write time.
+pub const START_GRACE_MS: i64 = 2_000;
+/// Free commit at or under this share of the limit counts as exhausted.
+pub const EXHAUSTED_SHARE: f64 = 0.05;
+/// Free commit at or under this many MB counts as exhausted.
+pub const EXHAUSTED_MB: i64 = 2048;
+
+const STATE_FILE: &str = "watchdog-state.json";
+const SUPERVISOR_IMAGES: &[&str] = &["bun", "ppm", "ppm-server"];
+
+// ─── Ensure-supervisor decision (pure) ───────────────────────────────────────
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogState {
+    #[serde(default)]
+    pub starts: Vec<i64>,
+    #[serde(rename = "bootHandledAt", skip_serializing_if = "Option::is_none")]
+    pub boot_handled_at: Option<i64>,
+    #[serde(rename = "waitingSince", skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<i64>,
+    #[serde(rename = "gaveUpAt", skip_serializing_if = "Option::is_none")]
+    pub gave_up_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnsureFacts {
+    pub now: i64,
+    #[serde(rename = "bootAt")]
+    pub boot_at: Option<i64>,
+    #[serde(rename = "statusState")]
+    pub status_state: Option<String>,
+    #[serde(rename = "statusAgeMs", default)]
+    pub status_age_ms: Option<i64>,
+    #[serde(rename = "supervisorAlive")]
+    pub supervisor_alive: bool,
+    pub state: WatchdogState,
+    #[serde(rename = "memoryExhausted")]
+    pub memory_exhausted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action")]
+pub enum EnsureAction {
+    #[serde(rename = "none")]
+    None { reason: String },
+    #[serde(rename = "wait")]
+    Wait {
+        reason: String,
+        #[serde(rename = "waitedMs")]
+        waited_ms: i64,
+    },
+    #[serde(rename = "give-up")]
+    GiveUp { starts: usize },
+    #[serde(rename = "start")]
+    Start {
+        why: String,
+        #[serde(rename = "afterWaitMs", skip_serializing_if = "Option::is_none")]
+        after_wait_ms: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnsureOutcome {
+    pub decision: EnsureAction,
+    pub state: WatchdogState,
+}
+
+fn is_live_state(state: Option<&str>) -> bool {
+    matches!(state, Some("running" | "paused" | "upgrading"))
+}
+
+pub fn decide_ensure(f: &EnsureFacts) -> EnsureOutcome {
+    let mut state = f.state.clone();
+    state.starts.retain(|&t| f.now - t < START_WINDOW_MS);
+
+    if f.supervisor_alive {
+        state.boot_handled_at = Some(f.now);
+        state.waiting_since = None;
+        return EnsureOutcome {
+            decision: EnsureAction::None {
+                reason: "running".into(),
+            },
+            state,
+        };
+    }
+
+    if f.status_state.as_deref() == Some("upgrading") {
+        if let Some(age) = f.status_age_ms {
+            if age < UPGRADE_GRACE_MS {
+                return EnsureOutcome {
+                    decision: EnsureAction::None {
+                        reason: "upgrading".into(),
+                    },
+                    state,
+                };
+            }
+        }
+    }
+
+    let boot_pending = f
+        .boot_at
+        .is_some_and(|boot| state.boot_handled_at.unwrap_or(0) < boot);
+    let died = is_live_state(f.status_state.as_deref());
+    if !boot_pending && !died {
+        state.waiting_since = None;
+        return EnsureOutcome {
+            decision: EnsureAction::None {
+                reason: "not-wanted".into(),
+            },
+            state,
+        };
+    }
+
+    if state.starts.len() >= MAX_STARTS {
+        let oldest = state.starts[0];
+        if state.gave_up_at.is_some_and(|g| g >= oldest) {
+            return EnsureOutcome {
+                decision: EnsureAction::None {
+                    reason: "gave-up".into(),
+                },
+                state,
+            };
+        }
+        let count = state.starts.len();
+        state.gave_up_at = Some(f.now);
+        return EnsureOutcome {
+            decision: EnsureAction::GiveUp { starts: count },
+            state,
+        };
+    }
+
+    let mut after_wait_ms = None;
+    if died && !boot_pending && f.memory_exhausted {
+        let since = state.waiting_since.unwrap_or(f.now);
+        let waited_ms = f.now - since;
+        if waited_ms < MAX_MEMORY_WAIT_MS {
+            state.waiting_since = Some(since);
+            return EnsureOutcome {
+                decision: EnsureAction::Wait {
+                    reason: "low-memory".into(),
+                    waited_ms,
+                },
+                state,
+            };
+        }
+        after_wait_ms = Some(waited_ms);
+    } else if let (Some(since), true) = (state.waiting_since, died) {
+        after_wait_ms = Some(f.now - since);
+    }
+
+    state.starts.push(f.now);
+    if state.starts.len() > MAX_STARTS {
+        let drop_n = state.starts.len() - MAX_STARTS;
+        state.starts.drain(0..drop_n);
+    }
+    state.boot_handled_at = Some(f.now);
+    state.waiting_since = None;
+
+    EnsureOutcome {
+        decision: EnsureAction::Start {
+            why: if boot_pending { "boot" } else { "died" }.into(),
+            after_wait_ms,
+        },
+        state,
+    }
+}
+
+// ─── Leftover recovery (pure) ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftoverResult {
+    pub pids: Vec<u32>,
+    pub tunnel: Option<u32>,
+}
+
+fn json_positive_pid(val: Option<&Value>) -> Option<u32> {
+    val.and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 0)
+}
+
+/// Processes from a previous run to kill before starting a new supervisor.
+/// Returns empty when `status.json` predates this boot (`status_written_at < boot_at`).
+/// Leaves a live run's tunnel untouched so the new supervisor adopts it.
+pub fn leftover_pids_to_kill(
+    prev: &Value,
+    alive: impl Fn(u32) -> bool,
+    boot_at: Option<i64>,
+    status_written_at: Option<i64>,
+) -> LeftoverResult {
+    if let (Some(boot), Some(written)) = (boot_at, status_written_at) {
+        if written < boot {
+            return LeftoverResult {
+                pids: Vec::new(),
+                tunnel: None,
+            };
+        }
+    }
+    let mut pids = Vec::new();
+    for key in ["supervisorPid", "pid"] {
+        if let Some(p) = json_positive_pid(prev.get(key)) {
+            if !pids.contains(&p) && alive(p) {
+                pids.push(p);
+            }
+        }
+    }
+    let adoptable = is_live_state(prev.get("state").and_then(Value::as_str));
+    let tunnel = if !adoptable {
+        json_positive_pid(prev.get("tunnelPid")).filter(|t| !pids.contains(t) && alive(*t))
+    } else {
+        None
+    };
+    LeftoverResult { pids, tunnel }
+}
+
+/// True when `listener` is the previous run's live edge forwarder (so the new supervisor will adopt it).
+pub fn edge_holds_port(prev: &Value, alive: impl Fn(u32) -> bool, listener: u32) -> bool {
+    json_positive_pid(prev.get("edgePid"))
+        .is_some_and(|edge| listener == edge && alive(edge))
+}
+
+// ─── Recorded PID check (pure) ───────────────────────────────────────────────
+
+/// Pure: alive, and (when both timestamps are known) started no later than `recorded_at + START_GRACE_MS`.
+pub fn is_recorded_process(
+    alive: bool,
+    started_at: Option<i64>,
+    recorded_at: Option<i64>,
+) -> bool {
+    if !alive {
+        return false;
+    }
+    match (started_at, recorded_at) {
+        (Some(start), Some(rec)) => start <= rec + START_GRACE_MS,
+        _ => true,
+    }
+}
+
+// ─── System commit (Linux /proc/meminfo & Windows K32GetPerformanceInfo) ─────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemCommit {
+    #[serde(rename = "freeMB")]
+    pub free_mb: i64,
+    #[serde(rename = "limitMB")]
+    pub limit_mb: i64,
+}
+
+pub fn parse_linux_meminfo(text: &str) -> Option<SystemCommit> {
+    let kb = |key: &str| -> Option<f64> {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix(key) {
+                if let Some(rest) = rest.strip_prefix(':') {
+                    let num = rest.split_whitespace().next()?;
+                    return num.parse::<f64>().ok();
+                }
+            }
+        }
+        None
+    };
+    let total = kb("MemTotal")?;
+    let available = kb("MemAvailable")?;
+    let swap_total = kb("SwapTotal").unwrap_or(0.0);
+    let swap_free = kb("SwapFree").unwrap_or(0.0);
+    Some(SystemCommit {
+        free_mb: ((available + swap_free) / 1024.0).round() as i64,
+        limit_mb: ((total + swap_total) / 1024.0).round() as i64,
+    })
+}
+
+pub fn commit_exhausted(c: Option<&SystemCommit>) -> bool {
+    c.is_some_and(|c| {
+        c.free_mb <= EXHAUSTED_MB || (c.free_mb as f64) <= (c.limit_mb as f64) * EXHAUSTED_SHARE
+    })
+}
+
+fn format_gb_1dp(mb: i64) -> String {
+    // Match JS `Number.prototype.toFixed(1)` (round half away from zero, not Rust's
+    // round-half-to-even `{:.1}` which prints 31.25 as "31.2" instead of "31.3").
+    let tenths = ((mb as f64 / 1024.0) * 10.0).round() as i64;
+    if tenths < 0 {
+        let abs = tenths.unsigned_abs();
+        format!("-{}.{}", abs / 10, abs % 10)
+    } else {
+        format!("{}.{}", tenths / 10, tenths % 10)
+    }
+}
+
+pub fn describe_commit(c: &SystemCommit) -> String {
+    format!(
+        "{} of {} GB free",
+        format_gb_1dp(c.free_mb),
+        format_gb_1dp(c.limit_mb)
+    )
+}
+
+pub fn read_system_commit() -> Option<SystemCommit> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/meminfo").ok()?;
+        parse_linux_meminfo(&text)
+    }
+    #[cfg(windows)]
+    {
+        read_windows_system_commit()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_system_commit() -> Option<SystemCommit> {
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct PerformanceInformation {
+        cb: u32,
+        commit_total: usize,
+        commit_limit: usize,
+        commit_peak: usize,
+        physical_total: usize,
+        physical_available: usize,
+        system_cache: usize,
+        kernel_total: usize,
+        kernel_paged: usize,
+        kernel_nonpaged: usize,
+        page_size: usize,
+        handle_count: u32,
+        process_count: u32,
+        thread_count: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32GetPerformanceInfo(info: *mut u8, cb: u32) -> i32;
+    }
+    let mut info = PerformanceInformation {
+        cb: std::mem::size_of::<PerformanceInformation>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        K32GetPerformanceInfo(
+            (&mut info as *mut PerformanceInformation).cast::<u8>(),
+            info.cb,
+        )
+    };
+    if ok == 0 || info.commit_limit == 0 || info.page_size == 0 {
+        return None;
+    }
+    let page = info.page_size as u128;
+    let limit_mb = ((info.commit_limit as u128 * page) / (1024 * 1024)) as i64;
+    let used_mb = ((info.commit_total as u128 * page) / (1024 * 1024)) as i64;
+    if limit_mb <= 0 {
+        return None;
+    }
+    Some(SystemCommit {
+        free_mb: (limit_mb - used_mb).max(0),
+        limit_mb,
+    })
+}
+
+// ─── Process identity check for `supervisorRuns` ─────────────────────────────
+
+#[cfg(unix)]
+fn normalize_image_name(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    let stripped = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".com"))
+        .unwrap_or(&base);
+    stripped.chars().take(40).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcessLookup {
+    Found { image: String, started_at: Option<i64> },
+    NotFound,
+    Unavailable,
+}
+
+/// Read `(normalized_image_name, started_at_unix_ms)` for a live PID.
+/// Distinguishes `NotFound` (process exited) from `Unavailable` (process table unreadable,
+/// where `supervisor_runs` trusts liveness rather than spawning a duplicate).
+fn inspect_process_image_and_start(pid: u32) -> ProcessLookup {
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/comm")) {
+            Ok(comm) => {
+                let trimmed = comm.trim();
+                if !trimmed.is_empty() {
+                    return ProcessLookup::Found {
+                        image: normalize_image_name(trimmed),
+                        started_at: None,
+                    };
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProcessLookup::NotFound,
+            Err(_) => {}
+        }
+        match fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(cmdline) => {
+                if let Some(first) = cmdline.split(|&b| b == 0).next() {
+                    let s = String::from_utf8_lossy(first);
+                    if !s.is_empty() {
+                        return ProcessLookup::Found {
+                            image: normalize_image_name(&s),
+                            started_at: None,
+                        };
+                    }
+                }
+                ProcessLookup::Unavailable
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProcessLookup::NotFound,
+            Err(_) => ProcessLookup::Unavailable,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return ProcessLookup::Unavailable;
+        };
+        if !out.status.success() {
+            return ProcessLookup::NotFound;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            ProcessLookup::NotFound
+        } else {
+            ProcessLookup::Found {
+                image: normalize_image_name(&s),
+                started_at: None,
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let Some(list) = crate::win_proc_tree::reaper::read_windows_process_list() else {
+            return ProcessLookup::Unavailable;
+        };
+        let Some(p) = list.into_iter().find(|e| e.pid == pid) else {
+            return ProcessLookup::NotFound;
+        };
+        let started_at = (p.started_at > 0).then_some(p.started_at as i64);
+        ProcessLookup::Found {
+            image: p.name,
+            started_at,
+        }
+    }
+}
+
+fn supervisor_runs(pid_val: Option<&Value>, status_written: Option<i64>) -> bool {
+    let Some(pid) = json_positive_pid(pid_val) else {
+        return false;
+    };
+    if !is_pid_running(pid) {
+        return false;
+    }
+    match inspect_process_image_and_start(pid) {
+        ProcessLookup::Found { image, started_at } => {
+            if !SUPERVISOR_IMAGES.contains(&image.as_str()) {
+                return false;
+            }
+            is_recorded_process(true, started_at, status_written)
+        }
+        ProcessLookup::NotFound => false,
+        // Unreadable process info: trust liveness rather than spawning a duplicate supervisor.
+        ProcessLookup::Unavailable => true,
+    }
+}
+
+// ─── State & log helpers ─────────────────────────────────────────────────────
+
+fn read_watchdog_state(home: &Path) -> WatchdogState {
+    let path = home.join(STATE_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+fn write_watchdog_state(home: &Path, state: &WatchdogState) {
+    let _ = fs::create_dir_all(home);
+    let path = home.join(STATE_FILE);
+    let tmp = home.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
+    if let Ok(body) = serde_json::to_string(state) {
+        if fs::write(&tmp, body).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn watchdog_log(home: &Path, level: &str, msg: &str) {
+    let _ = fs::create_dir_all(home);
+    let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let line = format!("[{ts}] [{level}] [watchdog] {msg}\n");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file(home)) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn spawn_detached_supervisor(
+    home: &Path,
+    status: &Value,
+    why: &str,
+    boot_at: Option<i64>,
+    status_written: Option<i64>,
+) -> storage::Result<()> {
+    let reason = if why == "boot" {
+        StartReason {
+            kind: "boot".into(),
+            detail: None,
+            requested_by: Some("PPM's watchdog task (Task Scheduler), at logon".into()),
+        }
+    } else {
+        StartReason {
+            kind: "manual".into(),
+            detail: Some("PPM's watchdog task found PPM not running".into()),
+            requested_by: Some("PPM's watchdog task (Task Scheduler)".into()),
+        }
+    };
+    let _ = write_restart_request(home, &reason, now_ms());
+
+    // Reap any leftover server/supervisor PIDs from a dead previous run (sparing unrelated PIDs
+    // via image + `is_recorded_process` + earlier-boot guard, and sparing adoptable edge/tunnel!).
+    let mut protected = vec![std::process::id()];
+    for key in ["edgePid", "tunnelPid", "shareHostPid", "shareHostTunnelPid"] {
+        if let Some(p) = json_positive_pid(status.get(key)) {
+            if !protected.contains(&p) {
+                protected.push(p);
+            }
+        }
+    }
+    let leftovers = leftover_pids_to_kill(
+        status,
+        |p| {
+            is_pid_running(p)
+                && matches!(
+                    inspect_process_image_and_start(p),
+                    ProcessLookup::Found { image, started_at }
+                        if (SUPERVISOR_IMAGES.contains(&image.as_str()) || image == "cloudflared")
+                            && is_recorded_process(true, started_at, status_written)
+                )
+        },
+        boot_at,
+        status_written,
+    );
+    for pid in leftovers.pids {
+        if matches!(
+            inspect_process_image_and_start(pid),
+            ProcessLookup::Found { image, .. } if SUPERVISOR_IMAGES.contains(&image.as_str())
+        ) {
+            kill_process_tree_protecting(pid, &protected);
+        }
+    }
+    if let Some(tpid) = leftovers.tunnel {
+        if matches!(
+            inspect_process_image_and_start(tpid),
+            ProcessLookup::Found { image, .. } if image == "cloudflared"
+        ) {
+            let t_protected: Vec<u32> = protected.iter().copied().filter(|&p| p != tpid).collect();
+            kill_process_tree_protecting(tpid, &t_protected);
+        }
+    }
+
+    let auto_cfg = fs::read_to_string(home.join("autostart.json"))
+        .ok()
+        .and_then(|raw| {
+            serde_json::from_str::<autostart::AutoStartMetadata>(
+                raw.trim_start_matches('\u{feff}'),
+            )
+            .ok()
+        })
+        .or_else(|| {
+            autostart::user_home_dir()
+                .ok()
+                .and_then(|uh| autostart::load_metadata(&uh))
+        })
+        .map(|m| m.config);
+
+    let port = status
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&p| p > 0)
+        .or_else(|| auto_cfg.as_ref().map(|c| c.port))
+        .unwrap_or(8080);
+    let host = status
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| auto_cfg.as_ref().map(|c| c.host.clone()))
+        .unwrap_or_else(|| "0.0.0.0".into());
+    let profile = status
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| auto_cfg.as_ref().and_then(|c| c.profile.clone()));
+    let minimal = status.get("minimalMode").and_then(Value::as_bool) == Some(true)
+        || auto_cfg.as_ref().is_some_and(|c| c.minimal);
+
+    let exe = env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["__supervise__", &port.to_string(), &host]);
+    if let Some(ref p) = profile {
+        if !p.is_empty() {
+            cmd.arg(p);
+        }
+    }
+    if minimal {
+        cmd.arg("--minimal");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = rustix::process::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+
+    let _child = cmd.spawn()?;
+    Ok(())
+}
+
+/// Run one watchdog pass against `home` (`ppm __ensure_supervisor__`).
+pub fn run_ensure_supervisor(home: &Path) -> storage::Result<EnsureAction> {
+    let status = read_status(home);
+    let has_status = status.is_object() && !status.as_object().is_none_or(|m| m.is_empty());
+    let written = status_written_at(home);
+    let now = now_ms();
+    let status_age_ms = written.map(|w| now - w);
+    let state = read_watchdog_state(home);
+    let boot_at = machine_uptime_s().map(|up| now - (up * 1000.0) as i64);
+    let supervisor_alive = supervisor_runs(status.get("supervisorPid"), written);
+
+    // Fast path when PPM is up: no memory read, no config, no DB.
+    let commit = if !supervisor_alive && has_status {
+        read_system_commit()
+    } else {
+        None
+    };
+
+    let outcome = decide_ensure(&EnsureFacts {
+        now,
+        boot_at,
+        status_state: status
+            .get("state")
+            .and_then(Value::as_str)
+            .map(String::from),
+        status_age_ms,
+        supervisor_alive,
+        state,
+        memory_exhausted: commit_exhausted(commit.as_ref()),
+    });
+    write_watchdog_state(home, &outcome.state);
+
+    match &outcome.decision {
+        EnsureAction::None { .. } => {}
+        EnsureAction::Wait { waited_ms, .. } => {
+            let desc = commit
+                .as_ref()
+                .map(describe_commit)
+                .unwrap_or_else(|| "unreadable".into());
+            watchdog_log(
+                home,
+                "WARN",
+                &format!(
+                    "PPM is not running, but the machine is out of memory ({desc}): waiting {}s so far before starting it",
+                    (*waited_ms as f64 / 1000.0).round() as i64
+                ),
+            );
+        }
+        EnsureAction::GiveUp { starts } => {
+            watchdog_log(
+                home,
+                "ERROR",
+                &format!(
+                    "PPM was started {starts} times in 30 minutes and is down again: not starting it again for now"
+                ),
+            );
+        }
+        EnsureAction::Start { why, after_wait_ms } => {
+            let waited = after_wait_ms
+                .map(|ms| format!(" after waiting {}s for memory", (ms as f64 / 1000.0).round() as i64))
+                .unwrap_or_default();
+            let reason_text = if why == "boot" {
+                "first run since the machine started"
+            } else {
+                "its last run did not stop"
+            };
+            watchdog_log(
+                home,
+                "WARN",
+                &format!("PPM is not running ({reason_text}) — starting it{waited}"),
+            );
+            spawn_detached_supervisor(home, &status, why, boot_at, written)?;
+        }
+    }
+
+    Ok(outcome.decision)
+}
+
+// ─── CLI dispatch (`ppm-server __ensure_supervisor__ ...`) ───────────────────
+
+pub fn run_ensure_supervisor_cli(args: &[String]) -> storage::Result<()> {
+    match args.get(2).map(String::as_str) {
+        Some("--decide-json") => {
+            let raw = args.get(3).ok_or("--decide-json requires JSON argument")?;
+            let facts: EnsureFacts = serde_json::from_str(raw)?;
+            let out = decide_ensure(&facts);
+            println!("{}", serde_json::to_string(&out)?);
+            Ok(())
+        }
+        Some("--leftover-json") => {
+            let raw = args.get(3).ok_or("--leftover-json requires JSON argument")?;
+            let input: Value = serde_json::from_str(raw)?;
+            let mut leftover_out = serde_json::Map::new();
+            if let Some(arr) = input.get("leftoverCases").and_then(Value::as_array) {
+                for c in arr {
+                    let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                    let prev = c.get("prev").cloned().unwrap_or(Value::Null);
+                    let alive_set: HashSet<u32> = c
+                        .get("alivePids")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let boot = c.get("boot");
+                    let boot_at = boot.and_then(|b| b.get("bootAt")).and_then(Value::as_i64);
+                    let written = boot
+                        .and_then(|b| b.get("statusWrittenAt"))
+                        .and_then(Value::as_i64);
+                    let res =
+                        leftover_pids_to_kill(&prev, |p| alive_set.contains(&p), boot_at, written);
+                    leftover_out.insert(name.into(), serde_json::to_value(res)?);
+                }
+            }
+            let mut edge_out = serde_json::Map::new();
+            if let Some(arr) = input.get("edgeCases").and_then(Value::as_array) {
+                for c in arr {
+                    let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                    let prev = c.get("prev").cloned().unwrap_or(Value::Null);
+                    let alive_set: HashSet<u32> = c
+                        .get("alivePids")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let listener = c
+                        .get("listener")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0);
+                    edge_out.insert(
+                        name.into(),
+                        Value::Bool(edge_holds_port(&prev, |p| alive_set.contains(&p), listener)),
+                    );
+                }
+            }
+            let mut rec_out = serde_json::Map::new();
+            if let Some(arr) = input.get("recordedCases").and_then(Value::as_array) {
+                for c in arr {
+                    let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                    let alive = c.get("alive").and_then(Value::as_bool).unwrap_or(false);
+                    let started = c.get("startedAt").and_then(Value::as_i64);
+                    let recorded = c.get("recordedAt").and_then(Value::as_i64);
+                    rec_out.insert(
+                        name.into(),
+                        Value::Bool(is_recorded_process(alive, started, recorded)),
+                    );
+                }
+            }
+            println!(
+                "{}",
+                json!({
+                    "leftover": leftover_out,
+                    "edge": edge_out,
+                    "recorded": rec_out,
+                })
+            );
+            Ok(())
+        }
+        Some("--commit-json") => {
+            let raw = args.get(3).ok_or("--commit-json requires JSON argument")?;
+            let input: HashMap<String, String> = serde_json::from_str(raw)?;
+            let mut out = serde_json::Map::new();
+            for (k, text) in input {
+                let c = parse_linux_meminfo(&text);
+                let exhausted = commit_exhausted(c.as_ref());
+                let description = c.as_ref().map(describe_commit);
+                out.insert(
+                    k,
+                    json!({
+                        "commit": c,
+                        "exhausted": exhausted,
+                        "description": description,
+                    }),
+                );
+            }
+            println!("{}", Value::Object(out));
+            Ok(())
+        }
+        _ => {
+            let home = storage::data_home()?;
+            match run_ensure_supervisor(&home) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    watchdog_log(&home, "ERROR", &format!("watchdog run failed: {e}"));
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 10_000_000_000;
+    const BOOT: i64 = NOW - 5 * 60 * 60_000;
+
+    fn base_facts() -> EnsureFacts {
+        EnsureFacts {
+            now: NOW,
+            boot_at: Some(BOOT),
+            status_state: Some("running".into()),
+            status_age_ms: Some(5_000),
+            supervisor_alive: false,
+            state: WatchdogState {
+                starts: vec![],
+                boot_handled_at: Some(BOOT + 1_000),
+                waiting_since: None,
+                gave_up_at: None,
+            },
+            memory_exhausted: false,
+        }
+    }
+
+    #[test]
+    fn decide_ensure_covers_all_ts_rules() {
+        // 1. Live supervisor marks boot handled and does nothing
+        let mut f = base_facts();
+        f.supervisor_alive = true;
+        f.state = WatchdogState::default();
+        let r = decide_ensure(&f);
+        assert_eq!(r.decision, EnsureAction::None { reason: "running".into() });
+        assert_eq!(r.state.boot_handled_at, Some(NOW));
+
+        // 2. Dead supervisor starts with why=died
+        let r = decide_ensure(&base_facts());
+        assert_eq!(r.decision, EnsureAction::Start { why: "died".into(), after_wait_ms: None });
+        assert_eq!(r.state.starts, vec![NOW]);
+
+        // 3. Taken down stays down until next boot
+        for st in [None, Some("stopped"), Some("stopping")] {
+            let mut f = base_facts();
+            f.status_state = st.map(String::from);
+            assert_eq!(
+                decide_ensure(&f).decision,
+                EnsureAction::None { reason: "not-wanted".into() }
+            );
+        }
+
+        // 4. First run since boot starts even if memory exhausted
+        let mut f = base_facts();
+        f.status_state = None;
+        f.memory_exhausted = true;
+        f.state = WatchdogState::default();
+        assert_eq!(
+            decide_ensure(&f).decision,
+            EnsureAction::Start { why: "boot".into(), after_wait_ms: None }
+        );
+
+        // 5. Fresh upgrade stays quiet; expired upgrade starts
+        let mut f = base_facts();
+        f.status_state = Some("upgrading".into());
+        f.status_age_ms = Some(UPGRADE_GRACE_MS - 1);
+        assert_eq!(
+            decide_ensure(&f).decision,
+            EnsureAction::None { reason: "upgrading".into() }
+        );
+        f.status_age_ms = Some(UPGRADE_GRACE_MS);
+        assert_eq!(
+            decide_ensure(&f).decision,
+            EnsureAction::Start { why: "died".into(), after_wait_ms: None }
+        );
+
+        // 6. Low memory waits up to MAX_MEMORY_WAIT_MS then starts
+        let mut f = base_facts();
+        f.memory_exhausted = true;
+        let w1 = decide_ensure(&f);
+        assert_eq!(w1.decision, EnsureAction::Wait { reason: "low-memory".into(), waited_ms: 0 });
+        f.now = NOW + MAX_MEMORY_WAIT_MS;
+        f.state = w1.state;
+        assert_eq!(
+            decide_ensure(&f).decision,
+            EnsureAction::Start { why: "died".into(), after_wait_ms: Some(MAX_MEMORY_WAIT_MS) }
+        );
+
+        // 7. Rate limit gives up once, stays quiet, then retries after aging out
+        let mut f = base_facts();
+        f.state.starts = (0..MAX_STARTS)
+            .map(|i| NOW - 60_000 * (MAX_STARTS as i64 - i as i64))
+            .collect();
+        let g = decide_ensure(&f);
+        assert_eq!(g.decision, EnsureAction::GiveUp { starts: MAX_STARTS });
+        f.now = NOW + 120_000;
+        f.state = g.state.clone();
+        assert_eq!(decide_ensure(&f).decision, EnsureAction::None { reason: "gave-up".into() });
+        f.now = NOW + START_WINDOW_MS;
+        assert!(matches!(decide_ensure(&f).decision, EnsureAction::Start { .. }));
+    }
+
+    #[test]
+    fn leftover_edge_recorded_pid_and_commit_match_ts() {
+        let prev = json!({ "state": "running", "supervisorPid": 10, "pid": 20, "tunnelPid": 30, "edgePid": 40 });
+        assert_eq!(
+            leftover_pids_to_kill(&prev, |_| true, Some(100), Some(200)),
+            LeftoverResult { pids: vec![10, 20], tunnel: None }
+        );
+        assert_eq!(
+            leftover_pids_to_kill(&prev, |_| true, Some(300), Some(200)),
+            LeftoverResult { pids: vec![], tunnel: None }
+        );
+        let stopped = json!({ "state": "stopped", "supervisorPid": 10, "pid": 20, "tunnelPid": 30 });
+        assert_eq!(
+            leftover_pids_to_kill(&stopped, |p| p != 10, Some(100), Some(200)),
+            LeftoverResult { pids: vec![20], tunnel: Some(30) }
+        );
+
+        assert!(edge_holds_port(&prev, |p| p == 40, 40));
+        assert!(!edge_holds_port(&prev, |p| p == 40, 0));
+        assert!(!edge_holds_port(&prev, |p| p == 40, 99));
+
+        assert!(is_recorded_process(true, Some(10_000), Some(20_000)));
+        assert!(is_recorded_process(true, Some(21_999), Some(20_000)));
+        assert!(!is_recorded_process(true, Some(22_001), Some(20_000)));
+        assert!(!is_recorded_process(false, Some(10_000), Some(20_000)));
+        assert!(is_recorded_process(true, None, Some(20_000)));
+        assert!(is_recorded_process(true, Some(30_000), None));
+
+        let mem = "MemTotal: 32768000 kB\nMemAvailable: 1024000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n";
+        let c = parse_linux_meminfo(mem).unwrap();
+        assert_eq!(c, SystemCommit { free_mb: 1000, limit_mb: 32000 });
+        assert!(commit_exhausted(Some(&c)));
+        assert_eq!(describe_commit(&c), "1.0 of 31.3 GB free");
+    }
+}

@@ -176,6 +176,10 @@ fn main() -> storage::Result<()> {
         let args: Vec<String> = std::env::args().collect();
         return supervisor::autostart::run_autostart_cli(&args);
     }
+    if std::env::args().nth(1).as_deref() == Some("__ensure_supervisor__") {
+        let args: Vec<String> = std::env::args().collect();
+        return supervisor::watchdog::run_ensure_supervisor_cli(&args);
+    }
     run()
 }
 #[tokio::main]
