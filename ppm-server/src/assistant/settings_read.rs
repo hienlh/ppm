@@ -526,6 +526,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     }
 
     let restart_news = read_switch(raw, "restart_news", true, &mut errors);
+    let rule_changes_need_approval = read_switch(raw, "rule_changes_need_approval", true, &mut errors);
     let auto_readonly = read_switch(raw, "auto_readonly_commands", true, &mut errors);
     let act_on_own = read_switch(raw, "act_on_own", false, &mut errors);
 
@@ -556,7 +557,8 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let mut value = json!({
         "default_provider": default_provider, "providers": providers, "instructions": instructions, "persona": persona,
         "mcp_servers": servers, "manager_default_mode": manager_mode, "manager_template": manager_template,
-        "quiet_hours": quiet_hours, "digest": digest, "restart_news": restart_news, "auto_readonly_commands": auto_readonly,
+        "quiet_hours": quiet_hours, "digest": digest, "restart_news": restart_news,
+        "rule_changes_need_approval": rule_changes_need_approval, "auto_readonly_commands": auto_readonly,
         "act_on_own": act_on_own, "db_write_connections": db_write, "report_file_dirs": report_dirs,
     });
     if let Some(v) = raw.get("main_session") {

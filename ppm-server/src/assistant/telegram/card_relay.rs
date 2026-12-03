@@ -252,7 +252,7 @@ impl Relay {
         let has_files = card["payload"]["files"]
             .as_array()
             .is_some_and(|f| !f.is_empty());
-        if !has_files {
+        if !has_files && card["kind"] != "rules_change" {
             return None;
         }
         self.file_link_base

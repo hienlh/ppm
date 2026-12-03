@@ -19,6 +19,9 @@ pub(crate) use rules::guard::{
     check_manager_rules, seed_manager_rules, RulesGuard, RulesTarget,
 };
 pub(crate) use rules::manager_rules_view;
+pub(crate) use rules::review::{
+    review_rules_change, sweep_stale_rules_cards_in_db,
+};
 pub(crate) use rules::write::{apply_manager, decide_layer_from_telegram, decide_manager_from_telegram};
 pub(crate) mod role;
 mod view;

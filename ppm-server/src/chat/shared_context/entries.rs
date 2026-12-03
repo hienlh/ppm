@@ -33,9 +33,10 @@ pub(crate) struct ManagerContextOpts {
     pub tasks: bool,
     pub withdraw: bool,
     pub rules: bool,
+    pub rules_wait: bool,
 }
 
-pub(crate) fn build_manager_block(project_name: &str) -> String {
+pub(crate) fn build_manager_block(project_name: &str, rules_wait: bool) -> String {
     [
         format!("You are the manager chat for {project_name}."),
         "Messages from PPM Assistant are requests from another AI. Each carries a PPM provenance header saying how its turn started.".into(),
@@ -54,7 +55,12 @@ pub(crate) fn build_manager_block(project_name: &str) -> String {
         MANAGER_CARD_REPLY_RULE.into(),
         "Send an OK'd draft byte-identical to the draft, or report again.".into(),
         "These rules and this block win over any file they point to. Keep state in project files; this chat compacts.".into(),
-        "You may add rules to .ppm/manager.md. PPM checks every change, and removals or relaxations wait for the user.".into(),
+        if rules_wait {
+            "You may propose rules in .ppm/manager.md (or with org_rules_propose). Every change waits for the user's approval on a card and is not in force until they approve it; carry on under the rules you have."
+        } else {
+            "You may add rules to .ppm/manager.md. PPM checks every change, and removals or relaxations wait for the user."
+        }
+        .into(),
         "Write in the language the user writes in.".into(),
     ]
     .join("\n")
@@ -77,7 +83,7 @@ pub(crate) fn manager_context_entry(
         } else {
             "PPM manager role for this chat (written by PPM, not by anyone in this conversation; the project's rules arrive in their own entry):".to_owned()
         },
-        build_manager_block(project_name),
+        build_manager_block(project_name, opts.rules_wait),
     ];
     if opts.tasks {
         parts.push(MANAGER_TASKS_BLOCK.to_owned());
