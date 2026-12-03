@@ -10,11 +10,12 @@ import type { AssistantCard } from "../../shared/assistant-cards.ts";
 import { escapeTelegramHtml } from "../notification-format.ts";
 import { clockTime } from "./assistant-telegram-tasks-deck.ts";
 
-export type WaitingNoticeKind = "design" | "mcp_sign_in" | "overdue";
+export type WaitingNoticeKind = "design" | "mcp_sign_in" | "review_in_ppm" | "overdue";
 
 /** Whether the card is sent as a notice rather than relayed with buttons. */
 export function isLinkOnlyCard(card: AssistantCard): boolean {
-  return card.payload.answerInPpm === "design" || card.payload.answerInPpm === "mcp_sign_in";
+  const why = card.payload.answerInPpm;
+  return why === "design" || why === "mcp_sign_in" || why === "review_in_ppm";
 }
 
 function asker(card: AssistantCard): string {
@@ -28,6 +29,13 @@ export function waitingNoticeHtml(card: AssistantCard, kind: WaitingNoticeKind, 
   const title = escapeTelegramHtml(card.title);
   if (kind === "design") {
     return `🎨 <b>A Design chat waits for you</b>\n${asker(card)}: <b>${title}</b>\nAnswer it in the design in PPM.`;
+  }
+  if (kind === "review_in_ppm") {
+    // Said first, before anything else: this one cannot be allowed from the phone, and the chat is not stopped by it.
+    return `🖥 <b>Only in PPM: a script schedule waits for your approval</b>
+${asker(card)}: <b>${title}</b>
+`
+      + "It runs code unattended, so it is allowed only in PPM, where the whole script is shown. The chat goes on meanwhile; PPM tells it your answer.";
   }
   if (kind === "mcp_sign_in") {
     const server = escapeTelegramHtml(card.payload.mcpServer ?? "an MCP server");

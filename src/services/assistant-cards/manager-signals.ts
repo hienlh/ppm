@@ -73,9 +73,16 @@ export const EXPIRED_REASON = "expired";
 export const EXPIRED_NOTE = "Expired: nobody answered in time, so nothing was done";
 /** Why a card that takes a password typed into PPM is answered there and nowhere else. */
 export const PPM_ONLY_REASON = "Answer it in the chat in PPM: it needs a password typed there, which is never asked for anywhere else.";
-const PPM_ONLY_TITLES: Record<"db_execute" | "vault", string> = {
+/** Why a deferred card (a script schedule) is allowed only in PPM. */
+export const REVIEW_IN_PPM_REASON = "Allow it only in the chat in PPM, where the whole script is shown. The chat is not stopped: "
+  + "it goes on, and PPM tells it your answer.";
+const PPM_ONLY_TITLES: Record<ChatLifecycleEvents["ppm_only_card_shown"]["kind"], string> = {
   db_execute: "A database change waits for your approval",
   vault: "A vault item waits to be unlocked",
+  review_in_ppm: "A script schedule waits for your approval in PPM",
+};
+const PPM_ONLY_REASONS: Record<ChatLifecycleEvents["ppm_only_card_shown"]["kind"], string> = {
+  db_execute: PPM_ONLY_REASON, vault: PPM_ONLY_REASON, review_in_ppm: REVIEW_IN_PPM_REASON,
 };
 
 const TRANSIENT = /rate.?limit|overloaded|\b429\b|\b529\b|usage limit|too many requests/i;
@@ -122,7 +129,7 @@ export function createManagerSignals(deps: ManagerSignalsDeps) {
     if (deps.openRequestCard(p.requestId)) return;
     const m = ownerOf(p);
     if (!m) return;
-    const title = PPM_ONLY_TITLES[p.kind];
+    const title = p.title ? cleanCardTitle(p.title, PPM_ONLY_TITLES[p.kind]) : PPM_ONLY_TITLES[p.kind];
     deps.cards.create({
       kind: "approval",
       projectName: m.projectName, projectPath: m.projectPath, sessionId: m.sessionId,
@@ -131,7 +138,7 @@ export function createManagerSignals(deps: ManagerSignalsDeps) {
         requestId: p.requestId,
         answerInPpm: p.kind,
         // Nothing of the request itself: the card only says the chat waits, and where.
-        deciding: { kind: p.kind, title, facts: [], text: "", complete: false, incompleteReason: PPM_ONLY_REASON },
+        deciding: { kind: p.kind, title, facts: [], text: "", complete: false, incompleteReason: PPM_ONLY_REASONS[p.kind] },
         ...(m.chat ? { chat: m.chat } : {}),
         ...(m.design ? { design: m.design } : {}),
       },

@@ -1,0 +1,89 @@
+/**
+ * Where deferred approvals are kept across restarts: a small JSON file beside the database they
+ * belong to (`deferred-approvals.json` beside `ppm.db`, `deferred-approvals.dev.json` beside
+ * `ppm.dev.db`). One file per database, as `vault-files` and `avatars` are: a dev server must never
+ * see, let alone carry out, a card production's chats proposed. A file rather than a table, so this
+ * takes no migration number while other branches hold the next ones. Written whole, atomically
+ * (temp file then rename), on every change — there are a handful at most.
+ *
+ * A database with no file (`:memory:` in tests) keeps them in memory only.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { createLogger } from "../logger.ts";
+import type { DeferredApprovalKind, DeferredApprovalStatus } from "../../shared/deferred-approvals.ts";
+import type { SessionCollabApprovalInput } from "../../shared/session-collab.ts";
+
+const log = createLogger("deferred-approvals");
+
+/** One deferred card as stored. `payload` is what its kind's executor needs, as plain JSON. */
+export interface DeferredApprovalRecord {
+  id: string;
+  sessionId: string;
+  projectName: string;
+  projectPath: string;
+  providerId: string;
+  kind: DeferredApprovalKind;
+  input: SessionCollabApprovalInput;
+  payload: unknown;
+  /** Same request asked again while this one waits: answered with this card, not a new one. */
+  dedupeKey: string;
+  status: DeferredApprovalStatus;
+  createdAt: number;
+  expiresAt: number;
+  decidedAt?: number;
+  /** One line on how it ended, as told to the chat. */
+  outcome?: string;
+}
+
+export interface DeferredApprovalsStore {
+  load(): DeferredApprovalRecord[];
+  save(records: readonly DeferredApprovalRecord[]): void;
+}
+
+/** The file beside `dbPath`; null for a database with no file. */
+export function deferredApprovalsFileFor(dbPath: string | null | undefined): string | null {
+  if (!dbPath || dbPath === ":memory:") return null;
+  const stem = basename(dbPath).replace(/\.db$/, "");
+  const profile = stem === "ppm" ? "" : stem.replace(/^ppm\./, "");
+  return join(dirname(dbPath), profile ? `deferred-approvals.${profile}.json` : "deferred-approvals.json");
+}
+
+export function memoryDeferredApprovalsStore(): DeferredApprovalsStore {
+  let kept: DeferredApprovalRecord[] = [];
+  return { load: () => kept.map((r) => ({ ...r })), save: (records) => { kept = records.map((r) => ({ ...r })); } };
+}
+
+function isRecord(v: unknown): v is DeferredApprovalRecord {
+  if (!v || typeof v !== "object") return false;
+  const r = v as Record<string, unknown>;
+  return typeof r.id === "string" && typeof r.sessionId === "string" && typeof r.kind === "string"
+    && typeof r.status === "string" && typeof r.createdAt === "number" && typeof r.expiresAt === "number"
+    && !!r.input && typeof r.input === "object";
+}
+
+/** A store on `file`; an unreadable file is logged and read as empty rather than failing a tool call. */
+export function fileDeferredApprovalsStore(file: string): DeferredApprovalsStore {
+  return {
+    load() {
+      if (!existsSync(file)) return [];
+      try {
+        const parsed = JSON.parse(readFileSync(file, "utf8")) as { records?: unknown };
+        return Array.isArray(parsed.records) ? parsed.records.filter(isRecord) : [];
+      } catch (e) {
+        log.warn(`${file} unreadable, starting empty: ${(e as Error).message}`);
+        return [];
+      }
+    },
+    save(records) {
+      try {
+        mkdirSync(dirname(file), { recursive: true });
+        const tmp = `${file}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify({ version: 1, records }), { mode: 0o600 });
+        renameSync(tmp, file);
+      } catch (e) {
+        log.warn(`${file} not written: ${(e as Error).message}`);
+      }
+    },
+  };
+}

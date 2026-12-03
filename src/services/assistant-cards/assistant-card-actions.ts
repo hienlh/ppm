@@ -43,6 +43,7 @@ const ANSWER_IN_PPM_ERRORS: Record<NonNullable<AssistantCard["payload"]["answerI
   vault: "Answer this in the chat in PPM: it needs a password typed there.",
   design: "Answer this in the design in PPM: a Design chat is answered where its canvas is.",
   mcp_sign_in: "Sign in from the chat in PPM.",
+  review_in_ppm: "Allow this in the chat in PPM, where the whole script is shown; it can be denied there too.",
 };
 
 export function answerCard(id: string, body: unknown, deps: CardActionDeps = realDeps): CardActionResult {

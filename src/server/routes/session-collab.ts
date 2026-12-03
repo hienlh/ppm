@@ -11,6 +11,8 @@ import { childrenOf, linkedSessions } from "../../services/session-collab/sessio
 import { SESSION_ID_RE } from "../../shared/session-turn-ids.ts";
 import { ppmApprovals } from "../ws/chat-ppm-approvals.ts";
 import { recordCollabCardAnswer } from "../ws/chat.ts";
+import { deferredApprovals } from "../../services/deferred-approvals/deferred-approvals-live.ts";
+import { isDeferredApprovalId } from "../../shared/deferred-approvals.ts";
 import { collabLiveState } from "../ws/chat.ts";
 
 type Env = { Variables: { projectPath: string; projectName: string } };
@@ -26,6 +28,15 @@ export const sessionCollabRoutes = new Hono();
 sessionCollabRoutes.post("/approvals/:requestId", async (c) => {
   const body = await c.req.json<unknown>().catch(() => null);
   const requestId = c.req.param("requestId");
+  // A deferred card (a script schedule): nothing waits on it, so it is answered here and carried
+  // out now; the asking chat hears the outcome as a message from PPM.
+  if (isDeferredApprovalId(requestId)) {
+    const raw = body && typeof body === "object" ? (body as { answer?: unknown }).answer : undefined;
+    if (raw !== "allow_once" && raw !== "deny") return c.json(err("answer must be one of: allow_once, deny"), 400);
+    const done = await deferredApprovals.answer(requestId, raw === "allow_once");
+    if (!done.ok) return c.json(err(done.error), done.status);
+    return c.json(ok({ answer: raw, status: done.status, message: done.message }));
+  }
   const card = collabApprovalBroker.waitingCard(requestId);
   const answered = collabApprovalBroker.answer(requestId, body);
   if (!answered.ok) return c.json(err(answered.error), answered.status);
@@ -34,6 +45,16 @@ sessionCollabRoutes.post("/approvals/:requestId", async (c) => {
   const remember = !!body && typeof body === "object" && (body as { remember?: unknown }).remember === true;
   if (card) recordCollabCardAnswer(card.sessionId, card.event.input, answered.answer !== "deny", remember);
   return c.json(ok({ answer: answered.answer }));
+});
+
+/**
+ * GET /api/sessions-collab/deferred?session=<id> — the deferred cards waiting in one chat, oldest
+ * first, for the bar above its composer. Behind PPM's auth.
+ */
+sessionCollabRoutes.get("/deferred", (c) => {
+  const session = c.req.query("session") ?? "";
+  if (!SESSION_ID_RE.test(session)) return c.json(err("session must be a session id"), 400);
+  return c.json(ok({ cards: deferredApprovals.listForSession(session) }));
 });
 
 const samePath = (a: string, b: string): boolean => {

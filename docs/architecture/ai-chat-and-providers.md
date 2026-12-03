@@ -1172,7 +1172,8 @@ Two more wait on a card in the chat (`collab-schedule-proposals.ts`):
 schedules alike; turning on the project's schedules behind a card), and
 `session_schedule_propose_script` proposes a script schedule for the chat's project, from fields or
 a `.ppm-schedule.json`, created only once the user allows the card, which shows the whole script
-and can be allowed only in PPM. `session_schedule_list` also lists the project's schedules
+and can be allowed only in PPM. The call answers `pending` at once (a deferred card) and the chat
+hears the outcome later as a message, so a card nobody can allow from Telegram never stops the chat. `session_schedule_list` also lists the project's schedules
 (`projectSchedules`). Rules and the card: [Schedules](schedules.md#script-schedules-an-ai-proposes).
 
 - **Claude's own cron tools are hidden** while `session_schedule_create` is on and

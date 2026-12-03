@@ -201,7 +201,7 @@ export interface AssistantCardPayload {
    * Approval cards answered in the chat in PPM only: a `db_execute` change or a vault unlock, both
    * of which take a password typed into PPM. Such a card has no Allow or Deny anywhere else.
    */
-  answerInPpm?: "db_execute" | "vault" | "design" | "mcp_sign_in";
+  answerInPpm?: "db_execute" | "vault" | "design" | "mcp_sign_in" | "review_in_ppm";
   /**
    * Approval and question cards: the card waits behind another card of the same chat, so it cannot
    * be answered yet anywhere (no buttons). Cleared when it reaches the front.

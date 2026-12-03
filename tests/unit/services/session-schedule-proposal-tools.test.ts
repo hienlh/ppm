@@ -1,8 +1,10 @@
 /**
  * A chat's `session_schedule_propose_script` and `session_schedule_set_enabled` against the real
- * card broker and a test database: nothing is created or changed until the card is allowed, what
- * is created is what the card showed, a file that changed while the card waited creates nothing,
- * and a schedule of another project or chat reads exactly like one that does not exist.
+ * card broker, the real deferred cards and a test database: nothing is created or changed until
+ * the card is allowed, what is created is what the card showed, a file that changed while the card
+ * waited creates nothing, and a schedule of another project or chat reads exactly like one that
+ * does not exist. A script proposal never holds the call: it answers "pending" at once, and the
+ * chat is told the outcome later, as a message.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +16,11 @@ import { createCollabApprovalBroker } from "../../../src/services/session-collab
 import {
   scheduleProposalToolCall, type ScheduleProposalToolEnv,
 } from "../../../src/services/session-collab/collab-schedule-proposals.ts";
-import { createProposedSchedule } from "../../../src/services/schedule-proposals/script-proposal-create.ts";
+import { createProposedSchedule, proposalStaleReason } from "../../../src/services/schedule-proposals/script-proposal-create.ts";
+import { createDeferredApprovals, type DeferredApprovals } from "../../../src/services/deferred-approvals/deferred-approvals.service.ts";
+import { memoryDeferredApprovalsStore, type DeferredApprovalRecord } from "../../../src/services/deferred-approvals/deferred-approvals-store.ts";
+import { executeScriptProposal } from "../../../src/services/deferred-approvals/deferred-script-proposal.ts";
+import { DEFERRED_APPROVAL_TTL_MS, MAX_DEFERRED_PER_CHAT } from "../../../src/shared/deferred-approvals.ts";
 import { setScheduleEnabled } from "../../../src/services/schedule-proposals/schedule-toggle.ts";
 import type { ScheduleTargetDeps } from "../../../src/services/session-schedules/session-schedule-target.ts";
 import type { SessionCollabApprovalRequest, SessionCollabScheduleApproval } from "../../../src/shared/session-collab.ts";
@@ -27,6 +33,17 @@ let cards: SessionCollabApprovalRequest[];
 let provider: string;
 let changes: number;
 let unattendedNow = false;
+let now = Date.UTC(2026, 11, 3, 8, 0, 0);
+let timers: Array<{ at: number; fn: () => void; live: boolean }> = [];
+/** What the chat was told about its deferred cards, in order. */
+let told: Array<{ id: string; text: string }>;
+let deferredShown: DeferredApprovalRecord[];
+let deferred: DeferredApprovals;
+const advance = async (ms: number) => {
+  now += ms;
+  for (const t of timers) if (t.live && t.at <= now) { t.live = false; t.fn(); }
+  await Bun.sleep(0);
+};
 
 const broker = createCollabApprovalBroker({
   chat: () => ({ announce: (_s, event) => { cards.push(event); return true; }, resolved: () => {} }),
@@ -47,6 +64,7 @@ const target: ScheduleTargetDeps = {
 const env: ScheduleProposalToolEnv = {
   target,
   ask: (sessionId, input: SessionCollabScheduleApproval, signal) => broker.request(sessionId, input, signal),
+  defer: (input) => deferred.propose(input),
   providerId: () => provider,
   card: () => ({ nextRuns: (_c, _z, n) => Array.from({ length: n }, (_, i) => `run ${i + 1}`), machineZone: "Asia/Saigon", chat: () => null }),
   create: createProposedSchedule,
@@ -84,55 +102,83 @@ beforeEach(() => {
   provider = "claude";
   changes = 0;
   unattendedNow = false;
+  timers = [];
+  told = [];
+  deferredShown = [];
+  deferred = createDeferredApprovals({
+    store: memoryDeferredApprovalsStore(),
+    now: () => now,
+    setTimer: (fn, ms) => { const t = { at: now + ms, fn, live: true }; timers.push(t); return () => { t.live = false; }; },
+    newId: () => `deferred-${crypto.randomUUID()}`,
+    canonical: (id) => id,
+    execute: async (r) => executeScriptProposal(r, {
+      projectRegistered: (p) => p === projectPath || p === otherPath,
+      providerId: () => provider,
+      staleReason: proposalStaleReason,
+      create: createProposedSchedule,
+      changed: () => { changes++; },
+    }),
+    shown: (r) => { deferredShown.push(r); },
+    resolved: () => {},
+    tell: async (r, t) => { told.push({ id: r.id, text: t }); },
+  });
 });
 
+/** Proposes, expects "pending", and answers the card it left. */
+async function proposeAndAnswer(args: Record<string, unknown>, approved: boolean, before?: () => void) {
+  const res = await propose(args);
+  expect(res.isError).toBeFalsy();
+  const out = JSON.parse(text(res)) as { pending: boolean; card: string };
+  expect(out.pending).toBe(true);
+  // Nothing exists while the card waits: the call has already returned.
+  expect(getSchedules()).toHaveLength(0);
+  before?.();
+  return { out, answered: await deferred.answer(out.card, approved) };
+}
+
 describe("session_schedule_propose_script", () => {
-  it("creates nothing until the card is allowed, then exactly what the card showed, on", async () => {
-    const call = propose(fields);
-    const card = await answer("allow_once");
-    expect(card.input).toMatchObject({ kind: "schedule", action: "create_script" });
-    const shown = (card.input as SessionCollabScheduleApproval).summary;
+  it("answers pending at once; allowed later, it creates exactly what the card showed, on, and tells the chat", async () => {
+    const { out, answered } = await proposeAndAnswer(fields, true);
+    // The card left in PPM shows the whole script and can be allowed only there.
+    expect(deferredShown).toHaveLength(1);
+    expect(deferredShown[0]!.input).toMatchObject({ kind: "schedule", action: "create_script" });
+    const shown = (deferredShown[0]!.input as SessionCollabScheduleApproval).summary;
     expect(shown.body!.text).toBe(SCRIPT);
     expect(shown.reviewInPpm).toBeTruthy();
-    const res = await call;
-    expect(res.isError).toBeFalsy();
-    const out = JSON.parse(text(res));
-    const row = getSchedule(out.schedule.id)!;
+    // No card ever went to the chat's approval slot: nothing there holds its turn.
+    expect(cards).toHaveLength(0);
+    expect(answered).toMatchObject({ ok: true, status: "allowed" });
+    const [row] = getSchedules();
     expect(row).toMatchObject({ kind: "script", script: SCRIPT, project_path: projectPath, timezone: "Europe/London", enabled: 1, cron_expr: "0 */5 * * * *", permission_mode: "default" });
     // The proposing chat is its creator, so that chat's footer chip lists the script.
-    expect(row.created_by_session_id).toBe(CHAT);
+    expect(row!.created_by_session_id).toBe(CHAT);
     expect(changes).toBe(1);
+    expect(told).toEqual([{ id: out.card, text: expect.stringContaining(`created as schedule #${row!.id}`) }]);
   });
 
-  it("creates nothing when the user denies", async () => {
-    const call = propose(fields);
-    await answer("deny");
-    const res = await call;
-    expect(res.isError).toBe(true);
-    expect(text(res)).toContain("No schedule was created");
+  it("creates nothing when the user denies, and tells the chat so", async () => {
+    const { answered } = await proposeAndAnswer(fields, false);
+    expect(answered).toMatchObject({ ok: true, status: "denied" });
     expect(getSchedules()).toHaveLength(0);
+    expect(told[0]!.text).toContain("denied");
   });
 
   it("creates nothing when its file changed while the card waited", async () => {
     const file = join(projectPath, "watch.ppm-schedule.json");
     const template = { ppmScheduleTemplate: 1, name: "From file", kind: "script", mode: "tick", cron: "0 */5 * * * *", script: SCRIPT };
     writeFileSync(file, JSON.stringify(template));
-    const call = propose({ file });
-    for (let i = 0; i < 50 && cards.length === 0; i++) await Bun.sleep(5);
-    writeFileSync(file, JSON.stringify({ ...template, script: "export default async () => { /* something else */ }" }));
-    await answer("allow_once");
-    const res = await call;
-    expect(res.isError).toBe(true);
-    expect(text(res)).toContain("stale");
+    const { answered } = await proposeAndAnswer({ file }, true, () => {
+      writeFileSync(file, JSON.stringify({ ...template, script: "export default async () => { /* something else */ }" }));
+    });
+    expect(answered).toMatchObject({ ok: true, status: "stale" });
+    expect(told[0]!.text).toContain("Nothing was created");
     expect(getSchedules()).toHaveLength(0);
   });
 
   it("creates nothing when the default provider changed while the card waited", async () => {
-    const call = propose(fields);
-    for (let i = 0; i < 50 && cards.length === 0; i++) await Bun.sleep(5);
-    provider = "codex";
-    await answer("allow_once");
-    expect(text(await call)).toContain("default provider changed");
+    const { answered } = await proposeAndAnswer(fields, true, () => { provider = "codex"; });
+    expect(answered).toMatchObject({ ok: true, status: "stale" });
+    expect(told[0]!.text).toContain("default provider changed");
     expect(getSchedules()).toHaveLength(0);
   });
 
@@ -142,6 +188,36 @@ describe("session_schedule_propose_script", () => {
     const res = await propose({ file });
     expect(res.isError).toBe(true);
     expect(cards).toHaveLength(0);
+    expect(deferredShown).toHaveLength(0);
+  });
+
+  it("gives the same proposal its waiting card again, and refuses past the per-chat limit", async () => {
+    const first = JSON.parse(text(await propose(fields)));
+    const again = JSON.parse(text(await propose(fields)));
+    expect(again.card).toBe(first.card);
+    expect(deferredShown).toHaveLength(1);
+    for (let i = 1; i < MAX_DEFERRED_PER_CHAT; i++) expect((await propose({ ...fields, name: `Watch ${i}` })).isError).toBeFalsy();
+    const over = await propose({ ...fields, name: "One too many" });
+    expect(over.isError).toBe(true);
+    expect(text(over)).toContain("already wait");
+    // Another chat has an allowance of its own.
+    expect((await propose({ ...fields, name: "Elsewhere" }, OTHER_CHAT)).isError).toBeFalsy();
+  });
+
+  it("asks nobody in a turn PPM started with nobody in it, not even with a card left for later", async () => {
+    unattendedNow = true;
+    const res = await propose(fields);
+    expect(res.isError).toBe(true);
+    expect(text(res)).toContain("unattended");
+    expect(deferredShown).toHaveLength(0);
+  });
+
+  it("expires after a day with nothing done, tells the chat, and a late answer does nothing", async () => {
+    const out = JSON.parse(text(await propose(fields)));
+    await advance(DEFERRED_APPROVAL_TTL_MS + 1);
+    expect(told).toEqual([{ id: out.card, text: expect.stringContaining("Nobody answered") }]);
+    expect(await deferred.answer(out.card, true)).toMatchObject({ ok: false, status: 409 });
+    expect(getSchedules()).toHaveLength(0);
   });
 });
 

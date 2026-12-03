@@ -74,10 +74,30 @@ export const UNATTENDED_TURN_REFUSAL = "Refused without asking the user: PPM sta
   + "news, so nothing that changes data or needs approval runs in it. Tell the user what you would do and let them ask for it.";
 
 /**
- * Whether the session's running turn is unattended: PPM started it on its own (a watch report)
- * and nobody has written in it since. A message the user types makes the turn theirs.
+ * Turns PPM opened with a `ppm_ui` message that is news rather than the user's choice (a deferred
+ * card's outcome): unattended like a watch turn. Kept by turn id, so a later turn is not, and a
+ * message the user types into the turn makes it theirs (its origin is then no longer `ppm_ui`).
  */
-export const isUnattendedTurn = (sessionId: string): boolean => control?.liveState(sessionId)?.turnOrigin === "watch";
+const unattendedTurnIds = new Set<string>();
+const MAX_UNATTENDED_TURN_IDS = 200;
+
+/** Marks the turn `turnId` as one PPM started with nobody in it. */
+export function markTurnUnattended(turnId: string): void {
+  unattendedTurnIds.add(turnId);
+  while (unattendedTurnIds.size > MAX_UNATTENDED_TURN_IDS) unattendedTurnIds.delete(unattendedTurnIds.values().next().value!);
+}
+
+/**
+ * Whether the session's running turn is unattended: PPM started it on its own (a watch report, a
+ * deferred card's outcome) and nobody has written in it since. A message the user types makes the
+ * turn theirs.
+ */
+export const isUnattendedTurn = (sessionId: string): boolean => {
+  const state = control?.liveState(sessionId);
+  if (!state) return false;
+  if (state.turnOrigin === "watch") return true;
+  return state.turnOrigin === "ppm_ui" && !!state.turnId && unattendedTurnIds.has(state.turnId);
+};
 
 export interface SendUserMessageOpts {
   origin: MessageServerOrigin;
