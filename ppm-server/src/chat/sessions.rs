@@ -95,6 +95,78 @@ async fn create(
         Ok((axum::http::StatusCode::CREATED,api::ok(created_session)))
     }).await
 }
+/// Strips a leading `<ppm-shared-context>...</ppm-shared-context>` wrapper from a session title,
+/// mirroring TS `src/shared/provider-context.ts:sessionTitleWithoutContext`.
+pub(crate) fn session_title_without_context(title: &str) -> String {
+    const START: &str = "<ppm-shared-context>";
+    const END: &str = "</ppm-shared-context>";
+    let trimmed = title.trim_start();
+    if !trimmed.starts_with(START) {
+        return title.to_owned();
+    }
+    match trimmed.find(END) {
+        None => String::new(),
+        Some(end) => trimmed[end + END.len()..].trim().to_owned(),
+    }
+}
+
+fn lookup_disk_meta(
+    db: &rusqlite::Connection,
+    sid: &str,
+) -> rusqlite::Result<(Option<String>, bool, Value, Option<String>)> {
+    let title: Option<String> = db
+        .query_row(
+            "SELECT title FROM session_titles WHERE session_id=?1",
+            [sid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let pinned: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_pins WHERE session_id=?1)",
+        [sid],
+        |r| r.get(0),
+    )?;
+    let tag = db
+        .query_row(
+            "SELECT json_object('id',t.id,'name',t.name,'color',t.color)
+             FROM session_tags stg JOIN project_tags t ON t.id=stg.tag_id
+             WHERE stg.session_id=?1",
+            [sid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null);
+    let archive: Option<String> = db
+        .query_row(
+            "SELECT state FROM session_archive WHERE session_id=?1",
+            [sid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok((title, pinned, tag, archive))
+}
+
+struct DbSessionRow {
+    live_id: String,
+    st_title: Option<String>,
+    base_title: String,
+    created_at: String,
+    pinned: bool,
+    tag: Value,
+    archive: Option<String>,
+    provider: String,
+    rowid: i64,
+}
+
+struct ListedRow {
+    pinned: bool,
+    created_at: String,
+    rowid: i64,
+    title: String,
+    json: Value,
+}
+
 async fn list(
     State(s): State<Server>,
     Path(name): Path<String>,
@@ -102,17 +174,19 @@ async fn list(
 ) -> api::Reply {
     api::db(s.clone(),move|db|{
         let path=api::chat_project_path(db,&s.home,&name)?;
-        let limit=q.get("limit").and_then(|v|v.parse::<i64>().ok()).unwrap_or(50).clamp(1,200);
-        let offset=q.get("offset").and_then(|v|v.parse::<i64>().ok()).unwrap_or(0).max(0);
+        let limit=q.get("limit").and_then(|v|v.parse::<i64>().ok()).unwrap_or(50).clamp(1,200) as usize;
+        let offset=q.get("offset").and_then(|v|v.parse::<i64>().ok()).unwrap_or(0).max(0) as usize;
         let provider_filter = q.get("providerId").map(String::as_str).filter(|v| !v.is_empty());
         let search_q = q.get("q").map(|v|v.trim()).unwrap_or("");
         let mut query=db.prepare("SELECT coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id),
-            coalesce(st.title,st_orig.title,a.title,s.title),
+            st.title,
+            coalesce(a.title,s.title),
             s.created,
             EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
             (SELECT json_object('id',t.id,'name',t.name,'color',t.color) FROM session_tags stg JOIN project_tags t ON t.id=stg.tag_id WHERE stg.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
             (SELECT state FROM session_archive ar WHERE ar.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
-            coalesce(o.provider,a.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END)
+            coalesce(o.provider,a.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END),
+            s.rowid
             FROM chat_sessions s
             LEFT JOIN assistant_sessions a ON a.id=s.id
             LEFT JOIN codex_sessions c ON s.id=c.id
@@ -120,34 +194,223 @@ async fn list(
             LEFT JOIN cursor_sessions cur ON s.id=cur.id
             LEFT JOIN other_chat_providers o ON o.id=s.id
             LEFT JOIN session_titles st ON st.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)
-            LEFT JOIN session_titles st_orig ON st_orig.session_id=s.id
             WHERE coalesce(s.project,'__assistant__')=?1
               AND (?2 IS NULL OR ?2=coalesce(o.provider,a.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END))
-              AND instr(lower(coalesce(st.title,st_orig.title,a.title,s.title)),lower(?3))>0
-            ORDER BY 4 DESC,s.created DESC,s.rowid DESC LIMIT ?4 OFFSET ?5")?;
-        let mut rows=query.query_map(rusqlite::params![name,provider_filter,search_q,limit+1,offset],|r|{
-            let tag=r.get::<_,Option<String>>(4)?.and_then(|t|serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
-            Ok(json!({"id":r.get::<_,String>(0)?,"providerId":r.get::<_,String>(6)?,"title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?,"pinned":r.get::<_,bool>(3)?,"tag":tag,"archive":r.get::<_,Option<String>>(5)?}))
-        })?.collect::<Result<Vec<_>,_>>()?;
-        if name != crate::assistant::sessions::PROJECT && provider_filter == Some("antigravity") && offset == 0 {
-            let mut seen: std::collections::HashSet<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
-            let q_lower = search_q.to_lowercase();
-            for (sid, title, created_at, updated_at) in crate::antigravity::history::list_disk_sessions(db, &s.home, &path) {
-                if !seen.insert(sid.clone()) { continue; }
-                if !q_lower.is_empty() && !title.to_lowercase().contains(&q_lower) { continue; }
-                rows.push(json!({"id":sid,"providerId":"antigravity","title":title,"projectName":name,"projectPath":path,"createdAt":created_at,"updatedAt":updated_at,"pinned":false,"tag":null,"archive":null}));
+            ORDER BY 5 DESC,s.created DESC,s.rowid DESC")?;
+        let db_rows: Vec<DbSessionRow> = query.query_map(rusqlite::params![name, provider_filter], |r| {
+            let tag = r.get::<_, Option<String>>(5)?
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .unwrap_or(Value::Null);
+            Ok(DbSessionRow {
+                live_id: r.get(0)?,
+                st_title: r.get(1)?,
+                base_title: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                created_at: r.get(3)?,
+                pinned: r.get(4)?,
+                tag,
+                archive: r.get(6)?,
+                provider: r.get(7)?,
+                rowid: r.get(8)?,
+            })
+        })?.collect::<Result<Vec<_>, _>>()?;
+
+        let has_claude = db_rows.iter().any(|r| r.provider == "claude");
+        let has_codex = db_rows.iter().any(|r| r.provider == "codex");
+        let claude_dir = if has_claude {
+            super::history::project_transcript_dir(&path).ok()
+        } else {
+            None
+        };
+        let codex_rollouts = if has_codex {
+            Some(super::rollout::index_project_rollouts(&s.home, &path))
+        } else {
+            None
+        };
+
+        let list_ag_disk = name != crate::assistant::sessions::PROJECT
+            && matches!(provider_filter, None | Some("antigravity"));
+        let ag_disk = if list_ag_disk {
+            crate::antigravity::history::list_disk_sessions(db, &s.home, &path)
+        } else {
+            Vec::new()
+        };
+        let ag_disk_titles: HashMap<&str, &str> = ag_disk
+            .iter()
+            .map(|(sid, title, _, _)| (sid.as_str(), title.as_str()))
+            .collect();
+        let mut ag_brain_dirs: Option<Vec<std::path::PathBuf>> = None;
+
+        let mut seen = std::collections::HashSet::<String>::new();
+        let mut items = Vec::<ListedRow>::new();
+        for row in db_rows {
+            if !seen.insert(row.live_id.clone()) {
+                continue;
             }
-        } else if name != crate::assistant::sessions::PROJECT && provider_filter == Some("cursor") && offset == 0 {
-            let mut seen: std::collections::HashSet<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
-            let q_lower = search_q.to_lowercase();
-            for (sid, title, created_at) in crate::cursor::list_disk_sessions() {
-                if !seen.insert(sid.clone()) { continue; }
-                if !q_lower.is_empty() && !title.to_lowercase().contains(&q_lower) { continue; }
-                rows.push(json!({"id":sid,"providerId":"cursor","title":title,"projectName":name,"projectPath":path,"createdAt":created_at,"pinned":false,"tag":null,"archive":null}));
+            let st_title = row
+                .st_title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .map(str::to_owned);
+            let raw_title = match row.provider.as_str() {
+                "claude" => {
+                    if uuid::Uuid::parse_str(&row.live_id).is_err() {
+                        continue;
+                    }
+                    let Some(jsonl) = claude_dir
+                        .as_ref()
+                        .map(|d| d.join(format!("{}.jsonl", row.live_id)))
+                        .filter(|p| p.is_file())
+                    else {
+                        continue;
+                    };
+                    st_title
+                        .or_else(|| super::history::read_claude_transcript_title(&jsonl))
+                        .or_else(|| {
+                            let t = row.base_title.trim();
+                            (!t.is_empty() && t != "New Chat").then(|| row.base_title.clone())
+                        })
+                        .unwrap_or_else(|| "Chat".into())
+                }
+                "codex" => {
+                    let Some(rollout_path) = codex_rollouts
+                        .as_ref()
+                        .and_then(|m| m.get(&row.live_id))
+                    else {
+                        continue;
+                    };
+                    st_title
+                        .or_else(|| super::rollout::read_rollout_title(rollout_path))
+                        .unwrap_or_else(|| "Codex session".into())
+                }
+                "antigravity" => {
+                    st_title
+                        .or_else(|| ag_disk_titles.get(row.live_id.as_str()).map(|s| (*s).to_owned()))
+                        .or_else(|| {
+                            let dirs = ag_brain_dirs.get_or_insert_with(|| {
+                                crate::antigravity::history::all_brain_dirs(db, &s.home)
+                            });
+                            crate::antigravity::history::extract_session_title_from_dirs(
+                                dirs,
+                                &row.live_id,
+                            )
+                        })
+                        .or_else(|| {
+                            let t = row.base_title.trim();
+                            (!t.is_empty() && t != "New Chat").then(|| row.base_title.clone())
+                        })
+                        .unwrap_or_else(|| {
+                            format!("Antigravity {}", &row.live_id[..8.min(row.live_id.len())])
+                        })
+                }
+                _ => st_title.unwrap_or_else(|| row.base_title.clone()),
+            };
+            let title = session_title_without_context(&raw_title);
+            let json_row = json!({
+                "id": row.live_id,
+                "providerId": row.provider,
+                "title": title,
+                "projectName": name,
+                "projectPath": path,
+                "createdAt": row.created_at,
+                "pinned": row.pinned,
+                "tag": row.tag,
+                "archive": row.archive,
+            });
+            items.push(ListedRow {
+                pinned: row.pinned,
+                created_at: row.created_at,
+                rowid: row.rowid,
+                title,
+                json: json_row,
+            });
+        }
+
+        if list_ag_disk {
+            for (sid, disk_title, created_at, updated_at) in ag_disk {
+                if !seen.insert(sid.clone()) {
+                    continue;
+                }
+                let (st_title, pinned, tag, archive) = lookup_disk_meta(db, &sid)?;
+                let raw_title = st_title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or(disk_title);
+                let title = session_title_without_context(&raw_title);
+                let json_row = json!({
+                    "id": sid,
+                    "providerId": "antigravity",
+                    "title": title,
+                    "projectName": name,
+                    "projectPath": path,
+                    "createdAt": created_at,
+                    "updatedAt": updated_at,
+                    "pinned": pinned,
+                    "tag": tag,
+                    "archive": archive,
+                });
+                items.push(ListedRow {
+                    pinned,
+                    created_at,
+                    rowid: 0,
+                    title,
+                    json: json_row,
+                });
             }
         }
-        let more=rows.len()>limit as usize; rows.truncate(limit as usize);
-        Ok(api::ok(json!({"sessions":rows,"hasMore":more})))
+
+        let list_cursor_disk = name != crate::assistant::sessions::PROJECT
+            && (provider_filter == Some("cursor")
+                || (provider_filter.is_none() && crate::cursor::is_available()));
+        if list_cursor_disk {
+            for (sid, disk_title, created_at) in crate::cursor::list_disk_sessions() {
+                if !seen.insert(sid.clone()) {
+                    continue;
+                }
+                let (st_title, pinned, tag, archive) = lookup_disk_meta(db, &sid)?;
+                let raw_title = st_title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or(disk_title);
+                let title = session_title_without_context(&raw_title);
+                let json_row = json!({
+                    "id": sid,
+                    "providerId": "cursor",
+                    "title": title,
+                    "projectName": name,
+                    "projectPath": path,
+                    "createdAt": created_at,
+                    "pinned": pinned,
+                    "tag": tag,
+                    "archive": archive,
+                });
+                items.push(ListedRow {
+                    pinned,
+                    created_at,
+                    rowid: 0,
+                    title,
+                    json: json_row,
+                });
+            }
+        }
+
+        if !search_q.is_empty() {
+            let q_lower = search_q.to_lowercase();
+            items.retain(|r| r.title.to_lowercase().contains(&q_lower));
+        }
+
+        items.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.rowid.cmp(&a.rowid))
+        });
+
+        let more = items.len() > offset.saturating_add(limit);
+        let rows: Vec<Value> = items
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|r| r.json)
+            .collect();
+        Ok(api::ok(json!({"sessions": rows, "hasMore": more})))
     }).await
 }
 
@@ -157,4 +420,37 @@ pub(crate) fn insert_session(db:&rusqlite::Connection,name:&str,title:&str,codex
     db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,?,?)",rusqlite::params![id,name,title,created])?;
     if codex {db.execute("INSERT INTO codex_sessions(id) VALUES (?)",[&id])?;}
     Ok((id,created))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_title_without_context;
+
+    #[test]
+    fn session_title_without_context_matches_ts_semantics() {
+        assert_eq!(
+            session_title_without_context(
+                "<ppm-shared-context>\nproject rules\n</ppm-shared-context>\n\nReal Title"
+            ),
+            "Real Title"
+        );
+        assert_eq!(
+            session_title_without_context(
+                "  <ppm-shared-context>flattened</ppm-shared-context>   Trimmed  "
+            ),
+            "Trimmed"
+        );
+        assert_eq!(
+            session_title_without_context("<ppm-shared-context>\nunterminated context only"),
+            ""
+        );
+        assert_eq!(
+            session_title_without_context("  Plain title  "),
+            "  Plain title  "
+        );
+        assert_eq!(
+            session_title_without_context("Literal <ppm-shared-context> mid-string"),
+            "Literal <ppm-shared-context> mid-string"
+        );
+    }
 }

@@ -1928,4 +1928,120 @@ mod tests {
         assert_eq!(n, 1);
         assert!(dst.join("codex-accounts/a1/auth.json").is_file());
     }
+
+    #[test]
+    fn chat_sessions_import_ignores_last_known_title_and_orig_title_and_reads_disk_titles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_db = tmp.path().join("src.db");
+        let src_home = tmp.path().join("src-home");
+        let dest_home = tmp.path().join("dest-home");
+        fs::create_dir_all(src_home.join("codex-accounts/acct1/sessions/2026/12/01")).unwrap();
+        fs::create_dir_all(
+            src_home.join("antigravity-accounts/ag1/.gemini/antigravity/brain/ag-live-1234/.system_generated/logs"),
+        )
+        .unwrap();
+
+        let cx_live_id = "11111111-2222-4333-8444-555555555555";
+        let cx_no_rollout_id = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        let ag_live_id = "ag-live-1234";
+        let ag_missing_id = "ag-miss-9999";
+
+        // Rollout on disk for cx_live_id
+        fs::write(
+            src_home.join(format!(
+                "codex-accounts/acct1/sessions/2026/12/01/rollout-2026-12-01T00-00-00-{cx_live_id}.jsonl"
+            )),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":cx_live_id,"cwd":"/work/demo"}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"<ppm-shared-context>\nctx\n</ppm-shared-context>\n\nRollout Real Prompt"}}),
+            ),
+        )
+        .unwrap();
+
+        // Antigravity transcript on disk for ag_live_id
+        fs::write(
+            src_home.join(format!(
+                "antigravity-accounts/ag1/.gemini/antigravity/brain/{ag_live_id}/.system_generated/logs/transcript.jsonl"
+            )),
+            format!(
+                "{}\n",
+                serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nAG Disk Title\n</USER_REQUEST>"}),
+            ),
+        )
+        .unwrap();
+
+        let conn = Connection::open(&src_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, path TEXT NOT NULL, sort_order INTEGER DEFAULT 0);
+             CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE session_metadata(session_id TEXT PRIMARY KEY, project_name TEXT, project_path TEXT, created_at TEXT, tag_id INTEGER, unread_count INTEGER, unread_type TEXT, last_known_title TEXT, provider_id TEXT, codex_account_id TEXT, account_id TEXT, migrated_to TEXT, design_slug TEXT, permission_mode TEXT, spawned_by TEXT, assistant INTEGER);
+             CREATE TABLE session_titles(session_id TEXT PRIMARY KEY, title TEXT);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projects(id,name,path,sort_order) VALUES(1,'demo','/work/demo',0)", []).unwrap();
+        // Migrated codex with stale orig title in session_titles AND stale last_known_title
+        conn.execute(
+            "INSERT INTO session_metadata VALUES('cx-orig','demo','/work/demo','2026-12-01 00:00:00',NULL,0,NULL,'Stale Last Known','codex',NULL,NULL,?1,NULL,NULL,NULL,0)",
+            [cx_live_id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata VALUES(?1,'demo','/work/demo','2026-12-01 00:00:05',NULL,0,NULL,'Stale Live Last Known','codex',NULL,NULL,NULL,NULL,NULL,NULL,0)",
+            [cx_live_id],
+        ).unwrap();
+        conn.execute("INSERT INTO session_titles VALUES('cx-orig','Stale Orig Placeholder')", []).unwrap();
+
+        // Codex with no rollout and stale last_known_title -> provider default "Codex session"
+        conn.execute(
+            "INSERT INTO session_metadata VALUES(?1,'demo','/work/demo','2026-12-01 00:01:00',NULL,0,NULL,'Must Ignore Last Known','codex',NULL,NULL,NULL,NULL,NULL,NULL,0)",
+            [cx_no_rollout_id],
+        ).unwrap();
+
+        // Antigravity with disk transcript & stale orig title
+        conn.execute(
+            "INSERT INTO session_metadata VALUES('ag-orig','demo','/work/demo','2026-12-01 00:02:00',NULL,0,NULL,'Stale AG','antigravity',NULL,NULL,?1,NULL,NULL,NULL,0)",
+            [ag_live_id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata VALUES(?1,'demo','/work/demo','2026-12-01 00:02:05',NULL,0,NULL,'Stale AG Live','antigravity',NULL,NULL,NULL,NULL,NULL,NULL,0)",
+            [ag_live_id],
+        ).unwrap();
+        conn.execute("INSERT INTO session_titles VALUES('ag-orig','Stale AG Orig Title')", []).unwrap();
+
+        // Antigravity without transcript -> "Antigravity <id[:8]>"
+        conn.execute(
+            "INSERT INTO session_metadata VALUES(?1,'demo','/work/demo','2026-12-01 00:03:00',NULL,0,NULL,'Ignore AG Last Known','antigravity',NULL,NULL,NULL,NULL,NULL,NULL,0)",
+            [ag_missing_id],
+        ).unwrap();
+
+        // Live session_titles with shared-context wrapper -> stripped
+        conn.execute(
+            "INSERT INTO session_metadata VALUES('cx-ctx','demo','/work/demo','2026-12-01 00:04:00',NULL,0,NULL,'Ignored','codex',NULL,NULL,NULL,NULL,NULL,NULL,0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO session_titles VALUES('cx-ctx','<ppm-shared-context>\nsecret\n</ppm-shared-context>\n\nClean Live Title')",
+            [],
+        ).unwrap();
+        drop(conn);
+
+        run_import(&ImportOptions {
+            source_db: src_db,
+            source_home: Some(src_home),
+            dest_home: dest_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap();
+
+        let db = storage::open(&dest_home).unwrap();
+        let title_of = |id: &str| -> String {
+            db.query_row("SELECT title FROM chat_sessions WHERE id=?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(title_of("cx-orig"), "Rollout Real Prompt");
+        assert_eq!(title_of(cx_no_rollout_id), "Codex session");
+        assert_eq!(title_of("ag-orig"), "AG Disk Title");
+        assert_eq!(title_of(ag_missing_id), "Antigravity ag-miss-");
+        assert_eq!(title_of("cx-ctx"), "Clean Live Title");
+    }
 }

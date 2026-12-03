@@ -7,7 +7,9 @@ use std::{
 };
 
 pub(crate) fn sessions_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
     let configured = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.components().any(|v| v.as_os_str() == ".ppm"));
@@ -284,4 +286,445 @@ fn parse(
         ordinal += 1;
     }
     Ok(out)
+}
+
+fn strip_trailing_tagged_block<'a>(content: &'a str, start: &str, end: &str) -> (&'a str, bool) {
+    if !content.ends_with(end) {
+        return (content, false);
+    }
+    let Some(at) = content.rfind(start) else {
+        return (content, false);
+    };
+    if at + start.len() > content.len() - end.len() {
+        return (content, false);
+    }
+    (&content[..at], true)
+}
+
+/// Strips structured PPM blocks appended/prepended to a user message in TS `decodeMessageBlocks`
+/// order (`reply` → `turnrefs` → `taskref` → `from-session` → `assistant-provenance` →
+/// `card-context` → `user-words` → `schedule-run` → `voice-hints`).
+pub(crate) fn strip_message_blocks(text: &str) -> String {
+    let (after_reply, _) = crate::assistant::provenance::decode_reply(text);
+    let (after_refs, _) = crate::tab_tools::decode_turn_refs(after_reply);
+    let (after_tasks, _) = strip_trailing_tagged_block(
+        &after_refs,
+        "\n\n<ppm-taskref-v1>\n",
+        "\n</ppm-taskref-v1>",
+    );
+    let (after_from, had_from) = strip_trailing_tagged_block(
+        after_tasks,
+        "\n\n<ppm-from-session-v1>\n",
+        "\n</ppm-from-session-v1>",
+    );
+    let after_prov = if had_from {
+        strip_trailing_tagged_block(
+            after_from,
+            "\n\n<ppm-assistant-provenance-v1>\n",
+            "\n</ppm-assistant-provenance-v1>",
+        )
+        .0
+    } else {
+        after_from
+    };
+    let (after_words, had_words) = if !had_from {
+        let (after_card, _) = strip_trailing_tagged_block(
+            after_prov,
+            "\n\n<ppm-card-context-v1>\n",
+            "\n</ppm-card-context-v1>",
+        );
+        strip_trailing_tagged_block(
+            after_card,
+            "\n\n<ppm-user-words-v1>\n",
+            "\n</ppm-user-words-v1>",
+        )
+    } else {
+        (after_prov, false)
+    };
+    let (after_run, had_run) = if !had_from && !had_words {
+        if let Some(rest) = after_words.strip_prefix("<ppm-schedule-run-v1>\n") {
+            if let Some((_, body)) = rest.split_once("\n</ppm-schedule-run-v1>\n\n") {
+                (body, true)
+            } else {
+                (after_words, false)
+            }
+        } else {
+            strip_trailing_tagged_block(
+                after_words,
+                "\n\n<ppm-schedule-run-v1>\n",
+                "\n</ppm-schedule-run-v1>",
+            )
+        }
+    } else {
+        (after_words, false)
+    };
+    let final_body = if !had_from && !had_words && !had_run {
+        crate::speech::voice_hints::decode_voice_hints(after_run).0
+    } else {
+        after_run
+    };
+    final_body.to_owned()
+}
+
+fn plain_codex_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let decoded = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed[7..].to_owned())
+    } else {
+        trimmed.to_owned()
+    };
+    crate::platform::strip_windows_verbatim(&decoded)
+}
+
+fn normalize_cwd_for_match(raw: &str) -> String {
+    let plain = plain_codex_path(raw);
+    let resolved = fs::canonicalize(&plain)
+        .map(|p| crate::platform::strip_windows_verbatim(&p.to_string_lossy()))
+        .unwrap_or(plain);
+    let unified = resolved.replace('\\', "/");
+    let trimmed = if unified.len() > 1 {
+        unified.trim_end_matches('/')
+    } else {
+        unified.as_str()
+    };
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+/// Returns every Codex sessions directory PPM searches: managed `codex-accounts/*/sessions`,
+/// `$CODEX_HOME/sessions`, and the ambient `~/.codex/sessions`.
+pub(crate) fn codex_session_roots(ppm_home: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(pool) = ppm_home.join("codex-accounts").canonicalize() {
+        if let Ok(entries) = fs::read_dir(&pool) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path().join("sessions"))
+                .collect();
+            dirs.sort();
+            for root in dirs {
+                if root.canonicalize().ok().as_ref() == Some(&root) && seen.insert(root.clone()) {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    if let Some(root) = sessions_root() {
+        if seen.insert(root.clone()) {
+            roots.push(root);
+        }
+    }
+    // TS `codexSessionsDirs` always includes `~/.codex/sessions` even when `CODEX_HOME` points elsewhere.
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        if let Ok(ambient) = home.join(".codex").join("sessions").canonicalize() {
+            if !ambient.components().any(|v| v.as_os_str() == ".ppm") && seen.insert(ambient.clone()) {
+                roots.push(ambient);
+            }
+        }
+    }
+    roots
+}
+
+/// Reads only the opening `session_meta` record from a rollout file (bounded to 512 KiB).
+/// Returns `(thread_id, cwd, has_parent_thread_id)`.
+fn read_rollout_meta(path: &Path) -> Option<(String, String, bool)> {
+    const MAX_META_SCAN_BYTES: u64 = 512 * 1024;
+    let file = crate::platform::open_regular_nofollow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut reader = BufReader::new(file.take(MAX_META_SCAN_BYTES));
+    let mut line = String::new();
+    for _ in 0..32 {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v["type"] == "session_meta" {
+            let p = &v["payload"];
+            let id = p["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let cwd = p["cwd"].as_str().unwrap_or("").to_owned();
+            let has_parent = p["parent_thread_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
+            return Some((id.to_owned(), cwd, has_parent));
+        }
+    }
+    None
+}
+
+fn index_rollouts_filtered(ppm_home: &Path, project_cwd: Option<&str>) -> std::collections::HashMap<String, PathBuf> {
+    let target_cwd = project_cwd.map(normalize_cwd_for_match);
+    let mut out: std::collections::HashMap<String, (std::time::SystemTime, PathBuf)> =
+        std::collections::HashMap::new();
+    for root in codex_session_roots(ppm_home) {
+        for entry in ignore::WalkBuilder::new(&root)
+            .standard_filters(false)
+            .follow_links(false)
+            .build()
+            .flatten()
+        {
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some(fname) = entry.file_name().to_str() else {
+                continue;
+            };
+            if !fname.starts_with("rollout-") || !fname.ends_with(".jsonl") {
+                continue;
+            }
+            let path = entry.into_path();
+            let Some((id, cwd, has_parent)) = read_rollout_meta(&path) else {
+                continue;
+            };
+            if has_parent {
+                continue;
+            }
+            if let Some(ref want) = target_cwd {
+                if cwd.is_empty() || normalize_cwd_for_match(&cwd) != *want {
+                    continue;
+                }
+            }
+            let mtime = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            match out.entry(id) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((mtime, path));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    if mtime >= o.get().0 {
+                        o.insert((mtime, path));
+                    }
+                }
+            }
+        }
+    }
+    out.into_iter().map(|(k, (_, p))| (k, p)).collect()
+}
+
+/// Indexes all non-subagent Codex rollouts matching `project_cwd` in one pass.
+pub(crate) fn index_project_rollouts(
+    ppm_home: &Path,
+    project_cwd: &str,
+) -> std::collections::HashMap<String, PathBuf> {
+    index_rollouts_filtered(ppm_home, Some(project_cwd))
+}
+
+/// Indexes all non-subagent Codex rollouts across all projects in one pass (used by the snapshot importer).
+pub(crate) fn index_all_rollouts(ppm_home: &Path) -> std::collections::HashMap<String, PathBuf> {
+    index_rollouts_filtered(ppm_home, None)
+}
+
+fn truncate_utf16_ellipsis(s: &str, max_units: usize) -> String {
+    if s.encode_utf16().count() <= max_units {
+        return s.to_owned();
+    }
+    let keep = max_units.saturating_sub(1);
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in s.chars() {
+        let len = ch.len_utf16();
+        if units + len > keep {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    out.push('…');
+    out
+}
+
+fn format_rollout_title(raw: &str) -> Option<String> {
+    let stripped = strip_message_blocks(&crate::basic::turns::strip_shared_context(raw));
+    let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    Some(truncate_utf16_ellipsis(&flat, 80))
+}
+
+fn rollout_user_item_text(item: &Value) -> Option<String> {
+    if item["type"].as_str() != Some("UserMessage") {
+        return None;
+    }
+    let content = &item["content"];
+    let mut body = crate::basic::turns::strip_shared_context(&text(content));
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in content.as_array().into_iter().flatten() {
+        if !matches!(part["type"].as_str(), Some("local_image" | "localImage")) {
+            continue;
+        }
+        let Some(raw_p) = part["path"].as_str() else {
+            continue;
+        };
+        let p = plain_codex_path(raw_p);
+        if p.is_empty() || !seen.insert(p.clone()) {
+            continue;
+        }
+        if !body.contains(&format!(": {p}]")) && !body.contains(&format!("\n{p}\n")) {
+            paths.push(p);
+        }
+    }
+    if !paths.is_empty() {
+        let prefix = paths
+            .into_iter()
+            .map(|p| format!("[Attached image (contents included in this message): {p}]"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        body = if body.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}\n\n{body}")
+        };
+    }
+    (!body.is_empty()).then_some(body)
+}
+
+/// Extracts the first user prompt title from a Codex rollout file, mirroring TS
+/// `codex-rollout-header.ts:readRolloutHeader(..., { withTitle: true })`.
+pub(crate) fn read_rollout_title(path: &Path) -> Option<String> {
+    const MAX_TITLE_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+    const TITLE_SCAN_LINES: usize = 2000;
+    let file = crate::platform::open_regular_nofollow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut reader = BufReader::new(file.take(MAX_TITLE_SCAN_BYTES));
+    let mut line = String::new();
+    let mut saw_meta = false;
+    let mut scanned = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let p = &v["payload"];
+        if v["type"] == "session_meta" && !saw_meta {
+            saw_meta = true;
+            if p["parent_thread_id"].as_str().is_some_and(|s| !s.is_empty()) {
+                return None;
+            }
+            continue;
+        }
+        if !saw_meta || v["type"] != "event_msg" {
+            continue;
+        }
+        scanned += 1;
+        if scanned > TITLE_SCAN_LINES {
+            break;
+        }
+        match p["type"].as_str() {
+            Some("user_message") => {
+                if let Some(msg) = p["message"].as_str() {
+                    if let Some(title) = format_rollout_title(msg) {
+                        return Some(title);
+                    }
+                }
+            }
+            Some("item_completed") => {
+                if let Some(raw) = rollout_user_item_text(&p["item"]) {
+                    if let Some(title) = format_rollout_title(&raw) {
+                        return Some(title);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_rollout_title_strips_context_and_blocks_and_truncates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("rollout-test.jsonl");
+        let shared = "<ppm-shared-context>\nproject rules\n</ppm-shared-context>\n\nFix   the\nlogin bug\n\n<ppm-from-session-v1>\nFrom chat\n{}\n</ppm-from-session-v1>";
+        let lines = format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","payload":{"id":"t1","cwd":"/work/demo"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":shared}}),
+        );
+        fs::write(&p, lines).unwrap();
+        assert_eq!(read_rollout_title(&p).as_deref(), Some("Fix the login bug"));
+
+        let long_msg = "a".repeat(90);
+        let p2 = tmp.path().join("rollout-long.jsonl");
+        let lines2 = format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","payload":{"id":"t2","cwd":"/work/demo"}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":long_msg}]}}}),
+        );
+        fs::write(&p2, lines2).unwrap();
+        assert_eq!(
+            read_rollout_title(&p2).as_deref(),
+            Some(format!("{}…", "a".repeat(79)).as_str())
+        );
+    }
+
+    #[test]
+    fn index_project_rollouts_filters_cwd_and_subagents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let other = tmp.path().join("other");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let ppm_home = tmp.path().join("ppm");
+        let sess_dir = ppm_home.join("codex-accounts").join("acct1").join("sessions").join("2026");
+        fs::create_dir_all(&sess_dir).unwrap();
+
+        let id_ok = "11111111-1111-4111-8111-111111111111";
+        let id_sub = "22222222-2222-4222-8222-222222222222";
+        let id_other = "33333333-3333-4333-8333-333333333333";
+        fs::write(
+            sess_dir.join(format!("rollout-2026-{id_ok}.jsonl")),
+            format!("{}\n", json!({"type":"session_meta","payload":{"id":id_ok,"cwd":proj.to_string_lossy()}})),
+        ).unwrap();
+        fs::write(
+            sess_dir.join(format!("rollout-2026-{id_sub}.jsonl")),
+            format!("{}\n", json!({"type":"session_meta","payload":{"id":id_sub,"cwd":proj.to_string_lossy(),"parent_thread_id":id_ok}})),
+        ).unwrap();
+        fs::write(
+            sess_dir.join(format!("rollout-2026-{id_other}.jsonl")),
+            format!("{}\n", json!({"type":"session_meta","payload":{"id":id_other,"cwd":other.to_string_lossy()}})),
+        ).unwrap();
+
+        let indexed = index_project_rollouts(&ppm_home, &proj.to_string_lossy());
+        assert!(indexed.contains_key(id_ok));
+        assert!(!indexed.contains_key(id_sub));
+        assert!(!indexed.contains_key(id_other));
+    }
 }
