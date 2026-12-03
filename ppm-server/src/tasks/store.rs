@@ -331,30 +331,14 @@ pub fn manager_chat(db: &Connection, project_key: &str) -> Option<ManagerChatInf
 }
 
 pub fn session_info(db: &Connection, session_id: &str) -> Option<SessionInfo> {
-    let row = db
-        .query_row(
-            "SELECT s.project, coalesce(p.path, ''),
-                    coalesce(nullif((SELECT title FROM session_titles WHERE session_id=s.id),''), s.title),
-                    CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END
-             FROM chat_sessions s
-             LEFT JOIN projects p ON p.name = s.project
-             LEFT JOIN codex_sessions c ON c.id = s.id
-             WHERE s.id = ?1 OR c.thread_id = ?1
-             LIMIT 1",
-            [session_id],
-            |r| {
-                Ok(SessionInfo {
-                    project_name: r.get(0)?,
-                    project_path: r.get(1)?,
-                    title: r.get(2)?,
-                    provider_id: r.get(3)?,
-                })
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()?;
-    Some(row)
+    let info = super::resolve_chat_session(db, session_id).ok().flatten()?;
+    let project_name = info.project?;
+    Some(SessionInfo {
+        project_name,
+        project_path: info.project_path.unwrap_or_default(),
+        title: info.title.unwrap_or_default(),
+        provider_id: info.provider_id,
+    })
 }
 
 pub fn link_states_and_jira(

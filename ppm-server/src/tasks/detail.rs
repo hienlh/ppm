@@ -81,12 +81,19 @@ pub(crate) fn link_states(
         let reference = link["ref"].as_str().unwrap_or("");
         let mut state = json!({"kind":kind,"ref":reference,"state":null,"error":null,"checkedAt":null,"changedAt":null});
         if kind == "session" {
-            let session=db.query_row("SELECT s.project,s.title,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=? OR c.thread_id=?1",[reference],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
-            state["state"] = if let Some((project, title, provider)) = session {
-                let phase = chats.phase(&project, reference);
-                json!({"sessionId":reference,"title":title,"providerId":provider,"check":null,"state":if phase["running"]==true{"running"}else{"idle"}})
-            } else {
-                json!({"sessionId":reference,"title":null,"providerId":null,"state":"gone","check":null})
+            let info = resolve_chat_session(db, reference)?;
+            state["state"] = match info.as_ref().and_then(|i| i.project.as_deref().map(|p| (i, p))) {
+                Some((info, project)) => {
+                    let phase = session_phase(chats, project, &info.row_id, &info.live_id);
+                    json!({
+                        "sessionId": info.live_id,
+                        "title": info.title,
+                        "providerId": info.provider_id,
+                        "check": null,
+                        "state": session_state_label(&phase),
+                    })
+                }
+                None => json!({"sessionId":reference,"title":null,"providerId":null,"state":"gone","check":null}),
             };
             state["checkedAt"] = json!(jiff::Timestamp::now().as_millisecond());
         } else if matches!(kind, "jira" | "pr") {

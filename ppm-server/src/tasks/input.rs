@@ -169,27 +169,27 @@ pub(super) fn normalize_with_actor(
         out.push(("parentId".into(), v.clone()));
     }
     if let Some(v) = b.get("workingSessionId") {
-        let id = text("workingSessionId", v, 200, !v.is_null())?;
-        if let Some(id) = id.as_str() {
-            let session=db.query_row("SELECT p.path,p.name,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id OR session_id=?1) FROM chat_sessions s JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1 LIMIT 1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()?;
-            let Some((path, name, design)) = session else {
+        let mut id = text("workingSessionId", v, 200, !v.is_null())?;
+        if let Some(raw_id) = id.as_str() {
+            let Some(info) = resolve_chat_session(db, raw_id)? else {
                 return Err(api::bad(format!(
-                    "No PPM chat {id}: start the chat in PPM first"
+                    "No PPM chat {raw_id}: start the chat in PPM first"
                 )));
             };
-            if path != key {
-                return Err(api::bad(
-                    "The working session must be a chat of the task's own project",
-                ));
-            }
-            if name == "__assistant__" {
+            if info.project.is_none() || info.project.as_deref() == Some("__assistant__") {
                 return Err(api::bad(
                     "A PPM Assistant session cannot be a task's working session",
                 ));
             }
-            if design {
+            if info.project_path.as_deref() != Some(key) {
+                return Err(api::bad(
+                    "The working session must be a chat of the task's own project",
+                ));
+            }
+            if info.is_design {
                 return Err(api::bad("A design chat cannot be a task's working session"));
             }
+            id = json!(info.live_id);
         }
         out.push(("workingSessionId".into(), id));
     }
