@@ -224,6 +224,8 @@ struct SessionState {
     original_mode_id: Option<String>,
     held_keys: HashSet<String>,
     last_clipboard_text: Option<String>,
+    #[cfg(any(windows, test))]
+    input_block_sub: Option<super::win32_input::InputBlockSubscription>,
     closed: bool,
 }
 
@@ -271,15 +273,19 @@ impl RemoteDesktopSession {
         &self,
         display: Option<&RemoteDisplay>,
     ) -> Result<(CaptureInput, Vec<(String, String)>), String> {
-        let rect = display.map(|d| CaptureRect {
-            x: d.x,
-            y: d.y,
-            width: d.width,
-            height: d.height,
-        });
         let plat = host::node_platform();
         match plat {
+            #[cfg(windows)]
+            "win32" => Ok((super::win32_capture::gdigrab_capture_input(display), Vec::new())),
             "linux" => {
+                let rect = display
+                    .filter(|d| d.width > 0 && d.height > 0)
+                    .map(|d| CaptureRect {
+                        x: d.x,
+                        y: d.y,
+                        width: d.width,
+                        height: d.height,
+                    });
                 let Some(session) = self.backend.detect_session() else {
                     return Err("screen capture is not supported on this platform".into());
                 };
@@ -884,9 +890,13 @@ impl RemoteDesktopSession {
                         status.and_then(|s| s.code()).unwrap_or(1)
                     )
                 };
+                #[cfg(windows)]
+                let explained = super::win32_capture::explain_current_capture_failure(&reason);
+                #[cfg(not(windows))]
+                let explained = explain_capture_failure(&reason);
                 sess_w.ws.send_json(&json!({
                     "type": "error",
-                    "message": explain_capture_failure(&reason),
+                    "message": explained,
                 }));
                 sess_w.close("capture-exit");
             }
@@ -1536,13 +1546,42 @@ impl RemoteDesktopSession {
         });
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn attach_input_block_notices(&self) {
+        let ws = self.ws.clone();
+        let (initial, sub) = super::win32_input::on_input_block_change(move |blocked| {
+            ws.send_json(&json!({ "type": "inputBlocked", "blocked": blocked }));
+        });
+        let send_initial = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed {
+                false
+            } else {
+                st.input_block_sub = Some(sub);
+                true
+            }
+        };
+        if send_initial {
+            if let Some(blocked) = initial {
+                self.ws
+                    .send_json(&json!({ "type": "inputBlocked", "blocked": blocked }));
+            }
+        }
+    }
+
     pub fn close(&self, reason: &str) -> Option<Arc<RunningCapture>> {
+        #[cfg(any(windows, test))]
+        let input_block_sub: Option<super::win32_input::InputBlockSubscription>;
         let (cap, aud, rel, ticket, privacy, orig_mode, mut held_keys) = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
                 return None;
             }
             st.closed = true;
+            #[cfg(any(windows, test))]
+            {
+                input_block_sub = st.input_block_sub.take();
+            }
             let held: Vec<String> = st.held_keys.drain().collect();
             (
                 st.capture.take(),
@@ -1554,6 +1593,8 @@ impl RemoteDesktopSession {
                 held,
             )
         };
+        #[cfg(any(windows, test))]
+        drop(input_block_sub);
         // Release privacy grab first so the host is never left locked out.
         if let Some(p) = privacy {
             p.release();
@@ -1683,6 +1724,8 @@ impl RemoteDesktopSessionHub {
                 original_mode_id: None,
                 held_keys: HashSet::new(),
                 last_clipboard_text: None,
+                #[cfg(any(windows, test))]
+                input_block_sub: None,
                 closed: false,
             }),
             exited: Arc::new(Notify::new()),
@@ -1693,6 +1736,8 @@ impl RemoteDesktopSessionHub {
             sess.close("start-failed");
             return Err(e);
         }
+        #[cfg(windows)]
+        sess.attach_input_block_notices();
 
         // Start heartbeat watchdog
         let hb_sess = sess.clone();
@@ -1765,6 +1810,7 @@ mod tests {
                 original_mode_id: None,
                 held_keys: HashSet::new(),
                 last_clipboard_text: None,
+                input_block_sub: None,
                 closed: false,
             }),
             exited: Arc::new(Notify::new()),
@@ -1930,5 +1976,61 @@ mod tests {
         assert_eq!(resumed.len(), 33);
         RemoteDesktopSocketHandle::note_dequeued(&queued, resumed.len());
         assert_eq!(ws.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn input_block_notices_deliver_initial_changes_and_stop_after_close() {
+        use super::super::{
+            win32_input::{
+                block_test_lock, notice_for, publish_input_block, reset_input_block_for_tests,
+                InputBlockReason,
+            },
+            win32_integrity::{ForegroundProcess, INTEGRITY_HIGH},
+        };
+
+        let _lock = block_test_lock();
+        reset_input_block_for_tests();
+        let elevated = ForegroundProcess {
+            pid: 4242,
+            exe: Some("wireguard.exe".into()),
+            integrity: Some(INTEGRITY_HIGH),
+        };
+        // Pre-existing block before session attaches is sent immediately on attach.
+        publish_input_block(notice_for(Some(InputBlockReason::ElevatedWindow), Some(&elevated)));
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, _frame_rx) = mpsc::channel(2);
+        let ws = RemoteDesktopSocketHandle {
+            ctrl_tx,
+            frame_tx,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let sess = test_session(ws, 1_000);
+        sess.attach_input_block_notices();
+
+        let first = match ctrl_rx.try_recv().unwrap() {
+            OutboundControl::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("unexpected ctrl msg: {other:?}"),
+        };
+        assert_eq!(
+            first,
+            json!({ "type": "inputBlocked", "blocked": { "reason": "elevated-window", "app": "wireguard.exe" } })
+        );
+
+        // Clearing the block sends `blocked: null`.
+        publish_input_block(None);
+        let cleared = match ctrl_rx.try_recv().unwrap() {
+            OutboundControl::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("unexpected ctrl msg: {other:?}"),
+        };
+        assert_eq!(cleared, json!({ "type": "inputBlocked", "blocked": null }));
+
+        // After close, further publishes do not reach this session.
+        let _ = sess.close("client-stop");
+        while ctrl_rx.try_recv().is_ok() {}
+        publish_input_block(notice_for(Some(InputBlockReason::ElevatedWindow), Some(&elevated)));
+        assert!(ctrl_rx.try_recv().is_err());
+        reset_input_block_for_tests();
     }
 }

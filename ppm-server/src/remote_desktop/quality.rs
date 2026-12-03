@@ -238,8 +238,7 @@ pub enum CaptureInput {
         display: String,
         rect: Option<CaptureRect>,
     },
-    #[cfg(target_os = "windows")]
-    #[allow(dead_code)] // TS remote-desktop-capture-input.ts; pending Windows capture wiring in session.rs.
+    #[cfg(any(target_os = "windows", test))]
     GdiGrab {
         rect: Option<CaptureRect>,
     },
@@ -275,28 +274,9 @@ pub fn capture_input_args(
     let fps = preset.fps.to_string();
     let mouse = if draw_mouse { "1" } else { "0" };
     match input {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", test))]
         CaptureInput::GdiGrab { rect } => {
-            let mut v = vec![
-                "-f".into(),
-                "gdigrab".into(),
-                "-draw_mouse".into(),
-                mouse.into(),
-                "-framerate".into(),
-                fps,
-            ];
-            if let Some(r) = rect {
-                v.extend([
-                    "-offset_x".into(),
-                    r.x.to_string(),
-                    "-offset_y".into(),
-                    r.y.to_string(),
-                    "-video_size".into(),
-                    format!("{}x{}", r.width, r.height),
-                ]);
-            }
-            v.extend(["-i".into(), "desktop".into()]);
-            v
+            super::win32_capture::gdigrab_input_args(rect.as_ref(), preset, draw_mouse)
         }
         #[cfg(target_os = "macos")]
         CaptureInput::AvFoundation { screen } => vec![

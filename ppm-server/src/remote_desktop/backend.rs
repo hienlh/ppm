@@ -1948,15 +1948,19 @@ mod linux_real {
 #[cfg(not(target_os = "linux"))]
 mod linux_real {
     use super::*;
+    #[cfg(not(windows))]
     pub fn x11_inject_pointer(_: &str, _: f64, _: f64, _: Option<&str>, _: Option<bool>, _: Option<&RemoteDisplay>) -> Result<(), String> {
         Err("input injection unavailable on this platform".into())
     }
+    #[cfg(not(windows))]
     pub fn x11_inject_wheel(_: &str, _: f64) -> Result<(), String> {
         Err("input injection unavailable on this platform".into())
     }
+    #[cfg(not(windows))]
     pub fn x11_inject_key(_: &str, _: &str, _: bool) -> Result<bool, String> {
         Err("input injection unavailable on this platform".into())
     }
+    #[cfg(not(windows))]
     pub fn x11_release_all_modifiers(_: &str) -> Result<(), String> {
         Ok(())
     }
@@ -1969,18 +1973,23 @@ mod linux_real {
     pub fn x11_set_resolution(_: &str, _: &str) -> SetResolutionResult {
         SetResolutionResult { ok: false, width: 0, height: 0, error: Some("Only implemented on Linux (X11) so far.".into()) }
     }
+    #[cfg(not(windows))]
     pub fn uinput_inject_pointer(_: f64, _: f64, _: Option<&str>, _: Option<bool>) -> Result<(), String> {
         Err("uinput unavailable".into())
     }
+    #[cfg(not(windows))]
     pub fn uinput_inject_wheel(_: f64) -> Result<(), String> {
         Err("uinput unavailable".into())
     }
+    #[cfg(not(windows))]
     pub fn uinput_inject_key(_: &str, _: bool) -> Result<bool, String> {
         Err("uinput unavailable".into())
     }
+    #[cfg(not(windows))]
     pub fn uinput_release_all_modifiers() -> Result<(), String> {
         Ok(())
     }
+    #[cfg(not(windows))]
     pub fn uinput_release() {}
     pub fn start_portal_blocking(_: &Path, _: bool) -> Result<PortalHandle, String> {
         Err("Wayland portal is Linux-only".into())
@@ -2094,7 +2103,14 @@ impl HostBackend for SystemHostBackend {
     }
 
     fn input_available(&self) -> bool {
-        detect_linux_session().is_some()
+        #[cfg(windows)]
+        {
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            detect_linux_session().is_some()
+        }
     }
 
     fn inject_pointer(
@@ -2105,6 +2121,11 @@ impl HostBackend for SystemHostBackend {
         down: Option<bool>,
         display: Option<&RemoteDisplay>,
     ) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            super::win32_input::inject_pointer(x_frac, y_frac, button, down, display)
+        }
+        #[cfg(not(windows))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => {
                 linux_real::x11_inject_pointer(&d, x_frac, y_frac, button, down, display)
@@ -2117,6 +2138,11 @@ impl HostBackend for SystemHostBackend {
     }
 
     fn inject_wheel(&self, dy: f64) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            super::win32_input::inject_wheel(dy)
+        }
+        #[cfg(not(windows))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_inject_wheel(&d, dy),
             Some(LinuxSession::Wayland { .. }) => linux_real::uinput_inject_wheel(dy),
@@ -2125,6 +2151,11 @@ impl HostBackend for SystemHostBackend {
     }
 
     fn inject_key(&self, code: &str, down: bool) -> Result<bool, String> {
+        #[cfg(windows)]
+        {
+            super::win32_input::inject_key(code, down)
+        }
+        #[cfg(not(windows))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_inject_key(&d, code, down),
             Some(LinuxSession::Wayland { .. }) => linux_real::uinput_inject_key(code, down),
@@ -2132,12 +2163,25 @@ impl HostBackend for SystemHostBackend {
         }
     }
 
-    fn inject_text(&self, _text: &str) -> Result<bool, String> {
-        // X11/Wayland text injection falls back to per-key or clipboard on the client.
-        Ok(false)
+    fn inject_text(&self, text: &str) -> Result<bool, String> {
+        #[cfg(windows)]
+        {
+            super::win32_input::inject_text(text)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = text;
+            // X11/Wayland text injection falls back to per-key or clipboard on the client.
+            Ok(false)
+        }
     }
 
     fn release_all_modifiers(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            super::win32_input::release_all_modifiers()
+        }
+        #[cfg(not(windows))]
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_release_all_modifiers(&d),
             Some(LinuxSession::Wayland { .. }) => linux_real::uinput_release_all_modifiers(),
@@ -2146,6 +2190,7 @@ impl HostBackend for SystemHostBackend {
     }
 
     fn release_input(&self) {
+        #[cfg(not(windows))]
         linux_real::uinput_release();
     }
 
