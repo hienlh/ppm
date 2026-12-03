@@ -128,6 +128,8 @@ function parseJson(raw) {
 // 1. Offline direct-fallback parity (all 6 groups)
 // =========================================================================
 const results = { ts: {}, rs: {} };
+const regress = { ts: {}, rs: {} };
+const noBanner = (t) => t.replace(/^ {2}PPM v.*\n\n?/m, "");
 
 for (const side of SIDES) {
   // ---- theme ----
@@ -333,6 +335,31 @@ for (const side of SIDES) {
     { kbEmpty, kbSetAiRefused, kbSetBadId, kbSet, kbList, kbResetOne, kbResetEmpty },
   );
 
+  // Regression (review hold on 93cb235d): `reset ''` chooses every key (truthiness) but prints the
+  // raw empty operand (`command ?? count`) => "Reset: " with nothing after it.
+  await runCli(side, ["keybindings", "set", "open-chat", "Mod+Shift+L"]);
+  await runCli(side, ["keybindings", "set", "toggle-sidebar", "Mod+B"]);
+  const kbResetBlank = await runCli(side, ["keybindings", "reset", ""]);
+  const kbAfterBlank = await runCli(side, ["keybindings", "list", "--json"]);
+  regress[side].kbResetBlank = { exitCode: kbResetBlank.exitCode, stdout: noBanner(kbResetBlank.stdout) };
+  check(
+    `${side}: keybindings reset '' resets all keys and prints "Reset: " with the raw operand`,
+    kbResetBlank.exitCode === 0 &&
+      noBanner(kbResetBlank.stdout) === "Reset: \n" &&
+      kbAfterBlank.stdout.trim() === "{}",
+    { kbResetBlank, kbAfterBlank },
+  );
+
+  // Regression: a path through a regular file is ENOTDIR with the absolute path, as Node prints it.
+  const themeNotDir = await runCli(side, ["theme", "import", `${themeFixturePath}/child`]);
+  regress[side].themeNotDir = themeNotDir;
+  check(
+    `${side}: theme import <file>/child fails with the Node ENOTDIR text and path`,
+    themeNotDir.exitCode === 1 &&
+      themeNotDir.stderr.includes(`ENOTDIR: not a directory, open '${themeFixturePath}/child'`),
+    themeNotDir,
+  );
+
   // ---- proxy ----
   const proxyGet = await runCli(side, ["proxy", "get"]);
   const proxyGetJson = await runCli(side, ["proxy", "get", "--json"]);
@@ -478,6 +505,12 @@ check(
   JSON.stringify(results.ts.themeGetJson) === JSON.stringify(results.rs.themeGetJson) &&
     JSON.stringify(results.ts.parsedFiles) === JSON.stringify(results.rs.parsedFiles),
   results,
+);
+
+check(
+  "ts == rs: keybindings reset '' and theme import ENOTDIR print the same bytes",
+  JSON.stringify(regress.ts) === JSON.stringify(regress.rs),
+  regress,
 );
 
 // =========================================================================

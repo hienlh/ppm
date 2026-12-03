@@ -385,6 +385,7 @@ fn node_read_error(e: &std::io::Error, abs: &Path) -> String {
     match e.raw_os_error() {
         Some(2) => format!("ENOENT: no such file or directory, open '{}'", abs.display()),
         Some(13) => format!("EACCES: permission denied, open '{}'", abs.display()),
+        Some(20) => format!("ENOTDIR: not a directory, open '{}'", abs.display()),
         Some(21) => "EISDIR: illegal operation on a directory, read".to_owned(),
         _ => e.to_string(),
     }
@@ -763,9 +764,10 @@ async fn keybindings_set(client: &mut CliClient, m: &Matches) {
 
 async fn keybindings_reset(client: &mut CliClient, m: &Matches) {
     refuse_in_ai_chat("A keyboard shortcut", KEYBINDINGS_WHERE);
-    // `command ? [command] : …`: an empty operand is no operand.
-    let command = m.arg(0).filter(|c| !c.is_empty());
-    let ids: Vec<String> = match command {
+    // `command ? [command] : …` decides on truthiness (an empty operand is no operand), but the
+    // output prints `command ?? count`, so the raw empty operand survives into "Reset: ".
+    let command = m.arg(0);
+    let ids: Vec<String> = match command.filter(|c| !c.is_empty()) {
         Some(c) => vec![c.to_owned()],
         None => {
             let overrides = call(client, "GET", "/keybindings", None, DEFAULT_TIMEOUT).await;
