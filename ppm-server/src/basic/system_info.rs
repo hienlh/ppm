@@ -79,6 +79,11 @@ struct Run {
 async fn run(argv: &[&str], timeout_ms: u64) -> Run {
     let mut command = tokio::process::Command::new(argv[0]);
     command.args(&argv[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let child = match command.spawn() {
         Ok(child) => child,
         Err(_) => return Run { stdout: String::new(), stderr: format!("Executable not found in $PATH: \"{}\"", argv[0]), code: None, timed_out: false },
@@ -425,8 +430,13 @@ fn host_cache() -> &'static tokio::sync::Mutex<Option<HostCache>> {
     CACHE.get_or_init(Default::default)
 }
 
-fn is_directory(path: &str) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+async fn is_directory_async(path: String) -> bool {
+    let task = tokio::task::spawn_blocking(move || std::fs::metadata(&path).is_ok_and(|m| m.is_dir()));
+    tokio::time::timeout(Duration::from_millis(2000), task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(false)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -449,12 +459,322 @@ fn percent_encoding_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn drives(warnings: &mut Vec<String>) -> Vec<Value> {
+fn fmt_exit_code(code: Option<i32>) -> String {
+    code.map_or_else(|| "null".to_string(), |c| c.to_string())
+}
+
+// ---- Windows host info (`host-drives.ts`, `host-known-folders.ts`, `pinned-windows-quick-access.ts`)
+
+const WIN_LETTER_TIMEOUT_MS: u64 = 1500;
+const WIN_PROBE_CONCURRENCY: usize = 4;
+const HOST_PROVIDER_TIMEOUT_MS: u64 = 5000;
+const WIN_CIM_SCRIPT: &str =
+    "Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,DriveType,VolumeName | ConvertTo-Json -Compress";
+const WIN_KNOWN_FOLDERS_SCRIPT: &str = "\
+$r = [ordered]@{}\n\
+$r.desktop = [Environment]::GetFolderPath('Desktop')\n\
+$r.documents = [Environment]::GetFolderPath('MyDocuments')\n\
+$r.pictures = [Environment]::GetFolderPath('MyPictures')\n\
+$r.music = [Environment]::GetFolderPath('MyMusic')\n\
+$r.videos = [Environment]::GetFolderPath('MyVideos')\n\
+$reg = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders' -ErrorAction SilentlyContinue\n\
+$dl = $reg.'{374DE290-123F-4565-9164-39C4925E467B}'\n\
+if ($dl) { $r.downloads = [Environment]::ExpandEnvironmentVariables($dl) }\n\
+$r | ConvertTo-Json -Compress";
+const WIN_QUICK_ACCESS_SCRIPT: &str = "\
+$items = (New-Object -ComObject Shell.Application).Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items()\n\
+$result = foreach ($i in $items) {\n\
+  if ($i.IsFolder) {\n\
+    [PSCustomObject]@{ Name = $i.Name; Path = $i.Path; Pinned = $i.ExtendedProperty('System.Home.IsPinned') }\n\
+  }\n\
+}\n\
+$arr = @($result)\n\
+$json = $arr | ConvertTo-Json -Compress\n\
+if ($arr.Count -le 1) { $json = '[' + $json + ']' }\n\
+Write-Output $json";
+
+fn drive_kind_from_cim_type(t: i64) -> &'static str {
+    match t {
+        2 => "removable",
+        3 => "fixed",
+        4 => "network",
+        _ => "unknown",
+    }
+}
+
+fn parse_windows_cim_drives(res: &Run, warnings: &mut Vec<String>) -> (Vec<Value>, HashSet<String>, bool) {
+    if res.timed_out || res.code != Some(0) {
+        let why = if res.timed_out {
+            "timed out".to_string()
+        } else {
+            format!("exited {}", fmt_exit_code(res.code))
+        };
+        warnings.push(format!("drives: Get-CimInstance Win32_LogicalDisk {why}, drive kind unknown"));
+        return (Vec::new(), HashSet::new(), false);
+    }
+    let trimmed = res.stdout.trim().trim_start_matches('\u{feff}');
+    let parsed: Value = match serde_json::from_str(if trimmed.is_empty() { "[]" } else { trimmed }) {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("drives: Get-CimInstance Win32_LogicalDisk failed ({e}), drive kind unknown"));
+            return (Vec::new(), HashSet::new(), false);
+        }
+    };
+    let rows: Vec<&Value> = match &parsed {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![&parsed],
+        Value::Null => Vec::new(),
+        _ => {
+            warnings.push("drives: Get-CimInstance Win32_LogicalDisk failed (unexpected JSON shape), drive kind unknown".into());
+            return (Vec::new(), HashSet::new(), false);
+        }
+    };
+
+    let mut drives = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for row in rows {
+        let Some(device_id) = row.get("DeviceID").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let drive_type = row.get("DriveType").and_then(Value::as_i64).unwrap_or(0);
+        let label = row
+            .get("VolumeName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let mut obj = Map::new();
+        obj.insert("name".into(), json!(device_id));
+        obj.insert("path".into(), json!(format!("{device_id}\\")));
+        obj.insert("kind".into(), json!(drive_kind_from_cim_type(drive_type)));
+        if let Some(lbl) = label {
+            obj.insert("label".into(), json!(lbl));
+        }
+        seen_ids.insert(device_id.to_ascii_uppercase());
+        drives.push(Value::Object(obj));
+    }
+    (drives, seen_ids, true)
+}
+
+async fn windows_drives_with<F, Fut>(
+    cim_res: Run,
+    warnings: &mut Vec<String>,
+    probe_letter: F,
+) -> Vec<Value>
+where
+    F: Fn(char) -> Fut + Sync,
+    Fut: std::future::Future<Output = bool> + Send,
+{
+    let (mut drives, cim_ids, cim_ok) = parse_windows_cim_drives(&cim_res, warnings);
+    let letters_to_probe: Vec<char> = ('A'..='Z')
+        .filter(|l| !cim_ok || !cim_ids.contains(&format!("{l}:")))
+        .collect();
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(WIN_PROBE_CONCURRENCY));
+    let probe_futs = letters_to_probe.into_iter().map(|letter| {
+        let sem = std::sync::Arc::clone(&sem);
+        let probe = &probe_letter;
+        async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let ok = tokio::time::timeout(Duration::from_millis(WIN_LETTER_TIMEOUT_MS), probe(letter))
+                .await
+                .unwrap_or(false);
+            ok.then_some(letter)
+        }
+    });
+    for found in futures_util::future::join_all(probe_futs).await.into_iter().flatten() {
+        drives.push(json!({
+            "name": format!("{found}:"),
+            "path": format!("{found}:\\"),
+            "kind": "unknown"
+        }));
+    }
+    drives
+}
+
+async fn windows_drives(warnings: &mut Vec<String>) -> Vec<Value> {
+    let cim_res = run(
+        &[
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            WIN_CIM_SCRIPT,
+        ],
+        5000,
+    )
+    .await;
+    windows_drives_with(cim_res, warnings, |letter| async move {
+        let root = format!("{letter}:\\");
+        tokio::task::spawn_blocking(move || std::fs::metadata(&root).is_ok())
+            .await
+            .unwrap_or(false)
+    })
+    .await
+}
+
+fn parse_windows_known_folders(res: &Run, warnings: &mut Vec<String>) -> Vec<Value> {
+    const WIN_FOLDERS: [(&str, &str); 6] = [
+        ("desktop", "Desktop"),
+        ("documents", "Documents"),
+        ("pictures", "Pictures"),
+        ("music", "Music"),
+        ("videos", "Videos"),
+        ("downloads", "Downloads"),
+    ];
+    if res.timed_out || res.code != Some(0) {
+        let why = if res.timed_out {
+            "timed out".to_string()
+        } else {
+            format!("exited {}", fmt_exit_code(res.code))
+        };
+        warnings.push(format!("knownFolders: PowerShell {why}"));
+        return Vec::new();
+    }
+    let trimmed = res.stdout.trim().trim_start_matches('\u{feff}');
+    let parsed: Value = match serde_json::from_str(if trimmed.is_empty() { "{}" } else { trimmed }) {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("knownFolders: PowerShell failed ({e})"));
+            return Vec::new();
+        }
+    };
+    let Some(map) = parsed.as_object() else {
+        warnings.push("knownFolders: PowerShell failed (unexpected JSON shape)".into());
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, name) in WIN_FOLDERS {
+        if let Some(path) = map.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.push(json!({"key": key, "name": name, "path": path}));
+        }
+    }
+    out
+}
+
+async fn windows_known_folders(warnings: &mut Vec<String>) -> Vec<Value> {
+    let res = run(
+        &[
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            WIN_KNOWN_FOLDERS_SCRIPT,
+        ],
+        5000,
+    )
+    .await;
+    parse_windows_known_folders(&res, warnings)
+}
+
+fn is_windows_quick_access_pinned(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => s == "True" || s == "true",
+        _ => false,
+    }
+}
+
+fn parse_windows_quick_access_candidates(res: &Run, warnings: &mut Vec<String>) -> Vec<(String, String)> {
+    if res.timed_out || res.code != Some(0) {
+        let why = if res.timed_out {
+            "timed out".to_string()
+        } else {
+            format!("exited {}", fmt_exit_code(res.code))
+        };
+        warnings.push(format!("pinned: Quick Access {why}"));
+        return Vec::new();
+    }
+    let trimmed = res.stdout.trim().trim_start_matches('\u{feff}');
+    let parsed: Value = match serde_json::from_str(if trimmed.is_empty() { "[]" } else { trimmed }) {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("pinned: Quick Access JSON parse failed ({e})"));
+            return Vec::new();
+        }
+    };
+    let items: Vec<&Value> = match &parsed {
+        Value::Array(arr) => arr.iter().filter(|x| !x.is_null()).collect(),
+        Value::Object(_) => vec![&parsed],
+        Value::Null => Vec::new(),
+        _ => {
+            warnings.push("pinned: Quick Access JSON parse failed (unexpected JSON shape)".into());
+            return Vec::new();
+        }
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(name) = item.get("Name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(path) = item.get("Path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !is_windows_quick_access_pinned(item.get("Pinned")) {
+            continue;
+        }
+        if seen.insert(path.to_ascii_lowercase()) {
+            out.push((name.to_string(), path.to_string()));
+        }
+    }
+    out
+}
+
+async fn windows_quick_access_pinned_with<F, Fut>(
+    res: Run,
+    warnings: &mut Vec<String>,
+    is_dir: F,
+) -> Vec<Value>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let candidates = parse_windows_quick_access_candidates(&res, warnings);
+    let checks = candidates.into_iter().map(|(name, path)| {
+        let is_dir = &is_dir;
+        async move {
+            if is_dir(path.clone()).await {
+                Some(json!({"name": name, "path": path, "source": "quick-access"}))
+            } else {
+                None
+            }
+        }
+    });
+    futures_util::future::join_all(checks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+async fn windows_quick_access_pinned(warnings: &mut Vec<String>) -> Vec<Value> {
+    let res = run(
+        &[
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            WIN_QUICK_ACCESS_SCRIPT,
+        ],
+        5000,
+    )
+    .await;
+    windows_quick_access_pinned_with(res, warnings, is_directory_async).await
+}
+
+// ---- Linux host info
+
+async fn linux_drives(warnings: &mut Vec<String>) -> Vec<Value> {
     let mut drives = vec![json!({"name": "/", "path": "/", "kind": "fixed"})];
     let mut entries: Vec<(String, String)> = Vec::new();
     let res = run(&["findmnt", "-J", "--real", "-o", "TARGET,SOURCE,FSTYPE"], 5000).await;
     let parsed = if res.timed_out || res.code != Some(0) {
-        Err(if res.timed_out { "timed out".to_string() } else { format!("exited {}", res.code.map_or("null".to_string(), |c| c.to_string())) })
+        Err(if res.timed_out { "timed out".to_string() } else { format!("exited {}", fmt_exit_code(res.code)) })
     } else {
         serde_json::from_str::<Value>(&res.stdout).map_err(|e| e.to_string())
     };
@@ -495,7 +815,7 @@ async fn drives(warnings: &mut Vec<String>) -> Vec<Value> {
     drives
 }
 
-async fn known_folders(home: &str, warnings: &mut Vec<String>) -> Vec<Value> {
+async fn linux_known_folders(home: &str, warnings: &mut Vec<String>) -> Vec<Value> {
     const FOLDERS: [(&str, &str, &str); 6] = [("desktop", "Desktop", "DESKTOP"), ("documents", "Documents", "DOCUMENTS"), ("downloads", "Downloads", "DOWNLOAD"), ("pictures", "Pictures", "PICTURES"), ("music", "Music", "MUSIC"), ("videos", "Videos", "VIDEOS")];
     let mut fallback: Option<HashMap<String, String>> = None;
     let mut out = Vec::new();
@@ -534,7 +854,7 @@ async fn known_folders(home: &str, warnings: &mut Vec<String>) -> Vec<Value> {
     out
 }
 
-fn pinned(home: &str, warnings: &mut Vec<String>) -> Vec<Value> {
+fn linux_pinned(home: &str, warnings: &mut Vec<String>) -> Vec<Value> {
     let mut gtk: Vec<(String, String, &str)> = Vec::new();
     let mut found = false;
     for file in [format!("{home}/.config/gtk-3.0/bookmarks"), format!("{home}/.config/gtk-4.0/bookmarks")] {
@@ -579,16 +899,204 @@ fn pinned(home: &str, warnings: &mut Vec<String>) -> Vec<Value> {
     out
 }
 
+fn host_platform() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+fn host_homedir() -> String {
+    #[cfg(windows)]
+    {
+        if let Ok(p) = std::env::var("USERPROFILE") {
+            if !p.is_empty() {
+                return p;
+            }
+        }
+        if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+            if !drive.is_empty() && !path.is_empty() {
+                return format!("{drive}{path}");
+            }
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "C:\\".into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "/root".into())
+    }
+}
+
+#[cfg(windows)]
+fn host_hostname() -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetComputerNameExW(name_type: u32, lp_buffer: *mut u16, n_size: *mut u32) -> i32;
+    }
+    const COMPUTER_NAME_DNS_HOSTNAME: u32 = 1;
+    let mut len: u32 = 0;
+    unsafe { GetComputerNameExW(COMPUTER_NAME_DNS_HOSTNAME, std::ptr::null_mut(), &mut len) };
+    if len > 0 && len <= 4096 {
+        let mut buf = vec![0u16; len as usize];
+        let ok = unsafe { GetComputerNameExW(COMPUTER_NAME_DNS_HOSTNAME, buf.as_mut_ptr(), &mut len) };
+        if ok != 0 {
+            let n = (len as usize).min(buf.len());
+            let name = String::from_utf16_lossy(&buf[..n])
+                .trim_end_matches('\0')
+                .to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn host_hostname() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        read("/proc/sys/kernel/hostname")
+            .map(|h| h.trim().to_string())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+async fn filter_existing_dirs<F, Fut>(items: Vec<Value>, is_dir: &F) -> Vec<Value>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let futs = items.into_iter().map(|item| async move {
+        let p = item["path"].as_str().unwrap_or("").to_string();
+        if !p.is_empty() && is_dir(p).await {
+            Some(item)
+        } else {
+            None
+        }
+    });
+    futures_util::future::join_all(futs).await.into_iter().flatten().collect()
+}
+
+async fn assemble_host_info<F, Fut>(
+    platform: &'static str,
+    home: String,
+    hostname: String,
+    drives: Vec<Value>,
+    raw_known: Vec<Value>,
+    raw_pinned: Vec<Value>,
+    warnings: Vec<String>,
+    is_dir: F,
+) -> Value
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let sep = if platform == "win32" { "\\" } else { "/" };
+    let known = filter_existing_dirs(raw_known, &is_dir).await;
+    let norm = |p: &str| {
+        if platform == "win32" {
+            p.to_ascii_lowercase()
+        } else {
+            p.to_string()
+        }
+    };
+    let known_paths: HashSet<String> = known
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .map(norm)
+        .collect();
+    let deduped_pins: Vec<Value> = raw_pinned
+        .into_iter()
+        .filter(|p| {
+            p["path"]
+                .as_str()
+                .is_some_and(|path| !known_paths.contains(&norm(path)))
+        })
+        .collect();
+    let pins = filter_existing_dirs(deduped_pins, &is_dir).await;
+    json!({
+        "platform": platform,
+        "sep": sep,
+        "homedir": home,
+        "hostname": hostname,
+        "drives": drives,
+        "knownFolders": known,
+        "pinned": pins,
+        "warnings": warnings,
+    })
+}
+
+async fn with_provider_timeout<F>(
+    label: &str,
+    timeout_ms: u64,
+    fut: F,
+) -> (Vec<Value>, Vec<String>)
+where
+    F: std::future::Future<Output = (Vec<Value>, Vec<String>)>,
+{
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+        Ok(res) => res,
+        Err(_) => (
+            Vec::new(),
+            vec![format!("{label}: provider timed out after {timeout_ms}ms")],
+        ),
+    }
+}
+
 async fn build_host() -> Value {
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "/root".into());
-    let hostname = read("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
-    let mut warnings = Vec::new();
-    let drives = drives(&mut warnings).await;
-    let known = known_folders(&home, &mut warnings).await;
-    let known: Vec<Value> = known.into_iter().filter(|f| is_directory(f["path"].as_str().unwrap_or(""))).collect();
-    let known_paths: HashSet<String> = known.iter().map(|f| f["path"].as_str().unwrap_or("").to_string()).collect();
-    let pins: Vec<Value> = pinned(&home, &mut warnings).into_iter().filter(|p| !known_paths.contains(p["path"].as_str().unwrap_or("")) && is_directory(p["path"].as_str().unwrap_or(""))).collect();
-    json!({"platform": "linux", "sep": "/", "homedir": home, "hostname": hostname, "drives": drives, "knownFolders": known, "pinned": pins, "warnings": warnings})
+    let platform = host_platform();
+    let home = host_homedir();
+    let hostname = host_hostname();
+    let (drives, raw_known, raw_pinned, warnings) = match platform {
+        "win32" => {
+            let (d, k, p) = tokio::join!(
+                with_provider_timeout("drives", HOST_PROVIDER_TIMEOUT_MS, async {
+                    let mut w = Vec::new();
+                    let out = windows_drives(&mut w).await;
+                    (out, w)
+                }),
+                with_provider_timeout("knownFolders", HOST_PROVIDER_TIMEOUT_MS, async {
+                    let mut w = Vec::new();
+                    let out = windows_known_folders(&mut w).await;
+                    (out, w)
+                }),
+                with_provider_timeout("pinned", HOST_PROVIDER_TIMEOUT_MS, async {
+                    let mut w = Vec::new();
+                    let out = windows_quick_access_pinned(&mut w).await;
+                    (out, w)
+                }),
+            );
+            let mut warnings = d.1;
+            warnings.extend(k.1);
+            warnings.extend(p.1);
+            (d.0, k.0, p.0, warnings)
+        }
+        _ => {
+            let mut warnings = Vec::new();
+            let drives = linux_drives(&mut warnings).await;
+            let known = linux_known_folders(&home, &mut warnings).await;
+            let pins = linux_pinned(&home, &mut warnings);
+            (drives, known, pins, warnings)
+        }
+    };
+    assemble_host_info(platform, home, hostname, drives, raw_known, raw_pinned, warnings, is_directory_async).await
 }
 
 /// Cached for 60 s; `?refresh=true` rebuilds, but at most once in 5 s.
@@ -1051,3 +1559,282 @@ async fn service_action(headers: HeaderMap, Path((scope, unit, action)): Path<(S
 
 #[allow(dead_code)]
 fn unused(_: Failure) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn ok_run(stdout: &str) -> Run {
+        Run {
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            code: Some(0),
+            timed_out: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_drives_merges_cim_kinds_labels_and_skips_confirmed_letters() {
+        let cim = ok_run(
+            "\u{feff}[\
+                {\"DeviceID\":\"C:\",\"DriveType\":3,\"VolumeName\":\"System\"},\
+                {\"DeviceID\":\"D:\",\"DriveType\":2,\"VolumeName\":\"\"},\
+                {\"DeviceID\":\"Z:\",\"DriveType\":4,\"VolumeName\":\"Share\"},\
+                {\"DeviceID\":\"E:\",\"DriveType\":5,\"VolumeName\":null}\
+            ]",
+        );
+        let mut warnings = Vec::new();
+        let probed = Arc::new(Mutex::new(Vec::<char>::new()));
+        let probed_clone = Arc::clone(&probed);
+        let drives = windows_drives_with(cim, &mut warnings, move |letter| {
+            let probed = Arc::clone(&probed_clone);
+            async move {
+                probed.lock().unwrap().push(letter);
+                letter == 'M'
+            }
+        })
+        .await;
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let probed_letters = probed.lock().unwrap();
+        assert!(!probed_letters.contains(&'C'));
+        assert!(!probed_letters.contains(&'D'));
+        assert!(!probed_letters.contains(&'E'));
+        assert!(!probed_letters.contains(&'Z'));
+        assert!(probed_letters.contains(&'M'));
+
+        assert_eq!(drives.len(), 5);
+        assert_eq!(drives[0], json!({"name": "C:", "path": "C:\\", "kind": "fixed", "label": "System"}));
+        assert_eq!(drives[1], json!({"name": "D:", "path": "D:\\", "kind": "removable"}));
+        assert_eq!(drives[2], json!({"name": "Z:", "path": "Z:\\", "kind": "network", "label": "Share"}));
+        assert_eq!(drives[3], json!({"name": "E:", "path": "E:\\", "kind": "unknown"}));
+        assert_eq!(drives[4], json!({"name": "M:", "path": "M:\\", "kind": "unknown"}));
+    }
+
+    #[tokio::test]
+    async fn windows_drives_handles_single_cim_object_and_falls_back_when_cim_fails() {
+        // Single-object JSON from ConvertTo-Json when only one logical disk exists.
+        let single = ok_run("{\"DeviceID\":\"C:\",\"DriveType\":3,\"VolumeName\":\"OS\"}");
+        let mut warnings = Vec::new();
+        let drives = windows_drives_with(single, &mut warnings, |_| async { false }).await;
+        assert!(warnings.is_empty());
+        assert_eq!(drives, vec![json!({"name": "C:", "path": "C:\\", "kind": "fixed", "label": "OS"})]);
+
+        // CIM timeout falls back to probing all 26 letters and records warning.
+        let timed_out = Run {
+            stdout: String::new(),
+            stderr: String::new(),
+            code: None,
+            timed_out: true,
+        };
+        let mut warnings = Vec::new();
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let count_ref = Arc::clone(&probe_count);
+        let drives = windows_drives_with(timed_out, &mut warnings, move |letter| {
+            let c = Arc::clone(&count_ref);
+            async move {
+                c.fetch_add(1, Ordering::Relaxed);
+                letter == 'C' || letter == 'F'
+            }
+        })
+        .await;
+        assert_eq!(probe_count.load(Ordering::Relaxed), 26);
+        assert_eq!(
+            warnings,
+            vec!["drives: Get-CimInstance Win32_LogicalDisk timed out, drive kind unknown"]
+        );
+        assert_eq!(
+            drives,
+            vec![
+                json!({"name": "C:", "path": "C:\\", "kind": "unknown"}),
+                json!({"name": "F:", "path": "F:\\", "kind": "unknown"}),
+            ]
+        );
+
+        // Bad JSON warning + exit code warning.
+        let mut w_bad = Vec::new();
+        let (_, _, ok_bad) = parse_windows_cim_drives(&ok_run("{not-json"), &mut w_bad);
+        assert!(!ok_bad);
+        assert!(w_bad[0].starts_with("drives: Get-CimInstance Win32_LogicalDisk failed ("));
+
+        let mut w_exit = Vec::new();
+        let failed = Run {
+            stdout: String::new(),
+            stderr: "denied".into(),
+            code: Some(1),
+            timed_out: false,
+        };
+        let (_, _, ok_exit) = parse_windows_cim_drives(&failed, &mut w_exit);
+        assert!(!ok_exit);
+        assert_eq!(
+            w_exit,
+            vec!["drives: Get-CimInstance Win32_LogicalDisk exited 1, drive kind unknown"]
+        );
+    }
+
+    #[test]
+    fn windows_known_folders_parses_ordered_entries_and_warnings() {
+        let ps = ok_run(
+            "\u{feff}{\
+                \"downloads\":\"C:\\\\Users\\\\alice\\\\Downloads\",\
+                \"desktop\":\"C:\\\\Users\\\\alice\\\\OneDrive\\\\Desktop\",\
+                \"documents\":\"C:\\\\Users\\\\alice\\\\Documents\",\
+                \"pictures\":\"\",\
+                \"music\":null,\
+                \"videos\":\"D:\\\\Videos\"\
+            }",
+        );
+        let mut warnings = Vec::new();
+        let folders = parse_windows_known_folders(&ps, &mut warnings);
+        assert!(warnings.is_empty());
+        assert_eq!(
+            folders,
+            vec![
+                json!({"key": "desktop", "name": "Desktop", "path": "C:\\Users\\alice\\OneDrive\\Desktop"}),
+                json!({"key": "documents", "name": "Documents", "path": "C:\\Users\\alice\\Documents"}),
+                json!({"key": "videos", "name": "Videos", "path": "D:\\Videos"}),
+                json!({"key": "downloads", "name": "Downloads", "path": "C:\\Users\\alice\\Downloads"}),
+            ]
+        );
+
+        let mut w_to = Vec::new();
+        assert!(parse_windows_known_folders(
+            &Run { stdout: String::new(), stderr: String::new(), code: None, timed_out: true },
+            &mut w_to,
+        )
+        .is_empty());
+        assert_eq!(w_to, vec!["knownFolders: PowerShell timed out"]);
+
+        let mut w_code = Vec::new();
+        assert!(parse_windows_known_folders(
+            &Run { stdout: String::new(), stderr: String::new(), code: Some(2), timed_out: false },
+            &mut w_code,
+        )
+        .is_empty());
+        assert_eq!(w_code, vec!["knownFolders: PowerShell exited 2"]);
+
+        let mut w_json = Vec::new();
+        assert!(parse_windows_known_folders(&ok_run("not json"), &mut w_json).is_empty());
+        assert!(w_json[0].starts_with("knownFolders: PowerShell failed ("));
+    }
+
+    #[tokio::test]
+    async fn windows_quick_access_filters_unpinned_archives_and_stale_entries() {
+        let ps = ok_run(
+            "[\
+                null,\
+                {\"Name\":\"Projects\",\"Path\":\"C:\\\\Users\\\\alice\\\\Projects\",\"Pinned\":true},\
+                {\"Name\":\"FrequentOnly\",\"Path\":\"C:\\\\Temp\",\"Pinned\":false},\
+                {\"Name\":\"StringTrue\",\"Path\":\"D:\\\\Work\",\"Pinned\":\"True\"},\
+                {\"Name\":\"ZipArchive\",\"Path\":\"C:\\\\Users\\\\alice\\\\bundle.zip\",\"Pinned\":true},\
+                {\"Name\":\"StaleDir\",\"Path\":\"C:\\\\Users\\\\alice\\\\Deleted\",\"Pinned\":\"true\"},\
+                {\"Name\":\"DupCase\",\"Path\":\"c:\\\\users\\\\alice\\\\projects\",\"Pinned\":true}\
+            ]",
+        );
+        let mut warnings = Vec::new();
+        let existing: HashSet<&str> = HashSet::from([
+            "C:\\Users\\alice\\Projects",
+            "D:\\Work",
+        ]);
+        let pinned = windows_quick_access_pinned_with(ps, &mut warnings, |p| {
+            let ok = existing.contains(p.as_str());
+            async move { ok }
+        })
+        .await;
+        assert!(warnings.is_empty());
+        assert_eq!(
+            pinned,
+            vec![
+                json!({"name": "Projects", "path": "C:\\Users\\alice\\Projects", "source": "quick-access"}),
+                json!({"name": "StringTrue", "path": "D:\\Work", "source": "quick-access"}),
+            ]
+        );
+
+        // Single object unwrap + failure warnings.
+        let mut w_single = Vec::new();
+        let single = windows_quick_access_pinned_with(
+            ok_run("{\"Name\":\"Solo\",\"Path\":\"E:\\\\Solo\",\"Pinned\":true}"),
+            &mut w_single,
+            |_| async { true },
+        )
+        .await;
+        assert!(w_single.is_empty());
+        assert_eq!(
+            single,
+            vec![json!({"name": "Solo", "path": "E:\\Solo", "source": "quick-access"})]
+        );
+
+        let mut w_err = Vec::new();
+        assert!(parse_windows_quick_access_candidates(&ok_run("{"), &mut w_err).is_empty());
+        assert!(w_err[0].starts_with("pinned: Quick Access JSON parse failed ("));
+
+        let mut w_to = Vec::new();
+        assert!(parse_windows_quick_access_candidates(
+            &Run { stdout: String::new(), stderr: String::new(), code: None, timed_out: true },
+            &mut w_to,
+        )
+        .is_empty());
+        assert_eq!(w_to, vec!["pinned: Quick Access timed out"]);
+    }
+
+    #[tokio::test]
+    async fn assemble_host_info_win32_sets_sep_dedups_case_insensitively_and_filters_missing() {
+        let drives = vec![json!({"name": "C:", "path": "C:\\", "kind": "fixed", "label": "OS"})];
+        let known = vec![
+            json!({"key": "desktop", "name": "Desktop", "path": "C:\\Users\\Alice\\Desktop"}),
+            json!({"key": "music", "name": "Music", "path": "C:\\Users\\Alice\\MissingMusic"}),
+        ];
+        let pinned = vec![
+            // Matches known folder with different casing -> deduplicated on win32.
+            json!({"name": "Desktop", "path": "c:\\users\\alice\\desktop", "source": "quick-access"}),
+            json!({"name": "Projects", "path": "D:\\Projects", "source": "quick-access"}),
+            json!({"name": "Gone", "path": "D:\\Gone", "source": "quick-access"}),
+        ];
+        let existing: HashSet<&str> = HashSet::from([
+            "C:\\Users\\Alice\\Desktop",
+            "D:\\Projects",
+        ]);
+        let info = assemble_host_info(
+            "win32",
+            "C:\\Users\\Alice".into(),
+            "WORKSTATION".into(),
+            drives,
+            known,
+            pinned,
+            vec!["w1".into()],
+            |p| {
+                let ok = existing.contains(p.as_str());
+                async move { ok }
+            },
+        )
+        .await;
+
+        assert_eq!(info["platform"], "win32");
+        assert_eq!(info["sep"], "\\");
+        assert_eq!(info["homedir"], "C:\\Users\\Alice");
+        assert_eq!(info["hostname"], "WORKSTATION");
+        assert_eq!(info["drives"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            info["knownFolders"],
+            json!([{"key": "desktop", "name": "Desktop", "path": "C:\\Users\\Alice\\Desktop"}])
+        );
+        assert_eq!(
+            info["pinned"],
+            json!([{"name": "Projects", "path": "D:\\Projects", "source": "quick-access"}])
+        );
+        assert_eq!(info["warnings"], json!(["w1"]));
+    }
+
+    #[tokio::test]
+    async fn with_provider_timeout_bounds_hung_provider_and_records_warning() {
+        let (out, warnings) = with_provider_timeout("drives", 20, async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            (vec![json!({"name": "C:"})], Vec::new())
+        })
+        .await;
+        assert!(out.is_empty());
+        assert_eq!(warnings, vec!["drives: provider timed out after 20ms"]);
+    }
+}
