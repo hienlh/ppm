@@ -2,6 +2,7 @@ use crate::network::{
     tailscale_cli::run_command_timeout,
     tunnel_spawn::ActiveTunnelInfo,
 };
+#[cfg(not(windows))]
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -16,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 const CACHE_TTL: Duration = Duration::from_millis(4000);
+#[cfg(not(windows))]
 const CLOCK_TICKS_PER_SEC: f64 = 100.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,13 +256,118 @@ pub fn merge_tunnel_sources(external: Vec<TunnelEntry>, ppm: Vec<TunnelEntry>) -
         .collect()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RawProc {
     pid: u32,
     cmdline: String,
     identity: String,
 }
 
+#[cfg(any(windows, test))]
+fn windows_enumerate_argv() -> Vec<String> {
+    vec![
+        "powershell.exe".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        "Get-CimInstance Win32_Process -Filter 'Name=''cloudflared.exe''' | ForEach-Object { ($_.ProcessId, $_.CreationDate.Ticks, $_.ExecutablePath, $_.CommandLine) -join [char]9 }".into(),
+    ]
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_cloudflared_processes(stdout: &str) -> Vec<RawProc> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(4, '\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let Ok(pid) = parts[0].trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        out.push(RawProc {
+            pid,
+            identity: parts[1].trim().to_owned(),
+            cmdline: parts[3].trim().to_owned(),
+        });
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn windows_loopback_ports_argv(pid: u32) -> Vec<String> {
+    vec![
+        "powershell.exe".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        format!(
+            "Get-NetTCPConnection -OwningProcess {pid} -State Listen -ErrorAction SilentlyContinue | Where-Object {{ $_.LocalAddress -eq '127.0.0.1' -or $_.LocalAddress -eq '::1' }} | ForEach-Object {{ $_.LocalPort }}"
+        ),
+    ]
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_loopback_ports(stdout: &str) -> Vec<u16> {
+    let mut seen = HashSet::new();
+    let mut ports = Vec::new();
+    for line in stdout.lines() {
+        if let Ok(port) = line.trim().parse::<u16>() {
+            if port > 0 && seen.insert(port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
+#[cfg(any(windows, test))]
+fn windows_executable_path_argv(pid: u32) -> Vec<String> {
+    vec![
+        "powershell.exe".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').ExecutablePath"),
+    ]
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_cloudflared_executable(stdout: &str) -> bool {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    base.eq_ignore_ascii_case("cloudflared.exe")
+}
+
+#[cfg(windows)]
+async fn enumerate_windows_cloudflared() -> Result<Vec<RawProc>, String> {
+    const TIMEOUT_MS: u64 = 12_000;
+    let r = run_command_timeout(&windows_enumerate_argv(), TIMEOUT_MS).await;
+    if r.timed_out {
+        return Err(format!(
+            "powershell.exe (Win32_Process) timed out after {TIMEOUT_MS} ms"
+        ));
+    }
+    if r.code != Some(0) {
+        let detail: String = r.stderr.trim().chars().take(200).collect();
+        return Err(format!(
+            "powershell.exe (Win32_Process) failed (exit {:?}): {detail}",
+            r.code
+        ));
+    }
+    Ok(parse_windows_cloudflared_processes(&r.stdout))
+}
+
+#[cfg(not(windows))]
 fn read_proc_stat_start_ticks_and_ppid(pid: u32) -> Option<(u32, u64)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let close = stat.rfind(')')?;
@@ -270,6 +377,7 @@ fn read_proc_stat_start_ticks_and_ppid(pid: u32) -> Option<(u32, u64)> {
     Some((ppid, start_ticks))
 }
 
+#[cfg(not(windows))]
 fn enumerate_cloudflared_proc() -> Result<Vec<RawProc>, String> {
     let entries = fs::read_dir("/proc").map_err(|e| e.to_string())?;
     let stat_content = fs::read_to_string("/proc/stat").map_err(|e| e.to_string())?;
@@ -319,82 +427,142 @@ fn enumerate_cloudflared_proc() -> Result<Vec<RawProc>, String> {
     Ok(out)
 }
 
-pub fn is_cloudflared_pid(pid: u32) -> bool {
+pub async fn is_cloudflared_pid(pid: u32) -> bool {
     if pid < 1 {
         return false;
     }
-    let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
-        return false;
-    };
-    let trimmed = comm.trim();
-    Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        == Some("cloudflared")
+    #[cfg(windows)]
+    {
+        let r = run_command_timeout(&windows_executable_path_argv(pid), 5000).await;
+        if r.timed_out || r.code != Some(0) {
+            return false;
+        }
+        is_windows_cloudflared_executable(&r.stdout)
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            return false;
+        };
+        let trimmed = comm.trim();
+        Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some("cloudflared")
+    }
 }
 
 pub fn kill_process_tree(root_pid: u32) {
-    let mut ppid_of: HashMap<u32, u32> = HashMap::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else { continue };
-            if !name_str.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            if let Ok(pid) = name_str.parse::<u32>() {
-                if let Some((ppid, _)) = read_proc_stat_start_ticks_and_ppid(pid) {
-                    ppid_of.insert(pid, ppid);
+    #[cfg(windows)]
+    {
+        use std::process::{Command, Stdio};
+        let mut ok = false;
+        if let Ok(mut child) = Command::new("taskkill")
+            .args(["/PID", &root_pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        ok = status.success();
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
                 }
             }
         }
-    }
-    let mut pids = vec![root_pid];
-    let mut i = 0;
-    while i < pids.len() {
-        let parent = pids[i];
-        for (&child, &ppid) in &ppid_of {
-            if ppid == parent && !pids.contains(&child) {
-                pids.push(child);
+        if !ok {
+            if let Some(raw) = crate::platform::ProcessId::from_u32(root_pid) {
+                let _ = crate::platform::kill_pid(raw);
             }
         }
-        i += 1;
     }
-    for pid in pids {
-        if let Some(raw) = crate::platform::ProcessId::from_u32(pid) {
-            let _ = crate::platform::kill_pid(raw);
+    #[cfg(not(windows))]
+    {
+        let mut ppid_of: HashMap<u32, u32> = HashMap::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else { continue };
+                if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(pid) = name_str.parse::<u32>() {
+                    if let Some((ppid, _)) = read_proc_stat_start_ticks_and_ppid(pid) {
+                        ppid_of.insert(pid, ppid);
+                    }
+                }
+            }
+        }
+        let mut pids = vec![root_pid];
+        let mut i = 0;
+        while i < pids.len() {
+            let parent = pids[i];
+            for (&child, &ppid) in &ppid_of {
+                if ppid == parent && !pids.contains(&child) {
+                    pids.push(child);
+                }
+            }
+            i += 1;
+        }
+        for pid in pids {
+            if let Some(raw) = crate::platform::ProcessId::from_u32(pid) {
+                let _ = crate::platform::kill_pid(raw);
+            }
         }
     }
 }
 
 async fn pid_loopback_ports(pid: u32) -> Vec<u16> {
-    let r = run_command_timeout(
-        &[
-            "lsof".into(),
-            "-nP".into(),
-            "-iTCP".into(),
-            "-sTCP:LISTEN".into(),
-            "-a".into(),
-            "-p".into(),
-            pid.to_string(),
-        ],
-        5000,
-    )
-    .await;
-    if r.timed_out {
-        return Vec::new();
+    #[cfg(windows)]
+    {
+        let r = run_command_timeout(&windows_loopback_ports_argv(pid), 5000).await;
+        if r.timed_out || r.code != Some(0) {
+            return Vec::new();
+        }
+        parse_windows_loopback_ports(&r.stdout)
     }
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?:127\.0\.0\.1|\[::1\]):(\d+)\b").unwrap());
-    let mut ports = HashSet::new();
-    for line in r.stdout.lines() {
-        if let Some(cap) = re.captures(line) {
-            if let Some(p) = cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok()) {
-                ports.insert(p);
+    #[cfg(not(windows))]
+    {
+        let r = run_command_timeout(
+            &[
+                "lsof".into(),
+                "-nP".into(),
+                "-iTCP".into(),
+                "-sTCP:LISTEN".into(),
+                "-a".into(),
+                "-p".into(),
+                pid.to_string(),
+            ],
+            5000,
+        )
+        .await;
+        if r.timed_out {
+            return Vec::new();
+        }
+        static RE: OnceLock<Regex> = OnceLock::new();
+        let re = RE.get_or_init(|| Regex::new(r"(?:127\.0\.0\.1|\[::1\]):(\d+)\b").unwrap());
+        let mut ports = HashSet::new();
+        for line in r.stdout.lines() {
+            if let Some(cap) = re.captures(line) {
+                if let Some(p) = cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok()) {
+                    ports.insert(p);
+                }
             }
         }
+        ports.into_iter().collect()
     }
-    ports.into_iter().collect()
 }
 
 async fn probe_quicktunnel(port: u16) -> Option<String> {
@@ -505,9 +673,22 @@ impl TunnelRegistry {
             })
             .collect();
 
-        let raw = match tokio::task::spawn_blocking(enumerate_cloudflared_proc).await {
-            Ok(Ok(list)) => list,
-            _ => {
+        let raw_result: Result<Vec<RawProc>, String> = {
+            #[cfg(windows)]
+            {
+                enumerate_windows_cloudflared().await
+            }
+            #[cfg(not(windows))]
+            {
+                tokio::task::spawn_blocking(enumerate_cloudflared_proc)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r)
+            }
+        };
+        let raw = match raw_result {
+            Ok(list) => list,
+            Err(_) => {
                 let g = self.inner.lock().unwrap();
                 let last = g
                     .last_good
@@ -649,5 +830,57 @@ mod tests {
             ..Default::default()
         };
         assert!(is_app_tunnel(&entry, &app));
+    }
+
+    #[test]
+    fn windows_cloudflared_scan_parsers_and_commands() {
+        let enum_argv = windows_enumerate_argv();
+        assert_eq!(enum_argv[0], "powershell.exe");
+        assert!(enum_argv[4].contains("Name=''cloudflared.exe''"));
+        // Windows PowerShell 5.1 strips double quotes in -Command passed via CreateProcessW.
+        assert!(!enum_argv[4].contains('"'));
+
+        let stdout = concat!(
+            "4120\t638689123450000000\tC:\\Program Files\\cloudflared\\cloudflared.exe\t\"C:\\Program Files\\cloudflared\\cloudflared.exe\" tunnel --url http://127.0.0.1:4123 --metrics 127.0.0.1:20245\r\n",
+            "bad-pid\t123\tfoo\tbar\r\n",
+            "0\t123\tfoo\tbar\r\n",
+            "too-few-fields\t123\r\n",
+            "\r\n",
+            "5200\t638689123990000000\tC:\\tools\\cloudflared.exe\tcloudflared.exe tunnel run prod-tunnel\r\n"
+        );
+        let procs = parse_windows_cloudflared_processes(stdout);
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0].pid, 4120);
+        assert_eq!(procs[0].identity, "638689123450000000");
+        let parsed0 = parse_cloudflared_cmdline(&procs[0].cmdline);
+        assert_eq!(parsed0.target_port, Some(4123));
+        assert_eq!(parsed0.metrics_addr.as_deref(), Some("127.0.0.1:20245"));
+        assert_eq!(procs[1].pid, 5200);
+        assert_eq!(
+            parse_cloudflared_cmdline(&procs[1].cmdline).run_ref.as_deref(),
+            Some("prod-tunnel")
+        );
+
+        let ports_argv = windows_loopback_ports_argv(4120);
+        assert!(ports_argv[4].contains("-OwningProcess 4120"));
+        assert!(!ports_argv[4].contains('"'));
+        assert_eq!(
+            parse_windows_loopback_ports("20245\r\n 0 \r\nnot-a-port\r\n20245\r\n49152\r\n"),
+            vec![20245, 49152]
+        );
+
+        let exe_argv = windows_executable_path_argv(4120);
+        assert!(exe_argv[4].contains("ProcessId=4120"));
+        assert!(!exe_argv[4].contains('"'));
+        assert!(is_windows_cloudflared_executable(
+            "C:\\Program Files\\cloudflared\\cloudflared.exe\r\n"
+        ));
+        assert!(is_windows_cloudflared_executable(
+            "D:/bin/CLOUDFLARED.EXE"
+        ));
+        assert!(!is_windows_cloudflared_executable(
+            "C:\\Windows\\System32\\notepad.exe"
+        ));
+        assert!(!is_windows_cloudflared_executable("   \r\n"));
     }
 }
