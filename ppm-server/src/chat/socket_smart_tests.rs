@@ -44,8 +44,8 @@ struct Run {
     auto: Vec<Value>,
     /// The CLI's answers by request id: `allow`, `deny` or `{}` (no decision).
     answers: HashMap<String, Value>,
-    /// The reason the CLI was given with a decision, by request id.
-    reasons: HashMap<String, Value>,
+    /// The whole response the CLI was given, by request id.
+    responses: HashMap<String, Value>,
     /// The hooks the CLI was initialized with.
     init: Value,
 }
@@ -161,9 +161,9 @@ async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path
             (id(v), if decision.is_null() { json!({}) } else { decision })
         })
         .collect();
-    let reasons = lines.iter().map(|v| (id(v), v["response"]["hookSpecificOutput"]["permissionDecisionReason"].clone())).collect();
+    let responses = lines.iter().map(|v| (id(v), v["response"].clone())).collect();
     let init = serde_json::from_str(&std::fs::read_to_string(dir.join("init.json")).unwrap()).unwrap();
-    Run { cards: cards_seen, auto, answers, reasons, init }
+    Run { cards: cards_seen, auto, answers, responses, init }
 }
 
 /// The server rows of the trace that name one of these requests, oldest first, once they are written.
@@ -331,9 +331,13 @@ async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
     assert_eq!(run.answers["r-make"], json!({}), "Bypass never asks the judge");
     assert_eq!(run.answers["r-ask"], json!({}));
     assert_eq!(run.answers["r-write"], json!({}), "approve-write stands aside in Bypass");
-    assert_eq!(run.answers["r-rm"], json!("deny"));
-    assert_eq!(run.reasons["r-rm"], json!("User denied tool execution"), "the hook's refusal carries no message");
-    assert_eq!(run.answers["r-env"], json!("allow"));
+    // `preToolUseDecision`: a refusal carries no message, an allow no reason.
+    assert_eq!(
+        run.responses["r-rm"],
+        json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"User denied tool execution"}})
+    );
+    assert_eq!(run.responses["r-env"], json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}));
+    assert_eq!(run.responses["r-ls"], json!({}));
 
     let ids: Vec<&str> = run.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
     assert_eq!(ids, vec!["r-rm", "r-env"]);

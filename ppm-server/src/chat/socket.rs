@@ -4688,7 +4688,10 @@ impl Turn {
                                 });
                             let choice = super::approval_rules::approval_choice_from(answers.as_ref().unwrap_or(&Value::Null));
                             let answer = if entry.hook {
-                                if approved {
+                                if approved && entry.limit_hook {
+                                    // `preToolUseDecision("allow")`: no reason.
+                                    json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}})
+                                } else if approved {
                                     json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"User decision"}})
                                 } else {
                                     let reason = match &choice.message {
