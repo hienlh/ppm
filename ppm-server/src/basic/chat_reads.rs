@@ -317,9 +317,21 @@ async fn pre_compact(State(s): State<Server>, Path(name): Path<String>, RawQuery
 
 // ---- GET sessions/:id/context-usage
 
-/// What fills the chat's context window is asked of its live Claude process; with none there is nothing to say.
-async fn context_usage(State(s): State<Server>, Path((name, _id)): Path<(String, String)>) -> Result<Json<Value>, Failure> {
+/// What fills the chat's context window, asked of its live Claude process; null with none, or when it does not answer.
+async fn context_usage(
+    State(s): State<Server>,
+    Path((name, id)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, Failure> {
+    let q = query_first(raw.as_deref());
     let home = s.home.clone();
+    let chats = s.chats.clone();
+    let project = name.clone();
     db(s, move |c| chat_project_path(c, &home, &name)).await?;
-    Ok(ok(json!({"usage": null})))
+    let detail = if q.get("detail").map(String::as_str) == Some("summary") { "summary" } else { "full" };
+    let usage = match chats.claude_controller(&project, &id) {
+        Some(control) => crate::chat::claude_live::read_context_usage(&control, detail).await,
+        None => Value::Null,
+    };
+    Ok(ok(json!({"usage": usage})))
 }

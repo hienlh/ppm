@@ -686,15 +686,28 @@ impl Chats {
     pub(crate) fn cancel(&self, project:&str, id:&str)->crate::storage::Result<()> {
         self.cancel_by(project, id, "ppm")
     }
-    pub(crate) fn cancel_by(&self, project: &str, id: &str, by: &str) -> crate::storage::Result<()> {
-        let handle = self.handle(&format!("{project}/{id}")).or_else(|| {
+    /// The live chat under `id` or under the canonical id it was renamed to.
+    fn live_handle(&self, project: &str, id: &str) -> Option<Handle> {
+        self.handle(&format!("{project}/{id}")).or_else(|| {
             let prefix = format!("{project}/");
             self.entries()
                 .into_iter()
                 .filter(|(k, _)| k.starts_with(&prefix))
                 .find(|(_, h)| h.preview.lock().unwrap().canonical.as_deref() == Some(id))
                 .map(|(_, h)| h)
-        });
+        })
+    }
+    /// The control channel of the Claude CLI running for this chat, if one runs (`streamingSessions.get`).
+    pub(crate) fn claude_controller(&self, project: &str, id: &str) -> Option<crate::claude::Controller> {
+        let handle = self.live_handle(project, id)?;
+        if handle.provider != Provider::Claude || handle.is_deleted() {
+            return None;
+        }
+        let controller = handle.preview.lock().unwrap().claude_control.clone();
+        controller
+    }
+    pub(crate) fn cancel_by(&self, project: &str, id: &str, by: &str) -> crate::storage::Result<()> {
+        let handle = self.live_handle(project, id);
         if let Some(handle) = handle {
             handle.commands.try_send(json!({"type": "cancel", "_cancelBy": by}))?;
         }
@@ -1384,6 +1397,8 @@ struct Preview {
     background_followup_active: bool,
     /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
     mcp_connected: Vec<String>,
+    /// The live Claude CLI's control channel, while one runs for this chat (`/btw`, `/context-usage`).
+    claude_control: Option<crate::claude::Controller>,
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -4222,6 +4237,7 @@ impl Turn {
                 p.stream_start = None;
                 p.running_tasks.clear();
                 p.background_followup_active = false;
+                p.claude_control = None;
             }
         }
         let _stream = LiveStream(self.preview.clone());
@@ -4231,6 +4247,7 @@ impl Turn {
             p.teardown_reason.take()
         };
         conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
+        self.preview.lock().unwrap().claude_control = Some(conn.controller());
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
@@ -4365,6 +4382,7 @@ impl Turn {
                     conn=Connection::spawn_with_options(cli.as_ref(),&self.cwd,&login,&args,restricted)?;
                     _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
                     conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
+                    self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
                     self.held_cards.extend(pending.drain().map(|(id,_)|id));
                     grace=None;background_request=None;interrupted_for_queue=false;

@@ -245,6 +245,8 @@ async fn side_question(State(s): State<Server>, Path((name, id)): Path<(String, 
         return Err(bad("question must be 1\u{2013}8000 characters"));
     }
     let home = s.home.clone();
+    let chats = s.chats.clone();
+    let (project, session) = (name.clone(), id.clone());
     let codex = db(s, move |c| {
         chat_project_path(c, &home, &name)?;
         Ok(known(c, &home, &id)?.is_some_and(|k| k.codex))
@@ -253,8 +255,14 @@ async fn side_question(State(s): State<Server>, Path((name, id)): Path<(String, 
     if codex {
         return Err(bad("Side questions (/btw) need a Claude chat"));
     }
-    // A side question is answered by the chat's live Claude process, which is not kept between turns here.
-    Err(Failure(StatusCode::CONFLICT, "This chat's Claude process is not running. Send a message first, then ask with /btw.".into()))
+    // Answered by the chat's live Claude process, mid-turn or between turns, and never added to the chat.
+    let Some(control) = chats.claude_controller(&project, &session) else {
+        return Err(Failure(StatusCode::CONFLICT, "This chat's Claude process is not running. Send a message first, then ask with /btw.".into()));
+    };
+    match crate::chat::claude_live::ask_side_question(&control, &question).await {
+        Ok(response) => Ok(ok(json!({"response": response}))),
+        Err(message) => Err(Failure(StatusCode::BAD_GATEWAY, if message.is_empty() { "Claude did not answer".into() } else { message })),
+    }
 }
 
 // ---- images in a transcript

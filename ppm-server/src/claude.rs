@@ -1,9 +1,10 @@
 use crate::accounts::CliLogin;
 use serde_json::{json, Value};
-use std::{io, path::Path, process::Stdio};
+use std::{collections::HashMap, io, path::Path, process::Stdio, sync::{Arc, Mutex}};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStdout, Command},
+    sync::oneshot,
 };
 use crate::provider_input::ProviderInput;
 
@@ -15,6 +16,136 @@ pub struct Connection {
     input: ProviderInput,
     output: BufReader<ChildStdout>,
     partial_frame: Vec<u8>,
+    /// Control requests PPM itself sent outside the turn (`/btw`, `/context-usage`), answered by id as frames are read.
+    /// Closed, failing every waiter, when the output ends or the connection is dropped.
+    router: RouterCloser,
+}
+
+#[derive(Default)]
+struct Waiters {
+    pending: HashMap<String, oneshot::Sender<Value>>,
+    /// The CLI's output ended or its connection went: no answer can come any more.
+    closed: bool,
+}
+
+/// Who is waiting for which `control_response`. Whoever reads the CLI's output hands each answer over (`receive`).
+#[derive(Clone, Default)]
+pub(crate) struct ControlRouter(Arc<Mutex<Waiters>>);
+
+impl ControlRouter {
+    /// Registers a waiter, unless nothing can answer it any more.
+    fn wait(&self, id: &str) -> Option<oneshot::Receiver<Value>> {
+        let mut waiters = self.0.lock().unwrap();
+        if waiters.closed {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        waiters.pending.insert(id.to_owned(), tx);
+        Some(rx)
+    }
+    fn forget(&self, id: &str) {
+        self.0.lock().unwrap().pending.remove(id);
+    }
+    fn take(&self, id: &str) -> Option<oneshot::Sender<Value>> {
+        self.0.lock().unwrap().pending.remove(id)
+    }
+    /// Fails every waiter (their senders are dropped) and refuses new ones.
+    fn close(&self) {
+        let mut waiters = self.0.lock().unwrap();
+        waiters.closed = true;
+        waiters.pending.clear();
+    }
+}
+
+/// Closes the router when its connection goes, however it goes.
+#[derive(Default)]
+struct RouterCloser(ControlRouter);
+
+impl Drop for RouterCloser {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Sends control requests to a live CLI from outside the loop that reads its output: the SDK's `query.request`.
+#[derive(Clone)]
+pub(crate) struct Controller {
+    input: ProviderInput,
+    router: ControlRouter,
+}
+
+impl Controller {
+    /// One control request, answered with its `response` or the CLI's `error`. `cancel_on_drop` sends
+    /// `control_cancel_request` when the caller gives up first (the SDK does so for an aborted request).
+    pub(crate) async fn request(&self, request: Value, cancel_on_drop: bool) -> io::Result<Value> {
+        let closed = || io::Error::new(io::ErrorKind::UnexpectedEof, "Claude closed its output");
+        let id = uuid::Uuid::new_v4().to_string();
+        let rx = self.router.wait(&id).ok_or_else(closed)?;
+        /// Forgets the waiter if the caller gives up, and then tells the CLI, once the request itself is written.
+        struct Waiting<'a> {
+            owner: &'a Controller,
+            id: String,
+            cancel: bool,
+            /// The request's write, owned by a task so a caller giving up never cuts a frame in half.
+            write: Option<tokio::task::JoinHandle<io::Result<()>>>,
+            sent: bool,
+            done: bool,
+        }
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if self.done {
+                    return;
+                }
+                self.owner.router.forget(&self.id);
+                if !self.cancel {
+                    return;
+                }
+                let (write, sent) = (self.write.take(), self.sent);
+                let cancel = self.owner.input.send_owned(&json!({"type":"control_cancel_request","request_id":self.id}));
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let written = match write {
+                            Some(write) => matches!(write.await, Ok(Ok(()))),
+                            None => sent,
+                        };
+                        if written {
+                            let _ = cancel.await;
+                        }
+                    });
+                }
+            }
+        }
+        let write = tokio::spawn(self.input.send_owned(&json!({"type":"control_request","request_id":id,"request":request})));
+        let mut waiting = Waiting { owner: self, id, cancel: cancel_on_drop, write: Some(write), sent: false, done: false };
+        let mut rx = rx;
+        // The answer is watched while the request is still being written: a CLI whose output ended fails the request at
+        // once, even when its input is stuck full, and the write task goes on owning the frame.
+        let answer = loop {
+            tokio::select! {
+                written = async { waiting.write.as_mut().expect("polled only while writing").await }, if waiting.write.is_some() => {
+                    waiting.write = None;
+                    let failed = match written {
+                        Ok(Ok(())) => {
+                            waiting.sent = true;
+                            continue;
+                        }
+                        Ok(Err(e)) => e,
+                        Err(e) => io::Error::other(e),
+                    };
+                    waiting.done = true;
+                    waiting.owner.router.forget(&waiting.id);
+                    return Err(failed);
+                }
+                answer = &mut rx => break answer,
+            }
+        };
+        waiting.done = true;
+        let response = answer.map_err(|_| closed())?;
+        if response["subtype"] == "error" {
+            return Err(io::Error::other(response["error"].as_str().unwrap_or("Claude refused the request").to_owned()));
+        }
+        Ok(response["response"].clone())
+    }
 }
 
 /// Strip host environment variables that alter the Claude CLI's built-in tool set or ripgrep search
@@ -83,6 +214,7 @@ impl Connection {
             input,
             output,
             partial_frame: Vec::new(),
+            router: RouterCloser::default(),
         })
     }
 
@@ -99,7 +231,37 @@ impl Connection {
         self.input.send_owned(frame)
     }
 
+    /// A handle that sends control requests to this CLI while its output is read elsewhere.
+    pub(crate) fn controller(&self) -> Controller {
+        Controller { input: self.input.clone(), router: self.router.0.clone() }
+    }
+
+    /// The next frame, after handing any answer to a `Controller` request to its waiter.
     pub async fn receive(&mut self) -> io::Result<Value> {
+        loop {
+            let frame = match self.receive_frame().await {
+                Ok(frame) => frame,
+                Err(e) => {
+                    // The output ended or broke: nothing will answer a waiter any more. A line that is not JSON is
+                    // not the end, and the next read goes on after it.
+                    if e.kind() != io::ErrorKind::InvalidData || !e.get_ref().is_some_and(|inner| inner.is::<serde_json::Error>()) {
+                        self.router.0.close();
+                    }
+                    return Err(e);
+                }
+            };
+            if frame["type"] == "control_response" {
+                let waiter = frame["response"]["request_id"].as_str().and_then(|id| self.router.0.take(id));
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(frame["response"].clone());
+                    continue;
+                }
+            }
+            return Ok(frame);
+        }
+    }
+
+    async fn receive_frame(&mut self) -> io::Result<Value> {
         let bytes = &mut self.partial_frame;
         loop {
             let chunk = self.output.fill_buf().await?;
@@ -373,5 +535,195 @@ mod tests {
         let out2 = cmd2.output().await.expect("spawn /bin/sh");
         assert!(out2.status.success());
         assert_eq!(String::from_utf8_lossy(&out2.stdout), "<unset>|/tmp/rg.conf|kept");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn controller_answers_reach_their_waiter_and_never_the_turn_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    f = json.loads(line)
+    r = f.get("request", {})
+    if f.get("type") == "control_request" and r.get("subtype") == "side_question":
+        print(json.dumps({"type": "system", "subtype": "status", "seen": r["question"]}), flush=True)
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {"response": "because"}}}), flush=True)
+    elif f.get("type") == "control_request" and r.get("subtype") == "get_context_usage":
+        print(json.dumps({"type": "control_response", "response": {"subtype": "error", "request_id": f["request_id"], "error": "no usage yet"}}), flush=True)
+    elif f.get("type") == "control_request" and r.get("subtype") == "hang":
+        pass
+    elif f.get("type") == "control_request" and r.get("subtype") == "die":
+        sys.exit(0)
+    elif f.get("type") == "control_request":
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {}}}), flush=True)
+    elif f.get("type") == "control_cancel_request":
+        print(json.dumps({"type": "system", "subtype": "cancelled", "id": f["request_id"]}), flush=True)
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        conn.initialize().await.unwrap();
+        let control = conn.controller();
+        let asking = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "side_question", "question": "why"}), true).await }
+        });
+        // The turn loop reads on; the answer goes to the waiter, the frame before it to the loop.
+        let frame = conn.receive().await.unwrap();
+        assert_eq!(frame["seen"], "why");
+        // The answer is handed over only while someone reads the CLI's output.
+        let mut reading = Box::pin(conn.receive());
+        let answer = tokio::select! {
+            r = asking => r.unwrap().unwrap(),
+            f = &mut reading => panic!("an answer leaked into the turn loop: {f:?}"),
+        };
+        drop(reading);
+        assert_eq!(answer, json!({"response": "because"}));
+        let refused = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "get_context_usage"}), false).await }
+        });
+        let mut reading = Box::pin(conn.receive());
+        let err = tokio::select! {
+            r = refused => r.unwrap().unwrap_err(),
+            f = &mut reading => panic!("an answer leaked into the turn loop: {f:?}"),
+        };
+        assert_eq!(err.to_string(), "no usage yet");
+        drop(reading);
+        // Giving up on a request tells the CLI so.
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            control.request(json!({"subtype": "hang"}), true),
+        );
+        assert!(gave_up.await.is_err());
+        let f = conn.receive().await.unwrap();
+        assert_eq!(f["subtype"], "cancelled");
+        assert!(control.router.0.lock().unwrap().pending.is_empty(), "a waiter that gave up is forgotten");
+        conn.cancel().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waiters_fail_when_the_cli_exits_or_its_connection_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli.py");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    f = json.loads(line)
+    sub = f.get("request", {}).get("subtype")
+    if sub == "die":
+        sys.exit(0)
+    if sub == "initialize":
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {}}}), flush=True)
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let quick = std::time::Duration::from_secs(5);
+
+        // The CLI takes a request and exits: the reader sees the end and the waiter fails at once.
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        conn.initialize().await.unwrap();
+        let control = conn.controller();
+        let asking = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "die"}), true).await }
+        });
+        assert_eq!(conn.receive().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let err = tokio::time::timeout(quick, asking).await.expect("no hang until a route timeout").unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "Claude closed its output");
+        // And nothing new is let in after the end.
+        let late = tokio::time::timeout(quick, control.request(json!({"subtype": "anything"}), false)).await.unwrap();
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+
+        // The connection is dropped while a request waits (nobody reads any more): the waiter fails too.
+        let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
+        conn.initialize().await.unwrap();
+        let control = conn.controller();
+        let asking = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "hang"}), false).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(conn);
+        let err = tokio::time::timeout(quick, asking).await.expect("no hang until a route timeout").unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn a_caller_giving_up_mid_write_never_cuts_a_frame_and_cancels_only_after_it() {
+        use tokio::io::AsyncBufReadExt;
+        // A pipe of 16 bytes: the request's write stalls until the other end reads.
+        let (writer, reader) = tokio::io::duplex(16);
+        let control = Controller { input: ProviderInput::new(writer), router: ControlRouter::default() };
+        let question = "x".repeat(4096);
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            control.request(json!({"subtype": "side_question", "question": question}), true),
+        )
+        .await;
+        assert!(gave_up.is_err(), "the write is still stalled");
+        assert!(control.router.0.lock().unwrap().pending.is_empty());
+        // A frame someone else sends meanwhile queues behind the request and its cancel, whole.
+        let after = tokio::spawn(control.input.send_owned(&json!({"type": "user", "after": true})));
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let first: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first["type"], "control_request");
+        assert_eq!(first["request"]["question"].as_str().map(str::len), Some(4096));
+        let id = first["request_id"].clone();
+        let mut rest = Vec::new();
+        for _ in 0..2 {
+            rest.push(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap());
+        }
+        after.await.unwrap().unwrap();
+        let cancel = rest.iter().position(|f| f["type"] == "control_cancel_request").expect("a cancel was sent");
+        assert_eq!(rest[cancel]["request_id"], id, "the cancel names the request that was written in full");
+        assert!(rest.iter().any(|f| f["after"] == true));
+
+        // A caller that gives up on a request it did not ask to cancel sends nothing more.
+        let (writer, reader) = tokio::io::duplex(16);
+        let control = Controller { input: ProviderInput::new(writer), router: ControlRouter::default() };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            control.request(json!({"subtype": "get_context_usage", "pad": "y".repeat(512)}), false),
+        )
+        .await;
+        drop(control);
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let only: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(only["request"]["subtype"], "get_context_usage");
+        assert_eq!(lines.next_line().await.unwrap(), None, "no cancel, and the write ended cleanly");
+    }
+
+    #[tokio::test]
+    async fn a_request_stuck_writing_fails_as_soon_as_the_cli_output_ends() {
+        use tokio::io::AsyncBufReadExt;
+        // The CLI's input is full and nobody drains it, so the request's write cannot finish.
+        let (writer, reader) = tokio::io::duplex(16);
+        let control = Controller { input: ProviderInput::new(writer), router: ControlRouter::default() };
+        let router = control.router.clone();
+        let asking = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "side_question", "question": "z".repeat(4096)}), true).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!asking.is_finished(), "the write is stalled");
+        router.close();
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(2), asking)
+            .await
+            .expect("the request failed without waiting for its write")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::UnexpectedEof);
+        // Released now, the reader still gets the request whole, and nothing cut into it.
+        let after = tokio::spawn(control.input.send_owned(&json!({"type": "user", "after": true})));
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let first: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first["request"]["question"].as_str().map(str::len), Some(4096));
+        let second: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(second["after"], true);
+        after.await.unwrap().unwrap();
     }
 }
