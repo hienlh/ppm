@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-pub(super) static REGISTRY: LazyLock<Vec<Value>> =
+pub(crate) static REGISTRY: LazyLock<Vec<Value>> =
     LazyLock::new(|| serde_json::from_str(include_str!("servers.json")).unwrap());
 pub(super) fn language(path: &FsPath) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();

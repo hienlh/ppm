@@ -16,7 +16,7 @@ use tower::ServiceExt;
 pub const ROUTE_NOT_ALLOWED: &str = "route_not_allowed";
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// The writes the Settings panes make: method and exact path.
+/// The literal writes the Settings panes and installers make: method and exact path.
 pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/settings/device-name"),
     ("PUT", "/api/settings/config-key"),
@@ -31,7 +31,37 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/speech/voice-settings"),
     ("PUT", "/api/assistant/settings"),
     ("PUT", "/api/accounts/settings"),
+    ("POST", "/api/speech/install"),
+    ("POST", "/api/speech/uninstall"),
+    ("POST", "/api/lsp/install"),
+    ("POST", "/api/lsp/uninstall"),
+    ("POST", "/api/remote-desktop/relay/install"),
+    ("POST", "/api/remote-desktop/relay/uninstall"),
 ];
+
+/// A database driver's id as the catalog spells them (`mysql`, `ssh`): `/^[a-z][a-z0-9-]{0,31}$/`.
+fn is_driver_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn route_allowed(method: &str, path: &str) -> bool {
+    if SETTINGS_ROUTES.iter().any(|(m, p)| *m == method && *p == path) {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/db/drivers/") else {
+        return false;
+    };
+    if method == "POST" {
+        return rest.strip_suffix("/install").is_some_and(is_driver_id);
+    }
+    if method == "DELETE" {
+        return is_driver_id(rest);
+    }
+    false
+}
 
 /// The only keys `PUT /api/settings/config-key` takes from a tool: the catalog's.
 pub const CONFIG_KEY_WRITES: [&str; 2] = ["log_level", "auth.enabled"];
@@ -60,7 +90,7 @@ pub type CallRoute = Arc<dyn Fn(&'static str, String, Option<Value>) -> Pin<Box<
 
 /// The JSON to send, or why the call is refused. Nothing outside the allowlist gets past this.
 fn check(method: &str, path: &str, body: Option<&Value>) -> Result<Option<String>, RouteResult> {
-    if !SETTINGS_ROUTES.iter().any(|(m, p)| *m == method && *p == path) {
+    if !route_allowed(method, path) {
         let shown: String = path.chars().take(200).collect();
         return Err(RouteResult::refused(format!("{method} {shown} is not a route this tool may call")));
     }
@@ -92,10 +122,12 @@ fn app(s: &Server) -> Router {
         .merge(crate::network::routes())
         .merge(crate::schedules::routes())
         .merge(crate::git::routes())
-        .merge(crate::database::audit_retention::routes())
-        .merge(crate::database::connection_tool_routes())
+        .merge(crate::database::routes())
         .merge(crate::accounts::routes())
         .merge(crate::voice_settings::routes())
+        .merge(crate::speech::routes())
+        .merge(crate::lsp::install::routes())
+        .merge(crate::remote_desktop::routes())
         .route("/api/project/{name}/git/repos", axum::routing::get(crate::api::repos))
         .route("/api/project/{name}/tags", axum::routing::get(crate::api::tags))
         // The project list (the rest of that path is the project routes `basic` serves); a family reaches it only by its own rule.
@@ -169,10 +201,20 @@ mod tests {
     fn only_the_panes_writes_pass() {
         assert!(check("PUT", "/api/settings/theme", Some(&json!({"style":"slate"}))).is_ok());
         assert!(check("PATCH", "/api/settings/files", Some(&json!({}))).is_ok());
+        assert!(check("POST", "/api/speech/install", Some(&json!({"model":"base"}))).is_ok());
+        assert!(check("POST", "/api/speech/uninstall", Some(&json!({}))).is_ok());
+        assert!(check("POST", "/api/lsp/install", Some(&json!({"serverId":"typescript"}))).is_ok());
+        assert!(check("POST", "/api/lsp/uninstall", Some(&json!({"serverId":"typescript"}))).is_ok());
+        assert!(check("POST", "/api/db/drivers/mysql/install", Some(&json!({}))).is_ok());
+        assert_eq!(check("DELETE", "/api/db/drivers/mysql", None).unwrap(), None);
+        assert!(check("POST", "/api/remote-desktop/relay/install", Some(&json!({}))).is_ok());
+        assert!(check("POST", "/api/remote-desktop/relay/uninstall", Some(&json!({}))).is_ok());
+        assert!(check("DELETE", "/api/db/drivers/mysql", Some(&json!({}))).is_err());
         for (method, path) in [
             ("PUT", "/api/settings/auth/password"), ("PUT", "/api/settings/proxy"), ("GET", "/api/settings/theme"), ("POST", "/api/settings/theme"),
             ("PUT", "/api/settings/theme?x=1"), ("PUT", "/api/settings/mcp"), ("PUT", "/api/settings/keybindings"), ("PUT", "/api/settings/ui-prefs"),
             ("PUT", "/api/settings/clawbot/telegram"), ("DELETE", "/api/accounts/x"), ("PUT", "/api/db/connections/1/config"), ("PUT", "/api/settings//theme"),
+            ("GET", "/api/db/drivers/mysql"), ("POST", "/api/db/drivers/../x/install"), ("DELETE", "/api/db/drivers/MySQL"), ("DELETE", "/api/db/drivers/mysql?a=1"),
         ] {
             let refused = check(method, path, Some(&json!({}))).unwrap_err();
             assert_eq!((refused.status, refused.code.as_deref()), (403, Some(ROUTE_NOT_ALLOWED)), "{method} {path}");

@@ -820,24 +820,24 @@ pub(crate) fn sqlite_full_path(file: &str, home_override: Option<&Path>) -> Path
     private_paths::resolve(Path::new(trimmed))
 }
 
-/// `sqliteRealPath` preserving native OS path bytes (never lossily converted through UTF-8).
+/// `sqliteRealPath` preserving the exact native canonical `PathBuf` (never lossily converted
+/// through UTF-8 or rebuilt via `strip_windows_verbatim_path`).
 pub(crate) fn sqlite_real_path_native(file: &str, home_override: Option<&Path>) -> PathBuf {
     let full = sqlite_full_path(file, home_override);
     if is_windows_non_drive_path(&full.to_string_lossy(), cfg!(windows)) {
         return full;
     }
-    crate::platform::strip_windows_verbatim_path(&private_paths::real_or_self(&full))
+    private_paths::real_or_self(&full)
 }
 
-/// Canonical SQLite path as exact UTF-8 for storing into `saved_sqlite.path`; refuses non-UTF-8
-/// canonical targets instead of lossily mangling them into `U+FFFD` lookalike paths.
-pub(crate) fn sqlite_real_path_utf8(file: &str, home_override: Option<&Path>) -> Result<String, String> {
-    sqlite_real_path_native(file, home_override)
-        .into_os_string()
-        .into_string()
-        .map_err(|_| {
-            "The database file's real path contains non-UTF-8 characters and cannot be saved safely.".into()
-        })
+/// Validates that a native canonical SQLite path is exact UTF-8 *before* stripping any
+/// Windows `\\?\` verbatim prefix for storage, so neither Unix non-UTF-8 bytes nor Windows
+/// unpaired UTF-16 surrogates can collapse into `U+FFFD`.
+pub(crate) fn sqlite_canonical_to_storage_utf8(native: PathBuf) -> Result<String, String> {
+    let exact = native.into_os_string().into_string().map_err(|_| {
+        "The database file's real path contains non-UTF-8 characters and cannot be saved safely.".to_owned()
+    })?;
+    Ok(crate::platform::strip_windows_verbatim(&exact))
 }
 
 /// `sqlitePathRefusal(file, { aiTool: { projectRoots, home } })`: checks Windows non-drive paths,
@@ -866,8 +866,11 @@ pub(crate) fn sqlite_path_refusal_ai_with(
             "{full_str} is not a path on a local drive. PPM opens a SQLite file only by its drive path (like C:\\data\\app.db)."
         ));
     }
-    let real = crate::platform::strip_windows_verbatim_path(&private_paths::real_or_self(&full));
-    let real_str = real.to_string_lossy().into_owned();
+    let real = private_paths::real_or_self(&full);
+    let real_str = real
+        .to_str()
+        .map(crate::platform::strip_windows_verbatim)
+        .unwrap_or_else(|| real.to_string_lossy().into_owned());
     let shown = if real_str == full_str {
         full_str.clone()
     } else {
@@ -880,7 +883,7 @@ pub(crate) fn sqlite_path_refusal_ai_with(
     }
     // Also cover TS's `~/.ppm-backups` snapshot directory alongside `.ppm-rs-backups`.
     let ts_backups = home.join(".ppm-backups");
-    let ts_backups_real = crate::platform::strip_windows_verbatim_path(&private_paths::real_or_self(&ts_backups));
+    let ts_backups_real = private_paths::real_or_self(&ts_backups);
     if crate::storage::platform_win::path_starts_with(&full, &ts_backups)
         || crate::storage::platform_win::path_starts_with(&real, &ts_backups)
         || crate::storage::platform_win::path_starts_with(&real, &ts_backups_real)
@@ -907,4 +910,75 @@ pub(crate) fn sqlite_path_refusal_ai_with(
         ));
     }
     None
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_canonical_to_storage_utf8_strips_valid_verbatim_drive_prefix() {
+        assert_eq!(
+            sqlite_canonical_to_storage_utf8(PathBuf::from(r"\\?\C:\work\app.sqlite")).unwrap(),
+            r"C:\work\app.sqlite"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_canonical_to_storage_utf8_rejects_unix_non_utf8_bytes() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad = PathBuf::from(OsString::from_vec(b"/tmp/target_\xff.sqlite".to_vec()));
+        let err = sqlite_canonical_to_storage_utf8(bad).unwrap_err();
+        assert!(err.contains("UTF-8"), "unexpected error: {err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_unpaired_surrogate_preserves_native_identity_and_refuses_storage() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        // `\\?\C:\work\target_<U+D800>.sqlite` vs literal `\\?\C:\work\target_<U+FFFD>.sqlite`
+        let mut surrogate_units: Vec<u16> = r"\\?\C:\work\target_".encode_utf16().collect();
+        surrogate_units.push(0xD800);
+        surrogate_units.extend(".sqlite".encode_utf16());
+        let native_surrogate = PathBuf::from(OsString::from_wide(&surrogate_units));
+        let native_decoy = PathBuf::from("\\\\?\\C:\\work\\target_\u{fffd}.sqlite");
+
+        // Exact native paths stay distinct even though to_string_lossy() collides.
+        assert_ne!(native_surrogate, native_decoy);
+        assert_eq!(native_surrogate.to_string_lossy(), native_decoy.to_string_lossy());
+
+        // Rejecting unrepresentable native paths happens BEFORE any verbatim strip.
+        let err = sqlite_canonical_to_storage_utf8(native_surrogate.clone()).unwrap_err();
+        assert!(err.contains("UTF-8"), "unexpected error: {err}");
+
+        // Valid UTF-8 verbatim drive path strips `\\?\` cleanly for storage.
+        assert_eq!(
+            sqlite_canonical_to_storage_utf8(PathBuf::from(r"\\?\C:\work\app.sqlite")).unwrap(),
+            r"C:\work\app.sqlite"
+        );
+
+        // SavedConnectionInfo target comparison distinguishes native surrogate from U+FFFD decoy.
+        let base = SavedConnectionInfo {
+            id: 1,
+            name: "db".into(),
+            kind: "sqlite".into(),
+            group_name: None,
+            color: None,
+            readonly: false,
+            ai_access: true,
+            path: Some(r"C:\work\link.sqlite".into()),
+            real_path: Some(native_surrogate),
+            server_config: None,
+            updated_at: "2026-01-01".into(),
+            sort_order: 0,
+        };
+        let mut swapped = base.clone();
+        swapped.real_path = Some(native_decoy);
+        assert!(!base.same_approved_target(&swapped));
+    }
 }

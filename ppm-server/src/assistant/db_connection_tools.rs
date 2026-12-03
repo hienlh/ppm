@@ -277,6 +277,8 @@ fn password_mode_arg(value: Option<&Value>) -> Result<Option<&'static str>, Stri
 struct SaveTarget {
     connection_string: Option<String>,
     path: Option<String>,
+    /// Exact native canonical `PathBuf` captured before approval (never lossily converted).
+    native_real_path: Option<PathBuf>,
     shown_url: Option<String>,
     shown_file: Option<String>,
 }
@@ -292,7 +294,7 @@ fn url_problem(kind: &str, url: &str) -> Option<String> {
     assistant_exec::validate_server_url(kind, url).err()
 }
 
-fn check_sqlite_file(file: &str, ctx: &Ctx<'_>) -> Result<String, String> {
+fn check_sqlite_file(file: &str, ctx: &Ctx<'_>) -> Result<(String, PathBuf), String> {
     if !Path::new(file.trim()).is_absolute() {
         return Err("`file` must be the database file's full path.".into());
     }
@@ -304,10 +306,11 @@ fn check_sqlite_file(file: &str, ctx: &Ctx<'_>) -> Result<String, String> {
     ) {
         return Err(refusal);
     }
-    let real = assistant_exec::sqlite_real_path_utf8(file, ctx.home_override.as_deref())?;
-    let is_file = std::fs::metadata(&real).is_ok_and(|m| m.is_file());
+    let native = assistant_exec::sqlite_real_path_native(file, ctx.home_override.as_deref());
+    let real = assistant_exec::sqlite_canonical_to_storage_utf8(native.clone())?;
+    let is_file = std::fs::metadata(&native).is_ok_and(|m| m.is_file());
     if is_file {
-        Ok(real)
+        Ok((real, native))
     } else {
         Err(format!("There is no database file at {real}."))
     }
@@ -324,10 +327,11 @@ fn target_arg(kind: &str, args: &Value, ctx: &Ctx<'_>) -> Result<Option<SaveTarg
         let Some(file) = f.as_str() else {
             return Err("`file` must be the database file's full path.".into());
         };
-        let real = check_sqlite_file(file, ctx)?;
+        let (real, native) = check_sqlite_file(file, ctx)?;
         return Ok(Some(SaveTarget {
             connection_string: None,
             path: Some(real.clone()),
+            native_real_path: Some(native),
             shown_url: None,
             shown_file: Some(real),
         }));
@@ -348,6 +352,7 @@ fn target_arg(kind: &str, args: &Value, ctx: &Ctx<'_>) -> Result<Option<SaveTarg
     Ok(Some(SaveTarget {
         connection_string: Some(trimmed.to_owned()),
         path: None,
+        native_real_path: None,
         shown_url: Some(assistant_exec::url_redact(raw)),
         shown_file: None,
     }))
@@ -581,8 +586,8 @@ async fn save(ctx: &Ctx<'_>, args: &Value) -> Answer {
         Err(e) => return text(format!("Not added: {e}")),
     };
     let stale = name_problem(name, &after, None).or_else(|| {
-        target.path.as_deref().and_then(|p| {
-            (assistant_exec::sqlite_real_path_native(p, ctx.home_override.as_deref()) != Path::new(p))
+        target.path.as_deref().zip(target.native_real_path.as_ref()).and_then(|(p, expected_native)| {
+            (assistant_exec::sqlite_real_path_native(p, ctx.home_override.as_deref()) != *expected_native)
                 .then(|| format!("{p} changed while the card waited."))
         })
     });
@@ -709,11 +714,16 @@ async fn edit(ctx: &Ctx<'_>, args: &Value, list: &[Listed]) -> Answer {
             editable["path"].as_str().unwrap_or(""),
             ctx.home_override.as_deref(),
         );
-        if next.as_ref().and_then(|t| t.path.as_deref()).is_some_and(|p| Path::new(p) == cur_native) {
+        if next.as_ref().and_then(|t| t.native_real_path.as_ref()).is_some_and(|p| *p == cur_native) {
             next = None;
         }
         now_url = None;
-        now_file = Some(cur_native.display().to_string());
+        now_file = Some(
+            cur_native
+                .to_str()
+                .map(crate::platform::strip_windows_verbatim)
+                .unwrap_or_else(|| cur_native.display().to_string()),
+        );
     } else {
         let cur_cs = editable.get("connectionString").and_then(Value::as_str);
         now_url = Some(cur_cs.unwrap_or("(a URL PPM cannot read)").to_owned());
@@ -821,9 +831,11 @@ async fn edit(ctx: &Ctx<'_>, args: &Value, list: &[Listed]) -> Answer {
                 || !editable_same
                 || !row_same
                 || new_name.as_deref().is_some_and(|n| name_problem(n, &after, Some(conn.id)).is_some())
-                || next.as_ref().and_then(|t| t.path.as_deref()).is_some_and(|p| {
-                    assistant_exec::sqlite_real_path_native(p, ctx.home_override.as_deref()) != Path::new(p)
-                })
+                || next.as_ref().and_then(|t| t.path.as_deref().zip(t.native_real_path.as_ref())).is_some_and(
+                    |(p, expected_native)| {
+                        assistant_exec::sqlite_real_path_native(p, ctx.home_override.as_deref()) != *expected_native
+                    },
+                )
         }
     };
     if stale {
@@ -1206,7 +1218,7 @@ mod tests {
             let db_b_str = db_b.to_string_lossy().into_owned();
             async move {
                 for _ in 0..200 {
-                    let ids = s.assistant_approvals.pending_ids_for(sess);
+                    let ids = s.assistant_approvals.pending_ids(sess);
                     if let Some(req_id) = ids.first() {
                         let upd = route(
                             "PUT",
@@ -1263,7 +1275,7 @@ mod tests {
             let route = route.clone();
             async move {
                 for _ in 0..200 {
-                    let ids = s.assistant_approvals.pending_ids_for(sess_pg);
+                    let ids = s.assistant_approvals.pending_ids(sess_pg);
                     if let Some(req_id) = ids.first() {
                         let upd = route(
                             "PUT",

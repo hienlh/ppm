@@ -610,7 +610,7 @@ mod tests {
             let db_b_str = db_b.to_string_lossy().into_owned();
             async move {
                 for _ in 0..200 {
-                    let ids = s.assistant_approvals.pending_ids_for(sess);
+                    let ids = s.assistant_approvals.pending_ids(sess);
                     if let Some(req_id) = ids.first() {
                         // Retarget the SAME id/name to db_b while the approval card waits!
                         let upd = route(
@@ -679,7 +679,7 @@ mod tests {
             let route = route.clone();
             async move {
                 for _ in 0..200 {
-                    let ids = s.assistant_approvals.pending_ids_for(sess_pg);
+                    let ids = s.assistant_approvals.pending_ids(sess_pg);
                     if let Some(req_id) = ids.first() {
                         let upd = route(
                             "PUT",
@@ -744,7 +744,7 @@ mod tests {
                 let db_b_clone = db_b.clone();
                 async move {
                     for _ in 0..200 {
-                        let ids = s.assistant_approvals.pending_ids_for(sess_sym);
+                        let ids = s.assistant_approvals.pending_ids(sess_sym);
                         if let Some(req_id) = ids.first() {
                             std::fs::remove_file(&link_clone).unwrap();
                             std::os::unix::fs::symlink(&db_b_clone, &link_clone).unwrap();
@@ -797,6 +797,20 @@ mod tests {
         let fffd_decoy = dir.path().join("target_\u{fffd}.sqlite");
         assert_ne!(real_target.as_os_str(), fffd_decoy.as_os_str());
         assert_eq!(real_target.to_string_lossy(), fffd_decoy.to_string_lossy());
+        assert!(
+            assistant_exec::sqlite_canonical_to_storage_utf8(real_target.clone()).is_err(),
+            "pure non-UTF-8 storage refusal must run on every Unix host"
+        );
+
+        // Pre-create with std::fs before rusqlite so macOS APFS EILSEQ (92) is cleanly distinguished
+        // while Linux and every non-APFS Unix filesystem run the full two-file regression strictly.
+        if let Err(err) = std::fs::File::create(&real_target) {
+            #[cfg(target_os = "macos")]
+            if err.raw_os_error() == Some(92) {
+                return;
+            }
+            panic!("failed to create non-UTF-8 SQLite fixture file: {err}");
+        }
 
         for (p, label, price) in [(&real_target, "real-only", 100), (&fffd_decoy, "decoy-secret", 999)] {
             let db = rusqlite::Connection::open(p).unwrap();
@@ -845,7 +859,7 @@ mod tests {
             let s = s.clone();
             async move {
                 for _ in 0..200 {
-                    let ids = s.assistant_approvals.pending_ids_for(sess_ok);
+                    let ids = s.assistant_approvals.pending_ids(sess_ok);
                     if let Some(req_id) = ids.first() {
                         assert!(s.assistant_approvals.settle(sess_ok, req_id, true));
                         return true;
@@ -886,7 +900,7 @@ mod tests {
             let decoy_c = fffd_decoy.clone();
             async move {
                 for _ in 0..200 {
-                    let ids = s.assistant_approvals.pending_ids_for(sess_swap);
+                    let ids = s.assistant_approvals.pending_ids(sess_swap);
                     if let Some(req_id) = ids.first() {
                         std::fs::remove_file(&link_c).unwrap();
                         std::os::unix::fs::symlink(&decoy_c, &link_c).unwrap();

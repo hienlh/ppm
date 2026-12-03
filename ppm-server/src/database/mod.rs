@@ -6,6 +6,7 @@ mod impexp;
 pub(crate) use impexp::jobs::Jobs;
 mod structure;
 mod servers;
+pub(crate) use servers::list_drivers;
 mod server_routes;
 pub(crate) mod ppm_password;
 mod secret_box;
@@ -116,17 +117,6 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/drivers/{id}", axum::routing::delete(servers::uninstall_driver))
         .route("/api/db/drivers/{id}/install", axum::routing::post(servers::install_driver))
         .route("/api/db/connections/{id}/history", get(sqlite_routes::history))
-}
-
-/// The exact saved-connection routes the Assistant's `db_connection_*` tools may call in-process:
-/// list, create, update, delete, password-free config, and saved-connection test. Never export,
-/// import, query, login, or data routes.
-pub(crate) fn connection_tool_routes() -> Router<Server> {
-    Router::new()
-        .route("/api/db/connections", get(saved::list).post(saved::create))
-        .route("/api/db/connections/{id}", axum::routing::delete(saved::remove).put(saved::update))
-        .route("/api/db/connections/{id}/config", get(saved::config))
-        .route("/api/db/connections/{id}/test", axum::routing::post(server_routes::test_saved))
 }
 
 fn quote(name: &str) -> String {

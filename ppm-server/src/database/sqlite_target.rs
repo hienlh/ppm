@@ -120,7 +120,21 @@ impl Target {
         };
         let read_only = read_only || (honour_flag && self.readonly);
         let flags = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE };
-        let db = Connection::open_with_flags(descriptor_path(file), flags)?;
+        #[cfg(windows)]
+        let open_path = match &self.native_path {
+            Some(native) => {
+                // Windows SQLite opens by UTF-8 path; never fall through a lossy handle path
+                // that could turn an unpaired UTF-16 surrogate into a U+FFFD sibling.
+                let exact = native.to_str().ok_or_else(|| {
+                    Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into())
+                })?;
+                PathBuf::from(crate::platform::strip_windows_verbatim(exact))
+            }
+            None => descriptor_path(file),
+        };
+        #[cfg(not(windows))]
+        let open_path = descriptor_path(file);
+        let db = Connection::open_with_flags(open_path, flags)?;
         if !read_only && self.saved.is_some() {
             db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
             db.execute_batch("PRAGMA foreign_keys = ON")?;
@@ -240,7 +254,10 @@ fn refusal_for_path(
     full: &Path,
 ) -> Option<String> {
     let real = real_path(full);
-    let real_display = crate::platform::strip_windows_verbatim_path(&real);
+    let real_display = real
+        .to_str()
+        .map(|s| PathBuf::from(crate::platform::strip_windows_verbatim(s)))
+        .unwrap_or_else(|| real.clone());
     let shown = if real_display == full {
         full.display().to_string()
     } else {
