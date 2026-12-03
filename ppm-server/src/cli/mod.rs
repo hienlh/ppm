@@ -4,12 +4,14 @@
 pub(crate) mod client;
 pub(crate) mod direct;
 pub(crate) mod discovery;
+mod export;
 pub(crate) mod http_loopback;
 mod lifecycle;
 mod logs;
 pub(crate) mod profile_argv;
 mod projects;
 pub(crate) mod qr;
+mod skills;
 mod slice_d;
 mod strict_args;
 
@@ -59,6 +61,8 @@ pub fn is_cli_subcommand(stripped_argv: &[String]) -> bool {
             | "backup"
             | "restore"
             | "autostart"
+            | "skills"
+            | "export"
     ) || slice_d::owns_command(first)
 }
 
@@ -92,6 +96,8 @@ fn print_root_help() {
          \x20 settings ...           PPM's file filters and how long it keeps its logs\n\
          \x20 backup [options]       Snapshot the PPM config database now\n\
          \x20 restore [options]      Restore the PPM config database from a snapshot\n\
+         \x20 skills ...             Manage and inspect discovered skills & commands\n\
+         \x20 export ...             Export PPM metadata for external tools (AI agents, editors)\n\
          \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
          \x20 help [command]         display help for command"
     );
@@ -249,6 +255,18 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
         }
         "restore" => {
             cmd_restore(profile.as_deref(), &cmd_args[1..]);
+            return Ok(());
+        }
+        "skills" => {
+            skills::cmd_skills(&cmd_args[1..]);
+            return Ok(());
+        }
+        "export" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            export::cmd_export(&ctx, &cmd_args[1..]);
             return Ok(());
         }
         cmd if slice_d::owns_command(cmd) => {

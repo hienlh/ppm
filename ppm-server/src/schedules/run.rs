@@ -297,7 +297,9 @@ async fn drive_claude(
         args.extend(["--max-turns".into(), turns.to_string()]);
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut conn = Connection::spawn(cli.as_ref(), cwd, &CliLogin::default(), &refs).map_err(|e| e.to_string())?;
+    let mut claude_env = s.chat_child_env("");
+    claude_env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));
+    let mut conn = Connection::spawn_with_env(cli.as_ref(), cwd, &CliLogin::default(), &refs, false, &claude_env).map_err(|e| e.to_string())?;
     conn.initialize().await.map_err(|e| e.to_string())?;
     if !resume {
         let id = session.to_owned();
@@ -485,7 +487,8 @@ async fn drive_codex(
                 .map_err(|e| e.to_string())?;
         }
 
-        let client = crate::codex::Client::open_with_cli(
+        let codex_env = s.chat_child_env("");
+        let client = crate::codex::Client::open_with_cli_env(
             cli,
             cwd,
             home.as_deref().map(Path::new),
@@ -494,6 +497,7 @@ async fn drive_codex(
             None,
             None,
             None,
+            &codex_env,
         )
         .await
         .map_err(|e| e.to_string())?;

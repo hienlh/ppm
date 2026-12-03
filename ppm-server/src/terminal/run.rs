@@ -374,6 +374,9 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
         .stdin(Stdio::null())
         .stdout(write.try_clone().map_err(|e| bad(e.to_string()))?)
         .stderr(write);
+    for (k, v) in s.instance_env() {
+        cmd.env(k, v);
+    }
     // Isolate the shell from other terminal sessions without signalling a process group.
     #[cfg(unix)]
     unsafe {

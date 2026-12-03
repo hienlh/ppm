@@ -131,18 +131,14 @@ fn quote(path: &str) -> String {
 }
 
 pub(crate) fn current_instance(s: &Server) -> PpmInstance {
-    let profile = std::env::var("PPM_PROFILE").ok().filter(|v| !v.trim().is_empty());
-    let db_name = match profile.as_deref() {
-        Some(p) => format!("ppm.{p}.db"),
-        None => "ppm-rs.db".into(),
-    };
+    let profile = s.profile_name().map(str::to_owned);
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "ppm".into());
     PpmInstance {
         ppm_dir: s.home.to_string_lossy().into_owned(),
-        db_file: s.home.join(db_name).to_string_lossy().into_owned(),
+        db_file: s.home.join(&s.db_file).to_string_lossy().into_owned(),
         profile,
         command: quote(&exe),
     }

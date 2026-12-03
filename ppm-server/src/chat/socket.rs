@@ -4228,7 +4228,9 @@ impl Turn {
         }
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
-        let mut conn = Connection::spawn_with_options(cli.as_ref(), &self.cwd, &login, &args, restricted)?;
+        let mut claude_env = self.server.chat_child_env(&self.project);
+        claude_env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));
+        let mut conn = Connection::spawn_with_env(cli.as_ref(), &self.cwd, &login, &args, restricted, &claude_env)?;
         let mut _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
         struct LiveStream(Arc<Mutex<Preview>>);
         impl Drop for LiveStream {
@@ -4379,7 +4381,7 @@ impl Turn {
                     gate_cancel = GateCancelOnDrop(next_cancel_tx);
                     gate_cancel_rx = next_cancel_rx;
                     gate_gen = gate_gen.wrapping_add(1);
-                    conn=Connection::spawn_with_options(cli.as_ref(),&self.cwd,&login,&args,restricted)?;
+                    conn=Connection::spawn_with_env(cli.as_ref(),&self.cwd,&login,&args,restricted,&claude_env)?;
                     _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
                     conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
@@ -5650,7 +5652,8 @@ impl Turn {
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
         }
-        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
+        let codex_env = self.server.chat_child_env(&self.project);
+        let mut rpc=crate::codex::Client::open_scoped_with_env(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
         params["cwd"]=json!(self.cwd);
         if let Some(ref m) = effective_codex_model {params["model"]=json!(m);}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
@@ -5733,7 +5736,7 @@ impl Turn {
                             let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
                             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
                             rpc.close().await;
-                            rpc=crate::codex::Client::open_scoped(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
+                            rpc=crate::codex::Client::open_scoped_with_env(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
                             account=Some((next,dir));
                             pending.clear();steer_calls.clear();
                             params["threadId"]=json!(canonical);
@@ -6197,11 +6200,14 @@ impl Turn {
                 existing.as_ref().map(|e| e.brain_dir.as_path()),
             );
 
-            let mut client = match AcpClient::spawn(
+            let agy_env = self.server.chat_child_env(&self.project);
+            let mut client = match AcpClient::spawn_with_env(
+                None,
                 &self.cwd,
                 acct_home.as_deref(),
                 acct_home.is_some(),
                 &store_args,
+                &agy_env,
             ) {
                 Ok(c) => c,
                 Err(e) => {
@@ -7261,6 +7267,9 @@ impl Turn {
             .env("PPM_AI_CHAT", "1")
             .env_remove("PPM_SPEC_URL")
             .env_remove("PPM_SPEC_TOKEN");
+        for (k, v) in self.server.chat_child_env(&self.project) {
+            cmd.env(k, v);
+        }
         if let Some(ref sa) = spec_access {
             sa.configure_cursor_child(&mut cmd);
         }

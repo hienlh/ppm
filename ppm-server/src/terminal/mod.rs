@@ -212,7 +212,12 @@ fn size(cols: u16, rows: u16) -> PtySize {
     }
 }
 /// `ai_mark`: an AI typed the line waiting in this shell, so it keeps the AI-chat mark for its whole life (`terminalEnv`).
-fn create(home: &std::path::Path, cwd: PathBuf, ai_mark: bool) -> Result<Arc<Session>, String> {
+fn create(
+    home: &std::path::Path,
+    cwd: PathBuf,
+    ai_mark: bool,
+    extra_env: &[(&str, String)],
+) -> Result<Arc<Session>, String> {
     if !cwd.is_dir() {
         return Err(format!("Directory not found: {}", cwd.display()));
     }
@@ -236,6 +241,9 @@ fn create(home: &std::path::Path, cwd: PathBuf, ai_mark: bool) -> Result<Arc<Ses
     cmd.env("TERM", "xterm-256color");
     cmd.env("PPM_HOME", home.join("cli"));
     cmd.env("PPM_RS_HOME", home);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
@@ -342,8 +350,9 @@ async fn attach(
                 .map_err(|e| e.1)
         };
         let app = s.clone();
+        let instance_env = app.instance_env();
         let created =
-            tokio::task::spawn_blocking(move || dir.and_then(|cwd| create(&app.home, cwd, false))).await;
+            tokio::task::spawn_blocking(move || dir.and_then(|cwd| create(&app.home, cwd, false, &instance_env))).await;
         match created {
             Ok(Ok(session)) => {
                 id = uuid::Uuid::new_v4().to_string();
@@ -477,7 +486,16 @@ impl Sessions {
 
     /// A shell the server starts for an AI to type into: it waits, like a detached one, for a tab to attach to it.
     pub(crate) fn create_marked(&self, home: &std::path::Path, cwd: PathBuf) -> Result<String, String> {
-        let session = create(home, cwd, true)?;
+        self.create_marked_with_env(home, cwd, &[])
+    }
+
+    pub(crate) fn create_marked_with_env(
+        &self,
+        home: &std::path::Path,
+        cwd: PathBuf,
+        extra_env: &[(&str, String)],
+    ) -> Result<String, String> {
+        let session = create(home, cwd, true, extra_env)?;
         let id = uuid::Uuid::new_v4().to_string();
         self.0.lock().unwrap().insert(id.clone(), session.clone());
         detach(self, id.clone(), &session, 0, Duration::from_secs(1800));
@@ -603,7 +621,7 @@ mod tests {
     async fn detached_shell_expires_and_is_reaped() {
         let sessions = Sessions::default();
         let cwd = std::env::temp_dir();
-        let session = create(&cwd, cwd.clone(), false).unwrap();
+        let session = create(&cwd, cwd.clone(), false, &[]).unwrap();
         let id = "fixture".to_owned();
         sessions
             .0

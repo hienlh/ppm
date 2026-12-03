@@ -174,6 +174,17 @@ impl Connection {
         args: &[&str],
         assistant_isolated: bool,
     ) -> io::Result<Self> {
+        Self::spawn_with_env(cli, cwd, login, args, assistant_isolated, &[])
+    }
+
+    pub fn spawn_with_env(
+        cli: &Path,
+        cwd: &Path,
+        login: &CliLogin,
+        args: &[&str],
+        assistant_isolated: bool,
+        extra_env: &[(&str, String)],
+    ) -> io::Result<Self> {
         let mut command = Command::new(cli);
         strip_claude_child_env(&mut command, assistant_isolated);
         if let Some(token)=&login.token{
@@ -185,6 +196,9 @@ impl Connection {
         }
         let session_id = crate::chat_session_processes::chat_session_id_from_args(args);
         crate::chat_session_processes::apply_cli_env(&mut command, session_id);
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
         let mut child = command
             .args([
                 "-p",
