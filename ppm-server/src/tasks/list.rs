@@ -24,11 +24,19 @@ pub(super) async fn list(
         let groups=csv("group");
         if groups.iter().any(|g|!["not_started","active","waiting","closed"].contains(&g.as_str())) {return Ok(config::fail(StatusCode::BAD_REQUEST,"invalid","group must be among not_started, active, waiting, closed"));}
         let closed=param("closed")=="1" || groups.iter().any(|g|g=="closed");
+        let session_raw: String = param("session").trim().chars().take(200).collect();
+        let (session_live, session_alt) = if session_raw.is_empty() {
+            (String::new(), String::new())
+        } else if let Some(info) = resolve_chat_session(db, &session_raw)? {
+            (info.live_id, info.row_id)
+        } else {
+            (session_raw.clone(), session_raw)
+        };
         let mut stmt=db.prepare(include_str!("list.sql"))?;
         let rows=stmt.query_map(named_params!{
             ":today":jiff::Zoned::now().date().to_string(),":deleted":false,":parent":Option::<String>::None,":id":Option::<String>::None,":project":scope,":closed":closed,
             ":groups":json!(groups).to_string(),":types":json!(csv("type")).to_string(),
-            ":person":param("person"),":tag":param("tag"),":session":param("session").trim().chars().take(200).collect::<String>(),
+            ":person":param("person"),":tag":param("tag"),":session":session_live,":session_alt":session_alt,
             ":text":param("q").chars().take(200).collect::<String>().trim().to_lowercase(),":snoozed":param("snoozed")=="1"
         },|r|r.get::<_,String>(0))?;
         let mut tasks=Vec::new();
@@ -64,26 +72,28 @@ fn decorate(
             |r| r.get::<_, String>(0),
         )
         .optional()?;
-    let assigned = t["workingSessionId"].as_str();
+    let assigned = t["workingSessionId"].as_str().map(str::to_owned);
+    let mut resolved_working_id: Option<String> = None;
     let mut check = Value::Null;
-    let working = if let Some(session) = assigned.or(manager.as_deref()) {
-        let chat=db.query_row("SELECT s.title,s.project,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?",[session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+    let working = if let Some(session) = assigned.as_deref().or(manager.as_deref()) {
+        let chat = resolve_chat_session(db, session)?;
+        let live_id = chat.as_ref().map(|c| c.live_id.as_str()).unwrap_or(session);
+        let row_id = chat.as_ref().map(|c| c.row_id.as_str()).unwrap_or(session);
+        if assigned.is_some() && live_id != session {
+            resolved_working_id = Some(live_id.to_owned());
+        }
         let mut state =
-            json!({"sessionId":session,"title":null,"providerId":null,"state":"gone","check":null});
-        if let Some((title, project, provider)) = chat {
-            let phase = chats.phase(&project, session);
-            state["state"] = json!(if phase["phase"] == "waiting_approval" {
-                "waiting_card"
-            } else if phase["running"] == true {
-                "running"
-            } else {
-                "idle"
-            });
-            state["title"] = json!(title);
-            state["providerId"] = json!(provider);
+            json!({"sessionId":live_id,"title":null,"providerId":null,"state":"gone","check":null});
+        if let Some(info) = chat.as_ref() {
+            if let Some(project) = info.project.as_deref() {
+                let phase = session_phase(chats, project, &info.row_id, &info.live_id);
+                state["state"] = json!(session_state_label(&phase));
+                state["title"] = json!(info.title);
+                state["providerId"] = json!(info.provider_id);
+            }
         }
         if assigned.is_some() {
-            check=db.query_row("SELECT state,CASE WHEN state='waiting_card' THEN checked_at ELSE coalesce(last_progress_at,?3,checked_at) END,last_progress_at FROM task_child_checks WHERE task_id=?1 AND session_id=?2",rusqlite::params![id,session,t["handedOffAt"].as_i64()],|r|Ok(json!({"state":r.get::<_,String>(0)?,"since":r.get::<_,i64>(1)?,"lastProgressAt":r.get::<_,Option<i64>>(2)?}))).optional()?.unwrap_or(Value::Null);
+            check=db.query_row("SELECT state,CASE WHEN state='waiting_card' THEN checked_at ELSE coalesce(last_progress_at,?4,checked_at) END,last_progress_at FROM task_child_checks WHERE task_id=?1 AND (session_id=?2 OR session_id=?3) ORDER BY checked_at DESC LIMIT 1",rusqlite::params![id,live_id,row_id,t["handedOffAt"].as_i64()],|r|Ok(json!({"state":r.get::<_,String>(0)?,"since":r.get::<_,i64>(1)?,"lastProgressAt":r.get::<_,Option<i64>>(2)?}))).optional()?.unwrap_or(Value::Null);
             state["check"] = check.clone();
             json!({"kind":"session","session":state})
         } else {
@@ -92,6 +102,9 @@ fn decorate(
     } else {
         json!({"kind":"start_chat"})
     };
+    if let Some(live) = resolved_working_id {
+        t["workingSessionId"] = json!(live);
+    }
     t["waitingStartedAt"] = json!(waiting);
     t["workingSession"] = working;
     t["check"] = check;
@@ -126,7 +139,7 @@ pub(crate) fn related_at(
     let mut stmt = db.prepare(include_str!("list.sql"))?;
     let rows=stmt.query_map(named_params!{
         ":today":today,":project":"all",":id":id,":deleted":deleted,":parent":parent,":closed":true,
-        ":groups":"[]",":types":"[]",":person":"",":tag":"",":session":"",":text":"",":snoozed":true
+        ":groups":"[]",":types":"[]",":person":"",":tag":"",":session":"",":session_alt":"",":text":"",":snoozed":true
     },|r|r.get::<_,String>(0))?;
     let mut tasks = Vec::new();
     for row in rows {

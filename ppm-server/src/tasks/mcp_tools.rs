@@ -684,29 +684,15 @@ fn working_session_state_text(
     chats: &crate::chat::socket::Chats,
     ws: &str,
 ) -> rusqlite::Result<String> {
-    let row: Option<(String, String)> = db
-        .query_row(
-            "SELECT s.project, coalesce(nullif((SELECT title FROM session_titles WHERE session_id=s.id),''), s.title)
-             FROM chat_sessions s
-             LEFT JOIN codex_sessions c ON c.id = s.id
-             WHERE s.id = ?1 OR c.thread_id = ?1
-             LIMIT 1",
-            [ws],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((proj, title)) = row else {
+    let Some(info) = super::resolve_chat_session(db, ws)? else {
         return Ok("gone".into());
     };
-    let phase = chats.phase(&proj, ws);
-    let state = if phase["phase"] == "waiting_approval" {
-        "waiting_card"
-    } else if phase["running"] == true {
-        "running"
-    } else {
-        "idle"
+    let Some(proj) = info.project.as_deref() else {
+        return Ok("gone".into());
     };
-    let trimmed = title.trim();
+    let phase = super::session_phase(chats, proj, &info.row_id, &info.live_id);
+    let state = super::session_state_label(&phase);
+    let trimmed = info.title.as_deref().unwrap_or("").trim();
     if trimmed.is_empty() {
         Ok(state.to_owned())
     } else {

@@ -46,11 +46,29 @@ pub(super) async fn decide(
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(task)=list::one(&tx,&chats,&id)?else{return Ok(Err(detail::missing(&tx,&id)?));};
         let key=task["projectKey"].as_str().unwrap();
-        let manager=tx.query_row("SELECT session_id FROM manager_chats WHERE project_key=?",[key],|r|r.get::<_,String>(0)).optional()?;
-        let target=task["workingSessionId"].as_str().or(manager.as_deref());
-        let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions s JOIN projects p ON s.project=p.name LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND p.path=?2 AND p.name<>'__assistant__' AND NOT EXISTS(SELECT 1 FROM session_designs d WHERE d.session_id=s.id))",rusqlite::params![target,key],|r|r.get(0))?;
-        if !valid{return Ok(Err(config::fail(StatusCode::CONFLICT,"no_session","No chat works on this task and the project has no manager chat: start a chat first")));}
-        let target=target.unwrap().to_owned();
+        let manager = tx
+            .query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [key], |r| r.get::<_, String>(0))
+            .optional()?
+            .map(|m| resolve_chat_session(&tx, &m).map(|opt| opt.map(|i| i.live_id).unwrap_or(m)))
+            .transpose()?;
+        let target_raw = task["workingSessionId"].as_str().or(manager.as_deref());
+        let resolved_target = match target_raw {
+            Some(t) => resolve_chat_session(&tx, t)?,
+            None => None,
+        };
+        let valid = resolved_target.as_ref().is_some_and(|info| {
+            info.project_path.as_deref() == Some(key)
+                && info.project.as_deref().is_some_and(|p| p != "__assistant__")
+                && !info.is_design
+        });
+        if !valid {
+            return Ok(Err(config::fail(
+                StatusCode::CONFLICT,
+                "no_session",
+                "No chat works on this task and the project has no manager chat: start a chat first",
+            )));
+        }
+        let target = resolved_target.unwrap().live_id;
         if task["revision"]!=expected{
             let rev=&task["revision"];
             return Ok(Err((StatusCode::CONFLICT,Json(json!({"ok":false,"code":"stale","revision":rev,"error":format!("The task changed since it was read: it is now at revision {rev}. Read it again and retry.")})))));

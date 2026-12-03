@@ -107,7 +107,27 @@ pub(super) fn apply(
                 db.execute("UPDATE tasks SET waiting_since=CASE WHEN waiting_on_member_id IS NOT NULL THEN ? END WHERE id=?",params![now,id])?;
             }
             "workingSessionId" => {
-                db.execute("UPDATE tasks SET handed_off_at=CASE WHEN working_session_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id=working_session_id) THEN ? END WHERE id=?",params![key,now,id])?;
+                let mgr = db
+                    .query_row(
+                        "SELECT session_id FROM manager_chats WHERE project_key=?",
+                        [key],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                let mgr_live = match mgr {
+                    Some(ref m) => Some(
+                        resolve_chat_session(db, m)?
+                            .map(|i| i.live_id)
+                            .unwrap_or_else(|| m.clone()),
+                    ),
+                    None => None,
+                };
+                let is_mgr = v
+                    .as_str()
+                    .is_some_and(|ws| mgr.as_deref() == Some(ws) || mgr_live.as_deref() == Some(ws));
+                let handed_off: Option<i64> =
+                    if v.as_str().is_some() && !is_mgr { Some(now) } else { None };
+                db.execute("UPDATE tasks SET handed_off_at=?1 WHERE id=?2", params![handed_off, id])?;
             }
             "statusId" => {
                 db.execute("UPDATE tasks SET closed_at=CASE WHEN EXISTS(SELECT 1 FROM task_statuses WHERE id=tasks.status_id AND base_group='closed') THEN coalesce(closed_at,?) END WHERE id=?",params![now,id])?;

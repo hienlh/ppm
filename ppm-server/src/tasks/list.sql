@@ -19,7 +19,7 @@ WITH matched AS (
       AND (:types='[]' OR t.type IN (SELECT value FROM json_each(:types)))
       AND (:person='' OR t.assignee_member_id=:person OR t.waiting_on_member_id=:person)
       AND (:tag='' OR EXISTS (SELECT 1 FROM json_each(t.tags_json) WHERE value=:tag))
-      AND (:session='' OR t.working_session_id=:session)
+      AND (:session='' OR t.working_session_id=:session OR t.working_session_id=:session_alt)
       AND (:text='' OR instr(lower(t.title),:text) OR instr(lower(t.why),:text)
            OR instr(lower(t.next_step),:text) OR instr(lower(t.notes),:text))
 ), visible AS (

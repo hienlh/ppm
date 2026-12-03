@@ -223,21 +223,9 @@ pub(super) fn current_target_manager(
 
 pub(super) fn session_title_strict(db: &Connection, aliases: &[String]) -> rusqlite::Result<Option<String>> {
     for alias in aliases {
-        if let Some(title) = db
-            .query_row(
-                "SELECT coalesce(nullif((SELECT title FROM session_titles WHERE session_id=s.id),''), s.title)
-                 FROM chat_sessions s
-                 LEFT JOIN codex_sessions c ON c.id = s.id
-                 WHERE s.id = ?1 OR c.thread_id = ?1
-                 LIMIT 1",
-                [alias],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            let trimmed = title.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_owned()));
+        if let Some(info) = super::resolve_chat_session(db, alias)? {
+            if let Some(title) = info.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok(Some(title.to_owned()));
             }
         }
     }
