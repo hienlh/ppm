@@ -7,7 +7,15 @@ use std::{fs,io::{Read,Write},path::Path};
 pub(crate) fn hooks(bypass:bool)->Value {
     let matcher=json!({"matcher":"Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["capture-write"]});
     let mut pre=vec![matcher.clone()];
-    if !bypass {pre.push(json!({"hookCallbackIds":["approve-write"]}));}
+    if bypass {
+        pre.push(json!({
+            "matcher":"Bash|PowerShell",
+            "hookCallbackIds":["heavy-gate"],
+            "timeout":crate::memory_guard::heavy_gate::SHELL_GATE_HOOK_TIMEOUT_SECONDS
+        }));
+    } else {
+        pre.push(json!({"hookCallbackIds":["approve-write"]}));
+    }
     json!({"subtype":"initialize","hooks":{"PreToolUse":pre,"PostToolUse":[matcher],"PostToolUseFailure":[matcher]}})
 }
 

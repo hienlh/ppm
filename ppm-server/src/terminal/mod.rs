@@ -523,6 +523,20 @@ impl Sessions {
         (!state.exited).then_some(state.last_output_at)
     }
 
+    /// Count of non-exited terminals that printed within `window_ms` (`server-activity-reporter.ts`).
+    pub(crate) fn active_count(&self, now_ms: u64, window_ms: u64) -> usize {
+        let map = self.0.lock().unwrap();
+        map.values()
+            .filter(|s| {
+                let state = s.state.lock().unwrap();
+                !state.exited
+                    && state
+                        .last_output_at
+                        .is_some_and(|t| now_ms.saturating_sub(t) < window_ms)
+            })
+            .count()
+    }
+
     /// Types `text` at the shell's prompt; nothing when it is gone.
     /// Types `text` into a live terminal.
     pub(crate) fn write(&self, id: &str, text: &str) -> Result<(), WriteFailed> {

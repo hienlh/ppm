@@ -134,6 +134,8 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         // ORG_SESSION_TOOLS
         "mcp__ppm-sessions__org_rules_propose",
         "mcp__ppm-sessions__org_member_update",
+        // MEMORY_WAIT_TOOLS
+        "mcp__ppm-sessions__memory_wait",
     ])
 });
 

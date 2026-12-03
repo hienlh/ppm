@@ -61,6 +61,7 @@ mod speech;
 mod remote_desktop;
 mod static_files;
 mod supervisor;
+pub(crate) mod memory_guard;
 #[cfg(any(windows, test))]
 pub(crate) mod win_proc_tree;
 use axum::response::IntoResponse;
@@ -114,6 +115,9 @@ pub struct Server {
     presence:extensions::worker_api::Presence,
     notify_budget:extensions::notify::Budget,
     pub(crate) unread_order:notifications::chat_notify::UnreadOrder,
+    pub(crate) memory_waits: memory_guard::waits::MemoryWaits,
+    pub(crate) memory_heavy_gate: memory_guard::heavy_gate::HeavyCommandGate,
+    pub(crate) spawn_tracker: memory_guard::pulse::SpawnTracker,
     protected: std::sync::Arc<protected::Protected>,
     discards:std::sync::Arc<tokio::sync::Mutex<()>>,
     db_id: (u64,u64),
@@ -372,6 +376,9 @@ async fn run() -> storage::Result<()> {
         presence:Default::default(),
         notify_budget:Default::default(),
         unread_order:Default::default(),
+        memory_waits:memory_guard::waits::MemoryWaits::for_home(&home),
+        memory_heavy_gate:Default::default(),
+        spawn_tracker:Default::default(),
         protected,
         discards:Default::default(),
         db_id,
@@ -474,6 +481,7 @@ async fn run() -> storage::Result<()> {
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
     specs::manager_hold::start((*root).clone());
+    memory_guard::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(session_trace::schedule_cleanup((*root).clone()));
@@ -511,6 +519,11 @@ async fn run() -> storage::Result<()> {
     }
     let shutdown_net = root.network.clone();
     let shutdown_home = (*root.home).clone();
+    let _activity_guard = if publish_server_port {
+        supervisor::recycle::start_server_activity_reporter((*root).clone())
+    } else {
+        None
+    };
     #[cfg(windows)]
     {
         use axum::serve::ListenerExt;
@@ -918,6 +931,9 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         presence: Default::default(),
         notify_budget: Default::default(),
         unread_order: Default::default(),
+        memory_waits: memory_guard::waits::MemoryWaits::for_home(&home),
+        memory_heavy_gate: Default::default(),
+        spawn_tracker: Default::default(),
         protected,
         discards: Default::default(),
         db_id,

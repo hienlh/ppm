@@ -435,6 +435,25 @@ impl Chats {
         }
         None
     }
+    /// Count of chats with work that a server restart would cut (`busyChatCount`).
+    pub(crate) fn busy_chat_count(&self) -> usize {
+        let mut busy = 0usize;
+        for handle in self.handles() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            let working = state["phase"] != "idle"
+                || !state["pendingApproval"].is_null()
+                || preview.next_origin.is_some()
+                || !preview.running_tasks.is_empty()
+                || preview.background_followup_active;
+            drop(preview);
+            drop(state);
+            if working {
+                busy += 1;
+            }
+        }
+        busy
+    }
     /// Finds an active chat matching `session_id` (original or canonical thread id) and returns its
     /// canonical id along with any matching pending/queued approval card for `request_id`.
     pub(crate) fn find_pending_card(&self, session_id: &str, request_id: &str) -> Option<(String, Option<Value>)> {
@@ -1061,6 +1080,106 @@ impl Chats {
             );
         }
     }
+    /// Releases idle / memory-waiting / memory-pressured chat subprocesses (`releaseQuietSubprocesses`).
+    pub(crate) fn release_quiet_subprocesses(
+        &self,
+        server: &Server,
+        idle_minutes: u64,
+        pressure: crate::memory_guard::idle_release::MemoryPressure,
+        waits: &crate::memory_guard::waits::MemoryWaits,
+        now_ms: i64,
+    ) -> Vec<crate::memory_guard::idle_release::ReleasePick> {
+        use crate::memory_guard::idle_release::{select_idle_releases, QuietSession};
+        let snapshot: Vec<(String, Handle)> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, h)| (k.clone(), h.clone()))
+            .collect();
+        let mut quiet = Vec::new();
+        let mut by_key: HashMap<String, Handle> = HashMap::new();
+        for (key, handle) in snapshot {
+            if handle.is_deleted() {
+                continue;
+            }
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            let busy = state["phase"] != "idle"
+                || !state["pendingApproval"].is_null()
+                || state["queue"].as_array().is_some_and(|q| !q.is_empty())
+                || !preview.running_tasks.is_empty()
+                || preview.background_followup_active;
+            if busy || !preview.warm {
+                continue;
+            }
+            let raw_id = state["sessionId"].as_str().unwrap_or("").to_owned();
+            let canon = preview.canonical.clone();
+            if waits.recently_woken(&raw_id, now_ms)
+                || canon.as_deref().is_some_and(|c| waits.recently_woken(c, now_ms))
+            {
+                continue;
+            }
+            let waiting_for_memory = waits.is_waiting(&raw_id)
+                || canon.as_deref().is_some_and(|c| waits.is_waiting(c));
+            quiet.push(QuietSession {
+                session_id: key.clone(),
+                quiet_since: preview.quiet_since.unwrap_or(now_ms),
+                waiting_for_memory,
+            });
+            drop(preview);
+            drop(state);
+            by_key.insert(key, handle);
+        }
+        let picks = select_idle_releases(&quiet, now_ms, idle_minutes, pressure);
+        let mut released = Vec::new();
+        for pick in picks {
+            let Some(handle) = by_key.get(&pick.session_id) else {
+                continue;
+            };
+            let why_str = pick.why.as_str();
+            let trace_id = {
+                let state = handle.state.lock().unwrap();
+                let mut preview = handle.preview.lock().unwrap();
+                let busy = state["phase"] != "idle"
+                    || !state["pendingApproval"].is_null()
+                    || state["queue"].as_array().is_some_and(|q| !q.is_empty())
+                    || !preview.running_tasks.is_empty()
+                    || preview.background_followup_active;
+                if busy || !preview.warm {
+                    None
+                } else {
+                    preview.warm = false;
+                    preview.teardown_reason = Some(why_str.to_owned());
+                    preview.trace_run_ended = true;
+                    let sid = preview
+                        .canonical
+                        .clone()
+                        .unwrap_or_else(|| state["sessionId"].as_str().unwrap_or("").to_owned());
+                    Some(sid)
+                }
+            };
+            if let Some(sid) = trace_id {
+                let _ = handle
+                    .commands
+                    .try_send(json!({"type": "release_idle", "reason": why_str}));
+                if !sid.is_empty() {
+                    crate::session_trace::record_server_event(
+                        server,
+                        &sid,
+                        None,
+                        "server",
+                        "ws",
+                        Some(handle.provider.as_str()),
+                        "turn_aborted",
+                        &json!({"type": "turn_aborted", "reason": why_str}),
+                    );
+                }
+                released.push(pick);
+            }
+        }
+        released
+    }
 }
 
 /// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
@@ -1153,6 +1272,8 @@ struct Preview {
     turn_id: Option<String>,
     /// When the phase last left idle (ms since epoch); cleared when it returns to idle.
     running_since: Option<i64>,
+    /// When the chat last became idle (ms since epoch); cleared when a turn starts.
+    quiet_since: Option<i64>,
     stream_start: Option<i64>,
     model: Option<String>,
     ended: Option<String>,
@@ -1882,6 +2003,7 @@ impl Preview {
     fn finish_with_answer(&mut self, record_answer: bool) {
         self.ended=Some(jiff::Timestamp::now().to_string());
         self.running_since=None;
+        self.quiet_since=Some(jiff::Timestamp::now().as_millisecond());
         if !self.current.is_empty() {
             self.last=Some(bounded_line(&self.current, 300));
         }
@@ -2579,6 +2701,39 @@ pub(crate) async fn open_assistant(s:Server, session:String, codex:bool)->Result
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
     let handle=open_session(s,project,session,Provider::Claude,OpenPolicy::ExistingProject { allow_design: false }).await?;
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"priority":"later","_systemTurn":true})).map_err(|e|api::bad(e.to_string()))
+}
+
+/// Wakes a chat whose `memory_wait` succeeded or expired (`memory-guard.service.ts`).
+/// Waits behind any running turn (`priority: "later"`) instead of steering it.
+pub(crate) async fn wake_for_memory(
+    s: Server,
+    project: String,
+    session: String,
+    provider_id: String,
+    text: String,
+) -> Result<bool, api::Failure> {
+    let policy = if project == "__assistant__" {
+        OpenPolicy::Any
+    } else {
+        OpenPolicy::ExistingProject { allow_design: true }
+    };
+    let handle = open_session(
+        s,
+        project,
+        session,
+        Provider::from_param(Some(&provider_id)),
+        policy,
+    )
+    .await?;
+    handle
+        .submit(json!({
+            "type": "message",
+            "clientMessageId": uuid::Uuid::new_v4().to_string(),
+            "content": text,
+            "priority": "later",
+            "_systemTurn": true
+        }))
+        .map_err(|e| api::bad(e.to_string()))
 }
 
 pub(crate) async fn send_project_turn_with_mode(
@@ -3508,9 +3663,13 @@ impl Turn {
                 let was_idle = s["phase"] == "idle";
                 s["phase"] = event["phase"].clone();
                 if s["phase"] == "idle" {
-                    self.preview.lock().unwrap().running_since = None;
+                    let mut p = self.preview.lock().unwrap();
+                    p.running_since = None;
+                    p.quiet_since = Some(jiff::Timestamp::now().as_millisecond());
                 } else if was_idle {
-                    self.preview.lock().unwrap().running_since = Some(jiff::Timestamp::now().as_millisecond());
+                    let mut p = self.preview.lock().unwrap();
+                    p.running_since = Some(jiff::Timestamp::now().as_millisecond());
+                    p.quiet_since = None;
                 }
             }
             Some("queue_state") => s["queue"] = event["queue"].clone(),
@@ -3718,7 +3877,8 @@ impl Turn {
                 || crate::collab::any_enabled(&ai)
                 || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
                 || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound)
-                || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, ext_bound);
+                || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, ext_bound)
+                || crate::memory_guard::config::memory_wait_tool_on(&ai);
             let assistant_cfg = if project == "__assistant__" {
                 crate::assistant::settings::current(db)?
             } else {
@@ -3897,6 +4057,7 @@ impl Turn {
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let mut conn = Connection::spawn_with_options(cli.as_ref(), &self.cwd, &login, &args, restricted)?;
+        let mut _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
         struct LiveStream(Arc<Mutex<Preview>>);
         impl Drop for LiveStream {
             fn drop(&mut self) {
@@ -3959,9 +4120,112 @@ impl Turn {
         let mut interrupted_for_queue = false;
         let mut live_tasks = std::collections::HashSet::<String>::new();
         let mut ended = false;
+        enum GateComplete {
+            Bypass {
+                id: String,
+                deny_reason: Option<String>,
+            },
+            AutoAllow {
+                id: String,
+                deny_reason: Option<String>,
+                auto_approved: Option<Value>,
+            },
+            UserApproved {
+                id: String,
+                entry: PendingClaudeApproval,
+                by: Option<String>,
+                answers: Option<Value>,
+                choice: super::approval_rules::ApprovalChoice,
+                save_rule: Option<super::approval_rules::ApprovalRule>,
+                remember: Option<RememberAnswer>,
+                dispatch: DispatchGuard,
+                ack: Option<tokio::sync::oneshot::Sender<ApprovalAck>>,
+                cmd: Value,
+                deny_reason: Option<String>,
+            },
+        }
+        struct GateCancelOnDrop(tokio::sync::watch::Sender<bool>);
+        impl Drop for GateCancelOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let (gate_tx, mut gate_rx) = mpsc::unbounded_channel::<(u64, GateComplete)>();
+        let (gate_cancel_init, mut gate_cancel_rx) = tokio::sync::watch::channel(false);
+        let mut gate_cancel = GateCancelOnDrop(gate_cancel_init);
+        let mut gate_gen: u64 = 0;
 
         'frames: loop {
             tokio::select! {
+                Some((completion_gen, gate_done)) = gate_rx.recv() => {
+                    if completion_gen != gate_gen || *gate_cancel_rx.borrow() {
+                        continue;
+                    }
+                    match gate_done {
+                        GateComplete::Bypass { id, deny_reason } => {
+                            let response = match deny_reason {
+                                Some(reason) => json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}}),
+                                None => json!({}),
+                            };
+                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}})).await?;
+                        }
+                        GateComplete::AutoAllow { id, deny_reason, auto_approved } => {
+                            if let Some(reason) = deny_reason {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}}}})).await?;
+                            } else {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                if let Some(ev) = auto_approved {
+                                    self.emit(ev);
+                                }
+                            }
+                        }
+                        GateComplete::UserApproved { id, entry, by, answers, choice, save_rule, remember, dispatch: _dispatch, ack, cmd, deny_reason } => {
+                            let answer = match deny_reason {
+                                Some(reason) => json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}}),
+                                None => json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"User decision"}}),
+                            };
+                            let (server, chat, cwd, trace, handoff, req, cmd_clone) =
+                                (self.server.clone(), self.id.clone(), cwd_str.clone(), self.trace.clone(), self.live_card(), id.clone(), cmd);
+                            let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}});
+                            // The write, its flush and the hand-off run in one task the actor cannot cancel (Hold 11).
+                            let decided = send_decision(conn.send_owned(&frame), _dispatch, ack, move |ack| {
+                                // PROVIDER-ACCEPTED: the provider took the decision; no await before the hand-off (source-checked).
+                                let mut warning = None;
+                                if let Some(rule) = save_rule {
+                                    match choice.scope {
+                                        Some(super::approval_rules::ApprovalScope::Chat) => {
+                                            server.chat_approval_rules.allow_for_chat(&chat, &rule.key);
+                                        }
+                                        Some(super::approval_rules::ApprovalScope::Project) if !cwd.is_empty() => {
+                                            if let Err(err) = server.chat_approval_rules.allow_for_project(&server.home, &cwd, &rule) {
+                                                warning = Some(format!("Approved this call, but could not save the project approval rule: {err}"));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                trace.lock().unwrap().approval(&req, true, answers.as_ref());
+                                (handoff.hand_off(&req, true, by, answers, remember, ack, &cmd_clone), warning)
+                            });
+                            match decided.await {
+                                Ok(Ok(((handed, warning), _dispatch))) => {
+                                    if let Some(message) = warning {
+                                        self.emit(json!({"type": "error", "message": message}));
+                                    }
+                                    self.finish_handed_off(handed).await;
+                                }
+                                Ok(Err(e)) => {
+                                    pending.insert(id, entry);
+                                    return Err(e);
+                                }
+                                Err(_) => {
+                                    pending.insert(id, entry);
+                                    return Err(io::Error::other("the decision writer stopped"));
+                                }
+                            }
+                        }
+                    }
+                }
                 _=async {match retry_at{Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}}=>{
                     retry_at=None;
                     let mut args:Vec<&str>=retry_args.iter().map(String::as_str).collect();
@@ -3969,7 +4233,13 @@ impl Turn {
                         if let Some(flag)=args.iter_mut().find(|arg|**arg=="--session-id"){*flag="--resume";}
                     }
                     drop(conn);
+                    let _ = gate_cancel.0.send(true);
+                    let (next_cancel_tx, next_cancel_rx) = tokio::sync::watch::channel(false);
+                    gate_cancel = GateCancelOnDrop(next_cancel_tx);
+                    gate_cancel_rx = next_cancel_rx;
+                    gate_gen = gate_gen.wrapping_add(1);
                     conn=Connection::spawn_with_options(cli.as_ref(),&self.cwd,&login,&args,restricted)?;
+                    _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
                     conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
                     // Whatever the old CLI was waiting on or about to do went with it.
                     self.held_cards.extend(pending.drain().map(|(id,_)|id));
@@ -3999,7 +4269,7 @@ impl Turn {
                     conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;
                 }
                 input=rx.recv(false)=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
-                    Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
+                    Some("cancel")=>{let _ = gate_cancel.0.send(true);self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
                         {let mut trace=self.trace.lock().unwrap();trace.server(json!({"type":"turn_aborted","reason":"ws_cancel"}));trace.claude_stopped(&self.id);}
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
                         let by = v["_cancelBy"].as_str().unwrap_or_else(|| if v["_fromUserSocket"] == true { "ws" } else { "user" });
@@ -4130,6 +4400,35 @@ impl Turn {
                                     v["_allowRemember"] == true,
                                     by.as_deref().unwrap_or("extension"),
                                 ));
+                            if entry.hook && approved && crate::memory_guard::heavy_gate::is_shell_tool(&entry.tool) {
+                                if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&entry.input)
+                                    .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
+                                    .map(str::to_owned)
+                                {
+                                    let srv = self.server.clone();
+                                    let tx = gate_tx.clone();
+                                    let cancel = gate_cancel_rx.clone();
+                                    let req_gen = gate_gen;
+                                    let req_id = id.to_owned();
+                                    tokio::spawn(async move {
+                                        let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                        let _ = tx.send((req_gen, GateComplete::UserApproved {
+                                            id: req_id,
+                                            entry,
+                                            by,
+                                            answers,
+                                            choice,
+                                            save_rule,
+                                            remember,
+                                            dispatch: _dispatch,
+                                            ack,
+                                            cmd: v,
+                                            deny_reason,
+                                        }));
+                                    });
+                                    continue;
+                                }
+                            }
                             let (server, chat, cwd, trace, handoff, req, cmd) =
                                 (self.server.clone(), self.id.clone(), cwd_str.clone(), self.trace.clone(), self.live_card(), id.to_owned(), v.clone());
                             let frame = json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}});
@@ -4412,6 +4711,29 @@ impl Turn {
                             conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                             continue;
                         }
+                        if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="heavy-gate" {
+                            let tool = &f["request"]["input"];
+                            let tool_name = tool["tool_name"].as_str().unwrap_or("");
+                            if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                                if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
+                                    .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
+                                    .map(str::to_owned)
+                                {
+                                    let srv = self.server.clone();
+                                    let tx = gate_tx.clone();
+                                    let cancel = gate_cancel_rx.clone();
+                                    let req_gen = gate_gen;
+                                    let req_id = id.to_owned();
+                                    tokio::spawn(async move {
+                                        let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                        let _ = tx.send((req_gen, GateComplete::Bypass { id: req_id, deny_reason }));
+                                    });
+                                    continue;
+                                }
+                            }
+                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                            continue;
+                        }
                         let hook=f["request"]["subtype"]=="hook_callback" && f["request"]["input"]["hook_event_name"]=="PreToolUse";
                         if let Some(policy)=policy.filter(|_|hook || f["request"]["subtype"]=="can_use_tool"){
                             let (name,input)=if hook{(&f["request"]["input"]["tool_name"],&f["request"]["input"]["tool_input"])}else{(&f["request"]["tool_name"],&f["request"]["input"])};
@@ -4506,6 +4828,23 @@ impl Turn {
                                         if matches!(decision, crate::assistant::shell_decision::AssistantDecision::AllowReadonly(_)) {
                                             if let Some(uid) = call_id { auto_approved_readonly.insert(uid.to_owned()); }
                                         }
+                                        if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                                            if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
+                                                .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
+                                                .map(str::to_owned)
+                                            {
+                                                let srv = self.server.clone();
+                                                let tx = gate_tx.clone();
+                                                let cancel = gate_cancel_rx.clone();
+                                                let req_gen = gate_gen;
+                                                let req_id = id.to_owned();
+                                                tokio::spawn(async move {
+                                                    let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                                    let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: None }));
+                                                });
+                                                continue;
+                                            }
+                                        }
                                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                         continue;
                                     }
@@ -4529,6 +4868,23 @@ impl Turn {
                                     &tool["tool_input"],
                                 ).is_some()
                             {
+                                if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                                    if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
+                                        .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
+                                        .map(str::to_owned)
+                                    {
+                                        let srv = self.server.clone();
+                                        let tx = gate_tx.clone();
+                                        let cancel = gate_cancel_rx.clone();
+                                        let req_gen = gate_gen;
+                                        let req_id = id.to_owned();
+                                        tokio::spawn(async move {
+                                            let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                            let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: None }));
+                                        });
+                                        continue;
+                                    }
+                                }
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
@@ -4543,8 +4899,26 @@ impl Turn {
                                 )
                                 .await
                                 {
+                                    let auto_ev = json!({"type":"auto_approved","requestId":id,"tool":tool_name,"ruleId":matched.id,"label":matched.label});
+                                    if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                                        if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
+                                            .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
+                                            .map(str::to_owned)
+                                        {
+                                            let srv = self.server.clone();
+                                            let tx = gate_tx.clone();
+                                            let cancel = gate_cancel_rx.clone();
+                                            let req_gen = gate_gen;
+                                            let req_id = id.to_owned();
+                                            tokio::spawn(async move {
+                                                let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                                let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: Some(auto_ev) }));
+                                            });
+                                            continue;
+                                        }
+                                    }
                                     conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
-                                    self.emit(json!({"type":"auto_approved","requestId":id,"tool":tool_name,"ruleId":matched.id,"label":matched.label}));
+                                    self.emit(auto_ev);
                                     continue;
                                 }
                             }
@@ -4755,6 +5129,12 @@ async fn run(
             continue;
         }
         if msg["type"]=="cancel" {
+            if let Some(live) = turn.acp.take() {
+                live.client.close().await;
+            }
+            continue;
+        }
+        if msg["type"]=="release_idle" {
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
@@ -5031,7 +5411,8 @@ impl Turn {
                     || crate::collab::any_enabled(&ai)
                     || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
                     || crate::vault::tools::any_enabled(&ai, project=="__assistant__", extension)
-                    || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension),
+                    || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, extension)
+                    || crate::memory_guard::config::memory_wait_tool_on(&ai),
                 crate::tab_tools::any_on(&ai),
                 assistant_cfg,
             ))
@@ -5688,7 +6069,12 @@ impl Turn {
 
             let ppm_tools = !design && !extension && self.project != "__assistant__";
             let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
-            let sessions_on = ppm_tools && (org_on || crate::collab::any_enabled(&ai) || crate::collab::schedules::any_enabled(&ai) || task_attach);
+            let sessions_on = ppm_tools
+                && (org_on
+                    || crate::collab::any_enabled(&ai)
+                    || crate::collab::schedules::any_enabled(&ai)
+                    || task_attach
+                    || crate::memory_guard::config::memory_wait_tool_on(&ai));
             let mut spec_access = if specs_on || sessions_on {
                 Some(crate::specs::mcp::Access::new_scoped(
                     &self.server,

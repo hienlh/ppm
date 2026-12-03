@@ -75,8 +75,8 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
     "mcp__ppm-db__db_execute",
 ];
 
-/// Exact 32 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `b22b8718`).
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 32] = [
+/// Exact 33 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`).
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 33] = [
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",
@@ -116,6 +116,8 @@ pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 32] = [
     "mcp__ppm-sessions__manager_spec_task",
     "mcp__ppm-sessions__manager_spec_run",
     "mcp__ppm-sessions__manager_spec_setup",
+    // MEMORY_WAIT_TOOLS (1)
+    "mcp__ppm-sessions__memory_wait",
 ];
 
 /// Exact 10 `SPEC_TOOLS` on `ppm-specs` (pin `b22b8718`).

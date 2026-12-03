@@ -1,6 +1,6 @@
 #!/bin/sh
-# Paired supervisor / autostart / watchdog / tunnels / share-host / cloud-ws contract runner inside a private bwrap namespace.
-#   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8413] [PPM_TS_PORT=8415] tests/contracts/run-p15-supervisor.sh [p15-supervisor-core|p15-supervisor-tunnels|p15-supervisor-share-host|p15-supervisor-cloud-ws|p15-autostart|p15-watchdog]
+# Paired supervisor / autostart / watchdog / tunnels / share-host / cloud-ws / recycle contract runner inside a private bwrap namespace.
+#   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8413] [PPM_TS_PORT=8415] tests/contracts/run-p15-supervisor.sh [p15-supervisor-core|p15-supervisor-tunnels|p15-supervisor-share-host|p15-supervisor-cloud-ws|p15-supervisor-recycle|p15-autostart|p15-watchdog]
 set -eu
 if [ "${1:-}" != --inside-scope ]; then
     exec systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -q -- "$0" --inside-scope "$@"
@@ -65,6 +65,28 @@ if [ "$suite" = p15-supervisor-cloud-ws ]; then
         -e 's/^const BACKOFF_BASE_MS = 1000;$/const BACKOFF_BASE_MS = Number(process.env.PPM_SUPERVISOR_BACKOFF_BASE_MS || 1000);/' \
         -e 's/^  const CLOUD_MONITOR_INTERVAL_MS = 60_000;.*$/  const CLOUD_MONITOR_INTERVAL_MS = Number(process.env.PPM_CLOUD_MONITOR_INTERVAL_MS || 60_000);/' \
         "$scratch/source/src/services/supervisor.ts"
+fi
+
+if [ "$suite" = p15-supervisor-recycle ]; then
+    sed -i \
+        -e 's/^export const RECYCLE_QUIET_MS = 5 \* 60_000;$/export const RECYCLE_QUIET_MS = Number(process.env.PPM_RECYCLE_QUIET_MS || 5 * 60_000);/' \
+        -e 's/^export const RECYCLE_COOLDOWN_MS = 30 \* 60_000;$/export const RECYCLE_COOLDOWN_MS = Number(process.env.PPM_RECYCLE_COOLDOWN_MS || 30 * 60_000);/' \
+        -e 's/^  platform: NodeJS.Platform = process.platform,$/  platform: NodeJS.Platform = (process.env.PPM_RECYCLE_FORCE_PLATFORM as NodeJS.Platform) || process.platform,/' \
+        "$scratch/source/src/services/process-recycle-policy.ts"
+    sed -i \
+        -e 's/^export const EDGE_RECYCLE_CHECK_MS = 60_000;$/export const EDGE_RECYCLE_CHECK_MS = Number(process.env.PPM_EDGE_RECYCLE_CHECK_MS || 60_000);/' \
+        -e 's/^  platform: NodeJS.Platform = process.platform,$/  platform: NodeJS.Platform = (process.env.PPM_RECYCLE_FORCE_PLATFORM as NodeJS.Platform) || process.platform,/' \
+        "$scratch/source/src/services/edge-recycle-policy.ts"
+    sed -i \
+        -e 's/^export const SERVER_ACTIVITY_INTERVAL_MS = 30_000;$/export const SERVER_ACTIVITY_INTERVAL_MS = Number(process.env.PPM_SERVER_ACTIVITY_INTERVAL_MS || 30_000);/' \
+        "$scratch/source/src/services/server-activity-file.ts"
+    sed -i \
+        -e 's/^const PROCESS_RECYCLE_INTERVAL_MS = 60_000;$/const PROCESS_RECYCLE_INTERVAL_MS = Number(process.env.PPM_PROCESS_RECYCLE_INTERVAL_MS || 60_000);/' \
+        -e 's/^const BACKOFF_BASE_MS = 1000;$/const BACKOFF_BASE_MS = Number(process.env.PPM_SUPERVISOR_BACKOFF_BASE_MS || 1000);/' \
+        "$scratch/source/src/services/supervisor.ts"
+    sed -i \
+        -e 's/^  if (platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return undefined;$/  if (process.env.PPM_RECYCLE_FORCE_PLATFORM === "win32" \&\& Number.isInteger(pid) \&\& pid > 0) { try { return parseProcStatus(readFileSync(`\/proc\/${pid}\/status`, "utf8")).privateMB; } catch { return undefined; } }\n  if (platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return undefined;/' \
+        "$scratch/source/src/services/memory-diagnostics-native.ts"
 fi
 
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \

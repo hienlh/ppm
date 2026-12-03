@@ -1225,5 +1225,28 @@
       "destructiveHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "memory_wait",
+    "description": "Wait for free memory without holding this chat's process. Call it when a heavy job (tests, a type check, a build, an e2e or release run) needs more free memory than the machine has now, or when PPM held a heavy command for low memory. Then END YOUR TURN: PPM sends you a message once at least `free_gb` GB is free (or when the wait runs out), and meanwhile frees this chat's Claude process and MCP servers (~1.2 GB). Never wait for memory with a sleep loop, a background watcher or Monitor: a chat with background work keeps its process, and that memory is often exactly what you are waiting for. Calling it again replaces your wait; `free_gb: 0` cancels it. Chats are woken one at a time, oldest wait first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "free_gb": {
+          "type": "number",
+          "description": "Wake me once at least this many GB of memory (commit) are free, 1–512; 0 cancels my wait."
+        },
+        "hours": {
+          "type": "number",
+          "description": "Give up after this many hours and wake me anyway (default 6, at most 24)."
+        },
+        "note": {
+          "type": "string",
+          "description": "What you will run once woken; PPM hands it back to you in the wake message (at most 500 characters)."
+        }
+      },
+      "required": ["free_gb"],
+      "additionalProperties": false
+    }
   }
 ]

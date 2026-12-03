@@ -73,6 +73,10 @@ impl Connection {
         })
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     pub async fn send(&mut self, frame: &Value) -> io::Result<()> {
         self.input.send(frame).await
     }
