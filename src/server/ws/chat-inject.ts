@@ -263,6 +263,7 @@ export async function deliverToSession(input: DeliverToSessionInput): Promise<De
     return {
       // Queued only behind the card just withdrawn: the chat reads it at its next step after all.
       delivered: result.delivered === "queued" && withdrawal.withdrawn.length > 0 && !queuedForNextTurn && withdrawal.kept.length === 0
+        && !chatControl()?.liveState(target)?.card
         ? "inserted" : result.delivered,
       targetSessionId: target, clientMessageId, content,
       ...(turnBinding ? { turnBinding } : {}),

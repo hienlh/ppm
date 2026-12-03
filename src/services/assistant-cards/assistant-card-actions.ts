@@ -125,6 +125,9 @@ export function sweepGoneRequestCards(deps: CardActionDeps = realDeps): number {
   const control = deps.control();
   let gone = 0;
   for (const row of listOpenCardRows(ANSWERABLE_CARD_KINDS)) {
+    // A deferred card (a script schedule) is never in a chat's slot and outlives a restart: its
+    // own store closes its mirror when it ends (`startDeferredApprovals`).
+    if (row.payload.answerInPpm === "review_in_ppm") continue;
     const live = row.sessionId ? control?.liveState(row.sessionId) ?? null : null;
     if (live && (live.card?.requestId === row.payload.requestId || live.queuedCards > 0)) continue;
     if (deps.cards.transition(row.id, "gone", { by: "ppm", channel: "ppm", at: deps.now(), note: "No longer waiting" }).ok) gone++;

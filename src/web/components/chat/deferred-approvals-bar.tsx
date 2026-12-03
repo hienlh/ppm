@@ -12,7 +12,7 @@ import { Clock } from "@/lib/icons";
 import { api } from "@/lib/api-client";
 import { CollabApprovalCard } from "./collab-approval-card";
 import {
-  DEFERRED_APPROVALS_CHANGED_EVENT, type DeferredApprovalView, type DeferredApprovalsChangedEvent,
+  DEFERRED_APPROVALS_CHANGED_EVENT, type DeferredApprovalView,
 } from "../../../shared/deferred-approvals";
 
 async function fetchDeferred(sessionId: string): Promise<DeferredApprovalView[]> {
@@ -33,12 +33,9 @@ export function DeferredApprovalsBar({ sessionId }: { sessionId: string | null }
 
   useEffect(() => {
     reload();
-    const onChanged = (e: Event) => {
-      const detail = (e as CustomEvent<DeferredApprovalsChangedEvent>).detail;
-      // Another chat's change: nothing to read. A renamed chat is read again all the same.
-      if (detail?.sessionId && detail.sessionId !== sessionId) return;
-      reload();
-    };
+    // Every change reads the list again: a chat its provider renamed is named by its new id in the
+    // event, and the list is a handful of rows.
+    const onChanged = (_e: Event) => reload();
     window.addEventListener(DEFERRED_APPROVALS_CHANGED_EVENT, onChanged);
     return () => window.removeEventListener(DEFERRED_APPROVALS_CHANGED_EVENT, onChanged);
   }, [reload, sessionId]);

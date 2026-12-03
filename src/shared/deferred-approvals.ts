@@ -20,7 +20,7 @@ export const MAX_DEFERRED_PER_CHAT = 3;
 export type DeferredApprovalKind = "create_script";
 
 /** How it ended; `waiting` until then. */
-export type DeferredApprovalStatus = "waiting" | "allowed" | "denied" | "expired" | "stale" | "failed";
+export type DeferredApprovalStatus = "waiting" | "executing" | "allowed" | "denied" | "expired" | "stale" | "failed";
 
 /** A deferred card as the chat and the Assistant show it. */
 export interface DeferredApprovalView {

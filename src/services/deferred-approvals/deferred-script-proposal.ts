@@ -57,7 +57,7 @@ export function executeScriptProposal(r: DeferredApprovalRecord, deps: ScriptExe
   }
   const stale = deps.staleReason(proposal, providerId, deps.providerId());
   if (stale) {
-    return { status: "stale", message: `The user allowed the script schedule ${name}, but ${stale} Nothing was created; propose it again if it is still wanted.` };
+    return { status: "stale", message: `The user allowed the script schedule ${name}, but it no longer matches what the card showed: ${stale} Nothing was created; propose it again if it is still wanted.` };
   }
   const created = deps.create(proposal, providerId, r.sessionId);
   if (!created.ok) return { status: "failed", message: `The user allowed the script schedule ${name}, but it could not be saved: ${created.error}` };

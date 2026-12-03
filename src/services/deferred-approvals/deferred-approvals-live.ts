@@ -109,6 +109,7 @@ export const deferredApprovals = createDeferredApprovals({
     await listenForResultTurns();
     const clientMessageId = `${RESULT_ID_PREFIX}${randomUUID()}`;
     resultMessages.add(clientMessageId);
+    while (resultMessages.size > 200) resultMessages.delete(resultMessages.values().next().value!);
     const message = `PPM, about ${what(r)} (its card was shown at ${new Date(r.createdAt).toISOString()}): ${text}`;
     const sent = await control.sendUserMessage(r.sessionId, message, {
       origin: "ppm_ui", projectName: r.projectName, providerId: r.providerId, clientMessageId,
@@ -138,7 +139,7 @@ export async function startDeferredApprovals(): Promise<void> {
       if (row.payload.answerInPpm !== "review_in_ppm" || !requestId || deferredApprovals.waiting(requestId)) continue;
       assistantCards.transition(row.id, "resolved", {
         by: "ppm", channel: "ppm", at: assistantClock.now(),
-        note: "This card is no longer known (its record was lost), so nothing will be created; the chat can propose it again.",
+        note: "This card no longer waits: its record was lost or it ended while PPM was down. Nothing more will be created from it.",
       });
       log.info(`card ${row.id}: mirror of lost deferred card ${requestId} closed`);
     }

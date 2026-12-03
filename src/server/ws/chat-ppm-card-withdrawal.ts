@@ -52,9 +52,24 @@ export function interruptedMessage(by: WithdrawBy, queued: boolean): string {
     + "then, if this is still needed, ask again with exactly the same request.";
 }
 
-/** A request's identity in a chat: its tool and its input, whatever the request id. */
+/**
+ * Fields that change between two asks of the same request: the AI's own words for why (reworded
+ * each time) and the card's countdowns. Left out of a request's identity, or a chatty sender could
+ * withdraw the same card forever.
+ */
+const VOLATILE_FIELDS = new Set(["reason", "purpose", "attemptsLeft", "lockedUntil", "retryAfterMs", "expiresAt", "shownAt"]);
+
+function stableInput(value: unknown, depth = 0): unknown {
+  if (depth > 8 || !value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => stableInput(v, depth + 1));
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .filter(([k]) => !VOLATILE_FIELDS.has(k)).sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => [k, stableInput(v, depth + 1)]));
+}
+
+/** A request's identity in a chat: its tool and what it asks for, whatever the request id. */
 function requestKey(sessionId: string, event: { tool: string; input: unknown }): string {
-  const input = createHash("sha256").update(JSON.stringify(event.input ?? null)).digest("hex");
+  const input = createHash("sha256").update(JSON.stringify(stableInput(event.input ?? null))).digest("hex");
   return `${sessionId}\n${event.tool}\n${input}`;
 }
 
@@ -80,14 +95,16 @@ export interface WithdrawResult {
 
 /**
  * Withdraws the PPM cards `sessionId` waits on, because a real message from `by` reached it.
- * Call only after the message is in (a refused message withdraws nothing).
+ * Call only after the message is in (a refused message withdraws nothing). The loop guard holds
+ * back only other AIs' messages: the user's own words always withdraw, since they may well be
+ * what the user wants the chat to do instead.
  */
 export function withdrawPpmCardsForMessage(sessionId: string, by: WithdrawBy, queued: boolean, now = Date.now()): WithdrawResult {
   const result: WithdrawResult = { withdrawn: [], kept: [] };
   for (const { event, cancel } of ppmApprovals.pendingCards(sessionId)) {
     const key = requestKey(sessionId, event);
     const recent = (withdrawals.get(key) ?? []).filter((t) => now - t < WITHDRAW_WINDOW_MS);
-    if (recent.length >= WITHDRAW_LIMIT) {
+    if (by !== "user" && recent.length >= WITHDRAW_LIMIT) {
       withdrawals.set(key, recent);
       const reason = `the same request was already withdrawn ${recent.length} times in the last ${WITHDRAW_WINDOW_MS / 60_000} minutes, `
         + "so this time its card stays and the message waits until the user answers it";
@@ -95,10 +112,15 @@ export function withdrawPpmCardsForMessage(sessionId: string, by: WithdrawBy, qu
       log.info(`session=${sessionId} card ${event.requestId} (${event.tool}) kept: ${reason}`);
       continue;
     }
-    if (!cancel(interruptedMessage(by, queued))) continue;
+    // Remembered before the cancel: it announces the card's end at once, and Telegram's end line
+    // asks whether the card was withdrawn while handling that.
+    remember(event.requestId, sessionId, key, now);
+    if (!cancel(interruptedMessage(by, queued))) {
+      withdrawn.delete(event.requestId);
+      continue;
+    }
     recent.push(now);
     withdrawals.set(key, recent);
-    remember(event.requestId, sessionId, key, now);
     result.withdrawn.push(event.requestId);
     log.info(`session=${sessionId} card ${event.requestId} (${event.tool}) withdrawn: a message from ${by} arrived`);
   }

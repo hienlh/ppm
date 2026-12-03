@@ -113,10 +113,22 @@ export function createDeferredApprovals(env: DeferredApprovalsEnv) {
   }
 
   return {
-    /** Loads what a previous run left: waiting cards are armed again, overdue ones expire now. */
+    /**
+     * Loads what a previous run left: waiting cards are armed again, overdue ones expire now. One
+     * the server stopped in the middle of carrying out is never run again: whether it got as far
+     * as saving is not known, so the chat is told to check.
+     */
     start(): void {
       ensureLoaded();
-      for (const r of records) if (r.status === "waiting") arm(r);
+      for (const r of records) {
+        if (r.status === "waiting") arm(r);
+        else if (r.status === "executing") {
+          const outcome = "PPM stopped while carrying this out after the user allowed it, so it may or may not have been "
+            + "created. Check the project's schedules (session_schedule_list) before proposing it again.";
+          settle(r, "failed", outcome);
+          void tell(r, outcome);
+        }
+      }
     },
 
     stop(): void {
@@ -173,6 +185,9 @@ export function createDeferredApprovals(env: DeferredApprovalsEnv) {
         return { ok: true, status: "denied", message: outcome };
       }
       inFlight.add(id);
+      // Saved before it runs: a server dying half-way must not leave a card that can be allowed again.
+      r.status = "executing";
+      persist();
       let done: DeferredExecution;
       try {
         done = await env.execute(r);
