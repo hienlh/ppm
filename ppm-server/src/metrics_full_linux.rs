@@ -476,6 +476,7 @@ pub(crate) fn collect_cpu_live(
 
 // ---- DRM whole-GPU live metrics (`gpu-devices-linux.ts`, `gpu-fdinfo-linux.ts`)
 
+#[cfg(not(windows))]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DrmProcRow {
     pub gpu_pct: f64,
@@ -486,6 +487,7 @@ pub(crate) struct DrmProcRow {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DrmUsage {
     pub per_device: HashMap<String, HashMap<String, f64>>,
+    #[cfg(not(windows))]
     pub per_process: HashMap<i64, DrmProcRow>,
     pub shared_by_device: HashMap<String, f64>,
 }
@@ -1287,11 +1289,13 @@ pub(crate) fn collect_apps(
     apps.into_iter().map(|(_, v)| v).collect()
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(crate) struct LinuxAppCollector {
     entries: Option<HashMap<String, DesktopEntry>>,
 }
 
+#[cfg(target_os = "linux")]
 impl LinuxAppCollector {
     pub(crate) fn collect(&mut self, processes: &[AppProcess], fs: &dyn LinuxFs) -> Vec<Value> {
         let entries = self.entries.get_or_insert_with(|| {

@@ -13,6 +13,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(test)]
 use std::pin::Pin;
@@ -44,8 +45,10 @@ pub(crate) trait LinuxFs: Sync {
     fn exists(&self, path: &str) -> bool;
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct RealLinuxFs;
 
+#[cfg(target_os = "linux")]
 impl LinuxFs for RealLinuxFs {
     fn read(&self, path: &str) -> Option<String> {
         std::fs::read(path)
