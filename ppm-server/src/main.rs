@@ -59,6 +59,7 @@ mod android;
 mod speech;
 mod remote_desktop;
 mod static_files;
+mod supervisor;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -173,34 +174,56 @@ fn main() -> storage::Result<()> {
 }
 #[tokio::main]
 async fn run() -> storage::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("check-claude") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("check-claude") {
         let cli = std::env::args_os().nth(2).ok_or("expected Claude CLI path")?;
         claude::check(std::path::Path::new(&cli), &std::env::current_dir()?).await?;
         println!("Claude initialization succeeded");
         return Ok(());
     }
-    if std::env::args().nth(1).as_deref()==Some("__search__"){return files::search::host::main().await;}
+    if args.get(1).map(String::as_str) == Some("__search__") {
+        return files::search::host::main().await;
+    }
     let home = storage::data_home()?;
-    if std::env::args().nth(1).as_deref() == Some("import-snapshot") {
+    if let Some(sup_opts) = supervisor::parse_supervise_args(&args) {
+        return supervisor::run_supervisor(home, sup_opts, args).await;
+    }
+    if let Some(edge_opts) = supervisor::parse_edge_args(&args) {
+        return supervisor::edge::run_edge(home, edge_opts.public_port, edge_opts.host).await;
+    }
+    if args.get(1).map(String::as_str) == Some("import-snapshot") {
         let backups = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?)
             .join(".ppm-backups");
         println!("Imported {} projects", import::newest(&backups, &home)?);
         return Ok(());
     }
-    let port: u16 = std::env::var("PPM_RS_PORT")
-        .unwrap_or_else(|_| "8303".into())
-        .parse()?;
-    if port == 0 || port % 2 == 0 || [3210, 8080, 8081].contains(&port) {
-        return Err("choose a free odd scratch port".into());
-    }
-    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let serve_opts = supervisor::parse_serve_args(&args);
+    let (bind_addr, publish_server_port, minimal_mode) = if let Some(ref so) = serve_opts {
+        let ip = supervisor::edge::parse_bind_ip(&so.host);
+        (std::net::SocketAddr::new(ip, so.port), so.port == 0, so.minimal)
+    } else {
+        let port: u16 = std::env::var("PPM_RS_PORT")
+            .unwrap_or_else(|_| "8303".into())
+            .parse()?;
+        if port == 0 || port % 2 == 0 || [3210, 8080, 8081].contains(&port) {
+            return Err("choose a free odd scratch port".into());
+        }
+        let minimal = args.iter().any(|a| a == "--minimal");
+        (
+            std::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+            false,
+            minimal,
+        )
+    };
 
     let db = storage::open(&home)?;
     let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0))?;
-    if std::env::args().nth(1).as_deref() == Some("token") {
+    if args.get(1).map(String::as_str) == Some("token") {
         println!("{token}");
         return Ok(());
     }
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let port = listener.local_addr()?.port();
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     extensions::catalog::seed(&db)?;
     let _ = vault::service::sweep_files(&db, &home);
@@ -214,7 +237,6 @@ async fn run() -> storage::Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(1));
         if let Err(e)=refreshed.refresh(){eprintln!("Credential metadata refresh failed: {e}");}
     })?;
-    let minimal_mode = std::env::args().any(|a| a == "--minimal");
     let db_id=platform::file_identity_from_path(&home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         network:network::NetworkState::with_port(port),
@@ -312,10 +334,7 @@ async fn run() -> storage::Result<()> {
     };
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let app = build_app(state, instance, minimal_mode);
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    if let Ok(addr) = listener.local_addr() {
-        root.web_browser.register_own_port(addr.port());
-    }
+    root.web_browser.register_own_port(port);
     {
         let wb_home = root.home.clone();
         tokio::spawn(async move {
@@ -357,6 +376,14 @@ async fn run() -> storage::Result<()> {
         (*root.home).clone(),
         root.network.frame_ancestors.clone(),
     ));
+    if serve_opts.is_some() {
+        let _ = network::supervisor_state::update_status_if_exists(&root.home, |obj| {
+            obj.insert("serverVersion".into(), json!(ops::upgrade::VERSION));
+        });
+    }
+    if publish_server_port {
+        let _ = std::fs::write(supervisor::state::server_port_file(&root.home), port.to_string());
+    }
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
