@@ -86,6 +86,11 @@ impl Access{
     pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":enabled_tool_names(),"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
 }
 
+/// Built-in `ppm-assistant` HTTP timeout (`ASSISTANT_MCP_TIMEOUT_MS` in
+/// `src/services/assistant-mcp/assistant-mcp-tools.ts`, pin `b22b8718`): max 32-bit signed JS
+/// timer so long user-approval waits inside Assistant MCP calls are not cut off after 5 minutes.
+pub(crate) const ASSISTANT_MCP_TIMEOUT_MS: u64 = 2_147_483_647;
+
 /// Builds Claude's `--mcp-config` JSON for a PPM Assistant session (`assistantMcpServers` in
 /// `claude-agent-sdk-query-options.ts`, pin `b22b8718`): enabled user-configured `mcp_servers`
 /// (stdio/http, never overriding `ppm-assistant` or `ppm-sessions`), with `ppm-assistant` written
@@ -143,7 +148,12 @@ pub(crate) fn mcp_config_for(url: &str, token: &str, cfg: &Value) -> Value {
     }
     servers.insert(
         "ppm-assistant".into(),
-        json!({"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}),
+        json!({
+            "type": "http",
+            "url": url,
+            "headers": {"Authorization": format!("Bearer {token}")},
+            "timeout": ASSISTANT_MCP_TIMEOUT_MS,
+        }),
     );
     json!({"mcpServers": servers})
 }
@@ -511,8 +521,14 @@ mod tests {
         );
         assert_eq!(
             servers["ppm-assistant"],
-            json!({"type": "http", "url": "http://127.0.0.1:8303/api/assistant-mcp", "headers": {"Authorization": "Bearer tok-1"}})
+            json!({
+                "type": "http",
+                "url": "http://127.0.0.1:8303/api/assistant-mcp",
+                "headers": {"Authorization": "Bearer tok-1"},
+                "timeout": ASSISTANT_MCP_TIMEOUT_MS,
+            })
         );
+        assert_eq!(servers["ppm-assistant"]["timeout"], json!(2_147_483_647u64));
         assert!(!servers.contains_key("disabled-srv"));
         assert!(!servers.contains_key("ppm-sessions"));
         assert!(!servers.contains_key("ppm_assistant_"));

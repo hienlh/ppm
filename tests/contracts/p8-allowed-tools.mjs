@@ -40,14 +40,22 @@ function openChatWs(side, project, sessionId) {
     async ready() {
       await waitFor(() => frames.find((f) => f.type === "session_state"), `${side} ${project}/${sessionId} session_state`);
     },
-    async runTurn(label, content, { permissionMode = "default", denyAll = true } = {}) {
+    async runTurn(label, content, { permissionMode = "default", denyAll = true, onApproval = null } = {}) {
       const startIdx = frames.length;
       const approvals = [];
+      const approvalDetails = [];
       const onMsg = (e) => {
         const f = JSON.parse(e.data);
         if (f.type === "approval_request") {
           approvals.push(f.tool);
-          if (denyAll) {
+          approvalDetails.push({
+            tool: f.tool,
+            hasRemember: f.remember != null,
+            hasRule: f.rule != null,
+          });
+          if (onApproval) {
+            onApproval(f, ws);
+          } else if (denyAll) {
             ws.send(JSON.stringify({ type: "approval_response", requestId: f.requestId, approved: false }));
           }
         }
@@ -67,7 +75,10 @@ function openChatWs(side, project, sessionId) {
       const toolResults = turnFrames
         .filter((f) => f.type === "tool_result")
         .map((f) => ({ isError: f.isError === true }));
-      return { approvals, toolResults };
+      const autoApproved = turnFrames
+        .filter((f) => f.type === "auto_approved")
+        .map((f) => f.tool);
+      return { approvals, approvalDetails, autoApproved, toolResults };
     },
     close() {
       try { ws.close(); } catch {}
@@ -278,6 +289,69 @@ async function runSide(side) {
     bashFileCreated: existsSync(join(projDir, "design_bash.txt")),
   };
 
+  // ---- Scenario 5: Stored project rules (legacy + remembered approvals) vs Design policy ----
+  // Enable remembered approvals and save BOTH a remembered rule (mcp__fixture__echo) and a legacy
+  // project rule (bash:git status) from an ordinary chat, verify both auto-approve in another
+  // ordinary chat, then verify the Design chat (acceptEdits) still requires fresh cards.
+  assert.equal((await call(side, "/api/approval-rules/enabled", "PUT", { enabled: true })).status, 200);
+  const seedRes = await call(side, "/api/project/demo/chat/sessions", "POST", { providerId: "claude", title: "SeedRules" });
+  assert.equal(seedRes.status, 201);
+  const seedWs = openChatWs(side, "demo", seedRes.body.data.id);
+  await seedWs.ready();
+  await seedWs.runTurn("seed-rem-mcp", `MCP: seed-rem-${side}`, {
+    permissionMode: "default",
+    onApproval: (f, ws) => ws.send(JSON.stringify({ type: "approval_response", requestId: f.requestId, approved: true, remember: true })),
+  });
+  await seedWs.runTurn("seed-legacy-git", "RUN: git status", {
+    permissionMode: "default",
+    onApproval: (f, ws) => ws.send(JSON.stringify({ type: "approval_response", requestId: f.requestId, approved: true, data: { scope: "project" } })),
+  });
+  seedWs.close();
+
+  const verifyOrdRes = await call(side, "/api/project/demo/chat/sessions", "POST", { providerId: "claude", title: "VerifyRulesOrd" });
+  assert.equal(verifyOrdRes.status, 201);
+  const verifyOrdWs = openChatWs(side, "demo", verifyOrdRes.body.data.id);
+  await verifyOrdWs.ready();
+  const s5OrdMcp = await verifyOrdWs.runTurn("ord-rem-mcp", `MCP: ord-rem-${side}`, { permissionMode: "default" });
+  const s5OrdGit = await verifyOrdWs.runTurn("ord-legacy-git", "RUN: git status --short", { permissionMode: "default" });
+  verifyOrdWs.close();
+
+  const des2Res = await call(side, "/api/project/demo/chat/sessions", "POST", {
+    providerId: "claude",
+    title: "DesignStoredRule",
+    designSlug: "demo",
+  });
+  assert.equal(des2Res.status, 201);
+  const des2Ws = openChatWs(side, "demo", des2Res.body.data.id);
+  await des2Ws.ready();
+  const s5DesGit = await des2Ws.runTurn("design-legacy-git", "RUN: git status --short", { permissionMode: "acceptEdits" });
+  const s5DesMcp = await des2Ws.runTurn("design-rem-mcp", `MCP: design-rem-${side}`, { permissionMode: "acceptEdits" });
+  const s5DesLs = await des2Ws.runTurn("design-rem-record", "RUN: ls", {
+    permissionMode: "acceptEdits",
+    onApproval: (f, ws) => ws.send(JSON.stringify({ type: "approval_response", requestId: f.requestId, approved: true, remember: true })),
+  });
+  des2Ws.close();
+
+  const finalRules = (await call(side, "/api/approval-rules")).body?.data?.rules ?? [];
+  out.scenario5_storedRulesPaired = {
+    ordRememberedApprovals: s5OrdMcp.approvals,
+    ordRememberedAutoApproved: s5OrdMcp.autoApproved,
+    ordRememberedCalled: mcpCallsRecorded(`ord-rem-${side}`),
+    ordLegacyGitApprovals: s5OrdGit.approvals,
+    designLegacyGitApprovals: s5DesGit.approvals,
+    designLegacyGitHasRule: s5DesGit.approvalDetails.some((d) => d.hasRule),
+  };
+  out.scenario5_designRememberedIsolation = {
+    designMcpApprovals: s5DesMcp.approvals,
+    designMcpAutoApproved: s5DesMcp.autoApproved,
+    designMcpCalled: mcpCallsRecorded(`design-rem-${side}`),
+    designMcpHasRemember: s5DesMcp.approvalDetails.some((d) => d.hasRemember),
+    designMcpHasRule: s5DesMcp.approvalDetails.some((d) => d.hasRule),
+    designLsApprovals: s5DesLs.approvals,
+    designLsHasRemember: s5DesLs.approvalDetails.some((d) => d.hasRemember),
+    designLsRuleRecorded: finalRules.some((r) => r.kind === "command" && r.pattern === "ls"),
+  };
+
   return out;
 }
 
@@ -289,6 +363,7 @@ for (const key of [
   "scenario2_ordinaryDefaultAndBypass",
   "scenario3_assistantNegative",
   "scenario4_designNegative",
+  "scenario5_storedRulesPaired",
 ]) {
   check(`p8-allowed-tools ${key} TS==Rust`, JSON.stringify(tsOut[key]) === JSON.stringify(rsOut[key]), {
     ts: tsOut[key],
@@ -300,5 +375,19 @@ for (const key of [
 check("TS+Rust manager report_to_assistant has 0 approvals in default", tsOut.scenario1_managerMcpDefault.approvals.length === 0 && rsOut.scenario1_managerMcpDefault.approvals.length === 0 && rsOut.scenario1_managerMcpDefault.cardCreated, { ts: tsOut.scenario1_managerMcpDefault, rs: rsOut.scenario1_managerMcpDefault });
 check("TS+Rust Assistant asks for external MCP tool", tsOut.scenario3_assistantNegative.extMcpApprovals.includes("mcp__fixture__echo") && rsOut.scenario3_assistantNegative.extMcpApprovals.includes("mcp__fixture__echo") && rsOut.scenario3_assistantNegative.extMcpCalled === 0, { ts: tsOut.scenario3_assistantNegative, rs: rsOut.scenario3_assistantNegative });
 check("TS+Rust Design allows design_check only and asks for external MCP + outside Read + Bash", tsOut.scenario4_designNegative.designCheckApprovals.length === 0 && rsOut.scenario4_designNegative.designCheckApprovals.length === 0 && rsOut.scenario4_designNegative.extMcpApprovals.includes("mcp__fixture__echo") && rsOut.scenario4_designNegative.outsideReadApprovals.includes("Read") && rsOut.scenario4_designNegative.bashApprovals.includes("Bash"), { ts: tsOut.scenario4_designNegative, rs: rsOut.scenario4_designNegative });
+// Documented TS bug fix (ws/chat.ts:1165 omitted Design chats from rememberRequest despite claude-agent-sdk.ts:1577):
+// Rust enforces !design_policy for matching, offering, and recording remembered approvals.
+check(
+  "Rust Design policy never matches, offers, or records remembered approvals",
+  rsOut.scenario5_designRememberedIsolation.designMcpApprovals.includes("mcp__fixture__echo") &&
+    rsOut.scenario5_designRememberedIsolation.designMcpAutoApproved.length === 0 &&
+    rsOut.scenario5_designRememberedIsolation.designMcpCalled === 0 &&
+    !rsOut.scenario5_designRememberedIsolation.designMcpHasRemember &&
+    !rsOut.scenario5_designRememberedIsolation.designMcpHasRule &&
+    rsOut.scenario5_designRememberedIsolation.designLsApprovals.includes("Bash") &&
+    !rsOut.scenario5_designRememberedIsolation.designLsHasRemember &&
+    !rsOut.scenario5_designRememberedIsolation.designLsRuleRecorded,
+  { ts: tsOut.scenario5_designRememberedIsolation, rs: rsOut.scenario5_designRememberedIsolation },
+);
 
 finish("p8-allowed-tools");

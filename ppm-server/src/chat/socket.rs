@@ -3614,13 +3614,22 @@ impl Turn {
         Ok(())
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
+        let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+        self.execute_with_cli(msg, accepted, rx, cli).await
+    }
+    async fn execute_with_cli(
+        &mut self,
+        msg: Value,
+        accepted: bool,
+        rx: &mut CommandInbox,
+        cli: std::ffi::OsString,
+    ) -> io::Result<()> {
         if !is_valid_provider_session_id(Provider::Claude, &self.id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
         }
         let client = msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
-        let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
         let (provider,recovery_on,design,binding,ext_bound,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
@@ -4038,6 +4047,7 @@ impl Turn {
                                 .flatten();
                             let remember = (v["_recordRemember"] != false
                                 && !restricted
+                                && !design_policy
                                 && entry.tool != "AskUserQuestion")
                                 .then(|| RememberAnswer::new(
                                     &entry.tool,
@@ -4366,7 +4376,7 @@ impl Turn {
                                     }
                                 }
                             }
-                            if !restricted && tool_name != "AskUserQuestion" {
+                            if !restricted && !design_policy && tool_name != "AskUserQuestion" {
                                 if let Some(matched) = super::remembered_approvals::rule_for(
                                     &self.server,
                                     tool_name,
@@ -4382,7 +4392,7 @@ impl Turn {
                                     continue;
                                 }
                             }
-                            let remember = if !restricted && tool_name != "AskUserQuestion" {
+                            let remember = if !restricted && !design_policy && tool_name != "AskUserQuestion" {
                                 super::remembered_approvals::offer_for(
                                     &self.server,
                                     tool_name,
@@ -4450,7 +4460,7 @@ impl Turn {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
-                            if !restricted && tool_name != "AskUserQuestion" {
+                            if ruled && tool_name != "AskUserQuestion" {
                                 if let Some(matched) = super::remembered_approvals::rule_for(
                                     &self.server,
                                     tool_name,
@@ -4471,7 +4481,7 @@ impl Turn {
                             } else {
                                 None
                             };
-                            let remember = if !restricted && tool_name != "AskUserQuestion" {
+                            let remember = if ruled && tool_name != "AskUserQuestion" {
                                 super::remembered_approvals::offer_for(
                                     &self.server,
                                     tool_name,
@@ -10946,4 +10956,282 @@ async fn a_failed_forced_decline_stops_claude_and_codex_but_antigravity_answers_
             assert_eq!(log(&second), vec![], "{what}");
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn design_policy_ignores_remembered_approvals_across_pre_tool_use_and_can_use_tool() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("demo");
+    std::fs::create_dir_all(proj_dir.join("designs/sample")).unwrap();
+    std::fs::write(proj_dir.join("designs/sample/index.html"), "<h1>Hi</h1>").unwrap();
+    std::fs::write(
+        proj_dir.join("designs/sample/design.json"),
+        r#"{"title":"Sample","entry":"index.html"}"#,
+    )
+    .unwrap();
+    let proj_str = proj_dir.to_string_lossy().into_owned();
+    let home = tmp.path().join("ppm-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let server = crate::test_server(home);
+
+    let design_sid = uuid::Uuid::new_v4().to_string();
+    let ord_sid = uuid::Uuid::new_v4().to_string();
+    let rule_id = "rule-ls-1";
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",
+            [&proj_str],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES('remembered_approvals',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [json!({"enabled": true}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO approval_rules(id,project_key,project_name,kind,pattern,label,created_at,created_via,last_used_at,use_count)
+             VALUES(?1,?2,'demo','command','ls','Run `ls`',100,'chat',NULL,0)",
+            rusqlite::params![rule_id, super::remembered_approvals::project_key(&proj_str)],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_designs(session_id,design_slug) VALUES(?1,'sample')",
+            [&design_sid],
+        )
+        .unwrap();
+    }
+
+    // Fake Claude CLI that speaks stream-json control requests for BOTH PreToolUse (approve-write)
+    // and can_use_tool on `Bash` (`ls -la`) plus `Bash` (`pwd`) via can_use_tool.
+    let cli_path = tmp.path().join("fake-claude.py");
+    std::fs::write(
+        &cli_path,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+# 1. initialize handshake
+init = recv()
+send({"type": "control_response", "response": {"subtype": "success", "request_id": init["request_id"], "response": {}}})
+# 2. user prompt
+user = recv()
+sid = user["session_id"]
+# 3. PreToolUse (approve-write) for matching stored rule `ls -la`
+send({
+    "type": "control_request",
+    "request_id": "req-hook-ls",
+    "request": {
+        "subtype": "hook_callback",
+        "callback_id": "approve-write",
+        "input": {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls -la"}}
+    }
+})
+r1 = recv()
+assert r1["response"]["request_id"] == "req-hook-ls", r1
+# 4. can_use_tool for matching stored rule `ls -la`
+send({
+    "type": "control_request",
+    "request_id": "req-cut-ls",
+    "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": {"command": "ls -la"}
+    }
+})
+r2 = recv()
+assert r2["response"]["request_id"] == "req-cut-ls", r2
+# 5. can_use_tool for unstored rememberable command `pwd` (must NOT record under design_policy)
+send({
+    "type": "control_request",
+    "request_id": "req-cut-pwd",
+    "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": {"command": "pwd"}
+    }
+})
+r3 = recv()
+assert r3["response"]["request_id"] == "req-cut-pwd", r3
+send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "ok"})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    async fn run_probe(
+        server: &Server,
+        proj_dir: &std::path::Path,
+        cli_path: &std::path::Path,
+        sid: &str,
+        mode: &str,
+    ) -> (Vec<Value>, Vec<Value>) {
+        let (events_tx, mut events_rx) = broadcast::channel(64);
+        let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","pendingApproval":null})));
+        let cards: Arc<Mutex<Cards>> = Default::default();
+        let preview: Arc<Mutex<Preview>> = Default::default();
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (wakes_tx, wakes_rx) = mpsc::channel(4);
+        let (deleted_tx, deleted_rx) = tokio::sync::watch::channel(false);
+        let delete_scope = server.chats.begin_scope();
+        let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cards_watch = cards.clone();
+        let state_watch = state.clone();
+        let mut turn = Turn {
+            provider: Provider::Claude,
+            acp: None,
+            cancel_origin: None,
+            last_error: None,
+            cards: cards.clone(),
+            acks: Default::default(),
+            preview: preview.clone(),
+            project: "demo".into(),
+            server: server.clone(),
+            id: sid.to_owned(),
+            cwd: proj_dir.to_path_buf(),
+            events: events_tx.clone(),
+            state: state.clone(),
+            deleted: deleted.clone(),
+            delete_scope: delete_scope.clone(),
+            started: false,
+            queue: Default::default(),
+            queue_paused: false,
+            held_cards: Vec::new(),
+            trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+                (*server.home).clone(),
+                sid.to_owned(),
+                "claude",
+                server.vault.scrubber.clone(),
+                Box::new(Vec::new),
+            ))),
+        };
+        server.chats.0.lock().unwrap().insert(
+            format!("demo/{sid}"),
+            Handle {
+                server: server.weak.clone(),
+                project_path: proj_dir.to_path_buf(),
+                project: "demo".into(),
+                provider: Provider::Claude,
+                wakes: wakes_tx,
+                deleted_signal: deleted_tx,
+                acks: turn.acks.clone(),
+                ack_timeout: std::time::Duration::from_secs(10),
+                cards,
+                tab_results: broadcast::channel(1).0,
+                preview,
+                commands: cmd_tx.clone(),
+                events: events_tx,
+                state,
+                deleted,
+                delete_scope,
+            },
+        );
+        let mut inbox = CommandInbox::new(cmd_rx, wakes_rx, deleted_rx, turn.acks.clone());
+        let cli = cli_path.as_os_str().to_os_string();
+        let mode_s = mode.to_owned();
+        let exec = tokio::spawn(async move {
+            turn.execute_with_cli(
+                json!({
+                    "type": "message",
+                    "content": "probe",
+                    "permissionMode": mode_s,
+                    "clientMessageId": uuid::Uuid::new_v4().to_string(),
+                    "_fromUserSocket": true,
+                }),
+                false,
+                &mut inbox,
+                cli,
+            )
+            .await
+        });
+
+        let mut approval_cards = Vec::new();
+        let mut auto_approved = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(15), events_rx.recv())
+                .await
+                .expect("event timeout")
+                .expect("event recv");
+            match ev["type"].as_str() {
+                Some("approval_request") => {
+                    let req_id = ev["requestId"].as_str().unwrap().to_owned();
+                    approval_cards.push(ev);
+                    let ClaimOutcome::Claimed { token, .. } =
+                        cards_watch.lock().unwrap().claim(&state_watch.lock().unwrap(), &req_id)
+                    else {
+                        panic!("expected claimable card for {req_id}");
+                    };
+                    cmd_tx
+                        .send(json!({
+                            "type": "approval_response",
+                            "requestId": req_id,
+                            "_claimToken": token,
+                            "approved": true,
+                            "_fromUserSocket": true,
+                            "_answerBy": "ws",
+                            "_allowRemember": true,
+                            "_recordRemember": true,
+                        }))
+                        .await
+                        .unwrap();
+                }
+                Some("auto_approved") => auto_approved.push(ev),
+                Some("done") => break,
+                _ => {}
+            }
+        }
+        exec.await.unwrap().expect("execute_with_cli");
+        (approval_cards, auto_approved)
+    }
+
+    // 1. Design chat in acceptEdits (design_policy == true): BOTH PreToolUse and can_use_tool
+    // MUST require fresh cards, omit remember/rule offers, and record nothing.
+    let (design_cards, design_auto) = run_probe(&server, &proj_dir, &cli_path, &design_sid, "acceptEdits").await;
+    assert!(design_auto.is_empty(), "design_policy must never auto_approve: {design_auto:?}");
+    let design_ids: Vec<&str> = design_cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+    assert_eq!(design_ids, vec!["req-hook-ls", "req-cut-ls", "req-cut-pwd"]);
+    for card in &design_cards {
+        assert!(card.get("remember").is_none(), "design_policy must not offer remember: {card}");
+        assert!(card.get("rule").is_none(), "design_policy must not offer legacy rule: {card}");
+    }
+    // Wait briefly for any async RememberAnswer writer tasks to drain (should be zero writes).
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let (rule_count, use_count): (i64, i64) = db
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(use_count), 0) FROM approval_rules WHERE project_name='demo'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let tally_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM approval_pattern_tallies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rule_count, 1, "design_policy must not record new remembered rules");
+        assert_eq!(use_count, 0, "design_policy must not match/touch stored remembered rules");
+        assert_eq!(tally_count, 0, "design_policy must not tally approvals");
+    }
+
+    // 2. Control check — ordinary chat in default mode (design_policy == false): the SAME stored
+    // `ls` rule DOES match PreToolUse and auto-approves without a card.
+    let (ord_cards, ord_auto) = run_probe(&server, &proj_dir, &cli_path, &ord_sid, "default").await;
+    assert!(ord_cards.is_empty(), "ordinary chat should auto-approve matching ls rule: {ord_cards:?}");
+    assert_eq!(ord_auto.len(), 1, "ordinary chat must emit auto_approved for PreToolUse ls");
+    assert_eq!(ord_auto[0]["requestId"], json!("req-hook-ls"));
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    let use_count: i64 = db
+        .query_row("SELECT use_count FROM approval_rules WHERE id=?1", [rule_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(use_count, 1, "ordinary chat must touch matching stored rule once");
 }
