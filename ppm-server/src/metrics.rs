@@ -368,7 +368,6 @@ mod win_host {
             user: *mut FileTime,
         ) -> i32;
         fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
-        fn K32GetPerformanceInfo(info: *mut c_void, cb: u32) -> i32;
         fn GetTickCount64() -> u64;
     }
 
@@ -460,7 +459,10 @@ mod win_host {
         let mut buf = [0u8; super::PERF_INFO_SIZE];
         buf[..4].copy_from_slice(&(super::PERF_INFO_SIZE as u32).to_le_bytes());
         let ok = unsafe {
-            K32GetPerformanceInfo(buf.as_mut_ptr().cast::<c_void>(), super::PERF_INFO_SIZE as u32)
+            crate::platform::K32GetPerformanceInfo(
+                buf.as_mut_ptr().cast::<c_void>(),
+                super::PERF_INFO_SIZE as u32,
+            )
         };
         if ok == 0 {
             return None;

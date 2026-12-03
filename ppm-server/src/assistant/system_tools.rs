@@ -1614,7 +1614,6 @@ mod win_resources {
     #[link(name = "kernel32")]
     extern "system" {
         fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
-        fn K32GetPerformanceInfo(info: *mut u8, cb: u32) -> i32;
         fn GetTickCount64() -> u64;
     }
 
@@ -1649,7 +1648,13 @@ mod win_resources {
     fn read_commit() -> Option<WindowsCommit> {
         let mut buf = AlignedPerfBuf([0u8; WIN_PERF_SIZE]);
         buf.0[0..4].copy_from_slice(&(WIN_PERF_SIZE as u32).to_le_bytes());
-        if unsafe { K32GetPerformanceInfo(buf.0.as_mut_ptr(), WIN_PERF_SIZE as u32) } == 0 {
+        if unsafe {
+            crate::platform::K32GetPerformanceInfo(
+                buf.0.as_mut_ptr().cast::<c_void>(),
+                WIN_PERF_SIZE as u32,
+            )
+        } == 0
+        {
             return None;
         }
         parse_windows_performance_info(&buf.0)
