@@ -185,16 +185,17 @@ async fn run() -> storage::Result<()> {
     if args.get(1).map(String::as_str) == Some("__search__") {
         return files::search::host::main().await;
     }
+    if args.get(1).map(String::as_str) == Some("import-snapshot") {
+        let home = storage::data_home_path()?;
+        import::run_cli(&args[2..], &home)?;
+        return Ok(());
+    }
     let home = storage::data_home()?;
     if let Some(sup_opts) = supervisor::parse_supervise_args(&args) {
         return supervisor::run_supervisor(home, sup_opts, args).await;
     }
     if let Some(edge_opts) = supervisor::parse_edge_args(&args) {
         return supervisor::edge::run_edge(home, edge_opts.public_port, edge_opts.host).await;
-    }
-    if args.get(1).map(String::as_str) == Some("import-snapshot") {
-        import::run_cli(&args[2..], &home)?;
-        return Ok(());
     }
     let serve_opts = supervisor::parse_serve_args(&args);
     let (bind_addr, publish_server_port, minimal_mode) = if let Some(ref so) = serve_opts {

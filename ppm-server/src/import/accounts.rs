@@ -28,7 +28,7 @@ fn decrypt_ts_secret(ctx: &ImportCtx<'_>, raw: &str, label: &str) -> Result<Stri
     if raw.is_empty() || !looks_encrypted(raw) {
         return Ok(raw.to_string());
     }
-    if let Ok(plain) = super::decrypt_with_readonly_key(ctx.dest_home, raw) {
+    if let Ok(plain) = super::decrypt_with_readonly_key(ctx.work_home, raw) {
         return Ok(plain);
     }
     if let Some(sh) = ctx.source_home {
@@ -112,7 +112,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 "accessToken": access_token,
                 "refreshToken": refresh_token,
             });
-            let sealed = crate::schedules::secrets::encrypt(ctx.dest_home, &creds.to_string())?;
+            let sealed = crate::schedules::secrets::encrypt(ctx.work_home, &creds.to_string())?;
             ctx.tx.execute(
                 "INSERT INTO managed_accounts(provider, id, metadata, credentials) VALUES('claude', ?1, ?2, ?3)
                  ON CONFLICT(provider, id) DO UPDATE SET metadata=excluded.metadata, credentials=excluded.credentials",
@@ -176,7 +176,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 }
                 None => Value::Null,
             };
-            let sealed = crate::schedules::secrets::encrypt(ctx.dest_home, &creds_value.to_string())?;
+            let sealed = crate::schedules::secrets::encrypt(ctx.work_home, &creds_value.to_string())?;
             ctx.tx.execute(
                 "INSERT INTO managed_accounts(provider, id, metadata, credentials) VALUES('codex', ?1, ?2, ?3)
                  ON CONFLICT(provider, id) DO UPDATE SET metadata=excluded.metadata, credentials=excluded.credentials",
@@ -239,27 +239,25 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     Ok(())
 }
 
-/// Stages on-disk account directories into `stage_root` before DB commit.
-/// Never moves or modifies `source_home`. Returns the top-level directory names staged.
+/// Stages on-disk account directories into `stage_root` (offline temp home).
+/// Never moves or modifies `source_home`.
 pub(crate) fn stage_dirs(
     source_home: Option<&std::path::Path>,
     stage_root: &std::path::Path,
     report: &mut ImportReport,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     let Some(sh) = source_home else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let mut staged = Vec::new();
     for dir_name in ["codex-accounts", "antigravity-accounts"] {
         let src_dir = sh.join(dir_name);
         if let Ok(meta) = std::fs::symlink_metadata(&src_dir) {
             if !crate::storage::platform_win::is_symlink_or_reparse(&meta) && meta.is_dir() {
                 let dst_dir = stage_root.join(dir_name);
                 let _files = copy_dir_recursive(&src_dir, &dst_dir, true)?;
-                staged.push(dir_name.into());
                 report.copied_dirs.push(dir_name.into());
             }
         }
     }
-    Ok(staged)
+    Ok(())
 }

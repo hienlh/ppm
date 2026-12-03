@@ -15,7 +15,9 @@ const SCHEMA_VERSION: i64 = 1;
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub fn data_home() -> Result<PathBuf> {
+/// Resolves and validates the `PPM_RS_HOME` path without creating it on disk.
+/// Used by `import-snapshot`, which builds into a temp dir and publishes atomically via `rename()`.
+pub fn data_home_path() -> Result<PathBuf> {
     #[cfg(unix)]
     let home_env = env::var_os("HOME").ok_or("HOME is required")?;
     #[cfg(windows)]
@@ -55,6 +57,11 @@ pub fn data_home() -> Result<PathBuf> {
             return Err("live and symlinked data paths are forbidden".into());
         }
     }
+    Ok(path)
+}
+
+pub fn data_home() -> Result<PathBuf> {
+    let path = data_home_path()?;
     platform_win::create_private_dir_all(&path)?;
     Ok(path)
 }

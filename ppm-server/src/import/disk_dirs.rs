@@ -63,17 +63,16 @@ fn snapshot_sqlite_file(src: &Path, dst: &Path) -> Result<bool> {
 }
 
 /// Stages all core on-disk directories, companion files, and SQLite snapshots into
-/// `stage_root` before DB commit. Returns top-level entry names staged for atomic publish.
+/// `stage_root` (offline temp home) before single-`rename()` publish.
 pub(crate) fn stage(
     source_home: Option<&Path>,
     stage_root: &Path,
     include_large_dbs: bool,
     report: &mut ImportReport,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     let Some(sh) = source_home else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let mut staged = Vec::new();
 
     for &dir_name in CORE_PRIVATE_DIRS {
         let src_dir = sh.join(dir_name);
@@ -81,7 +80,6 @@ pub(crate) fn stage(
             if !platform_win::is_symlink_or_reparse(&meta) && meta.is_dir() {
                 let dst_dir = stage_root.join(dir_name);
                 let _files = copy_dir_recursive(&src_dir, &dst_dir, true)?;
-                staged.push(dir_name.into());
                 report.copied_dirs.push(dir_name.into());
             }
         }
@@ -93,7 +91,6 @@ pub(crate) fn stage(
             if !platform_win::is_symlink_or_reparse(&meta) && meta.is_dir() {
                 let dst_dir = stage_root.join(dir_name);
                 let _files = copy_dir_recursive(&src_dir, &dst_dir, false)?;
-                staged.push(dir_name.into());
                 report.copied_dirs.push(dir_name.into());
             }
         }
@@ -103,7 +100,6 @@ pub(crate) fn stage(
         let src_file = sh.join(file_name);
         let dst_file = stage_root.join(file_name);
         if copy_file_if_missing(&src_file, &dst_file, private)? {
-            staged.push(file_name.into());
             report.copied_files.push(file_name.into());
         }
     }
@@ -111,7 +107,6 @@ pub(crate) fn stage(
     // Compatible companion SQLite DBs:
     // - `query-audit.db` is small (~1 MB), snapshot automatically via VACUUM INTO.
     if snapshot_sqlite_file(&sh.join("query-audit.db"), &stage_root.join("query-audit.db"))? {
-        staged.push("query-audit.db".into());
         report.copied_files.push("query-audit.db".into());
     }
 
@@ -120,27 +115,10 @@ pub(crate) fn stage(
     if include_large_dbs {
         for db_name in ["search-index-v3.db", "session-trace.db"] {
             if snapshot_sqlite_file(&sh.join(db_name), &stage_root.join(db_name))? {
-                staged.push(db_name.into());
                 report.copied_files.push(db_name.into());
             }
         }
     }
 
-    Ok(staged)
-}
-
-/// Returns all top-level entry names that core staging may publish into `dest_home`.
-pub(crate) fn planned_dest_entries(include_large_dbs: bool) -> Vec<&'static str> {
-    let mut entries: Vec<&'static str> = vec!["account.key", "codex-accounts", "antigravity-accounts"];
-    entries.extend_from_slice(CORE_PRIVATE_DIRS);
-    entries.extend_from_slice(CORE_STANDARD_DIRS);
-    for &(f, _) in CORE_FILES {
-        entries.push(f);
-    }
-    entries.push("query-audit.db");
-    if include_large_dbs {
-        entries.push("search-index-v3.db");
-        entries.push("session-trace.db");
-    }
-    entries
+    Ok(())
 }

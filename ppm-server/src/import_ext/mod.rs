@@ -11,8 +11,8 @@ pub(crate) fn stage_files(
     _source_home: Option<&std::path::Path>,
     _stage_root: &std::path::Path,
     _report: &mut ImportReport,
-) -> Result<Vec<String>> {
-    Ok(Vec::new())
+) -> Result<()> {
+    Ok(())
 }
 
 pub(crate) fn run(_ctx: &ImportCtx<'_>, _report: &mut ImportReport) -> Result<()> {

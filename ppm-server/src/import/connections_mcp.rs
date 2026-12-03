@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 fn decrypt_ts_connection_config(ctx: &ImportCtx<'_>, raw: &str, name: &str) -> Result<String> {
-    if let Ok(plain) = super::decrypt_with_readonly_key(ctx.dest_home, raw) {
+    if let Ok(plain) = super::decrypt_with_readonly_key(ctx.work_home, raw) {
         return Ok(plain);
     }
     if let Some(sh) = ctx.source_home {
@@ -105,7 +105,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                         let key = match db_key {
                             Some(k) => k,
                             None => {
-                                let k = load_dest_db_key(ctx.dest_home)?;
+                                let k = load_dest_db_key(ctx.work_home)?;
                                 db_key = Some(k);
                                 k
                             }
@@ -124,7 +124,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                     let key = match db_key {
                         Some(k) => k,
                         None => {
-                            let k = load_dest_db_key(ctx.dest_home)?;
+                            let k = load_dest_db_key(ctx.work_home)?;
                             db_key = Some(k);
                             k
                         }
