@@ -15,10 +15,15 @@
 //!   `<dest>.lock` (`flock` on Unix, exclusive share mode on Windows).
 //! - Builds DB (checkpointed and switched to `journal_mode=DELETE` so no WAL
 //!   sidecars remain), keys, and all copied dirs inside `<dest>.importing-*` on
-//!   the same filesystem, fsyncs, then performs a single `rename()` onto `<dest>`
-//!   and fsyncs the parent directory.
-//! - On any failure, or when finding a stale `<dest>.importing-*` left by a
-//!   previously killed run, removes only that temp directory.
+//!   the same filesystem, fsyncs every file and directory bottom-up (propagating
+//!   all flush errors), then publishes atomically with no-replace semantics
+//!   (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np`/`RENAME_EXCL` on
+//!   macOS, `MoveFileExW(..., 0)` on Windows) and fsyncs the parent directory.
+//! - On any failure (including publish `EEXIST`), `TempImportDirGuard` removes
+//!   only our own temp dir and clears `<dest>.lock`. On a subsequent run after
+//!   a killed process, only the exact temp dir name recorded in `<dest>.lock`
+//!   (and carrying `.ppm-rs-import-owner`, disjoint from all source inputs) is
+//!   removed.
 //! - Never prints tokens, passwords, keys, or other secrets in reports or logs.
 mod accounts;
 mod chat_sessions;
@@ -544,19 +549,19 @@ fn validate_paths(
     }
 
     let canon_dest = canonicalize_best_effort(dest_home)?;
+    let canon_lock = canon_dest.with_file_name(format!("{name}.lock"));
     let canon_src_db = fs::canonicalize(source_db)?;
-    if canon_src_db == canon_dest || canon_src_db.starts_with(&canon_dest) {
-        return Err("snapshot --from must not reside inside the destination home directory".into());
+    if paths_overlap(&canon_src_db, &canon_dest) || paths_overlap(&canon_src_db, &canon_lock) {
+        return Err("snapshot --from must not overlap the destination home or its lock file".into());
     }
 
     if let Some(src_home) = source_home {
         let canon_src_home = fs::canonicalize(src_home)?;
-        if canon_dest == canon_src_home
-            || canon_dest.starts_with(&canon_src_home)
-            || canon_src_home.starts_with(&canon_dest)
+        if paths_overlap(&canon_dest, &canon_src_home)
+            || paths_overlap(&canon_lock, &canon_src_home)
         {
             return Err(
-                "--source-home and destination home must not overlap or alias each other".into(),
+                "--source-home and destination home (or its lock file) must not overlap or alias each other".into(),
             );
         }
     }
@@ -581,11 +586,10 @@ fn record_intentionally_skipped(source: &Connection, report: &mut ImportReport) 
 // Cross-process per-destination lock (`<dest>.lock`), stale cleanup & fsync
 // ---------------------------------------------------------------------------
 
+const OWNER_MARKER: &str = ".ppm-rs-import-owner";
+
 struct DestImportLock {
-    #[cfg(unix)]
-    _fd: rustix::fd::OwnedFd,
-    #[cfg(not(unix))]
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl DestImportLock {
@@ -602,7 +606,7 @@ impl DestImportLock {
             .map_err(|e| format!("failed to open import lock {}: {e}", lock_path.display()))?;
             loop {
                 match flock(&fd, FlockOperation::LockExclusive) {
-                    Ok(()) => return Ok(Self { _fd: fd }),
+                    Ok(()) => return Ok(Self { file: fs::File::from(fd) }),
                     Err(Errno::INTR) => continue,
                     Err(e) => {
                         return Err(
@@ -623,13 +627,63 @@ impl DestImportLock {
             let file = opts
                 .open(lock_path)
                 .map_err(|e| format!("failed to lock {}: {e}", lock_path.display()))?;
-            Ok(Self { _file: file })
+            Ok(Self { file })
         }
+    }
+
+    fn read_recorded_temp_name(&mut self) -> Result<Option<String>> {
+        use std::io::{Read, Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut buf = String::new();
+        self.file.read_to_string(&mut buf)?;
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+
+    fn record_temp_name(&mut self, name: &str) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.set_len(0)?;
+        self.file.write_all(name.as_bytes())?;
+        self.file.write_all(b"\n")?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    fn clear_temp_name(&mut self) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.set_len(0)?;
+        self.file.sync_all()?;
+        Ok(())
     }
 }
 
+/// Validates that `name` has the exact importer-generated shape
+/// `<dest_name>.importing-<digits>-<32hex>` with no path separators.
+fn is_valid_importer_temp_name(name: &str, dest_name: &str) -> bool {
+    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return false;
+    }
+    let prefix = format!("{dest_name}.importing-");
+    let Some(rest) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some((pid_part, rand_part)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid_part.is_empty()
+        && pid_part.bytes().all(|b| b.is_ascii_digit())
+        && rand_part.len() == 32
+        && rand_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Deletes ONLY our own offline temp dir on drop unless `.disarm()` was called
-/// after the single `rename()` succeeded.
+/// after atomic no-replace publication succeeded.
 struct TempImportDirGuard {
     path: PathBuf,
     armed: bool,
@@ -638,6 +692,10 @@ struct TempImportDirGuard {
 impl TempImportDirGuard {
     fn new(path: PathBuf) -> Result<Self> {
         platform_win::create_private_dir_all(&path)?;
+        let marker = path.join(OWNER_MARKER);
+        let mut f = platform_win::open_private_create_new(&marker)?;
+        f.write_all(b"ppm-rs-import-owner\n")?;
+        f.sync_all()?;
         Ok(Self { path, armed: true })
     }
 
@@ -654,25 +712,64 @@ impl Drop for TempImportDirGuard {
     }
 }
 
-/// Removes any stale `<name>.importing-*` temp dirs left in `parent` by a
-/// previously killed run (called while holding `<dest>.lock`).
-fn cleanup_stale_temp_dirs(parent: &Path, dest_name: &str) -> Result<()> {
-    let prefix = format!("{dest_name}.importing-");
-    let Ok(entries) = fs::read_dir(parent) else {
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+/// Removes ONLY the exact stale temp dir recorded in `<dest>.lock` by a
+/// previously killed run, and ONLY if it matches `<dest>.importing-<pid>-<rand>`,
+/// contains `.ppm-rs-import-owner`, and does not overlap any source input.
+/// Never scans `parent` by prefix.
+fn cleanup_recorded_stale_temp_dir(
+    lock: &mut DestImportLock,
+    parent: &Path,
+    dest_name: &str,
+    canon_src_db: &Path,
+    canon_src_home: Option<&Path>,
+) -> Result<()> {
+    let Some(recorded) = lock.read_recorded_temp_name()? else {
         return Ok(());
     };
-    for entry in entries {
-        let entry = entry?;
-        let fname = entry.file_name();
-        if !fname.to_string_lossy().starts_with(&prefix) {
-            continue;
-        }
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if !platform_win::is_symlink_or_reparse(&meta) && meta.is_dir() {
-            fs::remove_dir_all(&path)?;
-        }
+    if !is_valid_importer_temp_name(&recorded, dest_name) {
+        lock.clear_temp_name()?;
+        return Ok(());
     }
+    let candidate = parent.join(&recorded);
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            lock.clear_temp_name()?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if platform_win::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        lock.clear_temp_name()?;
+        return Ok(());
+    }
+    let marker_meta = match fs::symlink_metadata(candidate.join(OWNER_MARKER)) {
+        Ok(m) => m,
+        Err(_) => {
+            lock.clear_temp_name()?;
+            return Ok(());
+        }
+    };
+    if platform_win::is_symlink_or_reparse(&marker_meta) || !marker_meta.is_file() {
+        lock.clear_temp_name()?;
+        return Ok(());
+    }
+    let canon_cand = fs::canonicalize(&candidate)?;
+    if paths_overlap(&canon_cand, canon_src_db)
+        || canon_src_home.is_some_and(|sh| paths_overlap(&canon_cand, sh))
+    {
+        return Err(format!(
+            "refusing to remove stale dir {} because it overlaps a source input",
+            candidate.display()
+        )
+        .into());
+    }
+    fs::remove_dir_all(&candidate)?;
+    lock.clear_temp_name()?;
     Ok(())
 }
 
@@ -688,41 +785,108 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ensures every critical DB/key file and the offline temp dir itself are durable
-/// on disk before `rename(&temp_dir, &dest)`.
-fn sync_temp_dir(temp_dir: &Path) -> Result<()> {
-    for rel in [
-        "ppm-rs.db",
-        "account.key",
-        "design-share.key",
-        "query-audit.db",
-        "search-index-v3.db",
-        "session-trace.db",
-        "secrets/db-connections.key",
-    ] {
-        let p = temp_dir.join(rel);
-        if p.is_file() {
+/// Fsyncs every regular file and subdirectory bottom-up inside `dir`, then
+/// fsyncs `dir` itself. Propagates every flush error before publication.
+fn sync_tree(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if platform_win::is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            sync_tree(&path)?;
+        } else if meta.is_file() {
             #[cfg(unix)]
             {
-                fs::File::open(&p)?.sync_all()?;
+                fs::File::open(&path)?.sync_all()?;
             }
             #[cfg(not(unix))]
             {
-                fs::OpenOptions::new().read(true).write(true).open(&p)?.sync_all()?;
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)?
+                    .sync_all()?;
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    sync_dir(dir)
+}
+
+/// Publishes `temp_name` onto `dest_name` inside `parent` with atomic no-replace
+/// semantics so a destination directory created after the absence check is NEVER
+/// replaced.
+fn publish_dir_noreplace(parent: &Path, temp_name: &str, dest_name: &str) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let dir_file = fs::File::open(temp_dir)?;
-        let _ = rustix::fs::syncfs(&dir_file);
-        dir_file.sync_all()?;
+        use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags};
+        use rustix::io::Errno;
+        let parent_fd = open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("failed to open parent dir {}: {e}", parent.display()))?;
+        match renameat_with(
+            &parent_fd,
+            temp_name,
+            &parent_fd,
+            dest_name,
+            RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => Ok(()),
+            Err(Errno::EXIST | Errno::NOTEMPTY) => Err(format!(
+                "destination home appeared before publish: {}",
+                parent.join(dest_name).display()
+            )
+            .into()),
+            Err(e) => Err(format!(
+                "failed to publish {} -> {}: {e}",
+                parent.join(temp_name).display(),
+                parent.join(dest_name).display()
+            )
+            .into()),
+        }
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(windows)]
     {
-        sync_dir(temp_dir)?;
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let to_wide = |p: &Path| -> Vec<u16> {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let src = parent.join(temp_name);
+        let dst = parent.join(dest_name);
+        let src_w = to_wide(&src);
+        let dst_w = to_wide(&dst);
+        // flags = 0 (no MOVEFILE_REPLACE_EXISTING) fails atomically if dst exists.
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            Err(format!("destination home appeared before publish: {}", dst.display()).into())
+        } else {
+            Err(format!("failed to publish {} -> {}: {err}", src.display(), dst.display()).into())
+        }
     }
-    Ok(())
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        let _ = (parent, temp_name, dest_name);
+        Err("atomic no-replace directory rename is unsupported on this Unix platform".into())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -730,18 +894,19 @@ fn sync_temp_dir(temp_dir: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
-    run_import_with_publisher(opts, |temp_dir, dest| {
-        fs::rename(temp_dir, dest)?;
-        Ok(())
-    })
+    run_import_with_hooks(opts, sync_tree, |_| Ok(()), publish_dir_noreplace)
 }
 
-fn run_import_with_publisher<FPublish>(
+fn run_import_with_hooks<FSync, FBeforePublish, FPublish>(
     opts: &ImportOptions,
+    sync_fn: FSync,
+    before_publish: FBeforePublish,
     publish: FPublish,
 ) -> Result<ImportReport>
 where
-    FPublish: FnOnce(&Path, &Path) -> Result<()>,
+    FSync: FnOnce(&Path) -> Result<()>,
+    FBeforePublish: FnOnce(&Path) -> Result<()>,
+    FPublish: FnOnce(&Path, &str, &str) -> Result<()>,
 {
     // 1. Validate & copy source DB read-only (zero writes to dest or parent).
     let src_meta = fs::symlink_metadata(&opts.source_db)
@@ -769,20 +934,31 @@ where
     )?;
 
     fs::create_dir_all(&parent)?;
-    // Re-check overlap now that `parent` exists canonically.
     let _ = validate_paths(
         &opts.source_db,
         opts.source_home.as_deref(),
         &opts.dest_home,
     )?;
+    let canon_src_db = fs::canonicalize(&opts.source_db)?;
+    let canon_src_home = opts
+        .source_home
+        .as_deref()
+        .map(fs::canonicalize)
+        .transpose()?;
 
     // 3. Serialize per destination with an exclusive lock on `<dest>.lock`.
     let lock_path = parent.join(format!("{dest_name}.lock"));
-    let _lock = DestImportLock::acquire(&lock_path)?;
+    let mut lock = DestImportLock::acquire(&lock_path)?;
 
-    // 4. Clean up any stale `<dest>.importing-*` left by a previously killed run,
+    // 4. Clean up ONLY the exact importer-owned stale temp dir recorded in `<dest>.lock`,
     //    then re-check under the lock that `<dest>` does not exist.
-    cleanup_stale_temp_dirs(&parent, &dest_name)?;
+    cleanup_recorded_stale_temp_dir(
+        &mut lock,
+        &parent,
+        &dest_name,
+        &canon_src_db,
+        canon_src_home.as_deref(),
+    )?;
     if fs::symlink_metadata(&opts.dest_home).is_ok() {
         return Err(format!(
             "destination home already exists: {} (remove it or choose a fresh path)",
@@ -792,71 +968,91 @@ where
     }
 
     // 5. Build EVERYTHING offline inside `<parent>/<dest_name>.importing-<pid>-<rand>`.
-    let temp_dir = parent.join(format!(
+    let temp_name = format!(
         "{dest_name}.importing-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4().simple()
-    ));
+    );
+    let temp_dir = parent.join(&temp_name);
+    lock.record_temp_name(&temp_name)?;
     let mut temp_guard = TempImportDirGuard::new(temp_dir.clone())?;
     let mut report = ImportReport::default();
 
-    // Stage account.key and all on-disk files/dirs directly into `temp_dir`.
-    if let Some(ref sh) = opts.source_home {
-        if copy_file_if_missing(
-            &sh.join("account.key"),
-            &temp_dir.join("account.key"),
-            true,
-        )? {
-            report.copied_files.push("account.key".into());
+    let result: Result<()> = (|| {
+        // Stage account.key and all on-disk files/dirs directly into `temp_dir`.
+        if let Some(ref sh) = opts.source_home {
+            if copy_file_if_missing(
+                &sh.join("account.key"),
+                &temp_dir.join("account.key"),
+                true,
+            )? {
+                report.copied_files.push("account.key".into());
+            }
         }
-    }
-    accounts::stage_dirs(opts.source_home.as_deref(), &temp_dir, &mut report)?;
-    disk_dirs::stage(
-        opts.source_home.as_deref(),
-        &temp_dir,
-        opts.include_large_dbs,
-        &mut report,
-    )?;
-    crate::import_ext::stage_files(opts.source_home.as_deref(), &temp_dir, &mut report)?;
+        accounts::stage_dirs(opts.source_home.as_deref(), &temp_dir, &mut report)?;
+        disk_dirs::stage(
+            opts.source_home.as_deref(),
+            &temp_dir,
+            opts.include_large_dbs,
+            &mut report,
+        )?;
+        crate::import_ext::stage_files(opts.source_home.as_deref(), &temp_dir, &mut report)?;
 
-    // Build and commit `ppm-rs.db` offline inside `temp_dir`, then checkpoint and
-    // switch to `journal_mode=DELETE` so no WAL/SHM sidecars remain when closed.
-    {
-        let mut dest_db = storage::open(&temp_dir)?;
-        crate::database::ensure_schema_for_import(&dest_db)?;
-        let tx = dest_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let ctx = ImportCtx {
-            source: &source,
-            tx: &tx,
-            source_home: opts.source_home.as_deref(),
-            dest_home: &opts.dest_home,
-            work_home: &temp_dir,
-        };
+        // Build and commit `ppm-rs.db` offline inside `temp_dir`, then checkpoint and
+        // switch to `journal_mode=DELETE` so no WAL/SHM sidecars remain when closed.
+        {
+            let mut dest_db = storage::open(&temp_dir)?;
+            crate::database::ensure_schema_for_import(&dest_db)?;
+            let tx = dest_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let ctx = ImportCtx {
+                source: &source,
+                tx: &tx,
+                source_home: opts.source_home.as_deref(),
+                dest_home: &opts.dest_home,
+                work_home: &temp_dir,
+            };
 
-        core_projects::run(&ctx, &mut report)?;
-        settings_config::run(&ctx, &mut report)?;
-        chat_sessions::run(&ctx, &mut report)?;
-        accounts::run(&ctx, &mut report)?;
-        connections_mcp::run(&ctx, &mut report)?;
-        crate::import_ext::run(&ctx, &mut report)?;
-        record_intentionally_skipped(ctx.source, &mut report)?;
+            core_projects::run(&ctx, &mut report)?;
+            settings_config::run(&ctx, &mut report)?;
+            chat_sessions::run(&ctx, &mut report)?;
+            accounts::run(&ctx, &mut report)?;
+            connections_mcp::run(&ctx, &mut report)?;
+            crate::import_ext::run(&ctx, &mut report)?;
+            record_intentionally_skipped(ctx.source, &mut report)?;
 
-        let fk_errors: i64 =
-            tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
-        if fk_errors > 0 {
-            return Err(
-                format!("import aborted: {fk_errors} foreign key constraint violation(s)").into(),
-            );
+            let fk_errors: i64 =
+                tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            if fk_errors > 0 {
+                return Err(format!(
+                    "import aborted: {fk_errors} foreign key constraint violation(s)"
+                )
+                .into());
+            }
+            tx.commit()?;
+            dest_db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
         }
-        tx.commit()?;
-        dest_db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
-    }
 
-    // 6. Fsync the complete offline temp dir, publish with ONE `rename()`, fsync parent.
-    sync_temp_dir(&temp_dir)?;
-    publish(&temp_dir, &opts.dest_home)?;
-    temp_guard.disarm();
-    sync_dir(&parent)?;
+        // 6. Fsync every file & dir bottom-up (propagating all errors), then publish with
+        //    atomic no-replace rename and fsync parent. Keep OWNER_MARKER in temp_dir until
+        //    after publish so a SIGKILL at any point before publish still proves ownership.
+        sync_fn(&temp_dir)?;
+        before_publish(&opts.dest_home)?;
+        publish(&parent, &temp_name, &dest_name)?;
+        temp_guard.disarm();
+        let _ = fs::remove_file(opts.dest_home.join(OWNER_MARKER));
+        sync_dir(&parent)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        // Explicit drop cleans temp_dir; clear recorded name in `<dest>.lock` only once removed.
+        drop(temp_guard);
+        if fs::symlink_metadata(&temp_dir).is_err() {
+            let _ = lock.clear_temp_name();
+        }
+        result?;
+    }
+    let _ = lock.clear_temp_name();
 
     Ok(report)
 }
@@ -1263,12 +1459,17 @@ mod tests {
             json: false,
             include_large_dbs: false,
         };
-        let err = run_import_with_publisher(&opts, |temp_dir, _dest| {
-            // Complete offline staging exists right before rename fails
-            assert!(temp_dir.join("ppm-rs.db").is_file());
-            assert!(temp_dir.join("account.key").is_file());
-            Err("injected rename failure (EXDEV/EACCES)".into())
-        })
+        let err = run_import_with_hooks(
+            &opts,
+            sync_tree,
+            |_| Ok(()),
+            |parent, temp_name, _dest_name| {
+                let temp_dir = parent.join(temp_name);
+                assert!(temp_dir.join("ppm-rs.db").is_file());
+                assert!(temp_dir.join("account.key").is_file());
+                Err("injected rename failure (EXDEV/EACCES)".into())
+            },
+        )
         .unwrap_err()
         .to_string();
         assert!(err.contains("injected rename failure"));
@@ -1277,26 +1478,108 @@ mod tests {
     }
 
     #[test]
-    fn sentinel_killed_before_publish_dest_absent_and_next_run_succeeds() {
+    fn sentinel_noreplace_preserves_preexisting_empty_dest_inode() {
         let tmp = tempfile::tempdir().unwrap();
         let src_db = tmp.path().join("src.db");
         let src_home = tmp.path().join("src-home");
-        let dest_home = tmp.path().join("killed-dest");
+        let dest_home = tmp.path().join("race-empty-dest");
         make_full_source(&src_db, &src_home);
 
-        // Simulate SIGKILL right before rename(): stale `<dest>.importing-*` left on disk,
-        // Drop never ran, `<dest>` does not exist.
-        let stale_dir = tmp.path().join("killed-dest.importing-999999-deadbeef");
-        fs::create_dir_all(&stale_dir).unwrap();
-        fs::write(stale_dir.join("ppm-rs.db"), b"partial-dead-run").unwrap();
-        fs::write(stale_dir.join("account.key"), "0".repeat(64)).unwrap();
-        assert!(!dest_home.exists());
-        assert_eq!(importing_leftovers(tmp.path()).len(), 1);
-
-        // Next run cleans up the stale temp dir under `<dest>.lock` and publishes cleanly!
-        let report = run_import(&ImportOptions {
+        let opts = ImportOptions {
             source_db: src_db,
             source_home: Some(src_home),
+            dest_home: dest_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        };
+
+        let mut pre_existing_id: Option<(u64, u64)> = None;
+        let err = run_import_with_hooks(
+            &opts,
+            sync_tree,
+            |dest| {
+                // Simulate another process (e.g. ppm-server startup without the import lock)
+                // creating an empty destination directory AFTER our absence check!
+                fs::create_dir(dest)?;
+                pre_existing_id = Some(crate::platform::file_identity_from_path(dest)?);
+                Ok(())
+            },
+            publish_dir_noreplace,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("appeared before publish"), "unexpected err: {err}");
+
+        // The pre-existing empty directory MUST preserve its exact inode and remain empty!
+        let after_id = crate::platform::file_identity_from_path(&dest_home).unwrap();
+        assert_eq!(Some(after_id), pre_existing_id, "pre-existing dest dir inode must be preserved!");
+        assert_eq!(fs::read_dir(&dest_home).unwrap().count(), 0);
+        assert!(importing_leftovers(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn sentinel_flush_failure_aborts_before_publish_and_cleans_temp_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_db = tmp.path().join("src.db");
+        let src_home = tmp.path().join("src-home");
+        let dest_home = tmp.path().join("flush-fail-dest");
+        make_full_source(&src_db, &src_home);
+
+        let opts = ImportOptions {
+            source_db: src_db,
+            source_home: Some(src_home),
+            dest_home: dest_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        };
+        let mut publish_called = false;
+        let err = run_import_with_hooks(
+            &opts,
+            |_| Err("injected fsync EIO".into()),
+            |_| Ok(()),
+            |_, _, _| {
+                publish_called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("injected fsync EIO"));
+        assert!(!publish_called, "publish must never run after flush error");
+        assert!(!dest_home.exists());
+        assert!(importing_leftovers(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn sentinel_killed_before_publish_cleans_only_recorded_owner_and_preserves_prefix_source_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_db = tmp.path().join("src.db");
+        // Sibling --source-home deliberately named with the `<dest>.importing-` prefix!
+        let dest_home = tmp.path().join("killed-dest");
+        let prefix_src_home = tmp.path().join("killed-dest.importing-backup");
+        make_full_source(&src_db, &prefix_src_home);
+
+        // Also an unrelated sibling matching the exact regex shape WITHOUT `.ppm-rs-import-owner`
+        let unowned_sibling = tmp
+            .path()
+            .join("killed-dest.importing-12345-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        fs::create_dir_all(&unowned_sibling).unwrap();
+        fs::write(unowned_sibling.join("keep.txt"), "do-not-delete").unwrap();
+
+        // Simulate SIGKILL right before rename(): exact importer-owned stale temp dir WITH
+        // `.ppm-rs-import-owner` AND recorded in `<dest>.lock`; `<dest>` does not exist.
+        let stale_name = "killed-dest.importing-999999-deadbeef0123456789abcdef01234567";
+        let stale_dir = tmp.path().join(stale_name);
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join(OWNER_MARKER), b"ppm-rs-import-owner\n").unwrap();
+        fs::write(stale_dir.join("ppm-rs.db"), b"partial-dead-run").unwrap();
+        fs::write(tmp.path().join("killed-dest.lock"), format!("{stale_name}\n")).unwrap();
+        assert!(!dest_home.exists());
+
+        // Next run removes ONLY the recorded importer-owned stale dir and publishes cleanly!
+        let report = run_import(&ImportOptions {
+            source_db: src_db,
+            source_home: Some(prefix_src_home.clone()),
             dest_home: dest_home.clone(),
             json: false,
             include_large_dbs: false,
@@ -1306,8 +1589,11 @@ mod tests {
         assert_eq!(report.counts.get("projects"), Some(&1));
         assert!(dest_home.join("ppm-rs.db").is_file());
         assert!(dest_home.join("account.key").is_file());
-        assert!(!stale_dir.exists(), "stale .importing-* dir must be cleaned up");
-        assert!(importing_leftovers(tmp.path()).is_empty());
+        assert!(!stale_dir.exists(), "recorded importer-owned stale dir must be removed");
+        // Prefix-matching `--source-home` and unowned sibling MUST both survive untouched!
+        assert!(prefix_src_home.join("account.key").is_file(), "source-home named <dest>.importing-backup must survive!");
+        assert!(prefix_src_home.join("codex-accounts/cx-1/auth.json").is_file());
+        assert_eq!(fs::read_to_string(unowned_sibling.join("keep.txt")).unwrap(), "do-not-delete");
     }
 
     #[test]
