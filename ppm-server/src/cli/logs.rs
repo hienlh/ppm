@@ -101,18 +101,45 @@ pub(crate) fn filter_log_lines<'a>(lines: &[&'a str], min_level: &str) -> Vec<&'
         .collect()
 }
 
-/// Matches JS `parseInt(raw, 10)` for positive tail line counts; returns `None` when non-positive/NaN
-/// (where JS `slice(-0)` / `slice(-NaN)` returns all lines).
-fn parse_tail_count(raw: &str) -> Option<usize> {
+/// Matches JS `parseInt(raw, 10)` for signed decimal integers (`+2`, `-2`, `50`, etc.).
+pub(crate) fn parse_js_int(raw: &str) -> Option<i64> {
     let trimmed = raw.trim_start();
-    let digits: String = trimmed
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
     }
-    digits.parse::<usize>().ok().filter(|&n| n > 0)
+    let abs = digits.parse::<u64>().unwrap_or(u64::MAX);
+    let signed = if neg {
+        -(abs.min(i64::MAX as u64) as i64)
+    } else {
+        abs.min(i64::MAX as u64) as i64
+    };
+    Some(signed)
+}
+
+/// Exact JS `lines.slice(-parseInt(tailRaw, 10))` semantics.
+pub(crate) fn tail_slice<'a, 'b>(lines: &'b [&'a str], tail_raw: &str) -> &'b [&'a str] {
+    let len = lines.len();
+    let Some(n) = parse_js_int(tail_raw) else {
+        return lines;
+    };
+    if n == 0 {
+        return lines;
+    }
+    let start_signed = n.saturating_neg();
+    let start = if start_signed < 0 {
+        len.saturating_sub(start_signed.unsigned_abs() as usize)
+    } else {
+        (start_signed as usize).min(len)
+    };
+    &lines[start..]
 }
 
 fn format_utc_ymd_hms(ts_ms: Option<i64>) -> String {
@@ -442,20 +469,18 @@ pub(crate) async fn cmd_logs(ctx: CliContext, args: &[String]) {
         },
     };
 
-    let content = match fs::read_to_string(&log_file) {
-        Ok(c) => c,
+    let raw_bytes = match fs::read(&log_file) {
+        Ok(b) => b,
         Err(e) => fail(&format!("Failed to read {}: {e}", log_file.display())),
     };
+    let content = String::from_utf8_lossy(&raw_bytes);
     let all_lines: Vec<&str> = content.split('\n').collect();
     let shown: Vec<&str> = match min_level {
         Some(lvl) => filter_log_lines(&all_lines, lvl),
         None => all_lines,
     };
     let tail_str = tail_raw.as_deref().unwrap_or("50");
-    let slice: &[&str] = match parse_tail_count(tail_str) {
-        Some(n) => &shown[shown.len().saturating_sub(n)..],
-        None => &shown[..],
-    };
+    let slice = tail_slice(&shown, tail_str);
     let last_n = slice.join("\n");
     if last_n.trim().is_empty() {
         println!("Log file is empty.");
@@ -505,10 +530,8 @@ async fn follow_log_file(log_file: &PathBuf, min_level: Option<&'static str>) {
                     continue;
                 };
                 let new_size = meta.len();
-                if new_size < last_size {
-                    last_size = 0;
-                    partial.clear();
-                }
+                // Match pinned TS `logs.ts`: keep `last_size` across truncation/clear and only
+                // emit once the file grows beyond its prior length.
                 if new_size > last_size {
                     if let Ok(mut f) = File::open(log_file) {
                         if f.seek(SeekFrom::Start(last_size)).is_ok() {
@@ -1007,5 +1030,16 @@ mod tests {
         assert!(build_issue_snippets(&issues, &["missing".into()])
             .unwrap_err()
             .contains("No issue missing"));
+    }
+
+    #[test]
+    fn tail_slice_matches_js_signed_parse_int_and_array_slice() {
+        let lines = vec!["a", "b", "c", "d", "e"];
+        assert_eq!(tail_slice(&lines, "+2"), &["d", "e"]);
+        assert_eq!(tail_slice(&lines, "2"), &["d", "e"]);
+        assert_eq!(tail_slice(&lines, "-2"), &["c", "d", "e"]);
+        assert_eq!(tail_slice(&lines, "-99"), &[] as &[&str]);
+        assert_eq!(tail_slice(&lines, "0"), &["a", "b", "c", "d", "e"]);
+        assert_eq!(tail_slice(&lines, "notanumber"), &["a", "b", "c", "d", "e"]);
     }
 }

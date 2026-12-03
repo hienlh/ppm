@@ -172,6 +172,37 @@ for (const side of SIDES) {
     tailTwo,
   );
 
+  // Signed --tail=+2 and --tail=-2 on 5 lines a..e without trailing newline (JS slice(-lines))
+  writeFileSync(logFile, "a\nb\nc\nd\ne");
+  const tailPlus = await runCli(side, ["logs", "--tail=+2"]);
+  const tailMinus = await runCli(side, ["logs", "--tail=-2"]);
+  const plusLines = tailPlus.stdout.trim().split("\n").slice(-2).join(",");
+  const minusLines = tailMinus.stdout.trim().split("\n").slice(-3).join(",");
+  check(
+    `${side}: logs --tail=+2 prints d,e and --tail=-2 prints c,d,e`,
+    tailPlus.exitCode === 0 &&
+      tailMinus.exitCode === 0 &&
+      plusLines === "d,e" &&
+      !tailPlus.stdout.includes("\nc\n") &&
+      minusLines === "c,d,e" &&
+      !tailMinus.stdout.includes("\nb\n"),
+    { tailPlus, tailMinus, plusLines, minusLines },
+  );
+
+  // Invalid UTF-8 byte renders U+FFFD and continues to valid lines after it
+  writeFileSync(logFile, Buffer.from([0x62, 0x61, 0x64, 0xff, 0x62, 0x79, 0x74, 0x65, 0x0a, ...Buffer.from("valid-after-bad-utf8\n")]));
+  const lossyRes = await runCli(side, ["logs"]);
+  check(
+    `${side}: logs renders invalid UTF-8 as U+FFFD and continues reading valid lines`,
+    lossyRes.exitCode === 0 &&
+      lossyRes.stdout.includes("\uFFFD") &&
+      lossyRes.stdout.includes("valid-after-bad-utf8"),
+    lossyRes,
+  );
+
+  // Restore sampleLog for follow + shrink + clear tests
+  writeFileSync(logFile, sampleLog);
+
   // `--follow` with `--level error`: streams newly appended error + continuation, skips info
   {
     const cmd =
@@ -203,6 +234,42 @@ for (const side of SIDES) {
         !out.includes("follow-skip-info") &&
         out.includes("follow-hit-error") &&
         out.includes("follow-stack-frame"),
+      { out },
+    );
+  }
+
+  // `--follow` across `--clear` shrink: preserves prior lastSize and only emits once file exceeds it
+  {
+    const initialBody = "x".repeat(80) + "\n";
+    writeFileSync(logFile, initialBody);
+    const cmd =
+      side === "ts"
+        ? ["/tools/bun", "/oracle/src/index.ts", "logs", "-f"]
+        : ["/tools/ppm-server", "logs", "-f"];
+    const proc = Bun.spawn(cmd, {
+      env: baseEnv(),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await Bun.sleep(350);
+    // Shrink via --clear, then write fewer bytes than initialBody.length (81) -> MUST NOT emit
+    await runCli(side, ["logs", "--clear"]);
+    appendFileSync(logFile, "SHORT_BELOW_OLD_SIZE\n");
+    await Bun.sleep(350);
+    // Now grow past 81 bytes -> only the bytes past offset 81 emit
+    appendFileSync(logFile, "P".repeat(70) + "PAST_OLD_SIZE_MARKER\n");
+    await Bun.sleep(450);
+    try {
+      proc.kill("SIGTERM");
+    } catch {}
+    const out = stripAnsi(await new Response(proc.stdout).text());
+    await Promise.race([proc.exited, Bun.sleep(2000)]);
+    check(
+      `${side}: logs -f keeps lastSize after --clear shrink and resumes only past prior length`,
+      out.includes("Following logs") &&
+        !out.includes("SHORT_BELOW_OLD_SIZE") &&
+        out.includes("PAST_OLD_SIZE_MARKER"),
       { out },
     );
   }
