@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.27.0-beta.3] - 2026-12-04
+
+### Added
+
+- **Code for PPM (relay)** in the Remote Desktop viewer's settings menu (the More panel on a phone): on a direct session it shows a relay code, when it stops working, and a Copy button.
+- **When the machine refuses something that needs its full rights** (an administrator prompt, the lock or sign-in screen, Ctrl+Alt+Del, privacy mode), a panel says why and links to **Open over Tailscale** and **Get Tailscale**; an administrator window adds "Or close the admin window".
+- **The relay viewer offers the service's own page over Tailscale** when the relay refuses something.
+- **A Lock button in the viewer** (desktop and phone) locks the machine, since Windows ignores a sent Win+L.
+- **The viewer's menus show "This device's passkey"**, the short id the machine's passkey list and log use.
+- **The Console Host service lists and removes single passkeys** (`ppm-console-host.exe passkeys`, `remove-passkey <id>`, as administrator); each new passkey is logged with its device name, and the service's status counts passkeys per connection path.
+- **`update.ps1 -Relay on|off` and `update.ps1 -Ui <folder>`** turn the relay on or off and update the viewer page without reinstalling, so passkeys are kept.
+
+### Changed
+
+- **A relay session has the machine's full rights**: UAC, the lock screen and Ctrl+Alt+Del work with nothing dimmed. Only a session the service caps dims Control and privacy mode, with a note saying what can be done there.
+- **Ctrl+Alt+Del works from the normal desktop too**, where Windows shows its security screen as for the real keys.
+- **Files copied on the machine and Restart are buttons on PPM's strip** instead of a "..." menu, and their outcome is shown on the strip or in the dialog.
+- **A device with no relay pin is not offered a scan on the relay**, so a scan that could only fail no longer counts toward locking it.
+
+### Fixed
+
+- **Nothing of PPM's covers the Remote Desktop page any more**, so its click guard no longer holds clicks because of PPM: toasts move to a corner clear of it, tooltips over it are hidden, the Remote Desktop window stays above other windows with its resize edges outside its border, and on a phone the BETA ribbon and device badge give way to the full-screen sheet.
+- **Keys typed into a Remote Desktop viewer stay with the machine**: Ctrl+N no longer opens an editor tab in PPM, and digits no longer tag the current chat.
+- **Waiting at the enrol screen no longer ends in "The connection closed"**, and a scan after a long wait opens the session in one tap.
+- **When nobody is signed in at the machine's screen** (for example an RDP connection took the session), the relay viewer says so instead of speaking of a different user.
+- **The click guard's "covered" notice says how to fix it** (close or move the window, menu or badge over Remote Desktop), and a viewer moved partly off screen is reported correctly.
+- **On a phone, the note beside Control wraps** instead of running under the file buttons.
+- **The tour counts "Open AI chat" as done only once the chat has loaded its settings**, so a failed load followed by Retry no longer skips the step.
+- **On Linux, a file a shell command moves into place** (`mv`, `git mv`) now shows in the session review.
+- **An extension can no longer take the name `ppm console-host`** for a CLI alias of its own.
+- **The PPM Assistant says why it does not change Settings → Web Browser** instead of knowing nothing about it.
+
 ## [0.27.0-beta.2] - 2026-12-02
 
 ### Added
