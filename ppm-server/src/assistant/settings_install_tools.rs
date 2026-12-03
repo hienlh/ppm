@@ -413,7 +413,7 @@ fn route_call(
 ) -> (&'static str, String, Option<Value>) {
     match (component, action) {
         (ComponentId::Whisper, "install") => ("POST", "/api/speech/install".into(), Some(json!({"model": option}))),
-        (ComponentId::Whisper, _) => ("POST", "/api/speech/uninstall".into(), Some(json!({}))),
+        (ComponentId::Whisper, _) => ("POST", "/api/speech/uninstall".into(), Some(json!({"expectedModel": option}))),
         (ComponentId::LanguageServer, "install") => ("POST", "/api/lsp/install".into(), Some(json!({"serverId": option}))),
         (ComponentId::LanguageServer, _) => ("POST", "/api/lsp/uninstall".into(), Some(json!({"serverId": option}))),
         (ComponentId::DatabaseDriver, "install") => {
@@ -614,7 +614,7 @@ pub(crate) async fn call_install(s: &Server, session: &str, args: &Value) -> Ans
     let label_db = label.clone();
     let key_db = key.clone();
     let now_ms = crate::notifications::now_ms();
-    let row = api::db(s.clone(), move |db| {
+    let recorded = api::db(s.clone(), move |db| {
         settings_log::record(
             db,
             &NewChange {
@@ -634,31 +634,75 @@ pub(crate) async fn call_install(s: &Server, session: &str, args: &Value) -> Ans
             now_ms,
         )
     })
-    .await
-    .map_err(|e| Refusal::Text(e.1))?;
-    settings_log::announce(s);
+    .await;
 
-    let change = json!({
-        "changeId": row["id"],
-        "key": row["key"],
-        "label": label,
-        "before": Value::Null,
-        "after": row["afterText"],
-    });
+    let (row_approval, change, history_warning) = match recorded {
+        Ok(row) => {
+            settings_log::announce(s);
+            let change = json!({
+                "changeId": row["id"],
+                "key": row["key"],
+                "label": label,
+                "before": Value::Null,
+                "after": row["afterText"],
+            });
+            (row["approval"].clone(), change, None)
+        }
+        Err(err) => {
+            let happened = if action == "install" && component.background() {
+                "install started"
+            } else if action == "install" {
+                "install completed"
+            } else {
+                "removal completed"
+            };
+            let warning = format!(
+                "The {happened}, but PPM could not record it in Settings → Changes history: {}",
+                err.1
+            );
+            eprintln!("assistant settings_install history write failed ({key}): {}", err.1);
+            let change = json!({
+                "changeId": Value::Null,
+                "key": key,
+                "label": label,
+                "before": Value::Null,
+                "after": after_text,
+            });
+            (json!(approval), change, Some(warning))
+        }
+    };
+
     if action == "install" && component.background() {
-        return Ok(json!({
+        let base_note = format!(
+            "It downloads in the background; the user sees its progress. Check it with {INSTALL_STATUS_TOOL}."
+        );
+        let mut out = json!({
             "outcome": "installing",
-            "approval": row["approval"],
+            "approval": row_approval,
             "changes": [change],
             "install": { "component": component.id(), "option": option_id },
-            "note": format!("It downloads in the background; the user sees its progress. Check it with {INSTALL_STATUS_TOOL}."),
-        }));
+            "note": match &history_warning {
+                Some(w) => format!("{base_note} {w}"),
+                None => base_note,
+            },
+        });
+        if let Some(w) = history_warning {
+            out["historyRecorded"] = json!(false);
+            out["historyWarning"] = json!(w);
+        }
+        return Ok(out);
     }
-    Ok(json!({
+    let mut out = json!({
         "outcome": if action == "install" { "installed" } else { "uninstalled" },
-        "approval": row["approval"],
+        "approval": row_approval,
         "changes": [change],
-    }))
+    });
+    if let Some(w) = history_warning {
+        out["historyRecorded"] = json!(false);
+        out["historyWarning"] = json!(w);
+        out["note"] = json!(w);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -816,5 +860,214 @@ mod tests {
         let add = route("POST", "/api/db/drivers/mysql/install".into(), Some(json!({}))).await;
         assert!(add.ok, "POST /api/db/drivers/mysql/install failed: {add:?}");
         assert_eq!(call_status(&server, &json!({"component": "database_driver", "option": "mysql"})).await.unwrap()["installed"], true);
+    }
+
+    async fn enable_settings_tools(server: &Server) {
+        api::db(server.clone(), |db| {
+            let mut cur = super::super::settings::current(db)?;
+            cur["settings_tools"] = json!(true);
+            db.execute(
+                "INSERT INTO settings(key, value) VALUES('assistant', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [cur.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    fn seed_whisper_install(home: &std::path::Path, model_id: &str) {
+        let model = crate::speech::catalog::model_by_id(model_id).unwrap();
+        let bin_dir = crate::speech::catalog::whisper_bin_dir(home);
+        let model_dir = crate::speech::catalog::whisper_model_dir(home);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let cli = bin_dir.join(crate::speech::catalog::cli_name(
+            crate::speech::catalog::current_platform(),
+        ));
+        std::fs::write(&cli, b"fake-whisper-cli").unwrap();
+        std::fs::write(crate::speech::catalog::vad_model_path(home), b"fake-vad").unwrap();
+        std::fs::write(model_dir.join(model.file), b"fake-model").unwrap();
+    }
+
+    #[tokio::test]
+    async fn whisper_uninstall_binds_expected_model_and_refuses_if_model_changes_while_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-home");
+        let server = crate::test_server(home.clone());
+        enable_settings_tools(&server).await;
+        server
+            .chats
+            .set_test_origin(ASSISTANT_PROJECT, "s-whisper", Some(super::super::full_mode::TurnOrigin::Ws));
+
+        seed_whisper_install(&home, "base-q5_1");
+        assert_eq!(
+            call_status(&server, &json!({"component": "whisper", "option": "base-q5_1"}))
+                .await
+                .unwrap()["installed"],
+            true
+        );
+
+        // Start uninstall while `base-q5_1` is active; while the card is pending, swap to `small-q5_1`,
+        // then approve the stale card. The installer's mutation guard must reject removal and preserve disk.
+        let srv_swap = server.clone();
+        let home_swap = home.clone();
+        let approver = tokio::spawn(async move {
+            for _ in 0..200 {
+                let ids = srv_swap.assistant_approvals.pending_ids("s-whisper");
+                if let Some(id) = ids.first() {
+                    let model_dir = crate::speech::catalog::whisper_model_dir(&home_swap);
+                    let base = crate::speech::catalog::model_by_id("base-q5_1").unwrap();
+                    let small = crate::speech::catalog::model_by_id("small-q5_1").unwrap();
+                    std::fs::remove_file(model_dir.join(base.file)).unwrap();
+                    std::fs::write(model_dir.join(small.file), b"replacement-model").unwrap();
+                    assert!(srv_swap.assistant_approvals.settle("s-whisper", id, true));
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        });
+
+        let Err(Refusal::Text(msg)) = call_install(
+            &server,
+            "s-whisper",
+            &json!({"component": "whisper", "action": "uninstall"}),
+        )
+        .await
+        else {
+            panic!("expected stale Whisper uninstall approval to be refused");
+        };
+        assert!(approver.await.unwrap(), "expected approval card to become pending");
+        assert!(
+            msg.contains("base-q5_1") && msg.contains("small-q5_1") && msg.contains("nothing was removed"),
+            "unexpected refusal message: {msg}"
+        );
+
+        let small_path = crate::speech::catalog::whisper_model_dir(&home)
+            .join(crate::speech::catalog::model_by_id("small-q5_1").unwrap().file);
+        assert!(small_path.exists(), "replacement model must remain on disk");
+        let rows = api::db(server.clone(), |db| settings_log::list(db, 10, None))
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "refused uninstall must not record a history row");
+
+        // Also refuse when a second unapproved model appears alongside the expected model.
+        let base_path = crate::speech::catalog::whisper_model_dir(&home)
+            .join(crate::speech::catalog::model_by_id("base-q5_1").unwrap().file);
+        std::fs::write(&base_path, b"extra-model").unwrap();
+        let multi_err = crate::speech::install::uninstall_whisper_expected(
+            &server.speech,
+            &home,
+            Some("small-q5_1"),
+        )
+        .unwrap_err();
+        assert!(multi_err.contains("nothing was removed"), "unexpected error: {multi_err}");
+        assert!(small_path.exists() && base_path.exists());
+        std::fs::remove_file(&base_path).unwrap();
+
+        // When the model does NOT change while pending, approving removes Whisper and logs the change.
+        let srv_ok = server.clone();
+        let ok_approver = tokio::spawn(async move {
+            for _ in 0..200 {
+                let ids = srv_ok.assistant_approvals.pending_ids("s-whisper");
+                if let Some(id) = ids.first() {
+                    assert!(srv_ok.assistant_approvals.settle("s-whisper", id, true));
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        });
+        let res = call_install(
+            &server,
+            "s-whisper",
+            &json!({"component": "whisper", "action": "uninstall", "option": "small-q5_1"}),
+        )
+        .await
+        .ok()
+        .expect("matching Whisper uninstall should succeed");
+        assert!(ok_approver.await.unwrap());
+        assert_eq!(res["outcome"], "uninstalled");
+        assert_eq!(res["approval"], "card");
+        assert_eq!(res["changes"][0]["key"], "install:whisper:small-q5_1");
+        assert!(!crate::speech::catalog::whisper_dir(&home).exists());
+
+        // Direct route validation: malformed `expectedModel` returns 400, while unqualified `{}`
+        // (the Settings pane's own button) still succeeds cleanly.
+        let route = settings_route::in_process(server.clone());
+        let bad = route("POST", "/api/speech/uninstall".into(), Some(json!({"expectedModel": ""}))).await;
+        assert_eq!(bad.status, 400);
+        let ui_call = route("POST", "/api/speech/uninstall".into(), Some(json!({}))).await;
+        assert!(ui_call.ok, "unqualified Settings UI uninstall should still succeed: {ui_call:?}");
+    }
+
+    #[tokio::test]
+    async fn approved_dispatch_returns_real_outcome_with_warning_when_history_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path().join("ppm-home"));
+        enable_settings_tools(&server).await;
+        server
+            .chats
+            .set_test_origin(ASSISTANT_PROJECT, "s-hist", Some(super::super::full_mode::TurnOrigin::Ws));
+
+        // Force `settings_log::record` to fail via a local SQLite trigger while allowing
+        // `saved_driver_state` (the real installer route) to succeed cleanly.
+        api::db(server.clone(), |db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_settings_log_insert \
+                 BEFORE INSERT ON assistant_setting_changes \
+                 BEGIN \
+                   SELECT RAISE(ABORT, 'simulated history write failure'); \
+                 END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let srv_ok = server.clone();
+        let approver = tokio::spawn(async move {
+            for _ in 0..200 {
+                let ids = srv_ok.assistant_approvals.pending_ids("s-hist");
+                if let Some(id) = ids.first() {
+                    assert!(srv_ok.assistant_approvals.settle("s-hist", id, true));
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        });
+
+        let res = call_install(
+            &server,
+            "s-hist",
+            &json!({"component": "database_driver", "action": "uninstall", "option": "mysql"}),
+        )
+        .await
+        .ok()
+        .expect("approved installer route that succeeded must return actual outcome even if history write fails");
+        assert!(approver.await.unwrap(), "expected approval card");
+        assert_eq!(res["outcome"], "uninstalled");
+        assert_eq!(res["approval"], "card");
+        assert_eq!(res["historyRecorded"], false);
+        assert_eq!(res["changes"][0]["key"], "install:database_driver:mysql");
+        assert!(res["changes"][0]["changeId"].is_null());
+        let warning = res["historyWarning"].as_str().unwrap_or("");
+        assert!(
+            warning.contains("removal completed") && warning.contains("simulated history write failure"),
+            "expected explicit history warning, got: {warning}"
+        );
+        assert_eq!(res["note"].as_str(), Some(warning));
+
+        // Confirm the installer route really completed its removal despite the history write error.
+        let st = call_status(&server, &json!({"component": "database_driver", "option": "mysql"}))
+            .await
+            .unwrap();
+        assert_eq!(st["installed"], false);
+        let rows = api::db(server.clone(), |db| settings_log::list(db, 10, None))
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
     }
 }

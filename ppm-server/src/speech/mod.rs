@@ -107,8 +107,23 @@ async fn post_install(State(s): State<Server>, body: Bytes) -> Response {
     }
 }
 
-async fn post_uninstall(State(s): State<Server>) -> Response {
-    match install::uninstall_whisper(&s.speech, &s.home) {
+async fn post_uninstall(State(s): State<Server>, body: Bytes) -> Response {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+    };
+    let expected_model = match parsed.get("expectedModel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        Some(_) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "expectedModel must be a non-empty string",
+            )
+        }
+    };
+    match install::uninstall_whisper_expected(&s.speech, &s.home, expected_model) {
         Ok(()) => api::ok(full_whisper_status(&s).await).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e),
     }
