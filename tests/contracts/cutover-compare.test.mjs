@@ -16,6 +16,7 @@ import {
   buildExtractors,
   classifyStderr,
   compareChatSessions,
+  compareOrgRules,
   compareRequired,
   fetchAllSessions,
   formatErrorCategory,
@@ -725,6 +726,147 @@ register("actual CLI --phase compare never leaks JSON password or multiline PEM 
     rsSrv.stop(true);
     rmSync(fx, { recursive: true, force: true });
   }
+});
+
+register("compareOrgRules accepts documented TS b22b8718 cold-start 409 only when RS matches backup and fails closed otherwise", () => {
+  const preBootOrg = { enabled: true, globalApprovedSha: null, globalPendingHash: null, managerCount: 2, projectRuleNames: ["p1"] };
+  const tsOff = ex.org(okObj({ enabled: false, projects: [] }));
+  const rsOn = ex.org(
+    okObj({
+      enabled: true,
+      projects: [
+        { name: "p1", manager: { sessionId: "m1" }, departments: [], members: [] },
+        { name: "p2", manager: { sessionId: "m2" }, departments: [], members: [] },
+      ],
+    }),
+  );
+  const http409 = { status: 409, ok: false, json: { ok: false, error: "The agent org chart is turned off" } };
+  const rsLayer = ex.orgLayer(okObj({ detail: { layer: { lines: 0, pendingHash: null, approved: null, accepted: null, proposed: null } } }));
+  const rsMerged = ex.orgMerged(okObj({ view: { lines: 1, bytes: 5, text: "rules" } }));
+
+  const okRes = compareOrgRules({
+    preBootTsOrg: preBootOrg,
+    preBootRsOrg: preBootOrg,
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: { globalLayer: ex.orgLayer(http409), "merged:p1": ex.orgMerged(http409) },
+    rsRules: { globalLayer: rsLayer, "merged:p1": rsMerged },
+    tsRuleHttpStatuses: [409, 409],
+  });
+  assert.equal(okRes.pass, true, `expected PASS, got ${JSON.stringify(okRes)}`);
+
+  // Fail closed when RS manager count diverges from backup
+  const badMgr = compareOrgRules({
+    preBootTsOrg: { ...preBootOrg, managerCount: 3 },
+    preBootRsOrg: { ...preBootOrg, managerCount: 3 },
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: { globalLayer: ex.orgLayer(http409) },
+    rsRules: { globalLayer: rsLayer },
+    tsRuleHttpStatuses: [409],
+  });
+  assert.equal(badMgr.pass, false);
+
+  // Fail closed when a project with non-empty backup rules has empty merged rules in RS
+  const badEmptyProject = compareOrgRules({
+    preBootTsOrg: preBootOrg,
+    preBootRsOrg: preBootOrg,
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: { globalLayer: ex.orgLayer(http409), "merged:p1": ex.orgMerged(http409) },
+    rsRules: { globalLayer: rsLayer, "merged:p1": ex.orgMerged(okObj({ view: { lines: 0, bytes: 0, text: "" } })) },
+    tsRuleHttpStatuses: [409, 409],
+  });
+  assert.equal(badEmptyProject.pass, false);
+
+  // Fail closed when TS errored 500 instead of 409
+  const badTs500 = compareOrgRules({
+    preBootTsOrg: preBootOrg,
+    preBootRsOrg: preBootOrg,
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: { globalLayer: ex.orgLayer(http500) },
+    rsRules: { globalLayer: rsLayer },
+    tsRuleHttpStatuses: [500],
+  });
+  assert.equal(badTs500.pass, false);
+
+  // Fail closed when persisted DB actually had org disabled
+  const badDisabled = compareOrgRules({
+    preBootTsOrg: { ...preBootOrg, enabled: false },
+    preBootRsOrg: { ...preBootOrg, enabled: false },
+    aOrg: tsOff,
+    bOrg: rsOn,
+    tsRules: { globalLayer: ex.orgLayer(http409) },
+    rsRules: { globalLayer: rsLayer },
+    tsRuleHttpStatuses: [409],
+  });
+  assert.equal(badDisabled.pass, false);
+});
+
+register("assistantCardsBundle normalizes boot-swept timestamps only for pre-boot open request cards swept to gone", () => {
+  const floor = 1_796_287_000_000;
+  const bootSweep = { openRequestCardIds: new Set(["card-q-1"]), bootFloorMs: floor };
+  const baseCard = {
+    id: "card-q-1",
+    kind: "question",
+    projectName: "ppm",
+    sessionId: "s1",
+    title: "Q",
+    body: "B",
+    payload: { requestId: "r1" },
+    outbound: "sent",
+    okOffered: false,
+    createdAt: floor - 5000,
+  };
+  const makeBundle = (card, openList = []) =>
+    ex.assistantCardsBundle(
+      okObj({ cards: [card] }),
+      okObj({ cards: openList }),
+      okObj({ total: openList.length, byProject: {} }),
+      okObj({ main: null }),
+      okObj({ enabled: true }),
+      bootSweep,
+    );
+
+  // Both sides swept card-q-1 to gone with slightly different boot timestamps -> PASS
+  const tsSwept = makeBundle({
+    ...baseCard,
+    status: "gone",
+    updatedAt: floor + 100,
+    answer: { by: "ppm", channel: "ppm", at: floor + 100, note: "No longer waiting" },
+  });
+  const rsSwept = makeBundle({
+    ...baseCard,
+    status: "gone",
+    updatedAt: floor + 350,
+    answer: { by: "ppm", channel: "ppm", at: floor + 350, note: "No longer waiting" },
+  });
+  assert.equal(compareRequired(tsSwept, rsSwept, (v) => `${v.cards.length}c/${v.open.length}o`, () => "ok").pass, true);
+
+  // RS forgot to sweep (still open, null answer) -> FAIL
+  const rsUnswept = makeBundle(
+    { ...baseCard, status: "open", updatedAt: floor - 5000, answer: null },
+    [{ ...baseCard, status: "open", updatedAt: floor - 5000, answer: null }],
+  );
+  assert.equal(compareRequired(tsSwept, rsUnswept, (v) => `${v.cards.length}c/${v.open.length}o`, () => "ok").pass, false);
+
+  // Non-pre-boot card with differing answer timestamps -> still FAIL
+  const otherTs = makeBundle({
+    ...baseCard,
+    id: "card-other",
+    status: "gone",
+    updatedAt: floor + 100,
+    answer: { by: "ppm", channel: "ppm", at: floor + 100, note: "No longer waiting" },
+  });
+  const otherRs = makeBundle({
+    ...baseCard,
+    id: "card-other",
+    status: "gone",
+    updatedAt: floor + 350,
+    answer: { by: "ppm", channel: "ppm", at: floor + 350, note: "No longer waiting" },
+  });
+  assert.equal(compareRequired(otherTs, otherRs, (v) => `${v.cards.length}c/${v.open.length}o`, () => "ok").pass, false);
 });
 
 if (!bunTest) {
