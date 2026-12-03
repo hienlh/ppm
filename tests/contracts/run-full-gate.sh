@@ -307,21 +307,15 @@ if [ -n "$web_dist" ] && [ -d "$web_dist" ]; then
     web_dist=$(cd "$web_dist" && pwd)
 fi
 
-# Check whether any selected suite needs Playwright / node_modules / codex / build record.
+# Check whether any selected suite needs Playwright / node_modules / codex / scratch copy.
 need_playwright=0
 need_node_modules=0
 need_codex=0
-need_build_record=0
 need_scratch_repo=0
 for s in "${selected_suites[@]}"; do
-    case "${suite_kind[$s]}" in
-        run-p1) need_scratch_repo=1 ;;
-        run-p1-handoff|telegram) need_build_record=1 ;;
-        standalone)
-            if [ "${suite_detail[$s]}" = "run-h2-notifications.sh" ]; then
-                need_build_record=1
-            fi ;;
-    esac
+    if [ "${suite_kind[$s]}" = "run-p1" ]; then
+        need_scratch_repo=1
+    fi
     case "$s" in
         p1-ui-new|p7-extensions) need_playwright=1 ;;
     esac
@@ -480,19 +474,47 @@ mkdir -p "$CARGO_TARGET_DIR"
 export CARGO_TARGET_DIR=$(cd "$CARGO_TARGET_DIR" && pwd)
 export CARGO_INCREMENTAL=0
 
+# Verify a private ppm-server binary and its ppm-server.build record using the same rules as
+# tests/contracts/run-p8-telegram.sh (binary_sha256 + current Rust tree_sha256 on disk).
+verify_binary_record() {
+    local bin=$1
+    local record actual_bin rec_bin actual_tree rec_tree rec_head cur_head
+    record="$(dirname "$bin")/ppm-server.build"
+    if [ ! -x "$bin" ] || [ ! -f "$record" ]; then
+        echo "no private binary or build record (expected executable $bin and $record)" >&2
+        exit 1
+    fi
+    actual_bin=$(sha256sum <"$bin" | cut -d' ' -f1)
+    rec_bin=$(awk -F= '/^binary_sha256=/ && !f {print $2; f=1}' "$record")
+    if [ -z "$rec_bin" ] || [ "$actual_bin" != "$rec_bin" ]; then
+        echo "binary does not match its build record ($bin)" >&2
+        exit 1
+    fi
+    # The recorded source tree must be the tree on disk now (covering uncommitted work too);
+    # a different HEAD alone is only a note.
+    actual_tree=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+    rec_tree=$(awk -F= '/^tree_sha256=/ && !f {print $2; f=1}' "$record")
+    if [ -z "$rec_tree" ] || [ "$actual_tree" != "$rec_tree" ]; then
+        echo "binary was built from a different source tree than the one on disk" >&2
+        exit 1
+    fi
+    rec_head=$(awk -F= '/^head=/ && !f {print $2; f=1}' "$record")
+    cur_head=$(git -C "$repo" rev-parse HEAD)
+    if [ "$rec_head" != "$cur_head" ]; then
+        echo "note: build record names another HEAD (the source tree matches)" >&2
+    fi
+}
+
 # Build or validate the private ppm-server binary when contract suites will run.
 binary=""
 if [ "${#selected_suites[@]}" -gt 0 ]; then
     if [ -n "$binary_arg" ]; then
-        binary=$(readlink -f "$binary_arg")
-        if [ ! -x "$binary" ]; then
-            echo "binary is not executable: $binary_arg" >&2
+        if [ ! -d "$(dirname "$binary_arg")" ]; then
+            echo "no private binary or build record ($binary_arg)" >&2
             exit 1
         fi
-        if [ "$need_build_record" -eq 1 ] && [ ! -f "$(dirname "$binary")/ppm-server.build" ]; then
-            echo "missing ppm-server.build beside $binary (required by run-p8-telegram.sh / run-h2-notifications.sh; build via scripts/locked-cargo.sh build or omit --binary)" >&2
-            exit 1
-        fi
+        binary="$(cd "$(dirname "$binary_arg")" && pwd)/$(basename "$binary_arg")"
+        verify_binary_record "$binary"
     else
         echo "[gate] building private binary via scripts/locked-cargo.sh build -> $out_dir/bin"
         build_log="$out_dir/logs/locked-build.log"
@@ -503,6 +525,7 @@ if [ "${#selected_suites[@]}" -gt 0 ]; then
             exit 1
         fi
         binary="$out_dir/bin/ppm-server"
+        verify_binary_record "$binary"
         cat "$out_dir/bin/ppm-server.build"
     fi
 fi
