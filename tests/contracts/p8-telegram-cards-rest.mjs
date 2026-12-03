@@ -165,6 +165,7 @@ async function runSide(side) {
 
   mgrWs.sendRaw({ type: "approval_response", requestId: odReq.requestId, approved: false });
   await mgrWs.waitFrame(fBeforeOd, (f) => f.type === "done", "mgr done after overdue deny");
+  mgrWs.close();
 
   out.scenario1_overdue = {
     clockMatchesWaitingSince: Boolean(expectedUtcClock && odNotice.body.text.includes(`since ${expectedUtcClock}`)),
@@ -173,6 +174,21 @@ async function runSide(side) {
     hasNoMarkup: odNotice.body.reply_markup == null,
     refCountUnchanged: refsAfterOd === refsBeforeOd,
   };
+
+  // Switch to a fresh bypassPermissions manager session for Scenarios 2–4 so VAULTTOOL report_to_assistant runs without a permission prompt.
+  assert.equal((await call(side, "/api/settings/ai", "PUT", { providers: { claude: { permission_mode: "bypassPermissions" } } })).status, 200);
+  const mgr2Res = await call(side, "/api/project/demo/chat/sessions", "POST", { providerId: "claude", title: "DemoManager2" });
+  assert.equal(mgr2Res.status, 201);
+  const mgr2Id = mgr2Res.body.data.id;
+  assert.equal((await call(side, "/api/assistant/managers/demo", "PUT", { sessionId: mgr2Id })).status, 200);
+  {
+    const wdb = new Database(join(HOMES[side], dbFile));
+    wdb.exec("PRAGMA busy_timeout=5000");
+    wdb.query("UPDATE manager_chats SET telegram_detail='full' WHERE project_key=?").run(projDir);
+    wdb.close();
+  }
+  const mgr2Ws = openChatWs(side, "demo", mgr2Id);
+  await mgr2Ws.ready();
 
   // ---- Scenario 2: superseded_thread replies under replaced card's Telegram message_id ----
   const oldCardId = `00000000-0000-4000-8000-${side === "ts" ? "000000000901" : "000000000902"}`;
@@ -183,7 +199,7 @@ async function runSide(side) {
     wdb.exec("PRAGMA busy_timeout=5000");
     wdb.query(
       "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,answer_json,payload_json,outbound,created_at,updated_at) VALUES(?,?,?,?,?,?,'dismissed','{\"by\":\"ai\",\"channel\":\"ppm\",\"at\":1000,\"withdrawn\":true}',?,'pending',?,?)",
-    ).run(oldCardId, "needs_decision", projDir, mgrId, "Original plan", "First draft", JSON.stringify({ projectName: "demo" }), nowMs, nowMs);
+    ).run(oldCardId, "needs_decision", projDir, mgr2Id, "Original plan", "First draft", JSON.stringify({ projectName: "demo" }), nowMs, nowMs);
     wdb.close();
   }
   const tgBeforeOld = (await tg.outgoing()).length;
@@ -209,7 +225,7 @@ async function runSide(side) {
       newCardId,
       "needs_decision",
       projDir,
-      mgrId,
+      mgr2Id,
       "Updated plan",
       "Replaces original",
       JSON.stringify({ projectName: "demo", supersedes: [{ id: oldCardId, title: "Original plan" }] }),
@@ -246,7 +262,7 @@ async function runSide(side) {
     wdb.exec("PRAGMA busy_timeout=5000");
     wdb.query(
       "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,answer_json,payload_json,outbound,created_at,updated_at) VALUES(?,?,?,?,?,?,'dismissed','{\"by\":\"ai\",\"channel\":\"ppm\",\"at\":1000,\"withdrawn\":true}',?,'pending',?,?)",
-    ).run(dropCardId, "needs_decision", projDir, mgrId, "Will be refused", "Body", JSON.stringify({ projectName: "demo" }), nowMs, nowMs);
+    ).run(dropCardId, "needs_decision", projDir, mgr2Id, "Will be refused", "Body", JSON.stringify({ projectName: "demo" }), nowMs, nowMs);
     wdb.close();
   }
   await tg.script("sendMessage", [{ status: 400, body: { ok: false, error_code: 400, description: longDesc } }]);
@@ -273,7 +289,7 @@ async function runSide(side) {
     { status: 429, body: { ok: false, error_code: 429, description: "Too Many Requests: retry after 1", parameters: { retry_after: 1 } } },
     { status: 400, body: { ok: false, error_code: 400, description: "Bad Request: threaded card refused" } },
   ]);
-  const fBeforePtr = mgrWs.frames.length;
+  const fBeforePtr = mgr2Ws.frames.length;
   const tgBeforePtr = (await tg.outgoing()).length;
   const nowSec = Math.floor(Date.now() / 1000);
   await tg.push({
@@ -289,7 +305,7 @@ async function runSide(side) {
         input: { kind: "needs_decision", title: "Pointer fallback card", body: "Need a decision" },
       }),
   });
-  await mgrWs.waitFrame(fBeforePtr, (f) => f.type === "done", "mgr done after VAULTTOOL report_to_assistant");
+  await mgr2Ws.waitFrame(fBeforePtr, (f) => f.type === "done", "mgr done after VAULTTOOL report_to_assistant");
   const ptrMsg = await tg.waitCall(
     tgBeforePtr,
     (c) =>
@@ -304,12 +320,12 @@ async function runSide(side) {
     const row = readCardDb(side, dbFile, "SELECT outbound_error FROM assistant_cards WHERE title=?", "Pointer fallback card");
     return row?.outbound_error ? row : null;
   }, `${side} pointer card outbound_error`);
-  mgrWs.close();
+  mgr2Ws.close();
 
   out.scenario4_droppedPointer = {
     replyToUserMsg: ptrMsg.body?.reply_parameters?.message_id === userReplyMsgId,
     loud: ptrMsg.body?.disable_notification !== true,
-    normalizedText: normalizeHtml(ptrMsg.body.text, mgrId),
+    normalizedText: normalizeHtml(ptrMsg.body.text, mgr2Id),
     outboundError: ptrCardRow.outbound_error,
   };
 
