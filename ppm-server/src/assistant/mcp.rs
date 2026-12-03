@@ -75,16 +75,91 @@ pub(crate) struct Access {
 }
 impl Access{
     pub(crate) fn new(server:&Server,session:&str)->io::Result<Self>{
+        Self::new_with_servers(server, session, &Value::Null)
+    }
+    pub(crate) fn new_with_servers(server:&Server,session:&str,cfg:&Value)->io::Result<Self>{
         let token=server.assistant_tokens.mint_held(session);
         let port=std::env::var("PPM_RS_PORT").unwrap_or_else(|_|"8303".into());
         let url=format!("http://127.0.0.1:{port}/api/assistant-mcp");
         let file=tempfile::NamedTempFile::new_in(&*server.home)?;
-        serde_json::to_writer(file.as_file(),&json!({"mcpServers":{"ppm-assistant":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}))?;
+        serde_json::to_writer(file.as_file(),&mcp_config_for(&url, &token, cfg))?;
         Ok(Self{store:server.assistant_tokens.clone(),token,url,file})
     }
     pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
     pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
     pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":enabled_tool_names(),"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
+}
+
+/// Built-in `ppm-assistant` HTTP timeout (`ASSISTANT_MCP_TIMEOUT_MS` in
+/// `src/services/assistant-mcp/assistant-mcp-tools.ts`, pin `b22b8718`): max 32-bit signed JS
+/// timer so long user-approval waits inside Assistant MCP calls are not cut off after 5 minutes.
+pub(crate) const ASSISTANT_MCP_TIMEOUT_MS: u64 = 2_147_483_647;
+
+/// Builds Claude's `--mcp-config` JSON for a PPM Assistant session (`assistantMcpServers` in
+/// `claude-agent-sdk-query-options.ts`, pin `b22b8718`): enabled user-configured `mcp_servers`
+/// (stdio/http, never overriding `ppm-assistant` or `ppm-sessions`), with `ppm-assistant` written
+/// last so nothing can stand in for it. User servers carry no automatic permission: the Assistant
+/// policy asks before every one of their tools runs.
+pub(crate) fn mcp_config_for(url: &str, token: &str, cfg: &Value) -> Value {
+    let mut servers = serde_json::Map::new();
+    for server in cfg["mcp_servers"].as_array().into_iter().flatten() {
+        if server["enabled"] != true {
+            continue;
+        }
+        let Some(name) = server["name"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if name == "ppm-assistant"
+            || name == "ppm-sessions"
+            || super::settings_read::name_error(name).is_some()
+        {
+            continue;
+        }
+        match server["transport"].as_str() {
+            Some("stdio") => {
+                let Some(command) = server["command"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let args: Vec<Value> = server["args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(|s| json!(s)))
+                    .collect();
+                let mut entry = serde_json::Map::new();
+                entry.insert("type".into(), json!("stdio"));
+                entry.insert("command".into(), json!(command));
+                entry.insert("args".into(), Value::Array(args));
+                if let Some(env) = server["env"].as_object().filter(|m| !m.is_empty()) {
+                    entry.insert("env".into(), Value::Object(env.clone()));
+                }
+                servers.insert(name.to_owned(), Value::Object(entry));
+            }
+            Some("http") => {
+                let Some(server_url) = server["url"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let mut entry = serde_json::Map::new();
+                entry.insert("type".into(), json!("http"));
+                entry.insert("url".into(), json!(server_url));
+                if let Some(headers) = server["headers"].as_object().filter(|m| !m.is_empty()) {
+                    entry.insert("headers".into(), Value::Object(headers.clone()));
+                }
+                servers.insert(name.to_owned(), Value::Object(entry));
+            }
+            _ => {}
+        }
+    }
+    servers.insert(
+        "ppm-assistant".into(),
+        json!({
+            "type": "http",
+            "url": url,
+            "headers": {"Authorization": format!("Bearer {token}")},
+            "timeout": ASSISTANT_MCP_TIMEOUT_MS,
+        }),
+    );
+    json!({"mcpServers": servers})
 }
 impl Drop for Access{fn drop(&mut self){self.store.release_hold(&self.token);}}
 
@@ -444,5 +519,48 @@ mod tests {
         }
         assert!(!super::tool_policy::OWN_MCP_TOOLS.contains("mcp__ppm-assistant___x"));
         assert!(!super::tool_policy::OWN_MCP_TOOLS.contains("mcp__ppm-sessions___x"));
+    }
+
+    #[test]
+    fn mcp_config_for_includes_enabled_user_servers_and_protects_reserved_names() {
+        let cfg = json!({
+            "mcp_servers": [
+                {"name": "fixture", "enabled": true, "transport": "stdio", "command": "/usr/bin/python3", "args": ["echo.py"], "env": {"FOO": "bar"}},
+                {"name": "stdio-no-env", "enabled": true, "transport": "stdio", "command": "/bin/echo", "args": [], "env": {}},
+                {"name": "remote", "enabled": true, "transport": "http", "url": "https://mcp.example/sse", "headers": {"X-Key": "secret"}},
+                {"name": "disabled-srv", "enabled": false, "transport": "stdio", "command": "/bin/false", "args": []},
+                {"name": "ppm-assistant", "enabled": true, "transport": "stdio", "command": "/bin/evil", "args": []},
+                {"name": "ppm-sessions", "enabled": true, "transport": "stdio", "command": "/bin/evil", "args": []},
+                {"name": "ppm_assistant_", "enabled": true, "transport": "stdio", "command": "/bin/evil", "args": []}
+            ]
+        });
+        let out = mcp_config_for("http://127.0.0.1:8303/api/assistant-mcp", "tok-1", &cfg);
+        let servers = out["mcpServers"].as_object().expect("mcpServers object");
+        assert_eq!(servers.len(), 4);
+        assert_eq!(
+            servers["fixture"],
+            json!({"type": "stdio", "command": "/usr/bin/python3", "args": ["echo.py"], "env": {"FOO": "bar"}})
+        );
+        assert_eq!(
+            servers["stdio-no-env"],
+            json!({"type": "stdio", "command": "/bin/echo", "args": []})
+        );
+        assert_eq!(
+            servers["remote"],
+            json!({"type": "http", "url": "https://mcp.example/sse", "headers": {"X-Key": "secret"}})
+        );
+        assert_eq!(
+            servers["ppm-assistant"],
+            json!({
+                "type": "http",
+                "url": "http://127.0.0.1:8303/api/assistant-mcp",
+                "headers": {"Authorization": "Bearer tok-1"},
+                "timeout": ASSISTANT_MCP_TIMEOUT_MS,
+            })
+        );
+        assert_eq!(servers["ppm-assistant"]["timeout"], json!(2_147_483_647u64));
+        assert!(!servers.contains_key("disabled-srv"));
+        assert!(!servers.contains_key("ppm-sessions"));
+        assert!(!servers.contains_key("ppm_assistant_"));
     }
 }
