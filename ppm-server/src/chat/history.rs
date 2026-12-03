@@ -25,12 +25,17 @@ pub(crate) fn project_slug(canonical: &std::path::Path) -> String {
         .collect()
 }
 
+/// The folder Claude keeps a project's transcripts in under an explicit Claude config directory.
+pub(crate) fn project_transcript_dir_in(base: &std::path::Path, path: &str) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    base.join("projects").join(project_slug(&canonical))
+}
+
 /// The folder Claude keeps a project's transcripts in: the project's canonical path with everything but ASCII letters and digits as `-`.
 pub(crate) fn project_transcript_dir(path:&str)->Result<PathBuf,api::Failure>{
     let base = crate::platform::claude_config_dir()
         .ok_or_else(|| api::bad("Claude config directory unavailable"))?;
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-    Ok(base.join("projects").join(project_slug(&canonical)))
+    Ok(project_transcript_dir_in(&base, path))
 }
 pub(crate) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
     if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}
@@ -201,6 +206,140 @@ async fn read(
     }).await
 }
 
+fn claude_user_text(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_owned());
+    }
+    let parts: Vec<&str> = content
+        .as_array()?
+        .iter()
+        .filter(|b| b["type"].as_str() == Some("text"))
+        .filter_map(|b| b["text"].as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn clean_claude_prompt_title(raw: &str) -> Option<String> {
+    let stripped = super::rollout::strip_message_blocks(&crate::basic::turns::strip_shared_context(raw));
+    let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    if flat.chars().count() > 200 {
+        let mut s: String = flat.chars().take(200).collect();
+        s.push('…');
+        Some(s)
+    } else {
+        Some(flat)
+    }
+}
+
+/// Reads the display title from a Claude Code `.jsonl` transcript (head 64 KiB + tail 64 KiB),
+/// matching `@anthropic-ai/claude-agent-sdk` + `claude-agent-sdk.ts:737` precedence:
+/// `customTitle` → `aiTitle` → `lastPrompt` → `summary` → `firstPrompt` → `queue-operation`.
+pub(crate) fn read_claude_transcript_title(path: &std::path::Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    const WINDOW: u64 = 64 * 1024;
+    let mut file = crate::platform::open_regular_nofollow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let file_len = meta.len();
+    let head_len = file_len.min(WINDOW) as usize;
+    let mut head_buf = vec![0u8; head_len];
+    file.read_exact(&mut head_buf).ok()?;
+    let head_str = String::from_utf8_lossy(&head_buf);
+
+    let tail_str = if file_len > WINDOW {
+        file.seek(SeekFrom::Start(file_len - WINDOW)).ok()?;
+        let mut tail_buf = vec![0u8; WINDOW as usize];
+        file.read_exact(&mut tail_buf).ok()?;
+        Some(String::from_utf8_lossy(&tail_buf).into_owned())
+    } else {
+        None
+    };
+
+    let mut head_custom: Option<String> = None;
+    let mut head_ai: Option<String> = None;
+    let mut head_summary: Option<String> = None;
+    let mut first_prompt: Option<String> = None;
+    let mut queue_content: Option<String> = None;
+
+    for line in head_str.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(s) = v["customTitle"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            head_custom = Some(s.to_owned());
+        }
+        if let Some(s) = v["aiTitle"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            head_ai = Some(s.to_owned());
+        }
+        if let Some(s) = v["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            head_summary = Some(s.to_owned());
+        }
+        if first_prompt.is_none()
+            && v["type"].as_str() == Some("user")
+            && v["isSidechain"] != true
+            && v["isMeta"] != true
+        {
+            if let Some(text) = claude_user_text(&v["message"]["content"]) {
+                if let Some(clean) = clean_claude_prompt_title(&text) {
+                    first_prompt = Some(clean);
+                }
+            }
+        }
+        if queue_content.is_none() && v["type"].as_str() == Some("queue-operation") {
+            if let Some(c) = v["content"].as_str() {
+                if let Some(clean) = clean_claude_prompt_title(c) {
+                    queue_content = Some(clean);
+                }
+            }
+        }
+    }
+
+    let mut tail_custom: Option<String> = None;
+    let mut tail_ai: Option<String> = None;
+    let mut tail_last_prompt: Option<String> = None;
+    let mut tail_summary: Option<String> = None;
+    let tail_slice = tail_str.as_deref().unwrap_or(head_str.as_ref());
+    for line in tail_slice.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(s) = v["customTitle"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            tail_custom = Some(s.to_owned());
+        }
+        if let Some(s) = v["aiTitle"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            tail_ai = Some(s.to_owned());
+        }
+        if let Some(s) = v["lastPrompt"].as_str() {
+            if let Some(clean) = clean_claude_prompt_title(s) {
+                tail_last_prompt = Some(clean);
+            }
+        }
+        if let Some(s) = v["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            tail_summary = Some(s.to_owned());
+        }
+    }
+
+    tail_custom
+        .or(head_custom)
+        .or(tail_ai)
+        .or(head_ai)
+        .or(tail_last_prompt)
+        .or(tail_summary)
+        .or(head_summary)
+        .or(first_prompt)
+        .or(queue_content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +394,44 @@ mod tests {
             Some(PathBuf::from(r"C:\Users\ppm").join(".claude"))
         );
         assert_eq!(crate::platform::resolve_claude_config_dir(None, None, None), None);
+    }
+
+    #[test]
+    fn read_claude_transcript_title_prefers_tail_custom_then_summary_then_first_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 1. firstPrompt stripped of shared context & PPM blocks
+        let p1 = tmp.path().join("first-prompt.jsonl");
+        let prompt = "<ppm-shared-context>\nrules\n</ppm-shared-context>\n\nImplement login\n\n<ppm-from-session-v1>\nFrom chat\n{}\n</ppm-from-session-v1>";
+        std::fs::write(
+            &p1,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"user","isMeta":true,"message":{"content":"ignored meta"}}),
+                json!({"type":"user","message":{"content":prompt}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_claude_transcript_title(&p1).as_deref(),
+            Some("Implement login")
+        );
+
+        // 2. customTitle appended past 64 KiB tail overrides firstPrompt & summary
+        let p2 = tmp.path().join("tail-custom.jsonl");
+        let pad = "x".repeat(70 * 1024);
+        std::fs::write(
+            &p2,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"type":"user","message":{"content":"Initial prompt"}}),
+                json!({"type":"assistant","message":{"content":pad}}),
+                json!({"type":"custom-title","customTitle":"Renamed In Tail"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_claude_transcript_title(&p2).as_deref(),
+            Some("Renamed In Tail")
+        );
     }
 }

@@ -927,7 +927,7 @@ pub fn list_disk_sessions(
                 continue;
             }
             seen.insert(sid.clone());
-            let title = title.unwrap_or_else(|| format!("Antigravity {}", &sid[..8.min(sid.len())]));
+            let title = title.unwrap_or_else(|| crate::chat::sessions::antigravity_default_title(&sid));
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let mut updated_at = now.clone();
             if let Ok(meta) = std::fs::metadata(&loc.transcript_path) {
@@ -941,6 +941,40 @@ pub fn list_disk_sessions(
         }
     }
     out
+}
+
+/// Extracts the first `USER_INPUT` title from an Antigravity transcript on disk using the same
+/// bounded `LIST_SCAN_BYTES` streaming pass as `list_disk_sessions`.
+pub fn extract_session_title_from_dirs(brain_dirs: &[PathBuf], session_id: &str) -> Option<String> {
+    let loc = find_transcript_path(session_id, brain_dirs)?;
+    let (file, _) = open_regular_nofollow(&loc.transcript_path).ok()?;
+    let mut reader = BufReader::new(file.take(LIST_SCAN_BYTES));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<Value>(t) else {
+            continue;
+        };
+        if step["type"] == "USER_INPUT" {
+            if let Some(c) = step["content"].as_str() {
+                let cleaned = clean_user_input(c);
+                if let Some(first) = cleaned.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    return Some(first.chars().take(80).collect());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

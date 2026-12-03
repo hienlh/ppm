@@ -17,7 +17,6 @@ struct MetaRow {
     tag_id: Option<i64>,
     unread_count: i64,
     unread_type: Option<String>,
-    last_known_title: Option<String>,
     provider_id: Option<String>,
     codex_account_id: Option<String>,
     account_id: Option<String>,
@@ -56,6 +55,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     // Build known project maps from destination `projects` (already imported by core_projects).
     let mut known_projects: HashSet<String> = HashSet::new();
     let mut path_to_project: HashMap<String, String> = HashMap::new();
+    let mut project_to_path: HashMap<String, String> = HashMap::new();
     {
         let mut stmt = ctx.tx.prepare("SELECT name, path FROM projects")?;
         let mut rows = stmt.query([])?;
@@ -63,6 +63,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
             let name: String = r.get(0)?;
             let path: String = r.get(1)?;
             known_projects.insert(name.clone());
+            project_to_path.insert(name.clone(), path.clone());
             path_to_project.insert(path, name);
         }
     }
@@ -109,14 +110,13 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
             })
         };
         let sql = format!(
-            "SELECT session_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM session_metadata ORDER BY rowid",
+            "SELECT session_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM session_metadata ORDER BY rowid",
             col("project_name")?,
             col("project_path")?,
             col("created_at")?,
             col("tag_id")?,
             col("unread_count")?,
             col("unread_type")?,
-            col("last_known_title")?,
             col("provider_id")?,
             col("codex_account_id")?,
             col("account_id")?,
@@ -130,7 +130,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
         let mut rows = stmt.query([])?;
         let mut all_rows: Vec<MetaRow> = Vec::new();
         while let Some(r) = rows.next()? {
-            let assistant_int: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
+            let assistant_int: i64 = r.get::<_, Option<i64>>(14)?.unwrap_or(0);
             all_rows.push(MetaRow {
                 session_id: r.get(0)?,
                 project_name: r.get(1)?,
@@ -139,14 +139,13 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 tag_id: r.get(4)?,
                 unread_count: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 unread_type: r.get(6)?,
-                last_known_title: r.get(7)?,
-                provider_id: r.get(8)?,
-                codex_account_id: r.get(9)?,
-                account_id: r.get(10)?,
-                migrated_to: r.get::<_, Option<String>>(11)?.filter(|s| !s.is_empty()),
-                design_slug: r.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty()),
-                permission_mode: r.get::<_, Option<String>>(13)?.filter(|s| !s.is_empty()),
-                spawned_by: r.get::<_, Option<String>>(14)?.filter(|s| !s.is_empty()),
+                provider_id: r.get(7)?,
+                codex_account_id: r.get(8)?,
+                account_id: r.get(9)?,
+                migrated_to: r.get::<_, Option<String>>(10)?.filter(|s| !s.is_empty()),
+                design_slug: r.get::<_, Option<String>>(11)?.filter(|s| !s.is_empty()),
+                permission_mode: r.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty()),
+                spawned_by: r.get::<_, Option<String>>(13)?.filter(|s| !s.is_empty()),
                 assistant: assistant_int != 0,
             });
         }
@@ -216,6 +215,8 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
         let mut tag_count = 0usize;
         let mut unread_count_total = 0usize;
         let mut acct_bind_count = 0usize;
+        let mut codex_rollouts: Option<HashMap<String, std::path::PathBuf>> = None;
+        let mut ag_brain_dirs: Option<Vec<std::path::PathBuf>> = None;
 
         for row in &all_rows {
             // Skip source alias rows whose live target exists; they get folded onto the target below.
@@ -253,14 +254,84 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                     .or_else(|| orig.and_then(|o| o.provider_id.as_deref())),
             );
 
-            let title = ts_titles
+            // Title precedence (matches TS): ts_titles[live_id] → on-disk transcript/rollout title
+            // → provider default. Never `last_known_title`, never the pre-migration `orig` title.
+            let explicit_title = ts_titles
                 .get(&live_id)
-                .or_else(|| ts_titles.get(&row_id))
-                .or(row.last_known_title.as_ref())
-                .or_else(|| orig.and_then(|o| o.last_known_title.as_ref()))
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .unwrap_or_else(|| "New Chat".into());
+                .map(|s| crate::chat::sessions::session_title_without_context(s))
+                .filter(|s| !s.trim().is_empty());
+
+            let title = if let Some(t) = explicit_title {
+                t
+            } else {
+                let disk = match provider {
+                    "codex" => {
+                        let rollouts = codex_rollouts.get_or_insert_with(|| {
+                            crate::chat::rollout::index_all_rollouts(ctx.work_home)
+                        });
+                        rollouts
+                            .get(&live_id)
+                            .and_then(|p| crate::chat::rollout::read_rollout_title(p))
+                    }
+                    "antigravity" => {
+                        let dirs = ag_brain_dirs.get_or_insert_with(|| {
+                            crate::antigravity::connection::resolve_paths(None, Some(ctx.work_home))
+                                .brain_dirs
+                        });
+                        crate::antigravity::history::extract_session_title_from_dirs(dirs, &live_id)
+                    }
+                    "claude" => {
+                        let mut candidates: Vec<String> = Vec::new();
+                        match project.as_deref() {
+                            None => {
+                                if let Some(ref p) = row.project_path {
+                                    candidates.push(p.clone());
+                                }
+                                if let Some(p) = orig.and_then(|o| o.project_path.as_ref()) {
+                                    candidates.push(p.clone());
+                                }
+                                if let Some(sh) = ctx.source_home {
+                                    candidates.push(
+                                        crate::api::assistant_work_dir(sh)
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                    );
+                                }
+                                candidates.push(
+                                    crate::api::assistant_work_dir(ctx.dest_home)
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                );
+                            }
+                            Some(pname) => {
+                                if let Some(p) = project_to_path.get(pname) {
+                                    candidates.push(p.clone());
+                                }
+                                if let Some(ref p) = row.project_path {
+                                    candidates.push(p.clone());
+                                }
+                                if let Some(p) = orig.and_then(|o| o.project_path.as_ref()) {
+                                    candidates.push(p.clone());
+                                }
+                            }
+                        }
+                        candidates
+                            .iter()
+                            .filter_map(|p| crate::chat::history::transcript_path(p, &live_id).ok())
+                            .find(|p| p.is_file())
+                            .and_then(|p| crate::chat::history::read_claude_transcript_title(&p))
+                    }
+                    _ => None,
+                };
+                disk.map(|s| crate::chat::sessions::session_title_without_context(&s))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| match provider {
+                        "codex" => "Codex session".into(),
+                        "antigravity" => crate::chat::sessions::antigravity_default_title(&live_id),
+                        "claude" => "Chat".into(),
+                        _ => "New Chat".into(),
+                    })
+            };
 
             let created = orig
                 .map(|o| o.created_at.clone())
@@ -271,6 +342,33 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 "INSERT OR IGNORE INTO chat_sessions(id, project, title, created) VALUES(?1, ?2, ?3, ?4)",
                 params![row_id, project, title, created],
             )?;
+            // Preserve the historical backing directory for imported `__assistant__` sessions
+            // so Claude `.jsonl` directories and copied Codex rollout `cwd`s remain resolvable
+            // when `dest_home` differs from `source_home`.
+            if project.is_none() {
+                let backing = row
+                    .project_path
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .or_else(|| {
+                        orig.and_then(|o| o.project_path.as_deref())
+                            .filter(|p| !p.trim().is_empty())
+                    })
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        ctx.source_home.map(|sh| {
+                            crate::api::assistant_work_dir(sh)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                    });
+                if let Some(bp) = backing {
+                    ctx.tx.execute(
+                        "INSERT OR REPLACE INTO chat_session_backing_paths(id, path) VALUES(?1, ?2)",
+                        params![row_id, bp],
+                    )?;
+                }
+            }
             live_to_row_id.insert(live_id.clone(), row_id.clone());
             sessions_count += 1;
 
