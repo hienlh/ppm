@@ -424,10 +424,19 @@ mod tests {
         .expect("assistant:card event");
         assert_eq!(ev["card"]["id"], flushed["id"]);
 
-        let card_ev = tokio::time::timeout(std::time::Duration::from_secs(2), change_rx.recv())
-            .await
-            .expect("card_store change")
-            .unwrap();
+        // `card_store::changes()` is one channel for the whole process, so a card another test files while this one
+        // runs arrives here too: wait for this card's own event.
+        let card_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(ev) = change_rx.recv().await {
+                    if ev.card["id"] == flushed["id"] {
+                        return ev;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("card_store change");
         assert_eq!(card_ev.change, "created");
         assert_eq!(card_ev.card["id"], flushed["id"]);
 
