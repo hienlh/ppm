@@ -85,7 +85,8 @@ for line in sys.stdin:
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["fixture boom"]})
             continue
         if "fixture-trace-approval" in prompt:
-            tool={"command":"echo fixture"}
+            # Not a read: Smart approvals run reads without a card (TS 76b70b9d1), and this turn must wait on one.
+            tool={"command":"touch fixture"}
             def await_answer(request_id):
                 for extra in sys.stdin:
                     extra=json.loads(extra)
@@ -112,7 +113,8 @@ for line in sys.stdin:
             if switch=="approval":
                 # Refused while an approval card is open for this turn.
                 # As the CLI asks: each PreToolUse hook first, then the permission prompt.
-                tool={"command":"echo fixture"}
+                # Not a read: Smart approvals run reads without a card (TS 76b70b9d1).
+                tool={"command":"touch fixture"}
                 for n,hook in enumerate(hooks):
                     send({"type":"control_request","request_id":"fixture-hook-%d"%n,"request":{"subtype":"hook_callback","callback_id":hook,"tool_use_id":"fixture-tool","input":{"hook_event_name":"PreToolUse","session_id":session,"cwd":os.getcwd(),"tool_name":"Bash","tool_input":tool,"tool_use_id":"fixture-tool"}}})
                 time.sleep(.3)
