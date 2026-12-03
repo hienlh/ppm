@@ -237,7 +237,7 @@ pub fn linux_session_env(session: &LinuxSession) -> Vec<(String, String)> {
 // Optional X11 dynamic-library inspection (graceful fallback when no X server)
 // -----------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDisplay {
     pub id: String,
@@ -600,7 +600,10 @@ pub async fn ffmpeg_has_pulse(ffmpeg: &str) -> bool {
 }
 
 pub async fn audio_support() -> Value {
-    let plat = node_platform();
+    audio_support_for_platform(node_platform()).await
+}
+
+async fn audio_support_for_platform(plat: &str) -> Value {
     if plat == "win32" {
         return json!({
             "available": false,
@@ -920,51 +923,329 @@ pub async fn write_host_clipboard(text: &str) -> bool {
 }
 
 // -----------------------------------------------------------------------------
-// Capabilities JSON (`GET /api/remote-desktop/capabilities`)
+// Capabilities JSON (`GET /api/remote-desktop/capabilities`), macOS displays &
+// TCC permissions (`remote-desktop-displays.ts`, `remote-desktop-macos-permissions.ts`)
 // -----------------------------------------------------------------------------
+
+pub(crate) const MAC_SCREEN_RECORDING_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+pub(crate) const MAC_ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const DARWIN_DISPLAYS_JXA_SCRIPT: &str = concat!(
+    "ObjC.import(\"AppKit\"); ObjC.import(\"CoreGraphics\"); JSON.stringify($.NSScreen.screens.js.map(s => { ",
+    "const id = s.deviceDescription.objectForKey(\"NSScreenNumber\").unsignedIntValue; const b = $.CGDisplayBounds(id); ",
+    "return { id, name: s.localizedName.js, x: b.origin.x, y: b.origin.y }; }))",
+);
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn darwin_displays_jxa_command() -> (&'static str, [&'static str; 4]) {
+    ("osascript", ["-l", "JavaScript", "-e", DARWIN_DISPLAYS_JXA_SCRIPT])
+}
+
+pub(crate) fn mac_permission_settings_url(id: &str) -> Option<&'static str> {
+    match id {
+        "screen-recording" => Some(MAC_SCREEN_RECORDING_SETTINGS_URL),
+        "accessibility" => Some(MAC_ACCESSIBILITY_SETTINGS_URL),
+        _ => None,
+    }
+}
+
+pub(crate) fn mac_open_settings_command(id: &str) -> Option<(&'static str, [&'static str; 1])> {
+    mac_permission_settings_url(id).map(|url| ("open", [url]))
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DarwinDisplayMeta {
+    pub id: u32,
+    pub name: Option<String>,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DarwinActiveDisplay {
+    pub id: u32,
+    pub primary: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn json_u32(v: &Value) -> Option<u32> {
+    if let Some(n) = v.as_u64() {
+        u32::try_from(n).ok()
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 && f <= u32::MAX as f64 {
+            Some(f as u32)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn json_i32(v: &Value) -> Option<i32> {
+    if let Some(n) = v.as_i64() {
+        i32::try_from(n).ok()
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= i32::MIN as f64 && f <= i32::MAX as f64 {
+            Some(f as i32)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Parses stdout from `osascript -l JavaScript` (`remote-desktop-displays.ts:118`).
+/// Any parse failure or non-array output falls back to an empty list so callers fall back
+/// to `"Display N"` labels and `(0, 0)` origins.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_darwin_display_meta(stdout: &str) -> Vec<DarwinDisplayMeta> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(json_u32) else {
+            continue;
+        };
+        let name = obj.get("name").and_then(Value::as_str).map(str::to_owned);
+        let x = obj.get("x").and_then(json_i32).unwrap_or(0);
+        let y = obj.get("y").and_then(json_i32).unwrap_or(0);
+        out.push(DarwinDisplayMeta { id, name, x, y });
+    }
+    out
+}
+
+/// Combines CoreGraphics active display metrics with optional JXA metadata (`listDarwinDisplays`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn assemble_darwin_displays(
+    active: &[DarwinActiveDisplay],
+    meta: &[DarwinDisplayMeta],
+) -> Vec<RemoteDisplay> {
+    active
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let m = meta.iter().find(|x| x.id == d.id);
+            RemoteDisplay {
+                id: d.id.to_string(),
+                label: m
+                    .and_then(|x| x.name.clone())
+                    .unwrap_or_else(|| format!("Display {}", i + 1)),
+                primary: d.primary,
+                x: m.map_or(0, |x| x.x),
+                y: m.map_or(0, |x| x.y),
+                width: d.width,
+                height: d.height,
+                capture_index: i,
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+mod darwin_native {
+    use super::{
+        assemble_darwin_displays, darwin_displays_jxa_command, parse_darwin_display_meta,
+        DarwinActiveDisplay, RemoteDisplay,
+    };
+    use std::{
+        ffi::c_void,
+        os::raw::c_char,
+        process::{Command as StdCommand, Stdio},
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant},
+    };
+
+    const RTLD_LAZY: i32 = 0x1;
+    const DISPLAY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type BoolU8Fn = extern "C" fn() -> u8;
+    type CgGetActiveDisplayListFn = extern "C" fn(u32, *mut u32, *mut u32) -> i32;
+    type CgDisplayDimFn = extern "C" fn(u32) -> usize;
+    type CgDisplayIsMainFn = extern "C" fn(u32) -> u32;
+
+    #[derive(Clone, Copy)]
+    struct PermissionFns {
+        preflight_screen: Option<BoolU8Fn>,
+        request_screen: Option<BoolU8Fn>,
+        ax_trusted: Option<BoolU8Fn>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct DisplayFns {
+        get_active_list: Option<CgGetActiveDisplayListFn>,
+        pixels_wide: Option<CgDisplayDimFn>,
+        pixels_high: Option<CgDisplayDimFn>,
+        is_main: Option<CgDisplayIsMainFn>,
+    }
+
+    fn permission_fns() -> PermissionFns {
+        static FUNCS: OnceLock<PermissionFns> = OnceLock::new();
+        *FUNCS.get_or_init(|| unsafe {
+            let cg = dlopen(
+                b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0"
+                    .as_ptr()
+                    .cast(),
+                RTLD_LAZY,
+            );
+            let preflight_screen = if cg.is_null() {
+                None
+            } else {
+                let sym = dlsym(cg, b"CGPreflightScreenCaptureAccess\0".as_ptr().cast());
+                (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, BoolU8Fn>(sym))
+            };
+            let request_screen = if cg.is_null() {
+                None
+            } else {
+                let sym = dlsym(cg, b"CGRequestScreenCaptureAccess\0".as_ptr().cast());
+                (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, BoolU8Fn>(sym))
+            };
+            let ax = dlopen(
+                b"/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices\0"
+                    .as_ptr()
+                    .cast(),
+                RTLD_LAZY,
+            );
+            let ax_trusted = if ax.is_null() {
+                None
+            } else {
+                let sym = dlsym(ax, b"AXIsProcessTrusted\0".as_ptr().cast());
+                (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, BoolU8Fn>(sym))
+            };
+            PermissionFns {
+                preflight_screen,
+                request_screen,
+                ax_trusted,
+            }
+        })
+    }
+
+    fn display_fns() -> DisplayFns {
+        static FUNCS: OnceLock<DisplayFns> = OnceLock::new();
+        *FUNCS.get_or_init(|| unsafe {
+            let cg = dlopen(
+                b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0"
+                    .as_ptr()
+                    .cast(),
+                RTLD_LAZY,
+            );
+            if cg.is_null() {
+                return DisplayFns {
+                    get_active_list: None,
+                    pixels_wide: None,
+                    pixels_high: None,
+                    is_main: None,
+                };
+            }
+            let list_sym = dlsym(cg, b"CGGetActiveDisplayList\0".as_ptr().cast());
+            let wide_sym = dlsym(cg, b"CGDisplayPixelsWide\0".as_ptr().cast());
+            let high_sym = dlsym(cg, b"CGDisplayPixelsHigh\0".as_ptr().cast());
+            let main_sym = dlsym(cg, b"CGDisplayIsMain\0".as_ptr().cast());
+            DisplayFns {
+                get_active_list: (!list_sym.is_null())
+                    .then(|| std::mem::transmute::<*mut c_void, CgGetActiveDisplayListFn>(list_sym)),
+                pixels_wide: (!wide_sym.is_null())
+                    .then(|| std::mem::transmute::<*mut c_void, CgDisplayDimFn>(wide_sym)),
+                pixels_high: (!high_sym.is_null())
+                    .then(|| std::mem::transmute::<*mut c_void, CgDisplayDimFn>(high_sym)),
+                is_main: (!main_sym.is_null())
+                    .then(|| std::mem::transmute::<*mut c_void, CgDisplayIsMainFn>(main_sym)),
+            }
+        })
+    }
+
+    pub(super) fn preflight_screen() -> bool {
+        permission_fns().preflight_screen.is_some_and(|f| f() != 0)
+    }
+
+    pub(super) fn request_screen() -> bool {
+        permission_fns().request_screen.is_some_and(|f| f() != 0)
+    }
+
+    pub(super) fn ax_trusted() -> bool {
+        permission_fns().ax_trusted.is_some_and(|f| f() != 0)
+    }
+
+    pub(super) fn list_displays() -> Vec<RemoteDisplay> {
+        static CACHE: OnceLock<Mutex<Option<(Instant, Vec<RemoteDisplay>)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, ref displays)) = *guard {
+                if at.elapsed() < DISPLAY_CACHE_TTL {
+                    return displays.clone();
+                }
+            }
+        }
+
+        let fns = display_fns();
+        let (Some(get_active_list), Some(pixels_wide), Some(pixels_high), Some(is_main)) = (
+            fns.get_active_list,
+            fns.pixels_wide,
+            fns.pixels_high,
+            fns.is_main,
+        ) else {
+            return Vec::new();
+        };
+
+        let mut ids = [0u32; 16];
+        let mut count: u32 = 0;
+        if get_active_list(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 {
+            return Vec::new();
+        }
+        let n = (count as usize).min(ids.len());
+        let active: Vec<DarwinActiveDisplay> = ids[..n]
+            .iter()
+            .map(|&id| DarwinActiveDisplay {
+                id,
+                primary: is_main(id) != 0,
+                width: pixels_wide(id).min(u32::MAX as usize) as u32,
+                height: pixels_high(id).min(u32::MAX as usize) as u32,
+            })
+            .collect();
+
+        let (prog, args) = darwin_displays_jxa_command();
+        let meta = StdCommand::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .map(|out| parse_darwin_display_meta(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or_default();
+
+        let displays = assemble_darwin_displays(&active, &meta);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), displays.clone()));
+        }
+        displays
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn mac_permission_status() -> (bool, bool) {
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-    const RTLD_LAZY: i32 = 0x1;
-    extern "C" {
-        fn dlopen(filename: *const i8, flag: i32) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
-    }
-    type BoolFn = extern "C" fn() -> bool;
-    static FUNCS: OnceLock<(Option<BoolFn>, Option<BoolFn>)> = OnceLock::new();
-    let (cg_preflight, ax_trusted) = *FUNCS.get_or_init(|| unsafe {
-        let cg = dlopen(
-            b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0"
-                .as_ptr()
-                .cast(),
-            RTLD_LAZY,
-        );
-        let screen_fn = if cg.is_null() {
-            None
-        } else {
-            let sym = dlsym(cg, b"CGPreflightScreenCaptureAccess\0".as_ptr().cast());
-            (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, BoolFn>(sym))
-        };
-        let ax = dlopen(
-            b"/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices\0"
-                .as_ptr()
-                .cast(),
-            RTLD_LAZY,
-        );
-        let access_fn = if ax.is_null() {
-            None
-        } else {
-            let sym = dlsym(ax, b"AXIsProcessTrusted\0".as_ptr().cast());
-            (!sym.is_null()).then(|| std::mem::transmute::<*mut c_void, BoolFn>(sym))
-        };
-        (screen_fn, access_fn)
-    });
-    (
-        cg_preflight.is_some_and(|f| f()),
-        ax_trusted.is_some_and(|f| f()),
-    )
+    (darwin_native::preflight_screen(), darwin_native::ax_trusted())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -972,14 +1253,28 @@ pub(crate) fn mac_permission_status() -> (bool, bool) {
     (true, true)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn list_darwin_displays() -> Vec<RemoteDisplay> {
+    darwin_native::list_displays()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn list_darwin_displays() -> Vec<RemoteDisplay> {
+    Vec::new()
+}
+
 pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -> Value {
     let plat = node_platform();
-    let mac_perms = if plat == "darwin" {
-        mac_permission_status()
+    let (mac_perms, darwin_displays) = if plat == "darwin" {
+        let perms = mac_permission_status();
+        let displays = tokio::task::spawn_blocking(list_darwin_displays)
+            .await
+            .unwrap_or_default();
+        (perms, displays)
     } else {
-        (true, true)
+        ((true, true), Vec::new())
     };
-    build_capabilities_for_platform(plat, auth_enabled, backend, mac_perms).await
+    build_capabilities_for_platform(plat, auth_enabled, backend, mac_perms, darwin_displays).await
 }
 
 async fn build_capabilities_for_platform(
@@ -987,6 +1282,7 @@ async fn build_capabilities_for_platform(
     auth_enabled: bool,
     backend: &dyn HostBackend,
     mac_perms: (bool, bool),
+    darwin_displays: Vec<RemoteDisplay>,
 ) -> Value {
     let session = if plat == "linux" {
         backend.detect_session()
@@ -1002,12 +1298,16 @@ async fn build_capabilities_for_platform(
     let (caps, encoders, audio) = tokio::join!(
         media_h264::get_ffmpeg_capabilities(),
         media_h264::working_encoders(),
-        audio_support(),
+        audio_support_for_platform(plat),
     );
     let ffmpeg_available = caps.ffmpeg.is_some();
 
     let mut requirements: Vec<Value> = Vec::new();
-    let mut displays: Vec<RemoteDisplay> = Vec::new();
+    let mut displays: Vec<RemoteDisplay> = if plat == "darwin" {
+        darwin_displays
+    } else {
+        Vec::new()
+    };
     let mut x11_probe: Option<X11Probe> = None;
 
     if platform_supported {
@@ -1233,6 +1533,41 @@ pub fn resolve_display_with(backend: &dyn HostBackend, display_id: Option<&str>)
 // Host actions, FFmpeg installer, and Windows headless helper state
 // -----------------------------------------------------------------------------
 
+pub(crate) fn run_mac_permission_action_with(
+    plat: &str,
+    id: &str,
+    action: &str,
+    request_screen: impl FnOnce() -> bool,
+    preflight_screen: impl FnOnce() -> bool,
+    ax_trusted: impl FnOnce() -> bool,
+    open_settings: impl FnOnce(&str, &[&str]),
+) -> Option<Value> {
+    let (prog, args) = mac_open_settings_command(id)?;
+    if action != "request" && action != "open-settings" {
+        return None;
+    }
+    if plat != "darwin" {
+        // Off darwin, TS `requestMacPermission()` and `macPermissionStatus()` both report granted
+        // and never spawn `open`.
+        return Some(json!({ "ok": true }));
+    }
+    if action == "request" {
+        let ok = if id == "screen-recording" {
+            request_screen()
+        } else {
+            ax_trusted()
+        };
+        return Some(json!({ "ok": ok }));
+    }
+    open_settings(prog, &args);
+    let ok = if id == "screen-recording" {
+        preflight_screen()
+    } else {
+        ax_trusted()
+    };
+    Some(json!({ "ok": ok }))
+}
+
 pub async fn run_host_action(id: &str, action: &str) -> Option<Value> {
     if id == WIN_SESSION_ID && action == "reattach" {
         return Some(json!({
@@ -1246,14 +1581,42 @@ pub async fn run_host_action(id: &str, action: &str) -> Option<Value> {
             "message": "The headless helper is not set up for this Windows user.",
         }));
     }
-    if id != "screen-recording" && id != "accessibility" {
-        return None;
+    #[cfg(target_os = "macos")]
+    {
+        run_mac_permission_action_with(
+            "darwin",
+            id,
+            action,
+            darwin_native::request_screen,
+            darwin_native::preflight_screen,
+            darwin_native::ax_trusted,
+            |prog, args| {
+                if let Ok(mut child) = Command::new(prog)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+            },
+        )
     }
-    if action != "request" && action != "open-settings" {
-        return None;
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_mac_permission_action_with(
+            node_platform(),
+            id,
+            action,
+            || true,
+            || true,
+            || true,
+            |_, _| {},
+        )
     }
-    // Non-macOS hosts return `{ ok: true }` matching `macPermissionStatus()`'s default on non-darwin.
-    Some(json!({ "ok": true }))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1379,13 +1742,43 @@ mod darwin_caps_tests {
     #[tokio::test]
     async fn darwin_capabilities_match_ts_shape_requirements_privacy_and_resolutions() {
         let backend = super::super::backend::SystemHostBackend;
-        let caps = build_capabilities_for_platform("darwin", true, &backend, (false, false)).await;
+        let sample_displays = vec![RemoteDisplay {
+            id: "69733248".into(),
+            label: "Built-in Retina Display".into(),
+            primary: true,
+            x: 0,
+            y: 0,
+            width: 3456,
+            height: 2234,
+            capture_index: 0,
+        }];
+        let caps = build_capabilities_for_platform("darwin", true, &backend, (false, false), sample_displays.clone()).await;
         assert_eq!(caps["platform"], "darwin");
         assert_eq!(caps["platformSupported"], true);
         assert_eq!(caps["videoReady"], false);
         assert_eq!(caps["videoAvailable"], false);
         assert_eq!(caps["inputReady"], false);
         assert_eq!(caps["inputAvailable"], false);
+        assert_eq!(
+            caps["displays"],
+            json!([{
+                "id": "69733248",
+                "label": "Built-in Retina Display",
+                "primary": true,
+                "x": 0,
+                "y": 0,
+                "width": 3456,
+                "height": 2234,
+                "captureIndex": 0,
+            }])
+        );
+        assert_eq!(
+            caps["audio"],
+            json!({
+                "available": false,
+                "reason": "macOS has no system-audio input — install a loopback driver such as BlackHole.",
+            })
+        );
         assert_eq!(
             caps["privacy"],
             json!({
@@ -1414,10 +1807,177 @@ mod darwin_caps_tests {
         assert_eq!(reqs[2]["gates"], "input");
 
         // When TCC grants are present, inputReady becomes true and screen-recording is ok.
-        let granted = build_capabilities_for_platform("darwin", true, &backend, (true, true)).await;
+        let granted = build_capabilities_for_platform("darwin", true, &backend, (true, true), sample_displays).await;
         assert_eq!(granted["inputReady"], true);
         assert_eq!(granted["inputAvailable"], true);
         assert_eq!(granted["requirements"][1]["ok"], true);
         assert_eq!(granted["requirements"][2]["ok"], true);
+    }
+
+    #[test]
+    fn darwin_displays_jxa_command_parsing_and_fallback_match_ts() {
+        let (prog, args) = darwin_displays_jxa_command();
+        assert_eq!(prog, "osascript");
+        assert_eq!(args[0], "-l");
+        assert_eq!(args[1], "JavaScript");
+        assert_eq!(args[2], "-e");
+        assert_eq!(
+            args[3],
+            "ObjC.import(\"AppKit\"); ObjC.import(\"CoreGraphics\"); JSON.stringify($.NSScreen.screens.js.map(s => { const id = s.deviceDescription.objectForKey(\"NSScreenNumber\").unsignedIntValue; const b = $.CGDisplayBounds(id); return { id, name: s.localizedName.js, x: b.origin.x, y: b.origin.y }; }))"
+        );
+
+        // Recorded JXA output with primary + secondary negative-origin external display.
+        let jxa_stdout = r#"[{"id":69733248,"name":"Built-in Retina Display","x":0,"y":0},{"id":4128832,"name":"LG ULTRAWIDE","x":-3440,"y":120}]"#;
+        let meta = parse_darwin_display_meta(jxa_stdout);
+        let active = vec![
+            DarwinActiveDisplay { id: 69733248, primary: true, width: 3456, height: 2234 },
+            DarwinActiveDisplay { id: 4128832, primary: false, width: 3440, height: 1440 },
+        ];
+        let displays = assemble_darwin_displays(&active, &meta);
+        assert_eq!(
+            displays,
+            vec![
+                RemoteDisplay {
+                    id: "69733248".into(),
+                    label: "Built-in Retina Display".into(),
+                    primary: true,
+                    x: 0,
+                    y: 0,
+                    width: 3456,
+                    height: 2234,
+                    capture_index: 0,
+                },
+                RemoteDisplay {
+                    id: "4128832".into(),
+                    label: "LG ULTRAWIDE".into(),
+                    primary: false,
+                    x: -3440,
+                    y: 120,
+                    width: 3440,
+                    height: 1440,
+                    capture_index: 1,
+                },
+            ]
+        );
+        // Serialized JSON matches TS RemoteDisplay camelCase keys exactly.
+        assert_eq!(
+            serde_json::to_value(&displays[1]).unwrap(),
+            json!({
+                "id": "4128832",
+                "label": "LG ULTRAWIDE",
+                "primary": false,
+                "x": -3440,
+                "y": 120,
+                "width": 3440,
+                "height": 1440,
+                "captureIndex": 1,
+            })
+        );
+
+        // JXA error / empty / malformed output falls back to "Display N" and origin (0, 0).
+        for bad in ["", "   \n", "execution error: AppKit unavailable", "{\"not\":\"array\"}"] {
+            assert!(parse_darwin_display_meta(bad).is_empty(), "bad stdout must fall back: {bad:?}");
+        }
+        let fallback = assemble_darwin_displays(&active, &parse_darwin_display_meta("not json"));
+        assert_eq!(fallback[0].label, "Display 1");
+        assert_eq!((fallback[0].x, fallback[0].y, fallback[0].capture_index), (0, 0, 0));
+        assert_eq!(fallback[1].label, "Display 2");
+        assert_eq!((fallback[1].x, fallback[1].y, fallback[1].capture_index), (0, 0, 1));
+    }
+
+    #[test]
+    fn darwin_permission_actions_match_ts_commands_and_dispatch() {
+        assert_eq!(
+            mac_open_settings_command("screen-recording"),
+            Some(("open", [MAC_SCREEN_RECORDING_SETTINGS_URL]))
+        );
+        assert_eq!(
+            mac_open_settings_command("accessibility"),
+            Some(("open", [MAC_ACCESSIBILITY_SETTINGS_URL]))
+        );
+        assert_eq!(mac_open_settings_command("unknown"), None);
+
+        // Screen Recording request invokes CGRequestScreenCaptureAccess (not open, not preflight).
+        let mut opened: Vec<(String, Vec<String>)> = Vec::new();
+        let mut req_called = false;
+        let res = run_mac_permission_action_with(
+            "darwin",
+            "screen-recording",
+            "request",
+            || { req_called = true; true },
+            || panic!("preflight must not run on screen-recording request"),
+            || panic!("ax_trusted must not run on screen-recording request"),
+            |p, a| opened.push((p.into(), a.iter().map(|s| (*s).into()).collect())),
+        );
+        assert_eq!(res, Some(json!({ "ok": true })));
+        assert!(req_called);
+        assert!(opened.is_empty());
+
+        // Accessibility request returns AXIsProcessTrusted directly (matches TS).
+        let mut ax_called = false;
+        let res = run_mac_permission_action_with(
+            "darwin",
+            "accessibility",
+            "request",
+            || panic!("request_screen must not run on accessibility request"),
+            || panic!("preflight must not run on accessibility request"),
+            || { ax_called = true; false },
+            |p, a| opened.push((p.into(), a.iter().map(|s| (*s).into()).collect())),
+        );
+        assert_eq!(res, Some(json!({ "ok": false })));
+        assert!(ax_called);
+        assert!(opened.is_empty());
+
+        // open-settings spawns `open <deep-link>` and returns current grant state.
+        let res = run_mac_permission_action_with(
+            "darwin",
+            "screen-recording",
+            "open-settings",
+            || panic!("request_screen must not run on open-settings"),
+            || false,
+            || panic!("ax_trusted must not run on screen-recording open-settings"),
+            |p, a| opened.push((p.into(), a.iter().map(|s| (*s).into()).collect())),
+        );
+        assert_eq!(res, Some(json!({ "ok": false })));
+        assert_eq!(opened, vec![("open".into(), vec![MAC_SCREEN_RECORDING_SETTINGS_URL.into()])]);
+
+        opened.clear();
+        let res = run_mac_permission_action_with(
+            "darwin",
+            "accessibility",
+            "open-settings",
+            || panic!("request_screen must not run on accessibility open-settings"),
+            || panic!("preflight must not run on accessibility open-settings"),
+            || true,
+            |p, a| opened.push((p.into(), a.iter().map(|s| (*s).into()).collect())),
+        );
+        assert_eq!(res, Some(json!({ "ok": true })));
+        assert_eq!(opened, vec![("open".into(), vec![MAC_ACCESSIBILITY_SETTINGS_URL.into()])]);
+
+        // Off-darwin (Linux/Windows) returns { ok: true } without invoking darwin hooks or `open`.
+        opened.clear();
+        assert_eq!(
+            run_mac_permission_action_with(
+                "linux",
+                "screen-recording",
+                "open-settings",
+                || panic!("must not call darwin hook on linux"),
+                || panic!("must not call darwin hook on linux"),
+                || panic!("must not call darwin hook on linux"),
+                |p, a| opened.push((p.into(), a.iter().map(|s| (*s).into()).collect())),
+            ),
+            Some(json!({ "ok": true }))
+        );
+        assert!(opened.is_empty());
+
+        // Unknown id or action returns None (route answers 404).
+        assert_eq!(
+            run_mac_permission_action_with("darwin", "ffmpeg", "request", || true, || true, || true, |_, _| {}),
+            None
+        );
+        assert_eq!(
+            run_mac_permission_action_with("darwin", "accessibility", "reattach", || true, || true, || true, |_, _| {}),
+            None
+        );
     }
 }
