@@ -21,7 +21,7 @@ mod catalog_pg;
 mod catalog_my;
 mod introspect_routes;
 pub(crate) mod sqlsplit;
-mod readonly;
+pub(crate) mod readonly;
 mod query_session;
 mod script_run;
 mod query_routes;
@@ -32,6 +32,7 @@ pub(crate) use table_opens::TableOpens;
 pub(crate) use sqlsplit::js_trim;
 #[allow(dead_code)]
 pub(crate) mod assistant_proof;
+pub(crate) mod assistant_exec;
 mod ovalue;
 mod cs_build;
 mod changeset_routes;

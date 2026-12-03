@@ -571,20 +571,45 @@ pub(crate) struct RunResult {
 
 /// The pinned `runQuery` of each service. `Err` carries the message; `refusal` marks a write the connection refused.
 pub(crate) async fn run_query(cfg: &Cfg, readonly: bool, sql: &str) -> Result<RunResult, StmtError> {
+    run_query_with_timeout(cfg, readonly, sql, None).await
+}
+
+/// Like `run_query`, with an optional execution timeout (`timeout_ms`) enforced both on the database server and client-side.
+pub(crate) async fn run_query_with_timeout(cfg: &Cfg, readonly: bool, sql: &str, timeout_ms: Option<u64>) -> Result<RunResult, StmtError> {
     let started = Instant::now();
-    let session = driver::connect(cfg, readonly).await.map_err(|e| StmtError::plain(e.message))?;
-    let (mut found, affected) = match session {
-        driver::Session::Pg(client) => pg_run_query(&client, readonly, sql).await?,
-        driver::Session::My(mut conn) => {
-            let out = my_run_query(&mut conn, readonly, sql).await;
-            let _ = conn.disconnect().await;
-            out?
+    let run = async {
+        let session = driver::connect(cfg, readonly).await.map_err(|e| StmtError::plain(e.message))?;
+        let (mut found, affected) = match session {
+            driver::Session::Pg(client) => {
+                if let Some(ms) = timeout_ms.filter(|&m| m > 0) {
+                    let _ = client.simple_query(&format!("SET statement_timeout = {ms}")).await;
+                }
+                pg_run_query(&client, readonly, sql).await?
+            }
+            driver::Session::My(mut conn) => {
+                if let Some(ms) = timeout_ms.filter(|&m| m > 0) {
+                    if conn.query_drop(format!("SET SESSION max_execution_time = {ms}")).await.is_err() {
+                        let secs = (ms as f64 / 1000.0).max(0.001);
+                        let _ = conn.query_drop(format!("SET SESSION max_statement_time = {secs}")).await;
+                    }
+                }
+                let out = my_run_query(&mut conn, readonly, sql).await;
+                let _ = conn.disconnect().await;
+                out?
+            }
+        };
+        let millis = started.elapsed().as_millis();
+        match found.pop() {
+            Some((cols, rows)) => Ok(RunResult { cols, rows, rows_affected: affected, select: true, millis }),
+            None => Ok(RunResult { cols: vec![], rows: vec![], rows_affected: affected, select: false, millis }),
         }
     };
-    let millis = started.elapsed().as_millis();
-    match found.pop() {
-        Some((cols, rows)) => Ok(RunResult { cols, rows, rows_affected: affected, select: true, millis }),
-        None => Ok(RunResult { cols: vec![], rows: vec![], rows_affected: affected, select: false, millis }),
+    match timeout_ms.filter(|&m| m > 0) {
+        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), run).await {
+            Ok(res) => res,
+            Err(_) => Err(StmtError::plain(format!("Query timed out after {ms}ms"))),
+        },
+        None => run.await,
     }
 }
 

@@ -1,0 +1,43 @@
+[
+  {
+    "name": "db_list_connections",
+    "title": "List database connections",
+    "description": "List the database connections saved in PPM that the user made available to the AI: id, name, engine, folder and whether it is read-only. Credentials are never shown.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "db_query",
+    "title": "Run a SQL query",
+    "description": "Run SQL on a saved connection and get its rows (at most 200, long values shortened) or how many rows it changed. A query PPM can prove only reads (SELECT/WITH/SHOW/EXPLAIN calling ordinary functions: aggregates, string, date, math, casts) runs at once on the read-only path. Anything else is shown to the user in full and runs only if they approve; a read-only connection never runs a write.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "connectionId": {
+          "type": ["integer", "string"],
+          "description": "The connection's id or name, from db_list_connections."
+        },
+        "sql": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The SQL to run."
+        }
+      },
+      "required": ["connectionId", "sql"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  }
+]

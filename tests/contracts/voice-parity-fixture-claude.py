@@ -108,7 +108,14 @@ for line in sys.stdin:
                 "apiKeySource": "none",
             })
 
-        reply_text = "Voice parity ack."
+        if "LEARN_CHAT_FLORB_DUP" in text_in:
+            reply_text = "Hiểu là: florb → FlorbSync; fprobe → FlorbProbe\n\nStill checking FlorbSync."
+        elif "LEARN_CHAT_FLORB" in text_in:
+            reply_text = "Hiểu là: florb → FlorbSync; sk-123456789012345678901234 → SecretKey; routes → route; ghost → GhostTerm; florb2 → alreadyWord\n\nGot it, checking FlorbSync now."
+        elif "LEARN_CHAT_OFF_TEST" in text_in:
+            reply_text = "Understood as: zork → ZorkBus\n\nChecking ZorkBus."
+        else:
+            reply_text = "Voice parity ack."
         msg_obj = {
             "role": "assistant",
             "model": "fixture",
@@ -136,13 +143,16 @@ for line in sys.stdin:
         except Exception:
             pass
 
-        send({
-            "type": "stream_event",
-            "session_id": sid,
-            "uuid": str(uuid.uuid4()),
-            "parent_tool_use_id": None,
-            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply_text}},
-        })
+        mid = max(1, len(reply_text) // 2)
+        for chunk in (reply_text[:mid], reply_text[mid:]):
+            if chunk:
+                send({
+                    "type": "stream_event",
+                    "session_id": sid,
+                    "uuid": str(uuid.uuid4()),
+                    "parent_tool_use_id": None,
+                    "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": chunk}},
+                })
         send(answer)
         send({
             "type": "result",

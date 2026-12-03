@@ -716,7 +716,7 @@ fn without_passwords(mut p: Parts) -> Parts {
     p.params.retain(|(n, _)| !is_password_param(n));
     p
 }
-fn url_endpoint(raw: &str) -> String {
+pub(crate) fn url_endpoint(raw: &str) -> String {
     match url::parse(raw) {
         Parse::Url(p) => format!("{}|{}", url::target(&p), p.user),
         _ => format!("unread:{}", js_trim(raw)),

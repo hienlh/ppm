@@ -1,0 +1,420 @@
+//! Claude `--allowedTools` selection and PPM-owned MCP `PreToolUse` pre-approval lists.
+//! Exact port of `src/providers/claude-agent-sdk-query-options.ts` (`READ_ONLY_TOOLS`,
+//! `allowedToolsFor`, `CLAUDE_TAB_TOOLS`, `CLAUDE_DB_TOOLS`, `CLAUDE_SESSION_COLLAB_TOOLS`,
+//! `CLAUDE_SPEC_TOOLS`) and `claude-agent-sdk.ts` `preToolUseHook` (pin `b22b8718`).
+
+pub(crate) const CLAUDE_DESIGN_CHECK_TOOL: &str = "mcp__ppm-design__design_check";
+pub(crate) const EXTENSION_MCP_TOOL_PATTERN: &str = "mcp__ppm-ext__*";
+
+/// Built-in read-only tools allowed without asking in non-restricted, non-design chats.
+pub(crate) const READ_ONLY_TOOLS: [&str; 6] = [
+    "Read",
+    "Glob",
+    "Grep",
+    "WebSearch",
+    "WebFetch",
+    "ToolSearch",
+];
+
+const WRITE_TOOLS: [&str; 7] = [
+    "Write",
+    "Edit",
+    "Bash",
+    "Agent",
+    "Skill",
+    "TodoWrite",
+    "AskUserQuestion",
+];
+
+const TEAM_TOOLS: [&str; 7] = [
+    "TeamCreate",
+    "TeamDelete",
+    "SendMessage",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+];
+
+const MCP_TOOLS: [&str; 1] = ["mcp__*"];
+
+/// Exact 17 `TAB_TOOLS` on `ppm-tabs` (pin `b22b8718`).
+/// `browser_*` tools also live on `ppm-tabs` and are deliberately excluded here so they stay
+/// gated by `PreToolUse` / approval cards in non-bypass modes.
+pub(crate) const CLAUDE_TAB_TOOLS: [&str; 17] = [
+    "mcp__ppm-tabs__open_file",
+    "mcp__ppm-tabs__open_preview",
+    "mcp__ppm-tabs__open_url",
+    "mcp__ppm-tabs__open_branch_review",
+    "mcp__ppm-tabs__read_terminal",
+    "mcp__ppm-tabs__run_in_terminal",
+    "mcp__ppm-tabs__search_sessions",
+    "mcp__ppm-tabs__list_session_turns",
+    "mcp__ppm-tabs__read_session_turns",
+    "mcp__ppm-tabs__memory_search",
+    "mcp__ppm-tabs__memory_read",
+    "mcp__ppm-tabs__memory_write",
+    "mcp__ppm-tabs__memory_forget",
+    "mcp__ppm-tabs__journal_append",
+    "mcp__ppm-tabs__journal_read",
+    "mcp__ppm-tabs__journal_write_section",
+    "mcp__ppm-tabs__work_stats",
+];
+
+/// Exact 3 `DB_TOOLS` on `ppm-db` (pin `b22b8718`).
+/// `db_execute` asks the user with PPM's own SQL + password card inside `/api/db-tools-mcp`.
+pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
+    "mcp__ppm-db__db_query",
+    "mcp__ppm-db__open_query",
+    "mcp__ppm-db__db_execute",
+];
+
+/// Exact 32 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `b22b8718`).
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 32] = [
+    // SESSION_COLLAB_TOOLS (4)
+    "mcp__ppm-sessions__create_session",
+    "mcp__ppm-sessions__send_to_session",
+    "mcp__ppm-sessions__session_status",
+    "mcp__ppm-sessions__design_screenshot",
+    // SESSION_SCHEDULE_TOOLS (6)
+    "mcp__ppm-sessions__session_schedule_create",
+    "mcp__ppm-sessions__session_schedule_list",
+    "mcp__ppm-sessions__session_schedule_delete",
+    "mcp__ppm-sessions__session_schedule_set_enabled",
+    "mcp__ppm-sessions__session_schedule_propose_script",
+    "mcp__ppm-sessions__session_schedule_claim",
+    // REPORT_TO_ASSISTANT_TOOL + CARD_TOOLS (2)
+    "mcp__ppm-sessions__report_to_assistant",
+    "mcp__ppm-sessions__report_withdraw",
+    // VAULT_TOOLS (3)
+    "mcp__ppm-sessions__vault_list",
+    "mcp__ppm-sessions__vault_read",
+    "mcp__ppm-sessions__vault_propose",
+    // PPM_TASK_TOOLS (10)
+    "mcp__ppm-sessions__ppm_task_list",
+    "mcp__ppm-sessions__ppm_task_get",
+    "mcp__ppm-sessions__ppm_task_project",
+    "mcp__ppm-sessions__ppm_task_create",
+    "mcp__ppm-sessions__ppm_task_update",
+    "mcp__ppm-sessions__ppm_task_close",
+    "mcp__ppm-sessions__ppm_task_reorder",
+    "mcp__ppm-sessions__ppm_task_undo",
+    "mcp__ppm-sessions__ppm_task_project_update",
+    "mcp__ppm-sessions__ppm_task_notify_manager",
+    // ORG_SESSION_TOOLS (2)
+    "mcp__ppm-sessions__org_rules_propose",
+    "mcp__ppm-sessions__org_member_update",
+    // MANAGER_SPEC_TOOLS (5)
+    "mcp__ppm-sessions__manager_spec_status",
+    "mcp__ppm-sessions__manager_spec_review",
+    "mcp__ppm-sessions__manager_spec_task",
+    "mcp__ppm-sessions__manager_spec_run",
+    "mcp__ppm-sessions__manager_spec_setup",
+];
+
+/// Exact 10 `SPEC_TOOLS` on `ppm-specs` (pin `b22b8718`).
+pub(crate) const CLAUDE_SPEC_TOOLS: [&str; 10] = [
+    "mcp__ppm-specs__spec_status",
+    "mcp__ppm-specs__spec_create",
+    "mcp__ppm-specs__spec_submit",
+    "mcp__ppm-specs__spec_open_design",
+    "mcp__ppm-specs__task_start",
+    "mcp__ppm-specs__task_done",
+    "mcp__ppm-specs__task_red",
+    "mcp__ppm-specs__task_green",
+    "mcp__ppm-specs__suite_check",
+    "mcp__ppm-specs__spec_run_sessions",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AllowedToolsParams<'a> {
+    pub is_bypass: bool,
+    pub agent_teams: bool,
+    pub design_policy: bool,
+    pub design_check_tool: Option<&'a str>,
+    pub assistant_policy: bool,
+    pub extension_policy: bool,
+}
+
+/// Computes Claude CLI `--allowedTools` entries, matching `allowedToolsFor` branch by branch.
+/// Precedence: `assistant_policy` > `extension_policy` > `design_policy` > `is_bypass` / default.
+pub(crate) fn allowed_tools_for<'a>(p: AllowedToolsParams<'a>) -> Vec<&'a str> {
+    if p.assistant_policy {
+        return Vec::new();
+    }
+    if p.extension_policy {
+        return vec![EXTENSION_MCP_TOOL_PATTERN];
+    }
+    if p.design_policy {
+        return p.design_check_tool.into_iter().collect();
+    }
+    let mut out = Vec::with_capacity(
+        READ_ONLY_TOOLS.len()
+            + if p.is_bypass { WRITE_TOOLS.len() } else { 0 }
+            + if p.is_bypass && p.agent_teams { TEAM_TOOLS.len() } else { 0 }
+            + MCP_TOOLS.len(),
+    );
+    out.extend_from_slice(&READ_ONLY_TOOLS);
+    if p.is_bypass {
+        out.extend_from_slice(&WRITE_TOOLS);
+        if p.agent_teams {
+            out.extend_from_slice(&TEAM_TOOLS);
+        }
+    }
+    out.extend_from_slice(&MCP_TOOLS);
+    out
+}
+
+pub(crate) fn is_read_only_tool(tool_name: &str) -> bool {
+    READ_ONLY_TOOLS.contains(&tool_name)
+}
+
+/// Which PPM-owned MCP servers are attached to this Claude turn for `PreToolUse` pre-approval.
+/// Always false for `extension_policy` (exhaustive policy) and for `assistant_policy` (evaluated
+/// by `decide_assistant_claude` / `OWN_MCP_TOOLS` so non-Assistant `ppm-sessions` tools cannot slip
+/// through).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttachedPpmMcp {
+    pub design_check: bool,
+    pub tab_tools: bool,
+    pub db_tools: bool,
+    pub session_collab: bool,
+    pub spec_tools: bool,
+}
+
+/// Whether `tool_name` is an exact PPM-owned MCP tool pre-approved in `PreToolUse` before falling
+/// through to policy/remembered-approval/approval-card evaluation.
+pub(crate) fn is_preapproved_ppm_mcp_tool(tool_name: &str, attached: AttachedPpmMcp) -> bool {
+    (attached.design_check && tool_name == CLAUDE_DESIGN_CHECK_TOOL)
+        || (attached.tab_tools && CLAUDE_TAB_TOOLS.contains(&tool_name))
+        || (attached.db_tools && CLAUDE_DB_TOOLS.contains(&tool_name))
+        || (attached.session_collab && CLAUDE_SESSION_COLLAB_TOOLS.contains(&tool_name))
+        || (attached.spec_tools && CLAUDE_SPEC_TOOLS.contains(&tool_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn allowed_tools_for_matches_ts_every_branch_and_precedence() {
+        // 1. Assistant policy always returns empty regardless of other flags.
+        assert!(allowed_tools_for(AllowedToolsParams {
+            is_bypass: true,
+            agent_teams: true,
+            design_policy: true,
+            design_check_tool: Some(CLAUDE_DESIGN_CHECK_TOOL),
+            assistant_policy: true,
+            extension_policy: true,
+        })
+        .is_empty());
+
+        // 2. Extension policy returns only `mcp__ppm-ext__*` (beats design & bypass).
+        assert_eq!(
+            allowed_tools_for(AllowedToolsParams {
+                is_bypass: true,
+                agent_teams: true,
+                design_policy: true,
+                design_check_tool: Some(CLAUDE_DESIGN_CHECK_TOOL),
+                assistant_policy: false,
+                extension_policy: true,
+            }),
+            vec!["mcp__ppm-ext__*"]
+        );
+
+        // 3. Design policy returns only design_check_tool when present, else empty.
+        assert_eq!(
+            allowed_tools_for(AllowedToolsParams {
+                is_bypass: true,
+                agent_teams: true,
+                design_policy: true,
+                design_check_tool: Some(CLAUDE_DESIGN_CHECK_TOOL),
+                assistant_policy: false,
+                extension_policy: false,
+            }),
+            vec![CLAUDE_DESIGN_CHECK_TOOL]
+        );
+        assert!(allowed_tools_for(AllowedToolsParams {
+            is_bypass: true,
+            agent_teams: true,
+            design_policy: true,
+            design_check_tool: None,
+            assistant_policy: false,
+            extension_policy: false,
+        })
+        .is_empty());
+
+        // 4. Default / non-bypass returns READ_ONLY_TOOLS + ["mcp__*"] (even if agent_teams is true).
+        let expected_default = vec![
+            "Read", "Glob", "Grep", "WebSearch", "WebFetch", "ToolSearch", "mcp__*",
+        ];
+        assert_eq!(
+            allowed_tools_for(AllowedToolsParams {
+                is_bypass: false,
+                agent_teams: false,
+                ..Default::default()
+            }),
+            expected_default
+        );
+        assert_eq!(
+            allowed_tools_for(AllowedToolsParams {
+                is_bypass: false,
+                agent_teams: true,
+                ..Default::default()
+            }),
+            expected_default
+        );
+
+        // 5. Bypass without agent_teams returns READ_ONLY + WRITE + ["mcp__*"].
+        assert_eq!(
+            allowed_tools_for(AllowedToolsParams {
+                is_bypass: true,
+                agent_teams: false,
+                ..Default::default()
+            }),
+            vec![
+                "Read",
+                "Glob",
+                "Grep",
+                "WebSearch",
+                "WebFetch",
+                "ToolSearch",
+                "Write",
+                "Edit",
+                "Bash",
+                "Agent",
+                "Skill",
+                "TodoWrite",
+                "AskUserQuestion",
+                "mcp__*",
+            ]
+        );
+
+        // 6. Bypass with agent_teams returns READ_ONLY + WRITE + TEAM + ["mcp__*"].
+        assert_eq!(
+            allowed_tools_for(AllowedToolsParams {
+                is_bypass: true,
+                agent_teams: true,
+                ..Default::default()
+            }),
+            vec![
+                "Read",
+                "Glob",
+                "Grep",
+                "WebSearch",
+                "WebFetch",
+                "ToolSearch",
+                "Write",
+                "Edit",
+                "Bash",
+                "Agent",
+                "Skill",
+                "TodoWrite",
+                "AskUserQuestion",
+                "TeamCreate",
+                "TeamDelete",
+                "SendMessage",
+                "TaskCreate",
+                "TaskUpdate",
+                "TaskList",
+                "TaskGet",
+                "mcp__*",
+            ]
+        );
+    }
+
+    #[test]
+    fn preapproved_ppm_mcp_is_exact_server_scoped_and_excludes_browser_and_external_tools() {
+        let all = AttachedPpmMcp {
+            design_check: true,
+            tab_tools: true,
+            db_tools: true,
+            session_collab: true,
+            spec_tools: true,
+        };
+        let none = AttachedPpmMcp::default();
+
+        // Attached exact tools are allowed; unattached are refused.
+        for tool in [
+            CLAUDE_DESIGN_CHECK_TOOL,
+            "mcp__ppm-tabs__memory_search",
+            "mcp__ppm-db__db_query",
+            "mcp__ppm-db__db_execute",
+            "mcp__ppm-sessions__report_to_assistant",
+            "mcp__ppm-sessions__session_schedule_create",
+            "mcp__ppm-specs__spec_status",
+        ] {
+            assert!(is_preapproved_ppm_mcp_tool(tool, all), "expected allow for {tool}");
+            assert!(!is_preapproved_ppm_mcp_tool(tool, none), "expected deny when unattached for {tool}");
+        }
+
+        // Browser tools on ppm-tabs, external MCP tools, and spoofed prefixes are NEVER pre-approved.
+        for blocked in [
+            "mcp__ppm-tabs__browser_open",
+            "mcp__ppm-tabs__browser_snapshot",
+            "mcp__ppm-tabs__browser_click",
+            "mcp__ppm-tabs__browser_type",
+            "mcp__fixture__echo",
+            "mcp__ppm-ext__sample_tool",
+            "mcp__ppm-assistant__projects_list",
+            "mcp__ppm-tabs___spoof",
+            "mcp__ppm-sessions___spoof",
+            "mcp__ppm-db___spoof",
+            "mcp__ppm-specs___spoof",
+            "Bash",
+            "Write",
+        ] {
+            assert!(
+                !is_preapproved_ppm_mcp_tool(blocked, all),
+                "must NEVER pre-approve {blocked}"
+            );
+        }
+
+        // Server-scoped isolation: attaching only design_check must not allow tab/db/sessions/specs.
+        let design_only = AttachedPpmMcp { design_check: true, ..Default::default() };
+        assert!(is_preapproved_ppm_mcp_tool(CLAUDE_DESIGN_CHECK_TOOL, design_only));
+        assert!(!is_preapproved_ppm_mcp_tool("mcp__ppm-tabs__open_file", design_only));
+        assert!(!is_preapproved_ppm_mcp_tool("mcp__ppm-sessions__report_to_assistant", design_only));
+    }
+
+    #[test]
+    fn served_ppm_mcp_tool_definitions_match_preapproved_lists() {
+        let check_json = |raw: &str, prefix: &str, list: &[&str]| {
+            let defs: Vec<Value> = serde_json::from_str(raw).expect("valid tools.json");
+            for d in defs {
+                let name = d["name"].as_str().expect("tool name");
+                let full = format!("{prefix}{name}");
+                assert!(
+                    list.contains(&full.as_str()),
+                    "served tool `{full}` is missing from pre-approved list"
+                );
+            }
+        };
+        check_json(include_str!("../tab_tools/tools.json"), "mcp__ppm-tabs__", &CLAUDE_TAB_TOOLS);
+        check_json(include_str!("../database/mcp/tools.json"), "mcp__ppm-db__", &CLAUDE_DB_TOOLS);
+        check_json(include_str!("../collab/tools.json"), "mcp__ppm-sessions__", &CLAUDE_SESSION_COLLAB_TOOLS);
+        check_json(include_str!("../specs/mcp-tools.json"), "mcp__ppm-specs__", &CLAUDE_SPEC_TOOLS);
+    }
+
+    #[test]
+    fn hard_limits_on_browser_and_dangerous_tools_remain_non_rememberable() {
+        // Allowing PPM's own MCP tools must never weaken remembered-approval denylists.
+        assert!(super::super::remembered_approvals::approval_pattern_for(
+            &super::super::remembered_approvals::ApprovalRequestShape {
+                tool: "mcp__ppm-tabs__browser_open",
+                input: &serde_json::json!({"url": "https://example.com"}),
+                project_path: "/tmp/proj",
+            }
+        )
+        .is_none());
+        assert!(super::super::remembered_approvals::approval_pattern_for(
+            &super::super::remembered_approvals::ApprovalRequestShape {
+                tool: "Bash",
+                input: &serde_json::json!({"command": "rm -rf /tmp/x"}),
+                project_path: "/tmp/proj",
+            }
+        )
+        .is_none());
+    }
+}

@@ -302,7 +302,7 @@ async fn terminate_child_bounded(child: &mut tokio::process::Child) {
         .await
         .is_err()
     {
-        let _ = child.kill().await;
+        let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
 }

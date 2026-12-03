@@ -535,14 +535,129 @@ async function runSide(side) {
   assert.ok(scenarioC.c4Prompt.includes('Hints (JSON): {"version":1,"misheard":[{"heard":"gateway","meant":"ZephyrGate"}],"close":["Hono"]}'), `${side} C4 telegram hints mismatch: ${scenarioC.c4Prompt}`);
   assert.equal(scenarioC.c5MirroredHtml, "🖥 <i>(PPM)</i> mirrored hồ nô voice line", `${side} C5 mirrored line leaked marker or hints: ${scenarioC.c5MirroredHtml}`);
 
-  return { scenarioA, scenarioB, scenarioC };
+  // ---- Scenario D: Chat self-learning from "Hiểu là: ..." across 3 chats + same-chat dedup + guards + learnFromChat switch ----
+  assert.equal(
+    (
+      await call(side, "/api/speech/voice-settings", "PUT", {
+        enabled: true,
+        selfLearning: true,
+        learnFromChat: true,
+        transcriptFix: { composer: "hints", telegram: "hints" },
+      })
+    ).status,
+    200,
+  );
+
+  async function createProjChat(title) {
+    const r = await call(side, "/api/project/voicedemo/chat/sessions", "POST", {
+      providerId: "claude",
+      title,
+    });
+    assert.equal(r.status, 201, `${side} create ${title} failed: ${JSON.stringify(r.body)}`);
+    return r.body?.data?.id;
+  }
+  const chatD1 = await createProjChat("Voice Learn Chat 1");
+  const chatD2 = await createProjChat("Voice Learn Chat 2");
+  const chatD3 = await createProjChat("Voice Learn Chat 3");
+
+  async function readVoiceProj() {
+    const r = await call(side, "/api/speech/voice-settings?project=voicedemo");
+    assert.equal(r.status, 200);
+    return r.body?.data ?? {};
+  }
+  function normLearning(data) {
+    return (data.projectLearning ?? []).map((x) => ({
+      from: x.from,
+      to: x.to,
+      hits: x.hits,
+      source: x.source,
+      chats: x.chats,
+    }));
+  }
+  function normLearned(data) {
+    return (data.projectLearned ?? []).map((x) => ({
+      word: x.word,
+      from: x.from,
+      source: x.source ?? null,
+      hits: x.hits ?? null,
+      kind: x.kind ?? null,
+    }));
+  }
+
+  const dBody = `[Voice message (0:05), transcribed below; the audio needs no opening: ${voiceItem.path}]\n${VOICE_NOTE}\nLEARN_CHAT_FLORB check florb and florb2 and alreadyWord and routes and sk-123456789012345678901234`;
+  const dDupBody = `[Voice message (0:05), transcribed below; the audio needs no opening: ${voiceItem.path}]\n${VOICE_NOTE}\nLEARN_CHAT_FLORB_DUP check florb and fprobe again`;
+  const dOffBody = `[Voice message (0:05), transcribed below; the audio needs no opening: ${voiceItem.path}]\n${VOICE_NOTE}\nLEARN_CHAT_OFF_TEST check zork`;
+
+  // D1: Chat 1 counts florb -> FlorbSync (hits=1, chats=1) and filters secret/plural/not-in-transcript/already-spelled.
+  await sendWsMessage("voicedemo", chatD1, dBody, `d1-${side}`);
+  const afterD1Data = await waitFor(async () => {
+    const d = await readVoiceProj();
+    return (d.projectLearning ?? []).some((x) => x.to === "FlorbSync" && x.hits === 1) ? d : null;
+  }, `${side} D1 chat learning candidate`);
+  const afterD1 = { learning: normLearning(afterD1Data), learned: normLearned(afterD1Data) };
+
+  // D2: Chat 1 again on the same day -> FlorbProbe gets counted (proving hook ran), while FlorbSync stays at hits=1, chats=1!
+  await sendWsMessage("voicedemo", chatD1, dDupBody, `d2-${side}`);
+  const afterD2Data = await waitFor(async () => {
+    const d = await readVoiceProj();
+    return (d.projectLearning ?? []).some((x) => x.to === "FlorbProbe" && x.hits === 1) ? d : null;
+  }, `${side} D2 same-chat dedup probe`);
+  const afterD2 = { learning: normLearning(afterD2Data), learned: normLearned(afterD2Data) };
+
+  // D3: Chat 2 -> FlorbSync advances to hits=2, chats=2.
+  await sendWsMessage("voicedemo", chatD2, dBody, `d3-${side}`);
+  const afterD3Data = await waitFor(async () => {
+    const d = await readVoiceProj();
+    return (d.projectLearning ?? []).some((x) => x.to === "FlorbSync" && x.hits === 2 && x.chats === 2) ? d : null;
+  }, `${side} D3 second distinct chat`);
+  const afterD3 = { learning: normLearning(afterD3Data), learned: normLearned(afterD3Data) };
+
+  // D4: Chat 3 -> FlorbSync is promoted to learned (source="chat", hits=3, kind="term") and removed from learning!
+  await sendWsMessage("voicedemo", chatD3, dBody, `d4-${side}`);
+  const afterD4Data = await waitFor(async () => {
+    const d = await readVoiceProj();
+    return (d.projectLearned ?? []).some((x) => x.word === "FlorbSync" && x.source === "chat" && x.hits === 3) ? d : null;
+  }, `${side} D4 third distinct chat promotion`);
+  const afterD4 = { learning: normLearning(afterD4Data), learned: normLearned(afterD4Data) };
+
+  // D5: learnFromChat=false stops counting new chat readings.
+  assert.equal((await call(side, "/api/speech/voice-settings", "PUT", { learnFromChat: false })).status, 200);
+  await sendWsMessage("voicedemo", chatD1, dOffBody, `d5-${side}`);
+  await new Promise((r) => setTimeout(r, 250));
+  const afterD5Data = await readVoiceProj();
+  const afterD5 = { learning: normLearning(afterD5Data), learned: normLearned(afterD5Data) };
+
+  const scenarioD = { afterD1, afterD2, afterD3, afterD4, afterD5 };
+  assert.deepEqual(
+    scenarioD.afterD1.learning,
+    [{ from: "florb", to: "FlorbSync", hits: 1, source: "chat", chats: 1 }],
+    `${side} D1 learning mismatch`,
+  );
+  assert.ok(
+    scenarioD.afterD2.learning.some((x) => x.to === "FlorbSync" && x.hits === 1 && x.chats === 1),
+    `${side} D2 same-chat dedup failed: ${JSON.stringify(scenarioD.afterD2.learning)}`,
+  );
+  assert.ok(
+    scenarioD.afterD4.learned.some((x) => x.word === "FlorbSync" && x.from === "florb" && x.source === "chat" && x.hits === 3 && x.kind === "term"),
+    `${side} D4 promotion missing: ${JSON.stringify(scenarioD.afterD4.learned)}`,
+  );
+  assert.ok(
+    !scenarioD.afterD4.learning.some((x) => x.to === "FlorbSync"),
+    `${side} D4 promoted candidate still in learning`,
+  );
+  assert.ok(
+    !scenarioD.afterD5.learning.some((x) => x.to === "ZorkBus") && !scenarioD.afterD5.learned.some((x) => x.word === "ZorkBus"),
+    `${side} D5 learnFromChat=false still learned ZorkBus`,
+  );
+
+  return { scenarioA, scenarioB, scenarioC, scenarioD };
 }
 
 const ts = await runSide("ts");
 const rust = await runSide("rs");
 
-for (const key of ["scenarioA", "scenarioB", "scenarioC"]) {
+for (const key of ["scenarioA", "scenarioB", "scenarioC", "scenarioD"]) {
   assert.deepEqual(rust[key], ts[key], `TS != Rust on ${key}\nTS:   ${JSON.stringify(ts[key], null, 2)}\nRUST: ${JSON.stringify(rust[key], null, 2)}`);
   console.log(`PASS p8-voice-parity ${key} TS==Rust`);
 }
-console.log("SUMMARY p8-voice-parity: 3 pass, 0 fail");
+console.log("SUMMARY p8-voice-parity: 4 pass, 0 fail");

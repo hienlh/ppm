@@ -287,6 +287,31 @@ pub(crate) fn sql_code(statement: &str, dialect: Dialect, opts: LexOptions) -> S
     out
 }
 
+/// One statement's code at its own byte positions: every byte of a comment becomes a blank, every byte of a string literal
+/// `\u{0001}` and of a quoted name `\u{0002}`, and the rest is kept, so a token found in the result sits at the exact same
+/// UTF-8 byte offset in `statement` (`sqlCodeInPlace` of `split-sql-statements.ts`).
+pub(crate) fn sql_code_in_place(statement: &str, dialect: Dialect, opts: LexOptions) -> String {
+    let mut out = String::with_capacity(statement.len());
+    for p in lex(statement, dialect, opts) {
+        let text = &statement[p.start..p.end];
+        match p.kind {
+            Kind::Code | Kind::End => out.push_str(text),
+            Kind::Literal => {
+                let fill = if matches!(text.as_bytes()[0], b'"' | b'`' | b'[') { '\u{0002}' } else { '\u{0001}' };
+                for _ in 0..text.len() {
+                    out.push(fill);
+                }
+            }
+            Kind::Comment | Kind::Directive => {
+                for _ in 0..text.len() {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Statement {
     pub sql: String,
