@@ -1,6 +1,6 @@
 /**
- * Which turns of a session have a voice reply, and where its audio is: `<ppm dir>/voice-replies/
- * <session id>.json`, `{ [turnId]: VoiceReplyEntry }`. A file rather than a table: the transcript
+ * Which answers of a session have a voice reply, and where its audio is: `<ppm dir>/voice-replies/
+ * <session id>.json`, `{ [key]: VoiceReplyEntry }` keyed as `voice-reply-events.ts` says. A file rather than a table: the transcript
  * belongs to the provider and cannot carry the audio, and nothing needs to query across sessions.
  * Written to a temp file and renamed, so a reader never sees half of one.
  */
@@ -18,15 +18,15 @@ function indexFile(sessionId: string): string | null {
   return SAFE_ID.test(sessionId) && !sessionId.startsWith(".") ? resolve(voiceRepliesDir(), `${sessionId}.json`) : null;
 }
 
-/** The session's voice replies by turn id; entries naming anything but a stored voice file are dropped. */
+/** The session's voice replies by key; entries naming anything but a stored voice file are dropped. */
 export function readVoiceReplies(sessionId: string): Record<string, VoiceReplyEntry> {
   const file = indexFile(sessionId);
   if (!file || !existsSync(file)) return {};
   try {
     const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, VoiceReplyEntry>;
     const out: Record<string, VoiceReplyEntry> = {};
-    for (const [turnId, e] of Object.entries(raw ?? {})) {
-      if (e && typeof e.path === "string" && isStoredVoicePath(e.path) && typeof e.durationSec === "number") out[turnId] = e;
+    for (const [key, e] of Object.entries(raw ?? {})) {
+      if (e && typeof e.path === "string" && isStoredVoicePath(e.path) && typeof e.durationSec === "number") out[key] = e;
     }
     return out;
   } catch {
@@ -34,11 +34,12 @@ export function readVoiceReplies(sessionId: string): Record<string, VoiceReplyEn
   }
 }
 
-export function recordVoiceReply(sessionId: string, turnId: string, entry: VoiceReplyEntry): void {
+/** Stores `entry` under `key` (`voiceReplyKeyForVoice` / `voiceReplyKeyForTurn`). */
+export function recordVoiceReply(sessionId: string, key: string, entry: VoiceReplyEntry): void {
   const file = indexFile(sessionId);
   if (!file) return;
   mkdirSync(voiceRepliesDir(), { recursive: true });
-  const next = { ...readVoiceReplies(sessionId), [turnId]: entry };
+  const next = { ...readVoiceReplies(sessionId), [key]: entry };
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(next));
   rmSync(file, { force: true }); // Windows refuses a rename onto an existing file
@@ -49,6 +50,7 @@ export function recordVoiceReply(sessionId: string, turnId: string, entry: Voice
 export function deleteVoiceReplies(sessionId: string): void {
   const file = indexFile(sessionId);
   if (!file) return;
-  for (const e of Object.values(readVoiceReplies(sessionId))) rmSync(e.path, { force: true });
+  // One reply is stored under up to two keys: each file is removed once.
+  for (const path of new Set(Object.values(readVoiceReplies(sessionId)).map((e) => e.path))) rmSync(path, { force: true });
   rmSync(file, { force: true });
 }

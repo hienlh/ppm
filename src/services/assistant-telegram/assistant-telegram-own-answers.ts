@@ -23,12 +23,26 @@ export interface AnswerTurn {
 
 const answers = new Map<string, AnswerTurn>();
 const key = (chatId: string, messageId: number): string => `${chatId}:${messageId}`;
+/** The newest answer message per chat and session: what a voice reply is sent as a reply to. */
+const newest = new Map<string, number>();
+const newestKey = (chatId: string, sessionId: string): string => `${chatId}|${sessionId}`;
 
 /** A message the turn renderer sent for `turn`. */
 export function recordAnswerMessage(chatId: string, messageId: number, turn: AnswerTurn): void {
   answers.delete(key(chatId, messageId));
   answers.set(key(chatId, messageId), turn);
   while (answers.size > OWN_ANSWERS_MAX) answers.delete(answers.keys().next().value!);
+  const k = newestKey(chatId, turn.sessionId);
+  if ((newest.get(k) ?? 0) < messageId) {
+    newest.delete(k);
+    newest.set(k, messageId);
+    while (newest.size > OWN_ANSWERS_MAX) newest.delete(newest.keys().next().value!);
+  }
+}
+
+/** The id of the newest answer message the Assistant's session wrote into this chat, if any is remembered. */
+export function newestAnswerMessage(chatId: string, sessionId: string): number | null {
+  return newest.get(newestKey(chatId, sessionId)) ?? null;
 }
 
 /** The turn that wrote this message of this chat, when it is one of the Assistant's answers. */
@@ -44,4 +58,5 @@ export function renameAnswerSession(from: string, to: string): void {
 /** Tests only. */
 export function clearOwnAnswers(): void {
   answers.clear();
+  newest.clear();
 }

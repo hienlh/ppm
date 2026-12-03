@@ -74,6 +74,8 @@ import { AssistantTelegramCardsDesk, type CardsDeskDeps } from "./assistant-tele
 import { configCardDeskStore } from "./assistant-telegram-cards-desk-store.ts";
 import { chatLifecycle } from "../chat-control/chat-lifecycle.ts";
 import { createLogger } from "../logger.ts";
+import { onVoiceReplyReady } from "../voice-reply/voice-reply-bus.ts";
+import { deliverTelegramVoiceReply } from "./assistant-telegram-voice-reply.ts";
 
 const log = createLogger("assistant-telegram");
 
@@ -313,6 +315,8 @@ export class AssistantTelegramBridge {
       () => taskMessages.stop(),
       () => detachTaskFollowupSink(taskFollowups),
       () => detachCardFollowupSink(cardFollowups),
+      // The Assistant's answer to a voice note, read aloud on this host, goes back as a voice note.
+      onVoiceReplyReady((e) => { deliverTelegramVoiceReply(e, { queue }); }),
     ];
     cardOutbound.attach(managerCards);
     attachCardFollowupSink(cardFollowups);

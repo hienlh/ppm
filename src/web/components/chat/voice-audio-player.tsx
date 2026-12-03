@@ -22,6 +22,8 @@ interface VoiceAudioPlayerProps {
   /** Seeds the bar heights, so one message always draws the same shape. */
   seed?: string;
   className?: string;
+  /** Start playing once mounted (a voice reply in the tab that just spoke); a blocked autoplay leaves the button. */
+  autoPlay?: boolean;
 }
 
 /** Bar heights between 0.3 and 1, from a seed: a stand-in waveform that is stable per message. */
@@ -36,7 +38,7 @@ export function voiceBarHeights(count: number, seed: string): number[] {
   return out;
 }
 
-export function VoiceAudioPlayer({ src, durationSec, bars = 24, size = "md", seed = "voice", className }: VoiceAudioPlayerProps) {
+export function VoiceAudioPlayer({ src, durationSec, bars = 24, size = "md", seed = "voice", className, autoPlay }: VoiceAudioPlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [url, setUrl] = useState<string | null>(typeof src === "string" ? src : null);
   const [playing, setPlaying] = useState(false);
@@ -81,6 +83,15 @@ export function VoiceAudioPlayer({ src, durationSec, bars = 24, size = "md", see
       setFailed(true);
     }
   }
+
+  // Once per mount: a browser that refuses autoplay just leaves the play button, unpressed.
+  const autoPlayed = useRef(false);
+  useEffect(() => {
+    if (!autoPlay || autoPlayed.current) return;
+    autoPlayed.current = true;
+    void toggle().catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoPlay]);
 
   async function seek(fraction: number) {
     const audio = audioRef.current;

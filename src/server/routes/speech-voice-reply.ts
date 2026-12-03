@@ -19,6 +19,7 @@ import { runTtsSynth } from "../../services/text-to-speech/tts-synth-runner.ts";
 import { readVoiceReplySettings, updateVoiceReplySettings, voiceReplySteps } from "../../services/voice-reply/voice-reply-settings.ts";
 import { isSpokenLanguage, normalizeVoiceReplyConfig, type VoiceReplyPatch } from "../../shared/voice-reply-settings.ts";
 import { ffmpegAvailable } from "../../services/voice-reply/voice-reply-audio.ts";
+import { readVoiceReplies } from "../../services/voice-reply/voice-reply-index.ts";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -64,6 +65,13 @@ export function registerVoiceReplyRoutes(routes: Hono): void {
   });
 
   routes.get("/voice-reply-settings", (c) => c.json(ok(readVoiceReplySettings())));
+
+  /** GET /api/speech/voice-replies?session=<id> — the session's voice replies by key, for the chat's players. */
+  routes.get("/voice-replies", (c) => {
+    const session = c.req.query("session") ?? "";
+    if (!session) return c.json(err("session is required"), 400);
+    return c.json(ok(readVoiceReplies(session)));
+  });
 
   routes.put("/voice-reply-settings", async (c) => {
     const body = (await c.req.json().catch(() => null)) as VoiceReplyPatch | null;

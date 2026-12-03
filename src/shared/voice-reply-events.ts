@@ -13,11 +13,26 @@ export interface VoiceReplyEntry {
   createdAt: string;
 }
 
+/**
+ * How a chat finds the voice reply of an answer: `voice:<path>` when the turn was opened by a voice
+ * message (the recording's stored path, unique per message), and `turn:<turnId>` when the session's
+ * turn index named the turn (always tried; a provider without an index has none).
+ */
+export function voiceReplyKeyForVoice(path: string): string {
+  return `voice:${path}`;
+}
+export function voiceReplyKeyForTurn(turnId: string): string {
+  return `turn:${turnId}`;
+}
+
 export interface VoiceReplyReadyEvent extends VoiceReplyEntry {
   sessionId: string;
-  turnId: string;
-  /** The browser tab whose message opened the turn, when it came from one: only that tab plays it by itself. */
-  clientId?: string;
+  /** Every key the entry was stored under. */
+  keys: string[];
+  /** Where the message that opened the turn came from: a Telegram one also gets a voice note there. */
+  source: "ws" | "telegram";
+  /** The Ogg/Opus file Telegram can show as a voice note; absent when only a WAV could be made. */
+  telegramReady: boolean;
 }
 
 export const VOICE_REPLY_READY_EVENT = "voice-reply:ready";

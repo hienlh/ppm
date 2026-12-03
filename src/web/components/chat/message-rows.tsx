@@ -19,6 +19,8 @@ import { resolveReplyMessage } from "./message-reply-reference";
 import { MessageBubble, assistantMessageText } from "./message-bubble";
 import { CompactionDivider } from "./compaction-divider";
 import { userAnchorKey } from "./scroll-row-anchor";
+import { MessageVoiceReply, voiceReplyKeysFor } from "./message-voice-reply";
+import { useVoiceReplies } from "@/hooks/use-voice-replies";
 
 /** A user message's anchor key, once per message object (rows keep their objects across flushes). */
 const anchorKeys = new WeakMap<ChatMessage, string>();
@@ -93,6 +95,8 @@ export function MessageRows({
   onFork, onEdit, onDismiss, onNavigateVersion, bashPartialOutput, hidden, before,
 }: MessageRowsProps) {
   const starts = turnStarts(rows);
+  const voiceReplies = useVoiceReplies(sessionId);
+  const hasVoiceReplies = Object.keys(voiceReplies.byKey).length > 0;
   return (
     <>
       {rows.map((msg, globalIdx) => {
@@ -174,6 +178,10 @@ export function MessageRows({
                 bashPartialOutput={bashPartialOutput}
               />
             </RenderErrorBoundary>
+            {isLastAssistantInTurn && hasVoiceReplies && (() => {
+              const entry = voiceReplyKeysFor(rows, globalIdx).map((k) => voiceReplies.byKey[k]).find(Boolean);
+              return entry ? <MessageVoiceReply entry={entry} projectName={projectName} autoPlay={voiceReplies.autoplayPath === entry.path} /> : null;
+            })()}
           </div>
         );
         // Always the same keyed fragment, so an item arriving above a row never remounts the row.

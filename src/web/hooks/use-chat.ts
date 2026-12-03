@@ -1,4 +1,6 @@
 import { useState, useCallback, useRef, useEffect, useMemo, startTransition } from "react";
+import { splitVoiceMessage } from "../../shared/voice-message";
+import { noteVoiceMessageSent } from "@/lib/voice-reply-client";
 import { ChatAttemptLifecycle, type ChatAttemptEvent } from "@/lib/chat-attempt-lifecycle";
 import { useWebSocket } from "./use-websocket";
 import { api, projectUrl } from "@/lib/api-client";
@@ -1788,6 +1790,8 @@ export function useChat(
       setPendingApproval(null);
       if (approvalToastRef.current != null) { toast.dismiss(approvalToastRef.current); approvalToastRef.current = null; }
 
+      // The voice reply to a voice message sent from this tab plays here by itself.
+      if (sessionIdRef.current && splitVoiceMessage(content).voice) noteVoiceMessageSent(sessionIdRef.current);
       send(JSON.stringify({
         type: "message",
         clientMessageId: optimisticId,

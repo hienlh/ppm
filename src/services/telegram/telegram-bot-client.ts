@@ -309,6 +309,29 @@ export class TelegramBotClient {
     return this.upload<TelegramMessage[]>("sendMediaGroup", form, uploadTimeoutMs(total));
   }
 
+  /**
+   * A voice note (`sendVoice`): Ogg/Opus, which Telegram shows with a waveform and a play button.
+   * `durationSec` lets the client draw the length before it downloads anything.
+   */
+  sendVoice(
+    chatId: number | string,
+    voice: { bytes: Uint8Array; filename: string; durationSec?: number; caption?: string },
+    options: { replyTo?: number; silent?: boolean } = {},
+  ): Promise<TelegramCallResult<TelegramMessage>> {
+    if (voice.bytes.byteLength === 0 || voice.bytes.byteLength > MAX_TELEGRAM_UPLOAD_BYTES) {
+      return Promise.resolve({ ok: false, errorCode: 400, description: "voice note must be 1 byte to 50 MB" });
+    }
+    const form = (): FormData => {
+      const f = uploadForm(chatId, options);
+      if (voice.durationSec !== undefined) f.set("duration", String(Math.max(1, Math.round(voice.durationSec))));
+      const caption = captionHtml(voice.caption);
+      if (caption) { f.set("caption", caption); f.set("parse_mode", "HTML"); }
+      f.set("voice", new Blob([new Uint8Array(voice.bytes)], { type: "audio/ogg" }), voice.filename);
+      return f;
+    };
+    return this.upload<TelegramMessage>("sendVoice", form, uploadTimeoutMs(voice.bytes.byteLength));
+  }
+
   /** A multipart call, with the same single 429 wait as {@link call}. */
   private async upload<T>(method: string, form: () => FormData, timeoutMs: number = UPLOAD_TIMEOUT_MS): Promise<TelegramCallResult<T>> {
     const once = async (): Promise<TelegramCallResult<T>> => {
