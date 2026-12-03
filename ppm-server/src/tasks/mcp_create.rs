@@ -484,6 +484,7 @@ pub(crate) async fn call(
     };
     let chats = s.chats.clone();
     let events = s.events.clone();
+    let unattended_cards = s.task_unattended.clone();
     let now = jiff::Timestamp::now().as_millisecond();
 
     api::db(s, move |db| {
@@ -679,6 +680,19 @@ pub(crate) async fn call(
 
         // Only broadcast and emit `TaskCreatedEvent` AFTER the SQLite transaction commits.
         let _ = events.send(json!({"type":"tasks:changed","project":project_name,"taskIds":[id]}).to_string());
+        let ref_str = format_task_ref(task["number"].as_i64().unwrap_or(0), &project_name);
+        if unattended {
+            unattended_cards.note(
+                &canonical,
+                super::unattended_card::UnattendedChange {
+                    history_id: Some(history_id),
+                    project_key: project_key.clone(),
+                    summary: super::mcp_format::change_summary("created", &task, &project_name),
+                    task_id: Some(id.clone()),
+                    task_ref: Some(ref_str.clone()),
+                },
+            );
+        }
         store::emit_task_created(store::TaskCreatedEvent {
             task_id: id,
             history_id: Some(history_id),
@@ -688,7 +702,6 @@ pub(crate) async fn call(
             unattended,
         });
 
-        let ref_str = format_task_ref(task["number"].as_i64().unwrap_or(0), &project_name);
         let title_shown = clean_inline(task["title"].as_str().unwrap_or(title), 200);
         let rev = task["revision"].as_i64().unwrap_or(1);
         let mut lines = vec![format!("Created: {ref_str} \"{title_shown}\" — now revision {rev}.")];

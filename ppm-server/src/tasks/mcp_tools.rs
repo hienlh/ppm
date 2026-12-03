@@ -1500,6 +1500,7 @@ async fn call_update(
     let (is_assistant, canonical, unattended, via) = turn_provenance(&s, &project, &session);
     let chats = s.chats.clone();
     let events = s.events.clone();
+    let unattended_cards = s.task_unattended.clone();
     let now = jiff::Timestamp::now().as_millisecond();
     let s_for_wake = s.clone();
 
@@ -1634,6 +1635,7 @@ async fn call_update(
         };
 
         let mut changed_any = false;
+        let mut patch_history_id: Option<i64> = None;
         let task = if !patch.is_empty() {
             let mut body = Map::new();
             for (k, v) in patch {
@@ -1641,6 +1643,7 @@ async fn call_update(
             }
             match write::patch_row_with(&tx, &chats, &id, &Value::Object(body), &current, &actor, now) {
                 Ok(hid) => {
+                    patch_history_id = hid;
                     changed_any = hid.is_some();
                     list::one(&tx, &chats, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?
                 }
@@ -1697,6 +1700,20 @@ async fn call_update(
                 ),
                 false,
             )));
+        }
+        if unattended {
+            if let Some(hid) = patch_history_id {
+                unattended_cards.note(
+                    &canonical,
+                    super::unattended_card::UnattendedChange {
+                        history_id: Some(hid),
+                        project_key: proj.key.clone(),
+                        summary: mcp_format::change_summary("updated", &task, &lookup.name),
+                        task_id: Some(id.clone()),
+                        task_ref: Some(ref_str.clone()),
+                    },
+                );
+            }
         }
         Ok(UpdateOutcome::Done(text_result(
             &after_write(
@@ -1760,6 +1777,7 @@ async fn call_close(
     let (is_assistant, canonical, unattended, via) = turn_provenance(&s, &project, &session);
     let chats = s.chats.clone();
     let events = s.events.clone();
+    let unattended_cards = s.task_unattended.clone();
     let now = jiff::Timestamp::now().as_millisecond();
 
     api::db(s, move |db| {
@@ -1836,7 +1854,7 @@ async fn call_close(
             reason: Some(reason.as_str()),
         };
 
-        let (task, changed) = match lifecycle::transition_in_tx_with(
+        let (task, close_history_id) = match lifecycle::transition_in_tx_with(
             &tx,
             &chats,
             &id,
@@ -1847,7 +1865,7 @@ async fn call_close(
             now,
             &actor,
         )? {
-            lifecycle::CloseOutcome::Done { task, history_id } => (task, history_id.is_some()),
+            lifecycle::CloseOutcome::Done { task, history_id } => (task, history_id),
             lifecycle::CloseOutcome::Stale { current } => {
                 let ref_str = list::one(&tx, &chats, &id)?
                     .and_then(|t| t["number"].as_i64())
@@ -1875,16 +1893,32 @@ async fn call_close(
         };
 
         tx.commit()?;
-        if changed {
-            let _ = events.send(
-                json!({"type":"tasks:changed","project":proj.name,"taskIds":[id]}).to_string(),
-            );
-        }
-
         let kind_label = match task["closedAs"].as_str().filter(|s| !s.is_empty()) {
             Some(ca) => format!("Closed as {ca}"),
             None => "Closed".into(),
         };
+        if let Some(hid) = close_history_id {
+            let _ = events.send(
+                json!({"type":"tasks:changed","project":proj.name,"taskIds":[id]}).to_string(),
+            );
+            if unattended {
+                let ref_str = lookup.ref_of(task["number"].as_i64().unwrap_or(0));
+                unattended_cards.note(
+                    &canonical,
+                    super::unattended_card::UnattendedChange {
+                        history_id: Some(hid),
+                        project_key: proj.key.clone(),
+                        summary: mcp_format::change_summary(
+                            &kind_label.to_lowercase(),
+                            &task,
+                            &lookup.name,
+                        ),
+                        task_id: Some(id.clone()),
+                        task_ref: Some(ref_str),
+                    },
+                );
+            }
+        }
         Ok(text_result(
             &after_write(
                 &kind_label,
@@ -1910,6 +1944,7 @@ async fn call_reorder(
     let (is_assistant, canonical, unattended, via) = turn_provenance(&s, &project, &session);
     let chats = s.chats.clone();
     let events = s.events.clone();
+    let unattended_cards = s.task_unattended.clone();
     let now = jiff::Timestamp::now().as_millisecond();
 
     api::db(s, move |db| {
@@ -1992,18 +2027,28 @@ async fn call_reorder(
         } else {
             json!({"afterId": anchor_id})
         };
-        if let Err(err) = write::move_rank_with(&tx, &current, &body, now, &actor) {
-            return if err.0 == StatusCode::BAD_REQUEST {
-                Ok(refuse_res(&err.1))
-            } else {
-                Err(err)
-            };
-        }
+        let move_history_id = match write::move_rank_with(&tx, &current, &body, now, &actor) {
+            Ok(hid) => hid,
+            Err(err) if err.0 == StatusCode::BAD_REQUEST => return Ok(refuse_res(&err.1)),
+            Err(err) => return Err(err),
+        };
         let task = list::one(&tx, &chats, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         tx.commit()?;
         let _ = events.send(
             json!({"type":"tasks:changed","project":proj.name,"taskIds":[id]}).to_string(),
         );
+        if unattended {
+            unattended_cards.note(
+                &canonical,
+                super::unattended_card::UnattendedChange {
+                    history_id: Some(move_history_id),
+                    project_key: proj.key.clone(),
+                    summary: mcp_format::change_summary("moved", &task, &lookup.name),
+                    task_id: Some(id.clone()),
+                    task_ref: Some(ref_str.clone()),
+                },
+            );
+        }
         Ok(text_result(
             &after_write(
                 "Moved",
@@ -2029,6 +2074,7 @@ async fn call_undo(
     let (is_assistant, canonical, unattended, via) = turn_provenance(&s, &project, &session);
     let chats = s.chats.clone();
     let events = s.events.clone();
+    let unattended_cards = s.task_unattended.clone();
     let now = jiff::Timestamp::now().as_millisecond();
 
     api::db(s, move |db| {
@@ -2110,8 +2156,8 @@ async fn call_undo(
             reason: reason.as_deref(),
         };
 
-        let task = match history::undo_in_tx_with(&tx, &chats, history_id, now, &actor)? {
-            Ok((task, _undo_id, _)) => task,
+        let (task, undo_id) = match history::undo_in_tx_with(&tx, &chats, history_id, now, &actor)? {
+            Ok((task, undo_id, _)) => (task, undo_id),
             Err((_, _, msg)) => return Ok(refuse_res(&msg)),
         };
         let tid = task["id"].as_str().unwrap_or("").to_owned();
@@ -2119,9 +2165,27 @@ async fn call_undo(
         let _ = events.send(
             json!({"type":"tasks:changed","project":proj.name,"taskIds":[tid]}).to_string(),
         );
+        let kind_label = format!("Undid #{history_id} on");
+        if unattended {
+            let ref_str = lookup.ref_of(task["number"].as_i64().unwrap_or(0));
+            unattended_cards.note(
+                &canonical,
+                super::unattended_card::UnattendedChange {
+                    history_id: Some(undo_id),
+                    project_key: proj.key.clone(),
+                    summary: mcp_format::change_summary(
+                        &kind_label.to_lowercase(),
+                        &task,
+                        &lookup.name,
+                    ),
+                    task_id: Some(tid),
+                    task_ref: Some(ref_str),
+                },
+            );
+        }
         Ok(text_result(
             &after_write(
-                &format!("Undid #{history_id} on"),
+                &kind_label,
                 &task,
                 &lookup,
                 caller.kind,
@@ -2160,6 +2224,7 @@ async fn call_project_update(
 ) -> Result<Value, api::Failure> {
     let (is_assistant, canonical, unattended, via) = turn_provenance(&s, &project, &session);
     let events = s.events.clone();
+    let unattended_cards = s.task_unattended.clone();
 
     api::db(s, move |db| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2390,6 +2455,21 @@ async fn call_project_update(
         }
         tx.commit()?;
         let _ = events.send(json!({"type":"tasks:project_changed","project":proj.name}).to_string());
+        if unattended {
+            let proj_clean = mcp_format::clean(&proj.name, 100);
+            for what in &done {
+                unattended_cards.note(
+                    &canonical,
+                    super::unattended_card::UnattendedChange {
+                        history_id: None,
+                        project_key: proj.key.clone(),
+                        summary: format!("{proj_clean} settings: {what}"),
+                        task_id: None,
+                        task_ref: None,
+                    },
+                );
+            }
+        }
         let away = if unattended {
             " This turn was started by PPM, not by the user: these changes are listed on a card the user gets when this turn ends."
         } else {

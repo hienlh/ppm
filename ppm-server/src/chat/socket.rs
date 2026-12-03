@@ -3240,20 +3240,27 @@ impl Turn {
     fn publish_end(&self,subtype:&str,stop:Option<Value>){
         use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
         let stop=stop.filter(|s|s["message"].is_string());
-        let preview=self.preview.lock().unwrap();
-        let session_id=preview.canonical.clone().unwrap_or_else(||self.id.clone());
+        let (session_id, final_text, origin) = {
+            let preview = self.preview.lock().unwrap();
+            (
+                preview.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                (!preview.final_text.is_empty()).then(|| preview.final_text.clone()),
+                preview.origin.map(|o| o.channel().into()),
+            )
+        };
         let turn_still_running=!self.queue_paused && !self.queue.is_empty();
         if self.project=="__assistant__" && !turn_still_running{
             self.server.assistant_provenance.turn_ended(&session_id);
+            self.server.task_unattended.flush(&self.server, &session_id, Some(&self.id));
         }
         if let Some(ports)=ports::get(){
             let outcome=if self.cancel_origin.is_some(){Outcome::Stopped}
                 else if subtype.starts_with("error") || self.last_error.is_some(){Outcome::Failed}else{Outcome::Done};
             let _=ports.lifecycle.send(Lifecycle::TurnEnded{
                 session_id,outcome,
-                final_text:(!preview.final_text.is_empty()).then(||preview.final_text.clone()),error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
+                final_text,error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
                 turn_still_running,
-                origin:preview.origin.map(|o|o.channel().into()),
+                origin,
                 stop,
             });
         }
@@ -3586,6 +3593,7 @@ impl Turn {
                     if let (Some(old),Some(new))=(event["oldSessionId"].as_str(),event["newSessionId"].as_str()){
                         self.server.assistant_provenance.migrated(old,new);
                         self.server.full_mode.migrated(old,new);
+                        self.server.task_unattended.migrated(old,new);
                     }
                 }
                 _=>{}

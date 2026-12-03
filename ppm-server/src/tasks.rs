@@ -10,6 +10,7 @@ mod mcp_format;
 mod mcp_scope;
 pub(crate) mod mcp_tools;
 pub(crate) mod store;
+pub(crate) mod unattended_card;
 pub(crate) mod wake;
 pub(crate) mod wake_budget;
 pub(crate) mod write;

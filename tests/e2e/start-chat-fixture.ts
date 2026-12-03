@@ -19,10 +19,16 @@ Bun.serve({hostname:"127.0.0.1", port:8295, async fetch(req) {
     bashScript.nextReplies.push({ ...(body.match ? { match: String(body.match) } : {}), text: String(body.text ?? "") });
     return Response.json({ ok: true });
   }
+  if (path === "/script-rule" && req.method === "POST" && bashScript) {
+    const body = await req.json();
+    bashScript.scriptRules.push({ match: String(body.match ?? ""), script: String(body.script ?? "") });
+    return Response.json({ ok: true });
+  }
   if (path === "/reset" && bashScript) {
     bashScript.requests.length = 0;
     bashScript.prompts.length = 0;
     bashScript.nextReplies.length = 0;
+    bashScript.scriptRules.length = 0;
     return Response.json({ ok: true });
   }
   const seenPrompts = bashScript?.prompts ?? api.prompts;

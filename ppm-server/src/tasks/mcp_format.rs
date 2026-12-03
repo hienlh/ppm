@@ -482,6 +482,13 @@ pub(crate) fn task_detail(d: &TaskDetail<'_>, now: i64) -> String {
     fenced(&lines)
 }
 
+/// One-line summary of a write, for the "while you were away" card (`changeSummary`).
+pub(crate) fn change_summary(kind: &str, task: &Value, project_name: &str) -> String {
+    let number = task["number"].as_i64().unwrap_or(0);
+    let title = clean(task["title"].as_str().unwrap_or(""), 120);
+    format!("{} \"{title}\": {kind}", format_task_ref(number, project_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

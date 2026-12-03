@@ -464,6 +464,121 @@ async function runSide(side) {
     results: scrubResults(s5Toggle.results, ids),
   };
 
+  // ---- Scenario 6: Unattended Assistant watch turn writes task + project settings and posts turn-end card ----
+  // Re-enable ppm_task_close (clean slate) and open a fresh Assistant session to watch workerAlphaId.
+  assert.equal(
+    (await call(side, "/api/settings/ai", "PUT", { ppm_tools: { ppm_task_close: true } })).status,
+    200,
+  );
+  const watchAsstId = await mkChat("__assistant__", "AsstWatch", { assistant: true });
+  ids[watchAsstId] = "<watchAsst>";
+  const watchAsstWs = openChatWs(side, "__assistant__", watchAsstId);
+  await watchAsstWs.ready();
+
+  // Arm watch on workerAlphaId during an attended Assistant turn.
+  const s6ArmStart = watchAsstWs.frames.length;
+  watchAsstWs.ws.send(
+    JSON.stringify({
+      type: "message",
+      content: `ASSISTANT: tool chat_watch ${JSON.stringify({ project: "alpha", sessionId: workerAlphaId, providerId: "claude" })}`,
+      permissionMode: "default",
+      clientMessageId: crypto.randomUUID(),
+    }),
+  );
+  await waitFor(
+    () => watchAsstWs.frames.slice(s6ArmStart).find((f) => f.type === "done"),
+    `${side} done(s6-arm-watch)`,
+    30_000,
+  );
+  const armResults = watchAsstWs.frames
+    .slice(s6ArmStart)
+    .filter((f) => f.type === "tool_result")
+    .map((f) => ({ isError: f.isError === true, text: typeof f.output === "string" ? f.output : JSON.stringify(f.output) }));
+  assert.equal(armResults.length, 1, `expected 1 chat_watch result: ${JSON.stringify(armResults)}`);
+  assert.equal(armResults[0].isError, false, `chat_watch failed: ${JSON.stringify(armResults)}`);
+
+  // Register script for the upcoming real unattended watch turn on watchAsstId.
+  const watchScript = [
+    `VAULTTOOL: ${JSON.stringify({ name: "ppm_task_update", input: { project: "alpha", task: "alpha/2", revision: 3, reason: "Unattended watch update", notes: "Updated while away" } })}`,
+    `VAULTTOOL: ${JSON.stringify({ name: "ppm_task_project_update", input: { project: "alpha", check_interval_min: 20 } })}`,
+  ].join("\n");
+  await fetch("http://127.0.0.1:8295/script-rule", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      match: "[PPM] News about a chat you asked me to watch",
+      script: watchScript,
+    }),
+  });
+
+  // Trigger the watch by completing a normal turn on workerAlphaId.
+  const s6WatchStart = watchAsstWs.frames.length;
+  const wStart = workerWs.frames.length;
+  workerWs.ws.send(
+    JSON.stringify({
+      type: "message",
+      content: "ECHO: worker finished for watch",
+      permissionMode: "bypassPermissions",
+      clientMessageId: crypto.randomUUID(),
+    }),
+  );
+  await waitFor(
+    () => workerWs.frames.slice(wStart).find((f) => f.type === "done"),
+    `${side} done(s6-worker-trigger)`,
+    30_000,
+  );
+  // Wait for the real unattended watch turn on watchAsstWs to finish.
+  await waitFor(
+    () => watchAsstWs.frames.slice(s6WatchStart).find((f) => f.type === "done"),
+    `${side} done(s6-unattended-watch-turn)`,
+    30_000,
+  );
+  const s6WatchToolResults = watchAsstWs.frames
+    .slice(s6WatchStart)
+    .filter((f) => f.type === "tool_result")
+    .map((f) => ({ isError: f.isError === true, text: typeof f.output === "string" ? f.output : JSON.stringify(f.output) }));
+
+  // Give TS's async dynamic-import liveSink a brief tick if needed, then fetch visible cards.
+  const awayCard = await waitFor(async () => {
+    const cardsResp = await call(side, "/api/assistant/cards");
+    assert.equal(cardsResp.status, 200);
+    const list = cardsResp.body.data?.cards ?? cardsResp.body.data ?? [];
+    return list.find((c) => typeof c.title === "string" && c.title.includes("while you were away")) ?? null;
+  }, `${side} unattended away card`, 5_000).catch(() => null);
+
+  const task2HistAfterAway = (await call(side, `/api/tasks/${task2.id}/history`)).body.data;
+  const alphaSettingsAfterAway = (await call(side, "/api/tasks/projects/alpha/settings")).body.data;
+  watchAsstWs.close();
+
+  const scrubAwayCard = (c) => {
+    if (!c) return null;
+    return {
+      kind: c.kind,
+      status: c.status,
+      projectName: c.projectName ?? null,
+      sessionId: c.sessionId ?? null,
+      provenance: c.provenance ?? null,
+      title: c.title,
+      body: scrub(c.body, { [alphaDir]: "<alphaDir>" }).replace(/undo #\d+/g, "undo #<hid>"),
+      byAssistant: c.payload?.byAssistant ?? null,
+      taskChangesMore: c.payload?.taskChangesMore ?? null,
+      taskChanges: (c.payload?.taskChanges ?? []).map((ch) => ({
+        hasHistoryId: ch.historyId !== null && Number.isInteger(ch.historyId),
+        hasTaskId: typeof ch.taskId === "string" && ch.taskId.length > 0,
+        ref: ch.ref ?? null,
+        summary: ch.summary,
+        projectKey: ch.projectKey === alphaDir ? "<alphaDir>" : ch.projectKey,
+      })),
+    };
+  };
+
+  out.scenario6_unattendedCard = {
+    watchToolResults: scrubResults(s6WatchToolResults, ids),
+    awayCard: scrubAwayCard(awayCard),
+    task2LatestHistory: scrubHistory(task2HistAfterAway.slice(0, 1), ids),
+    checkIntervalMin: alphaSettingsAfterAway.project.checkIntervalMin,
+  };
+
   mgrWs.close();
   workerWs.close();
   otherWs.close();
@@ -481,6 +596,7 @@ for (const key of [
   "scenario3_ordinaryChatRoles",
   "scenario4_managerAndAssistant",
   "scenario5_toolToggle",
+  "scenario6_unattendedCard",
 ]) {
   check(`p8-ppm-task-tools ${key} TS==Rust`, JSON.stringify(tsOut[key]) === JSON.stringify(rsOut[key]), {
     ts: tsOut[key],
@@ -502,8 +618,12 @@ check(
     rsOut.scenario4_managerAndAssistant.wakeHasHeader &&
     rsOut.scenario4_managerAndAssistant.wakeMentionsAlpha2 &&
     rsOut.scenario5_toolToggle.results[0].isError &&
-    !rsOut.scenario5_toolToggle.results[1].isError,
-  { ts: tsOut.scenario4_managerAndAssistant, rs: rsOut.scenario4_managerAndAssistant },
+    !rsOut.scenario5_toolToggle.results[1].isError &&
+    tsOut.scenario6_unattendedCard.awayCard !== null &&
+    rsOut.scenario6_unattendedCard.awayCard !== null &&
+    rsOut.scenario6_unattendedCard.awayCard.title === "PPM Assistant made 2 task changes while you were away" &&
+    rsOut.scenario6_unattendedCard.awayCard.taskChanges.length === 2,
+  { ts: tsOut.scenario6_unattendedCard, rs: rsOut.scenario6_unattendedCard },
 );
 
 finish("p8-ppm-task-tools");
