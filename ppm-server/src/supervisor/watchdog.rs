@@ -365,17 +365,13 @@ fn read_windows_system_commit() -> Option<SystemCommit> {
         process_count: u32,
         thread_count: u32,
     }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn K32GetPerformanceInfo(info: *mut u8, cb: u32) -> i32;
-    }
     let mut info = PerformanceInformation {
         cb: std::mem::size_of::<PerformanceInformation>() as u32,
         ..Default::default()
     };
     let ok = unsafe {
-        K32GetPerformanceInfo(
-            (&mut info as *mut PerformanceInformation).cast::<u8>(),
+        crate::platform::K32GetPerformanceInfo(
+            (&mut info as *mut PerformanceInformation).cast::<core::ffi::c_void>(),
             info.cb,
         )
     };

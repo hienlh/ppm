@@ -41,6 +41,14 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 #[cfg(windows)]
 const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    /// Shared FFI declaration for `kernel32!K32GetPerformanceInfo`
+    /// (single canonical signature across `metrics`, `assistant::system_tools`, and `supervisor::watchdog`).
+    pub(crate) fn K32GetPerformanceInfo(info: *mut core::ffi::c_void, cb: u32) -> i32;
+}
+
 /// Entry kind returned by handle-relative directory inspection/enumeration without following symlinks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirEntryKind {
