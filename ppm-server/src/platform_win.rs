@@ -418,6 +418,66 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     }
 }
 
+pub(crate) fn parse_pathext(raw: Option<&str>) -> Vec<String> {
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+    let src = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PATHEXT);
+    let exts: Vec<String> = src
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            if e.starts_with('.') {
+                e.to_owned()
+            } else {
+                format!(".{e}")
+            }
+        })
+        .collect();
+    if exts.is_empty() {
+        DEFAULT_PATHEXT.split(';').map(str::to_owned).collect()
+    } else {
+        exts
+    }
+}
+
+pub(crate) fn find_file_with_pathext(
+    base: &Path,
+    pathext: Option<&str>,
+    require_exec: bool,
+) -> Option<PathBuf> {
+    let check = |p: &Path| {
+        if require_exec {
+            is_executable(p)
+        } else {
+            fs::metadata(p).is_ok_and(|m| m.is_file())
+        }
+    };
+    if base.extension().is_some() {
+        return check(base).then(|| base.to_path_buf());
+    }
+    let Some(name) = base.file_name().and_then(|n| n.to_str()) else {
+        return check(base).then(|| base.to_path_buf());
+    };
+    let parent = base.parent().unwrap_or_else(|| Path::new(""));
+    for ext in parse_pathext(pathext) {
+        let lower = ext.to_ascii_lowercase();
+        let candidate_lower = parent.join(format!("{name}{lower}"));
+        if check(&candidate_lower) {
+            return Some(candidate_lower);
+        }
+        if lower != ext {
+            let candidate = parent.join(format!("{name}{ext}"));
+            if check(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    check(base).then(|| base.to_path_buf())
+}
+
 pub(crate) fn which_in_path(program: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = search_path
         .map(std::ffi::OsString::from)
@@ -434,36 +494,12 @@ pub(crate) fn which_in_path(program: &str, search_path: Option<&OsStr>) -> Optio
     }
     #[cfg(windows)]
     {
-        let has_ext = Path::new(program).extension().is_some();
-        let exts: Vec<String> = if has_ext {
-            Vec::new()
-        } else {
-            let pathext =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-            pathext
-                .split(';')
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
+        let pathext = std::env::var("PATHEXT").ok();
         for dir in std::env::split_paths(&path_var) {
-            if has_ext {
-                let candidate = dir.join(program);
-                if is_executable(&candidate) {
-                    return Some(candidate);
-                }
-            } else {
-                for ext in &exts {
-                    let candidate = dir.join(format!("{program}{ext}"));
-                    if is_executable(&candidate) {
-                        return Some(candidate);
-                    }
-                }
-                let exact = dir.join(program);
-                if is_executable(&exact) {
-                    return Some(exact);
-                }
+            if let Some(found) =
+                find_file_with_pathext(&dir.join(program), pathext.as_deref(), true)
+            {
+                return Some(found);
             }
         }
         None
