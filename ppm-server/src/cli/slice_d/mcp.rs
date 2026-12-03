@@ -407,12 +407,24 @@ fn cannot_read(file: &str, why: &str) -> ! {
     fail(&format!("Cannot read {file}: {why}"))
 }
 
+/// JavaScript keeps an escaped lone surrogate (`"x\ud800"`) as its own character, so two names
+/// differing only in one are two servers there. A Rust string cannot hold it, and swapping it for
+/// U+FFFD would merge them (or change a value) without a word, so the file is refused.
+fn lone_surrogate_refusal(file: &str, unit: u16) -> String {
+    format!(
+        "{file} holds a lone UTF-16 surrogate (\\u{unit:04x}) in a name or value, which PPM cannot store; nothing was imported. Remove it and run this again."
+    )
+}
+
 /// `readServersFile`: the servers a JSON file names, as `Object.entries` lists them.
 fn read_servers_file(file: &str) -> Vec<(String, Value)> {
     let bytes = fs::read(file)
         .unwrap_or_else(|e| cannot_read(file, &node_read_error(&e, Path::new(file))));
-    let parsed = jsc_json::parse(&String::from_utf8_lossy(&bytes))
+    let (parsed, lone) = jsc_json::parse_exact(&String::from_utf8_lossy(&bytes))
         .unwrap_or_else(|e| cannot_read(file, &e));
+    if let Some(unit) = lone {
+        fail(&lone_surrogate_refusal(file, unit));
+    }
     // `parsed && typeof parsed === "object" ? parsed : {}`: an array is an object too.
     let root = if parsed.is_object() || parsed.is_array() { parsed } else { json!({}) };
     let servers = match root.get("mcpServers") {
@@ -463,6 +475,14 @@ async fn import(client: &mut CliClient, m: &Matches) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_with_a_lone_surrogate_is_refused_not_merged() {
+        assert_eq!(
+            lone_surrogate_refusal("s.json", 0xd800),
+            "s.json holds a lone UTF-16 surrogate (\\ud800) in a name or value, which PPM cannot store; nothing was imported. Remove it and run this again."
+        );
+    }
 
     fn edit(f: impl FnOnce(&mut Edit)) -> Edit {
         let mut e = Edit::default();

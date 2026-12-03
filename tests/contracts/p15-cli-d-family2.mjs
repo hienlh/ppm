@@ -328,6 +328,24 @@ await same(["mcp", "import", empties.nonServer]);
 for (const [name, path] of Object.entries(empties)) {
   if (name !== "duplicate" && name !== "nonServer") await same(["mcp", "import", path], {}, name);
 }
+{
+  // JS keeps "x\ud800" and "x\ud801" as two names; a Rust string cannot, and U+FFFD would merge
+  // them before the first request. Rust refuses the file instead (a deliberate difference).
+  const surrogates = fixture(
+    "surrogates.json",
+    '{"mcpServers":{"x\\ud800":{"command":"a"},"x\\ud801":{"command":"b"},"ok":{"command":"c"}}}',
+  );
+  const before = await runCli("rs", ["mcp", "list", "--json"]);
+  const refused = await runCli("rs", ["mcp", "import", surrogates]);
+  const after = await runCli("rs", ["mcp", "list", "--json"]);
+  check(
+    "rust-only: mcp import refuses a lone surrogate and imports nothing",
+    refused.exitCode === 1 &&
+      refused.stderr.includes("holds a lone UTF-16 surrogate (\\ud800)") &&
+      before.stdout === after.stdout,
+    { refused, before: before.stdout, after: after.stdout },
+  );
+}
 await same(["mcp", "import", "/scratch/fixtures/mcp/missing.json"]);
 await same(["mcp", "import", "/scratch/fixtures/mcp"], {}, "a directory");
 await same(["mcp", "import", "/scratch/fixtures/mcp/servers.json/child"], {}, "a file as a directory");

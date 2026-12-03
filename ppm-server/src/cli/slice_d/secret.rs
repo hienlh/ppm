@@ -106,38 +106,61 @@ fn decode_chunk(pending: &mut Vec<u8>) -> String {
     }
 }
 
+/// The terminal would not switch to raw mode (the echo would stay on), so nothing was asked.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RawModeUnavailable;
+
 /// `askOnTerminal`: ask `question` and return what was typed, or `None` when it was cancelled
 /// with Ctrl+C or Ctrl+D (or the input ended). `hidden` shows nothing of what is typed.
 pub(super) fn ask_on_terminal(question: &str, hidden: bool) -> Option<String> {
     let mut stdout = std::io::stdout();
+    let mut stdin = std::io::stdin().lock();
+    match ask_with(question, hidden, raw::enter, &mut stdin, &mut stdout) {
+        Ok(answer) => answer,
+        Err(RawModeUnavailable) => fail(
+            "The terminal could not be switched to raw mode, so a secret cannot be typed without it showing; nothing was read or changed.",
+        ),
+    }
+}
+
+/// The body of `ask_on_terminal` with the terminal's raw mode, input and output handed in.
+/// `enter` must succeed before the question is shown or a byte is read: the TS calls `setRawMode`
+/// before it installs its data handler, and a prompt that read a secret with the echo still on
+/// would print it. The guard it returns restores the terminal when dropped.
+fn ask_with<G, R: Read, W: Write>(
+    question: &str,
+    hidden: bool,
+    enter: impl FnOnce() -> Option<G>,
+    input: &mut R,
+    out: &mut W,
+) -> Result<Option<String>, RawModeUnavailable> {
     // Raw before the question is shown (the TS writes it first): no key typed on sight of the
     // prompt can be echoed or take Ctrl+C as a signal in between.
-    let raw = raw::enter();
-    let _ = write!(stdout, "{question}");
-    let _ = stdout.flush();
+    let raw = enter().ok_or(RawModeUnavailable)?;
+    let _ = write!(out, "{question}");
+    let _ = out.flush();
     let mut editor = LineEditor::new(hidden);
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = [0u8; 1024];
-    let mut stdin = std::io::stdin().lock();
     let answer = loop {
-        let n = match stdin.read(&mut buf) {
+        let n = match input.read(&mut buf) {
             Ok(0) | Err(_) => break None,
             Ok(n) => n,
         };
         pending.extend_from_slice(&buf[..n]);
         let typed = editor.feed(&decode_chunk(&mut pending));
         if !typed.echo.is_empty() {
-            let _ = write!(stdout, "{}", typed.echo);
-            let _ = stdout.flush();
+            let _ = write!(out, "{}", typed.echo);
+            let _ = out.flush();
         }
         if let Some(done) = typed.done {
             break done;
         }
     };
     drop(raw);
-    let _ = writeln!(stdout);
-    let _ = stdout.flush();
-    answer
+    let _ = writeln!(out);
+    let _ = out.flush();
+    Ok(answer)
 }
 
 #[cfg(unix)]
@@ -270,5 +293,56 @@ mod tests {
         assert_eq!(decode_chunk(&mut pending), "€");
         let mut bad = vec![b'a', 0xff, b'b'];
         assert_eq!(decode_chunk(&mut bad), "a\u{fffd}b");
+    }
+
+    /// Fails the test the moment the prompt touches the terminal's input or output.
+    struct Untouchable;
+    impl Read for Untouchable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("a secret was read although raw mode never came on");
+        }
+    }
+    impl Write for Untouchable {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            panic!("the prompt was written although raw mode never came on");
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("the prompt was flushed although raw mode never came on");
+        }
+    }
+
+    #[test]
+    fn no_raw_mode_means_no_prompt_and_no_read() {
+        let mut io = Untouchable;
+        let mut out = Untouchable;
+        let got = ask_with("token: ", true, || None::<()>, &mut io, &mut out);
+        assert_eq!(got, Err(RawModeUnavailable));
+    }
+
+    #[test]
+    fn with_raw_mode_the_question_is_shown_after_it_and_the_guard_goes_before_the_newline() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::<&str>::new());
+        struct Guard<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("restored");
+            }
+        }
+        let mut input: &[u8] = b"abc\r";
+        let mut out = Vec::new();
+        let got = ask_with(
+            "token: ",
+            true,
+            || {
+                events.borrow_mut().push("raw");
+                Some(Guard(&events))
+            },
+            &mut input,
+            &mut out,
+        );
+        assert_eq!(got, Ok(Some("abc".to_owned())));
+        assert_eq!(String::from_utf8(out).unwrap(), "token: \n");
+        assert_eq!(*events.borrow(), ["raw", "restored"]);
     }
 }

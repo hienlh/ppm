@@ -44,6 +44,9 @@ struct Parser {
     i: usize,
     cur: Tok,
     depth: usize,
+    /// The first lone surrogate a string held: a Rust `String` cannot hold one, so it was
+    /// replaced by U+FFFD, which two different names would then share.
+    lone_surrogate: Option<u16>,
 }
 
 fn unit_text(u: u16) -> String {
@@ -71,6 +74,16 @@ fn hex_value(u: u16) -> Option<u16> {
 }
 
 impl Parser {
+    /// A string's text; a lone surrogate unit becomes U+FFFD and is remembered.
+    fn text_of(&mut self, units: &[u16]) -> String {
+        for r in char::decode_utf16(units.iter().copied()) {
+            if let Err(e) = r {
+                self.lone_surrogate.get_or_insert(e.unpaired_surrogate());
+            }
+        }
+        String::from_utf16_lossy(units)
+    }
+
     fn at(&self, offset: usize) -> Option<u16> {
         self.s.get(self.i + offset).copied()
     }
@@ -247,7 +260,7 @@ impl Parser {
             }
             Tok::Str(s) => {
                 self.next();
-                Ok(Value::String(String::from_utf16_lossy(&s)))
+                Ok(Value::String(self.text_of(&s)))
             }
             Tok::Num(n) => {
                 self.next();
@@ -339,7 +352,8 @@ impl Parser {
             }
             self.next();
             let value = self.value()?;
-            map.insert(String::from_utf16_lossy(&key), value);
+            let key = self.text_of(&key);
+            map.insert(key, value);
             match self.cur {
                 Tok::Punct(0x2c) => {
                     self.next();
@@ -377,14 +391,28 @@ fn in_js_order(map: Map<String, Value>) -> Map<String, Value> {
 }
 
 /// `JSON.parse(text)`: the value, or the engine's message (`JSON Parse error: …`).
+#[cfg(test)]
 pub(super) fn parse(text: &str) -> Result<Value, String> {
-    let mut p = Parser { s: text.encode_utf16().collect(), i: 0, cur: Tok::End, depth: 0 };
+    parse_exact(text).map(|(value, _)| value)
+}
+
+/// `parse`, and the first lone surrogate (as its code unit) that an escape put into a string, if
+/// any. The value then holds U+FFFD there, so a caller that must not change what the file says
+/// (two names that differ only in such a unit) has to refuse rather than use it.
+pub(super) fn parse_exact(text: &str) -> Result<(Value, Option<u16>), String> {
+    let mut p = Parser {
+        s: text.encode_utf16().collect(),
+        i: 0,
+        cur: Tok::End,
+        depth: 0,
+        lone_surrogate: None,
+    };
     p.next();
     let value = p.value()?;
     if p.cur != Tok::End {
         return Err(p.mismatch("Unable to parse JSON string"));
     }
-    Ok(value)
+    Ok((value, p.lone_surrogate))
 }
 
 /// A value read back from the server, as `JSON.parse` of its body would hold it (object keys in
@@ -405,6 +433,17 @@ pub(super) fn js_normalize(v: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_lone_surrogate_escape_is_reported_and_a_pair_is_not() {
+        let (v, lone) = parse_exact(r#"{"x\ud800":1,"x\ud801":2}"#).unwrap();
+        assert_eq!(lone, Some(0xd800));
+        // Both names became U+FFFD: one entry where JavaScript has two. That is why it is reported.
+        assert_eq!(v.as_object().unwrap().len(), 1);
+        assert_eq!(parse_exact(r#"["a\udc00"]"#).unwrap().1, Some(0xdc00));
+        assert_eq!(parse_exact(r#"{"k":"\ud83d\ude00"}"#).unwrap().1, None);
+        assert_eq!(parse_exact(r#"{"k":"😀 é"}"#).unwrap().1, None);
+    }
 
     fn msg(text: &str) -> String {
         parse(text).expect_err("not valid JSON")
