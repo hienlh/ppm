@@ -159,6 +159,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
         // Map live_id -> original row_id (first alias pointing to it) so each migrated
         // pair becomes ONE `chat_sessions` row with provider alias mapping.
         let mut live_to_orig: HashMap<String, String> = HashMap::new();
+        let mut alias_to_live: HashMap<String, String> = HashMap::new();
         let mut folded_old_ids: HashSet<String> = HashSet::new();
         for row in &all_rows {
             if let Some(ref target) = row.migrated_to {
@@ -176,6 +177,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                     break;
                 }
                 if cur != row.session_id {
+                    alias_to_live.insert(row.session_id.clone(), cur.clone());
                     live_to_orig.entry(cur).or_insert_with(|| row.session_id.clone());
                     folded_old_ids.insert(row.session_id.clone());
                 }
@@ -382,6 +384,9 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 }
             }
             live_to_row_id.insert(live_id.clone(), row_id.clone());
+            live_to_row_id
+                .entry(row.session_id.clone())
+                .or_insert_with(|| row_id.clone());
             if let Some(o) = orig {
                 live_to_row_id
                     .entry(o.session_id.clone())
@@ -543,6 +548,7 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
         for (child_row, parent_id) in pending_spawns {
             let resolved_parent = live_to_row_id
                 .get(&parent_id)
+                .or_else(|| alias_to_live.get(&parent_id).and_then(|l| live_to_row_id.get(l)))
                 .cloned()
                 .unwrap_or(parent_id);
             ctx.tx.execute(
