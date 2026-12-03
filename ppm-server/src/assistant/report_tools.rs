@@ -90,8 +90,9 @@ const BLOCK_SENTINELS: &[&str] = &[
     "<ppm-schedule-run-v1>\n",
     "\n</ppm-schedule-run-v1>\n\n",
     "\n</ppm-schedule-run-v1>",
-    "\n\n<ppm-voice-hints-v1>\n",
-    "\n</ppm-voice-hints-v1>",
+    crate::speech::voice_hints::VOICE_HINTS_BLOCK_START,
+    crate::speech::voice_hints::VOICE_HINTS_BLOCK_START_V1_PLAIN,
+    crate::speech::voice_hints::VOICE_HINTS_BLOCK_END,
 ];
 
 pub fn neutralize_block_markers(text: &str) -> String {

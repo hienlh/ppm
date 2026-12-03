@@ -206,7 +206,8 @@ impl Mirror {
                     // A message from Telegram is already on the phone; schedules and sessions speak through their answer.
                     return;
                 }
-                let body = crate::assistant::provenance::decode_reply(text.trim()).0;
+                let stripped = crate::speech::voice_hints::strip_trailing_user_blocks(&text);
+                let body = crate::speech::voice_hints::voice_plain_text(&stripped);
                 let line = format!(
                     "🖥 <i>(PPM)</i> {}{}",
                     escape_html(&redact_for_telegram(&strip_html(body.trim()))),

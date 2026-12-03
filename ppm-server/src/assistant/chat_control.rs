@@ -103,13 +103,26 @@ impl ChatControl for Control {
                     .await
                     .map_err(|e| e.1)?;
             let target_canon = server.chats.assistant_canonical(&request.session_id);
-            let base = if request.origin == "telegram" {
-                crate::schedules::neutralize_ppm_tags(
-                    &super::report_tools::neutralize_block_markers(&request.text),
-                )
+            let tagged = if request.origin == "telegram" {
+                crate::schedules::neutralize_ppm_tags(&request.text)
             } else {
                 request.text
             };
+            let hints = if request.origin == "telegram" && crate::speech::voice_hints::own_voice_part(&tagged).is_some() {
+                crate::speech::voice_hints::voice_hints_for_message(&server, &tagged, "__assistant__", "telegram").await
+            } else {
+                None
+            };
+            let mut base = if request.origin == "telegram" {
+                super::report_tools::neutralize_block_markers(&tagged)
+            } else {
+                tagged
+            };
+            if let Some(ref hints) = hints {
+                if let Ok(encoded) = crate::speech::voice_hints::encode_voice_hints(&base, Some(hints)) {
+                    base = encoded;
+                }
+            }
             let content = match request.reply_to {
                 Some(mut reply) => {
                     if request.origin != "telegram" {

@@ -49,6 +49,8 @@ for line in sys.stdin:
             if "Transcript as recognised" in text_in:
                 if "gateway" in text_in and "ZephyrGate" in text_in:
                     reply = json.dumps({"pairs": [{"from": "gateway", "to": "ZephyrGate"}]})
+                elif "BXQ" in text_in and "VortexApi" in text_in:
+                    reply = json.dumps({"pairs": [{"from": "BXQ", "to": "VortexApi"}]})
                 else:
                     reply = json.dumps({"pairs": []})
             elif "please check the hồ nô router in our gateway service now" in text_in:

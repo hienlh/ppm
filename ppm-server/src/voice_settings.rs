@@ -417,7 +417,7 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 
 // ---- fading ---------------------------------------------------------------------------------------------------------
 
-fn self_taught(l: &Value) -> bool {
+pub(crate) fn self_taught(l: &Value) -> bool {
     matches!(l["source"].as_str(), Some("cleanup" | "chat"))
 }
 pub(crate) fn is_faded(l: &Value, now_ms: i64) -> bool {
