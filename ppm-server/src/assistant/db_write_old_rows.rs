@@ -7,7 +7,7 @@ use super::db_tools::{agent_cell, clip};
 use super::sql_write_target::{write_target_select, WriteTarget};
 use crate::{
     database::{
-        assistant_exec::{self, SavedConnectionInfo},
+        assistant_exec::{self, ApprovedTarget},
         assistant_proof::{
             assistant_sql_safety,
             reach::{assistant_sql_reach_safety, CatalogReader},
@@ -119,18 +119,19 @@ pub(crate) enum OldRowsRun {
     Failed(String),
 }
 
-/// Runs the planned SELECT and then `sql` in one transaction on `conn` (writable, not read-only),
-/// audited as the agent's write.
+/// Runs the planned SELECT and then `sql` in one transaction strictly on the pinned `target`
+/// (writable, not read-only), audited as the agent's write.
 pub(crate) async fn run_write_with_old_rows(
     s: &Server,
-    conn: &SavedConnectionInfo,
+    target: &ApprovedTarget,
     sql: &str,
     select_sql: &str,
     ua: &str,
 ) -> OldRowsRun {
+    let conn = target.info();
     let dialect = dialect_of(&conn.kind).0;
     let started = Instant::now();
-    let mut session = match assistant_exec::open_write_session(s, conn).await {
+    let mut session = match assistant_exec::open_approved_write_session(s, target).await {
         Ok(sess) => sess,
         Err(e) => {
             return OldRowsRun::NotRead(format!(

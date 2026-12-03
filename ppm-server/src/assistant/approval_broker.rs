@@ -165,6 +165,10 @@ impl Broker {
     pub(crate) fn pending_for(&self, session: &str) -> usize {
         self.0.lock().unwrap().pending.values().filter(|p| p.session == session).count()
     }
+    #[cfg(test)]
+    pub(crate) fn pending_ids_for(&self, session: &str) -> Vec<String> {
+        self.0.lock().unwrap().pending.iter().filter(|(_, p)| p.session == session).map(|(id, _)| id.clone()).collect()
+    }
 }
 
 /// Takes the card away again however the request ended.

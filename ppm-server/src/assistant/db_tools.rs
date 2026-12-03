@@ -12,7 +12,7 @@ use super::sql_write_target::is_update_or_delete;
 use crate::{
     api,
     database::{
-        assistant_exec::{self, QueryOutcome, RunQueryResult, SavedConnectionInfo},
+        assistant_exec::{self, ApprovedTarget, QueryOutcome, RunQueryResult, SavedConnectionInfo, TargetCheckErr},
         assistant_proof::{
             assistant_sql_safety,
             reach::{assistant_sql_reach_safety, CatalogReader},
@@ -239,6 +239,35 @@ pub(crate) async fn db_query(
     }
 }
 
+async fn resolve_target_or_refuse(
+    s: &Server,
+    approved: &SavedConnectionInfo,
+    sql: &str,
+    ua: &str,
+) -> Result<ApprovedTarget, String> {
+    match assistant_exec::resolve_approved_target(s, approved, sql).await {
+        Ok(target) => Ok(target),
+        Err(TargetCheckErr::Hidden(current)) => {
+            let message = format!("Not run: \"{}\" is no longer available to the AI.", approved.name);
+            assistant_exec::audit_blocked(&s.home, &current, sql, ua, &message);
+            Err(message)
+        }
+        Err(TargetCheckErr::MadeReadonly(current)) => {
+            assistant_exec::audit_blocked(&s.home, &current, sql, ua, READONLY_MESSAGE);
+            Err(format!("Not run: \"{}\" was made read-only while the approval waited.", current.name))
+        }
+        Err(TargetCheckErr::Changed(current)) => {
+            let message = format!(
+                "Not run: \"{}\" changed while the approval waited. Read db_list_connections and ask again.",
+                approved.name
+            );
+            assistant_exec::audit_blocked(&s.home, &current, sql, ua, &message);
+            Err(message)
+        }
+        Err(TargetCheckErr::Unavailable(err)) => Err(query_failed(approved, &err)),
+    }
+}
+
 async fn run_approved_query(
     s: &Server,
     session: &str,
@@ -277,32 +306,26 @@ async fn run_approved_query(
         return Err(message);
     }
 
-    // Re-check connection state after waiting for approval.
-    let conn_id = conn.id;
-    let now_row = api::db(s.clone(), move |db| assistant_exec::find_connection_by_id(db, conn_id))
-        .await
-        .map_err(|e| e.1)?;
-    let Some(now) = now_row.as_ref().filter(|c| c.ai_access).cloned() else {
-        let message = format!("Not run: \"{}\" is no longer available to the AI.", conn.name);
-        assistant_exec::audit_blocked(&s.home, now_row.as_ref().unwrap_or(conn), sql, ua, &message);
-        return Err(message);
-    };
-    let now_dialect = dialect_of(&now.kind).0;
-    if now.readonly && !is_read_only_query(sql, now_dialect) {
-        assistant_exec::audit_blocked(&s.home, &now, sql, ua, READONLY_MESSAGE);
-        return Err(format!("Not run: \"{}\" was made read-only while the approval waited.", now.name));
-    }
+    // Re-check connection state AND bind the approved identity/target/revision to the target actually opened.
+    let mut target = resolve_target_or_refuse(s, conn, sql, ua).await?;
+    let now_dialect = dialect_of(&target.info().kind).0;
 
     let mut not_captured: Option<String> = None;
-    if !now.readonly && is_update_or_delete(sql, now_dialect) {
-        match write_with_old_rows(s, &now, sql, ua, reader).await {
-            OldRowsRun::Done(result) => return Ok((result, Some("oldRows"))),
-            OldRowsRun::Failed(err) => return Err(query_failed(&now, &err)),
-            OldRowsRun::NotRead(reason) => not_captured = Some(reason),
+    if !target.info().readonly && is_update_or_delete(sql, now_dialect) {
+        match write_with_old_rows(s, conn, &target, sql, ua, reader).await {
+            Ok(OldRowsRun::Done(result)) => return Ok((result, Some("oldRows"))),
+            Ok(OldRowsRun::Failed(err)) => return Err(query_failed(target.info(), &err)),
+            Ok(OldRowsRun::NotRead(reason)) => {
+                not_captured = Some(reason);
+                // Re-verify before fallback write in case the connection changed during old-rows planning.
+                target = resolve_target_or_refuse(s, conn, sql, ua).await?;
+            }
+            Err(stale_err) => return Err(stale_err),
         }
     }
 
-    match assistant_exec::run_connection_query(s, &now, sql, ua, now.readonly, None).await {
+    let now = target.info().clone();
+    match assistant_exec::run_approved_target_query(s, &target, sql, ua, now.readonly, None).await {
         RunQueryResult::Ok(outcome) => {
             let extra = not_captured.map(|reason| {
                 ("oldRows", Value::Null, "oldRowsNote", json!(format!("Old values were not captured: {reason}.")))
@@ -316,20 +339,23 @@ async fn run_approved_query(
 
 async fn write_with_old_rows(
     s: &Server,
-    conn: &SavedConnectionInfo,
+    approved: &SavedConnectionInfo,
+    target: &ApprovedTarget,
     sql: &str,
     ua: &str,
     reader: &CatalogReader,
-) -> OldRowsRun {
-    let dialect = dialect_of(&conn.kind).0;
+) -> Result<OldRowsRun, String> {
+    let dialect = dialect_of(&target.info().kind).0;
     let (select_sql, called) = match plan_old_rows(sql, dialect) {
         OldRowsPlan::Ok { select_sql, called } => (select_sql, called),
-        OldRowsPlan::Err(reason) => return OldRowsRun::NotRead(reason),
+        OldRowsPlan::Err(reason) => return Ok(OldRowsRun::NotRead(reason)),
     };
     if let Err(reason) = old_rows_reachable(&select_sql, &called, dialect, reader).await {
-        return OldRowsRun::NotRead(reason);
+        return Ok(OldRowsRun::NotRead(reason));
     }
-    run_write_with_old_rows(s, conn, sql, &select_sql, ua).await
+    // Re-bind right before opening the write transaction so a retarget during catalog reach cannot slip in.
+    let pinned = resolve_target_or_refuse(s, approved, sql, ua).await?;
+    Ok(run_write_with_old_rows(s, &pinned, sql, &select_sql, ua).await)
 }
 
 #[cfg(test)]
@@ -359,9 +385,13 @@ mod tests {
             name: "prod".into(),
             kind: "postgres".into(),
             group_name: Some("Prod".into()),
+            color: None,
             readonly: true,
             ai_access: true,
             path: None,
+            real_path: None,
+            server_config: None,
+            updated_at: String::new(),
             sort_order: 0,
         };
         let s_ro = db_write_summary(&ro, Dialect::Postgres, "SELECT custom_fn()");
@@ -533,5 +563,220 @@ mod tests {
         let audit_db = rusqlite::Connection::open(ppm_home.join("query-audit.db")).unwrap();
         let audited: i64 = audit_db.query_row("SELECT COUNT(*) FROM query_log WHERE actor='agent'", [], |r| r.get(0)).unwrap();
         assert!(audited >= 3, "expected >=3 audit rows, got {audited}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retargeting_while_db_query_approval_waits_refuses_write_on_both_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let ppm_home = dir.path().join("ppm");
+        std::fs::create_dir_all(&ppm_home).unwrap();
+        let db_a = dir.path().join("db_a.sqlite");
+        let db_b = dir.path().join("db_b.sqlite");
+        for (p, label) in [(&db_a, "orig-a"), (&db_b, "orig-b")] {
+            let db = rusqlite::Connection::open(p).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT); INSERT INTO items VALUES(1, '{label}');"
+            ))
+            .unwrap();
+        }
+        let s = crate::test_server(&ppm_home);
+        let route = super::super::route_call::caller(s.clone(), super::super::db_connection_tools::DB_CONNECTION_ROUTES);
+
+        // 1. Two disposable SQLite DBs: retarget connection id from db_a -> db_b while approval is pending.
+        let r_sql = route(
+            "POST",
+            "/api/db/connections".into(),
+            Some(json!({
+                "type": "sqlite",
+                "name": "swap-rw",
+                "connectionConfig": { "type": "sqlite", "path": db_a.to_string_lossy() },
+                "readonly": false,
+                "aiAccess": true
+            })),
+        )
+        .await;
+        assert!(r_sql.ok, "seed swap-rw: {r_sql:?}");
+        let sql_id = r_sql.data.unwrap()["id"].as_i64().unwrap();
+
+        let sess = "sess-retarget-sql";
+        s.chats.set_test_origin(
+            super::super::ASSISTANT_PROJECT,
+            sess,
+            Some(crate::assistant::full_mode::TurnOrigin::Ws),
+        );
+        let approver = tokio::spawn({
+            let s = s.clone();
+            let route = route.clone();
+            let db_b_str = db_b.to_string_lossy().into_owned();
+            async move {
+                for _ in 0..200 {
+                    let ids = s.assistant_approvals.pending_ids_for(sess);
+                    if let Some(req_id) = ids.first() {
+                        // Retarget the SAME id/name to db_b while the approval card waits!
+                        let upd = route(
+                            "PUT",
+                            format!("/api/db/connections/{sql_id}"),
+                            Some(json!({ "connectionConfig": { "type": "sqlite", "path": db_b_str } })),
+                        )
+                        .await;
+                        assert!(upd.ok, "retarget swap-rw: {upd:?}");
+                        assert!(s.assistant_approvals.settle(sess, req_id, true));
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+        });
+
+        let err = call(
+            &s,
+            sess,
+            QUERY,
+            &json!({"connectionId": sql_id, "sql": "UPDATE items SET label = 'hijacked' WHERE id = 1"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(approver.await.unwrap(), "approval card should have been presented");
+        assert!(err.contains("changed while the approval waited"), "unexpected err: {err}");
+
+        // Neither db_a nor db_b may have received the write!
+        let a_label: String = rusqlite::Connection::open(&db_a)
+            .unwrap()
+            .query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        let b_label: String = rusqlite::Connection::open(&db_b)
+            .unwrap()
+            .query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(a_label, "orig-a", "original DB must remain untouched");
+        assert_eq!(b_label, "orig-b", "replacement DB must NOT receive the stale write");
+
+        // 2. Server endpoint retarget under same id while approval waits: refused BEFORE connecting.
+        let r_pg = route(
+            "POST",
+            "/api/db/connections".into(),
+            Some(json!({
+                "type": "postgres",
+                "name": "swap-pg",
+                "connectionConfig": { "type": "postgres", "connectionString": "postgres://app@127.0.0.1:1/db_one" },
+                "readonly": false,
+                "aiAccess": true
+            })),
+        )
+        .await;
+        assert!(r_pg.ok, "seed swap-pg: {r_pg:?}");
+        let pg_id = r_pg.data.unwrap()["id"].as_i64().unwrap();
+
+        let sess_pg = "sess-retarget-pg";
+        s.chats.set_test_origin(
+            super::super::ASSISTANT_PROJECT,
+            sess_pg,
+            Some(crate::assistant::full_mode::TurnOrigin::Ws),
+        );
+        let approver_pg = tokio::spawn({
+            let s = s.clone();
+            let route = route.clone();
+            async move {
+                for _ in 0..200 {
+                    let ids = s.assistant_approvals.pending_ids_for(sess_pg);
+                    if let Some(req_id) = ids.first() {
+                        let upd = route(
+                            "PUT",
+                            format!("/api/db/connections/{pg_id}"),
+                            Some(json!({
+                                "connectionConfig": {
+                                    "type": "postgres",
+                                    "connectionString": "postgres://app@127.0.0.1:2/db_two"
+                                }
+                            })),
+                        )
+                        .await;
+                        assert!(upd.ok, "retarget swap-pg: {upd:?}");
+                        assert!(s.assistant_approvals.settle(sess_pg, req_id, true));
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+        });
+        let pg_err = call(
+            &s,
+            sess_pg,
+            QUERY,
+            &json!({"connectionId": pg_id, "sql": "INSERT INTO items VALUES(2, 'hijacked')"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(approver_pg.await.unwrap(), "pg approval card should have been presented");
+        assert!(pg_err.contains("changed while the approval waited"), "unexpected pg err: {pg_err}");
+
+        // 3. Unix symlink repoint on disk while approval waits (without touching PPM's DB at all!).
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.sqlite");
+            std::os::unix::fs::symlink(&db_a, &link_path).unwrap();
+            let r_sym = route(
+                "POST",
+                "/api/db/connections".into(),
+                Some(json!({
+                    "type": "sqlite",
+                    "name": "sym-rw",
+                    "connectionConfig": { "type": "sqlite", "path": link_path.to_string_lossy() },
+                    "readonly": false,
+                    "aiAccess": true
+                })),
+            )
+            .await;
+            assert!(r_sym.ok, "seed sym-rw: {r_sym:?}");
+            let sym_id = r_sym.data.unwrap()["id"].as_i64().unwrap();
+
+            let sess_sym = "sess-retarget-sym";
+            s.chats.set_test_origin(
+                super::super::ASSISTANT_PROJECT,
+                sess_sym,
+                Some(crate::assistant::full_mode::TurnOrigin::Ws),
+            );
+            let approver_sym = tokio::spawn({
+                let s = s.clone();
+                let link_clone = link_path.clone();
+                let db_b_clone = db_b.clone();
+                async move {
+                    for _ in 0..200 {
+                        let ids = s.assistant_approvals.pending_ids_for(sess_sym);
+                        if let Some(req_id) = ids.first() {
+                            std::fs::remove_file(&link_clone).unwrap();
+                            std::os::unix::fs::symlink(&db_b_clone, &link_clone).unwrap();
+                            assert!(s.assistant_approvals.settle(sess_sym, req_id, true));
+                            return true;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    false
+                }
+            });
+            let sym_err = call(
+                &s,
+                sess_sym,
+                QUERY,
+                &json!({"connectionId": sym_id, "sql": "UPDATE items SET label = 'sym-hijacked' WHERE id = 1"}),
+            )
+            .await
+            .unwrap_err();
+            assert!(approver_sym.await.unwrap(), "symlink approval card should have been presented");
+            assert!(sym_err.contains("changed while the approval waited"), "unexpected sym err: {sym_err}");
+
+            let a_after: String = rusqlite::Connection::open(&db_a)
+                .unwrap()
+                .query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0))
+                .unwrap();
+            let b_after: String = rusqlite::Connection::open(&db_b)
+                .unwrap()
+                .query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(a_after, "orig-a");
+            assert_eq!(b_after, "orig-b");
+        }
     }
 }

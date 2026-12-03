@@ -33,28 +33,62 @@ use std::{
 
 pub(crate) const READ_ONLY_RUN_MESSAGE: &str = "Only a plain read runs here — this statement may change data.";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SavedConnectionInfo {
     pub id: i64,
     pub name: String,
     pub kind: String,
     pub group_name: Option<String>,
+    pub color: Option<String>,
     pub readonly: bool,
     pub ai_access: bool,
     pub path: Option<String>,
+    /// Canonical filesystem path captured when reading a SQLite row (also detects symlink retargeting on disk).
+    pub real_path: Option<String>,
+    /// Sealed `saved_servers.config` blob (changes on any URL/host/port/db/user/password/SSH/SSL update).
+    pub server_config: Option<String>,
+    pub updated_at: String,
     pub sort_order: i64,
 }
 
+impl SavedConnectionInfo {
+    /// Whether `current` still names the exact same target and revision approved by a `db_query` card.
+    pub(crate) fn same_approved_target(&self, current: &Self) -> bool {
+        self.id == current.id
+            && self.kind == current.kind
+            && self.name == current.name
+            && self.path == current.path
+            && self.real_path == current.real_path
+            && self.server_config == current.server_config
+            && self.updated_at == current.updated_at
+    }
+
+    /// Whether `current` is unchanged across every configurable field (used to guard `db_connection_delete` / `edit`).
+    pub(crate) fn same_snapshot(&self, current: &Self) -> bool {
+        self.same_approved_target(current)
+            && self.group_name == current.group_name
+            && self.color == current.color
+            && self.readonly == current.readonly
+            && self.ai_access == current.ai_access
+    }
+}
+
 fn sqlite_row(r: &rusqlite::Row) -> rusqlite::Result<SavedConnectionInfo> {
+    let path: String = r.get(6)?;
+    let real_path = sqlite_real_path(&path, None);
     Ok(SavedConnectionInfo {
         id: r.get(0)?,
         name: r.get(1)?,
         kind: "sqlite".into(),
         group_name: r.get(2)?,
-        readonly: r.get::<_, i64>(3)? != 0,
-        ai_access: r.get::<_, i64>(4)? != 0,
-        path: Some(r.get(5)?),
-        sort_order: r.get(6)?,
+        color: r.get(3)?,
+        readonly: r.get::<_, i64>(4)? != 0,
+        ai_access: r.get::<_, i64>(5)? != 0,
+        path: Some(path),
+        real_path: Some(real_path),
+        server_config: None,
+        sort_order: r.get(7)?,
+        updated_at: r.get(8)?,
     })
 }
 
@@ -64,22 +98,48 @@ fn server_row(r: &rusqlite::Row) -> rusqlite::Result<SavedConnectionInfo> {
         kind: r.get(1)?,
         name: r.get(2)?,
         group_name: r.get(3)?,
-        readonly: r.get::<_, i64>(4)? != 0,
-        ai_access: r.get::<_, i64>(5)? != 0,
+        color: r.get(4)?,
+        readonly: r.get::<_, i64>(5)? != 0,
+        ai_access: r.get::<_, i64>(6)? != 0,
         path: None,
-        sort_order: r.get(6)?,
+        real_path: None,
+        server_config: Some(r.get(8)?),
+        sort_order: r.get(7)?,
+        updated_at: r.get(9)?,
     })
 }
+
+fn server_info_from_row(r: &servers::Row) -> SavedConnectionInfo {
+    SavedConnectionInfo {
+        id: r.id,
+        kind: r.kind.clone(),
+        name: r.name.clone(),
+        group_name: r.group_name.clone(),
+        color: r.color.clone(),
+        readonly: r.readonly != 0,
+        ai_access: r.ai_access != 0,
+        path: None,
+        real_path: None,
+        server_config: Some(r.config.clone()),
+        updated_at: r.updated_at.clone(),
+        sort_order: r.sort_order,
+    }
+}
+
+const SQLITE_SELECT: &str =
+    "SELECT id,name,group_name,color,readonly,ai_access,path,sort_order,COALESCE(updated_at,'') FROM saved_sqlite";
+const SERVER_SELECT: &str =
+    "SELECT id,type,name,group_name,color,readonly,ai_access,sort_order,config,COALESCE(updated_at,'') FROM saved_servers";
 
 /// Every saved connection (both SQLite and server), in the sidebar's `(sort_order, id)` order.
 pub(crate) fn list_connections_for_assistant(db: &Connection) -> Result<Vec<SavedConnectionInfo>, Failure> {
     servers::schema(db)?;
     let mut out = Vec::new();
-    let mut st = db.prepare("SELECT id,name,group_name,readonly,ai_access,path,sort_order FROM saved_sqlite")?;
+    let mut st = db.prepare(SQLITE_SELECT)?;
     for r in st.query_map([], sqlite_row)? {
         out.push(r?);
     }
-    let mut st = db.prepare("SELECT id,type,name,group_name,readonly,ai_access,sort_order FROM saved_servers")?;
+    let mut st = db.prepare(SERVER_SELECT)?;
     for r in st.query_map([], server_row)? {
         out.push(r?);
     }
@@ -87,46 +147,24 @@ pub(crate) fn list_connections_for_assistant(db: &Connection) -> Result<Vec<Save
     Ok(out)
 }
 
+fn find_sqlite_by_id(db: &Connection, id: i64) -> Result<Option<SavedConnectionInfo>, Failure> {
+    Ok(db.query_row(&format!("{SQLITE_SELECT} WHERE id=?1"), [id], sqlite_row).optional()?)
+}
+
 pub(crate) fn find_connection_by_id(db: &Connection, id: i64) -> Result<Option<SavedConnectionInfo>, Failure> {
     servers::schema(db)?;
-    if let Some(c) = db
-        .query_row(
-            "SELECT id,type,name,group_name,readonly,ai_access,sort_order FROM saved_servers WHERE id=?1",
-            [id],
-            server_row,
-        )
-        .optional()?
-    {
+    if let Some(c) = db.query_row(&format!("{SERVER_SELECT} WHERE id=?1"), [id], server_row).optional()? {
         return Ok(Some(c));
     }
-    Ok(db
-        .query_row(
-            "SELECT id,name,group_name,readonly,ai_access,path,sort_order FROM saved_sqlite WHERE id=?1",
-            [id],
-            sqlite_row,
-        )
-        .optional()?)
+    find_sqlite_by_id(db, id)
 }
 
 fn find_connection_by_name(db: &Connection, name: &str) -> Result<Option<SavedConnectionInfo>, Failure> {
     servers::schema(db)?;
-    if let Some(c) = db
-        .query_row(
-            "SELECT id,type,name,group_name,readonly,ai_access,sort_order FROM saved_servers WHERE name=?1",
-            [name],
-            server_row,
-        )
-        .optional()?
-    {
+    if let Some(c) = db.query_row(&format!("{SERVER_SELECT} WHERE name=?1"), [name], server_row).optional()? {
         return Ok(Some(c));
     }
-    Ok(db
-        .query_row(
-            "SELECT id,name,group_name,readonly,ai_access,path,sort_order FROM saved_sqlite WHERE name=?1",
-            [name],
-            sqlite_row,
-        )
-        .optional()?)
+    Ok(db.query_row(&format!("{SQLITE_SELECT} WHERE name=?1"), [name], sqlite_row).optional()?)
 }
 
 fn json_integer(v: &Value) -> Option<i64> {
@@ -430,22 +468,280 @@ fn run_sqlite_blocking(target: Target, readonly: bool, sql: &str, timeout_ms: Op
     }
 }
 
-/// Opens a writable `QuerySession` on `conn`, for running an approved UPDATE/DELETE alongside its old-rows SELECT.
-pub(crate) async fn open_write_session(s: &Server, conn: &SavedConnectionInfo) -> Result<QuerySession, String> {
-    if conn.kind == "sqlite" {
-        let path = conn.path.clone().unwrap_or_default();
-        let target = Target::saved_target(s, conn.id, &conn.name, &path, false);
-        let db = tokio::task::spawn_blocking(move || target.open(false))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|f| f.1)?;
-        return QuerySession::open_sqlite(db, false, None).map_err(|e| Failure::from(e).1);
+/// The concrete connection target bound to an approved `db_query` card: opening uses this pinned
+/// target directly instead of re-querying the saved connection by id.
+pub(crate) enum ApprovedTarget {
+    Sqlite { info: SavedConnectionInfo, real_path: String },
+    Server { info: SavedConnectionInfo, cfg: config::Cfg },
+}
+
+impl ApprovedTarget {
+    pub(crate) fn info(&self) -> &SavedConnectionInfo {
+        match self {
+            Self::Sqlite { info, .. } | Self::Server { info, .. } => info,
+        }
     }
-    let ready = match introspect_routes::ready(s, conn.id.to_string(), &Params::new(), true).await {
-        Ok(r) => r,
-        Err(resp) => return Err(response_error_message(resp).await),
+}
+
+pub(crate) enum TargetCheckErr {
+    /// Connection was deleted or `ai_access` was turned off while the card waited.
+    Hidden(SavedConnectionInfo),
+    /// Connection was switched to read-only while a write card waited.
+    MadeReadonly(SavedConnectionInfo),
+    /// Same-id target/config/name/kind/revision changed while the card waited.
+    Changed(SavedConnectionInfo),
+    /// Approved target still matches, but its server login/driver/config is currently unavailable.
+    Unavailable(String),
+}
+
+enum ResolvedInner {
+    Target(ApprovedTarget),
+    Err(TargetCheckErr),
+    GuardResp(axum::response::Response),
+}
+
+/// Re-verifies `approved` against the live `saved_sqlite` / `saved_servers` row inside one DB read
+/// and binds the exact target (`real_path` for SQLite, decrypted `Cfg` for server) that will be opened.
+pub(crate) async fn resolve_approved_target(
+    s: &Server,
+    approved: &SavedConnectionInfo,
+    sql: &str,
+) -> Result<ApprovedTarget, TargetCheckErr> {
+    let state = s.clone();
+    let expected = approved.clone();
+    let sql_owned = sql.to_owned();
+    let resolved = api::db(s.clone(), move |db| {
+        servers::schema(db)?;
+        if expected.kind == "sqlite" {
+            let Some(now) = find_sqlite_by_id(db, expected.id)? else {
+                if let Some(other) = servers::find_by_id_strict(db, expected.id)? {
+                    return Ok(ResolvedInner::Err(TargetCheckErr::Changed(server_info_from_row(&other))));
+                }
+                return Ok(ResolvedInner::Err(TargetCheckErr::Hidden(expected)));
+            };
+            if !now.ai_access {
+                return Ok(ResolvedInner::Err(TargetCheckErr::Hidden(now)));
+            }
+            if now.readonly && !readonly::is_read_only_query(&sql_owned, super::sqlsplit::Dialect::Sqlite) {
+                return Ok(ResolvedInner::Err(TargetCheckErr::MadeReadonly(now)));
+            }
+            if !expected.same_approved_target(&now) {
+                return Ok(ResolvedInner::Err(TargetCheckErr::Changed(now)));
+            }
+            let real_path = now.real_path.clone().unwrap_or_default();
+            return Ok(ResolvedInner::Target(ApprovedTarget::Sqlite { info: now, real_path }));
+        }
+
+        let Some(row) = servers::find_by_id_strict(db, expected.id)? else {
+            if let Some(other) = find_sqlite_by_id(db, expected.id)? {
+                return Ok(ResolvedInner::Err(TargetCheckErr::Changed(other)));
+            }
+            return Ok(ResolvedInner::Err(TargetCheckErr::Hidden(expected)));
+        };
+        let now = server_info_from_row(&row);
+        if !now.ai_access {
+            return Ok(ResolvedInner::Err(TargetCheckErr::Hidden(now)));
+        }
+        let dialect = dialect_of(&now.kind).0;
+        if now.readonly && !readonly::is_read_only_query(&sql_owned, dialect) {
+            return Ok(ResolvedInner::Err(TargetCheckErr::MadeReadonly(now)));
+        }
+        if !expected.same_approved_target(&now) {
+            return Ok(ResolvedInner::Err(TargetCheckErr::Changed(now)));
+        }
+        match servers::guard(&state, db, row, None, false) {
+            Err(resp) => Ok(ResolvedInner::GuardResp(resp)),
+            Ok(opened) => match opened.cfg {
+                Some(cfg) => Ok(ResolvedInner::Target(ApprovedTarget::Server { info: now, cfg })),
+                None => Ok(ResolvedInner::Err(TargetCheckErr::Unavailable(
+                    "A saved connection's config could not be decrypted".into(),
+                ))),
+            },
+        }
+    })
+    .await
+    .map_err(|e| TargetCheckErr::Unavailable(e.1))?;
+
+    match resolved {
+        ResolvedInner::Target(t) => Ok(t),
+        ResolvedInner::Err(e) => Err(e),
+        ResolvedInner::GuardResp(resp) => Err(TargetCheckErr::Unavailable(response_error_message(resp).await)),
+    }
+}
+
+/// Runs one query strictly against an already-verified `ApprovedTarget` (no second DB lookup by id).
+pub(crate) async fn run_approved_target_query(
+    s: &Server,
+    target: &ApprovedTarget,
+    sql: &str,
+    ua: &str,
+    force_readonly: bool,
+    timeout_ms: Option<u64>,
+) -> RunQueryResult {
+    let conn = target.info();
+    let started = Instant::now();
+    let dialect = dialect_of(&conn.kind).0;
+    let readonly = conn.readonly || force_readonly;
+    let subject_name = conn.name.clone();
+    let subject_kind = conn.kind.clone();
+    let subject_id = conn.id;
+    let home = s.home.clone();
+    let log = |status: &'static str, error: Option<&str>, count: Option<u64>, sample: Option<&Value>| {
+        let subject = Subject { id: Some(subject_id), name: &subject_name, db_type: &subject_kind };
+        let caller = Caller::agent(ua);
+        let entry = Entry {
+            sql,
+            source: "editor",
+            operation: audit::operation(sql),
+            params: None,
+            status,
+            error,
+            count,
+            duration: started.elapsed().as_millis(),
+            result: sample,
+        };
+        let _ = audit::insert(&home, &subject, &caller, &entry);
     };
-    QuerySession::open(&ready.cfg, false).await.map_err(|e| e.message)
+
+    if readonly && !readonly::is_read_only_query(sql, dialect) {
+        let msg = if conn.readonly { READONLY_MESSAGE } else { READ_ONLY_RUN_MESSAGE };
+        log("blocked", Some(msg), None, None);
+        return RunQueryResult::Blocked(msg.to_owned());
+    }
+
+    match target {
+        ApprovedTarget::Sqlite { info, real_path } => {
+            if info.path.as_deref().is_some_and(|p| sqlite_real_path(p, None) != *real_path) {
+                let msg = format!(
+                    "\"{}\" changed while the approval waited. Read db_list_connections and ask again.",
+                    info.name
+                );
+                log("blocked", Some(&msg), None, None);
+                return RunQueryResult::Blocked(msg);
+            }
+            let target = Target::saved_target(s, info.id, &info.name, real_path, info.readonly);
+            let sql_owned = sql.to_owned();
+            let res = tokio::task::spawn_blocking(move || run_sqlite_blocking(target, readonly, &sql_owned, timeout_ms)).await;
+            match res {
+                Ok(Ok(out)) => {
+                    let cols_json: Vec<Value> = out.columns.iter().map(|n| json!({"name": n})).collect();
+                    let sample = json!({"columns": cols_json, "rows": out.rows});
+                    let count = if out.change_type == "select" { out.rows.len() as u64 } else { out.rows_affected };
+                    log("ok", None, Some(count), Some(&sample));
+                    RunQueryResult::Ok(out)
+                }
+                Ok(Err(SqliteErr::Blocked(msg))) => {
+                    log("blocked", Some(&msg), None, None);
+                    RunQueryResult::Blocked(msg)
+                }
+                Ok(Err(SqliteErr::Failed(msg))) => {
+                    log("error", Some(&msg), None, None);
+                    RunQueryResult::Failed(msg)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    log("error", Some(&msg), None, None);
+                    RunQueryResult::Failed(msg)
+                }
+            }
+        }
+        ApprovedTarget::Server { cfg, .. } => {
+            match query_session::run_query_with_timeout(cfg, readonly, sql, timeout_ms).await {
+                Ok(r) => {
+                    let columns: Vec<String> = r.cols.iter().map(|c| c.name.clone()).collect();
+                    let cols_json: Vec<Value> = columns.iter().map(|n| json!({"name": n})).collect();
+                    let sample = json!({"columns": cols_json, "rows": r.rows});
+                    let change_type = if r.select { "select" } else { "modify" };
+                    let count = if r.select { r.rows.len() as u64 } else { r.rows_affected };
+                    log("ok", None, Some(count), Some(&sample));
+                    RunQueryResult::Ok(QueryOutcome {
+                        columns,
+                        rows: r.rows,
+                        rows_affected: r.rows_affected,
+                        change_type,
+                        truncated: false,
+                        execution_time_ms: r.millis as u64,
+                    })
+                }
+                Err(e) if e.refusal => {
+                    let msg = if e.message == READONLY_MESSAGE {
+                        e.message
+                    } else {
+                        format!("Connection is readonly — the database refused a write: {}", e.message)
+                    };
+                    log("blocked", Some(&msg), None, None);
+                    RunQueryResult::Blocked(msg)
+                }
+                Err(e) => {
+                    log("error", Some(&e.message), None, None);
+                    RunQueryResult::Failed(e.message)
+                }
+            }
+        }
+    }
+}
+
+/// Opens a writable `QuerySession` strictly on `target` (bound to the approved target, never re-reading by id).
+pub(crate) async fn open_approved_write_session(s: &Server, target: &ApprovedTarget) -> Result<QuerySession, String> {
+    match target {
+        ApprovedTarget::Sqlite { info, real_path } => {
+            if info.path.as_deref().is_some_and(|p| sqlite_real_path(p, None) != *real_path) {
+                return Err(format!("\"{}\" changed while the approval waited", info.name));
+            }
+            let target = Target::saved_target(s, info.id, &info.name, real_path, false);
+            let db = tokio::task::spawn_blocking(move || target.open(false))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|f| f.1)?;
+            QuerySession::open_sqlite(db, false, None).map_err(|e| Failure::from(e).1)
+        }
+        ApprovedTarget::Server { cfg, .. } => QuerySession::open(cfg, false).await.map_err(|e| e.message),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeleteGuarded {
+    Deleted,
+    Stale,
+}
+
+/// Atomically deletes the saved connection only if its current row inside a `BEGIN IMMEDIATE`
+/// transaction still matches `expected` across every configurable field and `ai_access` is still on.
+pub(crate) async fn delete_connection_if_unchanged(
+    s: &Server,
+    expected: &SavedConnectionInfo,
+) -> Result<DeleteGuarded, Failure> {
+    let state = s.clone();
+    let snap = expected.clone();
+    api::db(s.clone(), move |db| {
+        servers::schema(db)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if snap.kind == "sqlite" {
+            let Some(current) = find_sqlite_by_id(&tx, snap.id)? else {
+                return Ok(DeleteGuarded::Stale);
+            };
+            if !current.ai_access || !snap.same_snapshot(&current) {
+                return Ok(DeleteGuarded::Stale);
+            }
+            tx.execute("DELETE FROM saved_server_tables WHERE connection_id=?", [snap.id])?;
+            tx.execute("DELETE FROM saved_sqlite WHERE id=?", [snap.id])?;
+            tx.commit()?;
+            servers::announce(&state);
+            return Ok(DeleteGuarded::Deleted);
+        }
+        let Some(row) = servers::find_by_id_strict(&tx, snap.id)? else {
+            return Ok(DeleteGuarded::Stale);
+        };
+        let current = server_info_from_row(&row);
+        if !current.ai_access || !snap.same_snapshot(&current) {
+            return Ok(DeleteGuarded::Stale);
+        }
+        servers::remove_in_tx(&state, &tx, &row)?;
+        tx.commit()?;
+        servers::announce(&state);
+        Ok(DeleteGuarded::Deleted)
+    })
+    .await
 }
 
 // ---- URL helpers & SQLite AI path guard --------------------------------------------------------------------------

@@ -109,6 +109,9 @@ pub(super) fn find(db: &Connection, id: &str) -> Result<Option<Row>, Failure> {
         .query_row(&format!("SELECT {COLS} FROM saved_servers WHERE id=?1 OR name=?1 ORDER BY id=?1 DESC LIMIT 1"), [id], row)
         .optional()?)
 }
+pub(super) fn find_by_id_strict(db: &Connection, id: i64) -> Result<Option<Row>, Failure> {
+    Ok(db.query_row(&format!("SELECT {COLS} FROM saved_servers WHERE id=?1"), [id], row).optional()?)
+}
 pub(super) fn all(db: &Connection) -> Result<Vec<Row>, Failure> {
     let mut st = db.prepare(&format!("SELECT {COLS} FROM saved_servers ORDER BY sort_order,id"))?;
     let rows = st.query_map([], row)?.collect::<Result<Vec<_>, _>>()?;
@@ -176,7 +179,7 @@ fn flag(v: Option<&Value>) -> Option<i64> {
         _ => 1,
     })
 }
-fn announce(s: &Server) {
+pub(super) fn announce(s: &Server) {
     let _ = s.events.send(json!({"type":"db:connections_changed"}).to_string());
 }
 fn valid_hex(c: &str) -> bool {
@@ -291,14 +294,19 @@ pub(super) fn update(s: &Server, db: &mut Connection, saved: Row, body: &Value) 
     Ok(out(StatusCode::OK, json!({"ok":true,"data":data})))
 }
 
-pub(super) fn remove(s: &Server, db: &mut Connection, saved: Row) -> Result<Response, Failure> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+pub(super) fn remove_in_tx(s: &Server, tx: &rusqlite::Transaction<'_>, saved: &Row) -> Result<(), Failure> {
     forget_login(saved.id);
-    if let Some(old) = key(s).ok().and_then(|k| open(&k, &saved).ok()).and_then(|c| ssh_tunnel::Settings::of(&c)) {
+    if let Some(old) = key(s).ok().and_then(|k| open(&k, saved).ok()).and_then(|c| ssh_tunnel::Settings::of(&c)) {
         ssh_tunnel::close_settings_later(old);
     }
     tx.execute("DELETE FROM saved_server_tables WHERE connection_id=?", [saved.id])?;
     tx.execute("DELETE FROM saved_servers WHERE id=?", [saved.id])?;
+    Ok(())
+}
+
+pub(super) fn remove(s: &Server, db: &mut Connection, saved: Row) -> Result<Response, Failure> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    remove_in_tx(s, &tx, &saved)?;
     tx.commit()?;
     announce(s);
     Ok(out(StatusCode::OK, json!({"ok":true,"data":{"deleted":true}})))

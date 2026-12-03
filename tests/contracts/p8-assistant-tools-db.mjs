@@ -298,6 +298,61 @@ await runPaired("Assistant database tools",async kit=>{
   rec("conn delete: allow",delOk);
   rec("connections at the end",await listApi());
 
+  // 13. Documented deviation (Rust stricter than TS b22b8718): retargeting a connection under the same id/name/type
+  // while a db_query or db_connection_delete card waits must refuse the stale approval without touching either DB
+  // or deleting the edited connection.
+  {
+    const dispA=workDir+"/disp-a.db";
+    const dispB=workDir+"/disp-b.db";
+    seedSqlite(dispA);
+    {
+      const db=new Database(dispB);
+      db.exec("DROP TABLE IF EXISTS items; CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL);");
+      db.exec("INSERT INTO items(id,name,price) VALUES (1,'replacement',999);");
+      db.close();
+    }
+    const [stDisp,rDisp]=await call("POST","/api/db/connections",{type:"sqlite",name:"disp-rw",connectionConfig:{type:"sqlite",path:dispA},readonly:false,aiAccess:true});
+    assert.equal(stDisp,201);
+    const dispId=rDisp.data.id;
+
+    // Retarget disp-rw from dispA -> dispB while the db_query write card waits.
+    const retargetQuery=await turn(tool("db_query",{connectionId:dispId,sql:"UPDATE items SET price = 777 WHERE id = 1"}),async()=>{
+      const [uSt]=await call("PUT","/api/db/connections/"+dispId,{connectionConfig:{type:"sqlite",path:dispB}});
+      assert.equal(uSt,200);
+      return true;
+    });
+    assert.equal(retargetQuery.cards.length,1);
+
+    const itemsA=readItems(dispA);
+    const itemsB=readItems(dispB);
+    if(label==="rust"){
+      assert.ok(retargetQuery.results[0].includes("changed while the approval waited"),`rust: expected stale refusal, got ${retargetQuery.results[0]}`);
+      assert.equal(itemsA[0].price,10,"rust: original DB must remain untouched");
+      assert.equal(itemsB[0].price,999,"rust: replacement DB must NOT receive the stale write");
+    } else {
+      assert.equal(itemsA[0].price,10,"ts: original DB untouched");
+      assert.equal(itemsB[0].price,777,"ts: executes stale approved write on replacement DB");
+    }
+
+    // Retarget disp-rw back from dispB -> dispA (same id, name, type) while the db_connection_delete card waits.
+    const retargetDelete=await turn(tool("db_connection_delete",{id:dispId}),async()=>{
+      const [uSt]=await call("PUT","/api/db/connections/"+dispId,{connectionConfig:{type:"sqlite",path:dispA}});
+      assert.equal(uSt,200);
+      return true;
+    });
+    assert.equal(retargetDelete.cards.length,1);
+    const [,afterDelBody]=await call("GET","/api/db/connections");
+    const surviving=afterDelBody.data.find((c)=>c.id===dispId);
+    if(label==="rust"){
+      assert.ok(retargetDelete.results[0].includes("was renamed, changed or removed while the card waited"),`rust: expected stale delete refusal, got ${retargetDelete.results[0]}`);
+      assert.ok(surviving,"rust: edited connection must survive stale delete");
+      assert.equal(surviving.name,"disp-rw");
+      assert.equal(surviving.server,dispA,"rust: surviving connection keeps its retargeted path");
+    } else {
+      assert.equal(surviving,undefined,"ts: deletes the edited connection when name and type stay unchanged");
+    }
+  }
+
   return kit.log;
 },{
   // Normalize workDir (/db-proj/rust vs /db-proj/ts) and executionTimeMs inside tool output strings.

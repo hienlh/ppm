@@ -117,6 +117,7 @@ struct Listed {
     color: Option<String>,
     password_mode: Option<String>,
     logged_in: bool,
+    updated_at: Option<String>,
 }
 
 impl Listed {
@@ -132,7 +133,21 @@ impl Listed {
             color: v.get("color").and_then(Value::as_str).map(str::to_owned),
             password_mode: v.get("password_mode").and_then(Value::as_str).map(str::to_owned),
             logged_in: v.get("logged_in").and_then(Value::as_bool).unwrap_or(false),
+            updated_at: v.get("updated_at").and_then(Value::as_str).map(str::to_owned),
         })
+    }
+
+    fn same_config(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.readonly == other.readonly
+            && self.group_name == other.group_name
+            && self.server == other.server
+            && self.ai_access == other.ai_access
+            && self.color == other.color
+            && self.password_mode == other.password_mode
+            && self.updated_at == other.updated_at
     }
 }
 
@@ -651,6 +666,15 @@ async fn edit(ctx: &Ctx<'_>, args: &Value, list: &[Listed]) -> Answer {
         }
     }
     let editable = ctx.read_editable(conn.id).await.map_err(Refusal::Text)?;
+    let expected_row = api::db(ctx.s.clone(), {
+        let id = conn.id;
+        move |db| assistant_exec::find_connection_by_id(db, id)
+    })
+    .await
+    .map_err(|e| Refusal::Text(e.1))?;
+    let Some(expected_row) = expected_row.filter(|r| r.ai_access && r.name == conn.name && r.kind == conn.kind) else {
+        return text(format!("No saved connection has the id {}. Call db_list_connections for the list.", conn.id));
+    };
 
     let mut new_name: Option<String> = None;
     if let Some(n) = args.get("name") {
@@ -782,12 +806,20 @@ async fn edit(ctx: &Ctx<'_>, args: &Value, list: &[Listed]) -> Answer {
     let editable_same = editable_now
         .as_ref()
         .is_ok_and(|now_v| serde_json::to_string(now_v).ok() == serde_json::to_string(&editable).ok());
+    let row_now = api::db(ctx.s.clone(), {
+        let id = conn.id;
+        move |db| assistant_exec::find_connection_by_id(db, id)
+    })
+    .await
+    .ok()
+    .flatten();
+    let row_same = row_now.as_ref().is_some_and(|r| r.ai_access && expected_row.same_snapshot(r));
     let stale = match still {
         Err(_) => true,
         Ok(s) => {
-            s.name != conn.name
-                || s.kind != conn.kind
+            !s.same_config(&conn)
                 || !editable_same
+                || !row_same
                 || new_name.as_deref().is_some_and(|n| name_problem(n, &after, Some(conn.id)).is_some())
                 || next.as_ref().and_then(|t| t.path.as_deref()).is_some_and(|p| {
                     assistant_exec::sqlite_real_path(p, ctx.home_override.as_deref()) != p
@@ -866,6 +898,18 @@ async fn edit(ctx: &Ctx<'_>, args: &Value, list: &[Listed]) -> Answer {
 async fn delete(ctx: &Ctx<'_>, args: &Value) -> Answer {
     let list = ctx.list().await.map_err(Refusal::Text)?;
     let conn = available_connection(&list, args.get("id")).map_err(Refusal::Text)?.clone();
+    // Snapshot the full editable config & stored row revision before presenting the card so same-id
+    // retargeting or config edits while the card waits invalidate the approval.
+    let editable = ctx.read_editable(conn.id).await.map_err(Refusal::Text)?;
+    let expected_row = api::db(ctx.s.clone(), {
+        let id = conn.id;
+        move |db| assistant_exec::find_connection_by_id(db, id)
+    })
+    .await
+    .map_err(|e| Refusal::Text(e.1))?;
+    let Some(expected_row) = expected_row.filter(|r| r.ai_access && r.name == conn.name && r.kind == conn.kind) else {
+        return text(format!("No saved connection has the id {}. Call db_list_connections for the list.", conn.id));
+    };
 
     let verdict = ctx
         .ask(Ask {
@@ -881,22 +925,36 @@ async fn delete(ctx: &Ctx<'_>, args: &Value) -> Answer {
         return Err(not_approved(&format!("delete connection {}", conn.name), &verdict));
     }
 
+    let stale_msg = || {
+        text(format!(
+            "Not deleted: connection #{} was renamed, changed or removed while the card waited. Read db_list_connections and ask again.",
+            conn.id
+        ))
+    };
+
     let after = match ctx.list().await {
         Ok(l) => l,
         Err(e) => return text(format!("Not deleted: {e}")),
     };
     let still = available_connection(&after, Some(&json!(conn.id)));
-    if !still.is_ok_and(|s| s.name == conn.name && s.kind == conn.kind) {
-        return text(format!(
-            "Not deleted: connection #{} was renamed, changed or removed while the card waited. Read db_list_connections and ask again.",
-            conn.id
-        ));
+    let editable_now = ctx.read_editable(conn.id).await;
+    let editable_same = editable_now
+        .as_ref()
+        .is_ok_and(|now_v| serde_json::to_string(now_v).ok() == serde_json::to_string(&editable).ok());
+    if !still.is_ok_and(|s| s.same_config(&conn)) || !editable_same {
+        return stale_msg();
     }
-    let r = (ctx.route)("DELETE", connection_path(conn.id, ""), None).await;
-    if !r.ok {
-        return text(format!("Not deleted: {}", r.error_text()));
+
+    // Perform the delete inside one BEGIN IMMEDIATE transaction verifying the full row snapshot
+    // (including sealed server config, SQLite path/real_path, readonly, ai_access, decor, updated_at)
+    // so a concurrent same-id edit cannot be silently removed by a stale delete approval.
+    match assistant_exec::delete_connection_if_unchanged(ctx.s, &expected_row).await {
+        Ok(assistant_exec::DeleteGuarded::Deleted) => {
+            Ok(json!({ "outcome": "deleted", "id": conn.id, "name": conn.name, "type": conn.kind }))
+        }
+        Ok(assistant_exec::DeleteGuarded::Stale) => stale_msg(),
+        Err(e) => text(format!("Not deleted: {}", e.1)),
     }
-    Ok(json!({ "outcome": "deleted", "id": conn.id, "name": conn.name, "type": conn.kind }))
 }
 
 async fn test_conn(ctx: &Ctx<'_>, args: &Value) -> Answer {
@@ -1105,5 +1163,154 @@ mod tests {
 
         let unlisted_edit = call(&s, sess, SAVE, json!({"id": sec_id, "color": "#445566"})).await;
         assert!(matches!(unlisted_edit, Ok(v) if v["outcome"] == "updated"), "unlisted edit should auto-approve in Full mode");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_delete_after_same_id_retarget_or_config_edit_preserves_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ppm_home = dir.path().join("ppm");
+        std::fs::create_dir_all(&ppm_home).unwrap();
+        let db_a = dir.path().join("del_a.sqlite");
+        let db_b = dir.path().join("del_b.sqlite");
+        for p in [&db_a, &db_b] {
+            rusqlite::Connection::open(p).unwrap().execute_batch("CREATE TABLE t(x INT);").unwrap();
+        }
+        let s = crate::test_server(&ppm_home);
+        let route = caller(s.clone(), DB_CONNECTION_ROUTES);
+
+        // 1. SQLite retarget under same id/name/type while delete card waits -> stale refusal, connection survives with db_b.
+        let r_sql = route(
+            "POST",
+            "/api/db/connections".into(),
+            Some(json!({
+                "type": "sqlite",
+                "name": "keep-sql",
+                "connectionConfig": { "type": "sqlite", "path": db_a.to_string_lossy() },
+                "readonly": false,
+                "aiAccess": true
+            })),
+        )
+        .await;
+        assert!(r_sql.ok);
+        let sql_id = r_sql.data.unwrap()["id"].as_i64().unwrap();
+
+        let sess = "sess-stale-del-sql";
+        s.chats.set_test_origin(
+            super::super::ASSISTANT_PROJECT,
+            sess,
+            Some(crate::assistant::full_mode::TurnOrigin::Ws),
+        );
+        let approver = tokio::spawn({
+            let s = s.clone();
+            let route = route.clone();
+            let db_b_str = db_b.to_string_lossy().into_owned();
+            async move {
+                for _ in 0..200 {
+                    let ids = s.assistant_approvals.pending_ids_for(sess);
+                    if let Some(req_id) = ids.first() {
+                        let upd = route(
+                            "PUT",
+                            format!("/api/db/connections/{sql_id}"),
+                            Some(json!({ "connectionConfig": { "type": "sqlite", "path": db_b_str } })),
+                        )
+                        .await;
+                        assert!(upd.ok, "retarget keep-sql: {upd:?}");
+                        assert!(s.assistant_approvals.settle(sess, req_id, true));
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+        });
+        let del_res = call(&s, sess, DELETE, json!({"id": sql_id})).await;
+        assert!(approver.await.unwrap(), "delete approval card should have been presented");
+        assert!(
+            matches!(&del_res, Err(Refusal::Text(m)) if m.contains("was renamed, changed or removed while the card waited")),
+            "expected stale delete refusal"
+        );
+        // Connection must survive with its new path (db_b).
+        let surviving = api::db(s.clone(), move |db| assistant_exec::find_connection_by_id(db, sql_id))
+            .await
+            .unwrap()
+            .expect("edited SQLite connection must survive stale delete");
+        assert_eq!(surviving.name, "keep-sql");
+        assert_eq!(surviving.path.as_deref(), Some(db_b.to_string_lossy().as_ref()));
+
+        // 2. Server endpoint edit under same id/name/type while delete card waits -> stale refusal, connection survives.
+        let r_pg = route(
+            "POST",
+            "/api/db/connections".into(),
+            Some(json!({
+                "type": "postgres",
+                "name": "keep-pg",
+                "connectionConfig": { "type": "postgres", "connectionString": "postgres://app@127.0.0.1:1/one" },
+                "aiAccess": true
+            })),
+        )
+        .await;
+        assert!(r_pg.ok);
+        let pg_id = r_pg.data.unwrap()["id"].as_i64().unwrap();
+
+        let sess_pg = "sess-stale-del-pg";
+        s.chats.set_test_origin(
+            super::super::ASSISTANT_PROJECT,
+            sess_pg,
+            Some(crate::assistant::full_mode::TurnOrigin::Ws),
+        );
+        let approver_pg = tokio::spawn({
+            let s = s.clone();
+            let route = route.clone();
+            async move {
+                for _ in 0..200 {
+                    let ids = s.assistant_approvals.pending_ids_for(sess_pg);
+                    if let Some(req_id) = ids.first() {
+                        let upd = route(
+                            "PUT",
+                            format!("/api/db/connections/{pg_id}"),
+                            Some(json!({
+                                "connectionConfig": { "type": "postgres", "connectionString": "postgres://app@127.0.0.1:2/two" }
+                            })),
+                        )
+                        .await;
+                        assert!(upd.ok);
+                        assert!(s.assistant_approvals.settle(sess_pg, req_id, true));
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+        });
+        let del_pg = call(&s, sess_pg, DELETE, json!({"id": pg_id})).await;
+        assert!(approver_pg.await.unwrap());
+        assert!(
+            matches!(&del_pg, Err(Refusal::Text(m)) if m.contains("was renamed, changed or removed while the card waited")),
+            "expected stale pg delete refusal"
+        );
+        let surviving_pg = api::db(s.clone(), move |db| assistant_exec::find_connection_by_id(db, pg_id))
+            .await
+            .unwrap()
+            .expect("edited Postgres connection must survive stale delete");
+        assert_eq!(surviving_pg.name, "keep-pg");
+
+        // 3. Atomic guard directly catches a concurrent edit after snapshot before the SQLite tx deletes.
+        let snap = surviving_pg.clone();
+        let upd_race = route(
+            "PUT",
+            format!("/api/db/connections/{pg_id}"),
+            Some(json!({ "color": "#123456" })),
+        )
+        .await;
+        assert!(upd_race.ok);
+        let guarded = assistant_exec::delete_connection_if_unchanged(&s, &snap).await.unwrap();
+        assert_eq!(guarded, assistant_exec::DeleteGuarded::Stale);
+        assert!(
+            api::db(s.clone(), move |db| assistant_exec::find_connection_by_id(db, pg_id))
+                .await
+                .unwrap()
+                .is_some(),
+            "connection must still exist after atomic Stale guard"
+        );
     }
 }
