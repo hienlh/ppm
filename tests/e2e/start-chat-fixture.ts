@@ -2,11 +2,11 @@ import {startBashScriptApi} from "./fixtures/bash-script-anthropic-api";
 import { startFakeAnthropicApi } from "./fixtures/fake-anthropic-api";
 const api = startFakeAnthropicApi({firstToken:"fixture-only-key",slowChunkDelayMs:["p5-chat","p8-schedules","basic-sessions","basic-chat"].includes(process.env.PPM_CONTRACT??"")?450:undefined});
 const contract = process.env.PPM_CONTRACT ?? "";
-const bashScript = ["p10-settings","p8-notification-producers","p8-gate-e2e","p10-vault","p8-vault-redaction","p8-assistant-persona","p8-permission-policy","p8-remembered-approvals","p9-design-mcp","p9-db-mcp","p8-spec-mcp","p8-settings-mcp","p7-http","p5-approval","p5-mcp","p5-stop","p8-tab-tools","p8-tab-terminal","p8-telegram-cards","p8-telegram-notices","p8-telegram-path-links"].includes(contract) || contract.startsWith("p8-assistant-tools-") ? startBashScriptApi() : null;
+const bashScript = ["p10-settings","p8-notification-producers","p8-gate-e2e","p10-vault","p8-vault-redaction","p8-assistant-persona","p8-permission-policy","p8-remembered-approvals","p9-design-mcp","p9-db-mcp","p8-spec-mcp","p8-settings-mcp","p7-http","p5-approval","p5-mcp","p5-stop","p8-tab-tools","p8-tab-terminal","p8-telegram-cards","p8-telegram-notices","p8-telegram-path-links","p8-telegram-bonus"].includes(contract) || contract.startsWith("p8-assistant-tools-") ? startBashScriptApi() : null;
 const target = bashScript ?? api;
 await Bun.write("/scratch/fixture-url", target.url);
 // Expose only a boolean about the synthetic marker, never the staged prompt.
-Bun.serve({hostname:"127.0.0.1", port:8295, fetch:(req) => {
+Bun.serve({hostname:"127.0.0.1", port:8295, async fetch(req) {
   const path = new URL(req.url).pathname;
   if (path === "/requests" && bashScript) {
     return Response.json({ requests: bashScript.requests });
@@ -14,9 +14,15 @@ Bun.serve({hostname:"127.0.0.1", port:8295, fetch:(req) => {
   if (path === "/prompts" && bashScript) {
     return Response.json({ prompts: bashScript.prompts });
   }
+  if (path === "/next-reply" && req.method === "POST" && bashScript) {
+    const body = await req.json();
+    bashScript.nextReplies.push({ ...(body.match ? { match: String(body.match) } : {}), text: String(body.text ?? "") });
+    return Response.json({ ok: true });
+  }
   if (path === "/reset" && bashScript) {
     bashScript.requests.length = 0;
     bashScript.prompts.length = 0;
+    bashScript.nextReplies.length = 0;
     return Response.json({ ok: true });
   }
   const seenPrompts = bashScript?.prompts ?? api.prompts;
