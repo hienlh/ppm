@@ -4552,7 +4552,7 @@ mod tests {
             latest: Some("0.27.0-beta.2".into()),
             channel: crate::ops::upgrade::UpdateChannel::Beta,
         });
-        let status_raw = fs::read_to_string(status_file(dir.path())).unwrap();
+        let status_raw = fs::read_to_string(crate::supervisor::state::status_file(dir.path())).unwrap();
         let status_val: Value = serde_json::from_str(&status_raw).unwrap();
         assert_eq!(status_val["availableVersion"], "0.27.0-beta.2");
         let log_text = fs::read_to_string(log_file(dir.path())).unwrap_or_default();
@@ -4567,7 +4567,7 @@ mod tests {
             latest: Some("0.26.48".into()),
             channel: crate::ops::upgrade::UpdateChannel::Stable,
         });
-        let status_raw = fs::read_to_string(status_file(dir.path())).unwrap();
+        let status_raw = fs::read_to_string(crate::supervisor::state::status_file(dir.path())).unwrap();
         let status_val: Value = serde_json::from_str(&status_raw).unwrap();
         assert!(status_val["availableVersion"].is_null());
     }
