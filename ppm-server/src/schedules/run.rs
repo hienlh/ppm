@@ -1235,6 +1235,12 @@ for line in sys.stdin:
                sleep 10\n\
                exit 0\n\
              fi\n\
+             if [ \"$prompt\" = CLOSE_STDOUT_LINGER ]; then\n\
+               printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"eof-then-linger\"}]}}\\n'\n\
+               trap '' TERM\n\
+               exec 1>&-\n\
+               exec sleep 30\n\
+             fi\n\
              if [ \"$prompt\" = FAIL ]; then\n\
                printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"before-fail\"}]}}\\n'\n\
                exit 1\n\
@@ -1359,6 +1365,21 @@ for line in sys.stdin:
         let (st, _, err, _) = fetch(r4);
         assert_eq!(st, "error");
         assert_eq!(err.as_deref(), Some("Timed out after 500ms (aborted)"));
+
+        // Cursor closing stdout immediately then lingering past timeout_ms (even ignoring SIGTERM)
+        // must still hit the same absolute deadline and terminate via bounded cleanup.
+        let (sc5, r5) = start_run(cur_id, "CLOSE_STDOUT_LINGER", "bypassPermissions", 400);
+        let t0 = std::time::Instant::now();
+        execute_with_provider_clis(&server, &sc5, r5, &clis).await;
+        let elapsed = t0.elapsed();
+        let (st, out, err, _) = fetch(r5);
+        assert_eq!(st, "error");
+        assert_eq!(out.as_deref(), Some("eof-then-linger"));
+        assert_eq!(err.as_deref(), Some("Timed out after 400ms (aborted)"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "expected bounded cleanup after stdout EOF, took {elapsed:?}"
+        );
 
         // Antigravity: Run 1 (session/new) -> Run 2 (session/load) -> ASK_PERM bypass -> ASK_PERM default timeout -> MAX_TOK -> SLOW cancel.
         let ag_id = mk_sched("antigravity");

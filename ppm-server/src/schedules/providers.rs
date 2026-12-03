@@ -213,8 +213,10 @@ pub(super) async fn drive_cursor(
     let mut errors: Vec<String> = Vec::new();
     let mut captured_id: Option<String> = is_resume.then(|| resume_id.to_owned());
     let mut timed_out = false;
+    let mut result_subtype: Option<&'static str> = None;
 
-    let drove = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let drove = tokio::time::timeout_at(deadline, async {
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -241,34 +243,27 @@ pub(super) async fn drive_cursor(
                 }
             }
         }
+        drop(lines);
+        child.wait().await
     })
     .await;
 
-    let mut result_subtype: Option<&'static str> = None;
-    if drove.is_err() {
-        timed_out = true;
-        errors.push(format!("Timed out after {timeout_ms}ms (aborted)"));
-        if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
-            let _ = crate::platform::terminate_pid(pid);
+    match drove {
+        Err(_) => {
+            timed_out = true;
+            errors.push(format!("Timed out after {timeout_ms}ms (aborted)"));
+            terminate_child_bounded(&mut child).await;
         }
-        let exited = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        if exited.is_err() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        Ok(Ok(status)) => {
+            result_subtype = Some(if status.success() {
+                "success"
+            } else {
+                "error_during_execution"
+            });
         }
-    } else {
-        match child.wait().await {
-            Ok(status) => {
-                result_subtype = Some(if status.success() {
-                    "success"
-                } else {
-                    "error_during_execution"
-                });
-            }
-            Err(e) => {
-                errors.push(e.to_string());
-                result_subtype = Some("error_during_execution");
-            }
+        Ok(Err(e)) => {
+            errors.push(e.to_string());
+            result_subtype = Some("error_during_execution");
         }
     }
     drop(spec_access);
@@ -294,6 +289,22 @@ pub(super) async fn drive_cursor(
         context_pct: None,
         resolved_session_id: Some(resolved),
     })
+}
+
+async fn terminate_child_bounded(child: &mut tokio::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
+        let _ = crate::platform::terminate_pid(pid);
+    }
+    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
 }
 
 async fn persist_cursor_id(

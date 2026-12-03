@@ -110,16 +110,17 @@ async function patchBoth(ids, body) {
   const { timeout_ms, ...httpBody } = body;
   for (const side of ["ts", "rs"]) {
     if (Object.keys(httpBody).length > 0) {
-      const res = await call(side, `/api/schedules/${ids[side]}`, "PATCH", httpBody);
+      const patchBody = timeout_ms !== undefined && timeout_ms >= 10_000
+        ? { ...httpBody, timeout_ms }
+        : { ...httpBody, timeout_ms: 60_000 };
+      const res = await call(side, `/api/schedules/${ids[side]}`, "PATCH", patchBody);
       assert.equal(res.status, 200, `patch (${side}): ${JSON.stringify(res.body)}`);
+    } else if (timeout_ms !== undefined && timeout_ms >= 10_000) {
+      const res = await call(side, `/api/schedules/${ids[side]}`, "PATCH", { timeout_ms });
+      assert.equal(res.status, 200, `patch timeout (${side}): ${JSON.stringify(res.body)}`);
     }
-    if (timeout_ms !== undefined) {
-      if (timeout_ms >= 10_000) {
-        const res = await call(side, `/api/schedules/${ids[side]}`, "PATCH", { timeout_ms });
-        assert.equal(res.status, 200, `patch timeout (${side}): ${JSON.stringify(res.body)}`);
-      } else {
-        dbs[side].query("UPDATE schedules SET timeout_ms = ? WHERE id = ?").run(timeout_ms, ids[side]);
-      }
+    if (timeout_ms !== undefined && timeout_ms < 10_000) {
+      dbs[side].query("UPDATE schedules SET timeout_ms = ? WHERE id = ?").run(timeout_ms, ids[side]);
     }
   }
 }
@@ -200,6 +201,27 @@ assert.deepEqual(
 );
 assert.equal(curSlow.rs.status, "error");
 assert.equal(curSlow.rs.error, "Timed out after 800ms (aborted)");
+
+await patchBoth(cursorIds, { prompt: "CLOSE_STDOUT_LINGER", timeout_ms: 800 });
+const tEof = Date.now();
+const curEofLinger = await runAndWait("cursor stdout-eof linger timeout", cursorIds);
+assert.ok(Date.now() - tEof < 8000, `cursor stdout-eof linger took too long: ${Date.now() - tEof}ms`);
+assert.deepEqual(
+  {
+    status: curEofLinger.rs.status,
+    error: curEofLinger.rs.error,
+    output: curEofLinger.rs.output_truncated,
+  },
+  {
+    status: curEofLinger.ts.status,
+    error: curEofLinger.ts.error,
+    output: curEofLinger.ts.output_truncated,
+  },
+  "cursor stdout-eof linger timeout must match TS",
+);
+assert.equal(curEofLinger.rs.status, "error");
+assert.equal(curEofLinger.rs.error, "Timed out after 800ms (aborted)");
+assert.equal(curEofLinger.rs.output_truncated, "eof-then-linger");
 
 // 3. Antigravity provider: run 1 (new), run 2 (Rust session/load continuity vs documented TS bug),
 //    bypassPermissions ASK_PERM, default permission ASK_PERM timeout, ERR_MAX_TOKENS, ERR_RPC, CRASH, SLOW_CANCEL timeout.
