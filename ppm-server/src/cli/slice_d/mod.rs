@@ -7,7 +7,12 @@
 //! - `src/cli/utils/settings-request.ts` (`ppmApiRequest`, `settingsRequest`)
 //! - `src/cli/utils/config-key-path.ts` (`flattenConfig`, `getNestedValue`, `coerceConfigValue`)
 
+mod accounts;
 pub(crate) mod cmdr;
+mod jsc_json;
+mod mcp;
+mod notify;
+mod secret;
 mod settings;
 
 use super::{
@@ -50,11 +55,31 @@ pub(crate) fn encode_uri_component(raw: &str) -> String {
     utf8_percent_encode(raw, ENCODE_URI_COMPONENT).to_string()
 }
 
-pub(crate) fn owns_command(cmd: &str) -> bool {
+/// Family 1: theme, ai, keybindings, proxy, device-name, settings.
+fn is_settings_family(cmd: &str) -> bool {
     matches!(
         cmd,
         "theme" | "ai" | "keybindings" | "proxy" | "device-name" | "settings"
     )
+}
+
+/// Family 2: notify, telegram-bot, ppmbot (`notify.rs`), mcp, accounts.
+fn is_notify_family(cmd: &str) -> bool {
+    matches!(cmd, "notify" | "telegram-bot" | "ppmbot")
+}
+
+pub(crate) fn owns_command(cmd: &str) -> bool {
+    is_settings_family(cmd) || is_notify_family(cmd) || matches!(cmd, "mcp" | "accounts")
+}
+
+fn family_tree(cmd: &str) -> cmdr::Cmd {
+    match cmd {
+        c if is_settings_family(c) => settings::family(c),
+        c if is_notify_family(c) => notify::family(c),
+        "mcp" => mcp::family(),
+        "accounts" => accounts::family(),
+        other => unreachable!("not a slice (d) command: {other}"),
+    }
 }
 
 pub(crate) async fn dispatch(ctx: CliContext, cmd: &str, args: &[String]) {
@@ -63,11 +88,20 @@ pub(crate) async fn dispatch(ctx: CliContext, cmd: &str, args: &[String]) {
         "Personal Project Manager — mobile-first web IDE",
         VERSION,
     )
-    .sub(settings::family(cmd));
+    .sub(family_tree(cmd));
     let mut argv = vec![cmd.to_owned()];
     argv.extend(args.iter().cloned());
     let matched = cmdr::parse(&root, &argv).unwrap_or_else(|exit| exit.emit());
-    settings::run(ctx, matched).await
+    // The root `preAction` hook: the banner, unless the command's own `--json` is set.
+    if !matched.flag("--json") {
+        print_banner();
+    }
+    match cmd {
+        c if is_settings_family(c) => settings::run(ctx, matched).await,
+        c if is_notify_family(c) => notify::run(&mut CliClient::new(ctx), matched).await,
+        "mcp" => mcp::run(&mut CliClient::new(ctx), matched).await,
+        _ => accounts::run(&mut CliClient::new(ctx), matched).await,
+    }
 }
 
 pub(crate) fn print_banner() {
@@ -245,13 +279,88 @@ pub(crate) fn coerce_config_value(
     }
 }
 
+/// `String(value)` for a parsed JSON value. Numbers print as JavaScript prints them: plain
+/// digits from 1e-6 up to (not including) 1e21, exponent form (`1e+21`, `1.5e-7`) outside.
 pub(crate) fn js_value_string(v: &Value) -> String {
-    js_string(v)
+    match v {
+        Value::Number(n) => n.as_f64().map_or_else(|| js_string(v), js_number_string),
+        Value::Array(items) => items
+            .iter()
+            .map(|i| if i.is_null() { String::new() } else { js_value_string(i) })
+            .collect::<Vec<_>>()
+            .join(","),
+        other => js_string(other),
+    }
+}
+
+/// `Number.prototype.toString()` for a finite number.
+pub(crate) fn js_number_string(f: f64) -> String {
+    if f == 0.0 {
+        return "0".into();
+    }
+    if !f.is_finite() {
+        return if f.is_nan() { "NaN" } else if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let sign = if f < 0.0 { "-" } else { "" };
+    // Rust's `{:e}` is the shortest round-trip digits, like JS: `d.ddde<exp>`.
+    let sci = format!("{:e}", f.abs());
+    let (mantissa, exp) = sci.split_once('e').expect("exponent form");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let k = digits.len() as i32;
+    // The value is 0.<digits> × 10^n.
+    let n = exp.parse::<i32>().expect("exponent") + 1;
+    let body = if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let e = n - 1;
+        let sign_e = if e < 0 { '-' } else { '+' };
+        if k == 1 {
+            format!("{digits}e{sign_e}{}", e.abs())
+        } else {
+            format!("{}.{}e{sign_e}{}", &digits[..1], &digits[1..], e.abs())
+        }
+    };
+    format!("{sign}{body}")
 }
 
 /// A field interpolated into a JS template string: absent prints as `undefined`, `null` as `null`.
 pub(crate) fn js_field(v: &Value, key: &str) -> String {
-    v.get(key).map(js_string).unwrap_or_else(|| "undefined".into())
+    v.get(key).map(js_value_string).unwrap_or_else(|| "undefined".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_print_the_way_javascript_prints_them() {
+        for (f, want) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.0, "1"),
+            (-12.0, "-12"),
+            (0.5, "0.5"),
+            (123.456, "123.456"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1.5e21, "1.5e+21"),
+            (123456789012345680000.0, "123456789012345680000"),
+            (0.000001, "0.000001"),
+            (0.0000001, "1e-7"),
+            (1.5e-7, "1.5e-7"),
+            (-2.5e-10, "-2.5e-10"),
+            (9007199254740993.0, "9007199254740992"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (5e-324, "5e-324"),
+        ] {
+            assert_eq!(js_number_string(f), want, "for {f:e}");
+        }
+        assert_eq!(js_value_string(&json!([1, null, 1e20, "x"])), "1,,100000000000000000000,x");
+    }
 }
 
 /// JS truthiness of a parsed JSON value.

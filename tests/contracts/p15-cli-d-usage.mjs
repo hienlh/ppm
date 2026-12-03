@@ -36,6 +36,11 @@ const GROUPS = {
   keybindings: ["list", "set", "reset"],
   proxy: ["get", "set", "key"],
   settings: ["files", "query-audit", "trace"],
+  notify: ["get", "set", "delay", "ntfy", "telegram", "push"],
+  "telegram-bot": ["get", "set", "remove", "test"],
+  ppmbot: ["get", "set", "token", "chats", "revoke", "connect"],
+  mcp: ["list", "add", "edit", "remove", "import"],
+  accounts: ["list", "add", "pick", "verify", "rename", "enable", "disable", "remove", "settings"],
 };
 const NESTED = [
   ["proxy", "key", "generate"],
@@ -45,6 +50,12 @@ const NESTED = [
   ["settings", "query-audit", "set"],
   ["settings", "query-audit", "clear"],
   ["settings", "trace", "set"],
+  ["notify", "ntfy", "set"],
+  ["notify", "ntfy", "remove"],
+  ["notify", "ntfy", "test"],
+  ["notify", "telegram", "chats"],
+  ["notify", "telegram", "connect"],
+  ["notify", "push", "test"],
 ];
 
 const cases = [];
@@ -81,6 +92,37 @@ cases.push(
   ["settings", "files"], ["settings", "files", "bogus"], ["settings", "files", "gett"],
   ["settings", "query-audit"], ["settings", "trace"], ["settings", "trace", "get"],
   ["-V", "theme"], ["theme", "get", "-V"], ["theme", "get", "--version"],
+);
+// Family 2: the groups below a group, missing and surplus operands, repeatable and required options.
+cases.push(
+  ["notify", "ntfy"], ["notify", "ntfy", "help"], ["notify", "ntfy", "help", "set"], ["notify", "ntfy", "bogus"],
+  ["notify", "telegram"], ["notify", "telegram", "help"], ["notify", "telegram", "chat"],
+  ["notify", "telegram", "remove", "--help"], ["notify", "telegram", "remove", "--nope"], ["notify", "telegram", "help", "remove"],
+  ["notify", "push"], ["notify", "push", "help"], ["notify", "push", "tset"],
+  ["notify", "set"], ["notify", "set", "done"], ["notify", "set", "done", "on", "x"],
+  ["notify", "delay"], ["notify", "delay", "1", "2"], ["notify", "get", "x"], ["notify", "get", "--jsno"],
+  ["notify", "ntfy", "set", "--server"], ["notify", "ntfy", "set", "--topic"], ["notify", "ntfy", "set", "--token"],
+  ["notify", "ntfy", "set", "--tokenprompt"], ["notify", "ntfy", "set", "x"], ["notify", "ntfy", "remove", "x"],
+  ["notify", "telegram", "remove"], ["notify", "telegram", "remove", "1", "2"], ["notify", "telegram", "connect", "--cancle"],
+  ["notify", "push", "test", "--device"], ["notify", "push", "test", "--devise", "x"],
+  ["telegram-bot", "set"], ["telegram-bot", "set", "extra"], ["telegram-bot", "set", "--token-prompt", "extra"],
+  ["telegram-bot", "set", "--token"], ["telegram-bot", "get", "x"], ["telegram-bot", "remove", "x"],
+  ["ppmbot", "set"], ["ppmbot", "set", "enabled"], ["ppmbot", "set", "a", "b", "c"], ["ppmbot", "revoke"],
+  ["ppmbot", "revoke", "1", "2"], ["ppmbot", "token", "--remov"], ["ppmbot", "token", "x"],
+  ["ppmbot", "connect", "--cancle"], ["ppmbot", "chats", "x"], ["ppmbot", "get", "--jsno"],
+  ["mcp", "add"], ["mcp", "add", "a", "b"], ["mcp", "add", "a", "--arg"], ["mcp", "add", "a", "--command"],
+  ["mcp", "add", "a", "--url"], ["mcp", "add", "a", "--type"], ["mcp", "add", "a", "--env"], ["mcp", "add", "a", "--header"],
+  ["mcp", "add", "a", "--unset-env", "X"], ["mcp", "add", "a", "--comand", "x"], ["mcp", "add", "a", "--arg=x", "--help"],
+  ["mcp", "edit"], ["mcp", "edit", "a", "b"], ["mcp", "edit", "a", "--unset-env"], ["mcp", "edit", "a", "--unset-header"],
+  ["mcp", "edit", "a", "--unset-envs", "x"], ["mcp", "remove"], ["mcp", "remove", "a", "b"], ["mcp", "import", "a", "b"],
+  ["mcp", "list", "x"], ["mcp", "list", "--jsno"],
+  ["accounts", "verify"], ["accounts", "verify", "a", "b"], ["accounts", "rename"], ["accounts", "rename", "a"],
+  ["accounts", "rename", "a", "b", "c"], ["accounts", "enable"], ["accounts", "enable", "a", "b"], ["accounts", "disable"],
+  ["accounts", "remove"], ["accounts", "remove", "a", "b"], ["accounts", "remove", "a", "--ys"], ["accounts", "add", "x"],
+  ["accounts", "pick", "--provider"], ["accounts", "pick", "x"], ["accounts", "list", "--provider"],
+  ["accounts", "settings", "--strategy"], ["accounts", "settings", "--max-retry"], ["accounts", "settings", "--cooldown"],
+  ["accounts", "settings", "--max-retries", "1"], ["accounts", "settings", "x"],
+  ["notify", "set", "--"], ["ppmbot", "set", "--"], ["mcp", "add", "--"], ["accounts", "verify", "--"],
 );
 
 for (const args of cases) {

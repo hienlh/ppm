@@ -96,6 +96,11 @@ fn print_root_help() {
          \x20 proxy ...              Show or change the API proxy that lends your accounts to other tools\n\
          \x20 device-name <name>     Name this machine, as PPM's title and PPM Cloud show it (\"\" clears it)\n\
          \x20 settings ...           PPM's file filters and how long it keeps its logs\n\
+         \x20 notify ...             What PPM notifies you about, and through which channels\n\
+         \x20 telegram-bot ...       The Telegram bot notifications are sent through\n\
+         \x20 ppmbot ...             PPM Assistant on Telegram: its switch, bot and connected chats\n\
+         \x20 mcp ...                The MCP servers every chat starts with\n\
+         \x20 accounts ...           The Claude and Codex accounts chats rotate across\n\
          \x20 backup [options]       Snapshot the PPM config database now\n\
          \x20 restore [options]      Restore the PPM config database from a snapshot\n\
          \x20 skills ...             Manage and inspect discovered skills & commands\n\
