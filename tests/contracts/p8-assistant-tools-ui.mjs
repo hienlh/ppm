@@ -27,6 +27,7 @@ await runPaired("Assistant screen tools",async kit=>{
   mkdirSync(H+"/.cloudflared",{recursive:true});writeFileSync(H+"/.cloudflared/cert.pem","x");
   mkdirSync(H+"/.ssh",{recursive:true});writeFileSync(H+"/.ssh/config","Host prod\n");
   rmSync(root+"/app/escape-link",{force:true});symlinkSync(root+"/other",root+"/app/escape-link");
+  rmSync(root+"/app/cf-link.pem",{force:true});symlinkSync(H+"/.cloudflared/cert.pem",root+"/app/cf-link.pem");
   rmSync(root+"/dangling-ssh-link",{force:true});symlinkSync(H+"/.ssh/id_missing_key",root+"/dangling-ssh-link");
   const dbFile=root+"/shop-"+label+".db";
   const seed=new Database(dbFile);seed.exec("CREATE TABLE items(id INTEGER PRIMARY KEY,name TEXT);INSERT INTO items VALUES(1,'a'),(2,'b')");seed.close();
@@ -245,6 +246,8 @@ await runPaired("Assistant screen tools",async kit=>{
     "t-untitled-out":{id:"t-untitled-out",type:"editor",title:"Untitled-2",project:null,area:"grid",editor:{untitled:true,special:false,dirty:true,unsaved:{text:"scratch orphan",fromLine:1,toLine:1,totalLines:1}}},
     "t-out-dirty":{id:"t-out-dirty",type:"editor",title:"outside.txt",project:null,area:"grid",editor:{untitled:false,special:false,dirty:true,filePath:root+"/outside.txt",unsaved:{text:"outside draft",fromLine:1,toLine:1,totalLines:1}}},
     "t-priv-dirty":{id:"t-priv-dirty",type:"editor",title:"config",project:null,area:"grid",editor:{untitled:false,special:false,dirty:true,filePath:H+"/.ssh/config",unsaved:{text:"Host secret-prod",fromLine:1,toLine:1,totalLines:1}}},
+    "t-cf-direct":{id:"t-cf-direct",type:"editor",title:"cert.pem",project:null,area:"grid",editor:{untitled:false,special:false,dirty:true,filePath:H+"/.cloudflared/cert.pem",unsaved:{text:"secret cert",fromLine:1,toLine:1,totalLines:1}}},
+    "t-cf-link":{id:"t-cf-link",type:"editor",title:"cf-link.pem",project:"app",area:"grid",editor:{untitled:false,special:false,dirty:true,filePath:"cf-link.pem",unsaved:{text:"linked cert",fromLine:1,toLine:1,totalLines:1}}},
     "t-db-ok":{id:"t-db-ok",type:"database",title:"shop",project:"app",area:"grid",database:{connectionId:shop,sql:"SELECT * FROM items",rows:{columns:["id","name"],rows:[[1,"a"],[2,"b"]],more:true}}},
     "t-db-hidden":{id:"t-db-hidden",type:"database",title:"hidden",project:"app",area:"grid",database:{connectionId:hidden,sql:"SELECT 1",rows:{columns:["x"],rows:[[1]],more:false}}},
     "t-db-file-out":{id:"t-db-file-out",type:"db-query",title:"out.db",project:null,area:"grid",database:{file:{path:root+"/outside.txt"},sql:"SELECT 2"}},
@@ -267,6 +270,8 @@ await runPaired("Assistant screen tools",async kit=>{
     ["ui_read_tab",{tabId:"t-term-unstarted"}],
     ["ui_read_tab",{tabId:"t-term-ended"}],
     ["ui_read_tab",{tabId:"t-git"}],
+    ["ui_read_tab",{tabId:"t-cf-direct"}],
+    ["ui_read_tab",{tabId:"t-cf-link"}],
   ],{describe_tab:describeAns});
 
   await runCard("read_tab: outside and untitled ask in Ask mode",[

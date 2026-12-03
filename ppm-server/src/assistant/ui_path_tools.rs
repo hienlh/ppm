@@ -90,8 +90,29 @@ fn fold_str(s: &str) -> String {
     }
 }
 
+/// Whether a path string is an absolute Windows path (ordinary drive or UNC) for cross-platform validation.
+fn is_win32_abs_str(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+}
+
+/// Whether `raw` is an absolute or tilde-rooted user input path under `win32` rules.
+pub(crate) fn is_input_absolute(raw: &str, win32: bool) -> bool {
+    Path::new(raw).is_absolute()
+        || raw.starts_with('/')
+        || raw.starts_with('~')
+        || (win32 && is_win32_abs_str(raw))
+}
+
 /// Lexical `node:path.resolve(base, raw)`.
-pub(crate) fn normalise_path(base: &Path, raw: &str) -> PathBuf {
+pub(crate) fn normalise_path_for(base: &Path, raw: &str, win32: bool) -> PathBuf {
+    #[cfg(not(windows))]
+    if win32 && is_win32_abs_str(raw) {
+        return PathBuf::from(raw);
+    }
+    let _ = win32;
     let joined = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
@@ -111,42 +132,54 @@ pub(crate) fn normalise_path(base: &Path, raw: &str) -> PathBuf {
 }
 
 /// `resolvePath` from `fs-path-guard.service.ts`: expands bare `~` or `~/` / `~\` against `user_home`.
-pub(crate) fn resolve_user_path(raw: &str, user_home: &Path) -> PathBuf {
+pub(crate) fn resolve_user_path_for(raw: &str, user_home: &Path, win32: bool) -> PathBuf {
     if raw == "~" {
-        return normalise_path(user_home, ".");
+        return normalise_path_for(user_home, ".", win32);
     }
     match raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        Some(rest) => normalise_path(user_home, rest),
-        None => normalise_path(&std::env::current_dir().unwrap_or_default(), raw),
+        Some(rest) => normalise_path_for(user_home, rest, win32),
+        None => normalise_path_for(&std::env::current_dir().unwrap_or_default(), raw, win32),
     }
 }
 
 /// Whether `path` lies inside (or equals) `root`, respecting platform case-folding and native paths.
-fn is_inside_path(root: &Path, path: &Path) -> bool {
+pub(crate) fn path_inside_root(root: &Path, path: &Path, win32: bool) -> bool {
     #[cfg(windows)]
     {
+        let _ = win32;
         crate::storage::platform_win::path_starts_with(path, root)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
-        let r_parts: Vec<String> = root
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect();
-        let p_parts: Vec<String> = path
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect();
-        p_parts.starts_with(&r_parts)
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        path.starts_with(root)
+        #[cfg(test)]
+        if win32 {
+            return path
+                .to_str()
+                .zip(root.to_str())
+                .is_some_and(|(p, r)| crate::storage::platform_win::win_path_starts_with_str(p, r));
+        }
+        let _ = win32;
+        #[cfg(target_os = "macos")]
+        {
+            let r_parts: Vec<String> = root
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect();
+            let p_parts: Vec<String> = path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect();
+            p_parts.starts_with(&r_parts)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            path.starts_with(root)
+        }
     }
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    is_inside_path(a, b) && is_inside_path(b, a)
+fn same_path(a: &Path, b: &Path, win32: bool) -> bool {
+    path_inside_root(a, b, win32) && path_inside_root(b, a, win32)
 }
 
 /// Checks whether a user-supplied absolute path is on a local Windows drive (when `win32`).
@@ -162,16 +195,20 @@ pub(crate) fn is_allowed_input_path(path: &Path, win32: bool) -> bool {
 }
 
 /// Checks whether a canonical filesystem path is on a local Windows drive (preserving native `Path`).
-fn is_allowed_real_path(path: &Path, win32: bool) -> bool {
+/// Allows ordinary drives (`C:\...`) and canonical verbatim drives (`\\?\C:\...`); rejects UNC
+/// (`\\server\share`, `\\?\UNC\...`), device namespace (`\\.\...`), and non-drive paths.
+pub(crate) fn is_allowed_real_path(path: &Path, win32: bool) -> bool {
     if !win32 {
         return true;
     }
     #[cfg(windows)]
     {
         use std::path::Prefix;
+        let mut comps = path.components();
         matches!(
-            path.components().next(),
-            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            (comps.next(), comps.next()),
+            (Some(Component::Prefix(p)), Some(Component::RootDir))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
         )
     }
     #[cfg(not(windows))]
@@ -180,7 +217,7 @@ fn is_allowed_real_path(path: &Path, win32: bool) -> bool {
         let Some(s) = path.to_str() else {
             return false;
         };
-        let stripped = crate::platform::strip_windows_verbatim(s);
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
         let b = stripped.as_bytes();
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
     }
@@ -205,10 +242,18 @@ pub(crate) fn exact_utf8_display_path(path: PathBuf) -> Result<String, String> {
     Ok(crate::platform::strip_windows_verbatim(&exact))
 }
 
-fn nearest_real_folder_in_root(path: &Path, root: &Path) -> Option<PathBuf> {
+fn nearest_real_folder_in_root<F>(
+    path: &Path,
+    root: &Path,
+    win32: bool,
+    canon: &mut F,
+) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
     let mut dir = path.parent()?.to_path_buf();
-    while is_inside_path(root, &dir) {
-        if let Ok(real) = fs::canonicalize(&dir) {
+    while path_inside_root(root, &dir, win32) {
+        if let Ok(real) = canon(&dir) {
             return Some(real);
         }
         let Some(parent) = dir.parent() else {
@@ -269,6 +314,18 @@ pub(crate) fn resolve_reveal_path(
     input: &Value,
     env: &PathEnv,
 ) -> Result<RevealTarget, String> {
+    resolve_reveal_path_with_canon(project, input, env, &mut |p| fs::canonicalize(p))
+}
+
+fn resolve_reveal_path_with_canon<F>(
+    project: &Listed,
+    input: &Value,
+    env: &PathEnv,
+    canon: &mut F,
+) -> Result<RevealTarget, String>
+where
+    F: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
     let Some(text) = input.as_str().filter(|s| !js_trim(s).is_empty()) else {
         return Err(
             "`path` is required: a folder or file of the project, relative to its folder (\".\" for the folder itself)."
@@ -279,18 +336,30 @@ pub(crate) fn resolve_reveal_path(
         return Err("`path` is not a valid path.".into());
     }
     let raw = js_trim(text);
-    let root = normalise_path(&std::env::current_dir().unwrap_or_default(), &project.path);
-    let absolute = if Path::new(raw).is_absolute() || raw.starts_with('/') || raw.starts_with('~') {
-        resolve_user_path(raw, &env.user_home)
+    let root = normalise_path_for(
+        &std::env::current_dir().unwrap_or_default(),
+        &project.path,
+        env.win32,
+    );
+    let absolute = if is_input_absolute(raw, env.win32) {
+        resolve_user_path_for(raw, &env.user_home, env.win32)
     } else {
-        normalise_path(&root, raw)
+        normalise_path_for(&root, raw, env.win32)
     };
     let abs_display = absolute.display().to_string();
-    if !is_inside_path(&root, &absolute) {
+    if !path_inside_root(&root, &absolute, env.win32) {
         return Err(format!(
             "{abs_display} is not inside project \"{}\"; its Explorer shows only the project's own files. Open a file elsewhere with ui_open_tab kind \"file\".",
             project.name
         ));
+    }
+    // Check lexical Windows drive form before any filesystem I/O (matching TS `tabReadRefusal`),
+    // so a registered UNC project never triggers `canonicalize` or SMB traffic.
+    let not_local_drive = || {
+        format!("PPM does not show {abs_display}: it is not on one of this machine's drives.")
+    };
+    if !is_allowed_input_path(&root, env.win32) || !is_allowed_input_path(&absolute, env.win32) {
+        return Err(not_local_drive());
     }
     let rules = Rules::new(&env.ppm_dir, &env.user_home, env.guard.clone());
     if let Some(early) = rules.refusal(&absolute, &absolute) {
@@ -300,9 +369,15 @@ pub(crate) fn resolve_reveal_path(
         return Err(format!("{abs_display} {REVEAL_PRIVATE}"));
     }
 
-    let real_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let real_root = canon(&root).unwrap_or_else(|_| root.clone());
+    if !is_allowed_real_path(&real_root, env.win32) {
+        return Err(not_local_drive());
+    }
     let refuse_real = |where_path: &Path| -> Option<String> {
-        if !is_inside_path(&real_root, where_path) {
+        if !is_allowed_real_path(where_path, env.win32) {
+            return Some(not_local_drive());
+        }
+        if !path_inside_root(&real_root, where_path, env.win32) {
             return Some(format!(
                 "{abs_display} leads outside the project through a link, and its Explorer shows only the project's own files."
             ));
@@ -323,10 +398,10 @@ pub(crate) fn resolve_reveal_path(
         None
     };
 
-    let real = match fs::canonicalize(&absolute) {
+    let real = match canon(&absolute) {
         Ok(r) => r,
         Err(_) => {
-            if let Some(nearest) = nearest_real_folder_in_root(&absolute, &root) {
+            if let Some(nearest) = nearest_real_folder_in_root(&absolute, &root, env.win32, canon) {
                 if let Some(msg) = refuse_real(&nearest) {
                     return Err(msg);
                 }
@@ -341,13 +416,13 @@ pub(crate) fn resolve_reveal_path(
     let _ = exact_utf8_display_path(real.clone())?;
     let meta = fs::metadata(&real).map_err(|_| format!("{abs_display} could not be read."))?;
     let kind = if meta.is_dir() { "folder" } else { "file" };
-    if same_path(&absolute, &root) {
+    if same_path(&absolute, &root, env.win32) {
         return Ok(RevealTarget { path: String::new(), kind: "folder" });
     }
     let Some(parent) = absolute.parent() else {
         return Err(format!("{abs_display} could not be read."));
     };
-    let Ok(real_parent) = fs::canonicalize(parent) else {
+    let Ok(real_parent) = canon(parent) else {
         return Err(refuse_real(&real).unwrap_or_else(|| format!("{abs_display} could not be read.")));
     };
     if let Some(refused) = refuse_real(&real_parent) {
@@ -425,16 +500,13 @@ pub(crate) fn resolve_file_browser_target_blocking(
         return Err("`path` is not a valid path.".into());
     }
     let raw = js_trim(text);
-    let is_abs = Path::new(raw).is_absolute()
-        || raw.starts_with('/')
-        || raw.starts_with('~')
-        || (env.win32 && is_allowed_input_path(Path::new(raw), true));
+    let is_abs = is_input_absolute(raw, env.win32);
     if !is_abs {
         return Err(format!(
             "{raw} is relative; give an absolute path (\"~\" for the home folder)."
         ));
     }
-    let absolute = resolve_user_path(raw, &env.user_home);
+    let absolute = resolve_user_path_for(raw, &env.user_home, env.win32);
     let abs_display = absolute.display().to_string();
 
     if !is_allowed_input_path(&absolute, env.win32) {
@@ -495,6 +567,11 @@ pub(crate) fn resolve_file_browser_target_blocking(
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| absolute.clone()),
             };
+            if !is_allowed_real_path(&start, env.win32) || under_network_root(&start, env.win32) {
+                return Err(format!(
+                    "{abs_display} leads off this machine's drives through a link."
+                ));
+            }
             if let Some(nearest) = nearest_real_folder_any(&start) {
                 if let Some(msg) = refuse_real(&nearest) {
                     return Err(msg);
@@ -655,7 +732,7 @@ pub(crate) async fn ui_open_file_browser_with(
         Ok(Ok(Ok(t))) => t,
         Ok(Ok(Err(e))) => return error_result(&e),
         Ok(Err(_)) | Err(_) => {
-            let abs = resolve_user_path(&raw_for_err, &home_for_err);
+            let abs = resolve_user_path_for(&raw_for_err, &home_for_err, cfg!(windows));
             return error_result(&format!("{} could not be read.", abs.display()));
         }
     };
@@ -720,10 +797,15 @@ mod tests {
         }
     }
 
+    fn ordinary_temp_base(path: &Path) -> PathBuf {
+        let real = fs::canonicalize(path).unwrap();
+        PathBuf::from(exact_utf8_display_path(real).unwrap())
+    }
+
     #[test]
     fn reveal_path_resolves_root_files_folders_and_refuses_outside_and_private() {
         let dir = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(dir.path()).unwrap();
+        let base = ordinary_temp_base(dir.path());
         let proj = base.join("work/app");
         let env = test_env(&base, &proj);
         fs::create_dir_all(proj.join("src")).unwrap();
@@ -765,7 +847,7 @@ mod tests {
     #[test]
     fn open_file_browser_refuses_relative_private_network_and_dangling_ssh_links() {
         let dir = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(dir.path()).unwrap();
+        let base = ordinary_temp_base(dir.path());
         let proj = base.join("work/app");
         let env = test_env(&base, &proj);
         let downloads = env.user_home.join("Downloads");
@@ -818,6 +900,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_drive_checks_accept_local_and_verbatim_disk_and_reject_unc() {
+        assert!(is_allowed_input_path(Path::new(r"C:\work\app"), true));
+        assert!(is_allowed_input_path(Path::new("C:/work/app"), true));
+        assert!(!is_allowed_input_path(Path::new(r"\\?\C:\work\app"), true));
+        assert!(!is_allowed_input_path(Path::new(r"\\server\share\app"), true));
+        assert!(!is_allowed_input_path(Path::new("//server/share/app"), true));
+        assert!(!is_allowed_input_path(Path::new(r"\\?\UNC\server\share\app"), true));
+        assert!(!is_allowed_input_path(Path::new(r"\\.\C:\work\app"), true));
+        assert!(!is_allowed_input_path(Path::new("C:relative.txt"), true));
+        assert!(!is_allowed_input_path(Path::new("/etc/passwd"), true));
+
+        assert!(is_allowed_real_path(Path::new(r"C:\work\app"), true));
+        assert!(is_allowed_real_path(Path::new(r"\\?\C:\work\app"), true));
+        assert!(!is_allowed_real_path(Path::new(r"\\server\share\app"), true));
+        assert!(!is_allowed_real_path(Path::new("//server/share/app"), true));
+        assert!(!is_allowed_real_path(Path::new(r"\\?\UNC\server\share\app"), true));
+        assert!(!is_allowed_real_path(Path::new(r"\\.\C:\work\app"), true));
+        assert!(!is_allowed_real_path(Path::new(r"\\?\GLOBALROOT\Device\LanmanRedirector\s\x"), true));
+        assert!(!is_allowed_real_path(Path::new("C:relative.txt"), true));
+        assert!(!is_allowed_real_path(Path::new("/etc/passwd"), true));
+    }
+
+    #[test]
+    fn reveal_path_rejects_unc_project_before_io_and_local_alias_to_non_drive_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = ordinary_temp_base(dir.path());
+        let proj = base.join("work/app");
+        let mut env = test_env(&base, &proj);
+        env.win32 = true;
+
+        // 1. Registered UNC project: must be rejected before ANY canonicalize/filesystem I/O.
+        let unc_project = Listed {
+            name: "remote".into(),
+            path: r"\\server\share\proj".into(),
+        };
+        let mut canon_calls = 0usize;
+        let err = resolve_reveal_path_with_canon(
+            &unc_project,
+            &json!("src/main.rs"),
+            &env,
+            &mut |_| {
+                canon_calls += 1;
+                panic!("UNC project must be refused before any filesystem I/O");
+            },
+        )
+        .unwrap_err();
+        assert_eq!(canon_calls, 0);
+        assert!(
+            err.contains("PPM does not show") && err.contains("not on one of this machine's drives"),
+            "got: {err}"
+        );
+
+        // 2. Local project whose root resolves through a link/junction to UNC: refused before touching target.
+        let local_project = Listed {
+            name: "local".into(),
+            path: r"C:\work\app".into(),
+        };
+        let mut root_calls = 0usize;
+        let err = resolve_reveal_path_with_canon(
+            &local_project,
+            &json!("src/main.rs"),
+            &env,
+            &mut |p| {
+                root_calls += 1;
+                assert_eq!(p, Path::new(r"C:\work\app"));
+                Ok(PathBuf::from(r"\\?\UNC\server\share\proj"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(root_calls, 1);
+        assert!(
+            err.contains("PPM does not show") && err.contains("not on one of this machine's drives"),
+            "got: {err}"
+        );
+
+        // 3. Local project (canonical VerbatimDisk) with local alias resolving to UNC target: refused before metadata.
+        let mut seen = Vec::new();
+        let err = resolve_reveal_path_with_canon(
+            &local_project,
+            &json!("remote-link"),
+            &env,
+            &mut |p| {
+                seen.push(p.to_path_buf());
+                if p == Path::new(r"C:\work\app") {
+                    Ok(PathBuf::from(r"\\?\C:\work\app"))
+                } else {
+                    Ok(PathBuf::from(r"\\?\UNC\server\share\secret.txt"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            err.contains("PPM does not show") && err.contains("not on one of this machine's drives"),
+            "got: {err}"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_unpaired_surrogate_is_rejected_before_verbatim_strip() {
@@ -826,6 +1007,9 @@ mod tests {
         let mut units: Vec<u16> = r"\\?\C:\work\bad_".encode_utf16().collect();
         units.push(0xD800);
         let invalid = PathBuf::from(OsString::from_wide(&units));
+        // Native Prefix::VerbatimDisk check runs without lossy UTF-8 conversion;
+        // exact_utf8_display_path then refuses the unpaired surrogate before returning.
+        assert!(is_allowed_real_path(&invalid, true));
         assert!(exact_utf8_display_path(invalid).is_err());
         assert_eq!(
             exact_utf8_display_path(PathBuf::from(r"\\?\C:\work\ok.txt")).unwrap(),

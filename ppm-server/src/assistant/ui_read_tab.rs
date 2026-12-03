@@ -22,7 +22,10 @@ use super::{
     project_scope::{resolve_in, Listed},
     settings_write::{not_approved_with, Refusal},
     tab_target::Rules,
-    ui_path_tools::{is_allowed_input_path, normalise_path, resolve_user_path, PathEnv},
+    ui_path_tools::{
+        is_allowed_input_path, is_allowed_real_path, is_input_absolute, normalise_path_for,
+        path_inside_root, resolve_user_path_for, PathEnv,
+    },
 };
 use crate::{
     api,
@@ -514,19 +517,31 @@ fn project_named<'a>(name: Option<&str>, projects: &'a [Listed]) -> Option<&'a L
     resolve_in(&json!(name), projects).ok()
 }
 
-fn real_or_self_native(path: &Path, win32: bool) -> PathBuf {
+fn real_or_self_native_with<F>(path: &Path, win32: bool, canon: &mut F) -> PathBuf
+where
+    F: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
     if !is_allowed_input_path(path, win32) {
         return path.to_path_buf();
     }
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    canon(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn project_holding(real: &Path, projects: &[Listed], win32: bool) -> Option<Listed> {
+fn project_holding_with<F>(real: &Path, projects: &[Listed], win32: bool, canon: &mut F) -> Option<Listed>
+where
+    F: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
     let cwd = std::env::current_dir().unwrap_or_default();
     for p in projects {
-        let proj_abs = normalise_path(&cwd, &p.path);
-        let proj_real = real_or_self_native(&proj_abs, win32);
-        if crate::storage::platform_win::path_starts_with(real, &proj_real) {
+        let proj_abs = normalise_path_for(&cwd, &p.path, win32);
+        if !is_allowed_input_path(&proj_abs, win32) {
+            continue;
+        }
+        let proj_real = real_or_self_native_with(&proj_abs, win32, canon);
+        if !is_allowed_real_path(&proj_real, win32) {
+            continue;
+        }
+        if path_inside_root(&proj_real, real, win32) {
             return Some(p.clone());
         }
     }
@@ -539,14 +554,30 @@ fn locate_file_blocking(
     projects: &[Listed],
     env: &PathEnv,
 ) -> Result<FileLocation, String> {
-    let absolute = if Path::new(file_path).is_absolute()
-        || file_path.starts_with('/')
-        || file_path.starts_with('~')
-        || (env.win32 && is_allowed_input_path(Path::new(file_path), true))
-    {
-        resolve_user_path(file_path, &env.user_home)
+    locate_file_with_canon(file_path, tab_project, projects, env, &mut |p| {
+        fs::canonicalize(p)
+    })
+}
+
+fn locate_file_with_canon<F>(
+    file_path: &str,
+    tab_project: Option<&Listed>,
+    projects: &[Listed],
+    env: &PathEnv,
+    canon: &mut F,
+) -> Result<FileLocation, String>
+where
+    F: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
+    let absolute = if is_input_absolute(file_path, env.win32) {
+        resolve_user_path_for(file_path, &env.user_home, env.win32)
     } else if let Some(proj) = tab_project {
-        normalise_path(Path::new(&proj.path), file_path)
+        let proj_root = normalise_path_for(
+            &std::env::current_dir().unwrap_or_default(),
+            &proj.path,
+            env.win32,
+        );
+        normalise_path_for(&proj_root, file_path, env.win32)
     } else {
         return Err(
             "The tab names its file relative to a project that is not registered in PPM any more."
@@ -557,12 +588,15 @@ fn locate_file_blocking(
     let refused = format!(
         "PPM does not name {abs_display}: it is in a folder PPM keeps private, or not on one of this machine's drives."
     );
-    let rules = Rules::new(&env.ppm_dir, &env.user_home, env.guard.clone());
-    if !is_allowed_input_path(&absolute, env.win32) || rules.refusal(&absolute, &absolute).is_some() {
+    if !is_allowed_input_path(&absolute, env.win32) {
         return Err(refused);
     }
-    let real = real_or_self_native(&absolute, env.win32);
-    if rules.refusal(&absolute, &real).is_some() {
+    let rules = Rules::new(&env.ppm_dir, &env.user_home, env.guard.clone());
+    if rules.refusal(&absolute, &absolute).is_some() {
+        return Err(refused);
+    }
+    let real = real_or_self_native_with(&absolute, env.win32, canon);
+    if !is_allowed_real_path(&real, env.win32) || rules.refusal(&absolute, &real).is_some() {
         return Err(refused);
     }
     if fs::metadata(&real).is_ok_and(|m| m.is_file())
@@ -570,7 +604,7 @@ fn locate_file_blocking(
     {
         return Err(refused);
     }
-    let owner = project_holding(&real, projects, env.win32);
+    let owner = project_holding_with(&real, projects, env.win32, canon);
     let private_store = is_private_path(&absolute, &env.places, &env.project_roots)
         || is_private_path(&real, &env.places, &env.project_roots);
     Ok(FileLocation {
@@ -1159,10 +1193,111 @@ mod tests {
         assert_eq!(db.rows.unwrap().rows.len(), 2);
     }
 
+    #[test]
+    fn locate_file_rejects_unc_input_and_local_alias_to_non_drive_target() {
+        use super::super::private_paths::Places;
+        use super::super::ui_path_tools::exact_utf8_display_path;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = PathBuf::from(exact_utf8_display_path(fs::canonicalize(dir.path()).unwrap()).unwrap());
+        let home = base.join("home");
+        let ppm_dir = home.join(".ppm");
+        fs::create_dir_all(&ppm_dir).unwrap();
+        let env = PathEnv {
+            ppm_dir: ppm_dir.clone(),
+            user_home: home.clone(),
+            places: Places {
+                home: home.clone(),
+                ppm_dir: ppm_dir.clone(),
+                backups: vec![],
+                env: HashMap::new(),
+            },
+            project_roots: vec![PathBuf::from(r"C:\work\app")],
+            guard: None,
+            win32: true,
+        };
+        let local_proj = Listed {
+            name: "app".into(),
+            path: r"C:\work\app".into(),
+        };
+        let unc_proj = Listed {
+            name: "remote".into(),
+            path: r"\\server\share\proj".into(),
+        };
+        let projects = vec![local_proj.clone(), unc_proj.clone()];
+
+        // 1. Direct UNC path and relative path under a registered UNC project: refused before any I/O.
+        let mut calls = 0usize;
+        for (raw, tab_proj) in [
+            (r"\\server\share\secret.txt", None),
+            ("src/a.txt", Some(&unc_proj)),
+        ] {
+            let err = locate_file_with_canon(raw, tab_proj, &projects, &env, &mut |_| {
+                calls += 1;
+                panic!("UNC target must be refused before canonicalize");
+            })
+            .err()
+            .expect("UNC target must be refused");
+            assert!(
+                err.contains("PPM does not name")
+                    && err.contains("not on one of this machine's drives"),
+                "got: {err}"
+            );
+        }
+        assert_eq!(calls, 0);
+
+        // 2. Local path whose canonical target resolves to UNC: refused BEFORE metadata or approval.
+        let mut seen = Vec::new();
+        let err = locate_file_with_canon(
+            r"C:\work\app\alias.txt",
+            Some(&local_proj),
+            &projects,
+            &env,
+            &mut |p| {
+                seen.push(p.to_path_buf());
+                Ok(PathBuf::from(r"\\?\UNC\server\share\secret.txt"))
+            },
+        )
+        .err()
+        .expect("local alias to UNC must be refused");
+        assert_eq!(seen.len(), 1, "must stop right after canonicalizing the target");
+        assert!(
+            err.contains("PPM does not name")
+                && err.contains("not on one of this machine's drives"),
+            "got: {err}"
+        );
+
+        // 3. Local path resolving to canonical VerbatimDisk (`\\?\C:\...`): allowed and matched to local project;
+        //    UNC project in `projects` is skipped without triggering canonicalize.
+        let mut canon_seen = Vec::new();
+        let loc = locate_file_with_canon(
+            r"C:\work\app\ok.txt",
+            Some(&local_proj),
+            &projects,
+            &env,
+            &mut |p| {
+                canon_seen.push(p.to_path_buf());
+                if p == Path::new(r"C:\work\app\ok.txt") {
+                    Ok(PathBuf::from(r"\\?\C:\work\app\ok.txt"))
+                } else if p == Path::new(r"C:\work\app") {
+                    Ok(PathBuf::from(r"\\?\C:\work\app"))
+                } else {
+                    panic!("unexpected canonicalize on {p:?}");
+                }
+            },
+        )
+        .expect("canonical VerbatimDisk target must be allowed");
+        assert_eq!(loc.owner.as_ref().map(|p| p.name.as_str()), Some("app"));
+        assert!(!loc.private_store);
+        assert_eq!(canon_seen.len(), 2);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn full_mode_auto_approves_outside_unsaved_read_but_always_asks_for_private_path() {
+        use super::super::ui_path_tools::exact_utf8_display_path;
         let dir = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(dir.path()).unwrap();
+        let base = PathBuf::from(exact_utf8_display_path(fs::canonicalize(dir.path()).unwrap()).unwrap());
         let ppm_home = base.join("ppm");
         let proj = base.join("proj");
         let outside = base.join("outside.txt");
