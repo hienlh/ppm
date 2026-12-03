@@ -1215,4 +1215,190 @@ mod tests {
         assert_eq!(children[1]["type"], "text");
         assert_eq!(children[1]["content"], "small after 17MiB");
     }
+
+    #[test]
+    fn all_payload_kinds_match_normal_parser_under_and_over_2_mib_in_history_and_live_drain() {
+        let big_3m_write = format!("// đầu file tiếng Việt\n{}\n// cuối file", "w".repeat(3 * 1024 * 1024));
+        let big_3m_text = format!(
+            "<teammate-message teammate_id=\"a\">hidden</teammate-message>\nĐầu bài\n{}\nCuối bài",
+            "t".repeat(3 * 1024 * 1024)
+        );
+        let big_3m_thinking = format!("Suy nghĩ ban đầu\n{}\nKết luận", "k".repeat(3 * 1024 * 1024));
+        let big_3m_result = format!("{}tiếng Việt{}", "r".repeat(49_990), "z".repeat(3 * 1024 * 1024));
+        let big_b64_image = format!("{}==", "A".repeat(3 * 1024 * 1024 - 2));
+
+        // Build each case as raw JSONL line(s) paired with whether it must cross MAX_BUFFERED_LINE_BYTES.
+        // Oversized cases also put large payloads BEFORE `type` / `name` / `id` to test key-order independence.
+        let cases: Vec<(&str, bool, String)> = vec![
+            (
+                "write_tool_use_under_2_mib",
+                false,
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-11-02T12:00:01.000Z",
+                    "message": {"content": [{
+                        "type": "tool_use",
+                        "id": "tu_w_small",
+                        "name": "Write",
+                        "input": {"file_path": "/workspace/small.rs", "content": "fn main() {}", "meta": {"lines": 1, "ok": true}}
+                    }]}
+                })
+                .to_string(),
+            ),
+            (
+                "write_tool_use_over_2_mib",
+                true,
+                format!(
+                    "{{\"message\":{{\"content\":[{{\"input\":{{\"content\":{},\"file_path\":\"/workspace/big.rs\",\"meta\":{{\"lines\":42,\"ok\":true,\"tags\":[\"a\",1.5,null]}}}},\"id\":\"tu_w_big\",\"name\":\"Write\",\"type\":\"tool_use\"}}]}},\"timestamp\":\"2026-11-02T12:00:01.000Z\",\"type\":\"assistant\"}}",
+                    serde_json::to_string(&big_3m_write).unwrap()
+                ),
+            ),
+            (
+                "assistant_text_under_2_mib",
+                false,
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-11-02T12:00:01.000Z",
+                    "message": {"content": [{"type": "text", "text": "<teammate-message teammate_id=\"a\">x</teammate-message>\nXin chào"}]}
+                })
+                .to_string(),
+            ),
+            (
+                "assistant_text_over_2_mib",
+                true,
+                format!(
+                    "{{\"message\":{{\"content\":[{{\"text\":{},\"type\":\"text\"}}]}},\"timestamp\":\"2026-11-02T12:00:01.000Z\",\"type\":\"assistant\"}}",
+                    serde_json::to_string(&big_3m_text).unwrap()
+                ),
+            ),
+            (
+                "assistant_thinking_under_2_mib",
+                false,
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-11-02T12:00:01.000Z",
+                    "message": {"content": [{"type": "thinking", "thinking": "short thought"}]}
+                })
+                .to_string(),
+            ),
+            (
+                "assistant_thinking_over_2_mib",
+                true,
+                format!(
+                    "{{\"message\":{{\"content\":[{{\"thinking\":{},\"type\":\"thinking\"}}]}},\"timestamp\":\"2026-11-02T12:00:01.000Z\",\"type\":\"assistant\"}}",
+                    serde_json::to_string(&big_3m_thinking).unwrap()
+                ),
+            ),
+            (
+                "tool_result_string_under_2_mib",
+                false,
+                json!({
+                    "type": "user",
+                    "timestamp": "2026-11-02T12:00:01.000Z",
+                    "message": {"role": "user", "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tu_r_small",
+                        "is_error": true,
+                        "content": format!("{}{}", "x".repeat(50_000), "overflow")
+                    }]}
+                })
+                .to_string(),
+            ),
+            (
+                "tool_result_string_over_2_mib",
+                true,
+                format!(
+                    "{{\"message\":{{\"role\":\"user\",\"content\":[{{\"content\":{},\"is_error\":true,\"tool_use_id\":\"tu_r_big\",\"type\":\"tool_result\"}}]}},\"timestamp\":\"2026-11-02T12:00:01.000Z\",\"type\":\"user\"}}",
+                    serde_json::to_string(&big_3m_result).unwrap()
+                ),
+            ),
+            (
+                "tool_result_array_image_over_2_mib",
+                true,
+                format!(
+                    "{{\"message\":{{\"role\":\"user\",\"content\":[{{\"content\":[{{\"source\":{{\"data\":\"{}\",\"media_type\":\"image/png\",\"type\":\"base64\"}},\"type\":\"image\"}},{{\"type\":\"text\",\"text\":\"caption\"}}],\"is_error\":false,\"tool_use_id\":\"tu_img_big\",\"type\":\"tool_result\"}}]}},\"timestamp\":\"2026-11-02T12:00:01.000Z\",\"type\":\"user\"}}",
+                    big_b64_image
+                ),
+            ),
+            (
+                "tool_result_output_fallback_over_2_mib",
+                true,
+                format!(
+                    "{{\"message\":{{\"role\":\"user\",\"content\":[{{\"content\":null,\"output\":{},\"is_error\":false,\"tool_use_id\":\"tu_out_big\",\"type\":\"tool_result\"}}]}},\"timestamp\":\"2026-11-02T12:00:01.000Z\",\"type\":\"user\"}}",
+                    serde_json::to_string(&big_3m_result).unwrap()
+                ),
+            ),
+        ];
+
+        let spawn_line = json!({
+            "type": "user",
+            "timestamp": "2026-11-02T12:00:00.000Z",
+            "message": {"role": "user", "content": "spawn prompt"}
+        })
+        .to_string();
+        let after_line = json!({
+            "type": "assistant",
+            "timestamp": "2026-11-02T12:00:02.000Z",
+            "message": {"content": [{"type": "text", "text": "trailing small event"}]}
+        })
+        .to_string();
+
+        for (label, expect_over, line) in cases {
+            assert_eq!(
+                line.len() > MAX_BUFFERED_LINE_BYTES,
+                expect_over,
+                "case {label}: expected over_2_mib={expect_over}, got {} bytes",
+                line.len()
+            );
+
+            // Oracle: normal `AgentTranscriptLineParser::feed` (serde_json + TS tool_result truncation only).
+            let mut oracle_parser = AgentTranscriptLineParser::new(false, MAX_CHILDREN_PER_AGENT);
+            let mut oracle_events: Vec<Value> = Vec::new();
+            for raw in [&spawn_line, &line, &after_line] {
+                oracle_events.extend(oracle_parser.feed(raw).into_iter().map(|t| t.ev));
+            }
+            assert_eq!(oracle_events.len(), 2, "case {label}: oracle should emit payload + trailing event");
+
+            let tmp = tempfile::tempdir().unwrap();
+            let sub = tmp.path().join("subagents");
+            fs::create_dir_all(&sub).unwrap();
+            write_agent(&sub, "r1", json!({"toolUseId": "toolu_PARITY"}), &[]);
+            fs::write(sub.join("agent-n2.meta.json"), json!({"parentAgentId": "r1"}).to_string()).unwrap();
+            let n2_path = sub.join("agent-n2.jsonl");
+
+            // 1. Live path: split the target line across two writes, tick, finish + trailing line, stop_card.
+            let mut spy = NestedSubagentSpy::new(tmp.path().to_path_buf());
+            spy.start_card("toolu_PARITY");
+            let split_at = line.len() / 2;
+            {
+                let mut f = fs::File::create(&n2_path).unwrap();
+                writeln!(f, "{spawn_line}").unwrap();
+                f.write_all(&line.as_bytes()[..split_at]).unwrap();
+            }
+            assert!(spy.tick().is_empty(), "case {label}: partial line must not emit");
+            {
+                let mut f = OpenOptions::new().append(true).open(&n2_path).unwrap();
+                f.write_all(&line.as_bytes()[split_at..]).unwrap();
+                writeln!(f).unwrap();
+                writeln!(f, "{after_line}").unwrap();
+            }
+            let live_events = spy.stop_card("toolu_PARITY");
+            let expected_live: Vec<Value> = oracle_events
+                .iter()
+                .cloned()
+                .map(|ev| stamp_parent_tool_use_id(ev, "toolu_PARITY"))
+                .collect();
+            assert_eq!(live_events, expected_live, "case {label}: live drain must match normal parser identically");
+
+            // 2. History reload path: `merge_subagent_children_values` on the exact same transcript.
+            let mut msgs = vec![json!({
+                "role": "assistant",
+                "content": "",
+                "events": [{"type": "tool_use", "tool": "Agent", "toolUseId": "toolu_PARITY", "input": {}}]
+            })];
+            merge_subagent_children_values(tmp.path(), &mut msgs);
+            let hist_events = msgs[0]["events"][0]["children"].as_array().unwrap();
+            assert_eq!(hist_events, &oracle_events, "case {label}: history reload must match normal parser identically");
+        }
+    }
 }
