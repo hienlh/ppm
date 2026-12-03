@@ -275,21 +275,84 @@ fn detect_bundled_skills_dir() -> Option<PathBuf> {
         }
     }
     let home = storage::data_home_path().ok()?;
-    materialize_embedded_skills(&home.join("bundled-skills").join("skills"))
+    materialize_embedded_skills(&home)
 }
 
-/// Writes the embedded `ppm` skill under `<root>/ppm`, leaving files that already match alone.
-/// `None` when it cannot be written (the skill is then simply not listed, as when TS has no assets).
-fn materialize_embedded_skills(root: &Path) -> Option<PathBuf> {
-    for (rel, content) in super::export::BUNDLED_SKILL_FILES {
-        let dest = root.join("ppm").join(rel);
-        if fs::read(&dest).is_ok_and(|b| b == content.as_bytes()) {
-            continue;
+/// A symlink, or on Windows any reparse point (junction, mount point).
+fn is_link_like(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    meta.file_type().is_symlink() || reparse
+}
+
+/// Walks `rel` below `base`, creating each missing directory one level at a time and refusing any
+/// level that is a link or not a directory, so nothing is ever written through a redirected path.
+fn ensure_real_dirs(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for part in rel.components() {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.is_dir() && !is_link_like(&meta) => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&cur).ok()?,
+            Err(_) => return None,
         }
-        fs::create_dir_all(dest.parent()?).ok()?;
-        fs::write(&dest, content).ok()?;
     }
-    Some(root.to_path_buf())
+    Some(cur)
+}
+
+/// Replaces `dest` with `content` without following a link at `dest`: the bytes go to a new file
+/// (`create_new` never follows a link either) beside it, which is renamed over `dest` — a rename
+/// replaces a final symlink itself instead of writing through it.
+fn publish_file(dest: &Path, content: &[u8]) -> Option<()> {
+    use std::io::Write;
+    let dir = dest.parent()?;
+    let name = dest.file_name()?.to_string_lossy().into_owned();
+    for attempt in 0..16u32 {
+        let tmp = dir.join(format!(".{name}.tmp-{}-{attempt}", std::process::id()));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        let written = file.write_all(content).and_then(|()| file.sync_all());
+        drop(file);
+        if written.is_err() || fs::rename(&tmp, dest).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+        return Some(());
+    }
+    None
+}
+
+/// Writes the embedded `ppm` skill under `<home>/bundled-skills/skills/ppm`, leaving regular files
+/// that already match alone. Returns the skills root, or `None` when a directory on the way is a
+/// link or the files cannot be written (the skill is then simply not listed, as when TS has no
+/// assets).
+fn materialize_embedded_skills(home: &Path) -> Option<PathBuf> {
+    // The PPM dir itself is trusted (`data_home_path` validated it, and users may link it);
+    // only what is below it is checked level by level.
+    storage::platform_win::create_private_dir_all(home).ok()?;
+    let root = ensure_real_dirs(home, Path::new("bundled-skills/skills"))?;
+    for (rel, content) in super::export::BUNDLED_SKILL_FILES {
+        let rel = Path::new(rel);
+        let dir = ensure_real_dirs(&root, &Path::new("ppm").join(rel.parent()?.to_path_buf()))?;
+        let dest = dir.join(rel.file_name()?);
+        let current_matches = fs::symlink_metadata(&dest)
+            .is_ok_and(|m| m.is_file() && !is_link_like(&m))
+            && fs::read(&dest).is_ok_and(|b| b == content.as_bytes());
+        if !current_matches {
+            publish_file(&dest, content.as_bytes())?;
+        }
+    }
+    Some(root)
 }
 
 /// TS `readFileSync(path, "utf-8")`: invalid bytes become U+FFFD instead of failing the read.
@@ -1453,15 +1516,17 @@ mod tests {
     #[test]
     fn the_embedded_ppm_skill_is_written_once_and_listed_as_bundled() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("bundled-skills/skills");
-        let got = materialize_embedded_skills(&root).expect("written");
+        let ppm_home = dir.path().join("ppm-home");
+        fs::create_dir_all(&ppm_home).unwrap();
+        let root = ppm_home.join("bundled-skills/skills");
+        let got = materialize_embedded_skills(&ppm_home).expect("written");
         assert_eq!(got, root);
         for (rel, content) in super::super::export::BUNDLED_SKILL_FILES {
             assert_eq!(fs::read_to_string(root.join("ppm").join(rel)).unwrap(), content);
         }
         // A changed file is repaired, a matching one is left alone.
         fs::write(root.join("ppm/SKILL.md"), "stale").unwrap();
-        materialize_embedded_skills(&root).unwrap();
+        materialize_embedded_skills(&ppm_home).unwrap();
         assert_eq!(
             fs::read_to_string(root.join("ppm/SKILL.md")).unwrap(),
             super::super::export::BUNDLED_SKILL_FILES[0].1
@@ -1481,6 +1546,78 @@ mod tests {
             .active
             .iter()
             .any(|i| i.item.name == "ppm" && i.source == "bundled"));
+    }
+
+    #[cfg(unix)]
+    mod linked_cache {
+        use super::super::*;
+        use std::os::unix::fs::symlink;
+
+        fn sentinel(dir: &Path) -> PathBuf {
+            let p = dir.join("sentinel.txt");
+            fs::write(&p, "do not touch").unwrap();
+            p
+        }
+
+        #[test]
+        fn a_linked_cache_file_is_replaced_not_written_through() {
+            let dir = tempfile::tempdir().unwrap();
+            let ppm_home = dir.path().join("home");
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let secret = sentinel(&outside);
+            materialize_embedded_skills(&ppm_home).expect("first write");
+            let skill = ppm_home.join("bundled-skills/skills/ppm/SKILL.md");
+            fs::remove_file(&skill).unwrap();
+            symlink(&secret, &skill).unwrap();
+
+            materialize_embedded_skills(&ppm_home).expect("repaired");
+
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "do not touch");
+            assert!(!fs::symlink_metadata(&skill).unwrap().file_type().is_symlink());
+            assert_eq!(
+                fs::read_to_string(&skill).unwrap(),
+                super::super::super::export::BUNDLED_SKILL_FILES[0].1
+            );
+            // No temp file is left behind.
+            let leftovers = fs::read_dir(skill.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+                .count();
+            assert_eq!(leftovers, 0);
+        }
+
+        #[test]
+        fn a_linked_directory_on_the_way_is_refused_and_nothing_is_written() {
+            for linked in ["bundled-skills", "bundled-skills/skills", "bundled-skills/skills/ppm", "bundled-skills/skills/ppm/references"] {
+                let dir = tempfile::tempdir().unwrap();
+                let ppm_home = dir.path().join("home");
+                let outside = dir.path().join("outside");
+                fs::create_dir_all(&outside).unwrap();
+                let secret = sentinel(&outside);
+                fs::write(outside.join("SKILL.md"), "outside skill").unwrap();
+                fs::create_dir_all(&ppm_home).unwrap();
+                // Make every level above the link real, then put the link in place.
+                let link = ppm_home.join(linked);
+                if let Some(parent) = link.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                symlink(&outside, &link).unwrap();
+
+                assert!(materialize_embedded_skills(&ppm_home).is_none(), "{linked}");
+
+                assert_eq!(fs::read_to_string(&secret).unwrap(), "do not touch", "{linked}");
+                assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside skill", "{linked}");
+                let created: Vec<_> = fs::read_dir(&outside)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n != "sentinel.txt" && n != "SKILL.md")
+                    .collect();
+                assert!(created.is_empty(), "{linked}: wrote {created:?} through the link");
+            }
+        }
     }
 
     #[test]

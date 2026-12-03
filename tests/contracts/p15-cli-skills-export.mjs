@@ -6,7 +6,7 @@
 //   - Live shell env propagation (`PPM_PROFILE` & `PPM_INSTANCE_ID` overwriting stale parent env on default & dev servers)
 //
 // Strictly isolated inside `bwrap --unshare-all` with scratch HOME / PPM_HOME / PPM_RS_HOME.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const PORTS = {
@@ -398,6 +398,29 @@ for (const side of SIDES) {
       String(bundledParsed?.filePath || "").endsWith("/skills/ppm/SKILL.md"),
     { exitCode: bundledInfo.exitCode, stdout: bundledInfo.stdout.slice(0, 300) },
   );
+
+  // Rust-only: the embedded skill's cache must never be written through a link. Put a symlink
+  // to a scratch sentinel where the cached SKILL.md lives, run a read command, and the sentinel
+  // must be untouched while the link is replaced by the real file.
+  if (side === "rs") {
+    const cacheSkill = "/scratch/rust/bundled-skills/skills/ppm/SKILL.md";
+    const sentinel = "/scratch/sentinel-do-not-touch.txt";
+    writeFileSync(sentinel, "do not touch");
+    rmSync(cacheSkill, { force: true });
+    symlinkSync(sentinel, cacheSkill);
+    const linked = await runCli(side, ["skills", "info", "ppm", "--json"], {
+      env: skillsEnv,
+      cwd: "/scratch",
+    });
+    check(
+      "rs: a symlinked cache file is replaced, never written through",
+      linked.exitCode === 0 &&
+        readFileSync(sentinel, "utf8") === "do not touch" &&
+        !lstatSync(cacheSkill).isSymbolicLink() &&
+        readFileSync(cacheSkill, "utf8").length > 100,
+      { exitCode: linked.exitCode, stderr: linked.stderr.slice(0, 200) },
+    );
+  }
 
   // TS quirk, kept on purpose: `skills` declares `--project` and so does each subcommand, the
   // parent consumes the flag wherever it stands, and the subcommand's own default
