@@ -254,12 +254,18 @@ pub fn decode_voice_hints(content: &str) -> (&str, Option<VoiceHints>) {
     (&content[..at], Some(hints))
 }
 
-/// Strips any trailing PPM user-facing blocks (`reply` → `turnrefs` → `voice-hints`) in TS decode order.
-pub(crate) fn strip_trailing_user_blocks(text: &str) -> String {
+/// Decodes trailing PPM user-facing blocks (`reply` → `turnrefs` → `voice-hints`) in TS decode order,
+/// returning the plain body and any decoded `<ppm-voice-hints-v1>` block.
+pub(crate) fn decode_user_voice_hints(text: &str) -> (String, Option<VoiceHints>) {
     let (after_reply, _) = crate::assistant::provenance::decode_reply(text);
     let (after_refs, _) = crate::tab_tools::decode_turn_refs(after_reply);
-    let (body, _) = decode_voice_hints(&after_refs);
-    body.to_owned()
+    let (body, hints) = decode_voice_hints(&after_refs);
+    (body.to_owned(), hints)
+}
+
+/// Strips any trailing PPM user-facing blocks (`reply` → `turnrefs` → `voice-hints`) in TS decode order.
+pub(crate) fn strip_trailing_user_blocks(text: &str) -> String {
+    decode_user_voice_hints(text).0
 }
 
 /// The comparison key: NFD without combining marks, `đ`/`Đ` as `d`, lower case, letters and digits only (`soundKey`).

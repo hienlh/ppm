@@ -329,6 +329,7 @@ async fn run() -> storage::Result<()> {
         Some(std::sync::Arc::new(move |id|chats.canonical_of(id))),
     );
     assistant::provenance::start((*root).clone());
+    speech::voice_chat_learning::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;

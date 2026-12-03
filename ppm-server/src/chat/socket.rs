@@ -3250,7 +3250,7 @@ impl Turn {
         }
         if let Some(ports)=ports::get(){
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
-                session_id,text,origin:lifecycle_origin,trace_origin,
+                session_id,project_name:self.project.clone(),text,origin:lifecycle_origin,trace_origin,
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
             });
         }
@@ -3553,7 +3553,7 @@ impl Turn {
         }
         if let Some(ports)=ports::get(){
             match event["type"].as_str(){
-                Some("turn_started"|"text"|"tool_use")=>{
+                Some("turn_started"|"text"|"thinking"|"tool_use")=>{
                     let _=ports.lifecycle.send(Lifecycle::Stream{session_id,event:event.clone()});
                 }
                 Some("session_migrated")=>{

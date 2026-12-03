@@ -145,7 +145,7 @@ pub enum Outcome {
 
 #[derive(Clone, Debug)]
 pub enum Lifecycle {
-    UserMessage { session_id: String, text: String, origin: String, trace_origin: Option<String>, image_count: usize },
+    UserMessage { session_id: String, project_name: String, text: String, origin: String, trace_origin: Option<String>, image_count: usize },
     Stream { session_id: String, event: Value },
     TurnEnded {
         session_id: String,
