@@ -216,6 +216,16 @@ async fn run() -> storage::Result<()> {
         import::run_cli(&args[2..], &home)?;
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("backup") {
+        let home = storage::data_home_path()?;
+        database::backup::run_backup_cli(&args[2..], &home).map_err(|e| -> storage::Error { e.into() })?;
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("restore") {
+        let home = storage::data_home()?;
+        database::backup::run_restore_cli(&args[2..], &home).map_err(|e| -> storage::Error { e.into() })?;
+        return Ok(());
+    }
     let home = storage::data_home()?;
     if let Some(sup_opts) = supervisor::parse_supervise_args(&args) {
         return supervisor::run_supervisor(home, sup_opts, args).await;
@@ -421,6 +431,9 @@ async fn run() -> storage::Result<()> {
     specs::manager_hold::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
+    if serve_opts.is_some() || std::env::var_os("PPM_DB_BACKUP_ENABLE").is_some() {
+        tokio::spawn(database::backup::schedule((*root).clone()));
+    }
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));

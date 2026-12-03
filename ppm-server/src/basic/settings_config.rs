@@ -57,51 +57,8 @@ fn file_size_with_wal(path: &Path) -> u64 {
     a.saturating_add(b)
 }
 
-fn backups_dir(home: &Path) -> PathBuf {
-    let user_home = std::env::var_os("HOME").map(PathBuf::from);
-    let is_isolated = match user_home.as_ref() {
-        Some(h) => home != h.join(".ppm") && home != h.join(".ppm-rs"),
-        None => true,
-    };
-    if is_isolated {
-        home.join("backups")
-    } else {
-        user_home.unwrap().join(".ppm-backups")
-    }
-}
-
-fn parse_backup_name(name: &str) -> Option<(String, i64)> {
-    let stem_all = name.strip_suffix(".db")?;
-    let (before_reason, reason) = stem_all.rsplit_once('-')?;
-    if !matches!(reason, "hourly" | "premigrate" | "start" | "manual") {
-        return None;
-    }
-    let (db_stem, stamp) = before_reason.rsplit_once('-')?;
-    if db_stem.is_empty() || stamp.len() != 16 {
-        return None;
-    }
-    let b = stamp.as_bytes();
-    if b[8] != b'T' || b[15] != b'Z' {
-        return None;
-    }
-    if !b[0..8].iter().all(u8::is_ascii_digit) || !b[9..15].iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let iso = format!(
-        "{}-{}-{}T{}:{}:{}Z",
-        &stamp[0..4],
-        &stamp[4..6],
-        &stamp[6..8],
-        &stamp[9..11],
-        &stamp[11..13],
-        &stamp[13..15]
-    );
-    let ts: jiff::Timestamp = iso.parse().ok()?;
-    Some((db_stem.to_string(), ts.as_millisecond()))
-}
-
 fn backups_storage(home: &Path) -> Value {
-    let dir = backups_dir(home);
+    let dir = crate::database::backup::backups_dir(home);
     let db_stem = "ppm-rs";
     let mut count = 0u64;
     let mut total_bytes = 0u64;
@@ -111,9 +68,10 @@ fn backups_storage(home: &Path) -> Value {
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some((stem, _)) = parse_backup_name(&name) else {
+            let Some(parsed) = crate::database::backup::parse_backup_name(&name) else {
                 continue;
             };
+            let stem = parsed.db_stem;
             let Ok(meta) = std::fs::metadata(entry.path()) else {
                 continue;
             };

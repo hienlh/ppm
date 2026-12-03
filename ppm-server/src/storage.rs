@@ -95,7 +95,7 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
             _ => (),
         }
     }
-    let db = Connection::open(path)?;
+    let db = Connection::open(&path)?;
     // Set busy_timeout before any pragma or statement so concurrent openers never fail in 0 ms.
     db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -105,6 +105,7 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
         db.execute_batch("PRAGMA foreign_keys=ON;")?;
         return Ok(db);
     }
+    crate::database::backup::backup_before_migrations(&db, &path, version, SCHEMA_VERSION);
     db.query_row("PRAGMA journal_mode=WAL;", [], |_| Ok(()))?;
     db.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL, image TEXT, filters TEXT);
