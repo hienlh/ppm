@@ -233,16 +233,6 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 .and_then(|oid| by_id.get(oid))
                 .map(|&idx| &all_rows[idx]);
 
-            // If this row is an orphan alias whose target didn't exist in session_metadata,
-            // keep row.session_id as row_id and migrated_to as live_id.
-            let (row_id, live_id) = if let Some(o) = orig {
-                (o.session_id.clone(), row.session_id.clone())
-            } else if let Some(ref target) = row.migrated_to {
-                (row.session_id.clone(), target.clone())
-            } else {
-                (row.session_id.clone(), row.session_id.clone())
-            };
-
             let Ok(project) = resolve_project(row, orig) else {
                 orphan_count += 1;
                 continue;
@@ -253,6 +243,28 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                     .as_deref()
                     .or_else(|| orig.and_then(|o| o.provider_id.as_deref())),
             );
+            let has_mapping_table = matches!(provider, "codex" | "antigravity" | "cursor");
+
+            // Mapped providers (`codex`, `antigravity`, `cursor`) keep `orig` as `row_id` and
+            // store `orig -> live` in their provider mapping table.
+            // Unmapped providers (especially `claude`) have no provider mapping table, so their
+            // `chat_sessions.id` must preserve `live_id` across import, list, transcript lookup,
+            // and Assistant main resolution.
+            let (row_id, live_id) = if let Some(o) = orig {
+                if has_mapping_table {
+                    (o.session_id.clone(), row.session_id.clone())
+                } else {
+                    (row.session_id.clone(), row.session_id.clone())
+                }
+            } else if let Some(ref target) = row.migrated_to {
+                if has_mapping_table {
+                    (row.session_id.clone(), target.clone())
+                } else {
+                    (target.clone(), target.clone())
+                }
+            } else {
+                (row.session_id.clone(), row.session_id.clone())
+            };
 
             // Title precedence (matches TS): ts_titles[live_id] → on-disk transcript/rollout title
             // → provider default. Never `last_known_title`, never the pre-migration `orig` title.
@@ -370,6 +382,11 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
                 }
             }
             live_to_row_id.insert(live_id.clone(), row_id.clone());
+            if let Some(o) = orig {
+                live_to_row_id
+                    .entry(o.session_id.clone())
+                    .or_insert_with(|| row_id.clone());
+            }
             sessions_count += 1;
 
             // Provider mapping tables (matches `chat/sessions.rs` and `basic/sessions.rs`)

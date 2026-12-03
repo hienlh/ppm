@@ -195,7 +195,7 @@ struct ListedRow {
     json: Value,
 }
 
-fn list_sessions_inner(
+pub(crate) fn list_sessions_inner(
     db: &rusqlite::Connection,
     home: &std::path::Path,
     name: &str,
