@@ -114,8 +114,8 @@ pub(crate) fn import_db(src: &Connection, tx: &Connection) -> Result<Counts> {
     })
 }
 
-/// Standalone helper for unit tests; in full `run_import`, `import/mod.rs` stages and publishes
-/// `account.key` via `StagingBundle` before any family runs.
+/// Standalone helper for unit tests; in full `run_import`, `import/mod.rs` copies
+/// `account.key` into the offline staging directory before publishing `<dest>`.
 #[cfg(test)]
 pub(crate) fn import_files(src_home: &std::path::Path, dst_home: &std::path::Path) -> Result<bool> {
     super::copy_private_file(
