@@ -837,6 +837,13 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                 Ok(_) => {}
                 Err(e) => eprintln!("[assistant-cards] could not settle the cards a restart left: {e}"),
             }
+            match crate::org::sweep_stale_rules_cards_in_db(&mut db, now) {
+                Ok(swept) if !swept.is_empty() => {
+                    eprintln!("[assistant-cards] {} rules card(s) closed: their layer no longer holds the change", swept.len());
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[assistant-cards] could not check the open rules cards: {e}"),
+            }
         }
         Err(e) => eprintln!("[assistant-cards] could not open database for startup sweep: {e}"),
     }

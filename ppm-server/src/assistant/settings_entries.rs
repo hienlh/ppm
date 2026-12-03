@@ -41,9 +41,9 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out. The rest — instructions,
 /// providers, MCP servers — must always be sent.
-const KEPT_WHEN_UNNAMED: [&str; 14] = [
+const KEPT_WHEN_UNNAMED: [&str; 15] = [
     "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "persona", "auto_readonly_commands", "act_on_own",
-    "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs",
+    "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval",
 ];
 
 fn row(db: &Connection, key: &str) -> Value {
@@ -342,6 +342,11 @@ fn assistant_rows() -> Vec<Entry> {
             |s| s.get("permission_mode").cloned().unwrap_or(Value::Null), |s, v| s["permission_mode"] = v.clone(),
         )
         .reason(ASSISTANT_PERMISSIONS),
+        assistant_row(
+            "rule_changes_need_approval", "AI rule changes wait for my approval", card, BOOL(),
+            |s| s["rule_changes_need_approval"].clone(), |s, v| s["rule_changes_need_approval"] = v.clone(),
+        )
+        .reason("It decides whether an AI can change rules without you"),
         assistant_row("act_on_own", "Let the Assistant act on its own", card, BOOL(), |s| s["act_on_own"].clone(), |s, v| s["act_on_own"] = v.clone()).reason(ASSISTANT_PERMISSIONS),
         assistant_row("auto_readonly_commands", "Run read-only commands without asking", card, BOOL(), |s| s["auto_readonly_commands"].clone(), |s, v| s["auto_readonly_commands"] = v.clone())
             .reason(ASSISTANT_PERMISSIONS),
@@ -851,7 +856,7 @@ mod tests {
         assert_eq!(body["digest"], json!({"enabled":true,"time":"06:00"}));
         assert_eq!(body["instructions"], "hi", "required fields are sent as stored");
         assert_eq!(body["mcp_servers"][0]["env"]["K"], "secret", "a saved secret goes back in-process so it is kept");
-        for kept in ["act_on_own", "permission_mode", "quiet_hours", "persona", "restart_news"] {
+        for kept in ["act_on_own", "permission_mode", "quiet_hours", "persona", "restart_news", "rule_changes_need_approval"] {
             assert!(body.get(kept).is_none(), "{kept} is left out so a switch flipped elsewhere is not put back");
         }
         let body = (entry(&db, "assistant.act_on_own").write)(&db, &json!(false)).body;

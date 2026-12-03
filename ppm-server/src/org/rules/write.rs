@@ -1,11 +1,30 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+pub(super) const ORG_RULES_LAYER_MAX_BYTES: usize = 4 * 1024;
+pub(super) const ORG_RULES_PROJECT_LAYER_MAX_BYTES: usize = 16 * 1024;
+pub(super) const ORG_RULES_MERGED_MAX_BYTES: usize = 32 * 1024;
+
+fn layer_max_bytes(kind: &str) -> usize {
+    if kind == "project" {
+        ORG_RULES_PROJECT_LAYER_MAX_BYTES
+    } else {
+        ORG_RULES_LAYER_MAX_BYTES
+    }
+}
+
 pub(super) fn check_limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Result<(), Failure> {
     let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.0);
-    if text.len() > 4096 && text.len() > base.len() {
+    let max = layer_max_bytes(kind);
+    if text.len() > max && text.len() > base.len() {
+        let who = if kind == "project" {
+            "The project layer of rules"
+        } else {
+            "A layer of rules"
+        };
         return Err(api::bad(format!(
-            "A layer of rules holds at most 4.0 KB; this one is {}. Shorten it.",
+            "{who} holds at most {}; this one is {}. Shorten it.",
+            kb(max),
             kb(text.len())
         )));
     }
@@ -26,12 +45,16 @@ pub(super) fn check_limits(db: &Connection, kind: &str, id: &str, text: &str, ba
             layers[index]["lines"] = json!(layer::count_lines(text));
             layers[index]["added"] = json!([]);
             let new = merged::compose(&layers).len();
-            if new > 16384 && new > old {
+            if new > ORG_RULES_MERGED_MAX_BYTES && new > old {
                 let mut name = layer::chat_label(db, &agent.id)?;
                 if child {
                     name = format!("a chat {name} starts");
                 }
-                return Err(api::bad(format!("{name} would be sent {} of rules, over the 16.0 KB one chat receives. Shorten this layer or another one that applies to it.",kb(new))));
+                return Err(api::bad(format!(
+                    "{name} would be sent {} of rules, over the {} one chat receives. Shorten this layer or another one that applies to it.",
+                    kb(new),
+                    kb(ORG_RULES_MERGED_MAX_BYTES)
+                )));
             }
         }
     }
@@ -109,7 +132,7 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
         Some(key) => Some(s.rules_guard.lock(key).await),
         None => None,
     };
-    let (response,cards,managed_project)=api::db(s.clone(),move|db|{
+    let result = api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (kind,id,before)=if let Some(name)=&project {
             let key=crate::assistant::manager_project_key(&tx,name)?;
@@ -228,10 +251,20 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
         }
         tx.commit()?;
         Ok((response,cards,managed_name))
-    }).await?;
+    }).await;
+    let (response,cards,managed_project) = match result {
+        Ok(ok) => ok,
+        Err(e) => {
+            if decision && e.1 == "That rules change is no longer waiting" {
+                review::sweep_stale_rules_cards(&s).await;
+            }
+            return Err(e);
+        }
+    };
     for (card,waiting,change) in cards {
         crate::assistant::card_store::announce(&s,&card,waiting,change).await;
     }
+    review::sweep_stale_rules_cards(&s).await;
     if let Some(name) = managed_project {
         crate::assistant::announce_managers_for(&s, &[name]).await;
     }

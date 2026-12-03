@@ -85,25 +85,62 @@ pub(crate) async fn call(
 
 fn propose_answer(o: ProposeOutcome) -> Value {
     match o {
-        ProposeOutcome::Applied { layer, lines } => json_result(
-            json!({
-                "applied": true,
-                "layer": layer,
-                "lines": lines.len(),
-                "note": "PPM checked these lines and they only add caution, so they are in force from your next turn. They are listed apart from the rules the user approved, and the user was told.",
-            }),
-            false,
-        ),
-        ProposeOutcome::Held { layer, reason, .. } => json_result(
-            json!({
-                "applied": false,
-                "held": true,
-                "layer": layer,
-                "reason": reason,
-                "note": "This change is not in force: PPM could not call every line a restriction, so the user got a card and decides. Carry on under the rules you have; do not propose it again while the card waits.",
-            }),
-            false,
-        ),
+        ProposeOutcome::Applied {
+            layer,
+            added,
+            removed,
+            withdrew,
+        } => {
+            let extra = if withdrew {
+                " A change that was waiting for the user on this layer was withdrawn by this one: if its lines are still wanted, propose them again."
+            } else {
+                ""
+            };
+            json_result(
+                json!({
+                    "applied": true,
+                    "layer": layer,
+                    "added": added.len(),
+                    "removed": removed.len(),
+                    "note": format!("The change is in force from your next turn. The user was told on a card and can restore an earlier version from the layer's history.{extra}"),
+                }),
+                false,
+            )
+        }
+        ProposeOutcome::Held {
+            layer,
+            reason,
+            lines,
+            added,
+            removed,
+            withdrew,
+            ..
+        } => {
+            let extra = if withdrew {
+                " A change that was waiting for the user on this layer was withdrawn by this one: if its lines are still wanted, propose them again."
+            } else {
+                ""
+            };
+            let base = match reason {
+                "duty" => "The lines in `waiting` order an action, and other chats read this layer as PPM's own rules, so they wait for the user, who got a card. New lines that do not are in force; lines you removed stay until the user decides. Do not propose those lines again while the card waits.",
+                "approval_required" => "Nothing of this change is in force: the user asked to approve every rule change an AI makes, and got a card with the whole change. Carry on under the rules you have; do not propose it again while the card waits.",
+                "hidden_characters" => "The lines in `waiting` hold characters nobody can see, so they wait for the user, who got a card. Write rules as plain text.",
+                _ => "PPM could not check whether the new lines order an action, so they wait for the user, who got a card; lines you removed stay until the user decides. Do not propose them again while the card waits.",
+            };
+            json_result(
+                json!({
+                    "applied": !added.is_empty() || !removed.is_empty(),
+                    "held": true,
+                    "layer": layer,
+                    "reason": reason,
+                    "waiting": lines,
+                    "added": added.len(),
+                    "removed": removed.len(),
+                    "note": format!("{base}{extra}"),
+                }),
+                false,
+            )
+        }
         ProposeOutcome::AlreadyHeld { layer } => json_result(
             json!({
                 "applied": false,

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 pub(crate) fn routes() -> Router<Server> {
     use axum::routing::post;
     Router::new().route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
+        .route("/api/assistant/cards/{id}/rules-change",get(rules_change))
         .route("/api/assistant/cards/{id}/answer",post(answer))
         .route("/api/assistant/cards/{id}/ok",post(ok_route))
         .route("/api/assistant/cards/{id}/choose",post(choose_route))
@@ -72,6 +73,19 @@ async fn restore(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
     let live=card_live::Live::open(s).await;
     Ok(changed(card_actions::restore_card(&id,&live).await))
 }
+async fn rules_change(State(s):State<Server>,Path(id):Path<String>)->Reply{
+    card_id(&id)?;
+    api::db(s,move|db|{
+        let Some(card)=card_store::read(db,&id)? else{
+            return Err(Failure(StatusCode::NOT_FOUND,"No such rules change".into()));
+        };
+        if card["kind"]!="rules_change"{
+            return Err(Failure(StatusCode::NOT_FOUND,"No such rules change".into()));
+        }
+        let change=crate::org::review_rules_change(db,&card)?;
+        Ok(api::ok(json!({"card":card,"change":change})))
+    }).await
+}
 
 /// The person's device and how the request reached PPM, for the session trace.
 fn actor_of(headers:&axum::http::HeaderMap,body:&Value)->card_actions::Actor{
@@ -105,7 +119,7 @@ async fn ok_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract
 async fn choose_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Choose).await}
 async fn reply_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Reply).await}
 
-pub(super) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
+pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
     let string=|name:&str|row.get::<_,String>(name);
     let optional=|name:&str|row.get::<_,Option<String>>(name);
     let mut payload:Value=optional("payload_json")?.and_then(|s|serde_json::from_str(&s).ok()).unwrap_or(json!({}));

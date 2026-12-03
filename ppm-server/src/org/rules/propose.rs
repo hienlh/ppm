@@ -6,7 +6,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 pub(crate) const ORG_PROPOSE_REASON_MAX: usize = 400;
-pub(crate) const ORG_PROPOSE_TEXT_MAX_BYTES: usize = 8 * 1024;
+pub(crate) const ORG_PROPOSE_TEXT_MAX_BYTES: usize = 16 * 1024;
+
+const RESTORE_TEXT: &str = "In force now. To undo it, restore an earlier version from the layer's History on the Rules screen.";
 
 const CHANGED_MEANWHILE: &str =
     "The layer was changed while your lines were being checked. Read your rules again and propose again.";
@@ -21,12 +23,18 @@ pub(crate) struct ProposeCaller {
 pub(crate) enum ProposeOutcome {
     Applied {
         layer: String,
-        lines: Vec<String>,
+        added: Vec<String>,
+        removed: Vec<String>,
+        withdrew: bool,
     },
     Held {
         layer: String,
         reason: &'static str,
         hash: String,
+        lines: Vec<String>,
+        added: Vec<String>,
+        removed: Vec<String>,
+        withdrew: bool,
     },
     AlreadyHeld {
         layer: String,
@@ -104,7 +112,7 @@ fn parse_text(args: &Value) -> Result<ParsedText, ProposeError> {
         })?;
     if text.len() > ORG_PROPOSE_TEXT_MAX_BYTES {
         return Err(ProposeError::Refusal(format!(
-            "`text` is over {} KB; a layer of rules holds at most 4 KB, so send fewer, shorter lines.",
+            "`text` is over {} KB; a layer of rules holds at most 4 KB (the project layer 16 KB), so send fewer, shorter lines.",
             ORG_PROPOSE_TEXT_MAX_BYTES / 1024
         )));
     }
@@ -159,13 +167,18 @@ fn appended(accepted: &str, text: &str) -> Option<String> {
     }
 }
 
-fn base_of(stored: Option<&guard::StoredRules>) -> &str {
-    stored
-        .and_then(|s| s.accepted.as_deref().or(s.approved.as_deref()))
-        .unwrap_or("")
+/// `accepted` whole, with the lines of `added` that are not in `held` on the end.
+fn keep_and_add(accepted: &str, added: &[String], held: &[String]) -> String {
+    let waiting: HashSet<String> = held.iter().map(|l| diff::normalize_line(l)).collect();
+    let keep: Vec<&str> = added
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !waiting.contains(&diff::normalize_line(line)))
+        .collect();
+    appended(accepted, &keep.join("\n")).unwrap_or_else(|| accepted.to_owned())
 }
 
-fn proposal_hash(kind: &str, id: &str, base: &str, next: &str) -> String {
+pub(super) fn proposal_hash(kind: &str, id: &str, base: &str, next: &str) -> String {
     let digest = Sha256::digest(format!("{kind}/{id}\0{base}\0{next}").as_bytes());
     format!("b:{digest:x}")
 }
@@ -175,7 +188,7 @@ fn unchanged_stored(cur: &guard::StoredRules, before: Option<&guard::StoredRules
         && cur.accepted == before.and_then(|b| b.accepted.clone())
 }
 
-fn read_org_rules_row(
+pub(super) fn read_org_rules_row(
     db: &Connection,
     kind: &str,
     id: &str,
@@ -462,26 +475,24 @@ enum Snapshot {
         approved: String,
         accepted: String,
         next: String,
-        org_enabled: bool,
+        wait_all: bool,
     },
 }
 
-enum Judged {
-    Accept {
-        lines: Vec<String>,
-    },
-    Hold {
-        reason: &'static str,
-        detail: Option<String>,
-    },
+#[derive(Clone)]
+struct HeldPart {
+    reason: &'static str,
+    lines: Vec<String>,
+    detail: Option<String>,
 }
 
-enum HoldTx {
+enum WriteTx {
     Moved,
-    AlreadyHeld,
     Stored {
+        withdrew: bool,
         withdrawn: Vec<(Value, bool)>,
-        created: Option<Value>,
+        note_card: Option<Value>,
+        held_card: Option<Value>,
     },
 }
 
@@ -491,7 +502,7 @@ pub(crate) async fn propose(
     caller: ProposeCaller,
     args: Value,
 ) -> Result<ProposeOutcome, ProposeError> {
-    let (resolved, parsed, managed) = api::db(s.clone(), move |db| {
+    let (resolved, parsed, by_chat, managed) = api::db(s.clone(), move |db| {
         if !enabled(db)? {
             return Ok(Err(ProposeError::Refusal(
                 "The agent org chart is turned off".into(),
@@ -508,6 +519,18 @@ pub(crate) async fn propose(
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
         };
+        // Named by its title in the chart, never its chat title: the note reaches Telegram, where a
+        // project set to "title" must not show what a chat is called.
+        let self_id = members::canonical(db, &caller.session_id)?;
+        let by_chat = members::row_optional(db, &self_id)?
+            .and_then(|m| m["title"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| {
+                if resolved.actor == "manager" {
+                    "The project's manager chat".to_owned()
+                } else {
+                    "An agent".to_owned()
+                }
+            });
         let managed = if resolved.kind == "project" {
             let row: Option<(String, String, String)> = db
                 .query_row(
@@ -528,7 +551,7 @@ pub(crate) async fn propose(
         } else {
             None
         };
-        Ok(Ok((resolved, parsed, managed)))
+        Ok(Ok((resolved, parsed, by_chat, managed)))
     })
     .await
     .map_err(ProposeError::from)??;
@@ -538,13 +561,14 @@ pub(crate) async fn propose(
         None => None,
     };
 
-    decide(s, resolved, parsed, managed).await
+    decide(s, resolved, parsed, by_chat, managed).await
 }
 
 async fn decide(
     s: &Server,
     resolved: ResolvedScope,
     parsed: ParsedText,
+    by_chat: String,
     managed: Option<ManagedInfo>,
 ) -> Result<ProposeOutcome, ProposeError> {
     let kind = resolved.kind;
@@ -560,7 +584,6 @@ async fn decide(
         let mode = parsed.mode;
         api::db(s.clone(), move |db| {
             let label = layer::label(db, kind, &id)?;
-            let org_enabled = enabled(db)?;
             let before = read_stored(db, kind, &id)?;
             let mut approved = before
                 .as_ref()
@@ -603,6 +626,13 @@ async fn decide(
                 }
                 return Err(Failure(status, msg));
             }
+            if diff::held_change_lines(&accepted, &next)
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            {
+                return Ok(Ok(Snapshot::Unchanged(label)));
+            }
+            let wait_all = crate::assistant::settings::ai_rule_changes_wait_for_approval(db);
             let pname = match &project_key {
                 Some(pk) => Some(project_name(db, pk)?),
                 None => None,
@@ -614,7 +644,7 @@ async fn decide(
                 approved,
                 accepted,
                 next,
-                org_enabled,
+                wait_all,
             }))
         })
         .await
@@ -628,7 +658,7 @@ async fn decide(
         approved,
         accepted,
         next,
-        org_enabled,
+        wait_all,
     } = snapshot
     else {
         let Snapshot::Unchanged(layer) = snapshot else {
@@ -637,290 +667,350 @@ async fn decide(
         return Ok(ProposeOutcome::Unchanged { layer });
     };
 
-    let judged = match diff::classify_rules_change(&accepted, &next) {
-        diff::RulesChange::Same => return Ok(ProposeOutcome::Unchanged { layer: label }),
-        diff::RulesChange::Hold { reason, .. } => Judged::Hold {
-            reason,
+    let (added_lines, _, added_headings) = diff::annotated(&accepted, &next);
+    let added_all: Vec<(String, Option<String>)> =
+        added_lines.into_iter().zip(added_headings).collect();
+    let hidden: Vec<String> = added_all
+        .iter()
+        .filter(|(l, _)| diff::has_hidden_char(l))
+        .map(|(l, _)| l.clone())
+        .collect();
+    let mut held: Option<HeldPart> = None;
+    if wait_all {
+        let lines: Vec<String> = if !added_all.is_empty() {
+            added_all.iter().map(|(l, _)| l.clone()).collect()
+        } else {
+            diff::changes(&accepted, &next).1
+        };
+        held = Some(HeldPart {
+            reason: "approval_required",
+            lines,
             detail: None,
-        },
-        diff::RulesChange::Additions(lines) => {
-            let reaches_others = org_enabled && kind != "self";
-            match guard::check_added_lines(s, &approved, &accepted, &next, reaches_others).await {
-                guard::CheckVerdict::Accept => Judged::Accept { lines },
-                guard::CheckVerdict::Hold { reason, detail } => Judged::Hold { reason, detail },
+        });
+    } else if kind != "self" {
+        let visible: Vec<(String, Option<String>)> = added_all
+            .into_iter()
+            .filter(|(l, _)| !diff::has_hidden_char(l))
+            .collect();
+        match guard::check_for_duties(s, &approved, &visible).await {
+            guard::DutyCheckResult::Ok => {}
+            guard::DutyCheckResult::Duty(mut lines) => {
+                lines.extend(hidden.iter().cloned());
+                held = Some(HeldPart {
+                    reason: "duty",
+                    lines,
+                    detail: None,
+                });
+            }
+            guard::DutyCheckResult::Failed { mut lines, detail } => {
+                lines.extend(hidden.iter().cloned());
+                held = Some(HeldPart {
+                    reason: "check_failed",
+                    lines,
+                    detail: Some(detail),
+                });
             }
         }
-    };
+    }
+    if held.is_none() && !hidden.is_empty() {
+        held = Some(HeldPart {
+            reason: "hidden_characters",
+            lines: hidden,
+            detail: None,
+        });
+    }
 
-    match judged {
-        Judged::Accept { lines } => {
-            // Pre-check before writing `.ppm/manager.md` so an already-moved layer never touches disk.
-            let still_same = {
-                let id = id.clone();
-                let before = before.clone();
-                api::db(s.clone(), move |db| {
-                    let cur = read_stored(db, kind, &id)?.unwrap_or_default();
-                    Ok(unchanged_stored(&cur, before.as_ref()))
-                })
-                .await
-                .map_err(ProposeError::from)?
+    // With part of it held, keep every line in force and only add the non-held added lines so a
+    // removed/reworded line stays in force until the user approves its replacement.
+    let applied = if wait_all {
+        accepted.clone()
+    } else if let Some(ref h) = held {
+        let (added_since, _) = diff::changes(&accepted, &next);
+        keep_and_add(&accepted, &added_since, &h.lines)
+    } else {
+        next.clone()
+    };
+    let (added, removed) = diff::changes(&accepted, &applied);
+    let changes_now = !added.is_empty() || !removed.is_empty();
+    let in_force = if changes_now { &applied } else { &accepted };
+    let hash = held.as_ref().map(|_| proposal_hash(kind, &id, in_force, &next));
+    if held.is_some()
+        && !changes_now
+        && before.as_ref().and_then(|b| b.pending_hash.as_deref()) == hash.as_deref()
+    {
+        return Ok(ProposeOutcome::AlreadyHeld { layer: label });
+    }
+
+    // Pre-check before writing `.ppm/manager.md` so an already-moved layer never touches disk.
+    let still_same = {
+        let id = id.clone();
+        let before = before.clone();
+        api::db(s.clone(), move |db| {
+            let cur = read_stored(db, kind, &id)?.unwrap_or_default();
+            Ok(unchanged_stored(&cur, before.as_ref()))
+        })
+        .await
+        .map_err(ProposeError::from)?
+    };
+    if !still_same {
+        return Err(ProposeError::Refusal(CHANGED_MEANWHILE.into()));
+    }
+    if let (Some(ref m), true) = (&managed, changes_now) {
+        if managed_file::tracked_status(&m.project_path).await != "untracked" {
+            return Err(ProposeError::Refusal(format!(
+                "The rules could not be saved: {}",
+                guard::UNTRACK_MESSAGE
+            )));
+        }
+        let path = std::path::PathBuf::from(&m.project_path);
+        let next_file = applied.clone();
+        let wrote = tokio::task::spawn_blocking(move || {
+            managed_file::write_rules_file(&path, &next_file)
+        })
+        .await
+        .map_err(|e| ProposeError::Internal(e.to_string()))?;
+        if wrote.is_err() {
+            return Err(ProposeError::Refusal(
+                "The rules could not be saved: Could not write .ppm/manager.md".into(),
+            ));
+        }
+    }
+
+    let diff_lines = held.as_ref().and_then(|_| diff::held_change_lines(in_force, &next));
+    let outcome = {
+        let id = id.clone();
+        let before = before.clone();
+        let applied_db = applied.clone();
+        let next_db = next.clone();
+        let hash_db = hash.clone();
+        let held_db = held.clone();
+        let added_db = added.clone();
+        let removed_db = removed.clone();
+        let label_db = label.clone();
+        let by_chat_db = by_chat.clone();
+        let pname_db = pname.clone();
+        let pkey_db = project_key.clone();
+        let managed_db = managed.clone();
+        let note_db = parsed.reason.clone();
+        api::db(s.clone(), move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let cur = read_stored(&tx, kind, &id)?.unwrap_or_default();
+            if !unchanged_stored(&cur, before.as_ref()) {
+                return Ok(WriteTx::Moved);
+            }
+            let replaced = cur
+                .pending_hash
+                .clone()
+                .filter(|h| !h.is_empty() && Some(h.as_str()) != hash_db.as_deref());
+            let withdrew = replaced.is_some();
+            let mut updated = cur;
+            if changes_now {
+                updated.approved = updated
+                    .approved
+                    .as_deref()
+                    .map(|a| diff::approved_lines_kept(a, &applied_db));
+                updated.accepted = Some(applied_db.clone());
+            }
+            updated.proposed = held_db.as_ref().map(|_| next_db.clone());
+            updated.pending_hash = hash_db.clone();
+            let (change_kind, history_text) = if held_db.is_some() && !changes_now {
+                ("ai_proposed", next_db.as_str())
+            } else {
+                ("ai_added", applied_db.as_str())
             };
-            if !still_same {
-                return Err(ProposeError::Refusal(CHANGED_MEANWHILE.into()));
-            }
-            if let Some(ref m) = managed {
-                if managed_file::tracked_status(&m.project_path).await != "untracked" {
-                    return Err(ProposeError::Refusal(format!(
-                        "The rules could not be saved: {}",
-                        guard::UNTRACK_MESSAGE
-                    )));
-                }
-                let path = std::path::PathBuf::from(&m.project_path);
-                let next_file = next.clone();
-                let wrote = tokio::task::spawn_blocking(move || {
-                    managed_file::write_rules_file(&path, &next_file)
-                })
-                .await
-                .map_err(|e| ProposeError::Internal(e.to_string()))?;
-                if wrote.is_err() {
-                    return Err(ProposeError::Refusal(
-                        "The rules could not be saved: Could not write .ppm/manager.md".into(),
-                    ));
-                }
-            }
-            let stored_card = {
-                let id = id.clone();
-                let before = before.clone();
-                let next_db = next.clone();
-                let lines_db = lines.clone();
-                let label_db = label.clone();
-                let pname_db = pname.clone();
-                let pkey_db = project_key.clone();
-                let managed_db = managed.clone();
-                api::db(s.clone(), move |db| {
-                    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let cur = read_stored(&tx, kind, &id)?.unwrap_or_default();
-                    if !unchanged_stored(&cur, before.as_ref()) {
-                        return Ok(None);
+            let now = jiff::Timestamp::now().as_millisecond();
+            write_layer_tx(&tx, kind, &id, &updated, change_kind, actor, history_text, now)?;
+
+            let mut withdrawn = Vec::new();
+            if let Some(old_hash) = replaced {
+                let answer = json!({
+                    "by": "ppm",
+                    "channel": "ppm",
+                    "at": now,
+                    "note": "Replaced by a newer proposal",
+                });
+                let ids: Vec<String> = {
+                    let mut q = tx.prepare(
+                        "SELECT id FROM assistant_cards
+                          WHERE status='open' AND kind='rules_change'
+                            AND json_extract(payload_json,'$.rulesHash')=?",
+                    )?;
+                    let rows = q
+                        .query_map([&old_hash], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    rows
+                };
+                for cid in ids {
+                    let moved = card_store::cas_in(&tx, &cid, "open", "resolved", Some(&answer), now)?;
+                    if let Some(card) = moved.card.filter(|_| moved.ok) {
+                        withdrawn.push((card, moved.waiting_moved));
                     }
-                    let mut updated = cur;
-                    updated.accepted = Some(next_db.clone());
-                    let now = jiff::Timestamp::now().as_millisecond();
-                    write_layer_tx(&tx, kind, &id, &updated, "ai_added", actor, &next_db, now)?;
-                    let plural = if lines_db.len() == 1 { "" } else { "s" };
-                    let mut payload = json!({"added": guard::clean_lines(&lines_db)});
-                    let (card_pkey, card_sid, title) = if let Some(ref m) = managed_db {
-                        payload["projectName"] = json!(m.project_name);
+                }
+            }
+
+            let note_card = if changes_now {
+                let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+                let mut counts = Vec::new();
+                if !added_db.is_empty() {
+                    counts.push(format!("added {}", plural(added_db.len(), "line")));
+                }
+                if !removed_db.is_empty() {
+                    counts.push(format!("removed {}", plural(removed_db.len(), "line")));
+                }
+                let title = format!(
+                    "{} {} in {}",
+                    guard::clean_card_body(&by_chat_db, 80),
+                    counts.join(" and "),
+                    guard::clean_card_body(&label_db, 80),
+                );
+                let body = with_note(RESTORE_TEXT, Some(&note_db));
+                let mut payload = json!({
+                    "added": guard::clean_lines(&added_db),
+                    "removed": guard::clean_lines(&removed_db),
+                });
+                if let Some(ref pn) = pname_db {
+                    payload["openRules"] = json!({"project": pn});
+                    payload["projectName"] = json!(pn);
+                }
+                guard::insert_card_in(
+                    &tx,
+                    "rules_note",
+                    "info",
+                    pkey_db.as_deref(),
+                    None,
+                    &title,
+                    &body,
+                    &payload,
+                    now,
+                )?
+            } else {
+                None
+            };
+
+            let held_card = if let (Some(h), Some(hash_str)) = (&held_db, &hash_db) {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM assistant_cards
+                      WHERE status='open' AND kind='rules_change'
+                        AND json_extract(payload_json,'$.rulesHash')=?)",
+                    [hash_str],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    None
+                } else {
+                    let mut payload = guard::held_change_payload(diff_lines.as_deref());
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("rulesHash".into(), json!(hash_str));
+                        obj.insert("rulesReason".into(), json!(h.reason));
+                        if let Some(ref m) = managed_db {
+                            obj.insert("projectName".into(), json!(m.project_name));
+                        } else {
+                            obj.insert("rulesScope".into(), json!({"kind": kind, "id": id}));
+                            if let Some(ref pn) = pname_db {
+                                obj.insert("projectName".into(), json!(pn));
+                            }
+                        }
+                    }
+                    let (card_pkey, card_sid, title, body) = if let Some(ref m) = managed_db {
                         (
                             Some(m.project_key.as_str()),
                             Some(m.session_id.as_str()),
-                            format!("The manager added {} rule line{plural}", lines_db.len()),
+                            "The manager changed its rules".to_owned(),
+                            with_note(
+                                &guard::held_text(h.reason, h.detail.as_deref()),
+                                Some(&note_db),
+                            ),
                         )
                     } else {
-                        if let Some(ref pn) = pname_db {
-                            payload["projectName"] = json!(pn);
-                        }
                         (
                             pkey_db.as_deref(),
                             None,
                             format!(
-                                "{} added {} rule line{plural} to its rules ({})",
+                                "{} proposed a change to its rules ({})",
                                 by_words(actor),
-                                lines_db.len(),
                                 guard::clean_card_body(&label_db, 80)
+                            ),
+                            with_note(
+                                &held_text_for_actor(h.reason, h.detail.as_deref(), actor),
+                                Some(&note_db),
                             ),
                         )
                     };
-                    let card = guard::insert_card_in(
+                    guard::insert_card_in(
                         &tx,
-                        "rules_note",
-                        "info",
+                        "rules_change",
+                        "open",
                         card_pkey,
                         card_sid,
                         &title,
-                        "",
+                        &body,
                         &payload,
                         now,
-                    )?;
-                    tx.commit()?;
-                    Ok(Some(card))
-                })
-                .await
-                .map_err(ProposeError::from)?
-            };
-            let Some(card) = stored_card else {
-                if let Some(ref m) = managed {
-                    let path = std::path::PathBuf::from(&m.project_path);
-                    let prev_file = accepted.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        managed_file::write_rules_file(&path, &prev_file)
-                    })
-                    .await;
+                    )?
                 }
-                return Err(ProposeError::Refusal(CHANGED_MEANWHILE.into()));
+            } else {
+                None
             };
-            if let Some(card) = card {
+
+            tx.commit()?;
+            Ok(WriteTx::Stored {
+                withdrew,
+                withdrawn,
+                note_card,
+                held_card,
+            })
+        })
+        .await
+        .map_err(ProposeError::from)?
+    };
+
+    match outcome {
+        WriteTx::Moved => {
+            if let (Some(ref m), true) = (&managed, changes_now) {
+                let path = std::path::PathBuf::from(&m.project_path);
+                let prev_file = accepted.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    managed_file::write_rules_file(&path, &prev_file)
+                })
+                .await;
+            }
+            Err(ProposeError::Refusal(CHANGED_MEANWHILE.into()))
+        }
+        WriteTx::Stored {
+            withdrew,
+            withdrawn,
+            note_card,
+            held_card,
+        } => {
+            for (card, waiting_moved) in withdrawn {
+                card_store::announce(s, &card, waiting_moved, "changed").await;
+            }
+            if let Some(card) = note_card {
                 card_store::announce(s, &card, false, "created").await;
             }
+            if let Some(card) = held_card {
+                card_store::announce(s, &card, true, "created").await;
+            }
+            review::sweep_stale_rules_cards(s).await;
             if let Some(ref m) = managed {
                 crate::assistant::announce_managers_for(s, &[m.project_name.clone()]).await;
             }
-            Ok(ProposeOutcome::Applied {
-                layer: label,
-                lines,
-            })
-        }
-        Judged::Hold { reason, detail } => {
-            let hash = proposal_hash(kind, &id, base_of(before.as_ref()), &next);
-            let diff_lines = diff::held_change_lines(&accepted, &next);
-            let outcome = {
-                let id = id.clone();
-                let before = before.clone();
-                let next_db = next.clone();
-                let hash_db = hash.clone();
-                let label_db = label.clone();
-                let pname_db = pname.clone();
-                let pkey_db = project_key.clone();
-                let managed_db = managed.clone();
-                let note_db = parsed.reason.clone();
-                api::db(s.clone(), move |db| {
-                    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let cur = read_stored(&tx, kind, &id)?.unwrap_or_default();
-                    if !unchanged_stored(&cur, before.as_ref()) {
-                        return Ok(HoldTx::Moved);
-                    }
-                    if cur.pending_hash.as_deref() == Some(hash_db.as_str()) {
-                        return Ok(HoldTx::AlreadyHeld);
-                    }
-                    let replaced = cur.pending_hash.clone();
-                    let mut updated = cur;
-                    updated.proposed = Some(next_db.clone());
-                    updated.pending_hash = Some(hash_db.clone());
-                    let now = jiff::Timestamp::now().as_millisecond();
-                    write_layer_tx(&tx, kind, &id, &updated, "ai_proposed", actor, &next_db, now)?;
-
-                    let mut withdrawn = Vec::new();
-                    if let Some(old_hash) = replaced.filter(|h| !h.is_empty()) {
-                        let answer = json!({
-                            "by": "ppm",
-                            "channel": "ppm",
-                            "at": now,
-                            "note": "Replaced by a newer proposal",
-                        });
-                        let ids = {
-                            let mut q = tx.prepare(
-                                "SELECT id FROM assistant_cards
-                                  WHERE status='open' AND kind='rules_change'
-                                    AND json_extract(payload_json,'$.rulesHash')=?",
-                            )?;
-                            let rows = q
-                                .query_map([&old_hash], |r| r.get::<_, String>(0))?
-                                .collect::<rusqlite::Result<Vec<_>>>()?;
-                            rows
-                        };
-                        for cid in ids {
-                            let moved = card_store::cas_in(
-                                &tx,
-                                &cid,
-                                "open",
-                                "resolved",
-                                Some(&answer),
-                                now,
-                            )?;
-                            if let Some(card) = moved.card.filter(|_| moved.ok) {
-                                withdrawn.push((card, moved.waiting_moved));
-                            }
-                        }
-                    }
-
-                    let exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM assistant_cards
-                          WHERE status='open' AND kind='rules_change'
-                            AND json_extract(payload_json,'$.rulesHash')=?)",
-                        [&hash_db],
-                        |r| r.get(0),
-                    )?;
-                    let created = if exists {
-                        None
-                    } else {
-                        let mut payload = guard::held_change_payload(diff_lines.as_deref());
-                        if let Some(obj) = payload.as_object_mut() {
-                            obj.insert("rulesHash".into(), json!(hash_db));
-                            obj.insert("rulesReason".into(), json!(reason));
-                            if let Some(ref m) = managed_db {
-                                obj.insert("projectName".into(), json!(m.project_name));
-                            } else {
-                                obj.insert(
-                                    "rulesScope".into(),
-                                    json!({"kind": kind, "id": id}),
-                                );
-                                if let Some(ref pn) = pname_db {
-                                    obj.insert("projectName".into(), json!(pn));
-                                }
-                            }
-                        }
-                        let (card_pkey, card_sid, title, body) = if let Some(ref m) = managed_db {
-                            (
-                                Some(m.project_key.as_str()),
-                                Some(m.session_id.as_str()),
-                                "The manager changed its rules".to_owned(),
-                                with_note(
-                                    &guard::held_text(reason, detail.as_deref()),
-                                    Some(&note_db),
-                                ),
-                            )
-                        } else {
-                            (
-                                pkey_db.as_deref(),
-                                None,
-                                format!(
-                                    "{} proposed a change to its rules ({})",
-                                    by_words(actor),
-                                    guard::clean_card_body(&label_db, 80)
-                                ),
-                                with_note(
-                                    &held_text_for_actor(reason, detail.as_deref(), actor),
-                                    Some(&note_db),
-                                ),
-                            )
-                        };
-                        guard::insert_card_in(
-                            &tx,
-                            "rules_change",
-                            "open",
-                            card_pkey,
-                            card_sid,
-                            &title,
-                            &body,
-                            &payload,
-                            now,
-                        )?
-                    };
-                    tx.commit()?;
-                    Ok(HoldTx::Stored { withdrawn, created })
-                })
-                .await
-                .map_err(ProposeError::from)?
-            };
-            match outcome {
-                HoldTx::Moved => Err(ProposeError::Refusal(CHANGED_MEANWHILE.into())),
-                HoldTx::AlreadyHeld => Ok(ProposeOutcome::AlreadyHeld { layer: label }),
-                HoldTx::Stored { withdrawn, created } => {
-                    for (card, waiting_moved) in withdrawn {
-                        card_store::announce(s, &card, waiting_moved, "changed").await;
-                    }
-                    if let Some(card) = created {
-                        card_store::announce(s, &card, true, "created").await;
-                    }
-                    if let Some(ref m) = managed {
-                        crate::assistant::announce_managers_for(s, &[m.project_name.clone()]).await;
-                    }
-                    Ok(ProposeOutcome::Held {
-                        layer: label,
-                        reason,
-                        hash,
-                    })
-                }
+            match (held, hash) {
+                (Some(h), Some(hash)) => Ok(ProposeOutcome::Held {
+                    layer: label,
+                    reason: h.reason,
+                    hash,
+                    lines: h.lines,
+                    added,
+                    removed,
+                    withdrew,
+                }),
+                _ => Ok(ProposeOutcome::Applied {
+                    layer: label,
+                    added,
+                    removed,
+                    withdrew,
+                }),
             }
         }
     }
@@ -977,9 +1067,22 @@ mod tests {
     }
 
     #[test]
+    fn keep_and_add_preserves_existing_lines_and_skips_held() {
+        assert_eq!(
+            keep_and_add("- Keep old\n", &["- Safe new".into(), "- Duty new".into()], &["- Duty new".into()]),
+            "- Keep old\n- Safe new\n"
+        );
+        assert_eq!(
+            keep_and_add("- Keep old\n", &["- Duty new".into()], &["- Duty new".into()]),
+            "- Keep old\n"
+        );
+    }
+
+    #[test]
     fn parse_text_enforces_limits_and_mode() {
         assert!(parse_text(&json!({"text": "   ", "reason": "ok"})).is_err());
-        assert!(parse_text(&json!({"text": "a".repeat(8 * 1024 + 1), "reason": "ok"})).is_err());
+        assert!(parse_text(&json!({"text": "a".repeat(16 * 1024), "reason": "ok"})).is_ok());
+        assert!(parse_text(&json!({"text": "a".repeat(16 * 1024 + 1), "reason": "ok"})).is_err());
         assert!(parse_text(&json!({"text": "- A", "reason": "   "})).is_err());
         assert!(parse_text(&json!({"text": "- A", "reason": "x".repeat(401)})).is_err());
         assert!(parse_text(&json!({"text": "- A", "reason": "ok", "mode": null})).is_err());

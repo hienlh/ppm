@@ -138,7 +138,7 @@ pub(super) fn annotated(before: &str, after: &str) -> (Vec<String>, Vec<String>,
     (added, removed, headings)
 }
 
-fn has_hidden_char(line: &str) -> bool {
+pub(super) fn has_hidden_char(line: &str) -> bool {
     line.chars().any(|c| {
         matches!(
             c,
@@ -246,6 +246,27 @@ pub(super) fn held_change_lines(base: &str, next: &str) -> Option<Vec<(&'static 
     )
 }
 
+/// Whether `text` holds at least one non-blank line (`rules-change-review.ts:hasRuleLines`).
+pub(super) fn has_rule_lines(text: &str) -> bool {
+    text.split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .any(|line| !super::propose::es_trim(line).is_empty())
+}
+
+/// `approved` keeping only blank lines and rule lines still present in `next` (`org-rules-diff.ts:approvedLinesKept`).
+pub(super) fn approved_lines_kept(approved: &str, next: &str) -> String {
+    let kept: std::collections::HashSet<String> = lines(next).into_iter().map(|(_, k)| k).collect();
+    approved
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter(|line| {
+            let key = normalize_line(line);
+            key.is_empty() || kept.contains(&key)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +307,8 @@ mod tests {
             held_change_lines("A\nB\n", "A\nC\n"),
             Some(vec![("add", "C".into()), ("remove", "B".into())])
         );
+        assert_eq!(approved_lines_kept("A\n\nB\nC", "A\nC\nD"), "A\n\nC");
+        assert!(!has_rule_lines("  \r\n\u{FEFF}\n"));
+        assert!(has_rule_lines("  \n- Rule\n"));
     }
 }

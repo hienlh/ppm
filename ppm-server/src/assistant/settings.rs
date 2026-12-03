@@ -23,6 +23,11 @@ pub(crate) fn settings_tools_on(db: &Connection) -> Result<bool, Failure> {
     Ok(current(db)?["settings_tools"] == true)
 }
 
+/// Whether every rule change an AI makes waits for the user's approval (default on).
+pub(crate) fn ai_rule_changes_wait_for_approval(db: &Connection) -> bool {
+    current(db).ok().is_none_or(|s| s["rule_changes_need_approval"] != false)
+}
+
 /// Providers that can run an Assistant session.
 fn assistant_providers() -> Vec<Value> {
     crate::chat::prepare::available().as_array().unwrap().iter().filter(|p| p["supportsAssistantSessions"] == true).map(|p| json!({"id":p["id"],"name":p["name"]})).collect()
@@ -114,7 +119,7 @@ pub(crate) fn save(db: &mut Connection, input: &Value) -> Result<(), Vec<String>
     if let Some(main) = saved.get("main_session") {
         fields.insert("main_session".into(), main.clone());
     }
-    for key in ["manager_default_mode", "manager_template", "quiet_hours", "digest", "persona", "restart_news", "auto_readonly_commands", "act_on_own", "db_write_connections", "report_file_dirs"] {
+    for key in ["manager_default_mode", "manager_template", "quiet_hours", "digest", "persona", "restart_news", "rule_changes_need_approval", "auto_readonly_commands", "act_on_own", "db_write_connections", "report_file_dirs"] {
         if !sent(key) {
             fields.insert(key.into(), saved[key].clone());
         }
@@ -204,7 +209,7 @@ mod tests {
     #[test]
     fn keys_the_body_leaves_out_keep_their_saved_value() {
         let mut db = scratch();
-        save(&mut db, &json!({"digest":{"enabled":false,"time":"06:30"},"quiet_hours":{"enabled":true},"persona":{"name":"Mi"},"permission_mode":"full","settings_tools":true,"timezone":"UTC","act_on_own":true,"main_session":{"provider_id":"claude","session_id":"s-1"}})).unwrap();
+        save(&mut db, &json!({"digest":{"enabled":false,"time":"06:30"},"quiet_hours":{"enabled":true},"persona":{"name":"Mi"},"permission_mode":"full","settings_tools":true,"timezone":"UTC","act_on_own":true,"rule_changes_need_approval":false,"main_session":{"provider_id":"claude","session_id":"s-1"}})).unwrap();
         db.execute("UPDATE settings SET value=json_set(value,'$.main_session',json('{\"provider_id\":\"claude\",\"session_id\":\"kept\"}')) WHERE key='assistant'", []).unwrap();
         save(&mut db, &json!({"instructions":"hello","main_session":null})).unwrap();
         let now = current(&db).unwrap();
@@ -216,11 +221,13 @@ mod tests {
         assert_eq!(now["settings_tools"], true);
         assert_eq!(now["timezone"], "UTC");
         assert_eq!(now["act_on_own"], true);
+        assert_eq!(now["rule_changes_need_approval"], false);
         assert_eq!(now["main_session"]["session_id"], "kept");
         // Naming a key decides it; null puts the default back and un-chooses the mode.
-        save(&mut db, &json!({"act_on_own":null,"permission_mode":null,"settings_tools":false,"timezone":""})).unwrap();
+        save(&mut db, &json!({"act_on_own":null,"rule_changes_need_approval":null,"permission_mode":null,"settings_tools":false,"timezone":""})).unwrap();
         let now = current(&db).unwrap();
         assert_eq!(now["act_on_own"], false);
+        assert_eq!(now["rule_changes_need_approval"], true);
         assert!(now.get("permission_mode").is_none());
         assert_eq!(now["settings_tools"], false);
         assert!(now.get("timezone").is_none());
