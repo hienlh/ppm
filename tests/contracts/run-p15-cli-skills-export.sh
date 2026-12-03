@@ -32,7 +32,7 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
     --bind "$scratch" /scratch --ro-bind "$scratch/source" /oracle \
     --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$scratch/web" /oracle/dist/web \
-    --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
+    --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server --ro-bind "$scratch/source/assets" /tools/assets \
     --ro-bind "$repo/tests/contracts" /contracts \
     --chdir /oracle \
     --setenv SHELL /bin/bash \

@@ -258,11 +258,9 @@ fn resolve_plugin_name(plugin: &InstalledPlugin) -> String {
         .to_owned()
 }
 
-fn detect_bundled_skills_dir(cwd: &Path) -> Option<PathBuf> {
-    let from_cwd = resolve_path(cwd, Path::new("assets/skills"));
-    if is_dir(&from_cwd) {
-        return Some(from_cwd);
-    }
+/// TS reads `<package root>/assets/skills`, never the working directory; the Rust counterpart is the
+/// `assets/skills` folder beside the executable (or one or two levels up).
+fn detect_bundled_skills_dir() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             for rel in ["assets/skills", "../assets/skills", "../../assets/skills"] {
@@ -802,7 +800,7 @@ fn list_slash_items_detailed(project_path: &Path, provider_id: Option<&str>) -> 
     let home = user_home_dir();
     let ppm_skills_dir = env::var("PPM_SKILLS_DIR").ok();
     let claude_config_dir = env::var("CLAUDE_CONFIG_DIR").ok();
-    let bundled = detect_bundled_skills_dir(&cwd);
+    let bundled = detect_bundled_skills_dir();
     let d_env = DiscoverEnv {
         cwd: &cwd,
         home: &home,
