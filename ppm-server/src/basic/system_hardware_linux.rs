@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 use std::pin::Pin;
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
@@ -872,65 +872,137 @@ pub(crate) struct GpuApiVersions {
     pub mesa: Option<String>,
 }
 
-pub(crate) fn parse_opengl_version(text: &str) -> Option<String> {
-    static CORE_RE: OnceLock<Regex> = OnceLock::new();
-    static COMPAT_RE: OnceLock<Regex> = OnceLock::new();
-    static ES_RE: OnceLock<Regex> = OnceLock::new();
-    if let Some(cap) = CORE_RE
-        .get_or_init(|| {
-            Regex::new(r"(?m)^OpenGL core profile version(?: string)?:\s*(\d+\.\d+)").expect("core")
-        })
-        .captures(text)
-    {
-        return Some(cap[1].to_string());
-    }
-    if let Some(cap) = COMPAT_RE
-        .get_or_init(|| {
-            Regex::new(r"(?m)^OpenGL version(?: string)?:\s*(\d+\.\d+)").expect("compat")
-        })
-        .captures(text)
-    {
-        return Some(cap[1].to_string());
-    }
-    ES_RE
-        .get_or_init(|| {
-            Regex::new(r"(?m)^OpenGL ES profile version(?: string)?:\s*OpenGL ES (\d+\.\d+)")
-                .expect("es")
-        })
-        .captures(text)
-        .map(|cap| format!("ES {}", &cap[1]))
+#[derive(Default)]
+pub(crate) struct EglLineFold {
+    core: Option<String>,
+    compat: Option<String>,
+    es: Option<String>,
+    mesa: Option<String>,
 }
 
-pub(crate) fn parse_mesa_version(text: &str) -> Option<String> {
-    static MESA_RE: OnceLock<Regex> = OnceLock::new();
-    MESA_RE
-        .get_or_init(|| {
-            Regex::new(r"(?m)^OpenGL [^\n]*version(?: string)?:[^\n]*\bMesa ([\w.+-]+)")
-                .expect("mesa")
-        })
-        .captures(text)
-        .map(|cap| format!("Mesa {}", &cap[1]))
-}
-
-pub(crate) fn parse_vulkan_version(text: &str) -> Option<String> {
-    static VK_RE: OnceLock<Regex> = OnceLock::new();
-    let re = VK_RE.get_or_init(|| {
-        Regex::new(r"(?i)apiVersion\s*[=:]\s*(?:0x[0-9a-f]+\s*\()?(\d+\.\d+\.\d+)").expect("vk")
-    });
-    let mut best: Option<((u64, u64, u64), String)> = None;
-    for cap in re.captures_iter(text) {
-        let ver = &cap[1];
-        let mut parts = ver.split('.');
-        let tuple = (
-            parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-            parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-            parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-        );
-        if best.as_ref().is_none_or(|(b, _)| tuple >= *b) {
-            best = Some((tuple, ver.to_string()));
+impl EglLineFold {
+    pub(crate) fn feed_line(&mut self, raw_line: &str) {
+        static CORE_RE: OnceLock<Regex> = OnceLock::new();
+        static COMPAT_RE: OnceLock<Regex> = OnceLock::new();
+        static ES_RE: OnceLock<Regex> = OnceLock::new();
+        static MESA_RE: OnceLock<Regex> = OnceLock::new();
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if self.core.is_none() {
+            if let Some(cap) = CORE_RE
+                .get_or_init(|| {
+                    Regex::new(r"^OpenGL core profile version(?: string)?:\s*([0-9]+\.[0-9]+)")
+                        .expect("core")
+                })
+                .captures(line)
+            {
+                self.core = Some(cap[1].to_string());
+            }
+        }
+        if self.compat.is_none() {
+            if let Some(cap) = COMPAT_RE
+                .get_or_init(|| {
+                    Regex::new(r"^OpenGL version(?: string)?:\s*([0-9]+\.[0-9]+)").expect("compat")
+                })
+                .captures(line)
+            {
+                self.compat = Some(cap[1].to_string());
+            }
+        }
+        if self.es.is_none() {
+            if let Some(cap) = ES_RE
+                .get_or_init(|| {
+                    Regex::new(
+                        r"^OpenGL ES profile version(?: string)?:\s*OpenGL ES ([0-9]+\.[0-9]+)",
+                    )
+                    .expect("es")
+                })
+                .captures(line)
+            {
+                self.es = Some(format!("ES {}", &cap[1]));
+            }
+        }
+        if self.mesa.is_none() {
+            if let Some(cap) = MESA_RE
+                .get_or_init(|| {
+                    Regex::new(r"^OpenGL [^\n]*version(?: string)?:[^\n]*\bMesa ([A-Za-z0-9_.+-]+)")
+                        .expect("mesa")
+                })
+                .captures(line)
+            {
+                self.mesa = Some(format!("Mesa {}", &cap[1]));
+            }
         }
     }
-    best.map(|(_, s)| s)
+
+    pub(crate) fn opengl(&self) -> Option<String> {
+        self.core
+            .clone()
+            .or_else(|| self.compat.clone())
+            .or_else(|| self.es.clone())
+    }
+
+    pub(crate) fn mesa(&self) -> Option<String> {
+        self.mesa.clone()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct VulkanLineFold {
+    best: Option<((u64, u64, u64), String)>,
+}
+
+impl VulkanLineFold {
+    pub(crate) fn feed_line(&mut self, raw_line: &str) {
+        static VK_RE: OnceLock<Regex> = OnceLock::new();
+        let re = VK_RE.get_or_init(|| {
+            Regex::new(r"(?i)apiVersion\s*[=:]\s*(?:0x[0-9a-f]+\s*\()?([0-9]+\.[0-9]+\.[0-9]+)")
+                .expect("vk")
+        });
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        for cap in re.captures_iter(line) {
+            let ver = &cap[1];
+            let mut parts = ver.split('.');
+            let tuple = (
+                parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+            );
+            if self.best.as_ref().is_none_or(|(b, _)| tuple >= *b) {
+                self.best = Some((tuple, ver.to_string()));
+            }
+        }
+    }
+
+    pub(crate) fn version(self) -> Option<String> {
+        self.best.map(|(_, s)| s)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_opengl_version(text: &str) -> Option<String> {
+    let mut fold = EglLineFold::default();
+    for line in text.split('\n') {
+        fold.feed_line(line);
+    }
+    fold.opengl()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_mesa_version(text: &str) -> Option<String> {
+    let mut fold = EglLineFold::default();
+    for line in text.split('\n') {
+        fold.feed_line(line);
+    }
+    fold.mesa()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_vulkan_version(text: &str) -> Option<String> {
+    let mut fold = VulkanLineFold::default();
+    for line in text.split('\n') {
+        fold.feed_line(line);
+    }
+    fold.version()
 }
 
 pub(crate) fn read_gpu_info(card: &GpuCard, api: &GpuApiVersions, fs: &dyn LinuxFs) -> Value {
@@ -981,7 +1053,7 @@ pub(crate) fn read_gpu_info(card: &GpuCard, api: &GpuApiVersions, fs: &dyn Linux
     Value::Object(o)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) async fn probe_gpu_api_versions_with<F>(run: F) -> GpuApiVersions
 where
     F: Fn(&[&str], u64) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>,
@@ -1008,10 +1080,10 @@ pub(crate) struct BoundedCmdResult {
 }
 
 #[cfg(target_os = "linux")]
-struct AbortOnDrop(Option<tokio::task::JoinHandle<Vec<u8>>>);
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
 
 #[cfg(target_os = "linux")]
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         if let Some(h) = self.0.take() {
             h.abort();
@@ -1019,13 +1091,43 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Captures at most `max_bytes` while still draining the pipe to EOF so the child never hits SIGPIPE.
 #[cfg(target_os = "linux")]
-pub(crate) async fn run_command_bounded(
+async fn read_bounded_drain_eof<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = (max_bytes - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Streams stdout line-by-line to EOF with O(1) memory while enforcing `timeout_ms` across exit and drain.
+#[cfg(target_os = "linux")]
+pub(crate) async fn stream_stdout_lines_bounded<S, F>(
     argv: &[&str],
     timeout_ms: u64,
-) -> std::io::Result<BoundedCmdResult> {
+    init: S,
+    mut fold: F,
+) -> std::io::Result<(Option<i32>, S, bool)>
+where
+    S: Send + 'static,
+    F: FnMut(&mut S, &str) + Send + 'static,
+{
     use tokio::io::AsyncReadExt;
-    const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_LINE_BYTES: usize = 64 * 1024;
     let Some((prog, args)) = argv.split_first() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1042,18 +1144,119 @@ pub(crate) async fn run_command_bounded(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut out_guard = AbortOnDrop(Some(tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout {
-            let _ = s.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf).await;
+        let mut state = init;
+        if let Some(mut s) = stdout {
+            let mut chunk = [0u8; 16 * 1024];
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut skipping_oversize = false;
+            loop {
+                match s.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &b in &chunk[..n] {
+                            if b == b'\n' {
+                                if !line_buf.is_empty() {
+                                    let line = String::from_utf8_lossy(&line_buf);
+                                    fold(&mut state, &line);
+                                    line_buf.clear();
+                                }
+                                skipping_oversize = false;
+                            } else if !skipping_oversize {
+                                if line_buf.len() < MAX_LINE_BYTES {
+                                    line_buf.push(b);
+                                } else {
+                                    let line = String::from_utf8_lossy(&line_buf);
+                                    fold(&mut state, &line);
+                                    line_buf.clear();
+                                    skipping_oversize = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !line_buf.is_empty() {
+                let line = String::from_utf8_lossy(&line_buf);
+                fold(&mut state, &line);
+            }
         }
-        buf
+        state
     })));
     let mut err_guard = AbortOnDrop(Some(tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(s) = stderr {
-            let _ = s.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf).await;
+        if let Some(mut s) = stderr {
+            let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
         }
-        buf
+    })));
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    match tokio::time::timeout_at(deadline, child.wait()).await {
+        Ok(Ok(status)) => {
+            let out_h = out_guard.0.take().unwrap();
+            let err_h = err_guard.0.take().unwrap();
+            let out_abort = out_h.abort_handle();
+            let err_abort = err_h.abort_handle();
+            match tokio::time::timeout_at(deadline, async { tokio::join!(out_h, err_h) }).await {
+                Ok((Ok(state), _)) => Ok((status.code(), state, false)),
+                Ok((Err(e), _)) => Err(std::io::Error::other(e.to_string())),
+                Err(_) => {
+                    out_abort.abort();
+                    err_abort.abort();
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "pipe drain timed out",
+                    ))
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            drop(out_guard);
+            drop(err_guard);
+            Err(e)
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            drop(out_guard);
+            drop(err_guard);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timed out",
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn run_command_bounded(
+    argv: &[&str],
+    timeout_ms: u64,
+) -> std::io::Result<BoundedCmdResult> {
+    const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+    let Some((prog, args)) = argv.split_first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty argv",
+        ));
+    };
+    let mut cmd = tokio::process::Command::new(prog);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut out_guard = AbortOnDrop(Some(tokio::spawn(async move {
+        match stdout {
+            Some(s) => read_bounded_drain_eof(s, MAX_CAPTURE_BYTES).await,
+            None => Vec::new(),
+        }
+    })));
+    let mut err_guard = AbortOnDrop(Some(tokio::spawn(async move {
+        match stderr {
+            Some(s) => read_bounded_drain_eof(s, MAX_CAPTURE_BYTES).await,
+            None => Vec::new(),
+        }
     })));
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     match tokio::time::timeout_at(deadline, child.wait()).await {
@@ -1103,25 +1306,42 @@ pub(crate) async fn run_command_bounded(
 }
 
 #[cfg(target_os = "linux")]
-async fn run_stdout(argv: &[&str], timeout_ms: u64) -> Option<String> {
-    let res = run_command_bounded(argv, timeout_ms).await.ok()?;
+pub(crate) async fn probe_gpu_api_versions_streaming(
+    egl_argv: &[&str],
+    vk_argv: &[&str],
+    timeout_ms: u64,
+) -> GpuApiVersions {
     // Deliberately ignore exit code (matching TS `gpu-api-versions.ts`): eglinfo exits 1 on
     // headless hosts while printing a complete surfaceless report to stdout.
-    (!res.timed_out && !js_trim(&res.stdout).is_empty()).then_some(res.stdout)
+    // Timeout returns Err(TimedOut), discarding partial results.
+    let (egl_res, vk_res) = tokio::join!(
+        stream_stdout_lines_bounded(egl_argv, timeout_ms, EglLineFold::default(), |st, line| {
+            st.feed_line(line);
+        }),
+        stream_stdout_lines_bounded(vk_argv, timeout_ms, VulkanLineFold::default(), |st, line| {
+            st.feed_line(line);
+        }),
+    );
+    let egl = egl_res.ok().filter(|(_, _, to)| !*to).map(|(_, st, _)| st);
+    let vk = vk_res.ok().filter(|(_, _, to)| !*to).map(|(_, st, _)| st);
+    GpuApiVersions {
+        opengl: egl.as_ref().and_then(EglLineFold::opengl),
+        mesa: egl.as_ref().and_then(EglLineFold::mesa),
+        vulkan: vk.and_then(VulkanLineFold::version),
+    }
 }
 
 #[cfg(target_os = "linux")]
 async fn cached_gpu_api_versions() -> &'static GpuApiVersions {
+    const SPAWN_TIMEOUT_MS: u64 = 8000;
     static CACHE: tokio::sync::OnceCell<GpuApiVersions> = tokio::sync::OnceCell::const_new();
     CACHE
         .get_or_init(|| async {
-            probe_gpu_api_versions_with(|argv, timeout| {
-                let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
-                Box::pin(async move {
-                    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-                    run_stdout(&refs, timeout).await
-                })
-            })
+            probe_gpu_api_versions_streaming(
+                &["env", "EGL_PLATFORM=surfaceless", "eglinfo"],
+                &["vulkaninfo", "--summary"],
+                SPAWN_TIMEOUT_MS,
+            )
             .await
         })
         .await
@@ -1459,5 +1679,43 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn streaming_gpu_api_probes_find_higher_version_and_opengl_past_4mib() {
+        // Emit an early lower Vulkan apiVersion (1.3.296), > 4.5 MiB of filler lines,
+        // and a later higher Vulkan apiVersion (1.4.363) — streaming must drain to EOF
+        // and return 1.4.363 rather than truncating at 4 MiB.
+        let vk_script = concat!(
+            "printf 'GPU0:\\n    apiVersion = 0x00403000 (1.3.296)\\n'; ",
+            "dd if=/dev/zero bs=65536 count=72 2>/dev/null | tr '\\0' 'x' | fold -w 80; ",
+            "printf '\\nGPU1:\\n    apiVersion = 0x0040416b (1.4.363)\\n'"
+        );
+        // Same for eglinfo: > 4.5 MiB before the OpenGL/Mesa version line, exiting 1.
+        let egl_script = concat!(
+            "printf 'EGL vendor string: Mesa Project\\n'; ",
+            "dd if=/dev/zero bs=65536 count=72 2>/dev/null | tr '\\0' 'y' | fold -w 80; ",
+            "printf '\\nOpenGL core profile version string: 4.6 (Core Profile) Mesa 26.3.1-late\\n'; ",
+            "exit 1"
+        );
+        let versions = probe_gpu_api_versions_streaming(
+            &["/bin/sh", "-c", egl_script],
+            &["/bin/sh", "-c", vk_script],
+            8000,
+        )
+        .await;
+        assert_eq!(versions.vulkan.as_deref(), Some("1.4.363"));
+        assert_eq!(versions.opengl.as_deref(), Some("4.6"));
+        assert_eq!(versions.mesa.as_deref(), Some("Mesa 26.3.1-late"));
+
+        // Timeout discards partial versions and kills/reaps the child.
+        let timed = probe_gpu_api_versions_streaming(
+            &["/bin/sh", "-c", "printf 'OpenGL version: 4.5\\n'; exec /usr/bin/sleep 30"],
+            &["/bin/sh", "-c", "printf 'apiVersion = 1.3.296\\n'; exec /usr/bin/sleep 30"],
+            150,
+        )
+        .await;
+        assert_eq!(timed, GpuApiVersions::default());
     }
 }

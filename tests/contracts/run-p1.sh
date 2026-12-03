@@ -280,6 +280,8 @@ EOF
 #!/bin/sh
 echo "GPU0:"
 echo "    apiVersion = 0x00403000 (1.3.296)"
+dd if=/dev/zero bs=65536 count=72 2>/dev/null | tr '\0' 'x' | fold -w 80
+echo ""
 echo "GPU1:"
 echo "    apiVersion = 0x0040416b (1.4.363)"
 exit 0
