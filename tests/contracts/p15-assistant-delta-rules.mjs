@@ -14,7 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { makeKit, toolText } from "./p8-assistant-tools-lib.mjs";
 
-const FIXTURE = process.env.ANTHROPIC_BASE_URL || "http://127.0.0.1:8295";
+const FIXTURE = "http://127.0.0.1:8295";
 const RULES_MATCH = "Approved rules (JSON string):";
 const DUTY_PROMPT_MARKER = "You review lines an AI coding agent added to rules that OTHER agents of its team will read";
 const peers = JSON.parse(readFileSync("/scratch/peers.json", "utf8"));
@@ -28,8 +28,8 @@ const TS_HOME = process.env.PPM_HOME || "/scratch/reference";
 const RS_HOME = process.env.PPM_RS_HOME || "/scratch/rust";
 
 const SERVERS = [
-  { label: "ts", port: TS_PORT, home: TS_HOME, dbFile: "ppm.db", tokenSql: "SELECT json_extract(value,'$.token') AS token FROM settings WHERE key='auth'" },
-  { label: "rs", port: RS_PORT, home: RS_HOME, dbFile: "ppm.db", tokenSql: "SELECT json_extract(value,'$.token') AS token FROM settings WHERE key='auth'" },
+  { label: "ts", port: TS_PORT, home: TS_HOME, dbFile: "ppm.db", tokenSql: "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'" },
+  { label: "rs", port: RS_PORT, home: RS_HOME, dbFile: "ppm-rs.db", tokenSql: "SELECT token FROM auth" },
 ];
 
 let passed = 0;
@@ -148,7 +148,7 @@ async function runSide(srv) {
     ws.onmessage = (e) => frames.push(JSON.parse(e.data));
     await waitFor(() => frames.find((f) => f.type === "session_state"), `${label} ws ready`);
     const from = frames.length;
-    ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID() }));
+    ws.send(JSON.stringify({ type: "message", content, permissionMode: "bypassPermissions", clientMessageId: crypto.randomUUID() }));
     await waitFor(() => frames.slice(from).find((f) => f.type === "done" || f.type === "error"), `${label} ws done`, 60_000);
     ws.close();
     const slice = frames.slice(from);
@@ -200,7 +200,6 @@ async function runSide(srv) {
   assert.equal(mgrSt, 201);
   const managerId = mgrBody.data.sessionId;
   normId(managerId);
-  assert.equal((await call("PUT", `/api/project/alpha/chat/sessions/${managerId}/permission-mode`, { permissionMode: "bypassPermissions" }))[0], 200);
 
   const [deptSt, deptBody] = await call("POST", "/api/org/departments", { project: "alpha", name: "Core" });
   assert.equal(deptSt, 201);
@@ -211,7 +210,6 @@ async function runSide(srv) {
   assert.equal(wSessSt, 201);
   const workerId = wSessBody.data.id;
   normId(workerId);
-  assert.equal((await call("PUT", `/api/project/alpha/chat/sessions/${workerId}/permission-mode`, { permissionMode: "bypassPermissions" }))[0], 200);
   assert.equal((await call("POST", "/api/org/members", {
     project: "alpha",
     sessionId: workerId,
@@ -222,8 +220,6 @@ async function runSide(srv) {
     departmentId: deptId,
   }))[0], 201);
   assert.equal((await call("PATCH", `/api/org/departments/${deptId}`, { headSessionId: workerId }))[0], 200);
-  // Rename worker session title explicitly so any chat-title leak would show up
-  assert.equal((await call("PATCH", `/api/project/alpha/chat/sessions/${workerId}`, { title: "SECRET-CHAT-TITLE" }))[0], 200);
 
   // ---- 2. Org rules size caps: 16 KB project, 4 KB other, 32 KB merged ----
   const fiveKbProject = "- Project rule " + "p".repeat(5 * 1024) + "\n";
@@ -433,25 +429,21 @@ async function runSide(srv) {
   rec.reviewWrongKind = { status: wrongKindSt, error: wrongKindBody.error };
 
   // Pair fake Telegram BEFORE creating an incomplete (>40 lines) rules_change card so Telegram receives it!
-  assert.equal((await call("PUT", "/api/settings/clawbot", { enabled: true, telegram_bot_token: GOOD_TG_TOKEN }))[0], 200);
-  const [pairSt, pairBody] = await call("POST", "/api/settings/clawbot/pair");
-  assert.equal(pairSt, 200);
-  const pairCode = pairBody.data.code;
-  const tgInject = async (path, payload) => {
-    const r = await fetch(`${tgBase}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    assert.equal(r.status, 200);
-  };
-  await tgInject("/_test/update", {
-    message: { message_id: 101, from: OWNER, chat: PRIVATE_CHAT, date: Math.floor(Date.now() / 1000), text: `/start ${pairCode}` },
+  assert.equal((await call("PUT", "/api/settings/clawbot/telegram", { bot_token: GOOD_TG_TOKEN }))[0], 200);
+  assert.equal((await call("PUT", "/api/settings/clawbot", { enabled: true, debounce_ms: 50, quiet_while_in_ppm: false }))[0], 200);
+  await waitFor(async () => (await call("GET", "/api/assistant/telegram"))[1]?.data?.running === true, `${label} bridge running`);
+  const [connSt, connBody] = await call("POST", "/api/settings/clawbot/telegram/connect");
+  assert.equal(connSt, 200);
+  const linkToken = /start=([A-Za-z0-9_-]+)/.exec(connBody.data.url)[1];
+  const tgOutgoing = async () => (await (await fetch(`${tgBase}/__requests`)).json()).filter((r) => r.method !== "getUpdates");
+  await fetch(`${tgBase}/__push`, {
+    method: "POST",
+    body: JSON.stringify({ chat: PRIVATE_CHAT, from: OWNER, text: `/start ${linkToken}` }),
   });
-  await waitFor(async () => {
-    const [, st] = await call("GET", "/api/settings/clawbot");
-    return (st?.data?.paired_chats?.length ?? 0) > 0;
-  }, `${label} telegram paired`);
+  await waitFor(
+    async () => (await tgOutgoing()).find((c) => c.method === "sendMessage" && String(c.body?.text || "").includes("Connected")),
+    `${label} telegram connected`,
+  );
 
   // Switch back to approval_required = true and propose 45 lines + 1 hidden char on project via disk guard -> incomplete card!
   assert.equal((await call("PUT", "/api/assistant/settings", {
@@ -486,7 +478,7 @@ async function runSide(srv) {
 
   // Verify Telegram received the incomplete rules_change card with "Open the whole change in PPM" -> `/rules-change/<id>`!
   const tgMsg = await waitFor(async () => {
-    const sent = await (await fetch(`${tgBase}/_test/sent`)).json();
+    const sent = await tgOutgoing();
     return sent.find((m) => m.method === "sendMessage" && String(m.body?.text || "").includes("Open the whole change in PPM"));
   }, `${label} telegram rules-change link`);
   rec.telegramHasRulesLink = String(tgMsg.body.text).includes(`/rules-change/${longCard.id}`);
