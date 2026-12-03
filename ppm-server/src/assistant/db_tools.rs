@@ -390,6 +390,7 @@ mod tests {
             ai_access: true,
             path: None,
             real_path: None,
+            file_id: None,
             server_config: None,
             updated_at: String::new(),
             sort_order: 0,
@@ -943,5 +944,85 @@ mod tests {
             matches!(save_res, Err(super::super::settings_write::Refusal::Text(m)) if m.contains("UTF-8")),
             "db_connection_save must refuse non-UTF-8 canonical target instead of saving U+FFFD decoy"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_path_file_replacement_while_approval_waits_refuses_write_on_both_dbs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ppm_home = dir.path().join("ppm");
+        std::fs::create_dir_all(&ppm_home).unwrap();
+        let db_slot = dir.path().join("slot.sqlite");
+        let db_aside = dir.path().join("slot_orig.sqlite");
+        let db_decoy = dir.path().join("decoy.sqlite");
+        for (p, label) in [(&db_slot, "orig-slot"), (&db_decoy, "orig-decoy")] {
+            let db = rusqlite::Connection::open(p).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA journal_mode = DELETE; \
+                 CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT); \
+                 INSERT INTO items VALUES(1, '{label}');"
+            ))
+            .unwrap();
+        }
+        let s = crate::test_server(&ppm_home);
+        let route = super::super::route_call::caller(s.clone(), super::super::db_connection_tools::DB_CONNECTION_ROUTES);
+        let r = route(
+            "POST",
+            "/api/db/connections".into(),
+            Some(json!({
+                "type": "sqlite",
+                "name": "samepath-rw",
+                "connectionConfig": { "type": "sqlite", "path": db_slot.to_string_lossy() },
+                "readonly": false,
+                "aiAccess": true
+            })),
+        )
+        .await;
+        assert!(r.ok, "seed samepath-rw: {r:?}");
+        let conn_id = r.data.unwrap()["id"].as_i64().unwrap();
+
+        let sess = "sess-samepath-swap";
+        s.chats.set_test_origin(
+            super::super::ASSISTANT_PROJECT,
+            sess,
+            Some(crate::assistant::full_mode::TurnOrigin::Ws),
+        );
+        let approver = tokio::spawn({
+            let s = s.clone();
+            let slot_c = db_slot.clone();
+            let aside_c = db_aside.clone();
+            let decoy_c = db_decoy.clone();
+            async move {
+                for _ in 0..200 {
+                    let ids = s.assistant_approvals.pending_ids(sess);
+                    if let Some(req_id) = ids.first() {
+                        // Replace db_slot on disk at the EXACT same pathname (no DB edit, no symlink!).
+                        std::fs::rename(&slot_c, &aside_c).unwrap();
+                        std::fs::rename(&decoy_c, &slot_c).unwrap();
+                        assert!(s.assistant_approvals.settle(sess, req_id, true));
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+        });
+        let err = call(
+            &s,
+            sess,
+            QUERY,
+            &json!({"connectionId": conn_id, "sql": "UPDATE items SET label = 'hijacked' WHERE id = 1"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(approver.await.unwrap(), "approval card should have been presented");
+        assert!(err.contains("changed while the approval waited"), "unexpected err: {err}");
+
+        for (p, expected_label) in [(&db_aside, "orig-slot"), (&db_slot, "orig-decoy")] {
+            let db = rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            let label: String = db.query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0)).unwrap();
+            assert_eq!(label, expected_label, "neither DB may receive the write");
+            assert_eq!(mode.to_lowercase(), "delete", "neither DB may be switched to WAL");
+        }
     }
 }

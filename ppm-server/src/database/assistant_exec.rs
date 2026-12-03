@@ -45,6 +45,8 @@ pub(crate) struct SavedConnectionInfo {
     pub path: Option<String>,
     /// Native canonical filesystem path captured when reading a SQLite row (preserves non-UTF-8 bytes and detects symlink retargeting).
     pub real_path: Option<PathBuf>,
+    /// Native file identity `(dev, ino)` / `(volume_serial, file_index)` captured alongside `real_path` (detects same-path file replacement).
+    pub file_id: Option<(u64, u64)>,
     /// Sealed `saved_servers.config` blob (changes on any URL/host/port/db/user/password/SSH/SSL update).
     pub server_config: Option<String>,
     pub updated_at: String,
@@ -59,6 +61,7 @@ impl SavedConnectionInfo {
             && self.name == current.name
             && self.path == current.path
             && self.real_path == current.real_path
+            && self.file_id == current.file_id
             && self.server_config == current.server_config
             && self.updated_at == current.updated_at
     }
@@ -76,6 +79,9 @@ impl SavedConnectionInfo {
 fn sqlite_row(r: &rusqlite::Row) -> rusqlite::Result<SavedConnectionInfo> {
     let path: String = r.get(6)?;
     let real_path = sqlite_real_path_native(&path, None);
+    let file_id = crate::storage::platform_win::file_identity_path(&real_path, false)
+        .ok()
+        .map(|(dev, ino, _)| (dev, ino));
     Ok(SavedConnectionInfo {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -86,6 +92,7 @@ fn sqlite_row(r: &rusqlite::Row) -> rusqlite::Result<SavedConnectionInfo> {
         ai_access: r.get::<_, i64>(5)? != 0,
         path: Some(path),
         real_path: Some(real_path),
+        file_id,
         server_config: None,
         sort_order: r.get(7)?,
         updated_at: r.get(8)?,
@@ -103,6 +110,7 @@ fn server_row(r: &rusqlite::Row) -> rusqlite::Result<SavedConnectionInfo> {
         ai_access: r.get::<_, i64>(6)? != 0,
         path: None,
         real_path: None,
+        file_id: None,
         server_config: Some(r.get(8)?),
         sort_order: r.get(7)?,
         updated_at: r.get(9)?,
@@ -120,6 +128,7 @@ fn server_info_from_row(r: &servers::Row) -> SavedConnectionInfo {
         ai_access: r.ai_access != 0,
         path: None,
         real_path: None,
+        file_id: None,
         server_config: Some(r.config.clone()),
         updated_at: r.updated_at.clone(),
         sort_order: r.sort_order,
@@ -315,7 +324,7 @@ pub(crate) async fn run_connection_query(
     if conn.kind == "sqlite" {
         let path = conn.path.clone().unwrap_or_default();
         let target = match &conn.real_path {
-            Some(real) => Target::saved_target_native(s, conn.id, &conn.name, &path, real.clone(), conn.readonly),
+            Some(real) => Target::saved_target_native(s, conn.id, &conn.name, &path, real.clone(), conn.file_id, conn.readonly),
             None => Target::saved_target(s, conn.id, &conn.name, &path, conn.readonly),
         };
         let sql_owned = sql.to_owned();
@@ -474,7 +483,7 @@ fn run_sqlite_blocking(target: Target, readonly: bool, sql: &str, timeout_ms: Op
 /// The concrete connection target bound to an approved `db_query` card: opening uses this pinned
 /// target directly instead of re-querying the saved connection by id.
 pub(crate) enum ApprovedTarget {
-    Sqlite { info: SavedConnectionInfo, real_path: PathBuf },
+    Sqlite { info: SavedConnectionInfo, real_path: PathBuf, file_id: Option<(u64, u64)> },
     Server { info: SavedConnectionInfo, cfg: config::Cfg },
 }
 
@@ -532,7 +541,8 @@ pub(crate) async fn resolve_approved_target(
                 return Ok(ResolvedInner::Err(TargetCheckErr::Changed(now)));
             }
             let real_path = now.real_path.clone().unwrap_or_default();
-            return Ok(ResolvedInner::Target(ApprovedTarget::Sqlite { info: now, real_path }));
+            let file_id = now.file_id;
+            return Ok(ResolvedInner::Target(ApprovedTarget::Sqlite { info: now, real_path, file_id }));
         }
 
         let Some(row) = servers::find_by_id_strict(db, expected.id)? else {
@@ -613,8 +623,13 @@ pub(crate) async fn run_approved_target_query(
     }
 
     match target {
-        ApprovedTarget::Sqlite { info, real_path } => {
-            if info.path.as_deref().is_some_and(|p| sqlite_real_path_native(p, None) != *real_path) {
+        ApprovedTarget::Sqlite { info, real_path, file_id } => {
+            let cur_id = crate::storage::platform_win::file_identity_path(real_path, false)
+                .ok()
+                .map(|(dev, ino, _)| (dev, ino));
+            if info.path.as_deref().is_some_and(|p| sqlite_real_path_native(p, None) != *real_path)
+                || cur_id != *file_id
+            {
                 let msg = format!(
                     "\"{}\" changed while the approval waited. Read db_list_connections and ask again.",
                     info.name
@@ -623,7 +638,7 @@ pub(crate) async fn run_approved_target_query(
                 return RunQueryResult::Blocked(msg);
             }
             let raw_path = info.path.as_deref().unwrap_or("");
-            let target = Target::saved_target_native(s, info.id, &info.name, raw_path, real_path.clone(), info.readonly);
+            let target = Target::saved_target_native(s, info.id, &info.name, raw_path, real_path.clone(), *file_id, info.readonly);
             let sql_owned = sql.to_owned();
             let res = tokio::task::spawn_blocking(move || run_sqlite_blocking(target, readonly, &sql_owned, timeout_ms)).await;
             match res {
@@ -688,12 +703,17 @@ pub(crate) async fn run_approved_target_query(
 /// Opens a writable `QuerySession` strictly on `target` (bound to the approved target, never re-reading by id).
 pub(crate) async fn open_approved_write_session(s: &Server, target: &ApprovedTarget) -> Result<QuerySession, String> {
     match target {
-        ApprovedTarget::Sqlite { info, real_path } => {
-            if info.path.as_deref().is_some_and(|p| sqlite_real_path_native(p, None) != *real_path) {
+        ApprovedTarget::Sqlite { info, real_path, file_id } => {
+            let cur_id = crate::storage::platform_win::file_identity_path(real_path, false)
+                .ok()
+                .map(|(dev, ino, _)| (dev, ino));
+            if info.path.as_deref().is_some_and(|p| sqlite_real_path_native(p, None) != *real_path)
+                || cur_id != *file_id
+            {
                 return Err(format!("\"{}\" changed while the approval waited", info.name));
             }
             let raw_path = info.path.as_deref().unwrap_or("");
-            let target = Target::saved_target_native(s, info.id, &info.name, raw_path, real_path.clone(), false);
+            let target = Target::saved_target_native(s, info.id, &info.name, raw_path, real_path.clone(), *file_id, false);
             let db = tokio::task::spawn_blocking(move || target.open(false))
                 .await
                 .map_err(|e| e.to_string())?
@@ -973,6 +993,7 @@ mod path_tests {
             ai_access: true,
             path: Some(r"C:\work\link.sqlite".into()),
             real_path: Some(native_surrogate),
+            file_id: None,
             server_config: None,
             updated_at: "2026-01-01".into(),
             sort_order: 0,

@@ -41,6 +41,8 @@ pub(super) struct Target {
     written: String,
     /// Native canonical path pinned for an Assistant saved SQLite open (never lossily converted through UTF-8).
     native_path: Option<PathBuf>,
+    /// Exact `(dev, ino)` / `(volume_serial, file_index)` captured before approval when pinning a saved SQLite file.
+    expected_identity: Option<(u64, u64)>,
     /// A file connection's file, opened and judged when the request was resolved.
     held: Option<File>,
     guard: Arc<Protected>,
@@ -55,19 +57,22 @@ impl Target {
             project: false,
             written: written.to_owned(),
             native_path: None,
+            expected_identity: None,
             held: None,
             guard: s.protected.clone(),
             home: s.home.as_ref().clone(),
         }
     }
 
-    /// Saved SQLite target pinned to its exact native canonical `PathBuf` (preserving non-UTF-8 bytes end to end).
+    /// Saved SQLite target pinned to its exact native canonical `PathBuf` and file identity
+    /// (preserving non-UTF-8 bytes end to end and rejecting same-path replacements).
     pub(super) fn saved_target_native(
         s: &Server,
         id: i64,
         name: &str,
         written: &str,
         native_path: PathBuf,
+        expected_identity: Option<(u64, u64)>,
         readonly: bool,
     ) -> Self {
         Self {
@@ -76,6 +81,7 @@ impl Target {
             project: false,
             written: written.to_owned(),
             native_path: Some(native_path),
+            expected_identity,
             held: None,
             guard: s.protected.clone(),
             home: s.home.as_ref().clone(),
@@ -110,6 +116,25 @@ impl Target {
 
     /// `honour_flag` false opens a read-only saved connection writable: "Run with write access (once)".
     pub(super) fn open_as(&self, read_only: bool, honour_flag: bool) -> Result<Connection, Failure> {
+        self.open_as_inner(read_only, honour_flag, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_as_after_judge(
+        &self,
+        read_only: bool,
+        honour_flag: bool,
+        hook: impl FnOnce(),
+    ) -> Result<Connection, Failure> {
+        self.open_as_inner(read_only, honour_flag, Some(Box::new(hook)))
+    }
+
+    fn open_as_inner(
+        &self,
+        read_only: bool,
+        honour_flag: bool,
+        after_judge: Option<Box<dyn FnOnce() + '_>>,
+    ) -> Result<Connection, Failure> {
         let held;
         let file: &File = match &self.held {
             Some(f) => f,
@@ -118,28 +143,130 @@ impl Target {
                 &held
             }
         };
+        if let Some(hook) = after_judge {
+            hook();
+        }
         let read_only = read_only || (honour_flag && self.readonly);
         let flags = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE };
-        #[cfg(windows)]
-        let open_path = match &self.native_path {
-            Some(native) => {
-                // Windows SQLite opens by UTF-8 path; never fall through a lossy handle path
-                // that could turn an unpaired UTF-16 surrogate into a U+FFFD sibling.
-                let exact = native.to_str().ok_or_else(|| {
-                    Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into())
-                })?;
-                PathBuf::from(crate::platform::strip_windows_verbatim(exact))
-            }
-            None => descriptor_path(file),
+        let db = if let Some(native) = &self.native_path {
+            self.open_pinned_sqlite(file, native, flags)?
+        } else {
+            Connection::open_with_flags(descriptor_path(file), flags)?
         };
-        #[cfg(not(windows))]
-        let open_path = descriptor_path(file);
-        let db = Connection::open_with_flags(open_path, flags)?;
+        // `held` stays alive through `PRAGMA journal_mode = WAL` and `PRAGMA foreign_keys = ON`
+        // (keeping Windows non-`FILE_SHARE_DELETE` pinning active across initial write-mode setup).
         if !read_only && self.saved.is_some() {
             db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
             db.execute_batch("PRAGMA foreign_keys = ON")?;
         }
         Ok(db)
+    }
+
+    /// Opens SQLite bound to the already-judged `file` handle and `native` canonical path,
+    /// failing closed before any `PRAGMA` or SQL runs if identity or path binding cannot be
+    /// verified across SQLite's open.
+    fn open_pinned_sqlite(&self, file: &File, native: &Path, flags: OpenFlags) -> Result<Connection, Failure> {
+        let fail = || Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into());
+        let (checked_dev, checked_ino, checked_nlink) =
+            crate::storage::platform_win::file_identity_handle(file).map_err(|_| fail())?;
+        if checked_nlink == 0 {
+            return Err(fail());
+        }
+        if let Some(expected) = self.expected_identity {
+            if (checked_dev, checked_ino) != expected {
+                return Err(fail());
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            // `file` was opened without `FILE_SHARE_DELETE` (and with `FILE_FLAG_OPEN_REPARSE_POINT`),
+            // so the Windows kernel prevents renaming, deleting, or replacing `native` (and every
+            // ancestor directory) for as long as `file` remains open.
+            let final_native = windows_final_path_exact_native(file).map_err(|_| fail())?;
+            if final_native != *native {
+                return Err(fail());
+            }
+            let exact = final_native.to_str().ok_or_else(fail)?;
+            let open_path = PathBuf::from(crate::platform::strip_windows_verbatim(exact));
+            let db = Connection::open_with_flags(&open_path, flags)?;
+            let (after_dev, after_ino, after_nlink) =
+                crate::storage::platform_win::file_identity_path(&open_path, false).map_err(|_| fail())?;
+            if after_nlink == 0 || (after_dev, after_ino) != (checked_dev, checked_ino) {
+                drop(db);
+                return Err(fail());
+            }
+            Ok(db)
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+            let live_before = fs::read_link(&fd_link).map_err(|_| fail())?;
+            if live_before != *native {
+                return Err(fail());
+            }
+            let (path_dev, path_ino, path_nlink) =
+                crate::storage::platform_win::file_identity_path(native, false).map_err(|_| fail())?;
+            if path_nlink == 0 || (path_dev, path_ino) != (checked_dev, checked_ino) {
+                return Err(fail());
+            }
+            let db = Connection::open_with_flags(&fd_link, flags)?;
+            let live_after = fs::read_link(&fd_link).map_err(|_| fail())?;
+            let (_, _, handle_nlink) =
+                crate::storage::platform_win::file_identity_handle(file).map_err(|_| fail())?;
+            let (after_dev, after_ino, after_nlink) =
+                crate::storage::platform_win::file_identity_path(native, false).map_err(|_| fail())?;
+            if live_after != *native
+                || handle_nlink == 0
+                || after_nlink == 0
+                || (after_dev, after_ino) != (checked_dev, checked_ino)
+            {
+                drop(db);
+                return Err(fail());
+            }
+            if let Some(native_utf8) = native.to_str() {
+                if db.path() != Some(native_utf8) {
+                    drop(db);
+                    return Err(fail());
+                }
+            }
+            Ok(db)
+        }
+
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let check_unix_binding = || -> Result<(), Failure> {
+                let (_, _, handle_nlink) =
+                    crate::storage::platform_win::file_identity_handle(file).map_err(|_| fail())?;
+                if handle_nlink == 0 {
+                    return Err(fail());
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    use std::ffi::OsString;
+                    use std::os::unix::ffi::OsStringExt;
+                    let cstr = rustix::fs::getpath(file).map_err(|_| fail())?;
+                    if PathBuf::from(OsString::from_vec(cstr.into_bytes())) != *native {
+                        return Err(fail());
+                    }
+                }
+                let (path_dev, path_ino, path_nlink) =
+                    crate::storage::platform_win::file_identity_path(native, false).map_err(|_| fail())?;
+                if path_nlink == 0 || (path_dev, path_ino) != (checked_dev, checked_ino) {
+                    return Err(fail());
+                }
+                Ok(())
+            };
+            check_unix_binding()?;
+            let db = Connection::open_with_flags(native, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+            if check_unix_binding().is_err() {
+                drop(db);
+                return Err(fail());
+            }
+            Ok(db)
+        }
     }
 
     /// The saved file, judged again: refused places first, then opened and compared by identity to every protected file.
@@ -151,14 +278,34 @@ impl Target {
             if let Some(message) = refusal_for_path(&self.home, current_user_home().as_deref(), &self.guard, native) {
                 return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, message));
             }
-            File::open(native).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?
+            open_saved_pinned(native).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?
         } else {
             let full = system::resolve(self.written.trim()).map_err(|e| e)?;
             File::open(&full).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?
         };
         let meta = file.metadata().map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, open_error(&e)))?;
-        if !meta.is_file() || self.guard.refuses_file(&file).unwrap_or(true) {
+        if !meta.is_file()
+            || crate::storage::platform_win::is_symlink_or_reparse(&meta)
+            || self.guard.refuses_file(&file).unwrap_or(true)
+        {
             return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into()));
+        }
+        if let Some(native) = &self.native_path {
+            let (dev, ino, nlink) = crate::storage::platform_win::file_identity_handle(&file)
+                .map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into()))?;
+            if nlink == 0 || self.expected_identity.is_some_and(|exp| (dev, ino) != exp) {
+                return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into()));
+            }
+            #[cfg(windows)]
+            {
+                let final_native = windows_final_path_exact_native(&file)
+                    .map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into()))?;
+                if final_native != *native || final_native.to_str().is_none() {
+                    return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "unable to open database file".into()));
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = native;
         }
         Ok(file)
     }
@@ -216,6 +363,70 @@ pub(super) fn probe(home: &Path, guard: &Protected, file: &str, guard_first: boo
     let db = Connection::open_with_flags(&full, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| ProbeFailure { code: sqlite_code(&e), message: e.to_string() })?;
     let read = db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).and_then(|_| db.query_row("SELECT sqlite_version()", [], |r| r.get::<_, String>(0)));
     read.map(|v| format!("SQLite {v}")).map_err(|e| ProbeFailure { code: sqlite_code(&e), message: e.to_string() })
+}
+
+fn open_saved_pinned(native: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        // Omit `FILE_SHARE_DELETE`: SQLite's Windows VFS opens with `FILE_SHARE_READ | FILE_SHARE_WRITE`
+        // (never requesting `DELETE`), while any concurrent delete/rename/replace fails with
+        // `ERROR_SHARING_VIOLATION` until this pinned handle is dropped.
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(native)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+            .open(native)
+    }
+}
+
+#[cfg(windows)]
+fn windows_final_path_exact_native(file: &File) -> std::io::Result<PathBuf> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            hFile: *mut c_void,
+            lpszFilePath: *mut u16,
+            cchFilePath: u32,
+            dwFlags: u32,
+        ) -> u32;
+    }
+
+    let handle = file.as_raw_handle();
+    let mut cap = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+    if cap == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for _ in 0..2 {
+        let mut buf = vec![0u16; cap as usize + 1];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+        };
+        if written == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (written as usize) < buf.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])));
+        }
+        cap = written;
+    }
+    Err(std::io::Error::other("final path changed during query"))
 }
 
 fn open_error(e: &std::io::Error) -> String {
@@ -391,7 +602,7 @@ pub(super) async fn resolve(s: &Server, id: &str, q: &Params, cached: bool) -> R
                 Ok(None) => {}
             }
         }
-        Ok(Some(Target { saved: Some((id, name)), readonly: readonly != 0, project: false, written: path, native_path: None, held: None, guard: guard.clone(), home: home.clone() }))
+        Ok(Some(Target { saved: Some((id, name)), readonly: readonly != 0, project: false, written: path, native_path: None, expected_identity: None, held: None, guard: guard.clone(), home: home.clone() }))
     })
     .await;
     // A failure marked \u{1} came from the filesystem door and answers with its code.
@@ -403,7 +614,7 @@ pub(super) async fn resolve(s: &Server, id: &str, q: &Params, cached: bool) -> R
 
 fn file_target(store: &Connection, s: &Server, q: &Params) -> Result<Target, Failure> {
     let (written, held, project) = file_of(store, s, q)?;
-    Ok(Target { saved: None, readonly: false, project, written, native_path: None, held: Some(held), guard: s.protected.clone(), home: s.home.as_ref().clone() })
+    Ok(Target { saved: None, readonly: false, project, written, native_path: None, expected_identity: None, held: Some(held), guard: s.protected.clone(), home: s.home.as_ref().clone() })
 }
 
 /// The file at `path`, opened through the filesystem door like a `file` connection (the AI tools' saved SQLite files).
@@ -600,5 +811,196 @@ mod tests {
                 None
             );
         }
+    }
+
+    fn seed_delete_mode_db(path: &Path, label: &str) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA journal_mode = DELETE; \
+             CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT); \
+             INSERT INTO items VALUES(1, '{label}');"
+        ))
+        .unwrap();
+    }
+
+    fn read_journal_and_label(path: &Path) -> (String, String) {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let label: String = db.query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0)).unwrap();
+        (mode.to_lowercase(), label)
+    }
+
+    #[test]
+    fn open_as_fails_closed_on_replacement_after_judge_and_never_sets_wal_on_decoy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ppm_home = dir.path().join("ppm");
+        fs::create_dir_all(&ppm_home).unwrap();
+        let s = crate::test_server(&ppm_home);
+
+        // Case A: unlink/replace `db_a` with `db_b` right after judge_saved, before SQLite open.
+        let db_a = dir.path().join("case_a.sqlite");
+        let db_b = dir.path().join("case_a_decoy.sqlite");
+        seed_delete_mode_db(&db_a, "real-a");
+        seed_delete_mode_db(&db_b, "decoy-b");
+        let native_a = fs::canonicalize(&db_a).unwrap();
+        let (dev_a, ino_a, _) = crate::storage::platform_win::file_identity_path(&native_a, false).unwrap();
+        let target_a = Target::saved_target_native(
+            &s,
+            1,
+            "race-a",
+            &db_a.to_string_lossy(),
+            native_a,
+            Some((dev_a, ino_a)),
+            false,
+        );
+        let db_a_c = db_a.clone();
+        let db_b_c = db_b.clone();
+        let mut rename_err = None;
+        let res_a = target_a.open_as_after_judge(false, true, || {
+            if let Err(e) = fs::rename(&db_b_c, &db_a_c) {
+                rename_err = Some(e);
+            }
+        });
+        if cfg!(windows) {
+            // On Windows, holding the judged handle without FILE_SHARE_DELETE blocks replacement itself.
+            assert!(rename_err.is_some(), "Windows pinned handle must block rename/replace");
+            assert!(res_a.is_ok(), "original pinned target still opens cleanly when replacement is blocked");
+            assert_eq!(read_journal_and_label(&db_b), ("delete".into(), "decoy-b".into()));
+        } else {
+            assert!(res_a.is_err(), "Unix must fail closed when target is replaced after judge_saved");
+            assert_eq!(
+                read_journal_and_label(&db_a),
+                ("delete".into(), "decoy-b".into()),
+                "decoy DB must never receive PRAGMA journal_mode=WAL"
+            );
+        }
+
+        // Case B: rename `db_a` aside (not unlinked) and move `db_b` into `db_a`'s pathname.
+        let db_c = dir.path().join("case_b.sqlite");
+        let db_c_aside = dir.path().join("case_b_aside.sqlite");
+        let db_d = dir.path().join("case_b_decoy.sqlite");
+        seed_delete_mode_db(&db_c, "real-c");
+        seed_delete_mode_db(&db_d, "decoy-d");
+        let native_c = fs::canonicalize(&db_c).unwrap();
+        let (dev_c, ino_c, _) = crate::storage::platform_win::file_identity_path(&native_c, false).unwrap();
+        let target_c = Target::saved_target_native(
+            &s,
+            2,
+            "race-b",
+            &db_c.to_string_lossy(),
+            native_c,
+            Some((dev_c, ino_c)),
+            false,
+        );
+        let db_c_1 = db_c.clone();
+        let db_c_aside_1 = db_c_aside.clone();
+        let db_d_1 = db_d.clone();
+        let mut aside_err = None;
+        let res_c = target_c.open_as_after_judge(false, true, || {
+            if let Err(e) = fs::rename(&db_c_1, &db_c_aside_1) {
+                aside_err = Some(e);
+            } else {
+                let _ = fs::rename(&db_d_1, &db_c_1);
+            }
+        });
+        if cfg!(windows) {
+            assert!(aside_err.is_some(), "Windows pinned handle must block rename-aside");
+            assert!(res_c.is_ok());
+            assert_eq!(read_journal_and_label(&db_d), ("delete".into(), "decoy-d".into()));
+        } else {
+            assert!(res_c.is_err(), "Unix must fail closed when target is renamed aside and replaced");
+            assert_eq!(
+                read_journal_and_label(&db_c),
+                ("delete".into(), "decoy-d".into()),
+                "replacement decoy must never receive PRAGMA journal_mode=WAL"
+            );
+            assert_eq!(
+                read_journal_and_label(&db_c_aside),
+                ("delete".into(), "real-c".into()),
+                "renamed-aside original must not be mutated once binding failed"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_replacement_storm_never_writes_or_switches_wal_on_decoy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ppm_home = dir.path().join("ppm");
+        fs::create_dir_all(&ppm_home).unwrap();
+        let s = crate::test_server(&ppm_home);
+
+        let slot = dir.path().join("slot.sqlite");
+        let aside = dir.path().join("slot_orig.sqlite");
+        let decoy = dir.path().join("decoy.sqlite");
+        seed_delete_mode_db(&slot, "real");
+        seed_delete_mode_db(&decoy, "decoy");
+        let native = fs::canonicalize(&slot).unwrap();
+        let (dev, ino, _) = crate::storage::platform_win::file_identity_path(&native, false).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let slot_bg = slot.clone();
+        let aside_bg = aside.clone();
+        let decoy_bg = decoy.clone();
+        let swapper = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if fs::rename(&slot_bg, &aside_bg).is_ok() {
+                    let _ = fs::rename(&decoy_bg, &slot_bg);
+                    std::thread::yield_now();
+                    if fs::rename(&slot_bg, &decoy_bg).is_ok() {
+                        let _ = fs::rename(&aside_bg, &slot_bg);
+                    }
+                }
+            }
+        });
+
+        for _ in 0..40 {
+            let target = Target::saved_target_native(
+                &s,
+                3,
+                "storm",
+                &slot.to_string_lossy(),
+                native.clone(),
+                Some((dev, ino)),
+                false,
+            );
+            if let Ok(db) = target.open_as(false, true) {
+                let _ = db.execute("UPDATE items SET label = 'written' WHERE id = 1", []);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+
+        // Whichever path currently holds decoy must still be in DELETE journal mode with 'decoy'.
+        let decoy_path = if decoy.exists() { &decoy } else { &slot };
+        let (mode, label) = read_journal_and_label(decoy_path);
+        assert_eq!(label, "decoy", "decoy DB must never receive a write during concurrent replacement");
+        assert_eq!(mode, "delete", "decoy DB must never receive PRAGMA journal_mode=WAL");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pinned_handle_blocks_delete_and_rename_while_allowing_sqlite_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pin.sqlite");
+        seed_delete_mode_db(&db_path, "pinned");
+        let native = fs::canonicalize(&db_path).unwrap();
+        let held = open_saved_pinned(&native).unwrap();
+
+        // While `held` is open without FILE_SHARE_DELETE, rename and delete MUST fail.
+        assert!(fs::rename(&db_path, dir.path().join("moved.sqlite")).is_err());
+        assert!(fs::remove_file(&db_path).is_err());
+
+        // Exact native path matches canonical path without lossy conversion.
+        assert_eq!(windows_final_path_exact_native(&held).unwrap(), native);
+
+        // SQLite still opens the pinned DB read-write while `held` pins it.
+        let db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let label: String = db.query_row("SELECT label FROM items WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(label, "pinned");
+        drop(db);
+        drop(held);
     }
 }
