@@ -369,7 +369,7 @@ export const DEFAULT_CONFIG: PpmConfig = {
   feature_intros: {},
   voice_message: {
     review_before_send: true, transcript_fix: { ...DEFAULT_TRANSCRIPT_FIX }, learn_auto_vocabulary: true, learn_from_cleanup: true, learn_from_chat: true,
-    weekly_summary: true, vietnamese_fixes: true, words: [], projects: {},
+    weekly_summary: true, vietnamese_fixes: true, words: [], projects: {}, language: "auto",
   },
   web_browser: { ...DEFAULT_WEB_BROWSER_SETTINGS },
 };

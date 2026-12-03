@@ -11,7 +11,7 @@
 import { ASSISTANT_PROJECT_NAME } from "../../shared/assistant-project.ts";
 import { redactLogText } from "../../shared/log-redact.ts";
 import {
-  VOICE_MAX_SECONDS, whisperVocabularyPrompt, type LearnedWord, type VoiceFix, type VoiceSurface,
+  VOICE_MAX_SECONDS, isVoiceLanguage, whisperVocabularyPrompt, type LearnedWord, type VoiceFix, type VoiceSurface,
 } from "../../shared/voice-message.ts";
 import { assistantWorkDir } from "../assistant/assistant-work-dir.ts";
 import { configService } from "../config.service.ts";
@@ -28,6 +28,7 @@ import { extractLearnedWords } from "./voice-learn.ts";
 import { fixesToShow, replacements } from "./voice-learn-from-cleanup.ts";
 import { appendLearnedWords, markLearnedUse, recordCleanupReplacements } from "./voice-learned-store.ts";
 import { VoiceMessageError } from "./voice-message-errors.ts";
+import { rememberSpokenLanguage } from "../voice-reply/spoken-language-memo.ts";
 import { readVoiceSettings, selfLearningOn, transcriptFixFor, vocabularyOf } from "./voice-settings.ts";
 import { composeVoiceWords, looksLikePromptEcho } from "./voice-vocabulary.ts";
 
@@ -47,7 +48,7 @@ export interface ProcessVoiceInput {
   providerId?: string;
   /** What the user already typed into the same message; context only, never merged. */
   typed?: string;
-  /** Whisper language: a two-letter code or "auto"; anything else falls back to "vi". */
+  /** Whisper language: a two-letter code or "auto"; left out (or invalid), Settings → Voice decides. */
   lang?: string;
 }
 
@@ -69,6 +70,11 @@ export interface ProcessVoiceResult {
   convertMs: number;
   transcribeMs: number;
   cleanupMs: number;
+  /**
+   * The language that was spoken: what Whisper said it heard (setting `auto`), or the language it
+   * was set to. Voice replies read the answer in it when nothing better is known.
+   */
+  lang?: string;
 }
 
 /** The steps that leave the process, swappable for tests. */
@@ -127,7 +133,7 @@ export async function processVoiceMessage(
     throw new VoiceMessageError("too_long", `A voice message can be at most ${VOICE_MAX_SECONDS / 60} minutes long`);
   }
 
-  const lang = input.lang && /^(auto|[a-z]{2})$/.test(input.lang) ? input.lang : "vi";
+  const lang = isVoiceLanguage(input.lang) ? input.lang : settings.language;
   const lists = composeVoiceWords(settings, input.project, {
     selfLearning, auto: await autoWords, nowMs: (deps.now?.() ?? new Date()).getTime(),
   });
@@ -151,10 +157,14 @@ export async function processVoiceMessage(
     if (!deps.whisperReady()) throw new VoiceMessageError("whisper_missing", message);
     throw new VoiceMessageError("transcribe_failed", message);
   }
+  const spoken = transcript.language ?? (lang !== "auto" ? lang : undefined);
+  const said = spoken ? { lang: spoken } : {};
+  // The voice reply to this message reads its answer in the same language (`voice-reply`).
+  if (spoken && input.sessionId) rememberSpokenLanguage(input.sessionId, spoken);
   const heard = transcript.text.trim();
   const raw = heard && looksLikePromptEcho(heard, lists.whisper) ? "" : heard;
   if (heard && !raw) log.info("Whisper wrote its word list back instead of speech; treated as no speech");
-  if (!raw) return { raw: "", text: "", cleaned: false, convertMs, transcribeMs: transcript.ms, cleanupMs: 0 };
+  if (!raw) return { raw: "", text: "", cleaned: false, convertMs, transcribeMs: transcript.ms, cleanupMs: 0, ...said };
   const now = deps.now ?? (() => new Date());
   // A learned word said again stays; one the clean-up taught and nobody has said for a month fades.
   const noteUse = (texts: string[]) => {
@@ -168,7 +178,7 @@ export async function processVoiceMessage(
   };
   if (!context) {
     noteUse([raw]);
-    return { raw, text: raw, cleaned: false, cleanupSkipped: true, convertMs, transcribeMs: transcript.ms, cleanupMs: 0 };
+    return { raw, text: raw, cleaned: false, cleanupSkipped: true, convertMs, transcribeMs: transcript.ms, cleanupMs: 0, ...said };
   }
 
   const started = Date.now();
@@ -177,7 +187,7 @@ export async function processVoiceMessage(
   if (!cleanup.ok) {
     log.warn(`clean-up failed, keeping the raw transcript: ${cleanup.error}`);
     noteUse([raw]);
-    return { raw, text: raw, cleaned: false, cleanupError: cleanup.error, convertMs, transcribeMs: transcript.ms, cleanupMs };
+    return { raw, text: raw, cleaned: false, cleanupError: cleanup.error, convertMs, transcribeMs: transcript.ms, cleanupMs, ...said };
   }
   // Times only: what was said never goes into the log.
   log.info(`clean-up ok in ${cleanupMs} ms (Whisper ${transcript.ms} ms)`);
@@ -195,7 +205,7 @@ export async function processVoiceMessage(
   }
   noteUse([raw, cleanup.text]);
   return {
-    raw, text: cleanup.text, cleaned: true, convertMs, transcribeMs: transcript.ms, cleanupMs,
+    raw, text: cleanup.text, cleaned: true, convertMs, transcribeMs: transcript.ms, cleanupMs, ...said,
     ...(fixes.length ? { fixes } : {}), ...(learned.length ? { learned } : {}),
   };
 }

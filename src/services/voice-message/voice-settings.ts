@@ -9,7 +9,7 @@
  */
 import { configService } from "../config.service.ts";
 import {
-  DEFAULT_TRANSCRIPT_FIX, VOICE_SURFACES,
+  DEFAULT_TRANSCRIPT_FIX, VOICE_SURFACES, isVoiceLanguage,
   type BlockedWord, type LearnedWord, type VoiceCandidate, type VoiceMessageConfig, type VoiceProjectWords, type VoiceSurface,
   type VoiceTranscriptFix,
 } from "../../shared/voice-message.ts";
@@ -213,6 +213,8 @@ export function normalizeVoiceConfig(raw: unknown): VoiceMessageConfig {
     vietnamese_fixes: value.vietnamese_fixes !== false,
     words: cleanWordList(value.words, VOICE_LIMITS.globalWords),
     projects: cleanProjects(value.projects),
+    // Absent only in a row saved before the setting existed: those installs always sent `vi`.
+    language: isVoiceLanguage(value.language) ? value.language : "vi",
   };
   if (typeof value.enabled === "boolean") config.enabled = value.enabled;
   if (typeof value.self_learning === "boolean") config.self_learning = value.self_learning;
@@ -277,6 +279,8 @@ export interface VoiceSettingsPatch {
   learnFromChat?: boolean;
   weeklySummary?: boolean;
   vietnameseFixes?: boolean;
+  /** What Whisper listens for: `auto` or a two-letter code. */
+  language?: string;
   words?: string[];
   /** Required for `projectWords`, `removeLearned`, `restoreBlocked` and `skipLearning`. */
   project?: string;
@@ -313,6 +317,7 @@ export function updateVoiceSettings(patch: VoiceSettingsPatch, now = new Date())
     if (isTranscriptFix(fix)) config.transcript_fix = { ...config.transcript_fix, [surface]: fix };
   }
   if (patch.words) config.words = cleanWordList(patch.words, VOICE_LIMITS.globalWords);
+  if (isVoiceLanguage(patch.language)) config.language = patch.language;
   const project = patch.project;
   if (project && (patch.projectWords || patch.removeLearned || patch.restoreBlocked || patch.skipLearning)) {
     const own = projectWordsOf(config, project);
