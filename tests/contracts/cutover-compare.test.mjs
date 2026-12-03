@@ -841,6 +841,43 @@ register("compareOrgRules accepts documented TS b22b8718 cold-start 409 only whe
   });
   assert.equal(badSwappedMgrs.pass, false, "must fail when manager assignments are swapped with identical count");
 
+  // Positive fixture: mixed-case project names ("Zoo" vs "alpha") where SQLite ORDER BY p.name
+  // yields ["Zoo", "alpha"] while API/localeCompare order yields ["alpha", "Zoo"] -> MUST PASS!
+  const mixedPreBootOrg = {
+    ...preBootOrg,
+    managers: [
+      { projectName: "Zoo", sessionId: "m-zoo" },
+      { projectName: "alpha", sessionId: "m-alpha" },
+    ],
+  };
+  const rsMixedCase = ex.org(
+    okObj({
+      enabled: true,
+      projects: [
+        { name: "alpha", manager: { sessionId: "m-alpha" }, departments: [], members: [] },
+        { name: "Zoo", manager: { sessionId: "m-zoo" }, departments: [], members: [] },
+      ],
+    }),
+  );
+  const okMixedCase = compareOrgRules({
+    preBootTsOrg: mixedPreBootOrg,
+    preBootRsOrg: mixedPreBootOrg,
+    aOrg: tsOff,
+    bOrg: rsMixedCase,
+    tsRules: {
+      globalLayer: ex.orgLayer(http409),
+      "merged:p1": ex.orgMerged(http409),
+      "projectLayer:p1": ex.orgLayer(http409),
+    },
+    rsRules: {
+      globalLayer: rsGlobalLayer,
+      "merged:p1": rsMergedGlobalOnly,
+      "projectLayer:p1": rsProjLayer,
+    },
+    tsRuleHttpStatuses: [409, 409, 409],
+  });
+  assert.equal(okMixedCase.pass, true, `mixed-case project names must not false-DIFF, got ${JSON.stringify(okMixedCase)}`);
+
   // Fail closed when TS errored 500 instead of 409
   const badTs500 = compareOrgRules({
     preBootTsOrg: preBootOrg,

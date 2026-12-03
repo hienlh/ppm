@@ -1029,13 +1029,23 @@ export function compareOrgRules({
         details: `TS b22b8718 dropped persisted agent_org on cold start, and Rust failed: ${rsCombined.reason}`,
       };
     }
-    const rsManagers = Array.isArray(bOrg.value.projects)
-      ? bOrg.value.projects
-          .filter((p) => p.managerId)
-          .map((p) => ({ projectName: p.projectName ?? null, sessionId: p.managerId }))
-          .sort((a, b) => String(a.projectName).localeCompare(String(b.projectName)))
-      : [];
-    const expectedManagers = Array.isArray(preBootTsOrg.managers) ? preBootTsOrg.managers : [];
+    const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+    const canonicalizeManagers = (list) =>
+      (Array.isArray(list) ? list : [])
+        .map((m) => ({ projectName: m?.projectName ?? null, sessionId: m?.sessionId ?? null }))
+        .sort(
+          (a, b) =>
+            cmpStr(String(a.projectName ?? ""), String(b.projectName ?? "")) ||
+            cmpStr(String(a.sessionId ?? ""), String(b.sessionId ?? "")),
+        );
+    const rsManagers = canonicalizeManagers(
+      Array.isArray(bOrg.value.projects)
+        ? bOrg.value.projects
+            .filter((p) => p.managerId)
+            .map((p) => ({ projectName: p.projectName ?? null, sessionId: p.managerId }))
+        : [],
+    );
+    const expectedManagers = canonicalizeManagers(preBootTsOrg.managers);
     const gl = rsRules.globalLayer?.value;
     const expectedGlobal = preBootTsOrg.globalLayer ?? {
       approvedSha: null,
