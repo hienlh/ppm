@@ -258,6 +258,31 @@ impl CliClient {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, ClientError> {
+        let payload_bytes = if method == "GET" {
+            None
+        } else {
+            let val = body.unwrap_or_else(|| json!({}));
+            Some(serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec()))
+        };
+        let ct = if method == "GET" {
+            None
+        } else {
+            Some("application/json")
+        };
+        self.request_raw(method, path, ct, payload_bytes.as_deref(), timeout)
+            .await
+    }
+
+    /// Calls `/api<path>` on the verified running PPM server with an arbitrary raw body & content type
+    /// (used for `multipart/form-data` uploads such as `ppm projects icon`).
+    pub async fn request_raw(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<Value, ClientError> {
         if method != "GET" {
             if let Some(why) = ai_chat_write_refusal(&self.ctx.db_path) {
                 return Err(ClientError::ServerRefused(why));
@@ -296,35 +321,24 @@ impl CliClient {
         if in_ai_chat() {
             headers.push(("X-PPM-AI-Chat", "1"));
         }
-        let payload_bytes = if method == "GET" {
-            None
-        } else {
-            headers.push(("Content-Type", "application/json"));
-            let val = body.unwrap_or_else(|| json!({}));
-            Some(serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec()))
-        };
+        if let Some(ct) = content_type {
+            headers.push(("Content-Type", ct));
+        }
 
         let full_path = format!("/api{path}");
-        let reply = http_loopback::request(
-            &lb,
-            method,
-            &full_path,
-            &headers,
-            payload_bytes.as_deref(),
-            timeout,
-        )
-        .await
-        .map_err(|e| match e {
-            LoopbackError::Timeout(_) => ClientError::ServerTimeout(format!(
-                "The PPM at {} did not answer within {}s",
-                ep.base_url,
-                timeout.as_secs().max(1)
-            )),
-            other => ClientError::ServerRefused(format!(
-                "The PPM at {} did not answer ({other})",
-                ep.base_url
-            )),
-        })?;
+        let reply = http_loopback::request(&lb, method, &full_path, &headers, body, timeout)
+            .await
+            .map_err(|e| match e {
+                LoopbackError::Timeout(_) => ClientError::ServerTimeout(format!(
+                    "The PPM at {} did not answer within {}s",
+                    ep.base_url,
+                    timeout.as_secs().max(1)
+                )),
+                other => ClientError::ServerRefused(format!(
+                    "The PPM at {} did not answer ({other})",
+                    ep.base_url
+                )),
+            })?;
 
         let parsed: Option<Value> = serde_json::from_slice(&reply.body).ok();
         let ok_flag = parsed.as_ref().is_some_and(|v| v["ok"] == true);
@@ -336,8 +350,46 @@ impl CliClient {
                 .unwrap_or_else(|| format!("HTTP {}", reply.status));
             return Err(ClientError::ServerHttp(msg));
         }
-        Ok(parsed.and_then(|mut v| v.get_mut("data").map(Value::take)).unwrap_or(Value::Null))
+        Ok(parsed
+            .and_then(|mut v| v.get_mut("data").map(Value::take))
+            .unwrap_or(Value::Null))
     }
+}
+
+/// Builds a `multipart/form-data` body holding a single uploaded file part.
+pub fn build_multipart_file(
+    field_name: &str,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
+    let mut rnd = [0u8; 16];
+    let _ = crate::platform::fill_random_bytes(&mut rnd);
+    let boundary: String = format!(
+        "----ppmcli{}",
+        rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\0'))
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "file".to_owned()
+    } else {
+        safe_name
+    };
+    let mut out = Vec::with_capacity(bytes.len() + 256);
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    out.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{safe_name}\"\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(format!("Content-Type: {mime}\r\n\r\n").as_bytes());
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), out)
 }
 
 #[cfg(test)]

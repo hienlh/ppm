@@ -665,7 +665,7 @@ async fn api_unmatched_with_auth(
     static_files::unmatched_for(&s, &method, &uri, &headers).await
 }
 
-fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
+pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
     let guard_state = state.clone();
     let protected = Router::new()
         .merge(network::routes())
@@ -934,6 +934,114 @@ static RAISE_NOFILE_BEFORE_TESTS: extern "C" fn() = {
     }
     init
 };
+
+/// Builds an offline in-process [`Server`] bound to `home`/`db_file` for CLI direct-fallback
+/// requests (`cli::direct`), without starting listeners, background threads, or endpoint files.
+pub(crate) fn open_offline_server(
+    home: &std::path::Path,
+    db_file: &str,
+) -> Result<(Server, String), String> {
+    storage::platform_win::create_private_dir_all(home).map_err(|e| e.to_string())?;
+    let db = storage::open_db_file(home, db_file, None).map_err(|e| e.to_string())?;
+    let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
+    let db_id =
+        platform::file_identity_from_path(&home.join(db_file)).map_err(|e| e.to_string())?;
+    let user_home = platform::user_home_dir().unwrap_or_else(|| home.to_path_buf());
+    let protected =
+        std::sync::Arc::new(protected::Protected::new(home, &user_home).map_err(|e| e.to_string())?);
+    let mut tok_bytes = [0u8; 16];
+    platform::fill_random_bytes(&mut tok_bytes).map_err(|e| e.to_string())?;
+    let direct_token: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let root = std::sync::Arc::new_cyclic(|weak| Server {
+        network: network::NetworkState::with_port(0),
+        schedules: Default::default(),
+        group_runs: Default::default(),
+        memory_install: Default::default(),
+        team_outbound: Default::default(),
+        weak: weak.clone(),
+        journal_schedule: tokio::sync::watch::channel(()).0,
+        journal_runs: Default::default(),
+        headless: Default::default(),
+        lsp_install: Default::default(),
+        languages: Default::default(),
+        extension_changes: Default::default(),
+        collab_approvals: Default::default(),
+        schedule_notice_limit: Default::default(),
+        chat_approval_rules: Default::default(),
+        task_write_limiter: Default::default(),
+        task_unattended: Default::default(),
+        shared_context: Default::default(),
+        collab_unread: Default::default(),
+        collab_waits: Default::default(),
+        spawn_slots: Default::default(),
+        collab_slots: Default::default(),
+        collab_calls: Default::default(),
+        collab_send_guards: Default::default(),
+        sessions_tokens: Default::default(),
+        tab_tokens: Default::default(),
+        assistant_tokens: Default::default(),
+        assistant_provenance: Default::default(),
+        assistant_approvals: Default::default(),
+        full_mode: Default::default(),
+        assistant_saves: Default::default(),
+        rules_guard: Default::default(),
+        design_checks: Default::default(),
+        db_approvals: Default::default(),
+        account_oauth: Default::default(),
+        account_codex: Default::default(),
+        account_retries: Default::default(),
+        db_tokens: Default::default(),
+        spec_tokens: Default::default(),
+        spec_runs: Default::default(),
+        spec_schedulers: Default::default(),
+        spec_holds: Default::default(),
+        ext_tokens: Default::default(),
+        extensions: Default::default(),
+        extension_browser: Default::default(),
+        presence: Default::default(),
+        notify_budget: Default::default(),
+        unread_order: Default::default(),
+        protected,
+        discards: Default::default(),
+        db_id,
+        _db_anchor: db_anchor,
+        terminals: Default::default(),
+        chats: Default::default(),
+        devices: Default::default(),
+        usage: Default::default(),
+        players: Default::default(),
+        previews: Default::default(),
+        design_previews: Default::default(),
+        design_shot_gate: Default::default(),
+        design_comments: Default::default(),
+        uploads: Default::default(),
+        impexp_jobs: Default::default(),
+        table_opens: Default::default(),
+        share_limits: Default::default(),
+        downloads: Default::default(),
+        indexes: Default::default(),
+        watches: Default::default(),
+        leases: Default::default(),
+        vault: Default::default(),
+        proxy: Default::default(),
+        web_browser: Default::default(),
+        jira: Default::default(),
+        android: Default::default(),
+        speech: Default::default(),
+        remote_desktop: Default::default(),
+        home: home.to_path_buf().into(),
+        web_dist: std::path::PathBuf::from("dist/web").into(),
+        token: api::LiveToken::new(direct_token.clone()),
+        events: tokio::sync::broadcast::channel(16).0,
+        minimal_mode: false,
+        instance_id: "cli-direct".into(),
+        db_file: db_file.to_owned().into(),
+        port: 0,
+    });
+    let server = (*root).clone();
+    server.assistant_provenance.install_live(server.clone());
+    Ok((server, direct_token))
+}
 
 #[cfg(test)]
 pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {

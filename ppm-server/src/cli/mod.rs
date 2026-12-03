@@ -2,10 +2,12 @@
 //! foundation commands (`--version`, `--help`, `status`, `config get|set`).
 
 pub(crate) mod client;
+pub(crate) mod direct;
 pub(crate) mod discovery;
 pub(crate) mod http_loopback;
 mod lifecycle;
 pub(crate) mod profile_argv;
+mod projects;
 pub(crate) mod qr;
 
 use crate::{
@@ -51,6 +53,7 @@ pub fn is_cli_invocation(args: &[String]) -> bool {
             | "open"
             | "upgrade"
             | "report"
+            | "projects"
     ) || first.starts_with("--profile=")
         || first.starts_with("--instance=")
 }
@@ -75,6 +78,7 @@ fn print_root_help() {
          \x20 upgrade [options]      Check for and install PPM updates\n\
          \x20 report                 Open GitHub issue form pre-filled with system info\n\
          \x20 config <get|set> ...   Get or set PPM configuration\n\
+         \x20 projects ...           Manage registered projects\n\
          \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
          \x20 help [command]         display help for command"
     );
@@ -215,6 +219,14 @@ pub async fn run(args: &[String]) -> storage::Result<()> {
             };
             print_banner_unless_help(&cmd_args[1..]);
             lifecycle::cmd_report(&ctx, &cmd_args[1..]);
+            return Ok(());
+        }
+        "projects" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            projects::cmd_projects(ctx, &cmd_args[1..]).await;
             return Ok(());
         }
         other => {
