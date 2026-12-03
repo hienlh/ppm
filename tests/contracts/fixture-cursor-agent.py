@@ -112,6 +112,26 @@ if prompt == "SLOW_CANCEL":
     time.sleep(10.0)
     sys.exit(0)
 
+if prompt == "CLOSE_STDOUT_LINGER":
+    def on_term(*_args):
+        with Path("/scratch/cursor-cancel.log").open("a") as f:
+            f.write(f"CANCELLED_EOF:{sid}\n")
+        os._exit(143)
+
+    signal.signal(signal.SIGTERM, on_term)
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "eof-then-linger"}]}})
+    try:
+        sys.stdout.flush()
+        sys.stdout.close()
+    except OSError:
+        pass
+    try:
+        os.close(1)
+    except OSError:
+        pass
+    time.sleep(10.0)
+    sys.exit(0)
+
 if prompt == "FAIL_NONZERO":
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "before fail"}]}})
     sys.stderr.write("fixture cursor stderr failure\n")

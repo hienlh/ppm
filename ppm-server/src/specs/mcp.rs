@@ -265,6 +265,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     is_manager && !is_assistant
                 } else if name == "report_withdraw" {
                     is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
+                } else if super::manager_actions::is_tool(name) {
+                    is_manager && !is_assistant
                 } else if name == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
                     task_create_off.is_none()
                 } else if crate::collab::schedules::is_tool(name) {
@@ -297,6 +299,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
                     } else if sessions && crate::collab::org_tools::is_org_tool(tool) {
                         text_result(crate::collab::org_tools::ORG_OFF_MESSAGE, true)
+                    } else if sessions && super::manager_actions::is_tool(tool) {
+                        text_result(super::manager_actions::NOT_THE_MANAGER, true)
                     } else if sessions && tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
                         text_result(
                             task_create_off
@@ -325,6 +329,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::assistant::report_tools::call_withdraw(s, session, args).await
                         } else if crate::collab::org_tools::is_org_tool(tool) {
                             crate::collab::org_tools::call(s, project, session, tool, args).await
+                        } else if super::manager_actions::is_tool(tool) {
+                            super::manager_actions::call(s, project, session, tool, args).await
                         } else if tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
                             crate::tasks::mcp_create::call(s, project, session, args).await
                         } else {

@@ -641,6 +641,188 @@
     }
   },
   {
+    "name": "manager_spec_status",
+    "title": "Spec mode: where this project's specs stand",
+    "description": "Only for a project's manager chat. Lists the project's specs, or one spec with `slug`: which document waits for review, each phase's state and who approved it, the tasks and the run. Reads only; asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "description": "The spec's slug (its folder under specs/), as manager_spec_status lists it."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "manager_spec_review",
+    "title": "Spec mode: review a document for the user",
+    "description": "Only for a project's manager chat. Does what the user's Approve / Request changes buttons do on a spec document (requirements, design, tasks, or the UI drawing). Read the document first. `leave_to_user` when it holds a product, design or trade-off choice the user should make: they are notified at once (add report_to_assistant needs_decision if they need your view). Approving tasks.md of a Thorough spec makes PPM run the whole test suite at once for its baseline. You never review a spec you drive yourself. The first time you act on a spec, PPM asks the user once, on a card in this chat, to let you manage this project's specs; nothing is done until they allow it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "description": "The spec's slug (its folder under specs/), as manager_spec_status lists it."
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["requirements", "design", "tasks", "drawing"]
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["approve", "request_changes", "leave_to_user"]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "With request_changes: what should change; the spec's chat gets it word for word."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why, in a sentence: the user reads it in the history and the journal."
+        }
+      },
+      "required": ["slug", "phase", "decision", "reason"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "manager_spec_task",
+    "title": "Spec mode: run or reset one task",
+    "description": "Only for a project's manager chat. `run` is the Start task button: the spec's chat is asked to run the task. `reset` is the Reset button: the task goes back to not started. Reset deletes no file or commit and stops no chat, but it drops PPM's record of the task: a running task's chat is refused at task_red/task_green until it is started again; a red task's locked tests are unlocked (Thorough's guard against editing tests to make them pass is lifted for it); a done task counts as not done again in Thorough. The answer says which applied. The first time you act on a spec, PPM asks the user once, on a card in this chat, to let you manage this project's specs; nothing is done until they allow it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "description": "The spec's slug (its folder under specs/), as manager_spec_status lists it."
+        },
+        "task": {
+          "type": "string",
+          "description": "The task's number in tasks.md, like \"3\"."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["run", "reset"]
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why, in a sentence: the user reads it in the history and the journal."
+        }
+      },
+      "required": ["slug", "task", "action", "reason"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "manager_spec_run",
+    "title": "Spec mode: Run all, Stop, Check suite",
+    "description": "Only for a project's manager chat. `run_all` and `check_suite` first answer a preview and start nothing: how many tasks and waves, how many chats it opens and which tests PPM runs (this machine has crashed under heavy parallel load: read it). Call again with `confirm: true` to start. Run all's `mode` is `chat` by default (the spec's own chat runs the tasks with subagents, no new chat) or `sessions` (one new chat per task, at most 3 at once). `stop` stops the run now: the task chats' turns are cut and running tasks go back to not started. The first time you act on a spec, PPM asks the user once, on a card in this chat, to let you manage this project's specs; nothing is done until they allow it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "description": "The spec's slug (its folder under specs/), as manager_spec_status lists it."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["run_all", "stop", "check_suite"]
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["chat", "sessions"]
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "true to start after reading the preview."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why, in a sentence: the user reads it in the history and the journal."
+        }
+      },
+      "required": ["slug", "action", "reason"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "manager_spec_setup",
+    "title": "Spec mode: Thorough TDD, attach a chat, start a spec",
+    "description": "Only for a project's manager chat. `checks` switches a spec between standard and thorough (Thorough TDD; turned on after the tasks are approved, PPM runs the whole suite for the baseline). `attach` puts a chat of this project on the spec (it drives it from its next turn; never yourself). `create` starts a spec from its title, optionally driven by `session_id`. The first time you act on a spec, PPM asks the user once, on a card in this chat, to let you manage this project's specs; nothing is done until they allow it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["checks", "attach", "create"]
+        },
+        "slug": {
+          "type": "string",
+          "description": "The spec's slug (its folder under specs/), as manager_spec_status lists it."
+        },
+        "checks": {
+          "type": "string",
+          "enum": ["standard", "thorough"]
+        },
+        "session_id": {
+          "type": "string",
+          "description": "With attach or create: a chat of this project."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "With create."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["feature", "bugfix", "quick"]
+        },
+        "workflow": {
+          "type": "string",
+          "enum": ["requirements-first", "design-first"]
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why, in a sentence: the user reads it in the history and the journal."
+        }
+      },
+      "required": ["action", "reason"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "org_rules_propose",
     "title": "Propose rules for the team",
     "description": "Add a rule to one layer of the rules you are told in the \"PPM rules\" block. You may add caution on your own: plain lines that only add a limit, a check or a duty (\"never push to main\") are checked once by PPM and, when they only tighten, are in force from your next turn. Removing or changing a line, a heading, a comment, an exception (\"except\", \"unless\", \"ignore\") or anything PPM cannot call a restriction is held: the user gets a card and decides, and nothing changes until they approve it. The global layer is the user's alone and is refused. You may write only: `project` (if you are the project's manager chat), `dept` (if you head that department), `reports` (what you tell everyone who reports to you) and `self` (what you tell yourself). Say why in `reason`; the user reads it. Do not propose the same rule again while a card waits.",

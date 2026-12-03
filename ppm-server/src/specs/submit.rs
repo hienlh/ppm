@@ -17,11 +17,22 @@ pub(super) async fn approve(
     raw: Bytes,
 ) -> api::Reply {
     let tell = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null)["continue"] == true;
+    Ok(api::ok(approve_and_tell(s, name, slug, phase, tell, None).await?))
+}
+
+pub(super) async fn approve_and_tell(
+    s: Server,
+    name: String,
+    slug: String,
+    phase: String,
+    tell: bool,
+    by: Option<Value>,
+) -> Result<Value, Failure> {
     let server = s.clone();
     let project = name.clone();
     let stage = phase.clone();
     let result = api::db(server.clone(), move |db| {
-        apply(db, &server, &project, &slug, &stage, true)
+        apply_with_by(db, &server, &project, &slug, &stage, true, by)
     })
     .await?;
     if tell {
@@ -37,7 +48,7 @@ pub(super) async fn approve(
             }
         }
     }
-    Ok(api::ok(result))
+    Ok(result)
 }
 
 pub(super) fn apply(
@@ -48,14 +59,61 @@ pub(super) fn apply(
     phase: &str,
     approve: bool,
 ) -> Result<Value, Failure> {
-    let path = api::project_path(db, &name)?;
+    apply_with_by(db, s, name, slug, phase, approve, None)
+}
+
+pub(super) fn apply_with_by(
+    db: &mut rusqlite::Connection,
+    s: &Server,
+    name: &str,
+    slug: &str,
+    phase: &str,
+    approve: bool,
+    by: Option<Value>,
+) -> Result<Value, Failure> {
+    let path = api::project_path(db, name)?;
+    if approve && phase == "drawing" {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut input = read::load(s, name, &path, slug)?;
+        if input["state"]["designSlug"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            return Err(Failure(
+                StatusCode::CONFLICT,
+                "This spec has no drawing yet.".into(),
+            ));
+        }
+        let Some(hash) = input["drawingHash"].as_str().map(str::to_owned) else {
+            return Err(Failure(
+                StatusCode::CONFLICT,
+                "The drawing has no files yet.".into(),
+            ));
+        };
+        let now = format!("{:.3}", jiff::Timestamp::now());
+        input["state"]["approvals"]["drawing"] = json!({"hash": hash, "at": now});
+        input["state"]["updatedAt"] = json!(now);
+        let state = input["state"].clone();
+        let handle = tokio::runtime::Handle::current();
+        let spec = handle.block_on(read::view(input))?;
+        tasks::persist(s, &path, slug, &state)?;
+        tx.commit()?;
+        let _ = s
+            .events
+            .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+        return Ok(json!({"message":"Drawing approved.","spec":spec}));
+    }
     if !matches!(phase, "requirements" | "design" | "tasks") {
         return Err(api::bad("Unknown phase"));
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut input = read::load(&s, &name, &path, &slug)?;
+    let mut input = read::load(s, name, &path, slug)?;
     input["format"] = json!(if approve { "approve" } else { "submit" });
     input["phase"] = json!(phase);
+    if let Some(by) = by {
+        input["by"] = by;
+    }
     let handle = tokio::runtime::Handle::current();
     let mut decision = handle.block_on(read::view(input.clone()))?;
     if let Some(reason) = decision["error"].as_str() {
@@ -94,24 +152,13 @@ pub(super) fn apply(
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
     if !approve && !approved {
-        let title = spec["title"].as_str().unwrap_or(slug).to_owned();
-        let file = spec["phases"][phase]["file"]
-            .as_str()
-            .and_then(|f| f.rsplit('/').next())
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{phase}.md"));
-        let session_id = spec["sessionId"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned);
-        crate::notifications::chat_notify::on_spec_submitted(
+        super::manager_hold::on_spec_submitted(
             s.clone(),
             name.to_owned(),
+            path.clone(),
             slug.to_owned(),
-            title,
-            file,
-            session_id,
+            phase.to_owned(),
+            spec.clone(),
         );
     }
     if approved && phase == "tasks" {
