@@ -1,18 +1,21 @@
 //! Upgrade routes (`src/server/routes/upgrade.ts`, `upgrade.service.ts`, `binary-upgrade-*.ts`):
-//! `GET /api/upgrade` (`?refresh=1`) and `POST /api/upgrade/apply`.
-use crate::{api::ok, notifications::http, Server};
+//! `GET /api/upgrade` (`?refresh=1`), `PUT /api/upgrade/channel`, and `POST /api/upgrade/apply`.
+use crate::{api, api::ok, basic::settings_store, notifications::http, Server};
 use axum::{
+    body::Bytes,
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,7 +25,7 @@ use std::{
 };
 
 pub const VERSION: &str = "0.26.48";
-const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@hienlh/ppm/latest";
+const NPM_DIST_TAGS_URL: &str = "https://registry.npmjs.org/-/package/@hienlh/ppm/dist-tags";
 const GH_RELEASE_BASE: &str = "https://github.com/hienlh/ppm/releases/download";
 const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const FETCH_TIMEOUT_SECS: u64 = 10;
@@ -32,13 +35,110 @@ const ZIP_MAX_ENTRIES: usize = 10_000;
 const ZIP_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const OLD_SUFFIX: &str = ".old";
 
+pub const UPDATE_CHANNELS: &[&str] = &["stable", "beta"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Beta => "beta",
+        }
+    }
+
+    pub fn parse_strict(v: &Value) -> Option<Self> {
+        match v.as_str() {
+            Some("stable") => Some(UpdateChannel::Stable),
+            Some("beta") => Some(UpdateChannel::Beta),
+            _ => None,
+        }
+    }
+
+    pub fn parse_or_default(v: Option<&Value>) -> Self {
+        v.and_then(Self::parse_strict).unwrap_or(UpdateChannel::Stable)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSemver {
+    pub major: i64,
+    pub minor: i64,
+    pub patch: i64,
+    pub prerelease: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheck {
+    pub available: bool,
+    pub current: &'static str,
+    pub latest: Option<String>,
+    pub channel: UpdateChannel,
+}
+
 struct CacheEntry {
     at: Instant,
     version: Option<String>,
+    channel: UpdateChannel,
 }
 
-static VERSION_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
-static FETCH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+#[derive(Default)]
+struct LatestVersionCache {
+    entry: Mutex<Option<CacheEntry>>,
+    inflight: tokio::sync::Mutex<()>,
+}
+
+impl LatestVersionCache {
+    async fn get_with<F, Fut>(
+        &self,
+        force: bool,
+        channel: UpdateChannel,
+        ttl: Duration,
+        fetch: F,
+    ) -> Option<String>
+    where
+        F: FnOnce(UpdateChannel) -> Fut,
+        Fut: Future<Output = Option<String>>,
+    {
+        if !force {
+            let guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref() {
+                if entry.channel == channel && entry.at.elapsed() < ttl {
+                    return entry.version.clone();
+                }
+            }
+        }
+        let _inflight = self.inflight.lock().await;
+        if !force {
+            let guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref() {
+                if entry.channel == channel && entry.at.elapsed() < ttl {
+                    return entry.version.clone();
+                }
+            }
+        }
+        let fetched = fetch(channel).await;
+        let mut guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = guard
+            .as_ref()
+            .filter(|e| e.channel == channel)
+            .and_then(|e| e.version.clone());
+        let remembered = fetched.or(kept);
+        *guard = Some(CacheEntry {
+            at: Instant::now(),
+            version: remembered.clone(),
+            channel,
+        });
+        remembered
+    }
+}
+
+static VERSION_CACHE: OnceLock<LatestVersionCache> = OnceLock::new();
+static REGISTRY_FAILING: AtomicBool = AtomicBool::new(false);
 static EXEC_PATH: OnceLock<PathBuf> = OnceLock::new();
 static UPGRADE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -49,37 +149,183 @@ pub fn routes() -> Router<Server> {
     }
     let upgrade = Router::new()
         .route("/", get(status))
+        .route("/channel", put(set_channel))
         .route("/apply", post(apply))
         .fallback(crate::static_files::unmatched_req)
         .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/upgrade", upgrade)
 }
 
-/// Compare two semver strings ignoring pre-release suffixes. Returns -1 (a < b), 0 (equal), 1 (a > b).
-pub fn compare_semver(a: &str, b: &str) -> i8 {
-    let parse = |s: &str| -> [i64; 3] {
-        let core = s.split('-').next().unwrap_or("0");
-        let mut parts = core.split('.');
-        let mut out = [0i64; 3];
-        for slot in &mut out {
-            *slot = parts
-                .next()
-                .and_then(|p| p.trim().parse::<i64>().ok())
-                .unwrap_or(0);
-        }
-        out
+/// JS-like `Number.parseInt(s, 10)` (tolerant: missing/non-numeric parts yield 0).
+fn parse_int_base10(s: &str) -> i64 {
+    let trimmed = s.trim_start();
+    let (sign, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (-1i64, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (1i64, r)
+    } else {
+        (1i64, trimmed)
     };
-    let pa = parse(a);
-    let pb = parse(b);
-    for i in 0..3 {
-        if pa[i] < pb[i] {
-            return -1;
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return 0;
+    }
+    rest[..digits_len]
+        .parse::<i64>()
+        .ok()
+        .map_or(0, |v| v.saturating_mul(sign))
+}
+
+/// Tolerant semver parser matching TS `src/shared/semver.ts`: accepts a leading `v`/`V`,
+/// missing minor/patch parts, and `+build` metadata (ignored).
+pub fn parse_semver(version: &str) -> ParsedSemver {
+    let trimmed = version.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let no_build = stripped.split('+').next().unwrap_or("");
+    let (core, pre) = match no_build.find('-') {
+        Some(idx) => (&no_build[..idx], &no_build[idx + 1..]),
+        None => (no_build, ""),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next().map_or(0, parse_int_base10);
+    let minor = parts.next().map_or(0, parse_int_base10);
+    let patch = parts.next().map_or(0, parse_int_base10);
+    let prerelease = if pre.is_empty() {
+        Vec::new()
+    } else {
+        pre.split('.').map(str::to_owned).collect()
+    };
+    ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    }
+}
+
+/// True for a version carrying a prerelease part (e.g. `0.27.0-beta.1`).
+pub fn is_prerelease(version: &str) -> bool {
+    !parse_semver(version).prerelease.is_empty()
+}
+
+fn is_numeric_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn compare_identifiers(a: &str, b: &str) -> i8 {
+    let an = is_numeric_ident(a);
+    let bn = is_numeric_ident(b);
+    if an && bn {
+        // Numeric comparison matching JS `Number(a) - Number(b)` without overflowing on large digits.
+        let as_trim = a.trim_start_matches('0');
+        let bs_trim = b.trim_start_matches('0');
+        return match as_trim.len().cmp(&bs_trim.len()).then_with(|| as_trim.cmp(bs_trim)) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+    }
+    // A numeric identifier always ranks below an alphanumeric one.
+    if an {
+        return -1;
+    }
+    if bn {
+        return 1;
+    }
+    match a.cmp(b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+/// Compare two semver strings with prerelease precedence matching TS `src/shared/semver.ts`.
+/// Returns -1 (`a < b`), 0 (`a == b`), or 1 (`a > b`); build metadata is ignored.
+pub fn compare_semver(a: &str, b: &str) -> i8 {
+    let pa = parse_semver(a);
+    let pb = parse_semver(b);
+    for (x, y) in [(pa.major, pb.major), (pa.minor, pb.minor), (pa.patch, pb.patch)] {
+        if x != y {
+            return if x < y { -1 } else { 1 };
         }
-        if pa[i] > pb[i] {
+    }
+    // A release outranks every prerelease of the same version.
+    if pa.prerelease.is_empty() || pb.prerelease.is_empty() {
+        return if pa.prerelease.len() == pb.prerelease.len() {
+            0
+        } else if pa.prerelease.is_empty() {
+            1
+        } else {
+            -1
+        };
+    }
+    let n = pa.prerelease.len().max(pb.prerelease.len());
+    for i in 0..n {
+        let Some(x) = pa.prerelease.get(i) else {
+            return -1;
+        };
+        let Some(y) = pb.prerelease.get(i) else {
             return 1;
+        };
+        let d = compare_identifiers(x, y);
+        if d != 0 {
+            return d;
         }
     }
     0
+}
+
+/// Whether `version` may ever be offered to a machine on `channel` (`src/shared/update-channel.ts`).
+pub fn channel_allows(channel: UpdateChannel, version: &str) -> bool {
+    channel == UpdateChannel::Beta || !is_prerelease(version)
+}
+
+/// Newest version `channel` follows from npm dist-tags, or `None` when none is allowed.
+pub fn channel_target(
+    channel: UpdateChannel,
+    latest: Option<&str>,
+    next: Option<&str>,
+) -> Option<String> {
+    let latest = latest.filter(|v| !v.is_empty() && channel_allows(channel, v));
+    if channel == UpdateChannel::Stable {
+        return latest.map(str::to_owned);
+    }
+    let next = next.filter(|v| !v.is_empty());
+    match (next, latest) {
+        (None, l) => l.map(str::to_owned),
+        (Some(n), None) => Some(n.to_owned()),
+        (Some(n), Some(l)) => Some(if compare_semver(n, l) > 0 {
+            n.to_owned()
+        } else {
+            l.to_owned()
+        }),
+    }
+}
+
+pub fn read_update_channel_from_db(db: &Connection) -> UpdateChannel {
+    settings_store::get(db, "update_channel")
+        .ok()
+        .flatten()
+        .map_or(UpdateChannel::Stable, |v| UpdateChannel::parse_or_default(Some(&v)))
+}
+
+/// Read `update_channel` fresh from the database in `home` without creating a DB if absent.
+/// Any error or unknown value falls back to `UpdateChannel::Stable`.
+pub fn read_update_channel_for_home(home: &Path) -> UpdateChannel {
+    let Ok(path) = crate::storage::db_path(home) else {
+        return UpdateChannel::Stable;
+    };
+    if !path.is_file() {
+        return UpdateChannel::Stable;
+    }
+    let Ok(db) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return UpdateChannel::Stable;
+    };
+    let _ = db.busy_timeout(Duration::from_secs(5));
+    read_update_channel_from_db(&db)
 }
 
 fn newer_of(a: Option<String>, b: Option<String>) -> Option<String> {
@@ -105,63 +351,162 @@ fn read_recorded_version(home: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn check_for_update() -> (bool, Option<String>) {
-    let reply = match http::send("GET", NPM_REGISTRY_URL, &[], None, FETCH_TIMEOUT_SECS, true).await {
-        Ok(r) if (200..300).contains(&r.status) => r,
-        _ => return (false, None),
-    };
-    let Ok(val) = serde_json::from_slice::<Value>(&reply.body) else {
-        return (false, None);
-    };
-    let Some(latest) = val["version"].as_str().filter(|s| !s.is_empty()).map(str::to_owned) else {
-        return (false, None);
-    };
-    let available = compare_semver(VERSION, &latest) < 0;
-    (available, Some(latest))
+fn note_registry_check(failure: Option<&str>) {
+    match failure {
+        None => {
+            if REGISTRY_FAILING.swap(false, Ordering::SeqCst) {
+                eprintln!("[upgrade] npm registry check succeeded again");
+            }
+        }
+        Some(msg) => {
+            if !REGISTRY_FAILING.swap(true, Ordering::SeqCst) {
+                eprintln!(
+                    "[upgrade] npm registry check failed: {msg} — treated as no update until it answers"
+                );
+            }
+        }
+    }
 }
 
-async fn get_latest_published_version(force: bool) -> Option<String> {
-    let cache = VERSION_CACHE.get_or_init(|| Mutex::new(None));
-    if !force {
-        let guard = cache.lock().unwrap();
-        if let Some(entry) = guard.as_ref() {
-            if entry.at.elapsed() < LATEST_VERSION_CACHE_TTL {
-                return entry.version.clone();
+async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
+    let reply = match http::send("GET", url, &[], None, FETCH_TIMEOUT_SECS, true).await {
+        Ok(r) => r,
+        Err(e) => {
+            note_registry_check(Some(&e));
+            return UpdateCheck {
+                available: false,
+                current: VERSION,
+                latest: None,
+                channel,
+            };
+        }
+    };
+    if !(200..300).contains(&reply.status) {
+        note_registry_check(Some(&format!("HTTP {}", reply.status)));
+        return UpdateCheck {
+            available: false,
+            current: VERSION,
+            latest: None,
+            channel,
+        };
+    }
+    let parsed: Result<Value, String> = serde_json::from_slice::<Value>(&reply.body)
+        .map_err(|e| e.to_string())
+        .and_then(|val| {
+            if val.get("latest").and_then(Value::as_str).is_none() {
+                return Err("registry answer has no latest dist-tag".into());
+            }
+            Ok(val)
+        });
+    match parsed {
+        Ok(val) => {
+            let latest = channel_target(
+                channel,
+                val.get("latest").and_then(Value::as_str),
+                val.get("next").and_then(Value::as_str),
+            );
+            let available = latest
+                .as_deref()
+                .is_some_and(|v| compare_semver(VERSION, v) < 0);
+            note_registry_check(None);
+            UpdateCheck {
+                available,
+                current: VERSION,
+                latest,
+                channel,
+            }
+        }
+        Err(e) => {
+            note_registry_check(Some(&e));
+            UpdateCheck {
+                available: false,
+                current: VERSION,
+                latest: None,
+                channel,
             }
         }
     }
-    let lock = FETCH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _inflight = lock.lock().await;
-    if !force {
-        let guard = cache.lock().unwrap();
-        if let Some(entry) = guard.as_ref() {
-            if entry.at.elapsed() < LATEST_VERSION_CACHE_TTL {
-                return entry.version.clone();
-            }
-        }
-    }
-    let (_, fetched) = check_for_update().await;
-    let mut guard = cache.lock().unwrap();
-    let prev = guard.as_ref().and_then(|e| e.version.clone());
-    let remembered = fetched.or(prev);
-    *guard = Some(CacheEntry {
-        at: Instant::now(),
-        version: remembered.clone(),
-    });
-    remembered
+}
+
+pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
+    check_for_update_at(channel, NPM_DIST_TAGS_URL).await
+}
+
+async fn get_latest_published_version(force: bool, channel: UpdateChannel) -> Option<String> {
+    let cache = VERSION_CACHE.get_or_init(LatestVersionCache::default);
+    cache
+        .get_with(force, channel, LATEST_VERSION_CACHE_TTL, |ch| async move {
+            check_for_update(ch).await.latest
+        })
+        .await
+}
+
+fn resolve_available_from(
+    current: &str,
+    channel: UpdateChannel,
+    latest: Option<String>,
+    recorded_raw: Option<String>,
+) -> Option<String> {
+    // The supervisor's record was taken for whichever channel was set at the time, so a machine
+    // just moved back to stable may still hold a beta there: never let that through.
+    let recorded = recorded_raw.filter(|v| channel_allows(channel, v));
+    let candidate = newer_of(latest, recorded);
+    candidate.filter(|c| channel_allows(channel, c) && compare_semver(current, c) < 0)
 }
 
 async fn status(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let force = q.get("refresh").is_some_and(|v| v == "1");
-    let latest = get_latest_published_version(force).await;
+    let channel = api::db(s.clone(), |db| Ok(read_update_channel_from_db(db)))
+        .await
+        .unwrap_or(UpdateChannel::Stable);
+    let latest = get_latest_published_version(force, channel).await;
     let recorded = read_recorded_version(&s.home);
-    let candidate = newer_of(latest, recorded);
-    let available = candidate.filter(|c| compare_semver(VERSION, c) < 0);
+    let available = resolve_available_from(VERSION, channel, latest, recorded);
     ok(json!({
         "currentVersion": VERSION,
         "availableVersion": available,
         "installMethod": "binary",
+        "channel": channel.as_str(),
     }))
+}
+
+async fn set_channel_with<F, Fut>(s: Server, raw: Bytes, fetch_latest: F) -> Response
+where
+    F: FnOnce(UpdateChannel) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    let body = serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| json!({}));
+    let Some(channel) = body.get("channel").and_then(UpdateChannel::parse_strict) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!("channel must be one of: {}", UPDATE_CHANNELS.join(", ")),
+            })),
+        )
+            .into_response();
+    };
+    if let Err(e) = api::db(s.clone(), move |db| {
+        settings_store::put(db, "update_channel", &json!(channel.as_str()))?;
+        Ok(())
+    })
+    .await
+    {
+        return e.into_response();
+    }
+    eprintln!("[upgrade] Update channel set to {}", channel.as_str());
+    let latest = fetch_latest(channel).await;
+    let recorded = read_recorded_version(&s.home);
+    let available = resolve_available_from(VERSION, channel, latest, recorded);
+    ok(json!({
+        "channel": channel.as_str(),
+        "availableVersion": available,
+    }))
+    .into_response()
+}
+
+async fn set_channel(State(s): State<Server>, raw: Bytes) -> Response {
+    set_channel_with(s, raw, |ch| get_latest_published_version(true, ch)).await
 }
 
 pub(crate) fn binary_artifact() -> Result<(&'static str, &'static str), String> {
@@ -934,9 +1279,9 @@ impl Drop for RemoveDir {
     }
 }
 
-async fn apply_binary_upgrade(home: &Path) -> Result<String, String> {
-    let (available, latest) = check_for_update().await;
-    let Some(new_version) = latest.filter(|_| available) else {
+async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) -> Result<String, String> {
+    let check = check_for_update(channel).await;
+    let Some(new_version) = check.latest.filter(|_| check.available) else {
         return Err("Already on latest version".into());
     };
     let (artifact, ext) = binary_artifact()?;
@@ -1053,7 +1398,10 @@ async fn apply(State(s): State<Server>) -> Response {
             .into_response();
     }
     let _reset = ResetFlag;
-    let new_version = match apply_binary_upgrade(&s.home).await {
+    let channel = api::db(s.clone(), |db| Ok(read_update_channel_from_db(db)))
+        .await
+        .unwrap_or(UpdateChannel::Stable);
+    let new_version = match apply_binary_upgrade(&s.home, channel).await {
         Ok(v) => v,
         Err(msg) => {
             return (
@@ -1085,13 +1433,191 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_comparison_ignores_prerelease() {
+    fn semver_prerelease_precedence_and_channel_rules_match_ts_76b70b9d1() {
         assert_eq!(compare_semver("0.26.48", "0.26.48"), 0);
-        assert_eq!(compare_semver("0.26.48", "0.26.48-beta.1"), 0);
+        assert_eq!(compare_semver("v0.26.48+build.9", "0.26.48"), 0);
+        assert_eq!(compare_semver("0.26.48-beta.1", "0.26.48"), -1);
+        assert_eq!(compare_semver("0.26.48", "0.26.48-beta.1"), 1);
+        assert_eq!(compare_semver("0.27.0-beta.1", "0.27.0-beta.2"), -1);
+        assert_eq!(compare_semver("0.27.0-beta.2", "0.27.0-beta.10"), -1);
+        assert_eq!(compare_semver("0.27.0-beta.10", "0.27.0"), -1);
+        assert_eq!(compare_semver("0.27.0-1", "0.27.0-alpha"), -1);
+        assert_eq!(compare_semver("0.27.0-beta", "0.27.0-beta.1"), -1);
         assert_eq!(compare_semver("0.26.48", "0.26.49"), -1);
         assert_eq!(compare_semver("0.26.48", "0.27.0-beta.1"), -1);
         assert_eq!(compare_semver("0.26.48", "0.26.47"), 1);
         assert_eq!(compare_semver("1.0.0", "0.99.99"), 1);
+        assert!(is_prerelease("0.27.0-beta.1"));
+        assert!(!is_prerelease("0.27.0"));
+        assert!(!is_prerelease("0.27.0+20261203"));
+
+        // Stable never accepts prereleases even if dist-tag `latest` holds one.
+        assert!(!channel_allows(UpdateChannel::Stable, "0.27.0-beta.1"));
+        assert!(channel_allows(UpdateChannel::Stable, "0.27.0"));
+        assert!(channel_allows(UpdateChannel::Beta, "0.27.0-beta.1"));
+        assert_eq!(
+            channel_target(UpdateChannel::Stable, Some("0.26.51"), Some("0.27.0-beta.2")).as_deref(),
+            Some("0.26.51")
+        );
+        assert_eq!(
+            channel_target(UpdateChannel::Stable, Some("0.27.0-beta.1"), Some("0.27.0-beta.2")),
+            None
+        );
+        // Beta prefers `next` while newer than `latest`, else `latest` once stable catches up.
+        assert_eq!(
+            channel_target(UpdateChannel::Beta, Some("0.26.51"), Some("0.27.0-beta.2")).as_deref(),
+            Some("0.27.0-beta.2")
+        );
+        assert_eq!(
+            channel_target(UpdateChannel::Beta, Some("0.27.0"), Some("0.27.0-beta.4")).as_deref(),
+            Some("0.27.0")
+        );
+
+        // Switching back to stable filters out a stale beta recorded in status.json.
+        assert_eq!(
+            resolve_available_from(
+                "0.26.48",
+                UpdateChannel::Stable,
+                Some("0.26.48".into()),
+                Some("0.27.0-beta.3".into()),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_available_from(
+                "0.26.48",
+                UpdateChannel::Beta,
+                Some("0.26.48".into()),
+                Some("0.27.0-beta.3".into()),
+            )
+            .as_deref(),
+            Some("0.27.0-beta.3")
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_cache_dist_tags_fetch_and_put_channel_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Per-channel cache isolation + failure fallback within the same channel only.
+        let cache = LatestVersionCache::default();
+        let ttl = Duration::from_secs(60);
+        assert_eq!(
+            cache
+                .get_with(false, UpdateChannel::Stable, ttl, |_| async {
+                    Some("0.26.51".into())
+                })
+                .await
+                .as_deref(),
+            Some("0.26.51")
+        );
+        // Switching to beta does NOT reuse the cached stable version.
+        assert_eq!(
+            cache
+                .get_with(false, UpdateChannel::Beta, ttl, |_| async {
+                    Some("0.27.0-beta.2".into())
+                })
+                .await
+                .as_deref(),
+            Some("0.27.0-beta.2")
+        );
+        // A forced failure on beta keeps the last good beta version; switching back to stable
+        // with a failure does NOT inherit beta's version.
+        assert_eq!(
+            cache
+                .get_with(true, UpdateChannel::Beta, ttl, |_| async { None })
+                .await
+                .as_deref(),
+            Some("0.27.0-beta.2")
+        );
+        assert_eq!(
+            cache
+                .get_with(true, UpdateChannel::Stable, ttl, |_| async { None })
+                .await,
+            None
+        );
+
+        // 2. Loopback dist-tags registry fetch for both channels.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"latest":"0.26.52","next":"0.27.0-beta.3"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{addr}/dist-tags");
+        let st_check = check_for_update_at(UpdateChannel::Stable, &url).await;
+        assert_eq!(st_check.channel, UpdateChannel::Stable);
+        assert_eq!(st_check.latest.as_deref(), Some("0.26.52"));
+        assert!(st_check.available);
+        let beta_check = check_for_update_at(UpdateChannel::Beta, &url).await;
+        assert_eq!(beta_check.channel, UpdateChannel::Beta);
+        assert_eq!(beta_check.latest.as_deref(), Some("0.27.0-beta.3"));
+        assert!(beta_check.available);
+        srv.await.unwrap();
+
+        // 3. PUT /api/upgrade/channel validates, persists, and resolves per channel.
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        // Seed a stale beta in status.json to verify stable filters it out.
+        fs::write(
+            server.home.join("status.json"),
+            r#"{"availableVersion":"0.27.0-beta.9"}"#,
+        )
+        .unwrap();
+
+        let bad_resp = set_channel_with(
+            server.clone(),
+            Bytes::from_static(br#"{"channel":"nightly"}"#),
+            |_| async { None },
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_json["error"], "channel must be one of: stable, beta");
+
+        let ok_beta = set_channel_with(
+            server.clone(),
+            Bytes::from_static(br#"{"channel":"beta"}"#),
+            |_| async { Some("0.27.0-beta.4".into()) },
+        )
+        .await;
+        assert_eq!(ok_beta.status(), StatusCode::OK);
+        let ok_beta_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_beta.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_beta_json["data"]["channel"], "beta");
+        assert_eq!(ok_beta_json["data"]["availableVersion"], "0.27.0-beta.9");
+        assert_eq!(read_update_channel_for_home(&server.home), UpdateChannel::Beta);
+
+        let ok_stable = set_channel_with(
+            server.clone(),
+            Bytes::from_static(br#"{"channel":"stable"}"#),
+            |_| async { Some("0.26.52".into()) },
+        )
+        .await;
+        assert_eq!(ok_stable.status(), StatusCode::OK);
+        let ok_stable_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_stable.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_stable_json["data"]["channel"], "stable");
+        assert_eq!(ok_stable_json["data"]["availableVersion"], "0.26.52");
+        assert_eq!(read_update_channel_for_home(&server.home), UpdateChannel::Stable);
     }
 
     #[test]
