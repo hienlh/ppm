@@ -43,6 +43,7 @@ mod sqlite_target;
 mod sqlite_routes;
 mod audit;
 pub(crate) mod audit_retention;
+pub(crate) mod backup;
 mod export;
 mod query;
 mod sqlite_run;

@@ -79,6 +79,28 @@ pub fn cleanup_old_requests(db: &Connection, days: i64) -> rusqlite::Result<usiz
     db.execute("DELETE FROM proxy_requests WHERE created_at < ?1", [cutoff])
 }
 
+/// Daily 30-day retention sweep for `proxy_requests` (`src/server/index.ts:1109-1119`).
+pub(crate) async fn schedule_cleanup(s: Server) {
+    if s.minimal_mode {
+        return;
+    }
+    let interval_ms = std::env::var("PPM_PROXY_CLEANUP_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(86_400_000)
+        .max(50);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
+        match api::db(s.clone(), |db| Ok(cleanup_old_requests(db, 30)?)).await {
+            Ok(deleted) if deleted > 0 => {
+                eprintln!("[proxy] cleaned up {deleted} proxy request logs older than 30 days");
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[proxy] cleanup failed: {}", e.1),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_proxy_request(
     s: &Server,
@@ -601,6 +623,18 @@ mod tests {
             .unwrap();
         assert_eq!(total, 1);
         assert_eq!(cleanup_old_requests(&db, 30).unwrap(), 0);
+
+        // Insert a 45-day-old row and verify only expired rows are pruned.
+        db.execute(
+            "INSERT INTO proxy_requests (endpoint, model, account_label, caller_ip, caller_ua, status, duration_ms, created_at) VALUES ('/v1/messages', 'claude-sonnet-4-6', 'acct1', '127.0.0.1', 'test', 'success', 12, datetime('now', '-45 days'))",
+            [],
+        )
+        .unwrap();
+        assert_eq!(cleanup_old_requests(&db, 30).unwrap(), 1);
+        let remaining: i64 = db
+            .query_row("SELECT COUNT(*) FROM proxy_requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
     }
 
     #[test]

@@ -201,10 +201,12 @@ fn main() -> storage::Result<()> {
 }
 #[tokio::main]
 async fn run() -> storage::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let (args, global_profile) = database::backup::extract_global_profile_argv(&raw_args)
+        .map_err(|e| -> storage::Error { e.into() })?;
     if args.get(1).map(String::as_str) == Some("check-claude") {
-        let cli = std::env::args_os().nth(2).ok_or("expected Claude CLI path")?;
-        claude::check(std::path::Path::new(&cli), &std::env::current_dir()?).await?;
+        let cli = args.get(2).ok_or("expected Claude CLI path")?;
+        claude::check(std::path::Path::new(cli), &std::env::current_dir()?).await?;
         println!("Claude initialization succeeded");
         return Ok(());
     }
@@ -216,6 +218,35 @@ async fn run() -> storage::Result<()> {
         import::run_cli(&args[2..], &home)?;
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("backup") {
+        let home = storage::data_home_path()?;
+        let (sub_profile, _) = database::backup::parse_cli_profile_and_positionals(&args[2..])
+            .map_err(|e| -> storage::Error { e.into() })?;
+        let db_path = database::backup::resolve_cli_db_path(
+            &home,
+            global_profile.as_deref(),
+            sub_profile.as_deref(),
+        )
+        .map_err(|e| -> storage::Error { e.into() })?;
+        database::backup::run_backup_cli(&args[2..], &db_path)
+            .map_err(|e| -> storage::Error { e.into() })?;
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("restore") {
+        let home_path = storage::data_home_path()?;
+        let (sub_profile, _) = database::backup::parse_cli_profile_and_positionals(&args[2..])
+            .map_err(|e| -> storage::Error { e.into() })?;
+        let db_path = database::backup::resolve_cli_db_path(
+            &home_path,
+            global_profile.as_deref(),
+            sub_profile.as_deref(),
+        )
+        .map_err(|e| -> storage::Error { e.into() })?;
+        let _ = storage::data_home()?;
+        database::backup::run_restore_cli(&args[2..], &db_path)
+            .map_err(|e| -> storage::Error { e.into() })?;
+        return Ok(());
+    }
     let home = storage::data_home()?;
     if let Some(sup_opts) = supervisor::parse_supervise_args(&args) {
         return supervisor::run_supervisor(home, sup_opts, args).await;
@@ -224,6 +255,20 @@ async fn run() -> storage::Result<()> {
         return supervisor::edge::run_edge(home, edge_opts.public_port, edge_opts.host).await;
     }
     let serve_opts = supervisor::parse_serve_args(&args);
+    let serve_profile = serve_opts.as_ref().and_then(|so| so.profile.as_deref());
+    if global_profile.is_some() || serve_profile.is_some() {
+        let env_val = storage::env_profile_raw();
+        let effective = database::backup::resolve_command_profile(
+            global_profile.as_deref(),
+            serve_profile,
+            env_val.as_deref(),
+        )
+        .map_err(|e| -> storage::Error { e.into() })?;
+        storage::set_db_profile(effective.as_deref())?;
+    } else {
+        // Validate any raw `PPM_PROFILE` env value before touching the database.
+        let _ = storage::active_profile_resolved()?;
+    }
     let (bind_addr, publish_server_port, minimal_mode) = if let Some(ref so) = serve_opts {
         let ip = supervisor::edge::parse_bind_ip(&so.host);
         (std::net::SocketAddr::new(ip, so.port), so.port == 0, so.minimal)
@@ -261,17 +306,24 @@ async fn run() -> storage::Result<()> {
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     extensions::catalog::seed(&db)?;
     let _ = vault::service::sweep_files(&db, &home);
-    let _ = proxy::cleanup_old_requests(&db, 30);
+    if !minimal_mode {
+        if let Ok(deleted) = proxy::cleanup_old_requests(&db, 30) {
+            if deleted > 0 {
+                eprintln!("[proxy] cleaned up {deleted} proxy request logs older than 30 days");
+            }
+        }
+    }
     let _ = jira::db::reset_zombie_results(&db);
     let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db));
-    let user_home=platform::user_home_dir().ok_or("HOME required")?;
-    let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
+    let db_path = storage::db_path(&home)?;
+    let user_home = platform::user_home_dir().ok_or("HOME required")?;
+    let protected = std::sync::Arc::new(protected::Protected::new_for_db(&home, &user_home, &db_path)?);
     let refreshed=protected.clone();
     std::thread::Builder::new().name("credential-inodes".into()).spawn(move||loop{
         std::thread::sleep(std::time::Duration::from_secs(1));
         if let Err(e)=refreshed.refresh(){eprintln!("Credential metadata refresh failed: {e}");}
     })?;
-    let db_id=platform::file_identity_from_path(&home.join("ppm-rs.db"))?;
+    let db_id = platform::file_identity_from_path(&db_path)?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         network:network::NetworkState::with_port(public_port),
         schedules:Default::default(),
@@ -421,6 +473,15 @@ async fn run() -> storage::Result<()> {
     specs::manager_hold::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
+    tokio::spawn(session_trace::schedule_cleanup((*root).clone()));
+    tokio::spawn(proxy::schedule_cleanup((*root).clone()));
+    ops::memory_diagnostics::start((*root).clone());
+    if !minimal_mode {
+        tokio::spawn(extensions::startup((*root).clone()));
+    }
+    if serve_opts.is_some() || std::env::var_os("PPM_DB_BACKUP_ENABLE").is_some() {
+        tokio::spawn(database::backup::schedule(db_path.clone()));
+    }
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
@@ -679,6 +740,7 @@ fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
         // Bun.serve's default `maxRequestBodySize`. A route that names a limit of its own (`.layer(DefaultBodyLimit::max(..))`)
         // sits inside this layer and wins; one that names none no longer stops at axum's 2 MiB.
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(ops::memory_diagnostics::track_requests))
         .layer(axum::middleware::from_fn(basic::cors::headers))
         // Outside the CORS layer: the reference refuses before any router runs.
         .layer(axum::middleware::from_fn_with_state(guard_state, ws_guard));

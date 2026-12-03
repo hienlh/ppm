@@ -142,6 +142,10 @@ pub struct Lease {
     key: (String, PathBuf),
 }
 impl Running {
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().map_or(0, |m| m.len())
+    }
+
     pub fn acquire(&self, id: &str, root: &Path) -> Lease {
         let key = (id.to_owned(), root.to_owned());
         *self.0.lock().unwrap().entry(key.clone()).or_default() += 1;

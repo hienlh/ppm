@@ -57,52 +57,9 @@ fn file_size_with_wal(path: &Path) -> u64 {
     a.saturating_add(b)
 }
 
-fn backups_dir(home: &Path) -> PathBuf {
-    let user_home = std::env::var_os("HOME").map(PathBuf::from);
-    let is_isolated = match user_home.as_ref() {
-        Some(h) => home != h.join(".ppm") && home != h.join(".ppm-rs"),
-        None => true,
-    };
-    if is_isolated {
-        home.join("backups")
-    } else {
-        user_home.unwrap().join(".ppm-backups")
-    }
-}
-
-fn parse_backup_name(name: &str) -> Option<(String, i64)> {
-    let stem_all = name.strip_suffix(".db")?;
-    let (before_reason, reason) = stem_all.rsplit_once('-')?;
-    if !matches!(reason, "hourly" | "premigrate" | "start" | "manual") {
-        return None;
-    }
-    let (db_stem, stamp) = before_reason.rsplit_once('-')?;
-    if db_stem.is_empty() || stamp.len() != 16 {
-        return None;
-    }
-    let b = stamp.as_bytes();
-    if b[8] != b'T' || b[15] != b'Z' {
-        return None;
-    }
-    if !b[0..8].iter().all(u8::is_ascii_digit) || !b[9..15].iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let iso = format!(
-        "{}-{}-{}T{}:{}:{}Z",
-        &stamp[0..4],
-        &stamp[4..6],
-        &stamp[6..8],
-        &stamp[9..11],
-        &stamp[11..13],
-        &stamp[13..15]
-    );
-    let ts: jiff::Timestamp = iso.parse().ok()?;
-    Some((db_stem.to_string(), ts.as_millisecond()))
-}
-
-fn backups_storage(home: &Path) -> Value {
-    let dir = backups_dir(home);
-    let db_stem = "ppm-rs";
+fn backups_storage(home: &Path, db_path: &Path) -> Value {
+    let dir = crate::database::backup::backups_dir(home);
+    let db_stem = crate::database::backup::db_stem(db_path);
     let mut count = 0u64;
     let mut total_bytes = 0u64;
     let mut newest: Option<(String, f64)> = None;
@@ -111,9 +68,10 @@ fn backups_storage(home: &Path) -> Value {
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some((stem, _)) = parse_backup_name(&name) else {
+            let Some(parsed) = crate::database::backup::parse_backup_name(&name) else {
                 continue;
             };
+            let stem = parsed.db_stem;
             let Ok(meta) = std::fs::metadata(entry.path()) else {
                 continue;
             };
@@ -154,16 +112,6 @@ fn backups_storage(home: &Path) -> Value {
     })
 }
 
-fn trace_db_size_bytes(db: &Connection) -> u64 {
-    let page_count: i64 = db
-        .query_row("PRAGMA page_count", [], |r| r.get(0))
-        .unwrap_or(0);
-    let page_size: i64 = db
-        .query_row("PRAGMA page_size", [], |r| r.get(0))
-        .unwrap_or(0);
-    (page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64)
-}
-
 fn session_trace_storage(home: &Path, retention_days: Value, max_size_mb: Value) -> Value {
     let path = home.join("session-trace.db");
     if !path.exists() {
@@ -181,7 +129,7 @@ fn session_trace_storage(home: &Path, retention_days: Value, max_size_mb: Value)
                 .query_row("SELECT MIN(ts) FROM session_events", [], |r| r.get(0))
                 .ok()
                 .flatten();
-            (trace_db_size_bytes(&db), oldest)
+            (crate::session_trace::trace_db_size_bytes(&db), oldest)
         }
         Err(_) => (0, None),
     };
@@ -194,59 +142,17 @@ fn session_trace_storage(home: &Path, retention_days: Value, max_size_mb: Value)
     })
 }
 
-fn cleanup_session_trace(home: &Path, retention_days: f64, max_size_mb: f64) {
-    let Ok(db) = crate::session_trace::open(home) else {
-        return;
-    };
-    let now_ms = jiff::Timestamp::now().as_millisecond();
-    let days = (retention_days.floor() as i64).max(1);
-    let cutoff = now_ms.saturating_sub(days.saturating_mul(86_400_000));
-    let _ = db.execute("DELETE FROM session_events WHERE ts < ?1", [cutoff]);
-    let _ = db.execute_batch("PRAGMA incremental_vacuum");
-
-    let max_bytes = ((max_size_mb.max(1.0)) as u64).saturating_mul(1024 * 1024);
-    for _ in 0..40 {
-        let current_bytes = trace_db_size_bytes(&db);
-        if current_bytes <= max_bytes {
-            break;
-        }
-        let row_count: i64 = db
-            .query_row("SELECT COUNT(*) FROM session_events", [], |r| r.get(0))
-            .unwrap_or(0);
-        if row_count <= 0 {
-            break;
-        }
-        let avg = ((current_bytes as f64) / (row_count as f64)).max(1.0);
-        let needed = (((current_bytes - max_bytes) as f64) / avg).ceil() as i64 + 1;
-        let batch = needed.clamp(1, 2_000.min(row_count));
-        let removed = db
-            .execute(
-                "DELETE FROM session_events WHERE rowid IN (SELECT rowid FROM session_events ORDER BY ts ASC LIMIT ?1)",
-                [batch],
-            )
-            .unwrap_or(0);
-        if removed == 0 {
-            break;
-        }
-        let _ = db.execute_batch("PRAGMA incremental_vacuum");
-    }
-    let _ = db.execute(
-        "DELETE FROM trace_aliases WHERE NOT EXISTS (SELECT 1 FROM session_events e WHERE e.trace_id = trace_aliases.trace_id)",
-        [],
-    );
-}
-
 async fn storage(State(s): State<Server>) -> Reply {
     let home = s.home.clone();
     let limits = db(s, |c| merged(c, "session_trace", json!({"retention_days":30,"max_size_mb":500}))).await?;
     let data = tokio::task::spawn_blocking(move || {
-        let db_path = home.join("ppm-rs.db");
+        let db_path = crate::storage::db_path(&home).unwrap_or_else(|_| home.join("ppm-rs.db"));
         json!({
             "appDb": {
                 "path": db_path.to_string_lossy(),
                 "sizeBytes": file_size_with_wal(&db_path),
             },
-            "backups": backups_storage(&home),
+            "backups": backups_storage(&home, &db_path),
             "sessionTrace": session_trace_storage(&home, limits["retention_days"].clone(), limits["max_size_mb"].clone()),
         })
     })
@@ -272,9 +178,12 @@ async fn session_trace(State(s): State<Server>, headers: HeaderMap, body: Bytes)
     })
     .await?;
     let trace = tokio::task::spawn_blocking(move || {
-        if home.join("session-trace.db").exists() {
-            cleanup_session_trace(&home, retention, size);
-        }
+        let _ = crate::session_trace::cleanup_at(
+            &home,
+            retention,
+            size,
+            jiff::Timestamp::now().as_millisecond(),
+        );
         session_trace_storage(&home, num(retention), num(size))
     })
     .await

@@ -471,6 +471,10 @@ pub(crate) struct Info {
 }
 
 impl Sessions {
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().map_or(0, |m| m.len())
+    }
+
     /// A shell the server starts for an AI to type into: it waits, like a detached one, for a tab to attach to it.
     pub(crate) fn create_marked(&self, home: &std::path::Path, cwd: PathBuf) -> Result<String, String> {
         let session = create(home, cwd, true)?;

@@ -5,15 +5,85 @@ use rusqlite::Connection;
 use std::{
     env, fs, io,
     path::{Component, Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
 const SCHEMA_VERSION: i64 = 2;
+// `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
+// `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
+static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Validate and normalize a raw DB profile name matching TS `profile-argv.ts` (never trims):
+/// `None`, `""`, and `"default"` select the default database (`ppm-rs.db`).
+/// Otherwise 1..=32 ASCII `[A-Za-z0-9][A-Za-z0-9._-]*` with no `".."`.
+pub fn resolve_profile_name(profile: Option<&str>) -> Result<Option<String>> {
+    let raw = profile.unwrap_or("");
+    if raw.is_empty() || raw == "default" {
+        return Ok(None);
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() > 32
+        || !bytes[0].is_ascii_alphanumeric()
+        || raw.contains("..")
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "Invalid profile name \"{raw}\": letters, digits, \".\", \"_\" and \"-\", up to 32 characters, starting with a letter or digit"
+        )
+        .into());
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+/// Set the explicit DB profile for this server process (`Some("dev")` -> `ppm.dev.db`,
+/// `Some("default")`/`Some("")`/`None` -> explicit default `ppm-rs.db`, overriding `PPM_PROFILE`).
+pub fn set_db_profile(profile: Option<&str>) -> Result<()> {
+    let resolved = resolve_profile_name(profile)?;
+    let _ = DB_PROFILE.set(resolved);
+    Ok(())
+}
+
+/// Effective raw profile selection: explicit `set_db_profile` wins (even when explicit default),
+/// otherwise falls back to raw `PPM_PROFILE` (validated by `resolve_profile_name`).
+pub fn active_profile_resolved() -> Result<Option<String>> {
+    if let Some(explicit) = DB_PROFILE.get() {
+        return Ok(explicit.clone());
+    }
+    let env_val = env::var("PPM_PROFILE").ok();
+    resolve_profile_name(env_val.as_deref())
+}
+
+/// Raw `PPM_PROFILE` env value (if present and non-empty), for CLI resolution helpers.
+pub fn env_profile_raw() -> Option<String> {
+    env::var("PPM_PROFILE").ok().filter(|v| !v.is_empty())
+}
+
+/// Database filename for `profile`: `ppm-rs.db` by default (including `"default"`), `ppm.<profile>.db` otherwise.
+pub fn db_file_name(profile: Option<&str>) -> Result<String> {
+    match resolve_profile_name(profile)? {
+        Some(p) => Ok(format!("ppm.{p}.db")),
+        None => Ok("ppm-rs.db".into()),
+    }
+}
+
+/// Full path of the database file for `profile` inside `home`.
+pub fn db_path_for(home: &Path, profile: Option<&str>) -> Result<PathBuf> {
+    Ok(home.join(db_file_name(profile)?))
+}
+
+/// Full path of the active database inside `home`.
+pub fn db_path(home: &Path) -> Result<PathBuf> {
+    let resolved = active_profile_resolved()?;
+    db_path_for(home, resolved.as_deref())
+}
 
 /// Resolves and validates the `PPM_RS_HOME` path without creating it on disk.
 /// Used by `import-snapshot`, which builds into a temp dir and publishes atomically via `rename()`.
@@ -67,27 +137,36 @@ pub fn data_home() -> Result<PathBuf> {
 }
 
 pub fn open(home: &Path) -> Result<Connection> {
-    open_known(home,None)
+    open_known(home, None)
 }
 pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
-    let path = home.join("ppm-rs.db");
+    let path = db_path(home)?;
+    open_at(&path, known)
+}
+pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Connection> {
+    let home = path.parent().ok_or("database path must have a parent directory")?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid database filename")?;
+    let sidecars = [
+        base.to_owned(),
+        format!("{base}-wal"),
+        format!("{base}-shm"),
+        format!("{base}-journal"),
+    ];
     let mut known_match = false;
-    for name in [
-        "ppm-rs.db",
-        "ppm-rs.db-wal",
-        "ppm-rs.db-shm",
-        "ppm-rs.db-journal",
-    ] {
+    for name in &sidecars {
         let candidate = home.join(name);
         match platform_win::file_stat_nofollow(&candidate) {
             Ok(st) => {
                 if !st.is_file || st.is_reparse {
                     return Err("unsafe database file".into());
                 }
-                if st.nlink != 1 && !(name == "ppm-rs.db" && known == Some((st.dev, st.ino))) {
+                if st.nlink != 1 && !(name == base && known == Some((st.dev, st.ino))) {
                     return Err("unsafe database file".into());
                 }
-                if name == "ppm-rs.db" && known == Some((st.dev, st.ino)) {
+                if name == base && known == Some((st.dev, st.ino)) {
                     known_match = true;
                 }
             }
@@ -105,6 +184,7 @@ pub fn open_known(home: &Path, known: Option<(u64, u64)>) -> Result<Connection> 
         db.execute_batch("PRAGMA foreign_keys=ON;")?;
         return Ok(db);
     }
+    crate::database::backup::backup_before_migrations(&db, path, version, SCHEMA_VERSION);
     db.query_row("PRAGMA journal_mode=WAL;", [], |_| Ok(()))?;
     db.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL, image TEXT, filters TEXT);
