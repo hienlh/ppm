@@ -131,7 +131,7 @@ Verify `$HOME/.ppm-rs` is absent, staging layout is complete, disk is non-tmpfs,
 /home/thawngho/Projects/ppm-rs/scripts/cutover.sh precheck
 ```
 
-If `/api/chat/sessions/running` reports turns in flight (for example, the manager chat and coder chats running at cutover time), `scripts/cutover.sh` prints the exact sessions that will be cut (`project`, `session`, `phase`) and refuses to proceed unless `--accept-active-chats` is passed explicitly.
+If `/api/chat/sessions/running` reports turns in flight (for example, the manager chat and coder chats running at cutover time), `scripts/cutover.sh` prints the exact sessions that will be cut (`project`, `session`, `phase`) and refuses to proceed unless `--accept-active-chats` is passed explicitly. A valid HTTP `200` JSON inventory is always required (even with `--accept-active-chats`), and `cutover` refreshes the inventory a second time immediately after the hot backup right before stopping `ppm.service`.
 
 ### Step C: Execute Cutover Detached (Outside `ppm.service`)
 
@@ -155,7 +155,7 @@ journalctl --user -u ppm-cutover.service -f
 
 What `cutover` executes:
 
-1. Re-runs pre-checks (including rejecting an existing `~/.ppm-rs` before stopping TS, listing any active chats that will be cut, and taking a read-only hot backup `~/.ppm-backups/ppm-pre-cutover-*.db` verified for non-zero SQLite header, `PRAGMA integrity_check=ok`, TS `projects`/`config` schema, and `projects > 0`).
+1. Re-runs pre-checks (including rejecting an existing `~/.ppm-rs` before stopping TS, requiring a valid active-chat inventory, taking a read-only hot backup `~/.ppm-backups/ppm-pre-cutover-*.db` verified for non-zero SQLite header, `PRAGMA integrity_check=ok`, TS `projects`/`config` schema, and `projects > 0`), then refreshes the active-chat inventory immediately before stopping `ppm.service` so turns started during backup are never cut silently.
 2. Arms the `EXIT` rollback trap, stops and disables `ppm.service`, and waits until port `3210` is free.
 3. Takes the final quiescent read-only SQLite backup (`~/.ppm-backups/ppm-final-cutover-*.db`) with the same explicit exit-code, non-zero size, header, `integrity_check=ok`, schema, and `projects > 0` validation.
 4. Runs `import-snapshot --from <final-backup> --source-home ~/.ppm --json` (no `mkdir`, no `--force`) to publish `~/.ppm-rs` atomically by rename, then validates `~/.ppm-rs/ppm-rs.db` (`integrity_check=ok`, auth token present, `projects > 0`).

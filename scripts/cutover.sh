@@ -516,11 +516,7 @@ check_active_chats_idle() {
     code="$(http_get_with_optional_token "http://${HEALTH_HOST}:${PORT}/api/chat/sessions/running" "$token" "$tmp_body")"
     if [[ "$code" != "200" ]]; then
         rm -f "$tmp_body"
-        if [[ "$ACCEPT_ACTIVE_CHATS" == "1" ]]; then
-            warn "GET /api/chat/sessions/running returned HTTP $code; continuing because --accept-active-chats is set."
-            return 0
-        fi
-        die "GET /api/chat/sessions/running returned HTTP $code on active $TS_UNIT (re-run with --accept-active-chats to proceed anyway)."
+        die "GET /api/chat/sessions/running returned HTTP $code on active $TS_UNIT; refusing to proceed without a valid active-chat inventory (even with --accept-active-chats)."
     fi
 
     local status_out=""
@@ -529,7 +525,7 @@ check_active_chats_idle() {
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     payload = json.load(f)
-if not payload.get("ok"):
+if not isinstance(payload, dict) or payload.get("ok") is not True:
     print("ERR:response ok!=true")
     sys.exit(2)
 items = payload.get("data")
@@ -550,11 +546,7 @@ PY
     rm -f "$tmp_body"
 
     if [[ "$parse_rc" != "0" ]]; then
-        if [[ "$ACCEPT_ACTIVE_CHATS" == "1" ]]; then
-            warn "Could not parse /api/chat/sessions/running; continuing because --accept-active-chats is set."
-            return 0
-        fi
-        die "Failed to parse /api/chat/sessions/running response (re-run with --accept-active-chats to proceed anyway)."
+        die "Failed to parse /api/chat/sessions/running response on active $TS_UNIT; refusing to proceed without a valid active-chat inventory (even with --accept-active-chats)."
     fi
 
     local count
@@ -829,6 +821,9 @@ trap on_exit_guard EXIT
 run_cutover() {
     guard_not_in_service_cgroup
     run_prechecks
+
+    log "=== Refreshing active chat inventory immediately before stopping $TS_UNIT ==="
+    check_active_chats_idle
 
     log "=== Step 1/5: Stopping and disabling $TS_UNIT ==="
     # Arm the EXIT rollback trap BEFORE touching TS_UNIT so any failure from here onward
