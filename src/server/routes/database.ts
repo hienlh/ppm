@@ -52,6 +52,7 @@ import { sqlitePathRefusal } from "../../services/database/sqlite-path-guard.ts"
 import { dropCarriedSecrets } from "../../services/database/connection-endpoint-reset.ts";
 import { DB_CONNECTION_WRITE_PATHS, announceDbConnectionChanges } from "./database-connections-broadcast.ts";
 import { ppmPasswordRefusal } from "../../services/ppm-password.ts";
+import { withdrawnCardNote } from "../ws/chat-ppm-card-withdrawal.ts";
 
 export const databaseRoutes = new Hono();
 
@@ -87,7 +88,12 @@ databaseRoutes.get("/ssh/agent", (c) => {
 databaseRoutes.post("/ai-approvals/:requestId", async (c) => {
   const body = await c.req.json<Partial<DbApprovalAnswer>>().catch(() => null);
   const answered = dbApprovalBroker.answer(c.req.param("requestId"), body);
-  if (!answered.ok) return c.json(err(answered.error), answered.status);
+  if (!answered.ok) {
+    // Withdrawn when a message reached the chat: nothing ran; the card asking again, if any, is named.
+    const withdrawn = answered.status === 404 ? withdrawnCardNote(c.req.param("requestId")) : null;
+    if (withdrawn) return c.json({ ...err(withdrawn.message), ...(withdrawn.replacedBy ? { replacedBy: withdrawn.replacedBy } : {}) }, 409);
+    return c.json(err(answered.error), answered.status);
+  }
   return c.json(ok({ approved: answered.approved }));
 });
 

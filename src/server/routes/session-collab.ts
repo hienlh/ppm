@@ -10,6 +10,7 @@ import { collabWaits } from "../../services/session-collab/collab-waits.ts";
 import { childrenOf, linkedSessions } from "../../services/session-collab/session-links.service.ts";
 import { SESSION_ID_RE } from "../../shared/session-turn-ids.ts";
 import { ppmApprovals } from "../ws/chat-ppm-approvals.ts";
+import { withdrawnCardNote } from "../ws/chat-ppm-card-withdrawal.ts";
 import { recordCollabCardAnswer } from "../ws/chat.ts";
 import { deferredApprovals } from "../../services/deferred-approvals/deferred-approvals-live.ts";
 import { isDeferredApprovalId } from "../../shared/deferred-approvals.ts";
@@ -39,7 +40,13 @@ sessionCollabRoutes.post("/approvals/:requestId", async (c) => {
   }
   const card = collabApprovalBroker.waitingCard(requestId);
   const answered = collabApprovalBroker.answer(requestId, body);
-  if (!answered.ok) return c.json(err(answered.error), answered.status);
+  if (!answered.ok) {
+    // A late press on a card withdrawn when a message reached its chat: nothing is done, and the
+    // card asking the same thing now, if any, is named.
+    const withdrawn = answered.status === 404 ? withdrawnCardNote(requestId) : null;
+    if (withdrawn) return c.json({ ...err(withdrawn.message), ...(withdrawn.replacedBy ? { replacedBy: withdrawn.replacedBy } : {}) }, 409);
+    return c.json(err(answered.error), answered.status);
+  }
   // The user pressed in PPM's chat: an approval counts towards "remember this?", and
   // `remember: true` makes the rule (`remembered-approvals/`).
   const remember = !!body && typeof body === "object" && (body as { remember?: unknown }).remember === true;

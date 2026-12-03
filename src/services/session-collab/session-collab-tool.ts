@@ -79,7 +79,10 @@ const WAIT = {
     + "answer until the user does, so the wait ends at once with reply.reason \"waiting_for_user\" and reply.card "
     + "naming that card. Your message is not lost: that session goes on with it once the user has answered, so do "
     + "not send it again unless the user stops that session instead. Tell the user which card in which session is "
-    + "waiting for them.",
+    + "waiting for them. When that card is one of PPM's own (a session tool's card, a database change, a vault "
+    + "unlock), your message withdraws it instead: nothing it asked for is done, and that session reads you and asks "
+    + "again if it still must. `waitingBehindCard` in the result says when the card was kept (the same request was "
+    + "already withdrawn twice in ten minutes) and your message waits behind it.",
 };
 
 export function sessionCollabToolDefinitions() {

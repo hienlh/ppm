@@ -408,6 +408,11 @@ export interface SendToSessionResult {
   delivered: SessionDelivery;
   status: SessionStatus;
   reply?: SessionWaitOutcome;
+  /**
+   * Set when the message waits behind a card of PPM's own that the receiving chat stands on and
+   * that was not withdrawn (the same request was already withdrawn twice in ten minutes): why.
+   */
+  waitingBehindCard?: string;
 }
 
 export interface SessionStatusResult {

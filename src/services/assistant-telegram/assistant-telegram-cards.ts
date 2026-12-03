@@ -40,6 +40,7 @@ import {
 import { BUTTON_URL_INVALID, EDIT_INTERVAL_MS, outcomeOf, sendMessageTask } from "./assistant-telegram-send-queue.ts";
 import type { TelegramBotClient } from "../telegram/telegram-bot-client.ts";
 import { createLogger } from "../logger.ts";
+import { withdrawnCardNote } from "../../server/ws/chat-ppm-card-withdrawal.ts";
 import { currentQuietWindowEnd } from "../assistant-wake/wake-quiet-hours.ts";
 
 const log = createLogger("assistant-telegram");
@@ -352,7 +353,9 @@ ${rememberLine(remember)}`;
     for (const card of [...this.cards.values()]) {
       if (card.requestId !== p.requestId || card.done) continue;
       card.done = true;
-      card.endLine = resolutionLine(p, card.isQuestion);
+      // Withdrawn because a message reached the chat: nothing was done, and a new card may follow.
+      const withdrawn = withdrawnCardNote(p.requestId);
+      card.endLine = withdrawn ? `<i>${escapeTelegramHtml(withdrawn.message)}</i>` : resolutionLine(p, card.isQuestion);
       this.deps.codes.dropGroup(card.group);
       this.finish(card);
       if (p.reason === "expired") this.sayExpired(card);
@@ -415,7 +418,7 @@ ${rememberLine(remember)}`;
       if (error) return error.slice(0, 180);
       answer = { approved: true, answersById: byId };
     }
-    if (!this.answer(card, answer)) return "This card is no longer waiting.";
+    if (!this.answer(card, answer)) return (withdrawnCardNote(card.requestId)?.message ?? "This card is no longer waiting.").slice(0, 190);
     return press.op === "deny" ? "Denied." : press.op === "allow" ? "Allowed." : press.op === "allow_remember" ? "Allowed. PPM will approve this kind by itself from now on." : "Answer sent.";
   }
 
@@ -426,7 +429,8 @@ ${rememberLine(remember)}`;
     const result = chatControl()?.answerApproval(card.sessionId, card.requestId, answer, "telegram") ?? "stale";
     if (result === "stale" && !card.done) {
       card.done = true;
-      card.endLine = "<i>No longer waiting.</i>";
+      const withdrawn = withdrawnCardNote(card.requestId);
+      card.endLine = withdrawn ? `<i>${escapeTelegramHtml(withdrawn.message)}</i>` : "<i>No longer waiting.</i>";
       this.finish(card);
       return false;
     }

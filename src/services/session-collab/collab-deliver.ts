@@ -13,7 +13,7 @@ import type { WaitHandle } from "./collab-waits.ts";
 
 export type DeliverOutcome =
   /** `taken`: a turn of the target took the message before the wait ended (known only for a wait). */
-  | { ok: true; delivered: SessionDelivery; clientMessageId: string; reply?: SessionWaitOutcome; taken?: boolean }
+  | { ok: true; delivered: SessionDelivery; clientMessageId: string; reply?: SessionWaitOutcome; taken?: boolean; waitingBehindCard?: string }
   | { ok: false; message: string };
 
 /**
@@ -92,7 +92,8 @@ export async function deliverAndWait(env: CollabEnv, input: {
   }
   // Unread by the target until a turn of it takes the message; a turn already named has it.
   if (!delivered.turnBinding) env.unread.add(caller.sessionId, target.sessionId, delivered.clientMessageId, delivered.delivered);
-  if (!handle) return { ok: true, delivered: delivered.delivered, clientMessageId: delivered.clientMessageId };
+  const behind = delivered.waitingBehindCard ? { waitingBehindCard: delivered.waitingBehindCard } : {};
+  if (!handle) return { ok: true, delivered: delivered.delivered, clientMessageId: delivered.clientMessageId, ...behind };
   // A target already in front of the user (a question, an approval) cannot answer until the user
   // does: the wait ends now, naming the card, instead of running out its timeout in silence —
   // unless the card is the target's own request to message this caller, which the reply is behind.
@@ -115,7 +116,7 @@ export async function deliverAndWait(env: CollabEnv, input: {
   if ((reply.replied || reply.reason === "turn_ended_without_reply") && caller.kind !== "assistant") {
     env.pairs.touch(caller.sessionId, target.sessionId);
   }
-  return { ok: true, delivered: delivered.delivered, clientMessageId: delivered.clientMessageId, reply, taken: handle.taken() };
+  return { ok: true, delivered: delivered.delivered, clientMessageId: delivered.clientMessageId, reply, taken: handle.taken(), ...behind };
 }
 
 /** A card the registry reported without its title. */

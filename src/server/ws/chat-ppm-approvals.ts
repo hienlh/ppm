@@ -29,6 +29,13 @@ export const ppmApprovals = {
     }
     return null;
   },
+  /** The session's waiting PPM approvals, one per broker, each with a way to settle only that one. */
+  pendingCards(sessionId: string): Array<{ event: { requestId: string; tool: string; input: unknown }; cancel: (message: string) => boolean }> {
+    return brokers.flatMap((b) => {
+      const event = b.pendingEvent(sessionId);
+      return event ? [{ event, cancel: (message: string) => b.cancelSession(sessionId, message) }] : [];
+    });
+  },
   /** Settles every PPM approval the session has as not allowed; true when there was one. */
   cancelSession(sessionId: string, message: string): boolean {
     let any = false;
