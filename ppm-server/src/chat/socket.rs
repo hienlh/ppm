@@ -4286,8 +4286,7 @@ impl Turn {
         let warm_print=super::claude_warm::SpawnPrint::new(&args,&warm_paths,warm_facts);
         let adopted=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_print.digest(login.token.as_deref()),&retry_args);
         let reused=adopted.is_some();
-        let warm_started=adopted.as_ref().map_or_else(std::time::Instant::now,|p|p.started());
-        let mut warm_ttl=adopted.as_ref().map(|p|p.cache_ttl_ms);
+        let mut warm_window=adopted.as_ref().map_or_else(super::claude_warm::WarmWindow::new,|p|super::claude_warm::WarmWindow::of(p.started(),Some(p.cache_ttl_ms)));
         let (mut conn,mut warm_keep)=match adopted {
             Some(parked)=>(parked.conn,Some(parked.keep)),
             None=>(Connection::spawn_with_env(cli.as_ref(), &self.cwd, &login, &args, restricted, &claude_env)?,None),
@@ -4448,6 +4447,7 @@ impl Turn {
                     gate_gen = gate_gen.wrapping_add(1);
                     conn=Connection::spawn_with_env(cli.as_ref(),&self.cwd,&login,&args,restricted,&claude_env)?;
                     warm_keep=None;
+                    warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
@@ -5163,7 +5163,7 @@ impl Turn {
                         let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
-                        if kind=="assistant" && parent_id.is_none(){if let Some(ttl)=super::claude_warm::reported_cache_ttl_ms(&f){warm_ttl=Some(ttl);}}
+                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);}
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{
                             let name = block["name"].as_str().unwrap_or("");
@@ -5282,8 +5282,8 @@ impl Turn {
                                 keep.hold(tab_access);keep.hold(assistant_access);keep.hold(_spawn_guard.take());
                                 keep
                             });
-                            let ttl=warm_ttl.unwrap_or_else(||super::claude_warm::credential_cache_ttl_ms(provider,login.token.as_deref()));
-                            self.park_warm_claude(super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_started,ttl));
+                            let ttl=warm_window.ttl(provider,login.token.as_deref());
+                            self.park_warm_claude(super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_window.started,ttl));
                             return Ok(());
                         }
                         let _=conn.finish().await;return Ok(())},

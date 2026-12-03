@@ -158,6 +158,39 @@ pub(crate) fn mismatch_reason(old: &[String], new: &[String]) -> &'static str {
     }
 }
 
+/// What the CLI a turn runs on has shown of its prompt cache: when it started, and the window the API last reported
+/// (`lastTurnCacheTtlMs`). A retry that respawns the CLI starts both over: the new process may run on another account,
+/// whose window the old one's report says nothing about.
+pub(crate) struct WarmWindow {
+    pub(crate) started: Instant,
+    reported: Option<i64>,
+}
+
+impl WarmWindow {
+    /// A CLI started now.
+    pub(crate) fn new() -> Self {
+        Self::of(Instant::now(), None)
+    }
+    /// A parked CLI taken over, with what it reported.
+    pub(crate) fn of(started: Instant, reported: Option<i64>) -> Self {
+        Self { started, reported }
+    }
+    /// The turn replaced its CLI.
+    pub(crate) fn respawned(&mut self) {
+        *self = Self::new();
+    }
+    /// A top-level assistant frame: the window it reports, if any, replaces the one held.
+    pub(crate) fn saw(&mut self, frame: &Value) {
+        if let Some(ttl) = reported_cache_ttl_ms(frame) {
+            self.reported = Some(ttl);
+        }
+    }
+    /// The window to park the CLI for: the reported one, else what the turn's credential implies.
+    pub(crate) fn ttl(&self, provider: &Value, token: Option<&str>) -> i64 {
+        self.reported.unwrap_or_else(|| credential_cache_ttl_ms(provider, token))
+    }
+}
+
 /// The cache window a top-level assistant frame reports (`messageCacheTtl`): the longer window wins, silence is none.
 pub(crate) fn reported_cache_ttl_ms(frame: &Value) -> Option<i64> {
     let c = &frame["message"]["usage"]["cache_creation"];
@@ -176,18 +209,25 @@ pub(crate) fn reported_cache_ttl_ms(frame: &Value) -> Option<i64> {
 /// The window the credential implies when the API named none (`promptCacheTtlMs`): an hour only on a Claude
 /// subscription, five minutes on an API key or behind a custom endpoint.
 pub(crate) fn credential_cache_ttl_ms(provider: &Value, token: Option<&str>) -> i64 {
-    let shell_base = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_default();
+    let shell_base = std::env::var_os("ANTHROPIC_BASE_URL").map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+    let shell_oauth = std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some_and(|v| !v.is_empty());
+    credential_window(provider, token, &shell_base, shell_oauth)
+}
+
+/// `credential_cache_ttl_ms` with the shell's `ANTHROPIC_BASE_URL` and whether it holds a `CLAUDE_CODE_OAUTH_TOKEN`.
+fn credential_window(provider: &Value, token: Option<&str>, shell_base: &str, shell_oauth: bool) -> i64 {
     let custom_base = provider["base_url"].as_str().is_some_and(|s| !s.is_empty());
     if custom_base || (!shell_base.is_empty() && !shell_base.contains("/proxy")) {
         return API_KEY_CACHE_TTL_MS;
     }
-    if provider["api_key"].as_str().is_some_and(|k| !k.trim().is_empty()) {
+    // `cfg.api_key?.trim()`: JavaScript's whitespace, not Rust's (U+FEFF is blank there, U+0085 is not).
+    if provider["api_key"].as_str().is_some_and(|k| !crate::basic::appearance::js_trim(k).is_empty()) {
         return API_KEY_CACHE_TTL_MS;
     }
-    if let Some(token) = token {
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
         return if token.starts_with("sk-ant-oat") { SUBSCRIPTION_CACHE_TTL_MS } else { API_KEY_CACHE_TTL_MS };
     }
-    if std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some_and(|v| !v.is_empty()) {
+    if shell_oauth {
         SUBSCRIPTION_CACHE_TTL_MS
     } else {
         API_KEY_CACHE_TTL_MS
@@ -241,6 +281,48 @@ mod tests {
         assert_eq!(reported_cache_ttl_ms(&f(json!({"ephemeral_5m_input_tokens": 9}))), Some(API_KEY_CACHE_TTL_MS));
         assert_eq!(reported_cache_ttl_ms(&f(json!({"ephemeral_1h_input_tokens": 0}))), None);
         assert_eq!(reported_cache_ttl_ms(&json!({"message": {"usage": {}}})), None);
+    }
+
+    #[test]
+    fn the_credential_window_trims_the_settings_key_as_javascript_does() {
+        let oauth = Some("sk-ant-oat01-fixture");
+        let key = |k: &str| json!({"api_key": k});
+        // U+FEFF is blank to `String.prototype.trim`: no key, so the subscription token decides (an hour).
+        assert_eq!(credential_window(&key("\u{feff}"), oauth, "", false), SUBSCRIPTION_CACHE_TTL_MS);
+        // U+0085 is not: a key, five minutes. Rust's `trim` reads both the other way round.
+        assert_eq!(credential_window(&key("\u{85}"), oauth, "", false), API_KEY_CACHE_TTL_MS);
+        assert_eq!(credential_window(&key(" \t\u{3000}"), oauth, "", false), SUBSCRIPTION_CACHE_TTL_MS);
+        assert_eq!(credential_window(&key("sk-ant-api"), oauth, "", false), API_KEY_CACHE_TTL_MS);
+        assert_eq!(credential_window(&json!({}), Some("sk-ant-api03"), "", true), API_KEY_CACHE_TTL_MS);
+        // An empty token is no token (`if (token)`): the shell decides.
+        assert_eq!(credential_window(&json!({}), Some(""), "", true), SUBSCRIPTION_CACHE_TTL_MS);
+        assert_eq!(credential_window(&json!({}), None, "", false), API_KEY_CACHE_TTL_MS);
+        assert_eq!(credential_window(&json!({}), oauth, "https://example.test", false), API_KEY_CACHE_TTL_MS);
+        assert_eq!(credential_window(&json!({}), oauth, "http://127.0.0.1:1/proxy", false), SUBSCRIPTION_CACHE_TTL_MS);
+        assert_eq!(credential_window(&json!({"base_url": "https://x.test"}), oauth, "", false), API_KEY_CACHE_TTL_MS);
+    }
+
+    #[test]
+    fn a_respawned_cli_forgets_the_window_and_age_of_the_one_it_replaced() {
+        let hour = json!({"message": {"usage": {"cache_creation": {"ephemeral_1h_input_tokens": 3}}}});
+        let silent = json!({"message": {"usage": {}}});
+        let api_key = Some("sk-ant-api03-fixture");
+        let old = Instant::now() - Duration::from_secs(600);
+        // Kept CLI: a silent turn keeps the hour its earlier turn reported.
+        let mut kept = WarmWindow::of(old, Some(SUBSCRIPTION_CACHE_TTL_MS));
+        kept.saw(&silent);
+        assert_eq!(kept.ttl(&json!({}), api_key), SUBSCRIPTION_CACHE_TTL_MS);
+        assert_eq!(kept.started, old);
+        // Retried onto an API-key account whose new process reports nothing: that credential's five minutes, aged
+        // from the new process.
+        let mut retried = WarmWindow::of(old, Some(SUBSCRIPTION_CACHE_TTL_MS));
+        retried.respawned();
+        retried.saw(&silent);
+        assert_eq!(retried.ttl(&json!({}), api_key), API_KEY_CACHE_TTL_MS);
+        assert!(retried.started > old + Duration::from_secs(590));
+        // What the replacement reports still wins.
+        retried.saw(&hour);
+        assert_eq!(retried.ttl(&json!({}), api_key), SUBSCRIPTION_CACHE_TTL_MS);
     }
 
     #[cfg(unix)]
