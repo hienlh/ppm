@@ -256,6 +256,55 @@ pub fn ensure_named_tunnel_config(home: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Write the named-tunnel run token to `<home>/named-tunnel.token` (mode 0600 on Unix).
+/// Overwritten on every call so rotated tokens take effect immediately; token never appears in argv.
+pub fn write_named_tunnel_token(home: &Path, token: &str) -> Result<PathBuf, String> {
+    if !home.exists() {
+        fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    }
+    let path = home.join("named-tunnel.token");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        f.write_all(token.as_bytes()).map_err(|e| e.to_string())?;
+        if let Ok(m) = fs::metadata(&path) {
+            let mut perms = m.permissions();
+            perms.set_mode(0o600);
+            let _ = fs::set_permissions(&path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, token.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(path)
+}
+
+/// Argv for the long-running named-tunnel connector. The run token is written to a 0600 file and
+/// passed via `--token-file` — never as a literal argument.
+pub fn named_run_args(home: &Path, token: &str, port: u16) -> Result<Vec<String>, String> {
+    let cfg = ensure_named_tunnel_config(home)?;
+    let token_path = write_named_tunnel_token(home, token)?;
+    Ok(vec![
+        "--config".into(),
+        cfg.to_string_lossy().into_owned(),
+        "tunnel".into(),
+        "run".into(),
+        "--token-file".into(),
+        token_path.to_string_lossy().into_owned(),
+        "--url".into(),
+        format!("http://127.0.0.1:{port}"),
+    ])
+}
+
 pub fn management_prefix(home: &Path) -> Result<Vec<String>, String> {
     let cert = get_origin_cert_path();
     let cfg = ensure_named_tunnel_config(home)?;
@@ -660,5 +709,29 @@ mod tests {
         assert!(validate_hostname("www.example.com", "example.com").is_err());
         assert!(validate_hostname("a.b.example.com", "example.com").is_err());
         assert!(validate_hostname("ppm.other.com", "example.com").is_err());
+    }
+
+    #[test]
+    fn named_run_args_writes_private_token_file_and_keeps_token_off_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "super-secret-named-tunnel-token-xyz";
+        let args = named_run_args(dir.path(), secret, 3210).unwrap();
+        assert_eq!(args[0], "--config");
+        assert!(Path::new(&args[1]).exists());
+        assert_eq!(args[2], "tunnel");
+        assert_eq!(args[3], "run");
+        assert_eq!(args[4], "--token-file");
+        let token_path = PathBuf::from(&args[5]);
+        assert_eq!(token_path, dir.path().join("named-tunnel.token"));
+        assert_eq!(fs::read_to_string(&token_path).unwrap(), secret);
+        assert_eq!(args[6], "--url");
+        assert_eq!(args[7], "http://127.0.0.1:3210");
+        assert!(!args.iter().any(|a| a.contains(secret)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

@@ -15,7 +15,7 @@ if [ "${1:-}" = p8-telegram-connect ]; then
     exec "$repo/tests/contracts/run-p8-telegram.sh" --inside-scope
 fi
 case "${1:-}" in
-    p15-supervisor-core|p15-autostart|p15-watchdog)
+    p15-supervisor-core|p15-supervisor-tunnels|p15-supervisor-share-host|p15-supervisor-cloud-ws|p15-autostart|p15-watchdog)
         exec "$repo/tests/contracts/run-p15-supervisor.sh" --inside-scope "$1"
         ;;
 esac

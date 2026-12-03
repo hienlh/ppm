@@ -254,6 +254,9 @@ async fn run() -> storage::Result<()> {
     if let Some(edge_opts) = supervisor::parse_edge_args(&args) {
         return supervisor::edge::run_edge(home, edge_opts.public_port, edge_opts.host).await;
     }
+    if let Some(share_host_port) = supervisor::share_host_gateway::parse_share_host_args(&args) {
+        return supervisor::share_host_gateway::run_share_host_worker(home, share_host_port).await;
+    }
     let serve_opts = supervisor::parse_serve_args(&args);
     let serve_profile = serve_opts.as_ref().and_then(|so| so.profile.as_deref());
     if global_profile.is_some() || serve_profile.is_some() {
