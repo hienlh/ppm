@@ -41,6 +41,8 @@ impl Connection {
         if let Some(dir) = &login.config_dir {
             command.env("CLAUDE_CONFIG_DIR", dir);
         }
+        let session_id = crate::chat_session_processes::chat_session_id_from_args(args);
+        crate::chat_session_processes::apply_cli_env(&mut command, session_id);
         let mut child = command
             .args([
                 "-p",

@@ -881,6 +881,7 @@ pub(crate) async fn shutdown(s: &Server, trigger: &str) {
     s.terminals.kill_all().await;
     crate::schedules::stop(s).await;
     super::telegram::bridge::stop().await;
+    crate::chat_session_processes::stop_command_scopes_sync();
     stop();
 }
 

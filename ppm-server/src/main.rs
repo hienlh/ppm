@@ -14,6 +14,7 @@ mod lsp;
 mod codex;
 mod provider_input;
 mod chat;
+mod chat_session_processes;
 mod claude;
 mod accounts;
 mod antigravity;
@@ -476,6 +477,7 @@ async fn run() -> storage::Result<()> {
     tokio::spawn(session_trace::schedule_cleanup((*root).clone()));
     tokio::spawn(proxy::schedule_cleanup((*root).clone()));
     ops::memory_diagnostics::start((*root).clone());
+    chat_session_processes::start((*root).clone(), db_path.clone());
     if !minimal_mode {
         tokio::spawn(extensions::startup((*root).clone()));
     }
