@@ -6,6 +6,7 @@ import { DEFAULT_ASSISTANT_SETTINGS, type AssistantSettings } from "../shared/as
 import type { PpmToolSwitches } from "../shared/ppm-tools.ts";
 import type { FeatureIntroStates } from "../shared/feature-intros.ts";
 import { DEFAULT_TRANSCRIPT_FIX, type VoiceMessageConfig } from "../shared/voice-message.ts";
+import type { VoiceReplyConfig } from "../shared/voice-reply-settings.ts";
 import type { SessionCollabSettings } from "../shared/session-collab-settings.ts";
 import { isValidLeftoverIdleMinutes } from "../shared/leftover-processes.ts";
 import { DEFAULT_WEB_BROWSER_SETTINGS, type WebBrowserSettings } from "../shared/web-browser-settings.ts";
@@ -140,6 +141,11 @@ export interface PpmConfig {
    * `readVoiceSettings` (`services/voice-message/voice-settings.ts`), which validates the shape.
    */
   voice_message?: VoiceMessageConfig;
+  /**
+   * Voice replies: the answer to a voice message also read aloud on this host. Read through
+   * `readVoiceReplySettings` (`services/voice-reply/voice-reply-settings.ts`).
+   */
+  voice_reply?: VoiceReplyConfig;
   /**
    * PPM's own web browser (a Chrome on this host, streamed into a window or a phone tab). Read
    * through `parseWebBrowserSettings` (`shared/web-browser-settings.ts`); `enabled` stays absent

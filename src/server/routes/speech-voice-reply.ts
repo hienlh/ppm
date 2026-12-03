@@ -1,0 +1,105 @@
+/**
+ * Voice replies in Settings → Voice: the engine's install status, Install (which requires the
+ * model's license to be accepted), Remove, the settings row, and "Listen" — one fixed sentence
+ * read in the chosen voice so a voice can be picked by ear.
+ *
+ * Mounted under `/api/speech`, so every route is behind `authMiddleware`.
+ */
+import type { Hono } from "hono";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { err, ok } from "../../types/api.ts";
+import {
+  getTtsStatus, startTtsInstall, uninstallTts,
+} from "../../services/text-to-speech/tts-install.service.ts";
+import { DEFAULT_TTS_MODEL_ID, OPENRAIL_M_RESTRICTIONS, ttsModelById } from "../../services/text-to-speech/tts-catalog.ts";
+import { ttsLibDir, ttsModelDir, ttsTmpDir } from "../../services/text-to-speech/tts-paths.ts";
+import { runTtsSynth } from "../../services/text-to-speech/tts-synth-runner.ts";
+import { readVoiceReplySettings, updateVoiceReplySettings, voiceReplySteps } from "../../services/voice-reply/voice-reply-settings.ts";
+import { isSpokenLanguage, normalizeVoiceReplyConfig, type VoiceReplyPatch } from "../../shared/voice-reply-settings.ts";
+import { ffmpegAvailable } from "../../services/voice-reply/voice-reply-audio.ts";
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The sentence "Listen" reads, per language; anything else hears the English one. */
+const PREVIEW_TEXT: Record<string, string> = {
+  vi: "Dạ, em đã xem xong rồi ạ. Anh cần em làm gì thêm thì cứ nói em nhé.",
+  en: "Hi, I've finished checking everything. Just tell me if you need anything else.",
+};
+
+function statusView() {
+  const model = ttsModelById(DEFAULT_TTS_MODEL_ID)!;
+  return {
+    ...getTtsStatus(),
+    voices: model.voices,
+    restrictions: OPENRAIL_M_RESTRICTIONS,
+    ffmpeg: ffmpegAvailable(),
+    settings: readVoiceReplySettings(),
+  };
+}
+
+export function registerVoiceReplyRoutes(routes: Hono): void {
+  routes.get("/tts/status", (c) => c.json(ok(statusView())));
+
+  routes.post("/tts/install", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { model?: unknown; acceptLicense?: unknown };
+    const modelId = typeof body.model === "string" ? body.model : DEFAULT_TTS_MODEL_ID;
+    try {
+      startTtsInstall(modelId, body.acceptLicense === true);
+      return c.json(ok(statusView()));
+    } catch (e) {
+      // 409 for both: a license not yet accepted, or an install already running / no library here.
+      return c.json(err(message(e)), 409);
+    }
+  });
+
+  routes.post("/tts/uninstall", (c) => {
+    try {
+      uninstallTts();
+      return c.json(ok(statusView()));
+    } catch (e) {
+      return c.json(err(message(e)), 409);
+    }
+  });
+
+  routes.get("/voice-reply-settings", (c) => c.json(ok(readVoiceReplySettings())));
+
+  routes.put("/voice-reply-settings", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as VoiceReplyPatch | null;
+    if (!body || typeof body !== "object") return c.json(err("expected a JSON object"), 400);
+    const patch: VoiceReplyPatch = {};
+    if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+    if (body.when !== undefined) patch.when = body.when;
+    if (body.sid !== undefined) patch.sid = body.sid;
+    if (body.speed !== undefined) patch.speed = body.speed;
+    if (body.quality !== undefined) patch.quality = body.quality;
+    return c.json(ok(updateVoiceReplySettings(patch)));
+  });
+
+  /**
+   * POST /api/speech/tts/preview { sid?, speed?, quality?, lang? } → audio/wav: the fixed sentence
+   * in that voice, read on this host. Nothing the user wrote is read here.
+   */
+  routes.post("/tts/preview", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const status = getTtsStatus();
+    if (!status.installed) return c.json(err("Voice replies are not installed on this host"), 409);
+    const settings = normalizeVoiceReplyConfig({ ...readVoiceReplySettings(), ...body });
+    const lang = typeof body.lang === "string" && isSpokenLanguage(body.lang) && PREVIEW_TEXT[body.lang] ? body.lang : "en";
+    const model = ttsModelById(status.modelId)!;
+    mkdirSync(ttsTmpDir(), { recursive: true });
+    const out = resolve(ttsTmpDir(), `preview-${randomUUID().slice(0, 8)}.wav`);
+    try {
+      const res = await runTtsSynth({
+        libDir: ttsLibDir(), modelDir: ttsModelDir(model.dir), text: PREVIEW_TEXT[lang]!, lang,
+        sid: settings.sid, speed: settings.speed, steps: voiceReplySteps(settings), numThreads: 4, outPath: out,
+      });
+      if (!res.ok) return c.json(err(res.error), 500);
+      const wav = readFileSync(out);
+      return new Response(wav, { headers: { "Content-Type": "audio/wav", "Cache-Control": "no-store" } });
+    } finally {
+      rmSync(out, { force: true });
+    }
+  });
+}
