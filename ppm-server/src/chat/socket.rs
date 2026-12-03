@@ -1222,49 +1222,89 @@ impl Chats {
             let Some(handle) = by_key.get(&pick.session_id) else {
                 continue;
             };
-            let why_str = pick.why.as_str();
-            let trace_id = {
-                let state = handle.state.lock().unwrap();
-                let mut preview = handle.preview.lock().unwrap();
-                let busy = state["phase"] != "idle"
-                    || !state["pendingApproval"].is_null()
-                    || state["queue"].as_array().is_some_and(|q| !q.is_empty())
-                    || !preview.running_tasks.is_empty()
-                    || preview.background_followup_active;
-                if busy || !preview.warm {
-                    None
-                } else {
-                    preview.warm = false;
-                    preview.teardown_reason = Some(why_str.to_owned());
-                    preview.trace_run_ended = true;
-                    let sid = preview
-                        .canonical
-                        .clone()
-                        .unwrap_or_else(|| state["sessionId"].as_str().unwrap_or("").to_owned());
-                    Some(sid)
-                }
-            };
-            if let Some(sid) = trace_id {
-                let _ = handle
-                    .commands
-                    .try_send(json!({"type": "release_idle", "reason": why_str}));
-                if !sid.is_empty() {
-                    crate::session_trace::record_server_event(
-                        server,
-                        &sid,
-                        None,
-                        "server",
-                        "ws",
-                        Some(handle.provider.as_str()),
-                        "turn_aborted",
-                        &json!({"type": "turn_aborted", "reason": why_str}),
-                    );
-                }
+            if release_warm(server, handle, pick.why.as_str()) {
                 released.push(pick);
             }
         }
         released
     }
+    /// `enforceWarmIdleCap`: past `MAX_WARM_IDLE` chats holding a Claude CLI with no tab watching, the longest quiet
+    /// lose theirs (`warm_idle_cap`).
+    pub(crate) fn enforce_warm_idle_cap(&self, server: &Server) {
+        let snapshot: Vec<(String, Handle)> = self.0.lock().unwrap().iter().map(|(k, h)| (k.clone(), h.clone())).collect();
+        let mut idle = Vec::new();
+        let mut by_key: HashMap<String, Handle> = HashMap::new();
+        for (key, handle) in snapshot {
+            if handle.is_deleted() || handle.provider != Provider::Claude || handle.events.receiver_count() > 0 {
+                continue;
+            }
+            let quiet_since = {
+                let state = handle.state.lock().unwrap();
+                let preview = handle.preview.lock().unwrap();
+                let busy = state["phase"] != "idle"
+                    || !state["pendingApproval"].is_null()
+                    || state["queue"].as_array().is_some_and(|q| !q.is_empty())
+                    || !preview.running_tasks.is_empty()
+                    || preview.background_followup_active;
+                if busy || !preview.warm || preview.claude_control.is_none() {
+                    continue;
+                }
+                preview.quiet_since.unwrap_or(0)
+            };
+            idle.push((key.clone(), quiet_since));
+            by_key.insert(key, handle);
+        }
+        for key in super::claude_warm::warm_idle_evictions(idle, super::claude_warm::MAX_WARM_IDLE) {
+            if let Some(handle) = by_key.get(&key) {
+                release_warm(server, handle, "warm_idle_cap");
+            }
+        }
+    }
+}
+
+/// Marks an idle warm chat cold for `why`, tells its actor to drop the subprocess and records PPM's stop in the trace;
+/// false when the chat got busy or cold meanwhile.
+fn release_warm(server: &Server, handle: &Handle, why_str: &str) -> bool {
+    let trace_id = {
+        let state = handle.state.lock().unwrap();
+        let mut preview = handle.preview.lock().unwrap();
+        let busy = state["phase"] != "idle"
+            || !state["pendingApproval"].is_null()
+            || state["queue"].as_array().is_some_and(|q| !q.is_empty())
+            || !preview.running_tasks.is_empty()
+            || preview.background_followup_active;
+        if busy || !preview.warm {
+            None
+        } else {
+            preview.warm = false;
+            preview.teardown_reason = Some(why_str.to_owned());
+            preview.trace_run_ended = true;
+            let sid = preview
+                .canonical
+                .clone()
+                .unwrap_or_else(|| state["sessionId"].as_str().unwrap_or("").to_owned());
+            Some(sid)
+        }
+    };
+    let Some(sid) = trace_id else {
+        return false;
+    };
+    let _ = handle
+        .commands
+        .try_send(json!({"type": "release_idle", "reason": why_str}));
+    if !sid.is_empty() {
+        crate::session_trace::record_server_event(
+            server,
+            &sid,
+            None,
+            "server",
+            "ws",
+            Some(handle.provider.as_str()),
+            "turn_aborted",
+            &json!({"type": "turn_aborted", "reason": why_str}),
+        );
+    }
+    true
 }
 
 /// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
@@ -3421,6 +3461,8 @@ fn provider_card(server: &Server, session: &str, event: &Value) {
 struct Turn {
     provider: Provider,
     acp: Option<crate::antigravity::acp::LiveAcp>,
+    /// This chat's Claude CLI between turns (`claude_warm.rs`).
+    claude_warm: Option<super::claude_warm::Parked>,
     cancel_origin:Option<String>,
     last_error:Option<String>,
     cards:Arc<Mutex<Cards>>,
@@ -4012,7 +4054,12 @@ impl Turn {
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-        self.execute_with_cli(msg, accepted, rx, cli).await
+        let done = self.execute_with_cli(msg, accepted, rx, cli).await;
+        // A CLI parked between turns still answers /btw and /context-usage.
+        if let Some(parked) = &self.claude_warm {
+            self.preview.lock().unwrap().claude_control = Some(parked.conn.controller());
+        }
+        done
     }
     async fn execute_with_cli(
         &mut self,
@@ -4230,8 +4277,22 @@ impl Turn {
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let mut claude_env = self.server.chat_child_env(&self.project);
         claude_env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));
-        let mut conn = Connection::spawn_with_env(cli.as_ref(), &self.cwd, &login, &args, restricted, &claude_env)?;
-        let mut _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
+        // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
+        let warm_paths:Vec<&str>=[extension_access.as_ref().map(|a|a.path()),spec_access.as_ref().map(|a|a.path()),db_access.as_ref().map(|a|a.path()),
+            design_access.as_ref().map(|a|a.path()),tab_access.as_ref().map(|a|a.path()),assistant_access.as_ref().map(|a|a.path())].into_iter().flatten().collect();
+        let warm_facts=json!({"cwd":self.cwd,"env":claude_env,"restricted":restricted,"assistant":assistant_cfg,"binding":binding,"design":design,
+            "specs":spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),"configDir":login.config_dir,
+            "init":crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")});
+        let warm_print=super::claude_warm::SpawnPrint::new(&args,&warm_paths,warm_facts);
+        let adopted=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_print.digest(login.token.as_deref()),&retry_args);
+        let reused=adopted.is_some();
+        let warm_started=adopted.as_ref().map_or_else(std::time::Instant::now,|p|p.started());
+        let mut warm_ttl=adopted.as_ref().map(|p|p.cache_ttl_ms);
+        let (mut conn,mut warm_keep)=match adopted {
+            Some(parked)=>(parked.conn,Some(parked.keep)),
+            None=>(Connection::spawn_with_env(cli.as_ref(), &self.cwd, &login, &args, restricted, &claude_env)?,None),
+        };
+        let mut _spawn_guard = (!reused).then(|| self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
         struct LiveStream(Arc<Mutex<Preview>>);
         impl Drop for LiveStream {
             fn drop(&mut self) {
@@ -4246,9 +4307,13 @@ impl Turn {
         let mut cold_reason = {
             let mut p = self.preview.lock().unwrap();
             p.stream_start = Some(jiff::Timestamp::now().as_millisecond());
-            p.teardown_reason.take()
+            let torn = p.teardown_reason.take();
+            // A message pushed into a live CLI replays nothing; a CLI started for a conversation it resumes replays all of it.
+            if reused { None } else if self.started { torn.or_else(|| Some("resume".into())) } else { torn }
         };
+        if !reused {
         conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
+        }
         self.preview.lock().unwrap().claude_control = Some(conn.controller());
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
@@ -4382,7 +4447,8 @@ impl Turn {
                     gate_cancel_rx = next_cancel_rx;
                     gate_gen = gate_gen.wrapping_add(1);
                     conn=Connection::spawn_with_env(cli.as_ref(),&self.cwd,&login,&args,restricted,&claude_env)?;
-                    _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
+                    warm_keep=None;
+                    _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
@@ -5097,6 +5163,7 @@ impl Turn {
                         let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
+                        if kind=="assistant" && parent_id.is_none(){if let Some(ttl)=super::claude_warm::reported_cache_ttl_ms(&f){warm_ttl=Some(ttl);}}
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{
                             let name = block["name"].as_str().unwrap_or("");
@@ -5207,6 +5274,18 @@ impl Turn {
                             for child in spy.stop_all() { self.emit(child); }
                         }
                         self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
+                        if self.preview.lock().unwrap().warm {
+                            // Kept for the next turn, with everything it was started with.
+                            let keep=warm_keep.take().unwrap_or_else(||{
+                                let mut keep=super::claude_warm::Keep::new();
+                                keep.hold(extension_access);keep.hold(spec_access);keep.hold(db_access);keep.hold(design_access);
+                                keep.hold(tab_access);keep.hold(assistant_access);keep.hold(_spawn_guard.take());
+                                keep
+                            });
+                            let ttl=warm_ttl.unwrap_or_else(||super::claude_warm::credential_cache_ttl_ms(provider,login.token.as_deref()));
+                            self.park_warm_claude(super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_started,ttl));
+                            return Ok(());
+                        }
                         let _=conn.finish().await;return Ok(())},
                     _=>{}
                 }}
@@ -5234,6 +5313,7 @@ async fn run(
     let mut turn = Turn {
         provider,
         acp: None,
+        claude_warm: None,
         cancel_origin:None,
         last_error:None,
         cards,
@@ -5263,6 +5343,7 @@ async fn run(
         if rx.is_deleted() {
             turn.queue.clear();
             turn.held_cards.clear();
+            turn.drop_warm_claude("deleted");
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
@@ -5277,6 +5358,7 @@ async fn run(
             }
             turn.queue.clear();
             turn.held_cards.clear();
+            turn.drop_warm_claude("deleted");
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
@@ -5306,12 +5388,16 @@ async fn run(
             continue;
         }
         if msg["type"]=="cancel" {
+            // A stop between turns tears the warm CLI down too (`cancelTurnCore` → `abortQuery`).
+            turn.release_warm_claude("ws_cancel", true);
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
             continue;
         }
         if msg["type"]=="release_idle" {
+            // Whoever sent it already marked the session cold and said why.
+            turn.drop_warm_claude(msg["reason"].as_str().unwrap_or("release_idle"));
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
@@ -5420,12 +5506,81 @@ async fn run(
         }
     }
     turn.trace.lock().unwrap().end(false);
+    turn.drop_warm_claude("chat_closed");
     if let Some(live) = turn.acp.take() {
         live.client.close().await;
     }
 }
 
 impl Turn {
+    /// The parked CLI, when this turn would spawn exactly that process; otherwise it goes and the turn's cold start
+    /// says why (a restart or a release that marked the session cold keeps the reason it gave).
+    /// Takes the fields it needs rather than `self`: the turn's arguments still borrow the chat's id.
+    fn take_warm_claude(
+        slot: &mut Option<super::claude_warm::Parked>,
+        preview: &Mutex<Preview>,
+        id: &str,
+        print: &str,
+        args: &[String],
+    ) -> Option<super::claude_warm::Parked> {
+        let parked = slot.take()?;
+        let warm = preview.lock().unwrap().warm;
+        if warm && parked.fingerprint == print {
+            return Some(parked);
+        }
+        let why = if warm { super::claude_warm::mismatch_reason(&parked.args, args) } else { "released" };
+        preview.lock().unwrap().teardown_reason.get_or_insert_with(|| why.into());
+        parked.close(id, why);
+        None
+    }
+    /// Keeps this turn's CLI for the next one.
+    fn park_warm_claude(&mut self, parked: super::claude_warm::Parked) {
+        self.claude_warm = Some(parked);
+        self.check_warm_claude();
+    }
+    /// Ends the parked CLI, if any, and its control channel with it.
+    fn drop_warm_claude(&mut self, why: &str) {
+        if let Some(parked) = self.claude_warm.take() {
+            self.preview.lock().unwrap().claude_control = None;
+            parked.close(&self.id, why);
+        }
+    }
+    /// The parked CLI goes for `why` and the session's warm state with it, as a TS teardown does: the next turn starts
+    /// cold saying why, and its trace opens a new run. `aborted` records it as PPM's stop (`traceAbort`).
+    fn release_warm_claude(&mut self, why: &str, aborted: bool) {
+        if self.claude_warm.is_none() {
+            return;
+        }
+        let trace_id = {
+            let mut p = self.preview.lock().unwrap();
+            p.warm = false;
+            p.teardown_reason = Some(why.into());
+            p.trace_run_ended = true;
+            p.canonical.clone().unwrap_or_else(|| self.id.clone())
+        };
+        if aborted {
+            crate::session_trace::record_server_event(&self.server, &trace_id, None, "server", "ws", Some(self.provider.as_str()),
+                "turn_aborted", &json!({"type": "turn_aborted", "reason": why}));
+        }
+        self.drop_warm_claude(why);
+    }
+    /// A parked CLI's second: a session torn down elsewhere drops it, the last tab leaving applies the warm idle cap,
+    /// and with no tab watching it goes once its prompt cache has lapsed (`scheduleSubprocessRelease`).
+    fn check_warm_claude(&mut self) {
+        let Some(parked) = self.claude_warm.as_mut() else { return };
+        if !self.preview.lock().unwrap().warm {
+            self.drop_warm_claude("released");
+            return;
+        }
+        let tabless = self.events.receiver_count() == 0;
+        let newly_tabless = tabless && !parked.tabless;
+        parked.tabless = tabless;
+        if tabless && jiff::Timestamp::now().as_millisecond() >= parked.cache_expires_ms() {
+            self.release_warm_claude("cache_expired", true);
+        } else if newly_tabless {
+            self.server.chats.enforce_warm_idle_cap(&self.server);
+        }
+    }
     async fn next_idle_command(&mut self, rx: &mut CommandInbox) -> Option<Value> {
         use crate::antigravity::{
             acp::{map_acp_update, AcpIncoming},
@@ -5437,6 +5592,15 @@ impl Turn {
         };
 
         loop {
+            if let Some(parked) = self.claude_warm.as_mut() {
+                use super::claude_warm::Idle;
+                match super::claude_warm::idle_wait(parked, rx.recv(self.queue.is_empty())).await {
+                    Idle::Command(cmd) => return cmd,
+                    Idle::Gone(why) => self.release_warm_claude(why, false),
+                    Idle::Tick => self.check_warm_claude(),
+                }
+                continue;
+            }
             if self.acp.is_none() {
                 return rx.recv(self.queue.is_empty()).await;
             }
@@ -10381,6 +10545,7 @@ async fn a_closed_chat_turn_emits_no_card_and_no_side_effect() {
         let turn = Turn {
             provider: Provider::Claude,
             acp: None,
+            claude_warm: None,
             cancel_origin: None,
             last_error: None,
             cards: cards.clone(),
@@ -10812,6 +10977,7 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
     let turn = Turn {
         provider: Provider::Claude,
         acp: None,
+        claude_warm: None,
         cancel_origin: None,
         last_error: None,
         cards,
@@ -11765,6 +11931,7 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
         let mut turn = Turn {
             provider: Provider::Claude,
             acp: None,
+            claude_warm: None,
             cancel_origin: None,
             last_error: None,
             cards: cards.clone(),
