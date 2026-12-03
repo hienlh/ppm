@@ -577,9 +577,17 @@ const MAX_AI_APPROVED_MARKS: i64 = 500;
 /// `readAiApprovedMarks`: the calls Smart's judge let run, by the tool call each belongs to, with the
 /// judge's reason, oldest first. Nothing else keeps them (the provider's transcript has no record of
 /// how a call was approved), so a reload or another device gets them from here, in the greeting.
+///
+/// Read only, without the schema step and with a short busy wait: a greeting never waits on a trace
+/// file another process holds (a missing or locked file shows no marks).
 pub(crate) fn ai_approved_marks(home: &FsPath, session: &str) -> rusqlite::Result<Vec<Value>> {
     use rusqlite::types::Value as Sql;
-    let db = open(home)?;
+    let path = home.join("session-trace.db");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    db.busy_timeout(Duration::from_millis(100))?;
     let mut stmt = db.prepare(
         "SELECT json_extract(payload_json,'$.toolUseId'),json_extract(payload_json,'$.tool'),
                 json_extract(payload_json,'$.reason'),json_extract(payload_json,'$.requestId')
@@ -1969,6 +1977,15 @@ mod tests {
             ]
         );
         assert!(ai_approved_marks(dir.path(), "other").unwrap().is_empty());
+        // A file another connection holds locked is read without waiting out its busy timeout.
+        let lock = open(dir.path()).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let started = std::time::Instant::now();
+        let held = ai_approved_marks(dir.path(), "s-ai").map(|m| m.len()).unwrap_or(0);
+        assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+        assert!(held <= 2);
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(ai_approved_marks(&dir.path().join("missing"), "s-ai").unwrap().is_empty());
     }
 
     #[test]
