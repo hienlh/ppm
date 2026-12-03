@@ -3,8 +3,9 @@
 // The binary runs as a normal user, prints every input instead of injecting it, and serves the
 // built viewer package (`native/ppm-console-host/ui`) on http://localhost:<port> (rpId localhost).
 // A small bridge (fixtures/console-host-viewer-mock/relay-pipe-bridge.ts) plays PPM's relay over
-// the developer pipe. Short cases: enrol, scan, Control, H.264, quality; the relay refuses the
-// administrator prompt with needs-direct.
+// the developer pipe. Short cases: enrol, scan, Control, H.264, quality, Lock (developer mode only
+// reports it, it never locks this PC), this device's passkey id against the one the binary logs;
+// the relay has full rights and clicks the administrator prompt.
 //
 //   $env:PPM_PLAYWRIGHT_MODULE = "<playwright-core>/index.mjs"; $env:PPM_PLAYWRIGHT_CHANNEL = "chrome"
 //   $env:PPM_CONSOLE_HOST_EXE = "<core worktree>\native\ppm-console-host\target\release\ppm-console-host.exe"
@@ -62,6 +63,9 @@ createInterface({ input: exe.stdout }).on("line", (line) => {
 });
 createInterface({ input: exe.stderr }).on("line", (line) => log(`  exe stderr: ${line}`));
 const surface = (kind) => exe.stdin.write(`surface ${kind}\n`);
+const logs = () => events.filter((e) => e.event === "log").map((e) => e.line ?? "");
+/** The 8-character passkey id the binary last logged for an opened session. */
+const loggedPasskey = () => logs().map((l) => /session (?:opened|resumed) for passkey (\S{8})/.exec(l)?.[1]).filter(Boolean).at(-1) ?? null;
 const inputs = (surfaceKind, kind = "button") => events.filter((e) => e.event === "input" && e.kind === kind && (!surfaceKind || e.surface === surfaceKind)).length;
 
 // ---- the relay stand-in page and the pipe bridge ----------------------------------------------
@@ -170,6 +174,25 @@ try {
   check("direct: Control turns on", !!(await control()));
   await canvas().click();
   check("direct: a click reaches the console (printed)", !!(await until(() => inputs() > before)));
+
+  // Lock: offered by this core (caps.lock), answered by it, never failed.
+  const lockButton = page.locator('[data-testid="console-host-lock"]');
+  check("direct: the Lock button is offered", (await lockButton.count()) === 1);
+  const locksBefore = events.filter((e) => e.event === "lock").length;
+  await lockButton.click();
+  check("direct: Lock reaches the console host (it reports the lock)",
+    !!(await until(() => events.filter((e) => e.event === "lock").length > locksBefore && logs().some((l) => l.includes("lock sent to the console")))));
+  check("direct: no lock failed in the binary's log", !logs().some((l) => l.includes("lock failed")));
+  await shot("direct-lock");
+
+  // This device's passkey, as the binary names it.
+  await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+  const note = await until(() => page.locator('[data-testid="remote-desktop-menu-note"]').innerText(), 3000);
+  const logged = loggedPasskey();
+  check("direct: the menu's passkey id is the one the binary logged for this session",
+    !!logged && note === `This device's passkey: ${logged}`, `menu "${note}", binary ${logged}`);
+  await shot("direct-passkey");
+  await page.keyboard.press("Escape").catch(() => {});
   surface("uac");
   await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
   await canvas().click();
@@ -194,20 +217,16 @@ try {
   check("relay: the desktop is clicked without a confirmation", !!(await until(() => inputs("desktop") > relayDesktop)));
   surface("uac");
   await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+  check("relay: the session is not capped, so Control is not dimmed on the administrator prompt",
+    (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-disabled")) === null);
   const uacBefore = inputs("uac");
   await canvas().click();
-  // needs-direct now opens the panel with the ways out rather than a short notice.
-  const refused = await until(async () => (await page.locator('[data-testid="console-host-escape"]').getAttribute("data-reason").catch(() => null)) === "uac", 8000);
-  check("relay: the console host refuses the administrator prompt with needs-direct", !!refused);
-  check("relay: the panel says why and offers Get Tailscale",
-    refused ? (await page.locator('[data-testid="console-host-escape-title"]').innerText()) === "An administrator prompt (UAC) is waiting"
-      && (await page.locator('[data-testid="console-host-escape-get-tailscale"]').count()) === 1 : false);
-  check("relay: no fingerprint prompt", (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0);
-  await shot("relay-uac-needs-direct");
-  // The binary prints releases too (they always pass) without saying press or release: at most the
-  // release of that click may appear, never its press.
-  await sleep(800);
-  check("relay: no press reached the administrator prompt", inputs("uac") - uacBefore <= 1, `${inputs("uac") - uacBefore} button events`);
+  // The relay has the machine's full rights: the click (press and release) reaches the prompt.
+  check("relay: a click on the administrator prompt reaches the console", !!(await until(() => inputs("uac") - uacBefore >= 2, 8000)),
+    `${inputs("uac") - uacBefore} button events`);
+  check("relay: no refusal panel and no fingerprint prompt", (await page.locator('[data-testid="console-host-escape"]').count()) === 0
+    && (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0);
+  await shot("relay-uac-full-rights");
 } catch (e) {
   failures++;
   log(`\n[FAIL] unexpected: ${e.stack ?? e}`);

@@ -120,6 +120,7 @@ export function RemoteViewerDesktop({
         cursorToggle={host.cursorToggle !== false}
         menuActions={host.menuActions}
         onPrivacyUnavailable={host.onPrivacyUnavailable}
+        menuNote={host.menuNote}
         audioOn={audioOn}
         audioReason={host.audioReason}
         onSetAudioOn={setAudioOn}

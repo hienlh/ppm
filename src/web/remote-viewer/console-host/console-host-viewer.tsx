@@ -118,6 +118,7 @@ export function ConsoleHostViewer({
     cursorToggle: (caps as { cursor?: boolean } | undefined)?.cursor === true,
     clipboardFix: null,
     statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
+    menuNote: ch.passkeyId ? `This device's passkey: ${ch.passkeyId}` : null,
     // Only a direct session may ask for a relay code, and only when the service says it gives them.
     menuActions: path === "direct" && caps?.enrollCode
       ? [{ id: "relay-code", label: "Code for PPM (relay)", icon: <KeyRound className="size-3.5" />, onSelect: ch.requestRelayCode }]
@@ -155,6 +156,7 @@ export function ConsoleHostViewer({
       controlEnabled={ch.controlEnabled}
       onSetControl={ch.setControlEnabled}
       onSas={sas}
+      onLock={(caps as { lock?: boolean } | undefined)?.lock === true ? ch.lock : undefined}
       // needs-direct gets the panel with a way out instead of the short notice.
       blocked={blocked && blocked.reason !== "needs-direct" ? blocked : null}
       needsConfirm={guard.needsConfirm}

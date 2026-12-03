@@ -57,6 +57,8 @@ export interface RemoteDesktopMobileSettingsProps {
   menuActions?: RemoteViewerMenuAction[];
   /** See `RemoteViewerHost.onPrivacyUnavailable`. */
   onPrivacyUnavailable?: () => void;
+  /** See `RemoteViewerHost.menuNote`. */
+  menuNote?: string | null;
 }
 
 function SettingRow({
@@ -116,7 +118,7 @@ export function RemoteDesktopMobileSettings({
   audioOn, audioReason, onSetAudioOn,
   privacyOn, privacyReason, onSetPrivacyOn,
   hostModes, hostModeId, hostOriginalModeId, onSetHostMode, canResizeHost, resolutionError,
-  recording, recordingSupported, onToggleRecording, onScreenshot, menuActions, onPrivacyUnavailable,
+  recording, recordingSupported, onToggleRecording, onScreenshot, menuActions, onPrivacyUnavailable, menuNote,
 }: RemoteDesktopMobileSettingsProps) {
   const resolutions = useMemo(() => resolutionChoices(hostModes), [hostModes]);
   const localScreen = useMemo(() => localScreenSize(), []);
@@ -279,6 +281,9 @@ export function RemoteDesktopMobileSettings({
           <span className="opacity-80">{a.icon}</span> {a.label}
         </button>
       ))}
+      {menuNote && (
+        <p className="px-3 py-1.5 text-[11px] text-white/50" data-testid="remote-desktop-mobile-menu-note">{menuNote}</p>
+      )}
     </div>
   );
 }

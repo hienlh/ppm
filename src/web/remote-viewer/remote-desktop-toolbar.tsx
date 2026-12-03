@@ -115,6 +115,8 @@ export interface RemoteDesktopToolbarProps {
   menuActions?: RemoteViewerMenuAction[];
   /** See `RemoteViewerHost.onPrivacyUnavailable`. */
   onPrivacyUnavailable?: () => void;
+  /** See `RemoteViewerHost.menuNote`. */
+  menuNote?: string | null;
 }
 
 const BUTTON = "flex size-7 shrink-0 items-center justify-center rounded bg-black/40 text-white/70 "
@@ -131,7 +133,7 @@ export function RemoteDesktopToolbar({
   privacyOn, privacyReason, privacyCanBlank, onSetPrivacyOn,
   recording, recordingElapsedSec, recordingSupported, onToggleRecording, onScreenshot,
   clipboardEnabled, onSetClipboardEnabled,
-  statsVisible, onToggleStats, menuActions, onPrivacyUnavailable,
+  statsVisible, onToggleStats, menuActions, onPrivacyUnavailable, menuNote,
 }: RemoteDesktopToolbarProps) {
   // The server treats "no displayId" as the primary, so the radio group has to resolve the same
   // way or the menu shows nothing selected on a session that never picked explicitly.
@@ -384,6 +386,14 @@ export function RemoteDesktopToolbar({
               {a.icon} {a.label}
             </DropdownMenuItem>
           ))}
+          {menuNote && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel className="text-[11px] font-normal text-muted-foreground" data-testid="remote-desktop-menu-note">
+                {menuNote}
+              </DropdownMenuLabel>
+            </>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
 

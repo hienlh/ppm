@@ -106,6 +106,8 @@ export class ServiceTransport {
   /** The passkey that opened this session, and the session itself: a confirmation must come from
    *  the same passkey and is bound to the session id. */
   private sessionCredId: string | null = null;
+  /** The passkey this connection signed in or enrolled with (base64url credential id), if any. */
+  get sessionCredential(): string | null { return this.sessionCredId; }
   private sessionRpId: string | null = null;
   private sessionId: string | null = null;
   private pendingConfirm: { resolve: (m: ConfirmChallengeMsg) => void; reject: (e: Error) => void } | null = null;

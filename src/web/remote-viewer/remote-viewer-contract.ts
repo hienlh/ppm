@@ -107,6 +107,9 @@ export interface RemoteViewerHost {
   /** A tap on privacy mode while it is unavailable (`privacyReason`): the host explains where it
    *  can be had. Absent = the switch is simply disabled. */
   onPrivacyUnavailable?: () => void;
+  /** A line of information at the end of the settings menu and the More panel, e.g. which
+   *  passkey this device signed in with. */
+  menuNote?: string | null;
   /** Extra items at the end of the settings menu (desktop) and the More panel (phone). */
   menuActions?: RemoteViewerMenuAction[];
   /** What fixes a host that has no clipboard tool; null when clipboard sync works. */
