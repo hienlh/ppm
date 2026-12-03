@@ -1,6 +1,6 @@
 #!/bin/sh
-# Paired supervisor / autostart / watchdog contract runner inside a private bwrap namespace.
-#   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8413] [PPM_TS_PORT=8415] tests/contracts/run-p15-supervisor.sh [p15-supervisor-core|p15-autostart|p15-watchdog]
+# Paired supervisor / autostart / watchdog / tunnels contract runner inside a private bwrap namespace.
+#   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8413] [PPM_TS_PORT=8415] tests/contracts/run-p15-supervisor.sh [p15-supervisor-core|p15-supervisor-tunnels|p15-autostart|p15-watchdog]
 set -eu
 if [ "${1:-}" != --inside-scope ]; then
     exec systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -q -- "$0" --inside-scope "$@"
@@ -32,6 +32,24 @@ if [ "$suite" = p15-supervisor-core ]; then
         -e 's/^const SERVER_HEALTH_INTERVAL_MS = 30_000;$/const SERVER_HEALTH_INTERVAL_MS = Number(process.env.PPM_SUPERVISOR_HEALTH_INTERVAL_MS || 30_000);/' \
         -e 's/signal: AbortSignal.timeout(5000),/signal: AbortSignal.timeout(Number(process.env.PPM_SUPERVISOR_HEALTH_TIMEOUT_MS || 5000)),/' \
         "$scratch/source/src/services/supervisor.ts"
+fi
+
+if [ "$suite" = p15-supervisor-tunnels ]; then
+    sed -i \
+        -e 's/^const TUNNEL_PROBE_INTERVAL_MS = 30_000;.*$/const TUNNEL_PROBE_INTERVAL_MS = Number(process.env.PPM_SUPERVISOR_TUNNEL_PROBE_INTERVAL_MS || 30_000);/' \
+        -e 's/^const TUNNEL_ZOMBIE_THRESHOLD = 10;.*$/const TUNNEL_ZOMBIE_THRESHOLD = Number(process.env.PPM_SUPERVISOR_TUNNEL_ZOMBIE_THRESHOLD || 10);/' \
+        -e 's/^const NETWORK_WAIT_MS = 60_000;$/const NETWORK_WAIT_MS = Number(process.env.PPM_SUPERVISOR_NETWORK_WAIT_MS ?? 60_000);/' \
+        -e 's/timeoutMs: 30_000,/timeoutMs: Number(process.env.PPM_SUPERVISOR_TUNNEL_TIMEOUT_MS || 30_000),/g' \
+        -e 's/timeoutMs: 5_000, intervalMs: 1_000/timeoutMs: Math.min(5_000, Number(process.env.PPM_SUPERVISOR_NETWORK_WAIT_MS ?? 5_000)), intervalMs: 200/' \
+        -e 's#${tunnelUrl}/api/health#${process.env.PPM_SUPERVISOR_TUNNEL_PROBE_BASE_URL || tunnelUrl}/api/health#g' \
+        -e 's/^const BACKOFF_BASE_MS = 1000;$/const BACKOFF_BASE_MS = Number(process.env.PPM_SUPERVISOR_BACKOFF_BASE_MS || 1000);/' \
+        "$scratch/source/src/services/supervisor.ts"
+    sed -i \
+        -e 's/^export const NAMED_RETRY_DELAYS_MS = \[60_000, 300_000, 900_000\] as const;$/export const NAMED_RETRY_DELAYS_MS: readonly number[] = process.env.PPM_SUPERVISOR_NAMED_RETRY_DELAYS_MS ? process.env.PPM_SUPERVISOR_NAMED_RETRY_DELAYS_MS.split(",").map(Number) : [60_000, 300_000, 900_000];/' \
+        "$scratch/source/src/services/named-tunnel/named-tunnel-retry.ts"
+    sed -i \
+        -e 's#^const PROBE_URL = "https://api.cloudflare.com/client/v4/";$#const PROBE_URL = process.env.PPM_SUPERVISOR_CF_PROBE_URL || "https://api.cloudflare.com/client/v4/";#' \
+        "$scratch/source/src/services/named-tunnel/network-ready.ts"
 fi
 
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \

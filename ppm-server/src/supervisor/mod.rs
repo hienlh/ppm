@@ -11,14 +11,12 @@ pub mod self_replace;
 pub mod start_reason;
 pub mod state;
 pub mod stopped_page;
+pub mod tunnel;
 pub mod watchdog;
 
 use crate::{
     assistant::restart_news::StartReason,
-    network::{
-        supervisor_state::{parse_positive_pid, pid_alive},
-        tunnel_service::resolve_tunnel_config,
-    },
+    network::supervisor_state::{parse_positive_pid, pid_alive},
     platform, storage,
 };
 use chrono::Utc;
@@ -58,6 +56,7 @@ use self::{
         SupervisorState,
     },
     stopped_page::StoppedPageHandle,
+    tunnel::{StartupTunnelPlan, TunnelController},
 };
 
 pub const STDIO_IS_LOG_ENV: &str = "PPM_STDIO_IS_LOG";
@@ -66,7 +65,7 @@ pub const EDGE_PRIOR_DEATHS_ENV: &str = "PPM_EDGE_PRIOR_DEATHS";
 const DEFAULT_MAX_RESTARTS: u32 = 10;
 const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
-const STABLE_WINDOW_MS: i64 = 300_000;
+pub(super) const STABLE_WINDOW_MS: i64 = 300_000;
 const DEFAULT_SERVER_HEALTH_INTERVAL_MS: u64 = 30_000;
 const DEFAULT_SERVER_HEALTH_TIMEOUT_MS: u64 = 5_000;
 const SERVER_HEALTH_FAIL_THRESHOLD: u32 = 3;
@@ -335,13 +334,13 @@ struct TestHooks {
 }
 
 pub struct Supervisor {
-    home: PathBuf,
-    opts: SupervisorOpts,
-    cfg: SupervisorConfig,
+    pub(super) home: PathBuf,
+    pub(super) opts: SupervisorOpts,
+    pub(super) cfg: SupervisorConfig,
     exe_path: PathBuf,
     original_argv: Vec<String>,
     server_args: Vec<String>,
-    probe_spawn_gate: tokio::sync::Mutex<()>,
+    pub(super) probe_spawn_gate: tokio::sync::Mutex<()>,
     stopped_page: tokio::sync::Mutex<Option<StoppedPageHandle>>,
     inner: Mutex<RuntimeState>,
     resume_tx: watch::Sender<u64>,
@@ -352,6 +351,7 @@ pub struct Supervisor {
     skip_backoff: Notify,
     memory_guard: Arc<dyn MemoryGuardHook>,
     process_recycle: Arc<dyn ProcessRecycleHook>,
+    tunnel: Arc<TunnelController>,
     tunnel_hook: Arc<dyn TunnelHook>,
     #[cfg(test)]
     test_hooks: TestHooks,
@@ -365,7 +365,19 @@ impl Supervisor {
             .hard_shutdown
     }
 
-    fn log(&self, level: &str, msg: &str) {
+    pub(super) fn current_public_port(&self) -> u16 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .public_port
+    }
+
+    pub(super) fn current_state_and_server_pid(&self) -> (SupervisorState, Option<u32>, bool) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.state, inner.server_pid, inner.shutting_down || inner.hard_shutdown)
+    }
+
+    pub(super) fn log(&self, level: &str, msg: &str) {
         write_log_line(&self.home, level, msg);
     }
 
@@ -378,7 +390,7 @@ impl Supervisor {
         take_restart_request(&self.home, now_ms())
     }
 
-    fn update_status_fields(&self, pairs: &[(&str, Value)]) {
+    pub(super) fn update_status_fields(&self, pairs: &[(&str, Value)]) {
         let mut patch = Map::new();
         for (k, v) in pairs {
             patch.insert((*k).into(), v.clone());
@@ -394,6 +406,12 @@ impl Supervisor {
         let mut out = vec![std::process::id()];
         if let Some(p) = inner.edge_pid {
             out.push(p);
+        }
+        drop(inner);
+        for p in self.tunnel.protected_pids() {
+            if !out.contains(&p) {
+                out.push(p);
+            }
         }
         for key in ["edgePid", "tunnelPid", "shareHostPid", "shareHostTunnelPid"] {
             if let Some(p) = st.get(key).and_then(parse_positive_pid) {
@@ -914,21 +932,21 @@ impl Supervisor {
         }
     }
 
-    fn recover_failed_self_replace(&self, reason: &str) {
+    fn recover_failed_self_replace(self: &Arc<Self>, reason: &str) {
         self.log(
             "ERROR",
             &format!("Self-replace failed: {reason} — keeping this supervisor"),
         );
         let _ = fs::remove_file(restarting_flag(&self.home));
-        let aborted = {
+        let (aborted, public_port) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.self_replace_running = false;
             if inner.hard_shutdown {
-                true
+                (true, inner.public_port)
             } else {
                 inner.shutting_down = false;
                 inner.state = SupervisorState::Running;
-                false
+                (false, inner.public_port)
             }
         };
         if aborted {
@@ -940,6 +958,8 @@ impl Supervisor {
         ]);
         let next = self.upgrade_failed_tx.borrow().wrapping_add(1);
         let _ = self.upgrade_failed_tx.send(next);
+        self.tunnel
+            .recover_after_failed_upgrade(self.clone(), public_port);
     }
 
     async fn shutdown(self: Arc<Self>) {
@@ -966,6 +986,8 @@ impl Supervisor {
         if let Some(handle) = self.stopped_page.lock().await.take() {
             handle.stop().await;
         }
+
+        self.tunnel.shutdown(&self);
 
         if let Some(epid) = cur_edge {
             self.log("INFO", &format!("Killing edge forwarder (PID: {epid})"));
@@ -1011,7 +1033,8 @@ impl Supervisor {
             }
             CmdAction::Retunnel => {
                 self.log("INFO", &format!("{source}: retunnel command received"));
-                let port = self.inner.lock().unwrap_or_else(|e| e.into_inner()).public_port;
+                let port = self.current_public_port();
+                self.tunnel.handle_retunnel(self.clone(), port);
                 self.tunnel_hook.on_retunnel(&self.home, port);
             }
             CmdAction::Upgrade => {
@@ -1747,7 +1770,7 @@ impl Supervisor {
                 if gap >= RESUME_GAP_MS {
                     sup.log(
                         "WARN",
-                        &format!("Wall-clock gap {}s — likely resume from sleep; resetting restart budgets", gap / 1000),
+                        &format!("Wall-clock gap {}s — likely resume from sleep; resetting restart budgets + regenerating tunnel", gap / 1000),
                     );
                     {
                         let mut inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1757,6 +1780,7 @@ impl Supervisor {
                     if st == SupervisorState::Paused {
                         sup.trigger_resume();
                     }
+                    sup.tunnel.on_resume_from_sleep(sup.clone(), now);
                 }
             }
         });
@@ -1856,20 +1880,42 @@ impl Supervisor {
             barrier.wait(None).await;
         }
 
+        // Initialize tunnel BEFORE edge adoption/bind so an adopted tunnel's origin port takes
+        // priority for public URL continuity across upgrades.
+        let tunnel_plan = if !self.is_hard_shutdown() {
+            self.tunnel.init_on_startup(&self).await
+        } else {
+            StartupTunnelPlan {
+                preferred_public_port: None,
+                should_spawn_fresh: false,
+            }
+        };
+
         // Adopt edge BEFORE any bind probe, and BEFORE spawning server.
         #[cfg(test)]
         let skip_edge = self.test_hooks.skip_edge;
         #[cfg(not(test))]
         let skip_edge = false;
 
+        let mut bound_public_port = tunnel_plan.preferred_public_port.unwrap_or(self.opts.port);
+        if bound_public_port != self.opts.port {
+            self.log(
+                "INFO",
+                &format!(
+                    "Edge takes tunnel origin port {bound_public_port} over configured {} (public URL continuity)",
+                    self.opts.port
+                ),
+            );
+        }
+
         if !skip_edge && !self.is_hard_shutdown() {
-            let mut bound_public_port = self.opts.port;
-            if !self.adopt_edge(self.opts.port, &self.opts.host).await && !self.is_hard_shutdown() {
-                bound_public_port = self.ensure_bindable_port(self.opts.port, &self.opts.host).await;
-                if bound_public_port != self.opts.port {
+            let preferred = bound_public_port;
+            if !self.adopt_edge(preferred, &self.opts.host).await && !self.is_hard_shutdown() {
+                bound_public_port = self.ensure_bindable_port(preferred, &self.opts.host).await;
+                if bound_public_port != preferred {
                     self.log(
                         "WARN",
-                        &format!("Public port {} unbindable — edge moved to {bound_public_port}", self.opts.port),
+                        &format!("Public port {preferred} unbindable — edge moved to {bound_public_port}"),
                     );
                 }
                 if !self.is_hard_shutdown() {
@@ -1884,7 +1930,17 @@ impl Supervisor {
             }
         }
 
+        let dropped_adopted = if !self.is_hard_shutdown() {
+            self.tunnel.verify_adopted_port(&self, bound_public_port)
+        } else {
+            false
+        };
+
         if !self.is_hard_shutdown() {
+            if tunnel_plan.should_spawn_fresh || dropped_adopted {
+                self.tunnel
+                    .start_fresh_tunnel(self.clone(), bound_public_port);
+            }
             let initial_reason = initial_start_reason(
                 is_upgrade,
                 uptime_s,
@@ -2079,16 +2135,6 @@ pub async fn run_supervisor(
         ),
     );
 
-    // Check tunnel master switch from SQLite (never fails supervisor startup).
-    let tunnel_enabled = read_tunnel_enabled_setting(&home);
-    if opts.share && !tunnel_enabled {
-        write_log_line(
-            &home,
-            "INFO",
-            "Tunnel off (tunnel.enabled = false) — no cloudflared will be started",
-        );
-    }
-
     let (resume_tx, _) = watch::channel(0u64);
     let (soft_stop_done_tx, _) = watch::channel(0u64);
     let (upgrade_failed_tx, _) = watch::channel(0u64);
@@ -2131,6 +2177,7 @@ pub async fn run_supervisor(
         skip_backoff: Notify::new(),
         memory_guard: Arc::new(NoopMemoryGuardHook),
         process_recycle: Arc::new(NoopProcessRecycleHook),
+        tunnel: Arc::new(TunnelController::from_env()),
         tunnel_hook: Arc::new(NoopTunnelHook),
         #[cfg(test)]
         test_hooks: TestHooks::default(),
@@ -2151,21 +2198,6 @@ pub async fn run_supervisor(
 }
 
 // ─── Platform & probe helpers ────────────────────────────────────────────────
-
-fn read_tunnel_enabled_setting(home: &Path) -> bool {
-    let db_path = home.join("ppm-rs.db");
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
-        return false;
-    };
-    let raw: Option<String> = conn
-        .query_row("SELECT value FROM settings WHERE key = 'tunnel'", [], |r| r.get(0))
-        .ok();
-    let val = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    resolve_tunnel_config(val.as_ref()).enabled
-}
 
 async fn probe_local_health(port: u16, timeout: Duration) -> Result<(), String> {
     let fut = async move {
@@ -2215,7 +2247,7 @@ fn configure_windowless(cmd: &mut Command) {
     }
 }
 
-fn configure_detached(cmd: &mut Command) {
+pub(super) fn configure_detached(cmd: &mut Command) {
     #[cfg(windows)]
     {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -2234,7 +2266,7 @@ fn configure_detached(cmd: &mut Command) {
     }
 }
 
-fn extract_exit_code_and_signal(st: std::process::ExitStatus) -> (Option<i32>, String) {
+pub(super) fn extract_exit_code_and_signal(st: std::process::ExitStatus) -> (Option<i32>, String) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -3115,6 +3147,7 @@ mod tests {
             skip_backoff: Notify::new(),
             memory_guard: Arc::new(NoopMemoryGuardHook),
             process_recycle: Arc::new(NoopProcessRecycleHook),
+            tunnel: Arc::new(TunnelController::new(tunnel::TunnelTimingConfig::default())),
             tunnel_hook: Arc::new(NoopTunnelHook),
             test_hooks: hooks,
         });
