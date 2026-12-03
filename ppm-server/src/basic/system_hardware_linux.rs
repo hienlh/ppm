@@ -872,66 +872,363 @@ pub(crate) struct GpuApiVersions {
     pub mesa: Option<String>,
 }
 
+fn is_js_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_mesa_ver_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-')
+}
+
+/// Streaming O(1)-memory matcher for `eglinfo` OpenGL & Mesa versions.
+/// Never truncates long lines and handles arbitrary chunk boundaries without emitting partial versions.
 #[derive(Default)]
-pub(crate) struct EglLineFold {
+pub(crate) struct EglStreamFold {
     core: Option<String>,
     compat: Option<String>,
     es: Option<String>,
     mesa: Option<String>,
+    line_state: EglLineState,
+    mesa_stage: EglMesaStage,
+    prev_word: bool,
 }
 
-impl EglLineFold {
-    pub(crate) fn feed_line(&mut self, raw_line: &str) {
-        static CORE_RE: OnceLock<Regex> = OnceLock::new();
-        static COMPAT_RE: OnceLock<Regex> = OnceLock::new();
-        static ES_RE: OnceLock<Regex> = OnceLock::new();
-        static MESA_RE: OnceLock<Regex> = OnceLock::new();
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if self.core.is_none() {
-            if let Some(cap) = CORE_RE
-                .get_or_init(|| {
-                    Regex::new(r"^OpenGL core profile version(?: string)?:\s*([0-9]+\.[0-9]+)")
-                        .expect("core")
-                })
-                .captures(line)
-            {
-                self.core = Some(cap[1].to_string());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EglVerKind {
+    Core,
+    Compat,
+    Es,
+}
+
+#[derive(Default)]
+enum EglLineState {
+    #[default]
+    Start,
+    /// Matching the leading `"OpenGL "` prefix on a line (bytes 0..7).
+    Prefix(u8),
+    /// Inside an `"OpenGL "` line, buffering the header before `:` (bounded to 64 bytes) to identify
+    /// core/compat/es profile lines.
+    Header { buf: [u8; 64], len: usize },
+    /// Skipping whitespace after `:` on a core/compat/es line.
+    VerWs(EglVerKind),
+    /// Matching `"OpenGL ES "` right after `:\s*` on an ES profile line.
+    EsLiteral(u8),
+    /// Reading major digits of `(\d+\.\d+)`.
+    VerMajor { kind: EglVerKind, major: String },
+    /// Reading minor digits of `(\d+\.\d+)`.
+    VerMinor {
+        kind: EglVerKind,
+        major: String,
+        minor: String,
+    },
+    /// Done with OpenGL version prefix on this `"OpenGL "` line (still scanning for Mesa).
+    RestOfOpenGlLine,
+    /// Not an `"OpenGL "` line — ignore bytes until `\n`.
+    IgnoreLine,
+}
+
+#[derive(Default)]
+enum EglMesaStage {
+    #[default]
+    Inactive,
+    /// Waiting for `version:` or `version string:` anywhere on the `"OpenGL "` line.
+    SeekVersion { matched: u8 },
+    /// Saw `version`, checking for `:` or ` string:`.
+    AfterVersion { matched_str: u8 },
+    /// Waiting for `\bMesa ` anywhere after `version(?: string)?:` on the same line.
+    SeekMesa { matched: u8 },
+    /// Reading `([\w.+-]+)` after `\bMesa `.
+    ReadMesa(String),
+    /// Already captured the first Mesa version.
+    Done,
+}
+
+impl EglStreamFold {
+    pub(crate) fn feed_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.finish_line();
+                continue;
+            }
+            if b == b'\r' {
+                // Keep `\r` out of version tokens, treat as whitespace for `\s*` / `\b`.
+                self.finish_open_tokens_non_eol();
+                self.prev_word = false;
+                continue;
+            }
+            self.step_byte(b);
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.finish_line();
+    }
+
+    fn finish_open_tokens_non_eol(&mut self) {
+        let mut commit_ver: Option<(EglVerKind, String, String)> = None;
+        if let EglLineState::VerMinor {
+            kind,
+            major,
+            minor,
+        } = &mut self.line_state
+        {
+            if !minor.is_empty() {
+                commit_ver = Some((*kind, std::mem::take(major), std::mem::take(minor)));
+            }
+            self.line_state = EglLineState::RestOfOpenGlLine;
+        }
+        if let Some((kind, major, minor)) = commit_ver {
+            self.record_ver(kind, &major, &minor);
+        }
+        if let EglMesaStage::ReadMesa(ver) = &mut self.mesa_stage {
+            if !ver.is_empty() {
+                if self.mesa.is_none() {
+                    self.mesa = Some(format!("Mesa {ver}"));
+                }
+                self.mesa_stage = EglMesaStage::Done;
+            } else {
+                self.mesa_stage = EglMesaStage::SeekMesa { matched: 0 };
             }
         }
-        if self.compat.is_none() {
-            if let Some(cap) = COMPAT_RE
-                .get_or_init(|| {
-                    Regex::new(r"^OpenGL version(?: string)?:\s*([0-9]+\.[0-9]+)").expect("compat")
-                })
-                .captures(line)
-            {
-                self.compat = Some(cap[1].to_string());
+    }
+
+    fn finish_line(&mut self) {
+        self.finish_open_tokens_non_eol();
+        self.line_state = EglLineState::Start;
+        self.mesa_stage = EglMesaStage::Inactive;
+        self.prev_word = false;
+    }
+
+    fn record_ver(&mut self, kind: EglVerKind, major: &str, minor: &str) {
+        match kind {
+            EglVerKind::Core if self.core.is_none() => {
+                self.core = Some(format!("{major}.{minor}"));
+            }
+            EglVerKind::Compat if self.compat.is_none() => {
+                self.compat = Some(format!("{major}.{minor}"));
+            }
+            EglVerKind::Es if self.es.is_none() => {
+                self.es = Some(format!("ES {major}.{minor}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn step_byte(&mut self, b: u8) {
+        const PREFIX: &[u8; 7] = b"OpenGL ";
+        let state = std::mem::replace(&mut self.line_state, EglLineState::IgnoreLine);
+        match state {
+            EglLineState::Start => {
+                if b == PREFIX[0] {
+                    self.line_state = EglLineState::Prefix(1);
+                } else {
+                    self.line_state = EglLineState::IgnoreLine;
+                }
+                self.prev_word = is_ascii_word(b);
+                return;
+            }
+            EglLineState::Prefix(n) => {
+                if b == PREFIX[n as usize] {
+                    if n + 1 == 7 {
+                        self.line_state = EglLineState::Header {
+                            buf: [0u8; 64],
+                            len: 0,
+                        };
+                        self.mesa_stage = if self.mesa.is_some() {
+                            EglMesaStage::Done
+                        } else {
+                            EglMesaStage::SeekVersion { matched: 0 }
+                        };
+                    } else {
+                        self.line_state = EglLineState::Prefix(n + 1);
+                    }
+                } else {
+                    self.line_state = EglLineState::IgnoreLine;
+                }
+                self.prev_word = is_ascii_word(b);
+                return;
+            }
+            EglLineState::IgnoreLine => {
+                self.line_state = EglLineState::IgnoreLine;
+                return;
+            }
+            EglLineState::Header { mut buf, mut len } => {
+                if b == b':' {
+                    let header = &buf[..len];
+                    self.line_state = match header {
+                        b"core profile version" | b"core profile version string" => {
+                            EglLineState::VerWs(EglVerKind::Core)
+                        }
+                        b"version" | b"version string" => EglLineState::VerWs(EglVerKind::Compat),
+                        b"ES profile version" | b"ES profile version string" => {
+                            EglLineState::VerWs(EglVerKind::Es)
+                        }
+                        _ => EglLineState::RestOfOpenGlLine,
+                    };
+                } else if len < buf.len() {
+                    buf[len] = b;
+                    len += 1;
+                    self.line_state = EglLineState::Header { buf, len };
+                } else {
+                    self.line_state = EglLineState::RestOfOpenGlLine;
+                }
+            }
+            EglLineState::VerWs(kind) => {
+                if b == b' ' || b == b'\t' || b == 0x0b || b == 0x0c {
+                    self.line_state = EglLineState::VerWs(kind);
+                } else if kind == EglVerKind::Es {
+                    if b == b'O' {
+                        self.line_state = EglLineState::EsLiteral(1);
+                    } else {
+                        self.line_state = EglLineState::RestOfOpenGlLine;
+                    }
+                } else if b.is_ascii_digit() {
+                    let mut major = String::new();
+                    major.push(b as char);
+                    self.line_state = EglLineState::VerMajor { kind, major };
+                } else {
+                    self.line_state = EglLineState::RestOfOpenGlLine;
+                }
+            }
+            EglLineState::EsLiteral(n) => {
+                const ES_LIT: &[u8; 10] = b"OpenGL ES ";
+                if b == ES_LIT[n as usize] {
+                    if n + 1 == 10 {
+                        self.line_state = EglLineState::VerMajor {
+                            kind: EglVerKind::Es,
+                            major: String::new(),
+                        };
+                    } else {
+                        self.line_state = EglLineState::EsLiteral(n + 1);
+                    }
+                } else {
+                    self.line_state = EglLineState::RestOfOpenGlLine;
+                }
+            }
+            EglLineState::VerMajor { kind, mut major } => {
+                if b.is_ascii_digit() {
+                    if major.len() < 32 {
+                        major.push(b as char);
+                    }
+                    self.line_state = EglLineState::VerMajor { kind, major };
+                } else if b == b'.' && !major.is_empty() {
+                    self.line_state = EglLineState::VerMinor {
+                        kind,
+                        major,
+                        minor: String::new(),
+                    };
+                } else {
+                    self.line_state = EglLineState::RestOfOpenGlLine;
+                }
+            }
+            EglLineState::VerMinor {
+                kind,
+                major,
+                mut minor,
+            } => {
+                if b.is_ascii_digit() {
+                    if minor.len() < 32 {
+                        minor.push(b as char);
+                    }
+                    self.line_state = EglLineState::VerMinor { kind, major, minor };
+                } else {
+                    if !minor.is_empty() {
+                        self.record_ver(kind, &major, &minor);
+                    }
+                    self.line_state = EglLineState::RestOfOpenGlLine;
+                }
+            }
+            EglLineState::RestOfOpenGlLine => {
+                self.line_state = EglLineState::RestOfOpenGlLine;
             }
         }
-        if self.es.is_none() {
-            if let Some(cap) = ES_RE
-                .get_or_init(|| {
-                    Regex::new(
-                        r"^OpenGL ES profile version(?: string)?:\s*OpenGL ES ([0-9]+\.[0-9]+)",
-                    )
-                    .expect("es")
-                })
-                .captures(line)
-            {
-                self.es = Some(format!("ES {}", &cap[1]));
+        // Advance Mesa scanner over every byte of an `"OpenGL "` line.
+        self.step_mesa_byte(b);
+        self.prev_word = is_ascii_word(b);
+    }
+
+    fn step_mesa_byte(&mut self, b: u8) {
+        const VER_LIT: &[u8; 7] = b"version";
+        const STR_SUFFIX: &[u8; 8] = b" string:";
+        const MESA_LIT: &[u8; 5] = b"Mesa ";
+        let stage = std::mem::replace(&mut self.mesa_stage, EglMesaStage::Done);
+        self.mesa_stage = match stage {
+            EglMesaStage::Inactive | EglMesaStage::Done => stage,
+            EglMesaStage::SeekVersion { matched } => {
+                if b == VER_LIT[matched as usize] {
+                    if matched + 1 == 7 {
+                        EglMesaStage::AfterVersion { matched_str: 0 }
+                    } else {
+                        EglMesaStage::SeekVersion {
+                            matched: matched + 1,
+                        }
+                    }
+                } else {
+                    EglMesaStage::SeekVersion {
+                        matched: u8::from(b == VER_LIT[0]),
+                    }
+                }
             }
-        }
-        if self.mesa.is_none() {
-            if let Some(cap) = MESA_RE
-                .get_or_init(|| {
-                    Regex::new(r"^OpenGL [^\n]*version(?: string)?:[^\n]*\bMesa ([A-Za-z0-9_.+-]+)")
-                        .expect("mesa")
-                })
-                .captures(line)
-            {
-                self.mesa = Some(format!("Mesa {}", &cap[1]));
+            EglMesaStage::AfterVersion { matched_str } => {
+                if matched_str == 0 && b == b':' {
+                    EglMesaStage::SeekMesa { matched: 0 }
+                } else if b == STR_SUFFIX[matched_str as usize] {
+                    if matched_str + 1 == 8 {
+                        EglMesaStage::SeekMesa { matched: 0 }
+                    } else {
+                        EglMesaStage::AfterVersion {
+                            matched_str: matched_str + 1,
+                        }
+                    }
+                } else {
+                    EglMesaStage::SeekVersion {
+                        matched: u8::from(b == VER_LIT[0]),
+                    }
+                }
             }
-        }
+            EglMesaStage::SeekMesa { matched } => {
+                if matched == 0 {
+                    if b == MESA_LIT[0] && !self.prev_word {
+                        EglMesaStage::SeekMesa { matched: 1 }
+                    } else {
+                        EglMesaStage::SeekMesa { matched: 0 }
+                    }
+                } else if b == MESA_LIT[matched as usize] {
+                    if matched + 1 == 5 {
+                        EglMesaStage::ReadMesa(String::new())
+                    } else {
+                        EglMesaStage::SeekMesa {
+                            matched: matched + 1,
+                        }
+                    }
+                } else if b == MESA_LIT[0] && !self.prev_word {
+                    EglMesaStage::SeekMesa { matched: 1 }
+                } else {
+                    EglMesaStage::SeekMesa { matched: 0 }
+                }
+            }
+            EglMesaStage::ReadMesa(mut ver) => {
+                if is_mesa_ver_byte(b) {
+                    if ver.len() < 128 {
+                        ver.push(b as char);
+                    }
+                    EglMesaStage::ReadMesa(ver)
+                } else if !ver.is_empty() {
+                    if self.mesa.is_none() {
+                        self.mesa = Some(format!("Mesa {ver}"));
+                    }
+                    EglMesaStage::Done
+                } else if b == MESA_LIT[0] && !self.prev_word {
+                    EglMesaStage::SeekMesa { matched: 1 }
+                } else {
+                    EglMesaStage::SeekMesa { matched: 0 }
+                }
+            }
+        };
     }
 
     pub(crate) fn opengl(&self) -> Option<String> {
@@ -946,31 +1243,208 @@ impl EglLineFold {
     }
 }
 
+/// Streaming O(1)-memory matcher for `(?i)apiVersion\s*[=:]\s*(?:0x[0-9a-f]+\s*\()?([0-9]+\.[0-9]+\.[0-9]+)`.
+/// Scans across arbitrary line lengths and chunk boundaries without truncating or emitting partial numbers.
 #[derive(Default)]
-pub(crate) struct VulkanLineFold {
+pub(crate) struct VulkanStreamFold {
     best: Option<((u64, u64, u64), String)>,
+    state: VkState,
 }
 
-impl VulkanLineFold {
-    pub(crate) fn feed_line(&mut self, raw_line: &str) {
-        static VK_RE: OnceLock<Regex> = OnceLock::new();
-        let re = VK_RE.get_or_init(|| {
-            Regex::new(r"(?i)apiVersion\s*[=:]\s*(?:0x[0-9a-f]+\s*\()?([0-9]+\.[0-9]+\.[0-9]+)")
-                .expect("vk")
-        });
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        for cap in re.captures_iter(line) {
-            let ver = &cap[1];
-            let mut parts = ver.split('.');
-            let tuple = (
-                parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-                parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-                parts.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-            );
-            if self.best.as_ref().is_none_or(|(b, _)| tuple >= *b) {
-                self.best = Some((tuple, ver.to_string()));
+#[derive(Default)]
+enum VkState {
+    #[default]
+    Seek0,
+    Seek(u8),
+    AfterKey,
+    AfterSep,
+    HexOrMajorZero,
+    HexDigits { count: usize },
+    HexWs,
+    AfterParen,
+    VerMajor(String),
+    VerMinor { major: String, minor: String },
+    VerPatch {
+        major: String,
+        minor: String,
+        patch: String,
+    },
+}
+
+impl VulkanStreamFold {
+    pub(crate) fn feed_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.step_byte(b);
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        let state = std::mem::replace(&mut self.state, VkState::Seek0);
+        if let VkState::VerPatch {
+            major,
+            minor,
+            patch,
+        } = state
+        {
+            if !patch.is_empty() {
+                self.record(&major, &minor, &patch);
             }
         }
+    }
+
+    fn record(&mut self, major: &str, minor: &str, patch: &str) {
+        let tuple = (
+            major.parse::<u64>().unwrap_or(0),
+            minor.parse::<u64>().unwrap_or(0),
+            patch.parse::<u64>().unwrap_or(0),
+        );
+        if self.best.as_ref().is_none_or(|(b, _)| tuple >= *b) {
+            self.best = Some((tuple, format!("{major}.{minor}.{patch}")));
+        }
+    }
+
+    fn seek_restart(b: u8) -> VkState {
+        if b.to_ascii_lowercase() == b'a' {
+            VkState::Seek(1)
+        } else {
+            VkState::Seek0
+        }
+    }
+
+    fn step_byte(&mut self, b: u8) {
+        const KEY: &[u8; 10] = b"apiversion";
+        let state = std::mem::replace(&mut self.state, VkState::Seek0);
+        self.state = match state {
+            VkState::Seek0 => Self::seek_restart(b),
+            VkState::Seek(n) => {
+                if b.to_ascii_lowercase() == KEY[n as usize] {
+                    if n + 1 == 10 {
+                        VkState::AfterKey
+                    } else {
+                        VkState::Seek(n + 1)
+                    }
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::AfterKey => {
+                if is_js_ws(b) {
+                    VkState::AfterKey
+                } else if b == b'=' || b == b':' {
+                    VkState::AfterSep
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::AfterSep => {
+                if is_js_ws(b) {
+                    VkState::AfterSep
+                } else if b == b'0' {
+                    VkState::HexOrMajorZero
+                } else if b.is_ascii_digit() {
+                    VkState::VerMajor((b as char).to_string())
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::HexOrMajorZero => {
+                if b == b'x' || b == b'X' {
+                    VkState::HexDigits { count: 0 }
+                } else if b.is_ascii_digit() {
+                    let mut major = String::from("0");
+                    major.push(b as char);
+                    VkState::VerMajor(major)
+                } else if b == b'.' {
+                    VkState::VerMinor {
+                        major: String::from("0"),
+                        minor: String::new(),
+                    }
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::HexDigits { count } => {
+                if b.is_ascii_hexdigit() {
+                    VkState::HexDigits {
+                        count: count.saturating_add(1),
+                    }
+                } else if count > 0 && is_js_ws(b) {
+                    VkState::HexWs
+                } else if count > 0 && b == b'(' {
+                    VkState::AfterParen
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::HexWs => {
+                if is_js_ws(b) {
+                    VkState::HexWs
+                } else if b == b'(' {
+                    VkState::AfterParen
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::AfterParen => {
+                if b.is_ascii_digit() {
+                    VkState::VerMajor((b as char).to_string())
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::VerMajor(mut major) => {
+                if b.is_ascii_digit() {
+                    if major.len() < 32 {
+                        major.push(b as char);
+                    }
+                    VkState::VerMajor(major)
+                } else if b == b'.' {
+                    VkState::VerMinor {
+                        major,
+                        minor: String::new(),
+                    }
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::VerMinor { major, mut minor } => {
+                if b.is_ascii_digit() {
+                    if minor.len() < 32 {
+                        minor.push(b as char);
+                    }
+                    VkState::VerMinor { major, minor }
+                } else if b == b'.' && !minor.is_empty() {
+                    VkState::VerPatch {
+                        major,
+                        minor,
+                        patch: String::new(),
+                    }
+                } else {
+                    Self::seek_restart(b)
+                }
+            }
+            VkState::VerPatch {
+                major,
+                minor,
+                mut patch,
+            } => {
+                if b.is_ascii_digit() {
+                    if patch.len() < 32 {
+                        patch.push(b as char);
+                    }
+                    VkState::VerPatch {
+                        major,
+                        minor,
+                        patch,
+                    }
+                } else {
+                    if !patch.is_empty() {
+                        self.record(&major, &minor, &patch);
+                    }
+                    Self::seek_restart(b)
+                }
+            }
+        };
     }
 
     pub(crate) fn version(self) -> Option<String> {
@@ -980,28 +1454,25 @@ impl VulkanLineFold {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_opengl_version(text: &str) -> Option<String> {
-    let mut fold = EglLineFold::default();
-    for line in text.split('\n') {
-        fold.feed_line(line);
-    }
+    let mut fold = EglStreamFold::default();
+    fold.feed_bytes(text.as_bytes());
+    fold.finish();
     fold.opengl()
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_mesa_version(text: &str) -> Option<String> {
-    let mut fold = EglLineFold::default();
-    for line in text.split('\n') {
-        fold.feed_line(line);
-    }
+    let mut fold = EglStreamFold::default();
+    fold.feed_bytes(text.as_bytes());
+    fold.finish();
     fold.mesa()
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_vulkan_version(text: &str) -> Option<String> {
-    let mut fold = VulkanLineFold::default();
-    for line in text.split('\n') {
-        fold.feed_line(line);
-    }
+    let mut fold = VulkanStreamFold::default();
+    fold.feed_bytes(text.as_bytes());
+    fold.finish();
     fold.version()
 }
 
@@ -1114,20 +1585,21 @@ async fn read_bounded_drain_eof<R: tokio::io::AsyncRead + Unpin>(
     out
 }
 
-/// Streams stdout line-by-line to EOF with O(1) memory while enforcing `timeout_ms` across exit and drain.
+/// Streams stdout raw byte chunks to EOF with O(1) memory while enforcing `timeout_ms` across exit and drain.
 #[cfg(target_os = "linux")]
-pub(crate) async fn stream_stdout_lines_bounded<S, F>(
+pub(crate) async fn stream_stdout_bytes_bounded<S, F, G>(
     argv: &[&str],
     timeout_ms: u64,
     init: S,
-    mut fold: F,
+    mut feed: F,
+    mut finish: G,
 ) -> std::io::Result<(Option<i32>, S, bool)>
 where
     S: Send + 'static,
-    F: FnMut(&mut S, &str) + Send + 'static,
+    F: FnMut(&mut S, &[u8]) + Send + 'static,
+    G: FnMut(&mut S) + Send + 'static,
 {
     use tokio::io::AsyncReadExt;
-    const MAX_LINE_BYTES: usize = 64 * 1024;
     let Some((prog, args)) = argv.split_first() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1147,39 +1619,14 @@ where
         let mut state = init;
         if let Some(mut s) = stdout {
             let mut chunk = [0u8; 16 * 1024];
-            let mut line_buf: Vec<u8> = Vec::new();
-            let mut skipping_oversize = false;
             loop {
                 match s.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        for &b in &chunk[..n] {
-                            if b == b'\n' {
-                                if !line_buf.is_empty() {
-                                    let line = String::from_utf8_lossy(&line_buf);
-                                    fold(&mut state, &line);
-                                    line_buf.clear();
-                                }
-                                skipping_oversize = false;
-                            } else if !skipping_oversize {
-                                if line_buf.len() < MAX_LINE_BYTES {
-                                    line_buf.push(b);
-                                } else {
-                                    let line = String::from_utf8_lossy(&line_buf);
-                                    fold(&mut state, &line);
-                                    line_buf.clear();
-                                    skipping_oversize = true;
-                                }
-                            }
-                        }
-                    }
+                    Ok(n) => feed(&mut state, &chunk[..n]),
                 }
             }
-            if !line_buf.is_empty() {
-                let line = String::from_utf8_lossy(&line_buf);
-                fold(&mut state, &line);
-            }
         }
+        finish(&mut state);
         state
     })));
     let mut err_guard = AbortOnDrop(Some(tokio::spawn(async move {
@@ -1315,19 +1762,27 @@ pub(crate) async fn probe_gpu_api_versions_streaming(
     // headless hosts while printing a complete surfaceless report to stdout.
     // Timeout returns Err(TimedOut), discarding partial results.
     let (egl_res, vk_res) = tokio::join!(
-        stream_stdout_lines_bounded(egl_argv, timeout_ms, EglLineFold::default(), |st, line| {
-            st.feed_line(line);
-        }),
-        stream_stdout_lines_bounded(vk_argv, timeout_ms, VulkanLineFold::default(), |st, line| {
-            st.feed_line(line);
-        }),
+        stream_stdout_bytes_bounded(
+            egl_argv,
+            timeout_ms,
+            EglStreamFold::default(),
+            |st, chunk| st.feed_bytes(chunk),
+            EglStreamFold::finish,
+        ),
+        stream_stdout_bytes_bounded(
+            vk_argv,
+            timeout_ms,
+            VulkanStreamFold::default(),
+            |st, chunk| st.feed_bytes(chunk),
+            VulkanStreamFold::finish,
+        ),
     );
     let egl = egl_res.ok().filter(|(_, _, to)| !*to).map(|(_, st, _)| st);
     let vk = vk_res.ok().filter(|(_, _, to)| !*to).map(|(_, st, _)| st);
     GpuApiVersions {
-        opengl: egl.as_ref().and_then(EglLineFold::opengl),
-        mesa: egl.as_ref().and_then(EglLineFold::mesa),
-        vulkan: vk.and_then(VulkanLineFold::version),
+        opengl: egl.as_ref().and_then(EglStreamFold::opengl),
+        mesa: egl.as_ref().and_then(EglStreamFold::mesa),
+        vulkan: vk.and_then(VulkanStreamFold::version),
     }
 }
 
@@ -1717,5 +2172,68 @@ mod tests {
         )
         .await;
         assert_eq!(timed, GpuApiVersions::default());
+
+        // Same-line regression: 65,536+ spaces on ONE line between early 1.3.296 and late 1.4.363,
+        // and > 65,536 spaces on ONE OpenGL line before version & Mesa.
+        let same_line_vk = concat!(
+            "printf 'apiVersion = 1.3.296'; ",
+            "dd if=/dev/zero bs=65536 count=2 2>/dev/null | tr '\\0' ' '; ",
+            "printf 'apiVersion = 1.4.363\\n'"
+        );
+        let same_line_egl = concat!(
+            "printf 'OpenGL core profile version string:'; ",
+            "dd if=/dev/zero bs=65536 count=2 2>/dev/null | tr '\\0' ' '; ",
+            "printf '4.60'; ",
+            "dd if=/dev/zero bs=65536 count=2 2>/dev/null | tr '\\0' ' '; ",
+            "printf 'Mesa 26.3.1-same-line\\n'; exit 1"
+        );
+        let same_line = probe_gpu_api_versions_streaming(
+            &["/bin/sh", "-c", same_line_egl],
+            &["/bin/sh", "-c", same_line_vk],
+            8000,
+        )
+        .await;
+        assert_eq!(same_line.vulkan.as_deref(), Some("1.4.363"));
+        assert_eq!(same_line.opengl.as_deref(), Some("4.60"));
+        assert_eq!(same_line.mesa.as_deref(), Some("Mesa 26.3.1-same-line"));
+    }
+
+    #[test]
+    fn stream_folds_handle_same_line_65536_spaces_and_mid_version_chunk_boundaries() {
+        // 65,536 spaces on the same line after an earlier lower version, split mid-patch across chunks.
+        let same_line = format!(
+            "apiVersion = 1.3.296{}apiVersion = 1.4.363",
+            " ".repeat(65_536)
+        );
+        // Split right inside "1.4.363" ("1.4.3" | "63") at an arbitrary boundary.
+        let split_at = same_line.len() - 2;
+        let mut vk = VulkanStreamFold::default();
+        vk.feed_bytes(&same_line.as_bytes()[..split_at]);
+        vk.feed_bytes(&same_line.as_bytes()[split_at..]);
+        vk.finish();
+        assert_eq!(vk.version().as_deref(), Some("1.4.363"));
+
+        // Feed byte-by-byte across every possible chunk boundary, plus overlapping prefixes.
+        let tricky = "apiVersion = 0x1234 apiVersion = 1.4.apiVersion = 1.4.363apiVersion = 1.5.12";
+        let mut vk_bytes = VulkanStreamFold::default();
+        for &b in tricky.as_bytes() {
+            vk_bytes.feed_bytes(&[b]);
+        }
+        vk_bytes.finish();
+        assert_eq!(vk_bytes.version().as_deref(), Some("1.5.12"));
+
+        // EglStreamFold byte-by-byte across >64 KiB spaces on a single line + word-boundary check.
+        let egl_line = format!(
+            "EGL vendor string: Mesa Project\nOpenGL core profile version string:{}4.65{}FooMesa 9.9 Mesa 26.3.1-arch3.5\n",
+            " ".repeat(70_000),
+            " ".repeat(70_000)
+        );
+        let mut egl = EglStreamFold::default();
+        for &b in egl_line.as_bytes() {
+            egl.feed_bytes(&[b]);
+        }
+        egl.finish();
+        assert_eq!(egl.opengl().as_deref(), Some("4.65"));
+        assert_eq!(egl.mesa().as_deref(), Some("Mesa 26.3.1-arch3.5"));
     }
 }
