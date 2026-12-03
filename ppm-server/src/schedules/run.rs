@@ -302,27 +302,34 @@ async fn drive_claude(
     if !resume {
         let id = session.to_owned();
         let fallback_title = format!("Schedule: {}", schedule["name"].as_str().unwrap_or(""));
-        let _ = api::db(s.clone(), move |db| {
-            db.execute("INSERT OR IGNORE INTO claude_started_sessions(id) SELECT id FROM chat_sessions WHERE id=?", [&id])?;
+        if let Err(e) = api::db(s.clone(), move |db| {
+            let tx = db.transaction()?;
+            tx.execute("INSERT OR IGNORE INTO claude_started_sessions(id) SELECT id FROM chat_sessions WHERE id=?", [&id])?;
             // Match TS `ClaudeAgentSdkProvider.sendMessage` (`claude-agent-sdk.ts:1317-1318`) and
             // `chat/socket.rs`: persist the opening `"Schedule: <name>"` title into `session_titles`
             // on the first turn so transcript `firstPrompt` never overrides it (a user rename wins
-            // via `INSERT OR IGNORE`).
-            let title = db
+            // via `INSERT OR IGNORE`). Both writes commit atomically so a title-write failure rolls
+            // back the started marker and propagates before sending the prompt.
+            let title = tx
                 .query_row("SELECT title FROM chat_sessions WHERE id=?", [&id], |r| r.get::<_, String>(0))
                 .optional()?
                 .unwrap_or(fallback_title);
             if !title.trim_matches(crate::chat::sessions::is_ecmascript_whitespace).is_empty()
                 && title != "New Chat"
             {
-                db.execute(
+                tx.execute(
                     "INSERT OR IGNORE INTO session_titles(session_id,title) VALUES(?,?)",
                     rusqlite::params![&id, title],
                 )?;
             }
+            tx.commit()?;
             Ok(())
         })
-        .await;
+        .await
+        {
+            let _ = conn.cancel().await;
+            return Err(e.1);
+        }
     }
     let timeout_ms = schedule["timeout_ms"].as_u64().unwrap_or(1_800_000);
     let prompt = schedule["prompt"].as_str().unwrap_or("");
@@ -1682,5 +1689,94 @@ for raw in sys.stdin:
             sid
         };
         assert_eq!(listed_title("unreg", &unreg_sid).as_deref(), Some("Schedule: Unreg Job"));
+
+        // 6. A SQLite failure on `session_titles` insert rolls back `claude_started_sessions`,
+        //    aborts before sending the prompt, and a subsequent retry saves the title cleanly.
+        let retry_sched_id: i64 = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Retry Job','0 0 1 1 *','claude',?,'retry prompt','bypassPermissions',10000,1,'prompt')",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            let id = db.last_insert_rowid();
+            db.execute(
+                "CREATE TRIGGER fail_schedule_title_insert BEFORE INSERT ON session_titles
+                 BEGIN
+                   SELECT RAISE(ABORT, 'title write blocked');
+                 END",
+                [],
+            )
+            .unwrap();
+            id
+        };
+        let (sched6a, run6a) = start_run(retry_sched_id, "retry prompt");
+        execute_with_provider_clis(&server, &sched6a, run6a, &clis).await;
+        let retry_sid: String = {
+            let db = server._db_anchor.lock().unwrap();
+            let (st, err, sid): (String, Option<String>, String) = db
+                .query_row(
+                    "SELECT status, error, session_id FROM schedule_runs WHERE id=?",
+                    [run6a],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "error", "expected error when session_titles insert fails");
+            assert!(
+                err.as_deref().unwrap_or("").contains("title write blocked"),
+                "expected propagated SQLite error, got {err:?}"
+            );
+            let started: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!started, "claude_started_sessions must roll back on title write failure");
+            let stored: Option<String> = db
+                .query_row("SELECT title FROM session_titles WHERE session_id=?", [&sid], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert!(stored.is_none());
+            // Verify prompt was NOT sent before the DB transaction succeeded (no transcript created).
+            let tdir = crate::chat::history::project_transcript_dir_in(&claude_base, proj.to_str().unwrap());
+            assert!(
+                !tdir.join(format!("{sid}.jsonl")).exists(),
+                "prompt must not be sent when session_titles write fails"
+            );
+            db.execute("DROP TRIGGER fail_schedule_title_insert", []).unwrap();
+            sid
+        };
+        // Retry now succeeds, writes both started marker and title, and lists as `Schedule: Retry Job`.
+        let (sched6b, run6b) = start_run(retry_sched_id, "retry prompt");
+        execute_with_provider_clis(&server, &sched6b, run6b, &clis).await;
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let (st, err, sid): (String, Option<String>, String) = db
+                .query_row(
+                    "SELECT status, error, session_id FROM schedule_runs WHERE id=?",
+                    [run6b],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "done", "retry failed: err={err:?}");
+            assert_eq!(sid, retry_sid);
+            let started: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(started);
+            let stored: Option<String> = db
+                .query_row("SELECT title FROM session_titles WHERE session_id=?", [&sid], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert_eq!(stored.as_deref(), Some("Schedule: Retry Job"));
+        }
+        assert_eq!(listed_title("sched", &retry_sid).as_deref(), Some("Schedule: Retry Job"));
     }
 }
