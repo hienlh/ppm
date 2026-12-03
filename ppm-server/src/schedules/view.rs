@@ -76,6 +76,51 @@ pub fn chat_schedules(db: &Connection, session: &str) -> rusqlite::Result<Vec<Va
     Ok(by_id.into_values().collect())
 }
 
+/// `projectDefaultModeForSession`: the mode its project gives new chats, for the chat under any id it has had.
+fn project_default_mode(db: &Connection, session: &str) -> Option<String> {
+    for id in chat_ids(db, session).ok()? {
+        let name: Option<String> = db.query_row("SELECT project FROM chat_sessions WHERE id=?", [&id], |r| r.get(0)).optional().ok().flatten();
+        let Some(name) = name else { continue };
+        let extra: Option<String> = db.query_row("SELECT extra FROM project_settings WHERE name=?", [name], |r| r.get(0)).optional().ok().flatten();
+        let settings: Value = extra.and_then(|e| serde_json::from_str(&e).ok()).unwrap_or(Value::Null);
+        return settings.get(crate::smart_approval::project_settings::PROJECT_DEFAULT_MODE_KEY).filter(|m| crate::smart_approval::project_settings::is_chat_permission_mode(m)).and_then(Value::as_str).map(str::to_owned);
+    }
+    None
+}
+
+/// `storedOrDefaultMode`: the mode a message would run in now in a chat — the stored one under any id, else its project's
+/// mode for new chats, else the provider's configured default, else Bypass.
+fn stored_or_default_mode(db: &Connection, session: &str, provider: &str) -> String {
+    if !session.is_empty() {
+        for id in chat_ids(db, session).unwrap_or_default() {
+            let stored: Option<String> = db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?", [&id], |r| r.get(0)).optional().ok().flatten();
+            if let Some(mode) = stored.filter(|m| !m.is_empty()) {
+                return mode;
+            }
+        }
+        if let Some(mode) = project_default_mode(db, session) {
+            return mode;
+        }
+    }
+    db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+        .and_then(|v| v["providers"][provider]["permission_mode"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "bypassPermissions".into())
+}
+
+/// `effectivePermissionMode`: a session schedule's turn is an ordinary turn of its chat, so the chat's mode decides,
+/// whatever the row's own (unused) column says.
+fn effective_permission_mode(db: &Connection, row: &Value) -> Value {
+    if row["kind"] != "session" {
+        return row["permission_mode"].clone();
+    }
+    let provider = row["provider_id"].as_str().unwrap_or("");
+    json!(stored_or_default_mode(db, row["target_session_id"].as_str().filter(|t| !t.is_empty()).unwrap_or(""), provider))
+}
+
 fn parse_or(text: Option<&str>, fallback: Value) -> Value {
     text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or(fallback)
 }
@@ -161,7 +206,7 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
         let project = projects.iter().find(|(_, p)| folder_key(p) == key).map(|(n, _)| n.clone());
         v.insert("last_run".into(), store::last_run(db, id)?.unwrap_or(Value::Null));
         v.insert("project_name".into(), json!(project));
-        v.insert("effective_permission_mode".into(), row["permission_mode"].clone());
+        v.insert("effective_permission_mode".into(), effective_permission_mode(db, &row));
         v.insert("next_fires".into(), json!(next_fires(&row, 3)));
         v.insert("task".into(), super::task_reminder::link_of(db, row["task_id"].as_str()));
         out.push(Value::Object(v));
@@ -225,4 +270,43 @@ pub fn plain_view(db: &Connection, home: &Path, live: &Live, row: Value) -> rusq
         }
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo','/tmp/demo',0)", []).unwrap();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('c1','demo','Chat','2026-12-02T00:00:00.000Z')", []).unwrap();
+        (dir, db)
+    }
+
+    fn row(kind: &str, target: &str) -> Value {
+        json!({"kind":kind,"permission_mode":"bypassPermissions","target_session_id":target,"provider_id":"claude"})
+    }
+
+    #[test]
+    fn a_session_schedule_runs_in_its_chats_mode_and_any_other_in_its_own() {
+        let (_dir, db) = db();
+        assert_eq!(effective_permission_mode(&db, &row("prompt", "")), json!("bypassPermissions"));
+        // No stored mode, no project mode, no provider setting: Bypass.
+        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("bypassPermissions"));
+        // The provider's configured default.
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)", [json!({"providers":{"claude":{"permission_mode":"plan"}}}).to_string()]).unwrap();
+        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("plan"));
+        // The project's mode for new chats comes before it; a value that is no mode does not count.
+        db.execute("INSERT INTO project_settings(name,extra) VALUES('demo',?)", [json!({"defaultPermissionMode":"nonsense"}).to_string()]).unwrap();
+        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("plan"));
+        db.execute("UPDATE project_settings SET extra=?", [json!({"defaultPermissionMode":"default"}).to_string()]).unwrap();
+        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("default"));
+        // The stored mode comes before both; the row's own column is never read for a session schedule.
+        db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES('c1','acceptEdits')", []).unwrap();
+        assert_eq!(effective_permission_mode(&db, &row("session", "c1")), json!("acceptEdits"));
+        // A schedule with no chat reads the provider's default.
+        assert_eq!(effective_permission_mode(&db, &row("session", "")), json!("plan"));
+        assert_eq!(effective_permission_mode(&db, &row("prompt", "c1")), json!("bypassPermissions"));
+    }
 }
