@@ -1119,3 +1119,137 @@ async fn write(State(s): State<Server>, body: Bytes) -> Result<Response, Failure
     })
     .await
 }
+
+/// Strict read of the `voice_message` settings row inside a write transaction: propagates SQLite
+/// and JSON parse errors instead of silently defaulting to an empty object and overwriting user data.
+fn read_config_strict(tx: &Connection) -> Result<Value, String> {
+    let raw: Option<String> = tx
+        .query_row("SELECT value FROM settings WHERE key = 'voice_message'", [], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let parsed = match raw.as_deref() {
+        None => Value::Null,
+        Some(text) => serde_json::from_str::<Value>(text).map_err(|e| e.to_string())?,
+    };
+    Ok(normalize(&parsed))
+}
+
+/// Turned on from Telegram's "Turn voice messages on" button (`defaultTelegramVoiceDeps.enable`):
+/// atomically reads existing `voice_message` settings, writes normalized settings with `enabled: true`,
+/// and settles any feature intro that this switch answers inside one `BEGIN IMMEDIATE` transaction;
+/// emits `feature-intros:changed` only after commit.
+pub(crate) fn enable_from_telegram(s: &Server) -> Result<(), String> {
+    let mut db = crate::storage::open_known(&s.home, Some(s.db_id)).map_err(|e| e.to_string())?;
+    if enable_in_db(&mut db)? {
+        let _ = s.events.send(json!({"type": "feature-intros:changed", "change": "settings"}).to_string());
+    }
+    Ok(())
+}
+
+fn enable_in_db(db: &mut Connection) -> Result<bool, String> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut config = read_config_strict(&tx)?;
+    config["enabled"] = json!(true);
+    notifications::write(&tx, "voice_message", &normalize(&config)).map_err(|e| e.to_string())?;
+    let settled = crate::bootstrap::choices::settle_decided_in_tx(&tx).map_err(|e| e.1)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(settled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enable_from_telegram_preserves_existing_settings_and_settles_feature_intros() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open_known(dir.path(), None).unwrap();
+        let seed = json!({
+            "enabled": false,
+            "review_before_send": false,
+            "self_learning": false,
+            "learn_auto_vocabulary": false,
+            "learn_from_chat": false,
+            "transcript_fix": { "composer": "haiku", "telegram": "haiku" },
+            "words": ["GlobalTerm"],
+            "projects": {
+                "demo": {
+                    "words": ["ProjTerm"],
+                    "learned": [{ "word": "Hono", "from": "hồ nô", "at": "2026-12-01T00:00:00.000Z", "source": "edit", "hits": 1 }]
+                }
+            }
+        });
+        notifications::write(&db, "voice_message", &seed).unwrap();
+
+        let settled = enable_in_db(&mut db).unwrap();
+        assert!(settled, "turning voice on from Telegram settles the voice feature intro");
+
+        let saved = notifications::read(&db, "voice_message").unwrap();
+        assert_eq!(saved["enabled"], true);
+        assert_eq!(saved["review_before_send"], false);
+        assert_eq!(saved["self_learning"], false);
+        assert_eq!(saved["learn_auto_vocabulary"], false);
+        assert_eq!(saved["learn_from_chat"], false);
+        assert_eq!(saved["transcript_fix"], json!({ "composer": "haiku", "telegram": "haiku" }));
+        assert_eq!(saved["words"], json!(["GlobalTerm"]));
+        assert_eq!(saved["projects"]["demo"]["words"], json!(["ProjTerm"]));
+        assert_eq!(saved["projects"]["demo"]["learned"][0]["word"], "Hono");
+
+        let intros = notifications::read(&db, "feature_intros").unwrap();
+        assert_eq!(intros["voice-messages-2026-11"]["answer"], "on");
+        assert_eq!(intros["voice-messages-2026-11"]["via"], "settings");
+    }
+
+    #[test]
+    fn enable_from_telegram_rolls_back_voice_config_when_settlement_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open_known(dir.path(), None).unwrap();
+        let before_voice = json!({
+            "enabled": false,
+            "review_before_send": false,
+            "words": ["KeepMe"]
+        });
+        let before_intros = json!({
+            "other-intro": { "skips": 1 }
+        });
+        notifications::write(&db, "voice_message", &before_voice).unwrap();
+        notifications::write(&db, "feature_intros", &before_intros).unwrap();
+
+        db.execute_batch(
+            "CREATE TRIGGER fail_feature_intros_insert BEFORE INSERT ON settings
+             WHEN NEW.key = 'feature_intros'
+             BEGIN SELECT RAISE(ABORT, 'forced settlement write failure'); END;
+             CREATE TRIGGER fail_feature_intros_update BEFORE UPDATE ON settings
+             WHEN NEW.key = 'feature_intros'
+             BEGIN SELECT RAISE(ABORT, 'forced settlement write failure'); END;",
+        )
+        .unwrap();
+
+        let err = enable_in_db(&mut db).unwrap_err();
+        assert!(err.contains("forced settlement write failure"), "unexpected err: {err}");
+
+        db.execute_batch("DROP TRIGGER fail_feature_intros_insert; DROP TRIGGER fail_feature_intros_update;")
+            .unwrap();
+
+        assert_eq!(notifications::read(&db, "voice_message").unwrap(), before_voice);
+        assert_eq!(notifications::read(&db, "feature_intros").unwrap(), before_intros);
+    }
+
+    #[test]
+    fn enable_from_telegram_refuses_corrupt_voice_config_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open_known(dir.path(), None).unwrap();
+        db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('voice_message', '{not json')", [])
+            .unwrap();
+
+        assert!(enable_in_db(&mut db).is_err());
+
+        let raw: String = db
+            .query_row("SELECT value FROM settings WHERE key = 'voice_message'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, "{not json");
+        assert!(notifications::read(&db, "feature_intros").is_none());
+    }
+}

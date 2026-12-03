@@ -71,15 +71,16 @@ async fn archive(
                     return Err(Failure(StatusCode::FORBIDDEN, "Access denied".into()));
                 }
                 let kind = item.file_type().map_err(|e| bad(e.to_string()))?;
+                let entry_name = zip_entry_name(&rel);
                 if kind.is_dir() {
                     writer
-                        .add_directory(rel.to_string_lossy(), options)
+                        .add_directory(&entry_name, options)
                         .map_err(|e| bad(e.to_string()))?;
                     dirs.push((rel, root.directory(&source.to_string_lossy())?));
                 } else if kind.is_file() {
                     let mut file = root.file(&source.to_string_lossy())?;
                     writer
-                        .start_file(rel.to_string_lossy(), options)
+                        .start_file(&entry_name, options)
                         .map_err(|e| bad(e.to_string()))?;
                     std::io::copy(&mut file, &mut writer).map_err(|e| bad(e.to_string()))?;
                 }
@@ -92,6 +93,19 @@ async fn archive(
     })
     .await?;
     super::stream_file_response(file, &name, "application/zip", true, req.method()).await
+}
+
+/// Formats a relative path as a POSIX `/`-separated ZIP entry name (ZIP APPNOTE 4.4.17.1).
+/// On Windows `Path::components()` splits on both `\` and `/`, so joining `Normal` components
+/// with `/` produces forward-slash ZIP paths on every OS without corrupting literal `\` in Unix names.
+fn zip_entry_name(rel: &std::path::Path) -> String {
+    rel.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(test)]
@@ -227,5 +241,40 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn zip_entry_name_normalizes_nested_paths_to_forward_slashes() {
+        let nested = PathBuf::from("sub").join("deep").join("nested.txt");
+        assert_eq!(zip_entry_name(&nested), "sub/deep/nested.txt");
+
+        let unicode = PathBuf::from("My Folder Tiếng Việt").join("hello thế giới.txt");
+        assert_eq!(zip_entry_name(&unicode), "My Folder Tiếng Việt/hello thế giới.txt");
+
+        assert_eq!(zip_entry_name(std::path::Path::new("./a/b/c.txt")), "a/b/c.txt");
+        assert_eq!(zip_entry_name(std::path::Path::new("top.txt")), "top.txt");
+
+        #[cfg(windows)]
+        assert_eq!(zip_entry_name(std::path::Path::new(r"sub\deep\nested.txt")), "sub/deep/nested.txt");
+
+        // Verify a real ZipWriter + ZipArchive round-trip of nested directory & file entries.
+        let dir_entry = zip_entry_name(&PathBuf::from("sub").join("deep"));
+        let file_entry = zip_entry_name(&nested);
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.add_directory(&dir_entry, opts).unwrap();
+        writer.start_file(&file_entry, opts).unwrap();
+        writer.write_all(b"nested payload\n").unwrap();
+        let buf = writer.finish().unwrap().into_inner();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(buf)).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains('\\')), "unexpected backslash in {names:?}");
+        assert!(names.contains(&"sub/deep/".to_owned()), "missing dir entry in {names:?}");
+        let mut content = String::new();
+        archive.by_name("sub/deep/nested.txt").unwrap().read_to_string(&mut content).unwrap();
+        assert_eq!(content, "nested payload\n");
     }
 }

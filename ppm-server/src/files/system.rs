@@ -51,9 +51,7 @@ impl Downloads {
     }
     pub(super) fn issue(&self, scope: DownloadScope) -> Result<String, Failure> {
         let mut bytes = [0u8; 16];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut bytes))
-            .map_err(|e| bad(e.to_string()))?;
+        crate::platform::fill_random_bytes(&mut bytes).map_err(|e| bad(e.to_string()))?;
         let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let mut m = self.0.lock().map_err(|_| bad("Download unavailable"))?;
         m.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(30));

@@ -8,7 +8,7 @@ use super::{
     voice_card::VoiceError,
 };
 use crate::{assistant::telegram::ports::BoxFut, notifications, Server};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -517,10 +517,7 @@ impl VoiceDeps for LiveVoice {
         crate::speech::voice::whisper_ready(&self.s.home)
     }
     fn enable(&self) -> Result<(), String> {
-        let db = crate::storage::open_known(&self.s.home, Some(self.s.db_id)).map_err(|e| e.to_string())?;
-        let mut config = notifications::read(&db, "voice_message").filter(Value::is_object).unwrap_or_else(|| json!({}));
-        config["enabled"] = json!(true);
-        notifications::write(&db, "voice_message", &config).map_err(|e| e.to_string())
+        crate::voice_settings::enable_from_telegram(&self.s)
     }
     fn review_before_send(&self) -> bool {
         self.config()["review_before_send"] != false
@@ -604,6 +601,7 @@ impl VoiceDeps for LiveVoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 

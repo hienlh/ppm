@@ -19,6 +19,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Fills `dst` with cryptographically secure random bytes from the OS CSPRNG
+/// (`BCryptGenRandom` on Windows, `getrandom` on Linux, `SecRandomCopyBytes` on macOS).
+pub(crate) fn fill_random_bytes(dst: &mut [u8]) -> io::Result<()> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    SystemRandom::new()
+        .fill(dst)
+        .map_err(|_| io::Error::other("OS random source unavailable"))
+}
+
 #[cfg(windows)]
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
@@ -3924,6 +3933,45 @@ mod tests {
         assert_eq!(
             fs::read(orig_specs.join("second/keep.txt")).unwrap(),
             b"keep-me"
+        );
+    }
+
+    #[test]
+    fn fill_random_bytes_returns_distinct_non_zero_buffers() {
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        fill_random_bytes(&mut a).unwrap();
+        fill_random_bytes(&mut b).unwrap();
+        assert_ne!(a, [0u8; 16]);
+        assert_ne!(b, [0u8; 16]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn no_dev_urandom_in_server_source() {
+        let needle = concat!("/dev/", "urandom");
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src_root];
+        let mut hits = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let text = fs::read_to_string(&path).unwrap();
+                    for (idx, line) in text.lines().enumerate() {
+                        if line.contains(needle) {
+                            hits.push(format!("{}:{}: {}", path.display(), idx + 1, line.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "Found hardcoded {needle} reads in ppm-server/src (use crate::platform::fill_random_bytes instead):\n{}",
+            hits.join("\n")
         );
     }
 }
