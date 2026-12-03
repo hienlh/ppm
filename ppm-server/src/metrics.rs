@@ -63,10 +63,9 @@ const PLATFORM: &str = if cfg!(target_os = "macos") {
     "linux"
 };
 
-#[cfg(target_os = "linux")]
-pub(crate) fn cpus() -> io::Result<Vec<(u64, u64)>> {
-    Ok(std::fs::read_to_string("/proc/stat")?
-        .lines()
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn parse_proc_stat_cpus(text: &str) -> Vec<(u64, u64, u64)> {
+    text.lines()
         .take_while(|l| l.starts_with("cpu"))
         .map(|line| {
             let values: Vec<u64> = line
@@ -75,12 +74,19 @@ pub(crate) fn cpus() -> io::Result<Vec<(u64, u64)>> {
                 .take(8)
                 .filter_map(|v| v.parse().ok())
                 .collect();
-            (
-                values.iter().sum(),
-                values.get(3).unwrap_or(&0) + values.get(4).unwrap_or(&0),
-            )
+            let total: u64 = values.iter().sum();
+            let idle = values.get(3).unwrap_or(&0) + values.get(4).unwrap_or(&0);
+            let kernel = values.get(2).unwrap_or(&0)
+                + values.get(5).unwrap_or(&0)
+                + values.get(6).unwrap_or(&0);
+            (total, idle, kernel)
         })
-        .collect())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cpus() -> io::Result<Vec<(u64, u64, u64)>> {
+    Ok(parse_proc_stat_cpus(&std::fs::read_to_string("/proc/stat")?))
 }
 
 #[cfg(target_os = "macos")]
@@ -180,7 +186,7 @@ mod darwin_host {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
-    pub(super) fn cpus() -> io::Result<Vec<(u64, u64)>> {
+    pub(super) fn cpus() -> io::Result<Vec<(u64, u64, u64)>> {
         let mut num_cpus: u32 = 0;
         let mut info_ptr: *mut c_int = std::ptr::null_mut();
         let mut info_cnt: u32 = 0;
@@ -199,8 +205,8 @@ mod darwin_host {
         let count = (num_cpus as usize).min((info_cnt as usize) / CPU_STATE_MAX);
         let raw = unsafe { std::slice::from_raw_parts(info_ptr as *const u32, count * CPU_STATE_MAX) };
         let mut out = Vec::with_capacity(count + 1);
-        out.push((0u64, 0u64));
-        let (mut sum_total, mut sum_idle) = (0u64, 0u64);
+        out.push((0u64, 0u64, 0u64));
+        let (mut sum_total, mut sum_idle, mut sum_sys) = (0u64, 0u64, 0u64);
         for chunk in raw.chunks_exact(CPU_STATE_MAX) {
             let user = chunk[0] as u64;
             let sys = chunk[1] as u64;
@@ -209,9 +215,10 @@ mod darwin_host {
             let total = user + sys + idle + nice;
             sum_total += total;
             sum_idle += idle;
-            out.push((total, idle));
+            sum_sys += sys;
+            out.push((total, idle, sys));
         }
-        out[0] = (sum_total, sum_idle);
+        out[0] = (sum_total, sum_idle, sum_sys);
         unsafe {
             let _ = vm_deallocate(
                 mach_task_self_,
@@ -300,7 +307,7 @@ fn uptime_sec_from_boottime(boot_sec: i64, boot_usec: i32, now_us: u128) -> Opti
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn cpus() -> io::Result<Vec<(u64, u64)>> {
+pub(crate) fn cpus() -> io::Result<Vec<(u64, u64, u64)>> {
     darwin_host::cpus()
 }
 
@@ -371,7 +378,7 @@ mod win_host {
         fn GetTickCount64() -> u64;
     }
 
-    fn per_core_cpus() -> Option<Vec<(u64, u64)>> {
+    fn per_core_cpus() -> Option<Vec<(u64, u64, u64)>> {
         let entry_size = std::mem::size_of::<SystemProcessorPerformanceInformation>();
         let mut slots = std::thread::available_parallelism()
             .map(usize::from)
@@ -402,24 +409,26 @@ mod win_host {
                 return None;
             }
             let mut out = Vec::with_capacity(count + 1);
-            out.push((0u64, 0u64));
-            let (mut sum_total, mut sum_idle) = (0u64, 0u64);
+            out.push((0u64, 0u64, 0u64));
+            let (mut sum_total, mut sum_idle, mut sum_kernel) = (0u64, 0u64, 0u64);
             for item in &buf[..count] {
                 let idle = item.idle_time.max(0) as u64;
                 // On Windows, `kernel_time` already includes `idle_time`.
-                let total = (item.kernel_time.max(0) as u64)
-                    .saturating_add(item.user_time.max(0) as u64);
+                let kernel_raw = item.kernel_time.max(0) as u64;
+                let kernel_busy = kernel_raw.saturating_sub(idle);
+                let total = kernel_raw.saturating_add(item.user_time.max(0) as u64);
                 sum_total = sum_total.saturating_add(total);
                 sum_idle = sum_idle.saturating_add(idle);
-                out.push((total, idle));
+                sum_kernel = sum_kernel.saturating_add(kernel_busy);
+                out.push((total, idle, kernel_busy));
             }
-            out[0] = (sum_total, sum_idle);
+            out[0] = (sum_total, sum_idle, sum_kernel);
             return Some(out);
         }
         None
     }
 
-    pub(super) fn cpus() -> io::Result<Vec<(u64, u64)>> {
+    pub(super) fn cpus() -> io::Result<Vec<(u64, u64, u64)>> {
         if let Some(cores) = per_core_cpus() {
             return Ok(cores);
         }
@@ -432,8 +441,9 @@ mod win_host {
             return Err(io::Error::last_os_error());
         }
         let idle_ticks = idle.u64();
-        let total_ticks = kernel.u64().saturating_add(user.u64());
-        Ok(vec![(total_ticks, idle_ticks)])
+        let kernel_raw = kernel.u64();
+        let total_ticks = kernel_raw.saturating_add(user.u64());
+        Ok(vec![(total_ticks, idle_ticks, kernel_raw.saturating_sub(idle_ticks))])
     }
 
     pub(super) fn memory_kb() -> io::Result<(u64, u64)> {
@@ -478,17 +488,17 @@ mod win_host {
 }
 
 #[cfg(windows)]
-pub(crate) fn cpus() -> io::Result<Vec<(u64, u64)>> {
+pub(crate) fn cpus() -> io::Result<Vec<(u64, u64, u64)>> {
     win_host::cpus()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) fn cpus() -> io::Result<Vec<(u64, u64)>> {
+pub(crate) fn cpus() -> io::Result<Vec<(u64, u64, u64)>> {
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .max(1);
-    Ok(vec![(0, 0); cores + 1])
+    Ok(vec![(0, 0, 0); cores + 1])
 }
 
 // ---- commit-charge figures (`system-commit.ts`, `assistant-system-windows-memory.ts`)
@@ -525,11 +535,25 @@ pub(crate) struct WindowsCommit {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) struct ZramTotals {
+    pub compressed_bytes: f64,
+    pub savings_bytes: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct MemoryExtras {
+    in_use_bytes: Option<f64>,
+    modified_bytes: Option<f64>,
+    standby_bytes: Option<f64>,
+    free_bytes: Option<f64>,
+    cached_mb: Option<f64>,
     committed_mb: Option<f64>,
     commit_limit_mb: Option<f64>,
     swap_total_mb: Option<f64>,
     swap_used_mb: Option<f64>,
+    zram_compressed_mb: Option<f64>,
+    zram_savings_mb: Option<f64>,
 }
 
 fn js_round(x: f64) -> f64 {
@@ -570,21 +594,100 @@ pub(crate) fn parse_linux_meminfo_commit(text: &str) -> Option<SystemCommit> {
     })
 }
 
-/// Commit and swap fields from `/proc/meminfo` (`memory-linux.ts:enrichMemory`).
+/// Every `Key: N kB` line as bytes; unitless values kept verbatim (`memory-linux.ts:parseMeminfo`).
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn parse_linux_meminfo_extras(text: &str) -> MemoryExtras {
-    let committed_mb = meminfo_kb(text, "Committed_AS:").map(|kb| round1(kb as f64 / 1024.0));
-    let commit_limit_mb = meminfo_kb(text, "CommitLimit:").map(|kb| round1(kb as f64 / 1024.0));
-    let swap_total_kb = meminfo_kb(text, "SwapTotal:");
-    let swap_free_kb = meminfo_kb(text, "SwapFree:").unwrap_or(0);
-    let swap_total_mb = swap_total_kb.map(|kb| round1(kb as f64 / 1024.0));
-    let swap_used_mb =
-        swap_total_kb.map(|total| round1(total.saturating_sub(swap_free_kb) as f64 / 1024.0));
+fn parse_meminfo_bytes(text: &str) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    for line in text.split('\n') {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = rest.trim().split_whitespace();
+        let Some(n) = parts
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        else {
+            continue;
+        };
+        let bytes = if parts.next() == Some("kB") {
+            n * 1024.0
+        } else {
+            n
+        };
+        out.insert(key.to_string(), bytes);
+    }
+    out
+}
+
+/// `/sys/block/zram<N>/mm_stat` summed over every zram device (`memory-linux.ts:readZramTotals`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn read_zram_totals(
+    fs: &dyn crate::basic::system_info::hardware_linux::LinuxFs,
+) -> Option<ZramTotals> {
+    let entries = fs.list("/sys/block")?;
+    let mut compressed_bytes = 0.0;
+    let mut savings_bytes = 0.0;
+    let mut any = false;
+    for dev in entries {
+        let Some(rest) = dev.strip_prefix("zram") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some(raw) = fs.read(&format!("/sys/block/{dev}/mm_stat")) else {
+            continue;
+        };
+        let mut parts = raw.trim().split_whitespace();
+        let (Some(orig), Some(compr)) = (
+            parts
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite()),
+            parts
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite()),
+        ) else {
+            continue;
+        };
+        any = true;
+        compressed_bytes += compr;
+        savings_bytes += (orig - compr).max(0.0);
+    }
+    any.then_some(ZramTotals {
+        compressed_bytes,
+        savings_bytes,
+    })
+}
+
+/// Composition, commit, swap and zram fields from `/proc/meminfo` (`memory-linux.ts:enrichMemory`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_linux_meminfo_extras(text: &str, zram: Option<ZramTotals>) -> MemoryExtras {
+    let m = parse_meminfo_bytes(text);
+    let Some(total) = m.get("MemTotal").copied().filter(|t| *t > 0.0) else {
+        return MemoryExtras::default();
+    };
+    let get = |k: &str| m.get(k).copied().unwrap_or(0.0);
+    let free = get("MemFree").clamp(0.0, total);
+    let available = m.get("MemAvailable").copied().unwrap_or(free).clamp(free, total);
+    let reclaimable = available - free;
+    let modified = (get("Dirty") + get("Writeback")).clamp(0.0, reclaimable);
+    let swap_total = get("SwapTotal");
+    let swap_free = get("SwapFree");
     MemoryExtras {
-        committed_mb,
-        commit_limit_mb,
-        swap_total_mb,
-        swap_used_mb,
+        in_use_bytes: Some(total - available),
+        modified_bytes: Some(modified),
+        standby_bytes: Some(reclaimable - modified),
+        free_bytes: Some(free),
+        cached_mb: Some(round1(get("Cached") / BYTES_PER_MIB)),
+        committed_mb: Some(round1(get("Committed_AS") / BYTES_PER_MIB)),
+        commit_limit_mb: Some(round1(get("CommitLimit") / BYTES_PER_MIB)),
+        swap_total_mb: Some(round1(swap_total / BYTES_PER_MIB)),
+        swap_used_mb: Some(round1((swap_total - swap_free).max(0.0) / BYTES_PER_MIB)),
+        zram_compressed_mb: zram.map(|z| round1(z.compressed_bytes / BYTES_PER_MIB)),
+        zram_savings_mb: zram.map(|z| round1(z.savings_bytes / BYTES_PER_MIB)),
     }
 }
 
@@ -687,18 +790,18 @@ fn memory_snapshot() -> io::Result<(u64, u64, MemoryExtras)> {
     #[cfg(target_os = "linux")]
     {
         let raw = std::fs::read_to_string("/proc/meminfo")?;
-        let kb = |key: &str| {
+        let kb_opt = |key: &str| {
             raw.lines()
                 .find_map(|l| l.strip_prefix(key))
                 .and_then(|s| s.split_whitespace().next())
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0)
         };
-        Ok((
-            kb("MemTotal:"),
-            kb("MemAvailable:"),
-            parse_linux_meminfo_extras(&raw),
-        ))
+        let total = kb_opt("MemTotal:").unwrap_or(0);
+        let available = kb_opt("MemAvailable:")
+            .or_else(|| kb_opt("MemFree:"))
+            .unwrap_or(0);
+        let zram = read_zram_totals(&crate::basic::system_info::hardware_linux::RealLinuxFs);
+        Ok((total, available, parse_linux_meminfo_extras(&raw, zram)))
     }
     #[cfg(target_os = "macos")]
     {
@@ -712,8 +815,7 @@ fn memory_snapshot() -> io::Result<(u64, u64, MemoryExtras)> {
             Some(c) if c.commit_limit_mb > 0 => MemoryExtras {
                 committed_mb: Some(c.commit_used_mb as f64),
                 commit_limit_mb: Some(c.commit_limit_mb as f64),
-                swap_total_mb: None,
-                swap_used_mb: None,
+                ..MemoryExtras::default()
             },
             _ => MemoryExtras::default(),
         };
@@ -748,52 +850,109 @@ fn cpu_model() -> String {
     }
 }
 
-pub(crate) fn sample(previous: &[(u64, u64)], model: &str) -> io::Result<(Value, Vec<(u64, u64)>)> {
+fn clamp_percent(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    round1(v.clamp(0.0, 100.0))
+}
+
+/// Busy % and kernel % for aggregate (`[0]`) and per-core (`[1..]`) samples (`cpu-memory-collector.ts`).
+pub(crate) fn compute_cpu_percents(
+    previous: &[(u64, u64, u64)],
+    now: &[(u64, u64, u64)],
+) -> (Vec<f64>, Vec<f64>) {
+    if previous.len() != now.len() {
+        return (vec![0.0; now.len()], vec![0.0; now.len()]);
+    }
+    let mut busy = Vec::with_capacity(now.len());
+    let mut kernel = Vec::with_capacity(now.len());
+    for (i, (total, idle, kern)) in now.iter().enumerate() {
+        let (last_total, last_idle, last_kern) = previous[i];
+        let ticks = total.saturating_sub(last_total);
+        if ticks == 0 {
+            busy.push(0.0);
+            kernel.push(0.0);
+        } else {
+            let idle_delta = idle.saturating_sub(last_idle);
+            let kern_delta = kern.saturating_sub(last_kern);
+            busy.push(clamp_percent(
+                ticks.saturating_sub(idle_delta) as f64 / ticks as f64 * 100.0,
+            ));
+            kernel.push(clamp_percent(kern_delta as f64 / ticks as f64 * 100.0));
+        }
+    }
+    (busy, kernel)
+}
+
+pub(crate) fn sample(
+    previous: &[(u64, u64, u64)],
+    model: &str,
+) -> io::Result<(Value, Vec<(u64, u64, u64)>)> {
     let now = cpus()?;
-    let busy: Vec<f64> = now
-        .iter()
-        .enumerate()
-        .map(|(i, (total, idle))| {
-            let (last, last_idle) = previous.get(i).copied().unwrap_or((*total, *idle));
-            let ticks = total.saturating_sub(last);
-            if ticks == 0 {
-                0.0
-            } else {
-                (1000.0 * ticks.saturating_sub(idle.saturating_sub(last_idle)) as f64
-                    / ticks as f64)
-                    .round()
-                    / 10.0
-            }
-        })
-        .collect();
+    let (busy, kernel) = compute_cpu_percents(previous, &now);
     let (total, available, extras) = memory_snapshot()?;
-    let used = total.saturating_sub(available);
-    let mb = |v: u64| (v as f64 / 1024.0).round();
+    let available = available.min(total);
+    let total_mb = round1(total as f64 / 1024.0);
+    let available_mb = round1(available as f64 / 1024.0);
+    let used_mb = round1((total_mb - available_mb).max(0.0));
+    let percent = if total_mb > 0.0 {
+        round1(used_mb / total_mb * 100.0)
+    } else {
+        0.0
+    };
     let cpu = busy.first().copied().unwrap_or_default();
+    let kernel_pct = kernel.first().copied().unwrap_or_default();
     let rate = json!({"inBps":0,"outBps":0,"available":false});
     let mut cpu_obj = serde_json::Map::new();
-    cpu_obj.insert("total".into(), json!(cpu));
-    cpu_obj.insert("cores".into(), json!(busy.get(1..).unwrap_or_default()));
+    cpu_obj.insert("total".into(), json_num(cpu));
+    cpu_obj.insert(
+        "cores".into(),
+        Value::Array(
+            busy.get(1..)
+                .unwrap_or_default()
+                .iter()
+                .map(|v| json_num(*v))
+                .collect(),
+        ),
+    );
     cpu_obj.insert("model".into(), json!(model));
+    cpu_obj.insert("kernelPercent".into(), json_num(kernel_pct));
+    cpu_obj.insert(
+        "coreKernel".into(),
+        Value::Array(
+            kernel
+                .get(1..)
+                .unwrap_or_default()
+                .iter()
+                .map(|v| json_num(*v))
+                .collect(),
+        ),
+    );
     if let Some(up) = host_uptime_sec() {
         cpu_obj.insert("uptimeSec".into(), json!(up));
     }
     let mut mem_obj = serde_json::Map::new();
-    mem_obj.insert("totalMB".into(), json!(mb(total)));
-    mem_obj.insert("usedMB".into(), json!(mb(used)));
-    mem_obj.insert("availableMB".into(), json!(mb(available)));
-    mem_obj.insert("percent".into(), json!(100.0 * used as f64 / total.max(1) as f64));
-    if let Some(v) = extras.committed_mb {
-        mem_obj.insert("committedMB".into(), json_num(v));
-    }
-    if let Some(v) = extras.commit_limit_mb {
-        mem_obj.insert("commitLimitMB".into(), json_num(v));
-    }
-    if let Some(v) = extras.swap_total_mb {
-        mem_obj.insert("swapTotalMB".into(), json_num(v));
-    }
-    if let Some(v) = extras.swap_used_mb {
-        mem_obj.insert("swapUsedMB".into(), json_num(v));
+    mem_obj.insert("totalMB".into(), json_num(total_mb));
+    mem_obj.insert("usedMB".into(), json_num(used_mb));
+    mem_obj.insert("availableMB".into(), json_num(available_mb));
+    mem_obj.insert("percent".into(), json_num(percent));
+    for (key, value) in [
+        ("inUseBytes", extras.in_use_bytes),
+        ("modifiedBytes", extras.modified_bytes),
+        ("standbyBytes", extras.standby_bytes),
+        ("freeBytes", extras.free_bytes),
+        ("cachedMB", extras.cached_mb),
+        ("committedMB", extras.committed_mb),
+        ("commitLimitMB", extras.commit_limit_mb),
+        ("swapTotalMB", extras.swap_total_mb),
+        ("swapUsedMB", extras.swap_used_mb),
+        ("zramCompressedMB", extras.zram_compressed_mb),
+        ("zramSavingsMB", extras.zram_savings_mb),
+    ] {
+        if let Some(v) = value {
+            mem_obj.insert(key.into(), json_num(v));
+        }
     }
     Ok((
         json!({"ts":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
@@ -802,7 +961,7 @@ pub(crate) fn sample(previous: &[(u64, u64)], model: &str) -> io::Result<(Value,
           "mem":Value::Object(mem_obj),
           "disk":rate,"net":rate,"gpus":[],"processCount":0},"groups":[],"processes":[],
         "processColumns":{"disk":false,"gpu":false,"net":false,"swap":false},
-        "total":{"cpu":cpu,"ramMB":mb(used),"processCount":0},"warnings":[]}),
+        "total":{"cpu":json_num(cpu),"ramMB":json_num(used_mb),"processCount":0},"warnings":[]}),
         now,
     ))
 }
@@ -816,7 +975,7 @@ fn full_stream(sub: Subscription, model: String) -> Events {
     let baseline = cpus().unwrap_or_default();
     Box::pin(stream::unfold(
         (sub, 0u8, baseline, model, crate::metrics_full::State::default()),
-        |(sub, phase, prev, model, mut state)| async move {
+        |(sub, phase, prev, model, state)| async move {
             if phase == 0 {
                 let event = Event::default().retry(Duration::from_secs(5)).event("session").data(
                     json!({"sid": sub.sid, "tier": "full", "intervalMs": crate::metrics_full::INTERVAL_MS}).to_string(),
@@ -832,13 +991,8 @@ fn full_stream(sub: Subscription, model: String) -> Events {
             }
             let (light, cpus) = sample(&prev, &model).ok()?;
             let cores = cpus.len().saturating_sub(1);
-            // The collection reads a few hundred small files: off the async threads.
-            let (snapshot, state) = tokio::task::spawn_blocking(move || {
-                let snapshot = crate::metrics_full::tick(light, cores, &mut state);
-                (snapshot, state)
-            })
-            .await
-            .ok()?;
+            // Collect optional NVIDIA stats async, then read `/proc` + `/sys` off the async threads.
+            let (snapshot, state) = crate::metrics_full::tick_async(light, cores, state).await?;
             let event = Event::default().event("snapshot").data(snapshot.to_string());
             Some((Ok(event), (sub, 2, cpus, model, state)))
         },
@@ -947,13 +1101,73 @@ Committed_AS:    6291456 kB
 ";
         let commit = parse_linux_meminfo_commit(meminfo).expect("linux commit");
         assert_eq!(commit, SystemCommit { free_mb: 11264, limit_mb: 20480 });
-        let extras = parse_linux_meminfo_extras(meminfo);
+        let extras = parse_linux_meminfo_extras(meminfo, None);
+        assert_eq!(extras.in_use_bytes, Some(8_388_608.0 * 1024.0));
+        assert_eq!(extras.modified_bytes, Some(0.0));
+        assert_eq!(extras.standby_bytes, Some(6_291_456.0 * 1024.0));
+        assert_eq!(extras.free_bytes, Some(2_097_152.0 * 1024.0));
+        assert_eq!(extras.cached_mb, Some(0.0));
         assert_eq!(extras.committed_mb, Some(6144.0));
         assert_eq!(extras.commit_limit_mb, Some(12288.0));
         assert_eq!(extras.swap_total_mb, Some(4096.0));
         assert_eq!(extras.swap_used_mb, Some(1024.0));
+        assert_eq!(extras.zram_compressed_mb, None);
+        assert_eq!(extras.zram_savings_mb, None);
 
         assert_eq!(parse_linux_meminfo_commit("MemTotal: 1024 kB\n"), None);
+    }
+
+    #[test]
+    fn linux_cpu_kernel_and_memory_composition_and_zram_match_ts() {
+        let stat1 = "cpu  100 0 50 800 50 0 0 0\ncpu0 50 0 30 400 20 0 0 0\ncpu1 50 0 20 400 30 0 0 0\n";
+        let stat2 = "cpu  140 0 80 900 70 5 5 0\ncpu0 70 0 50 450 20 5 5 0\ncpu1 70 0 30 450 50 0 0 0\n";
+        let p = parse_proc_stat_cpus(stat1);
+        let n = parse_proc_stat_cpus(stat2);
+        let (busy, kern) = compute_cpu_percents(&p, &n);
+        // Aggregate delta: total=200, idle+iowait=120 => busy=80/200=40%; kernel=30+5+5=40 => 20%.
+        assert_eq!(busy, vec![40.0, 50.0, 30.0]);
+        assert_eq!(kern, vec![20.0, 30.0, 10.0]);
+        // First sample (empty prev) => all zeros.
+        let (b0, k0) = compute_cpu_percents(&[], &n);
+        assert_eq!(b0, vec![0.0, 0.0, 0.0]);
+        assert_eq!(k0, vec![0.0, 0.0, 0.0]);
+
+        // Composition bar sums to MemTotal exactly; Dirty+Writeback carved out of reclaimable.
+        let mem = "\
+MemTotal:       10000 kB
+MemFree:         2000 kB
+MemAvailable:    6000 kB
+Cached:          3072 kB
+Dirty:            500 kB
+Writeback:        100 kB
+SwapTotal:          0 kB
+SwapFree:           0 kB
+Committed_AS:    4096 kB
+CommitLimit:     8192 kB
+";
+        let mut fs = crate::basic::system_info::hardware_linux::test_support::MemFs::default();
+        fs.dir("/sys/block", &["sda", "zram0", "zram1"]);
+        fs.file("/sys/block/zram0/mm_stat", "10485760 2621440 3000000 0 0 0 0 0\n");
+        fs.file("/sys/block/zram1/mm_stat", "5242880 1048576 1500000 0 0 0 0 0\n");
+        let zram = read_zram_totals(&fs).expect("zram totals");
+        let extras = parse_linux_meminfo_extras(mem, Some(zram));
+        let sum = extras.in_use_bytes.unwrap()
+            + extras.modified_bytes.unwrap()
+            + extras.standby_bytes.unwrap()
+            + extras.free_bytes.unwrap();
+        assert_eq!(sum, 10_000.0 * 1024.0);
+        assert_eq!(extras.in_use_bytes, Some(4000.0 * 1024.0));
+        assert_eq!(extras.modified_bytes, Some(600.0 * 1024.0));
+        assert_eq!(extras.standby_bytes, Some(3400.0 * 1024.0));
+        assert_eq!(extras.free_bytes, Some(2000.0 * 1024.0));
+        assert_eq!(extras.cached_mb, Some(3.0));
+        assert_eq!(extras.zram_compressed_mb, Some(3.5));
+        assert_eq!(extras.zram_savings_mb, Some(11.5));
+
+        // No zram devices => None.
+        let mut no_zram = crate::basic::system_info::hardware_linux::test_support::MemFs::default();
+        no_zram.dir("/sys/block", &["nvme0n1"]);
+        assert_eq!(read_zram_totals(&no_zram), None);
     }
 
     #[test]

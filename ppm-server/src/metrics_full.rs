@@ -1,12 +1,16 @@
 //! The full tier of the resources stream (`?processes=1`): the process table with its per-process rates, the app
-//! grouping, the guard's `protected` flag, and the whole-machine disk and network rates (Linux and Windows).
+//! grouping, the guard's `protected` flag, whole-machine disk and network rates, and on Linux per-drive/per-NIC
+//! device metrics, GPU device/process metrics (DRM fdinfo + NVIDIA `nvidia-smi`), hwmon fans, CPU live extras, and
+//! desktop Apps.
 //!
-//! Every rule here is the reference's (`system-metrics-tick.ts`, `process-collector-linux.ts`, `process-collector-windows.ts`,
-//! `process-rows-builder.ts`, `process-grouping.ts`, `process-cpu-delta.ts`, `process-io-delta.ts`, `rate-delta.ts`). What
-//! this build does not collect — GPUs, per-drive and per-interface devices, fans, the Apps page — is left out of the snapshot
-//! rather than sent as an empty answer: the reference reads an absent `apps` as "this server does not list apps".
+//! Every rule here matches the reference (`system-metrics-tick.ts`, `process-collector-linux.ts`,
+//! `process-collector-windows.ts`, `device-collector-linux.ts`, `apps-linux.ts`, `process-rows-builder.ts`,
+//! `process-grouping.ts`, `process-cpu-delta.ts`, `process-io-delta.ts`, `rate-delta.ts`).
 #[path = "metrics_full_win.rs"]
 pub(crate) mod win_collect;
+#[path = "metrics_full_linux.rs"]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) mod linux_collect;
 
 use crate::basic::appearance::js_trim;
 use crate::basic::system_procs::{allowed, descendants, protected, redact_secrets, Maps, Row};
@@ -365,9 +369,10 @@ pub(crate) struct Drm {
 
 #[cfg(not(windows))]
 impl Drm {
-    /// pid → (gpuPct, vramMB + sharedMB). A client absent from the previous read adds no busy time, or a window opened
-    /// a moment ago would read as thousands of percent.
-    fn usage(&mut self, now: i64) -> HashMap<i64, (f64, f64)> {
+    /// Whole-device and per-process DRM usage in one `/proc` walk (`gpu-fdinfo-linux.ts:computeDrmUsage`).
+    /// A client absent from the previous read adds no busy time, or a window opened a moment ago would read
+    /// as thousands of percent.
+    fn usage(&mut self, now: i64) -> linux_collect::DrmUsage {
         let full = self.known.is_empty() || now - self.last_full >= DRM_RESCAN_MS;
         let clients = collect_drm_clients(if full { None } else { Some(&self.known) });
         if full {
@@ -383,25 +388,58 @@ impl Drm {
         let at_sec = now as f64 / 1000.0;
         let dt_ns = self.state.as_ref().map_or(0.0, |(at, _)| (at_sec - at) * 1e9);
         const MB: f64 = 1024.0 * 1024.0;
-        let mut rows: HashMap<i64, (f64, f64, f64)> = HashMap::new();
+        let mut per_device: HashMap<String, HashMap<String, f64>> = HashMap::new();
+        let mut per_process: HashMap<i64, linux_collect::DrmProcRow> = HashMap::new();
+        let mut shared_by_device: HashMap<String, f64> = HashMap::new();
         for c in &clients {
-            let row = rows.entry(c.pid).or_insert((0.0, 0.0, 0.0));
-            row.1 += c.vram_bytes / MB;
-            row.2 += c.shared_bytes / MB;
+            let row = per_process.entry(c.pid).or_default();
+            row.vram_mb += c.vram_bytes / MB;
+            row.shared_mb += c.shared_bytes / MB;
+            *shared_by_device.entry(c.pdev.clone()).or_insert(0.0) += c.shared_bytes / MB;
             if dt_ns > 0.0 {
-                if let Some(before) = self.state.as_ref().and_then(|(_, m)| m.get(&format!("{}/{}", c.pdev, c.client_id))) {
+                if let Some(before) = self
+                    .state
+                    .as_ref()
+                    .and_then(|(_, m)| m.get(&format!("{}/{}", c.pdev, c.client_id)))
+                {
+                    let engines = per_device.entry(c.pdev.clone()).or_default();
                     for (engine, ns) in &c.engines {
                         let delta = ns - before.iter().find(|(e, _)| e == engine).map_or(0.0, |(_, v)| *v);
                         if delta > 0.0 {
-                            row.0 += (delta / dt_ns * 100.0).min(100.0);
+                            let pct = (delta / dt_ns * 100.0).min(100.0);
+                            *engines.entry(engine.clone()).or_insert(0.0) += pct;
+                            row.gpu_pct += pct;
                         }
                     }
                 }
             }
-            row.0 = row.0.min(100.0);
+            row.gpu_pct = row.gpu_pct.min(100.0);
         }
-        self.state = Some((at_sec, clients.iter().map(|c| (format!("{}/{}", c.pdev, c.client_id), c.engines.clone())).collect()));
-        rows.into_iter().map(|(pid, (pct, vram, shared))| (pid, (round1(pct), round1(round1(vram) + round1(shared))))).collect()
+        for engines in per_device.values_mut() {
+            for pct in engines.values_mut() {
+                *pct = round1(*pct).min(100.0);
+            }
+        }
+        for row in per_process.values_mut() {
+            row.gpu_pct = round1(row.gpu_pct);
+            row.vram_mb = round1(row.vram_mb);
+            row.shared_mb = round1(row.shared_mb);
+        }
+        for mb in shared_by_device.values_mut() {
+            *mb = round1(*mb);
+        }
+        self.state = Some((
+            at_sec,
+            clients
+                .iter()
+                .map(|c| (format!("{}/{}", c.pdev, c.client_id), c.engines.clone()))
+                .collect(),
+        ));
+        linux_collect::DrmUsage {
+            per_device,
+            per_process,
+            shared_by_device,
+        }
     }
 }
 
@@ -463,6 +501,10 @@ pub(crate) struct State {
     columns: [bool; 4],
     #[cfg(not(windows))]
     drm: Drm,
+    #[cfg(target_os = "linux")]
+    linux_devices: linux_collect::LinuxDeviceState,
+    #[cfg(target_os = "linux")]
+    linux_apps: linux_collect::LinuxAppCollector,
     #[cfg(windows)]
     win_cmds: win_collect::WinCmdCache,
     #[cfg(windows)]
@@ -797,8 +839,65 @@ fn rate(prev: &Option<Counter>, next: &Counter) -> Value {
 
 // ---- one tick
 
+/// Async full-tier tick used by the SSE stream: collects optional NVIDIA subprocess stats without blocking
+/// Tokio worker threads, then runs the `/proc` + `/sys` assembly inside `spawn_blocking`.
+pub(crate) async fn tick_async(
+    snapshot: Value,
+    cores: usize,
+    mut state: State,
+) -> Option<(Value, State)> {
+    #[cfg(target_os = "linux")]
+    let (nvidia_gpus, nvidia_proc_mem) = {
+        let gpu_fut = async {
+            linux_collect::shared_nvidia_gpu_collector()
+                .lock()
+                .await
+                .collect()
+                .await
+        };
+        let proc_fut = async {
+            linux_collect::shared_nvidia_proc_mem_collector()
+                .lock()
+                .await
+                .collect()
+                .await
+        };
+        tokio::join!(gpu_fut, proc_fut)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (nvidia_gpus, nvidia_proc_mem): (Vec<Value>, Option<HashMap<i64, f64>>) = (Vec::new(), None);
+
+    tokio::task::spawn_blocking(move || {
+        let out = tick_inner(snapshot, cores, &mut state, nvidia_gpus, nvidia_proc_mem);
+        (out, state)
+    })
+    .await
+    .ok()
+}
+
+/// Synchronous full-tier tick (used by Windows live test).
+#[cfg(all(windows, test))]
+pub(crate) fn tick(snapshot: Value, cores: usize, state: &mut State) -> Value {
+    tick_inner(snapshot, cores, state, Vec::new(), None)
+}
+
+#[cfg(not(windows))]
+fn sum_defined(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if a.is_none() && b.is_none() {
+        None
+    } else {
+        Some(round1(a.unwrap_or(0.0) + b.unwrap_or(0.0)))
+    }
+}
+
 /// Assembles one full snapshot on top of the light one (`cpu`, `mem` and the clock), advancing `state` once it is whole.
-pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Value {
+fn tick_inner(
+    mut snapshot: Value,
+    cores: usize,
+    state: &mut State,
+    nvidia_gpus: Vec<Value>,
+    nvidia_proc_mem: Option<HashMap<i64, f64>>,
+) -> Value {
     let now = now_ms();
     let mut warnings: Vec<String> = Vec::new();
     let self_pid = std::process::id() as i64;
@@ -806,6 +905,8 @@ pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Valu
     let mut groups: Vec<Value> = Vec::new();
     let mut disk = json!({"inBps": 0, "outBps": 0, "available": false});
     let mut net = disk.clone();
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&nvidia_gpus, &nvidia_proc_mem);
 
     #[cfg(windows)]
     {
@@ -873,16 +974,34 @@ pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Valu
     }
 
     #[cfg(not(windows))]
+    let mut apps_out: Option<Vec<Value>> = None;
+    #[cfg(target_os = "linux")]
+    let linux_dev_out: linux_collect::LinuxDeviceTick;
+
+    #[cfg(not(windows))]
     {
+        let drm_usage = state.drm.usage(now);
         match read_table() {
             None => warnings.push("Process list unavailable: /proc is not readable".into()),
             Some(mut rows) => {
+                #[cfg(target_os = "linux")]
+                let app_procs: Vec<linux_collect::AppProcess> = rows
+                    .iter()
+                    .map(|r| linux_collect::AppProcess {
+                        pid: r.pid,
+                        ppid: r.ppid,
+                        name: r.name.clone(),
+                    })
+                    .collect();
                 // Both sources list only the processes using the GPU, so a pid they lack is measured and holds none.
-                let gpu = state.drm.usage(now);
                 for r in rows.iter_mut() {
-                    let (pct, mem) = gpu.get(&r.pid).copied().unwrap_or((0.0, 0.0));
-                    r.gpu_pct = Some(pct);
-                    r.gpu_mem_mb = Some(mem);
+                    let drm_row = drm_usage.per_process.get(&r.pid);
+                    let nvidia_mem = nvidia_proc_mem
+                        .as_ref()
+                        .map(|m| m.get(&r.pid).copied().unwrap_or(0.0));
+                    let drm_mem = Some(drm_row.map_or(0.0, |d| d.vram_mb + d.shared_mb));
+                    r.gpu_pct = Some(drm_row.map_or(0.0, |d| d.gpu_pct));
+                    r.gpu_mem_mb = sum_defined(nvidia_mem, drm_mem);
                 }
                 state.columns[1] = true;
                 let any_io = rows.iter().any(|r| r.disk_read.is_some());
@@ -893,6 +1012,13 @@ pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Valu
                 state.columns[3] |= any_swap;
                 groups = group_for_platform(&built.processes, current_platform(), &built.roots, self_pid);
                 processes = built.processes;
+                #[cfg(target_os = "linux")]
+                {
+                    apps_out = Some(state.linux_apps.collect(
+                        &app_procs,
+                        &crate::basic::system_info::hardware_linux::RealLinuxFs,
+                    ));
+                }
             }
         }
         let at_sec = now as f64 / 1000.0;
@@ -912,6 +1038,15 @@ pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Valu
             }
             None => warnings.push("Network throughput unavailable: /proc/net/dev unreadable".into()),
         }
+        #[cfg(target_os = "linux")]
+        {
+            linux_dev_out = linux_collect::collect_linux_devices(
+                &mut state.linux_devices,
+                &drm_usage,
+                &crate::basic::system_info::hardware_linux::RealLinuxFs,
+                now,
+            );
+        }
     }
 
     let count = processes.len();
@@ -919,6 +1054,27 @@ pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Valu
     snapshot["intervalMs"] = json!(INTERVAL_MS);
     snapshot["system"]["disk"] = disk;
     snapshot["system"]["net"] = net;
+    #[cfg(target_os = "linux")]
+    {
+        let mut all_gpus = nvidia_gpus;
+        snapshot["system"]["disks"] = Value::Array(linux_dev_out.disks);
+        snapshot["system"]["nics"] = Value::Array(linux_dev_out.nics);
+        if !linux_dev_out.fans.is_empty() {
+            snapshot["system"]["fans"] = Value::Array(linux_dev_out.fans);
+        }
+        all_gpus.extend(linux_dev_out.gpus);
+        if let Some(cpu_obj) = snapshot["system"]["cpu"].as_object_mut() {
+            for (k, v) in linux_dev_out.cpu_extras {
+                cpu_obj.insert(k, v);
+            }
+        }
+        snapshot["system"]["gpus"] = Value::Array(all_gpus);
+        if let Some(apps) = apps_out {
+            snapshot["apps"] = Value::Array(apps);
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    let _ = &apps_out;
     snapshot["system"]["processCount"] = json!(count);
     snapshot["groups"] = Value::Array(groups);
     snapshot["processes"] = Value::Array(processes.iter().map(process_json).collect());
@@ -1336,5 +1492,42 @@ mod tests {
         let (light2, _) = crate::metrics::sample(&cpus1, "test-cpu").expect("sample 2");
         let snap2 = tick(light2, cores, &mut state);
         assert_eq!(snap2["system"]["disk"]["available"], json!(true), "snap2={}", snap2["system"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_full_tick_populates_devices_gpus_apps_and_merges_nvidia() {
+        let baseline = crate::metrics::cpus().expect("cpus");
+        let (light, cpus1) = crate::metrics::sample(&baseline, "test-cpu").expect("sample");
+        let cores = cpus1.len().saturating_sub(1);
+        let mut state = State::default();
+        let self_pid = i64::from(std::process::id());
+        let nvidia_gpu = json!({
+            "name": "Synthetic NVIDIA GPU",
+            "utilPercent": 15,
+            "vramUsedMB": 512,
+            "vramTotalMB": 8192
+        });
+        let nvidia_proc = HashMap::from([(self_pid, 256.5)]);
+        let snap = tick_inner(light, cores, &mut state, vec![nvidia_gpu.clone()], Some(nvidia_proc));
+        assert_eq!(snap["tier"], "full");
+        assert!(snap["system"]["disks"].is_array());
+        assert!(snap["system"]["nics"].is_array());
+        assert!(snap["apps"].is_array());
+        assert!(snap["system"]["cpu"]["kernelPercent"].is_number());
+        assert!(snap["system"]["cpu"]["coreKernel"].is_array());
+        assert!(snap["system"]["cpu"]["threadCount"].as_u64().unwrap_or(0) > 0);
+        assert!(snap["system"]["cpu"]["handleCount"].as_u64().unwrap_or(0) > 0);
+        assert!(snap["system"]["mem"]["inUseBytes"].is_number());
+        assert!(snap["system"]["mem"]["freeBytes"].is_number());
+        let gpus = snap["system"]["gpus"].as_array().expect("gpus array");
+        assert_eq!(gpus.first(), Some(&nvidia_gpu));
+        let me = snap["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pid"] == json!(self_pid))
+            .expect("self pid");
+        assert!(me["gpuMemMB"].as_f64().unwrap_or(0.0) >= 256.5);
     }
 }
