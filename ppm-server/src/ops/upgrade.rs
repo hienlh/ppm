@@ -64,11 +64,12 @@ impl UpdateChannel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedSemver {
-    pub major: i64,
-    pub minor: i64,
-    pub patch: i64,
+    // JS Numbers, as `Number.parseInt` returns them: a part past 2^53 rounds, one past f64's range is 0.
+    pub major: f64,
+    pub minor: f64,
+    pub patch: f64,
     pub prerelease: Vec<String>,
 }
 
@@ -156,30 +157,31 @@ pub fn routes() -> Router<Server> {
     Router::new().nest("/api/upgrade", upgrade)
 }
 
-/// JS-like `Number.parseInt(s, 10)` (tolerant: missing/non-numeric parts yield 0).
-fn parse_int_base10(s: &str) -> i64 {
-    let trimmed = s.trim_start();
+/// `Number.parseInt(s, 10)` made finite (`Number.isFinite(v) ? v : 0`): missing or non-numeric parts
+/// are 0, a long digit run rounds to the nearest f64 exactly as JS does, and one past f64's range is 0.
+fn parse_int_base10(s: &str) -> f64 {
+    let trimmed = crate::basic::appearance::js_trim(s);
     let (sign, rest) = if let Some(r) = trimmed.strip_prefix('-') {
-        (-1i64, r)
+        (-1.0f64, r)
     } else if let Some(r) = trimmed.strip_prefix('+') {
-        (1i64, r)
+        (1.0f64, r)
     } else {
-        (1i64, trimmed)
+        (1.0f64, trimmed)
     };
     let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
     if digits_len == 0 {
-        return 0;
+        return 0.0;
     }
-    rest[..digits_len]
-        .parse::<i64>()
-        .ok()
-        .map_or(0, |v| v.saturating_mul(sign))
+    match rest[..digits_len].parse::<f64>() {
+        Ok(v) if v.is_finite() => sign * v,
+        _ => 0.0,
+    }
 }
 
 /// Tolerant semver parser matching TS `src/shared/semver.ts`: accepts a leading `v`/`V`,
 /// missing minor/patch parts, and `+build` metadata (ignored).
 pub fn parse_semver(version: &str) -> ParsedSemver {
-    let trimmed = version.trim();
+    let trimmed = crate::basic::appearance::js_trim(version);
     let stripped = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
@@ -190,9 +192,9 @@ pub fn parse_semver(version: &str) -> ParsedSemver {
         None => (no_build, ""),
     };
     let mut parts = core.split('.');
-    let major = parts.next().map_or(0, parse_int_base10);
-    let minor = parts.next().map_or(0, parse_int_base10);
-    let patch = parts.next().map_or(0, parse_int_base10);
+    let major = parts.next().map_or(0.0, parse_int_base10);
+    let minor = parts.next().map_or(0.0, parse_int_base10);
+    let patch = parts.next().map_or(0.0, parse_int_base10);
     let prerelease = if pre.is_empty() {
         Vec::new()
     } else {
@@ -219,13 +221,15 @@ fn compare_identifiers(a: &str, b: &str) -> i8 {
     let an = is_numeric_ident(a);
     let bn = is_numeric_ident(b);
     if an && bn {
-        // Numeric comparison matching JS `Number(a) - Number(b)` without overflowing on large digits.
-        let as_trim = a.trim_start_matches('0');
-        let bs_trim = b.trim_start_matches('0');
-        return match as_trim.len().cmp(&bs_trim.len()).then_with(|| as_trim.cmp(bs_trim)) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
+        // `Math.sign(Number(a) - Number(b))`: both go through f64, so identifiers past 2^53 compare
+        // as the rounded numbers do, and a difference that is NaN (two infinities) is neither 0 nor < 0.
+        let diff = a.parse::<f64>().unwrap_or(f64::NAN) - b.parse::<f64>().unwrap_or(f64::NAN);
+        return if diff == 0.0 {
+            0
+        } else if diff < 0.0 {
+            -1
+        } else {
+            1
         };
     }
     // A numeric identifier always ranks below an alphanumeric one.
@@ -1442,6 +1446,23 @@ mod tests {
         assert_eq!(compare_semver("0.26.48", "0.27.0-beta.1"), -1);
         assert_eq!(compare_semver("0.26.48", "0.26.47"), 1);
         assert_eq!(compare_semver("1.0.0", "0.99.99"), 1);
+        // Numbers past 2^53 compare as JS Numbers do (pinned `compareSemver` in 76b70b9d1 answers 0 here).
+        assert_eq!(
+            compare_semver("1.0.0-beta.9007199254740993", "1.0.0-beta.9007199254740992"),
+            0
+        );
+        assert_eq!(
+            compare_semver("1.0.0-beta.9007199254740994", "1.0.0-beta.9007199254740992"),
+            1
+        );
+        // Two identifiers beyond f64's range subtract to NaN, which TS ranks as greater (`d < 0 ? -1 : 1`).
+        let huge = "9".repeat(400);
+        assert_eq!(compare_semver(&format!("1.0.0-{huge}"), &format!("1.0.0-{huge}")), 1);
+        // A core part past i64::MAX is a real number in JS, not 0; one past f64's range is 0.
+        assert_eq!(compare_semver("99999999999999999999.0.0", "1.0.0"), 1);
+        assert_eq!(compare_semver("99999999999999999999.0.0", "99999999999999999998.0.0"), 0);
+        assert_eq!(compare_semver(&format!("{huge}.0.0"), "0.0.0"), 0);
+        assert_eq!(compare_semver("\u{feff}v1.2.3\u{a0}", "1.2.3"), 0);
         assert!(is_prerelease("0.27.0-beta.1"));
         assert!(!is_prerelease("0.27.0"));
         assert!(!is_prerelease("0.27.0+20261203"));
