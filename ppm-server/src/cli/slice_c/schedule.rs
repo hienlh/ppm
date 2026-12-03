@@ -83,18 +83,53 @@ pub(super) fn js_num(text: &str) -> f64 {
         "" => 0.0,
         "Infinity" | "+Infinity" => f64::INFINITY,
         "-Infinity" => f64::NEG_INFINITY,
-        _ => js_number(t).unwrap_or_else(|| too_big(t)),
+        _ => match radix_literal(t) {
+            Some(n) => n,
+            None => js_number(t).unwrap_or_else(|| decimal_overflow(t)),
+        },
     }
 }
 
-/// `js_number` answers `None` both for NaN and for a number past what an f64 holds; the second is
-/// ±Infinity in JavaScript (`Number("1e999")`, a hex literal of more than 64 bits).
-fn too_big(t: &str) -> f64 {
-    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0o", 8), ("0O", 8), ("0b", 2), ("0B", 2)] {
-        if let Some(digits) = t.strip_prefix(prefix) {
-            return if !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix)) { f64::INFINITY } else { f64::NAN };
-        }
+/// `0x…`, `0o…` and `0b…` (no sign, at least one digit) as the nearest double, whatever the number
+/// of digits: JavaScript rounds a literal past 53 bits to nearest-even and answers Infinity only
+/// once it reaches 2^1024. `None` when `t` is not such a prefix; NaN when the digits are wrong.
+fn radix_literal(t: &str) -> Option<f64> {
+    let (digits, bits_per_digit) = match t.get(..2)? {
+        "0x" | "0X" => (&t[2..], 4u32),
+        "0o" | "0O" => (&t[2..], 3),
+        "0b" | "0B" => (&t[2..], 1),
+        _ => return None,
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(1 << bits_per_digit)) {
+        return Some(f64::NAN);
     }
+    let mut bits: Vec<bool> = Vec::with_capacity(digits.len() * bits_per_digit as usize);
+    for c in digits.chars() {
+        let d = c.to_digit(1 << bits_per_digit).unwrap_or(0);
+        bits.extend((0..bits_per_digit).rev().map(|i| (d >> i) & 1 == 1));
+    }
+    let Some(first) = bits.iter().position(|b| *b) else { return Some(0.0) };
+    let bits = &bits[first..];
+    if bits.len() <= 64 {
+        return Some(bits.iter().fold(0u64, |n, b| (n << 1) | u64::from(*b)) as f64);
+    }
+    // Past 64 bits: keep the top 53, round to nearest on the rest (ties to even), scale by 2^k.
+    let mut mantissa = bits[..53].iter().fold(0u64, |n, b| (n << 1) | u64::from(*b));
+    let (round, sticky) = (bits[53], bits[54..].iter().any(|b| *b));
+    if round && (sticky || mantissa & 1 == 1) {
+        mantissa += 1;
+    }
+    let exponent = bits.len() - 53;
+    if exponent > 1023 {
+        return Some(f64::INFINITY);
+    }
+    // 2^exponent, exactly; 2^1023 times a mantissa that carried to 2^53 is 2^1024, which is infinite.
+    Some(mantissa as f64 * f64::from_bits((1023 + exponent as u64) << 52))
+}
+
+/// `js_number` answers `None` both for NaN and for a decimal past what an f64 holds; the second is
+/// ±Infinity in JavaScript (`Number("1e999")`).
+fn decimal_overflow(t: &str) -> f64 {
     let body = t.strip_prefix(['+', '-']).unwrap_or(t);
     let shaped = body.starts_with(|c: char| c.is_ascii_digit() || c == '.')
         && !body.contains(|c: char| c == '_' || c.is_alphabetic() && c != 'e' && c != 'E');
@@ -477,10 +512,29 @@ mod tests {
         assert_eq!(js_num("1e999"), f64::INFINITY);
         assert_eq!(js_num("-1e999"), f64::NEG_INFINITY);
         assert_eq!(js_num(&"9".repeat(400)), f64::INFINITY);
-        assert_eq!(js_num("0x10000000000000000"), f64::INFINITY);
         assert!(js_num("0xg").is_nan());
         assert!(js_num("-0x10000000000000000").is_nan());
+        assert!(js_num("0x+10").is_nan());
         assert!(js_num("1e").is_nan());
+    }
+
+    #[test]
+    fn js_num_reads_a_long_radix_literal_as_the_nearest_double() {
+        let two64 = 18_446_744_073_709_551_616.0_f64;
+        assert_eq!(js_num("0x10000000000000000"), two64);
+        assert_eq!(js_num("0o2000000000000000000000"), two64);
+        assert_eq!(js_num(&format!("0b1{}", "0".repeat(64))), two64);
+        // 2^64 + 2^11 is a tie between 2^64 and 2^64 + 2^12 and goes to the even one; one bit more rounds up.
+        assert_eq!(js_num("0x10000000000000800"), two64);
+        assert_eq!(js_num("0x10000000000000801"), two64 + 4096.0);
+        assert_eq!(js_num("0x10000000000001800"), two64 + 8192.0);
+        assert_eq!(js_num("0X00000000000000000000000000000000000000000000ff"), 255.0);
+        assert_eq!(js_num("0b0"), 0.0);
+        assert_eq!(js_num(&format!("0x{}", "f".repeat(256))), f64::INFINITY);
+        assert_eq!(js_num(&format!("0x1{}", "0".repeat(255))), 2f64.powi(1020));
+        assert_eq!(js_num(&format!("0x{}", "f".repeat(255))), 2f64.powi(1020));
+        assert_eq!(js_num(&format!("0x7{}", "f".repeat(255))), 2f64.powi(1023));
+        assert_eq!(js_num(&format!("0x1{}", "0".repeat(256))), f64::INFINITY);
     }
 
     #[test]

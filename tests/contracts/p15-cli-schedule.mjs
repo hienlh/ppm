@@ -448,6 +448,23 @@ try {
   check("the filled import says how to turn it on", Boolean(importedId) && filled.rs.stdout.includes(`Turn it on with: ppm schedule enable ${importedId}`), filled.rs);
   const prompted = await same("import a prompt template", ["schedule", "import", "prompt.json", "--project", "app", "--trust"]);
   const promptedId = /#(\d+)/.exec(prompted.rs.stdout)?.[1];
+  // A number input is any finite Number(text): past int64 and past 64 bits it is still one, and a
+  // literal beyond 53 bits is rounded to the nearest double.
+  for (const value of ["0x10000000000000000", "0o2000000000000000000000", "0b1" + "0".repeat(64), "0x10000000000000801", "0x10000000000001800", "18446744073709551616", "1e21"]) {
+    const big = await same("import --set interval=" + value, [
+      "schedule", "import", "t.ppm-schedule.json", "--project", "app", "--trust",
+      "--set", "interval=" + value, "--set", "loud=yes", "--secret", "token=@secret.txt",
+    ]);
+    const bigId = /#(\d+)/.exec(big.rs.stdout)?.[1];
+    check("the import of " + value + " made a schedule", Boolean(bigId) && big.rs.exitCode === 0, big);
+    const bigOut = await same("export of the schedule imported with interval=" + value, ["schedule", "export", bigId]);
+    const want = value === "1e21" ? "1e+21" : value === "0x10000000000000801" ? "18446744073709556000" : value === "0x10000000000001800" ? "18446744073709560000" : "18446744073709552000";
+    check("the export holds " + want + " for " + value, bigOut.rs.stdout.includes('"default": ' + want), bigOut.rs);
+  }
+  await same("import --set interval=0x" + "f".repeat(256) + " is not finite", [
+    "schedule", "import", "t.ppm-schedule.json", "--project", "app", "--set", "interval=0x" + "f".repeat(256),
+  ]);
+  await same("import --set interval=0x+10 is not a number", ["schedule", "import", "t.ppm-schedule.json", "--project", "app", "--set", "interval=0x+10"]);
   await same("list (live) after imports", ["schedule", "list"]);
   const exported = await same("export to standard output", ["schedule", "export", importedId]);
   check(
