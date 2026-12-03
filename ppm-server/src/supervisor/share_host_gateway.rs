@@ -20,7 +20,10 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -206,31 +209,98 @@ enum UpstreamBodyFraming {
     UntilEof,
 }
 
-struct ChannelStream(mpsc::Receiver<Result<Bytes, io::Error>>);
+struct ChannelStream {
+    rx: mpsc::Receiver<Bytes>,
+    terminal_err: Arc<Mutex<Option<io::Error>>>,
+    aborted: Arc<AtomicBool>,
+    done: bool,
+}
 
 impl Stream for ChannelStream {
     type Item = Result<Bytes, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if self.aborted.load(Ordering::Acquire) {
+            self.done = true;
+            let err = self
+                .terminal_err
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
+            return Poll::Ready(Some(Err(err)));
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(chunk))),
+            Poll::Ready(None) => {
+                self.done = true;
+                let err = self
+                    .terminal_err
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                match err {
+                    Some(e) => Poll::Ready(Some(Err(e))),
+                    None => Poll::Ready(None),
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
-async fn send_chunk(tx: &mpsc::Sender<Result<Bytes, io::Error>>, data: &[u8]) -> bool {
-    tx.send(Ok(Bytes::copy_from_slice(data))).await.is_ok()
+fn record_stream_err(
+    terminal_err: &Mutex<Option<io::Error>>,
+    aborted: &AtomicBool,
+    err: io::Error,
+    abort_immediately: bool,
+) {
+    {
+        let mut slot = terminal_err.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+    if abort_immediately {
+        aborted.store(true, Ordering::Release);
+    }
 }
 
-async fn send_err(tx: &mpsc::Sender<Result<Bytes, io::Error>>, err: io::Error) {
-    let _ = tx.send(Err(err)).await;
+async fn send_chunk(
+    tx: &mpsc::Sender<Bytes>,
+    deadline: tokio::time::Instant,
+    terminal_err: &Mutex<Option<io::Error>>,
+    aborted: &AtomicBool,
+    data: &[u8],
+) -> bool {
+    match tokio::time::timeout_at(deadline, tx.send(Bytes::copy_from_slice(data))).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            record_stream_err(
+                terminal_err,
+                aborted,
+                io::Error::from(io::ErrorKind::TimedOut),
+                true,
+            );
+            false
+        }
+    }
 }
 
 /// Stream the raw upstream response body incrementally with bounded channel backpressure,
-/// preserving any Content-Encoding untouched and enforcing `deadline`.
+/// preserving any Content-Encoding untouched and enforcing `deadline` on both reads and
+/// backpressured channel sends so upstream sockets are always released on expiry.
 async fn stream_upstream_body(
     mut reader: BufReader<TcpStream>,
     framing: UpstreamBodyFraming,
     deadline: tokio::time::Instant,
-    tx: mpsc::Sender<Result<Bytes, io::Error>>,
+    tx: mpsc::Sender<Bytes>,
+    terminal_err: Arc<Mutex<Option<io::Error>>>,
+    aborted: Arc<AtomicBool>,
 ) {
     let mut buf = vec![0u8; STREAM_CHUNK_BUF_BYTES];
     match framing {
@@ -243,23 +313,37 @@ async fn stream_upstream_body(
             };
             match line_res {
                 Ok(Ok(0)) => {
-                    send_err(&tx, io::Error::from(io::ErrorKind::UnexpectedEof)).await;
+                    record_stream_err(
+                        &terminal_err,
+                        &aborted,
+                        io::Error::from(io::ErrorKind::UnexpectedEof),
+                        false,
+                    );
                     return;
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
-                    send_err(&tx, e).await;
+                    record_stream_err(&terminal_err, &aborted, e, false);
                     return;
                 }
                 Err(_) => {
-                    send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                    record_stream_err(
+                        &terminal_err,
+                        &aborted,
+                        io::Error::from(io::ErrorKind::TimedOut),
+                        true,
+                    );
                     return;
                 }
             }
             let hex = size_line.split(';').next().unwrap_or("").trim();
             let Ok(mut remaining) = usize::from_str_radix(hex, 16) else {
-                send_err(&tx, io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))
-                    .await;
+                record_stream_err(
+                    &terminal_err,
+                    &aborted,
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"),
+                    false,
+                );
                 return;
             };
             if remaining == 0 {
@@ -272,10 +356,19 @@ async fn stream_upstream_body(
                         res = tokio::time::timeout_at(deadline, reader.read_line(&mut trailer)) => res,
                     };
                     match tr_res {
-                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(0)) => break,
                         Ok(Ok(_)) if trailer == "\r\n" || trailer == "\n" => break,
                         Ok(Ok(_)) => {}
                         Ok(Err(_)) => break,
+                        Err(_) => {
+                            record_stream_err(
+                                &terminal_err,
+                                &aborted,
+                                io::Error::from(io::ErrorKind::TimedOut),
+                                true,
+                            );
+                            return;
+                        }
                     }
                 }
                 return;
@@ -289,21 +382,31 @@ async fn stream_upstream_body(
                 };
                 match read_res {
                     Ok(Ok(0)) => {
-                        send_err(&tx, io::Error::from(io::ErrorKind::UnexpectedEof)).await;
+                        record_stream_err(
+                            &terminal_err,
+                            &aborted,
+                            io::Error::from(io::ErrorKind::UnexpectedEof),
+                            false,
+                        );
                         return;
                     }
                     Ok(Ok(n)) => {
-                        if !send_chunk(&tx, &buf[..n]).await {
+                        if !send_chunk(&tx, deadline, &terminal_err, &aborted, &buf[..n]).await {
                             return;
                         }
                         remaining -= n;
                     }
                     Ok(Err(e)) => {
-                        send_err(&tx, e).await;
+                        record_stream_err(&terminal_err, &aborted, e, false);
                         return;
                     }
                     Err(_) => {
-                        send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                        record_stream_err(
+                            &terminal_err,
+                            &aborted,
+                            io::Error::from(io::ErrorKind::TimedOut),
+                            true,
+                        );
                         return;
                     }
                 }
@@ -325,31 +428,47 @@ async fn stream_upstream_body(
                     };
                     match lf_res {
                         Ok(Ok(_)) if lf[0] == b'\n' => {}
+                        Err(_) => {
+                            record_stream_err(
+                                &terminal_err,
+                                &aborted,
+                                io::Error::from(io::ErrorKind::TimedOut),
+                                true,
+                            );
+                            return;
+                        }
                         _ => {
-                            send_err(
-                                &tx,
+                            record_stream_err(
+                                &terminal_err,
+                                &aborted,
                                 io::Error::new(io::ErrorKind::InvalidData, "missing chunk LF"),
-                            )
-                            .await;
+                                false,
+                            );
                             return;
                         }
                     }
                 }
                 Ok(Ok(_)) if term[0] == b'\n' => {}
                 Ok(Err(e)) => {
-                    send_err(&tx, e).await;
+                    record_stream_err(&terminal_err, &aborted, e, false);
                     return;
                 }
                 Err(_) => {
-                    send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                    record_stream_err(
+                        &terminal_err,
+                        &aborted,
+                        io::Error::from(io::ErrorKind::TimedOut),
+                        true,
+                    );
                     return;
                 }
                 _ => {
-                    send_err(
-                        &tx,
+                    record_stream_err(
+                        &terminal_err,
+                        &aborted,
                         io::Error::new(io::ErrorKind::InvalidData, "invalid chunk terminator"),
-                    )
-                    .await;
+                        false,
+                    );
                     return;
                 }
             }
@@ -364,21 +483,31 @@ async fn stream_upstream_body(
                 };
                 match read_res {
                     Ok(Ok(0)) => {
-                        send_err(&tx, io::Error::from(io::ErrorKind::UnexpectedEof)).await;
+                        record_stream_err(
+                            &terminal_err,
+                            &aborted,
+                            io::Error::from(io::ErrorKind::UnexpectedEof),
+                            false,
+                        );
                         return;
                     }
                     Ok(Ok(n)) => {
-                        if !send_chunk(&tx, &buf[..n]).await {
+                        if !send_chunk(&tx, deadline, &terminal_err, &aborted, &buf[..n]).await {
                             return;
                         }
                         remaining -= n as u64;
                     }
                     Ok(Err(e)) => {
-                        send_err(&tx, e).await;
+                        record_stream_err(&terminal_err, &aborted, e, false);
                         return;
                     }
                     Err(_) => {
-                        send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                        record_stream_err(
+                            &terminal_err,
+                            &aborted,
+                            io::Error::from(io::ErrorKind::TimedOut),
+                            true,
+                        );
                         return;
                     }
                 }
@@ -393,16 +522,21 @@ async fn stream_upstream_body(
             match read_res {
                 Ok(Ok(0)) => return,
                 Ok(Ok(n)) => {
-                    if !send_chunk(&tx, &buf[..n]).await {
+                    if !send_chunk(&tx, deadline, &terminal_err, &aborted, &buf[..n]).await {
                         return;
                     }
                 }
                 Ok(Err(e)) => {
-                    send_err(&tx, e).await;
+                    record_stream_err(&terminal_err, &aborted, e, false);
                     return;
                 }
                 Err(_) => {
-                    send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                    record_stream_err(
+                        &terminal_err,
+                        &aborted,
+                        io::Error::from(io::ErrorKind::TimedOut),
+                        true,
+                    );
                     return;
                 }
             }
@@ -532,8 +666,22 @@ async fn forward_http1(
                 UpstreamBodyFraming::UntilEof
             };
             let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-            tokio::spawn(stream_upstream_body(reader, framing, deadline, tx));
-            Body::from_stream(ChannelStream(rx))
+            let terminal_err = Arc::new(Mutex::new(None));
+            let aborted = Arc::new(AtomicBool::new(false));
+            tokio::spawn(stream_upstream_body(
+                reader,
+                framing,
+                deadline,
+                tx,
+                terminal_err.clone(),
+                aborted.clone(),
+            ));
+            Body::from_stream(ChannelStream {
+                rx,
+                terminal_err,
+                aborted,
+                done: false,
+            })
         };
 
         Ok(UpstreamResponse {
@@ -1161,6 +1309,125 @@ mod tests {
                     .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "br"));
             }
             let _ = tx.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn backpressure_deadline_releases_upstream_and_errors_on_resume() {
+        use tokio::sync::oneshot;
+
+        // 1. Chunked upstream with >8 chunks (20 chunks) while downstream keeps `resp.body` alive
+        //    and unpolled: deadline must release the upstream socket BEFORE consumption resumes,
+        //    and resuming consumption must observe a body error (never clean EOF).
+        {
+            let (closed_tx, closed_rx) = oneshot::channel::<()>();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    if sock.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    req.push(b[0]);
+                }
+                let mut payload = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n"
+                    .to_vec();
+                for _ in 0..20 {
+                    payload.extend_from_slice(b"8\r\n12345678\r\n");
+                }
+                payload.extend_from_slice(b"0\r\n\r\n");
+                let _ = sock.write_all(&payload).await;
+                let _ = sock.flush().await;
+                // Wait for the gateway producer to close our socket on deadline expiry.
+                let mut eof = [0u8; 1];
+                let _ = sock.read(&mut eof).await;
+                let _ = closed_tx.send(());
+            });
+
+            let resp = forward_http1(up_port, "GET", "/s/backpressure-chunked", &[], &[], 150)
+                .await
+                .ok()
+                .unwrap();
+            assert_eq!(resp.status, 200);
+
+            // Keep `resp.body` alive and completely unpolled; upstream MUST still close on deadline.
+            tokio::time::timeout(Duration::from_secs(2), closed_rx)
+                .await
+                .expect("upstream socket stayed open past deadline under channel backpressure")
+                .unwrap();
+
+            // Now resume consuming the body: must surface a body error, never clean EOF.
+            let body_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                to_bytes(resp.body, usize::MAX),
+            )
+            .await
+            .expect("resumed body read hung");
+            assert!(
+                body_res.is_err(),
+                "expected timeout body error on resumed unpolled body, got Ok({} bytes)",
+                body_res.unwrap().len()
+            );
+        }
+
+        // 2. Content-Length upstream with >8×16 KiB (20×16 KiB = 320 KiB) and unpolled body:
+        //    same guarantee for non-chunked framing.
+        {
+            let (closed_tx, closed_rx) = oneshot::channel::<()>();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    if sock.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    req.push(b[0]);
+                }
+                let total = 20 * STREAM_CHUNK_BUF_BYTES;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nContent-Type: application/octet-stream\r\n\r\n"
+                );
+                if sock.write_all(head.as_bytes()).await.is_ok() {
+                    let block = vec![b'x'; STREAM_CHUNK_BUF_BYTES];
+                    for _ in 0..20 {
+                        if sock.write_all(&block).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = sock.flush().await;
+                }
+                let mut eof = [0u8; 1];
+                let _ = sock.read(&mut eof).await;
+                let _ = closed_tx.send(());
+            });
+
+            let resp = forward_http1(up_port, "GET", "/s/backpressure-cl", &[], &[], 150)
+                .await
+                .ok()
+                .unwrap();
+            assert_eq!(resp.status, 200);
+
+            tokio::time::timeout(Duration::from_secs(2), closed_rx)
+                .await
+                .expect("Content-Length upstream socket stayed open past deadline under backpressure")
+                .unwrap();
+
+            let body_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                to_bytes(resp.body, usize::MAX),
+            )
+            .await
+            .expect("resumed Content-Length body read hung");
+            assert!(
+                body_res.is_err(),
+                "expected timeout body error on resumed Content-Length body"
+            );
         }
     }
 }
