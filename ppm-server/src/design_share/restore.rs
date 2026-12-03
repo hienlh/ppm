@@ -101,7 +101,14 @@ pub(crate) async fn list(
     let state = s.clone();
     api::db(s, move |db| {
         let project = api::project_path(db, &name)?;
-        let root = snapshots::root(&state, &project, &slug)?;
+        // The reference's `resolveDesignDir` names the design, not the file the open failed on.
+        let root = snapshots::root(&state, &project, &slug).map_err(|e| {
+            if e.0 == StatusCode::NOT_FOUND {
+                Failure(StatusCode::NOT_FOUND, format!("Design not found: {slug}"))
+            } else {
+                e
+            }
+        })?;
         Ok(api::ok(json!(snapshots::history(&root)?)))
     })
     .await

@@ -56,11 +56,19 @@ impl Client {
         Self::open_scoped(cwd,None,access,db,design,assistant,tabs).await
     }
     pub(crate) async fn open_scoped(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
+        Self::open_scoped_with_env(cwd, home, access, db, design, assistant, tabs, &[]).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_scoped_with_env(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>,extra_env:&[(&str,String)]) -> io::Result<Self> {
         let cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
-        Self::open_with_cli(&cli, cwd, home, access, db, design, assistant, tabs).await
+        Self::open_with_cli_env(&cli, cwd, home, access, db, design, assistant, tabs, extra_env).await
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_with_cli(cli:&std::ffi::OsStr,cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
+        Self::open_with_cli_env(cli, cwd, home, access, db, design, assistant, tabs, &[]).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_with_cli_env(cli:&std::ffi::OsStr,cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>,extra_env:&[(&str,String)]) -> io::Result<Self> {
         let mut cmd = Command::new(cli);
         cmd.env_remove(crate::tab_tools::CODEX_TOKEN_ENV);
         if let Some(tabs)=tabs{tabs.configure_child(&mut cmd);}
@@ -82,6 +90,9 @@ impl Client {
             cmd.env_remove("CODEX_HOME");
         }
         if let Some(home)=home {cmd.env("CODEX_HOME",home);}
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         let mut child = cmd
             .arg("app-server")
             .current_dir(cwd)

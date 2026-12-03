@@ -1244,49 +1244,89 @@ impl Chats {
             let Some(handle) = by_key.get(&pick.session_id) else {
                 continue;
             };
-            let why_str = pick.why.as_str();
-            let trace_id = {
-                let state = handle.state.lock().unwrap();
-                let mut preview = handle.preview.lock().unwrap();
-                let busy = state["phase"] != "idle"
-                    || !state["pendingApproval"].is_null()
-                    || state["queue"].as_array().is_some_and(|q| !q.is_empty())
-                    || !preview.running_tasks.is_empty()
-                    || preview.background_followup_active;
-                if busy || !preview.warm {
-                    None
-                } else {
-                    preview.warm = false;
-                    preview.teardown_reason = Some(why_str.to_owned());
-                    preview.trace_run_ended = true;
-                    let sid = preview
-                        .canonical
-                        .clone()
-                        .unwrap_or_else(|| state["sessionId"].as_str().unwrap_or("").to_owned());
-                    Some(sid)
-                }
-            };
-            if let Some(sid) = trace_id {
-                let _ = handle
-                    .commands
-                    .try_send(json!({"type": "release_idle", "reason": why_str}));
-                if !sid.is_empty() {
-                    crate::session_trace::record_server_event(
-                        server,
-                        &sid,
-                        None,
-                        "server",
-                        "ws",
-                        Some(handle.provider.as_str()),
-                        "turn_aborted",
-                        &json!({"type": "turn_aborted", "reason": why_str}),
-                    );
-                }
+            if release_warm(server, handle, pick.why.as_str()) {
                 released.push(pick);
             }
         }
         released
     }
+    /// `enforceWarmIdleCap`: past `MAX_WARM_IDLE` chats holding a Claude CLI with no tab watching, the longest quiet
+    /// lose theirs (`warm_idle_cap`).
+    pub(crate) fn enforce_warm_idle_cap(&self, server: &Server) {
+        let snapshot: Vec<(String, Handle)> = self.0.lock().unwrap().iter().map(|(k, h)| (k.clone(), h.clone())).collect();
+        let mut idle = Vec::new();
+        let mut by_key: HashMap<String, Handle> = HashMap::new();
+        for (key, handle) in snapshot {
+            if handle.is_deleted() || handle.provider != Provider::Claude || handle.events.receiver_count() > 0 {
+                continue;
+            }
+            let quiet_since = {
+                let state = handle.state.lock().unwrap();
+                let preview = handle.preview.lock().unwrap();
+                let busy = state["phase"] != "idle"
+                    || !state["pendingApproval"].is_null()
+                    || state["queue"].as_array().is_some_and(|q| !q.is_empty())
+                    || !preview.running_tasks.is_empty()
+                    || preview.background_followup_active;
+                if busy || !preview.warm || preview.claude_control.is_none() {
+                    continue;
+                }
+                preview.quiet_since.unwrap_or(0)
+            };
+            idle.push((key.clone(), quiet_since));
+            by_key.insert(key, handle);
+        }
+        for key in super::claude_warm::warm_idle_evictions(idle, super::claude_warm::MAX_WARM_IDLE) {
+            if let Some(handle) = by_key.get(&key) {
+                release_warm(server, handle, "warm_idle_cap");
+            }
+        }
+    }
+}
+
+/// Marks an idle warm chat cold for `why`, tells its actor to drop the subprocess and records PPM's stop in the trace;
+/// false when the chat got busy or cold meanwhile.
+fn release_warm(server: &Server, handle: &Handle, why_str: &str) -> bool {
+    let trace_id = {
+        let state = handle.state.lock().unwrap();
+        let mut preview = handle.preview.lock().unwrap();
+        let busy = state["phase"] != "idle"
+            || !state["pendingApproval"].is_null()
+            || state["queue"].as_array().is_some_and(|q| !q.is_empty())
+            || !preview.running_tasks.is_empty()
+            || preview.background_followup_active;
+        if busy || !preview.warm {
+            None
+        } else {
+            preview.warm = false;
+            preview.teardown_reason = Some(why_str.to_owned());
+            preview.trace_run_ended = true;
+            let sid = preview
+                .canonical
+                .clone()
+                .unwrap_or_else(|| state["sessionId"].as_str().unwrap_or("").to_owned());
+            Some(sid)
+        }
+    };
+    let Some(sid) = trace_id else {
+        return false;
+    };
+    let _ = handle
+        .commands
+        .try_send(json!({"type": "release_idle", "reason": why_str}));
+    if !sid.is_empty() {
+        crate::session_trace::record_server_event(
+            server,
+            &sid,
+            None,
+            "server",
+            "ws",
+            Some(handle.provider.as_str()),
+            "turn_aborted",
+            &json!({"type": "turn_aborted", "reason": why_str}),
+        );
+    }
+    true
 }
 
 /// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
@@ -1423,6 +1463,8 @@ struct Preview {
     mcp_connected: Vec<String>,
     /// The live Claude CLI's control channel, while one runs for this chat (`/btw`, `/context-usage`).
     claude_control: Option<crate::claude::Controller>,
+    /// The chat's last request and a person's last words, which Smart's judge reads.
+    requests: super::smart::LastRequests,
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -1484,6 +1526,8 @@ pub(super) struct RememberAnswer {
     approved: bool,
     allow_remember: bool,
     origin: String,
+    /// The Smart hard limits the card showed: a rule the answer makes waives exactly those.
+    hard_limits: Vec<crate::smart_approval::types::HardLimitCategory>,
 }
 
 impl RememberAnswer {
@@ -1496,10 +1540,15 @@ impl RememberAnswer {
             approved,
             allow_remember,
             origin: origin.to_owned(),
+            hard_limits: Vec::new(),
         }
     }
+    fn with_hard_limits(mut self, hard_limits: Vec<crate::smart_approval::types::HardLimitCategory>) -> Self {
+        self.hard_limits = hard_limits;
+        self
+    }
     async fn record(self, server: &Server) {
-        super::remembered_approvals::record_answer(
+        super::remembered_approvals::record_answer_limits(
             server,
             &self.tool,
             &self.input,
@@ -1508,6 +1557,7 @@ impl RememberAnswer {
             self.approved,
             self.allow_remember,
             &self.origin,
+            &self.hard_limits,
         )
         .await;
     }
@@ -1900,6 +1950,8 @@ struct CommandInbox {
     acks: AckMap,
     deleted_open: bool,
     delete_cancel_sent: bool,
+    /// Where each message that reaches the chat is noted as its last request (`deliverMessage`).
+    requests: Option<Arc<Mutex<Preview>>>,
 }
 impl Drop for CommandInbox {
     fn drop(&mut self) {
@@ -1913,10 +1965,15 @@ impl CommandInbox {
         deleted: tokio::sync::watch::Receiver<bool>,
         acks: AckMap,
     ) -> Self {
-        Self { commands, wakes, deleted, acks, deleted_open: true, delete_cancel_sent: false }
+        Self { commands, wakes, deleted, acks, deleted_open: true, delete_cancel_sent: false, requests: None }
     }
     fn is_deleted(&self) -> bool {
         *self.deleted.borrow()
+    }
+    fn note_request(&self, msg: &Value) {
+        if let Some(preview) = &self.requests {
+            preview.lock().unwrap().requests.note(msg);
+        }
     }
     fn fail_all_acks(&self) {
         for (_, tx) in self.acks.lock().unwrap().drain() {
@@ -1969,6 +2026,7 @@ impl CommandInbox {
                         object.remove("_wakeContext");
                         object.remove("_watchTurn");
                     }
+                    self.note_request(&command);
                     return Some(command);
                 }
                 Some(wake) = self.wakes.recv() => {
@@ -1977,6 +2035,7 @@ impl CommandInbox {
                         continue;
                     }
                     if wake.accepted.send(idle).is_ok() && idle {
+                        self.note_request(&wake.message);
                         return Some(wake.message);
                     }
                 }
@@ -3445,6 +3504,8 @@ fn provider_card(server: &Server, session: &str, event: &Value) {
 struct Turn {
     provider: Provider,
     acp: Option<crate::antigravity::acp::LiveAcp>,
+    /// This chat's Claude CLI between turns (`claude_warm.rs`).
+    claude_warm: Option<super::claude_warm::Parked>,
     cancel_origin:Option<String>,
     last_error:Option<String>,
     cards:Arc<Mutex<Cards>>,
@@ -3758,11 +3819,19 @@ impl Turn {
         self.finish_handed_off(handed).await;
         Ok(())
     }
-    fn approval(&self, mut event:Value, extension:bool) {
+    fn approval(&self, event:Value, extension:bool) {
+        self.approval_with(event, extension, true)
+    }
+    /// PPM answered a request without a card (`resolveApproval` with its reason).
+    fn trace_auto_answer(&self, request_id: &str, reason: &str) {
+        self.trace.lock().unwrap().server(json!({"type":"approval_resolved","requestId":request_id,"approved":true,"reason":reason}));
+    }
+    /// A card, whose request is already in the trace when `trace` is false (Smart traced it first).
+    fn approval_with(&self, mut event:Value, extension:bool, trace:bool) {
         let unattended=extension && self.events.receiver_count()==0;
         if unattended {event["approved"]=json!(false);}
         let id=event["requestId"].clone();
-        self.emit(event);
+        self.emit_with(event, trace);
         if extension {
             let Some(handle)=self.server.chats.handle(&format!("{}/{}",self.project,self.id)) else{return;};
             tokio::spawn(async move{
@@ -3828,22 +3897,32 @@ impl Turn {
         self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":entry["imageCount"],"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
         Some(msg)
     }
-    fn emit(&self, mut event: Value) {
+    fn emit(&self, event: Value) {
+        self.emit_with(event, true)
+    }
+    /// The approval request as the reference's provider yields it, into the trace before PPM decides it.
+    fn trace_approval_request(&self, event: &Value) {
+        let mut traced = event.clone();
+        if let Some(o) = traced.as_object_mut() {
+            o.shift_remove("origin");
+            o.shift_remove("remember");
+            o.shift_remove("hardLimits");
+        }
+        self.trace.lock().unwrap().observe(&traced);
+    }
+    fn emit_with(&self, mut event: Value, trace: bool) {
         use crate::assistant::telegram::ports::{self,Lifecycle};
         // The provider's events go into the trace as the reference's provider yields them: not the browser-only
         // signals, not the answer to a card (a server row of its own), and Claude's `turn_started` only where the
         // reference learns it, from the CLI (`execute`).
         let browser_only=matches!(event["type"].as_str(),Some("phase_changed"|"queue_state"|"session_state"|"message_accepted"|"user_message"|"turn_stop"|"mcp_status"|"approval_resolved"|"auto_approved"))
             || (self.provider==Provider::Claude && event["type"]=="turn_started");
-        if !browser_only {
-            let mut traced=event.clone();
-            if traced["type"]=="approval_request" {
-                if let Some(o)=traced.as_object_mut(){
-                    o.shift_remove("origin");
-                    o.shift_remove("remember");
-                }
+        if !browser_only && trace {
+            if event["type"]=="approval_request" {
+                self.trace_approval_request(&event);
+            } else {
+                self.trace.lock().unwrap().observe(&event);
             }
-            self.trace.lock().unwrap().observe(&traced);
         }
         // Whether this chat's "Chat completed" is held back reads the wake queue and the chats map, so it is sampled before
         // the chat's state is taken (lock order at the top of the file).
@@ -4036,7 +4115,12 @@ impl Turn {
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-        self.execute_with_cli(msg, accepted, rx, cli).await
+        let done = self.execute_with_cli(msg, accepted, rx, cli).await;
+        // A CLI parked between turns still answers /btw and /context-usage.
+        if let Some(parked) = &self.claude_warm {
+            self.preview.lock().unwrap().claude_control = Some(parked.conn.controller());
+        }
+        done
     }
     async fn execute_with_cli(
         &mut self,
@@ -4253,8 +4337,23 @@ impl Turn {
         }
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
-        let mut conn = Connection::spawn_with_options(cli.as_ref(), &self.cwd, &login, &args, restricted)?;
-        let mut _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
+        let mut claude_env = self.server.chat_child_env(&self.project);
+        claude_env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));
+        // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
+        let warm_paths:Vec<&str>=[extension_access.as_ref().map(|a|a.path()),spec_access.as_ref().map(|a|a.path()),db_access.as_ref().map(|a|a.path()),
+            design_access.as_ref().map(|a|a.path()),tab_access.as_ref().map(|a|a.path()),assistant_access.as_ref().map(|a|a.path())].into_iter().flatten().collect();
+        let warm_facts=json!({"cwd":self.cwd,"env":claude_env,"restricted":restricted,"assistant":assistant_cfg,"binding":binding,"design":design,
+            "specs":spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),"configDir":login.config_dir,
+            "init":crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")});
+        let warm_print=super::claude_warm::SpawnPrint::new(&args,&warm_paths,warm_facts);
+        let adopted=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_print.digest(login.token.as_deref()),&retry_args);
+        let reused=adopted.is_some();
+        let mut warm_window=adopted.as_ref().map_or_else(super::claude_warm::WarmWindow::new,|p|super::claude_warm::WarmWindow::of(p.started(),Some(p.cache_ttl_ms)));
+        let (mut conn,mut warm_keep)=match adopted {
+            Some(parked)=>(parked.conn,Some(parked.keep)),
+            None=>(Connection::spawn_with_env(cli.as_ref(), &self.cwd, &login, &args, restricted, &claude_env)?,None),
+        };
+        let mut _spawn_guard = (!reused).then(|| self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
         struct LiveStream(Arc<Mutex<Preview>>);
         impl Drop for LiveStream {
             fn drop(&mut self) {
@@ -4269,9 +4368,13 @@ impl Turn {
         let mut cold_reason = {
             let mut p = self.preview.lock().unwrap();
             p.stream_start = Some(jiff::Timestamp::now().as_millisecond());
-            p.teardown_reason.take()
+            let torn = p.teardown_reason.take();
+            // A message pushed into a live CLI replays nothing; a CLI started for a conversation it resumes replays all of it.
+            if reused { None } else if self.started { torn.or_else(|| Some("resume".into())) } else { torn }
         };
+        if !reused {
         conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
+        }
         self.preview.lock().unwrap().claude_control = Some(conn.controller());
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
@@ -4310,10 +4413,22 @@ impl Turn {
             tool: String,
             input: Value,
             rule: Option<super::approval_rules::ApprovalRule>,
+            /// The Smart hard limits the card showed.
+            hard_limits: Vec<crate::smart_approval::types::HardLimitHit>,
         }
         let mut pending: HashMap<String, PendingClaudeApproval> = HashMap::new();
         let cwd_str = self.cwd.to_string_lossy().into_owned();
         let is_extension_turn = msg["_extension"].is_string();
+        let smart_project = self.project.clone();
+        let smart_chat = super::smart::SmartChat {
+            provider: "claude",
+            project_path: &cwd_str,
+            project_name: &smart_project,
+            mode: Some(mode),
+            design,
+            bound_by_extension: policy.is_some(),
+        };
+        let mut turn_tool_uses = super::smart::TurnToolUses::default();
         let mut background_request = None::<String>;
         let mut grace = None::<tokio::time::Instant>;
         let mut interrupted_for_queue = false;
@@ -4332,6 +4447,12 @@ impl Turn {
             UserApproved {
                 entry: PendingClaudeApproval,
                 decision: ClaudeApprovalDecision,
+                deny_reason: Option<String>,
+            },
+            /// Smart's async half answered (`shellCheckThenAnswer`); `request` is the card it would show.
+            Smart {
+                request: Value,
+                outcome: super::smart::SmartOutcome,
                 deny_reason: Option<String>,
             },
         }
@@ -4390,6 +4511,54 @@ impl Turn {
                                 return Err(e);
                             }
                         }
+                        GateComplete::Smart { mut request, outcome, deny_reason } => {
+                            let id = request["requestId"].as_str().unwrap_or("").to_owned();
+                            let tool_name = request["tool"].as_str().unwrap_or("").to_owned();
+                            if let Some(row) = outcome.judgement {
+                                self.trace.lock().unwrap().server(row);
+                            }
+                            let allow = |reason: Option<String>| match reason {
+                                Some(reason) => json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}}}}),
+                                None => json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}}),
+                            };
+                            match outcome.answer {
+                                super::smart::SmartAnswer::Allow { source, reason } => {
+                                    conn.send(&allow(deny_reason)).await?;
+                                    self.trace_auto_answer(&id, &format!("smart:{source}"));
+                                    super::smart::log_smart_approved(&self.id, &tool_name, source, &reason);
+                                    if source == "judge" {
+                                        let call = turn_tool_uses.mark(&tool_name);
+                                        let (event, trace) = super::smart::judge_marks(&id, &tool_name, &reason, call.as_deref());
+                                        self.emit(event);
+                                        if let Some(row) = trace {
+                                            self.trace.lock().unwrap().server(row);
+                                        }
+                                    }
+                                }
+                                super::smart::SmartAnswer::Rule(matched) => {
+                                    conn.send(&allow(deny_reason)).await?;
+                                    self.trace_auto_answer(&id, &format!("remembered_rule:{}", matched.id));
+                                    self.emit(json!({"type":"auto_approved","requestId":id,"tool":tool_name,"source":"rule","ruleId":matched.id,"label":matched.label}));
+                                }
+                                super::smart::SmartAnswer::Card { hard_limits, remember } => {
+                                    if let Some(rem) = remember {
+                                        request["remember"] = rem;
+                                    }
+                                    if !hard_limits.is_empty() {
+                                        request["hardLimits"] = json!(hard_limits);
+                                    }
+                                    let rule = request.get("rule").is_some().then(|| super::approval_rules::approval_rule_for(&tool_name, &request["input"])).flatten();
+                                    pending.insert(id.clone(), PendingClaudeApproval {
+                                        hook: true,
+                                        tool: tool_name.clone(),
+                                        input: request["input"].clone(),
+                                        rule,
+                                        hard_limits,
+                                    });
+                                    self.approval_with(request, is_extension_turn, false);
+                                }
+                            }
+                        }
                     }
                 }
                 _=async {match retry_at{Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}}=>{
@@ -4404,8 +4573,10 @@ impl Turn {
                     gate_cancel = GateCancelOnDrop(next_cancel_tx);
                     gate_cancel_rx = next_cancel_rx;
                     gate_gen = gate_gen.wrapping_add(1);
-                    conn=Connection::spawn_with_options(cli.as_ref(),&self.cwd,&login,&args,restricted)?;
-                    _spawn_guard = self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone()));
+                    conn=Connection::spawn_with_env(cli.as_ref(),&self.cwd,&login,&args,restricted,&claude_env)?;
+                    warm_keep=None;
+                    warm_window.respawned();
+                    _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
@@ -4566,15 +4737,26 @@ impl Turn {
                                 && !restricted
                                 && !design_policy
                                 && entry.tool != "AskUserQuestion")
-                                .then(|| RememberAnswer::new(
-                                    &entry.tool,
-                                    &entry.input,
-                                    &cwd_str,
-                                    &self.project,
-                                    approved,
-                                    v["_allowRemember"] == true,
-                                    by.as_deref().unwrap_or("extension"),
-                                ));
+                                .then(|| {
+                                    // Remembered only as a waiver of exactly the limits the card showed,
+                                    // else the fixed rules' own (`rememberRequest`).
+                                    let hard_limits = if entry.hard_limits.is_empty() {
+                                        let smart = super::smart::smart_decision_for(&self.server, &smart_chat, &entry.tool, &entry.input);
+                                        super::smart::asked_limits(smart.as_ref())
+                                    } else {
+                                        entry.hard_limits.clone()
+                                    };
+                                    RememberAnswer::new(
+                                        &entry.tool,
+                                        &entry.input,
+                                        &cwd_str,
+                                        &self.project,
+                                        approved,
+                                        v["_allowRemember"] == true,
+                                        by.as_deref().unwrap_or("extension"),
+                                    )
+                                    .with_hard_limits(super::smart::categories(&hard_limits))
+                                });
                             let decision = ClaudeApprovalDecision {
                                 id: id.to_owned(),
                                 approved,
@@ -4964,6 +5146,7 @@ impl Turn {
                                 tool: tool_name.to_owned(),
                                 input: f["request"]["input"].clone(),
                                 rule: None,
+                                hard_limits: Vec::new(),
                             });
                             let mut ev = json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"});
                             if let Some(rem) = remember {
@@ -5015,11 +5198,21 @@ impl Turn {
                                     conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                     continue;
                                 }
-                            } else if super::allowed_tools::is_read_only_tool(tool_name) {
+                            }
+                            // A call that hits a Smart hard limit is never let through by the read-only
+                            // pass or a saved rule, nor offers one: only a remembered waiver of exactly its
+                            // limits passes, below.
+                            let fixed_limits = if restricted || design_policy {
+                                Vec::new()
+                            } else {
+                                super::smart::fixed_hard_limits(&self.server, tool_name, &tool["tool_input"], &cwd_str, tool["cwd"].as_str())
+                            };
+                            if !restricted && !design_policy && fixed_limits.is_empty() && super::allowed_tools::is_read_only_tool(tool_name) {
+                                // Read-only tools: always allow, unless what they read is a hard limit (a credential file).
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
-                            let ruled = !restricted && !design_policy;
+                            let ruled = !restricted && !design_policy && fixed_limits.is_empty();
                             if ruled
                                 && self.server.chat_approval_rules.saved_approval(
                                     &self.server.home,
@@ -5049,54 +5242,15 @@ impl Turn {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
-                            if ruled && tool_name != "AskUserQuestion" {
-                                if let Some(matched) = super::remembered_approvals::rule_for(
-                                    &self.server,
-                                    tool_name,
-                                    &tool["tool_input"],
-                                    &cwd_str,
-                                    &self.project,
-                                    is_extension_turn,
-                                )
-                                .await
-                                {
-                                    let auto_ev = json!({"type":"auto_approved","requestId":id,"tool":tool_name,"ruleId":matched.id,"label":matched.label});
-                                    if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
-                                        if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
-                                            .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
-                                            .map(str::to_owned)
-                                        {
-                                            let srv = self.server.clone();
-                                            let tx = gate_tx.clone();
-                                            let cancel = gate_cancel_rx.clone();
-                                            let req_gen = gate_gen;
-                                            let req_id = id.to_owned();
-                                            tokio::spawn(async move {
-                                                let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
-                                                let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: Some(auto_ev) }));
-                                            });
-                                            continue;
-                                        }
-                                    }
-                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
-                                    self.emit(auto_ev);
-                                    continue;
-                                }
-                            }
-                            let legacy_rule = if ruled {
-                                super::approval_rules::approval_rule_for(tool_name, &tool["tool_input"])
+                            let heavy = if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                                crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
+                                    .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
+                                    .map(str::to_owned)
                             } else {
                                 None
                             };
-                            let remember = if ruled && tool_name != "AskUserQuestion" {
-                                super::remembered_approvals::offer_for(
-                                    &self.server,
-                                    tool_name,
-                                    &tool["tool_input"],
-                                    &cwd_str,
-                                    &self.project,
-                                )
-                                .await
+                            let legacy_rule = if ruled {
+                                super::approval_rules::approval_rule_for(tool_name, &tool["tool_input"])
                             } else {
                                 None
                             };
@@ -5104,14 +5258,130 @@ impl Turn {
                             if let Some(ref r) = legacy_rule {
                                 ev["rule"] = json!({"label": r.label, "project": !cwd_str.is_empty()});
                             }
+                            // PPM's approval pipeline (`ws/chat.ts`). Smart approvals first: what the fixed
+                            // rules and the chat's mode say before any card. A watch turn and an extension's
+                            // turn nobody watches are refused before Smart in the reference, so Smart never
+                            // runs a call for them.
+                            let smart = super::smart::smart_decision_for(&self.server, &smart_chat, tool_name, &tool["tool_input"]);
+                            let acting = turn_origin != crate::assistant::full_mode::TurnOrigin::Watch
+                                && !(is_extension_turn && self.events.receiver_count() == 0);
+                            if acting {
+                                if let Some(crate::smart_approval::decision::SmartDecision::Allow { source, reason }) = &smart {
+                                    self.trace_approval_request(&ev);
+                                    self.trace_auto_answer(id, &format!("smart:{}", source.as_str()));
+                                    super::smart::log_smart_approved(&self.id, tool_name, source.as_str(), reason);
+                                    if let Some(cmd_str) = heavy {
+                                        let srv = self.server.clone();
+                                        let tx = gate_tx.clone();
+                                        let cancel = gate_cancel_rx.clone();
+                                        let req_gen = gate_gen;
+                                        let req_id = id.to_owned();
+                                        tokio::spawn(async move {
+                                            let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                            let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: None }));
+                                        });
+                                        continue;
+                                    }
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                    continue;
+                                }
+                            }
+                            // A kind of request the user chose to have approved without a card. A
+                            // hard-limited request matches only a waiver of exactly its limits.
+                            let asked = super::smart::asked_limits(smart.as_ref());
+                            let remembering = !restricted && !design_policy && tool_name != "AskUserQuestion";
+                            if remembering {
+                                if let Some(matched) = super::remembered_approvals::rule_for_limits(
+                                    &self.server,
+                                    tool_name,
+                                    &tool["tool_input"],
+                                    &cwd_str,
+                                    &self.project,
+                                    is_extension_turn,
+                                    &super::smart::categories(&asked),
+                                )
+                                .await
+                                {
+                                    self.trace_approval_request(&ev);
+                                    self.trace_auto_answer(id, &format!("remembered_rule:{}", matched.id));
+                                    let auto_ev = json!({"type":"auto_approved","requestId":id,"tool":tool_name,"source":"rule","ruleId":matched.id,"label":matched.label});
+                                    if let Some(cmd_str) = heavy {
+                                        let srv = self.server.clone();
+                                        let tx = gate_tx.clone();
+                                        let cancel = gate_cancel_rx.clone();
+                                        let req_gen = gate_gen;
+                                        let req_id = id.to_owned();
+                                        tokio::spawn(async move {
+                                            let deny_reason = srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await;
+                                            let _ = tx.send((req_gen, GateComplete::AutoAllow { id: req_id, deny_reason, auto_approved: Some(auto_ev) }));
+                                        });
+                                        continue;
+                                    }
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                    self.emit(auto_ev);
+                                    continue;
+                                }
+                            }
+                            // A shell command Smart's wider read-only check can prove only reads runs in
+                            // every mode; then Smart's in-between call goes to the judge. Until either
+                            // answers, the CLI simply waits, as it would for a card.
+                            let judge = matches!(smart, Some(crate::smart_approval::decision::SmartDecision::Judge { .. }));
+                            let shell_ask = matches!(&smart, Some(crate::smart_approval::decision::SmartDecision::Ask { hard_limits, .. }) if hard_limits.is_empty())
+                                && crate::memory_guard::heavy_gate::is_shell_tool(tool_name);
+                            if acting && (judge || shell_ask) {
+                                self.trace_approval_request(&ev);
+                                let job = super::smart::SmartJob {
+                                    server: self.server.clone(),
+                                    session_id: self.id.clone(),
+                                    request_id: id.to_owned(),
+                                    tool: tool_name.to_owned(),
+                                    input: tool["tool_input"].clone(),
+                                    project_path: cwd_str.clone(),
+                                    project_name: self.project.clone(),
+                                    judge,
+                                    request: self.preview.lock().unwrap().requests.for_judge(),
+                                    extension_turn: is_extension_turn,
+                                };
+                                let tx = gate_tx.clone();
+                                let cancel = gate_cancel_rx.clone();
+                                let req_gen = gate_gen;
+                                let request = ev;
+                                tokio::spawn(async move {
+                                    let srv = job.server.clone();
+                                    let outcome = super::smart::shell_check_then_answer(job).await;
+                                    let deny_reason = match (&outcome.answer, heavy) {
+                                        (super::smart::SmartAnswer::Card { .. }, _) | (_, None) => None,
+                                        (_, Some(cmd_str)) => srv.memory_heavy_gate.check(&srv, &cmd_str, cancel).await,
+                                    };
+                                    let _ = tx.send((req_gen, GateComplete::Smart { request, outcome, deny_reason }));
+                                });
+                                continue;
+                            }
+                            let remember = if remembering {
+                                super::remembered_approvals::offer_for_limits(
+                                    &self.server,
+                                    tool_name,
+                                    &tool["tool_input"],
+                                    &cwd_str,
+                                    &self.project,
+                                    &super::smart::categories(&asked),
+                                )
+                                .await
+                            } else {
+                                None
+                            };
                             if let Some(rem) = remember {
                                 ev["remember"] = rem;
+                            }
+                            if !asked.is_empty() {
+                                ev["hardLimits"] = json!(asked);
                             }
                             pending.insert(id.to_owned(), PendingClaudeApproval {
                                 hook: true,
                                 tool: tool_name.to_owned(),
                                 input: tool["tool_input"].clone(),
                                 rule: legacy_rule,
+                                hard_limits: asked,
                             });
                             self.approval(ev, is_extension_turn);
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
@@ -5120,6 +5390,7 @@ impl Turn {
                         let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
+                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);}
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{
                             let name = block["name"].as_str().unwrap_or("");
@@ -5135,6 +5406,7 @@ impl Turn {
                                     if let Some(spy) = nested_spy.as_mut() { spy.start_card(uid); }
                                 }
                             }
+                            turn_tool_uses.called(name, uid);
                             let mut ev = json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]});
                             if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
                             self.emit(ev);
@@ -5230,6 +5502,18 @@ impl Turn {
                             for child in spy.stop_all() { self.emit(child); }
                         }
                         self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
+                        if self.preview.lock().unwrap().warm {
+                            // Kept for the next turn, with everything it was started with.
+                            let keep=warm_keep.take().unwrap_or_else(||{
+                                let mut keep=super::claude_warm::Keep::new();
+                                keep.hold(extension_access);keep.hold(spec_access);keep.hold(db_access);keep.hold(design_access);
+                                keep.hold(tab_access);keep.hold(assistant_access);keep.hold(_spawn_guard.take());
+                                keep
+                            });
+                            let ttl=warm_window.ttl(provider,login.token.as_deref());
+                            self.park_warm_claude(super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_window.started,ttl));
+                            return Ok(());
+                        }
                         let _=conn.finish().await;return Ok(())},
                     _=>{}
                 }}
@@ -5257,6 +5541,7 @@ async fn run(
     let mut turn = Turn {
         provider,
         acp: None,
+        claude_warm: None,
         cancel_origin:None,
         last_error:None,
         cards,
@@ -5282,10 +5567,12 @@ async fn run(
             }).unwrap_or_default()
         })))),
     };
+    rx.requests = Some(turn.preview.clone());
     loop {
         if rx.is_deleted() {
             turn.queue.clear();
             turn.held_cards.clear();
+            turn.drop_warm_claude("deleted");
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
@@ -5300,6 +5587,7 @@ async fn run(
             }
             turn.queue.clear();
             turn.held_cards.clear();
+            turn.drop_warm_claude("deleted");
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
@@ -5329,12 +5617,16 @@ async fn run(
             continue;
         }
         if msg["type"]=="cancel" {
+            // A stop between turns tears the warm CLI down too (`cancelTurnCore` → `abortQuery`).
+            turn.release_warm_claude("ws_cancel", true);
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
             continue;
         }
         if msg["type"]=="release_idle" {
+            // Whoever sent it already marked the session cold and said why.
+            turn.drop_warm_claude(msg["reason"].as_str().unwrap_or("release_idle"));
             if let Some(live) = turn.acp.take() {
                 live.client.close().await;
             }
@@ -5443,12 +5735,81 @@ async fn run(
         }
     }
     turn.trace.lock().unwrap().end(false);
+    turn.drop_warm_claude("chat_closed");
     if let Some(live) = turn.acp.take() {
         live.client.close().await;
     }
 }
 
 impl Turn {
+    /// The parked CLI, when this turn would spawn exactly that process; otherwise it goes and the turn's cold start
+    /// says why (a restart or a release that marked the session cold keeps the reason it gave).
+    /// Takes the fields it needs rather than `self`: the turn's arguments still borrow the chat's id.
+    fn take_warm_claude(
+        slot: &mut Option<super::claude_warm::Parked>,
+        preview: &Mutex<Preview>,
+        id: &str,
+        print: &str,
+        args: &[String],
+    ) -> Option<super::claude_warm::Parked> {
+        let parked = slot.take()?;
+        let warm = preview.lock().unwrap().warm;
+        if warm && parked.fingerprint == print {
+            return Some(parked);
+        }
+        let why = if warm { super::claude_warm::mismatch_reason(&parked.args, args) } else { "released" };
+        preview.lock().unwrap().teardown_reason.get_or_insert_with(|| why.into());
+        parked.close(id, why);
+        None
+    }
+    /// Keeps this turn's CLI for the next one.
+    fn park_warm_claude(&mut self, parked: super::claude_warm::Parked) {
+        self.claude_warm = Some(parked);
+        self.check_warm_claude();
+    }
+    /// Ends the parked CLI, if any, and its control channel with it.
+    fn drop_warm_claude(&mut self, why: &str) {
+        if let Some(parked) = self.claude_warm.take() {
+            self.preview.lock().unwrap().claude_control = None;
+            parked.close(&self.id, why);
+        }
+    }
+    /// The parked CLI goes for `why` and the session's warm state with it, as a TS teardown does: the next turn starts
+    /// cold saying why, and its trace opens a new run. `aborted` records it as PPM's stop (`traceAbort`).
+    fn release_warm_claude(&mut self, why: &str, aborted: bool) {
+        if self.claude_warm.is_none() {
+            return;
+        }
+        let trace_id = {
+            let mut p = self.preview.lock().unwrap();
+            p.warm = false;
+            p.teardown_reason = Some(why.into());
+            p.trace_run_ended = true;
+            p.canonical.clone().unwrap_or_else(|| self.id.clone())
+        };
+        if aborted {
+            crate::session_trace::record_server_event(&self.server, &trace_id, None, "server", "ws", Some(self.provider.as_str()),
+                "turn_aborted", &json!({"type": "turn_aborted", "reason": why}));
+        }
+        self.drop_warm_claude(why);
+    }
+    /// A parked CLI's second: a session torn down elsewhere drops it, the last tab leaving applies the warm idle cap,
+    /// and with no tab watching it goes once its prompt cache has lapsed (`scheduleSubprocessRelease`).
+    fn check_warm_claude(&mut self) {
+        let Some(parked) = self.claude_warm.as_mut() else { return };
+        if !self.preview.lock().unwrap().warm {
+            self.drop_warm_claude("released");
+            return;
+        }
+        let tabless = self.events.receiver_count() == 0;
+        let newly_tabless = tabless && !parked.tabless;
+        parked.tabless = tabless;
+        if tabless && jiff::Timestamp::now().as_millisecond() >= parked.cache_expires_ms() {
+            self.release_warm_claude("cache_expired", true);
+        } else if newly_tabless {
+            self.server.chats.enforce_warm_idle_cap(&self.server);
+        }
+    }
     async fn next_idle_command(&mut self, rx: &mut CommandInbox) -> Option<Value> {
         use crate::antigravity::{
             acp::{map_acp_update, AcpIncoming},
@@ -5460,6 +5821,15 @@ impl Turn {
         };
 
         loop {
+            if let Some(parked) = self.claude_warm.as_mut() {
+                use super::claude_warm::Idle;
+                match super::claude_warm::idle_wait(parked, rx.recv(self.queue.is_empty())).await {
+                    Idle::Command(cmd) => return cmd,
+                    Idle::Gone(why) => self.release_warm_claude(why, false),
+                    Idle::Tick => self.check_warm_claude(),
+                }
+                continue;
+            }
             if self.acp.is_none() {
                 return rx.recv(self.queue.is_empty()).await;
             }
@@ -5676,7 +6046,8 @@ impl Turn {
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
         }
-        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
+        let codex_env = self.server.chat_child_env(&self.project);
+        let mut rpc=crate::codex::Client::open_scoped_with_env(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
         params["cwd"]=json!(self.cwd);
         if let Some(ref m) = effective_codex_model {params["model"]=json!(m);}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
@@ -5759,7 +6130,7 @@ impl Turn {
                             let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
                             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
                             rpc.close().await;
-                            rpc=crate::codex::Client::open_scoped(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
+                            rpc=crate::codex::Client::open_scoped_with_env(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
                             account=Some((next,dir));
                             pending.clear();steer_calls.clear();
                             params["threadId"]=json!(canonical);
@@ -6223,11 +6594,14 @@ impl Turn {
                 existing.as_ref().map(|e| e.brain_dir.as_path()),
             );
 
-            let mut client = match AcpClient::spawn(
+            let agy_env = self.server.chat_child_env(&self.project);
+            let mut client = match AcpClient::spawn_with_env(
+                None,
                 &self.cwd,
                 acct_home.as_deref(),
                 acct_home.is_some(),
                 &store_args,
+                &agy_env,
             ) {
                 Ok(c) => c,
                 Err(e) => {
@@ -7289,6 +7663,9 @@ impl Turn {
             .env("PPM_AI_CHAT", "1")
             .env_remove("PPM_SPEC_URL")
             .env_remove("PPM_SPEC_TOKEN");
+        for (k, v) in self.server.chat_child_env(&self.project) {
+            cmd.env(k, v);
+        }
         if let Some(ref sa) = spec_access {
             sa.configure_cursor_child(&mut cmd);
         }
@@ -10400,6 +10777,7 @@ async fn a_closed_chat_turn_emits_no_card_and_no_side_effect() {
         let turn = Turn {
             provider: Provider::Claude,
             acp: None,
+            claude_warm: None,
             cancel_origin: None,
             last_error: None,
             cards: cards.clone(),
@@ -10831,6 +11209,7 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
     let turn = Turn {
         provider: Provider::Claude,
         acp: None,
+        claude_warm: None,
         cancel_origin: None,
         last_error: None,
         cards,
@@ -11673,7 +12052,8 @@ async fn design_policy_ignores_remembered_approvals_across_pre_tool_use_and_can_
 
     let design_sid = uuid::Uuid::new_v4().to_string();
     let ord_sid = uuid::Uuid::new_v4().to_string();
-    let rule_id = "rule-ls-1";
+    // Not a read: Smart runs reads before any remembered rule is looked at.
+    let rule_id = "rule-make-1";
     {
         let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
         db.execute(
@@ -11688,7 +12068,7 @@ async fn design_policy_ignores_remembered_approvals_across_pre_tool_use_and_can_
         .unwrap();
         db.execute(
             "INSERT INTO approval_rules(id,project_key,project_name,kind,pattern,label,created_at,created_via,last_used_at,use_count)
-             VALUES(?1,?2,'demo','command','ls','Run `ls`',100,'chat',NULL,0)",
+             VALUES(?1,?2,'demo','command','make','Run `make`',100,'chat',NULL,0)",
             rusqlite::params![rule_id, super::remembered_approvals::project_key(&proj_str)],
         )
         .unwrap();
@@ -11700,7 +12080,7 @@ async fn design_policy_ignores_remembered_approvals_across_pre_tool_use_and_can_
     }
 
     // Fake Claude CLI that speaks stream-json control requests for BOTH PreToolUse (approve-write)
-    // and can_use_tool on `Bash` (`ls -la`) plus `Bash` (`pwd`) via can_use_tool.
+    // and can_use_tool on `Bash` (`make build`) plus `Bash` (`pwd`) via can_use_tool.
     let cli_path = tmp.path().join("fake-claude.py");
     std::fs::write(
         &cli_path,
@@ -11721,26 +12101,26 @@ send({"type": "control_response", "response": {"subtype": "success", "request_id
 # 2. user prompt
 user = recv()
 sid = user["session_id"]
-# 3. PreToolUse (approve-write) for matching stored rule `ls -la`
+# 3. PreToolUse (approve-write) for matching stored rule `make build`
 send({
     "type": "control_request",
     "request_id": "req-hook-ls",
     "request": {
         "subtype": "hook_callback",
         "callback_id": "approve-write",
-        "input": {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls -la"}}
+        "input": {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "make build"}}
     }
 })
 r1 = recv()
 assert r1["response"]["request_id"] == "req-hook-ls", r1
-# 4. can_use_tool for matching stored rule `ls -la`
+# 4. can_use_tool for matching stored rule `make build`
 send({
     "type": "control_request",
     "request_id": "req-cut-ls",
     "request": {
         "subtype": "can_use_tool",
         "tool_name": "Bash",
-        "input": {"command": "ls -la"}
+        "input": {"command": "make build"}
     }
 })
 r2 = recv()
@@ -11784,6 +12164,7 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
         let mut turn = Turn {
             provider: Provider::Claude,
             acp: None,
+            claude_warm: None,
             cancel_origin: None,
             last_error: None,
             cards: cards.clone(),
@@ -11918,10 +12299,10 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
     }
 
     // 2. Control check — ordinary chat in default mode (design_policy == false): the SAME stored
-    // `ls` rule DOES match PreToolUse and auto-approves without a card.
+    // `make` rule DOES match PreToolUse and auto-approves without a card.
     let (ord_cards, ord_auto) = run_probe(&server, &proj_dir, &cli_path, &ord_sid, "default").await;
-    assert!(ord_cards.is_empty(), "ordinary chat should auto-approve matching ls rule: {ord_cards:?}");
-    assert_eq!(ord_auto.len(), 1, "ordinary chat must emit auto_approved for PreToolUse ls");
+    assert!(ord_cards.is_empty(), "ordinary chat should auto-approve matching make rule: {ord_cards:?}");
+    assert_eq!(ord_auto.len(), 1, "ordinary chat must emit auto_approved for PreToolUse make");
     assert_eq!(ord_auto[0]["requestId"], json!("req-hook-ls"));
     let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
     let use_count: i64 = db
@@ -12065,3 +12446,7 @@ async fn the_schedule_route_answers_a_running_chats_mode_and_the_stored_one_once
     assert_eq!(mode("/api/schedules").await, json!("bypassPermissions"));
     assert_eq!(mode("/api/schedules/1").await, json!("bypassPermissions"));
 }
+
+#[cfg(all(test, unix))]
+#[path = "socket_smart_tests.rs"]
+mod smart_tests;

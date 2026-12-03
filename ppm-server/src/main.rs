@@ -180,6 +180,56 @@ impl Server {
                 .unwrap_or(8303)
         }
     }
+
+    /// Active DB profile name (`None` for default `ppm-rs.db`/`ppm.db`, `Some("dev")` for `ppm.dev.db`).
+    pub(crate) fn profile_name(&self) -> Option<&str> {
+        self.db_file
+            .strip_prefix("ppm.")
+            .and_then(|s| s.strip_suffix(".db"))
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Environment every chat or terminal child carries so `ppm …` reaches this server
+    /// (`b22b8718:src/services/ppm-instance-env.ts`). Both keys are always set (empty string for
+    /// default profile / non-listening server) so stray inherited env vars are overwritten.
+    pub(crate) fn instance_env(&self) -> [(&'static str, String); 2] {
+        [
+            ("PPM_PROFILE", self.profile_name().unwrap_or("").to_owned()),
+            (
+                "PPM_INSTANCE_ID",
+                if self.port != 0 {
+                    self.instance_id.clone()
+                } else {
+                    String::new()
+                },
+            ),
+        ]
+    }
+
+    /// Extra environment for PPM Assistant sessions (`b22b8718:src/services/assistant/assistant-shell-env.ts`).
+    pub(crate) fn assistant_shell_env(&self) -> Vec<(&'static str, String)> {
+        let dir = self.home.to_string_lossy().into_owned();
+        let db_path = self.home.join(&self.db_file).to_string_lossy().into_owned();
+        let mut out = vec![
+            ("PPM_HOME", dir.clone()),
+            ("PPM_RS_HOME", dir.clone()),
+            ("PPM_LIVE_HOME", dir),
+            ("PPM_ASSISTANT_DB", db_path),
+        ];
+        out.extend(self.instance_env());
+        out
+    }
+
+    /// Environment injected into spawned AI chat provider processes.
+    pub(crate) fn chat_child_env(&self, project: &str) -> Vec<(&'static str, String)> {
+        let mut out = vec![("PPM_AI_CHAT", "1".to_owned())];
+        if project == "__assistant__" {
+            out.extend(self.assistant_shell_env());
+        } else {
+            out.extend(self.instance_env());
+        }
+        out
+    }
 }
 static PROCESS_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -1826,5 +1876,66 @@ mod router_fallback_tests {
             des_cfg["mcpServers"]["ppm-design"]["url"],
             "http://127.0.0.1:3210/api/design-mcp"
         );
+    }
+
+    #[test]
+    fn instance_and_assistant_env_propagate_profile_instance_id_and_assistant_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, _direct_token) = open_offline_server(dir.path(), "ppm-rs.db").unwrap();
+        // Offline server (port == 0): empty PPM_PROFILE and empty PPM_INSTANCE_ID
+        assert_eq!(server.profile_name(), None);
+        assert_eq!(
+            server.instance_env(),
+            [("PPM_PROFILE", String::new()), ("PPM_INSTANCE_ID", String::new())]
+        );
+
+        // Live server on default profile
+        server.port = 8303;
+        server.instance_id = "inst-abc123".into();
+        assert_eq!(
+            server.instance_env(),
+            [
+                ("PPM_PROFILE", String::new()),
+                ("PPM_INSTANCE_ID", "inst-abc123".into()),
+            ]
+        );
+
+        // Live server on named profile `dev`
+        server.db_file = "ppm.dev.db".into();
+        assert_eq!(server.profile_name(), Some("dev"));
+        assert_eq!(
+            server.instance_env(),
+            [
+                ("PPM_PROFILE", "dev".into()),
+                ("PPM_INSTANCE_ID", "inst-abc123".into()),
+            ]
+        );
+
+        // Assistant shell env adds PPM_HOME, PPM_RS_HOME, PPM_LIVE_HOME, PPM_ASSISTANT_DB
+        let aenv: std::collections::HashMap<_, _> =
+            server.chat_child_env("__assistant__").into_iter().collect();
+        assert_eq!(aenv.get("PPM_AI_CHAT").map(String::as_str), Some("1"));
+        assert_eq!(aenv.get("PPM_PROFILE").map(String::as_str), Some("dev"));
+        assert_eq!(
+            aenv.get("PPM_INSTANCE_ID").map(String::as_str),
+            Some("inst-abc123")
+        );
+        let expected_home = dir.path().to_string_lossy().into_owned();
+        let expected_db = dir.path().join("ppm.dev.db").to_string_lossy().into_owned();
+        assert_eq!(aenv.get("PPM_HOME"), Some(&expected_home));
+        assert_eq!(aenv.get("PPM_RS_HOME"), Some(&expected_home));
+        assert_eq!(aenv.get("PPM_LIVE_HOME"), Some(&expected_home));
+        assert_eq!(aenv.get("PPM_ASSISTANT_DB"), Some(&expected_db));
+
+        // Regular project chat carries PPM_AI_CHAT + instance_env without PPM_ASSISTANT_DB
+        let penv: std::collections::HashMap<_, _> =
+            server.chat_child_env("demo").into_iter().collect();
+        assert_eq!(penv.get("PPM_AI_CHAT").map(String::as_str), Some("1"));
+        assert_eq!(penv.get("PPM_PROFILE").map(String::as_str), Some("dev"));
+        assert_eq!(
+            penv.get("PPM_INSTANCE_ID").map(String::as_str),
+            Some("inst-abc123")
+        );
+        assert!(!penv.contains_key("PPM_ASSISTANT_DB"));
     }
 }

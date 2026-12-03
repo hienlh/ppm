@@ -4,12 +4,16 @@
 pub(crate) mod client;
 pub(crate) mod direct;
 pub(crate) mod discovery;
+mod export;
 pub(crate) mod http_loopback;
 mod lifecycle;
 mod logs;
 pub(crate) mod profile_argv;
 mod projects;
 pub(crate) mod qr;
+mod skills;
+mod slice_c;
+mod slice_d;
 mod strict_args;
 
 use crate::{
@@ -58,7 +62,10 @@ pub fn is_cli_subcommand(stripped_argv: &[String]) -> bool {
             | "backup"
             | "restore"
             | "autostart"
-    )
+            | "skills"
+            | "export"
+    ) || slice_c::COMMANDS.contains(&first)
+        || slice_d::owns_command(first)
 }
 
 fn print_root_help() {
@@ -83,10 +90,25 @@ fn print_root_help() {
          \x20 logs [options]         View PPM daemon logs, AI-sorted issues, and report drafts\n\
          \x20 config <get|set> ...   Get or set PPM configuration\n\
          \x20 projects ...           Manage registered projects\n\
+         \x20 theme ...              Show, pick, import or remove PPM's themes\n\
+         \x20 ai ...                 Show or change the AI provider settings\n\
+         \x20 keybindings ...        List or change PPM's keyboard shortcuts\n\
+         \x20 proxy ...              Show or change the API proxy that lends your accounts to other tools\n\
+         \x20 device-name <name>     Name this machine, as PPM's title and PPM Cloud show it (\"\" clears it)\n\
+         \x20 settings ...           PPM's file filters and how long it keeps its logs\n\
+         \x20 notify ...             What PPM notifies you about, and through which channels\n\
+         \x20 telegram-bot ...       The Telegram bot notifications are sent through\n\
+         \x20 ppmbot ...             PPM Assistant on Telegram: its switch, bot and connected chats\n\
+         \x20 mcp ...                The MCP servers every chat starts with\n\
+         \x20 accounts ...           The Claude and Codex accounts chats rotate across\n\
          \x20 backup [options]       Snapshot the PPM config database now\n\
          \x20 restore [options]      Restore the PPM config database from a snapshot\n\
+         \x20 skills ...             Manage and inspect discovered skills & commands\n\
+         \x20 export ...             Export PPM metadata for external tools (AI agents, editors)\n\
+         {slice_c_help}\
          \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
-         \x20 help [command]         display help for command"
+         \x20 help [command]         display help for command",
+        slice_c_help = slice_c::HELP_LINES
     );
 }
 
@@ -242,6 +264,34 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
         }
         "restore" => {
             cmd_restore(profile.as_deref(), &cmd_args[1..]);
+            return Ok(());
+        }
+        "skills" => {
+            skills::cmd_skills(&cmd_args[1..]);
+            return Ok(());
+        }
+        "export" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            export::cmd_export(&ctx, &cmd_args[1..]);
+            return Ok(());
+        }
+        cmd if slice_c::COMMANDS.contains(&cmd) => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            slice_c::dispatch(cmd, ctx, &cmd_args[1..]).await;
+            return Ok(());
+        }
+        cmd if slice_d::owns_command(cmd) => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            slice_d::dispatch(ctx, cmd, &cmd_args[1..]).await;
             return Ok(());
         }
         other => {

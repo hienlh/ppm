@@ -430,7 +430,7 @@ await runPaired(
       const betaAskChat = askBody.data.id;
       await runWsMessage("beta", betaAskChat, { content: "Hello ask chat", permissionMode: "default" });
 
-      const waiting1 = await openWaitingChat("beta", betaAskChat, "RUN: echo hub-attention-probe");
+      const waiting1 = await openWaitingChat("beta", betaAskChat, "RUN: touch hub-attention-probe");
       const reqId1 = waiting1.card.requestId;
 
       // The waiting card mirrored for the Assistant (`kind: "approval"` naming the chat), as its card list shows it;
@@ -533,7 +533,7 @@ await runPaired(
       }
 
       // Stale chat_answer_approval: target card answered directly on WS while Assistant's card waits.
-      const waiting2 = await openWaitingChat("beta", betaAskChat, "RUN: echo hub-stale-probe");
+      const waiting2 = await openWaitingChat("beta", betaAskChat, "RUN: touch hub-stale-probe");
       try {
         const staleAns = await turn(
           tool("chat_answer_approval", {

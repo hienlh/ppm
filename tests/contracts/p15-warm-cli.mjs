@@ -1,6 +1,7 @@
 // Paired contract suite for gap #13, the warm Claude CLI: what a chat's live Claude process
 // answers without a turn — `GET …/context-usage` (Claude's /context) and `POST …/side-question`
-// (/btw) — on both servers, against `warm-cli-fixture-claude.py`.
+// (/btw) — and the process kept between turns until a stop ends it, on both servers, against
+// `warm-cli-fixture-claude.py`.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -82,6 +83,10 @@ async function openChat(side, project, sessionId) {
       await until(`${side.name} done #${n}`, () => events.filter((e) => e.type === "done").length >= n, 30000);
       await Bun.sleep(150);
     },
+    cancel() {
+      ws.send(JSON.stringify({ type: "cancel" }));
+    },
+    events,
     close: () => ws.close(),
   };
 }
@@ -132,7 +137,37 @@ console.log("PASS an abandoned side question is cancelled at the CLI on both ser
 writeFileSync("/scratch/warm-release-one", "");
 await both((s) => chats[s.name].done(1));
 
-// 3. Routes outside a live chat.
+// 3. Between turns the process stays: it still answers, and the next message goes into it.
+await same("context usage between turns", (s) => s.api(at(s, "/context-usage?detail=summary")));
+const idle = await same("side question between turns", (s) => s.api(at(s, "/side-question"), "POST", { question: "idle?" }));
+assert.deepEqual(idle[1], { ok: true, data: { response: "btw:idle?" } });
+for (const s of sides) chats[s.name].send("two");
+await both((s) => chats[s.name].done(2));
+const pids = (s) => lines(`/scratch/warm-capture-${ids[s.name]}.jsonl`).map((r) => r.pid);
+for (const s of sides) {
+  const p = pids(s);
+  assert.equal(p.length, 2, `${s.name}: ${JSON.stringify(p)}`);
+  assert.equal(p[1], p[0], `${s.name}: the second turn ran in a new process`);
+}
+console.log("PASS both servers ran the second turn in the first turn's process");
+
+// 4. A stop between turns ends the process: the next turn starts a new one and says why.
+for (const s of sides) chats[s.name].cancel();
+await Bun.sleep(700);
+await same("side question after a stop between turns", (s) => s.api(at(s, "/side-question"), "POST", { question: "gone?" }));
+for (const s of sides) chats[s.name].send("three");
+await both((s) => chats[s.name].done(3));
+for (const s of sides) {
+  const p = pids(s);
+  assert.equal(p.length, 3, `${s.name}: ${JSON.stringify(p)}`);
+  assert.notEqual(p[2], p[1], `${s.name}: the turn after a stop reused the stopped process`);
+}
+const cold = await both(async (s) => chats[s.name].events.filter((e) => e.type === "done").map((e) => e.usage?.coldReason ?? null));
+assert.deepEqual(cold.rs, cold.ts, `cold reasons: rs ${JSON.stringify(cold.rs)} vs ts ${JSON.stringify(cold.ts)}`);
+assert.deepEqual(cold.ts, [null, null, "ws_cancel"]);
+console.log("PASS a stop between turns starts the next turn cold with reason ws_cancel on both servers");
+
+// 5. Routes outside a live chat.
 await same("context usage of an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/context-usage"));
 await same("side question for an unknown chat", (s) => s.api(C + "eeeeeeee-0000-4000-8000-eeeeeeeeeeee/side-question", "POST", { question: "why" }));
 

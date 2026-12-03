@@ -62,15 +62,6 @@ pub(crate) enum ChatJudgement {
     Ask { reason: String, hard_limit: Option<HardLimitCategory>, failed: bool, cached: bool },
 }
 
-impl ChatJudgement {
-    #[allow(dead_code)] // Called by the chat socket from P1 family 3.
-    pub(crate) fn cached(&self) -> bool {
-        match self {
-            Self::Allow { cached, .. } | Self::Ask { cached, .. } => *cached,
-        }
-    }
-}
-
 pub(crate) struct ChatCall<'a> {
     pub call: &'a SmartCall,
     pub project_path: &'a str,

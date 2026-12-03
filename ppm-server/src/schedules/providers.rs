@@ -188,6 +188,9 @@ pub(super) async fn drive_cursor(
         .env("PPM_AI_CHAT", "1")
         .env_remove("PPM_SPEC_URL")
         .env_remove("PPM_SPEC_TOKEN");
+    for (k, v) in s.instance_env() {
+        cmd.env(k, v);
+    }
     if let Some(ref sa) = spec_access {
         sa.configure_cursor_child(&mut cmd);
     }
@@ -421,12 +424,14 @@ pub(super) async fn drive_antigravity(
         existing.as_ref().map(|e| e.brain_dir.as_path()),
     );
 
-    let mut client = match AcpClient::spawn_with_exe(
+    let agy_env = s.chat_child_env("");
+    let mut client = match AcpClient::spawn_with_env(
         agy_override,
         cwd,
         acct_home.as_deref(),
         acct_home.is_some(),
         &store_args,
+        &agy_env,
     ) {
         Ok(c) => c,
         Err(e) => {

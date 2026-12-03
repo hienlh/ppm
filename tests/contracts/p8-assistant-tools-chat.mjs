@@ -450,7 +450,7 @@ await runPaired(
       ["idle chat", { project: "alpha", sessionId: chatDraft }],
     ]);
 
-    const liveWait = await openWaitingChat(chatDraft, "RUN: echo chat-stop-probe");
+    const liveWait = await openWaitingChat(chatDraft, "RUN: touch chat-stop-probe");
     try {
       // read: true refused while waiting on a card
       const readWhileWaiting = await turn(
@@ -474,7 +474,7 @@ await runPaired(
     }
 
     // chat_stop stale: turn finishes while approval card waits
-    const liveStale = await openWaitingChat(chatDraft, "RUN: echo chat-stop-stale");
+    const liveStale = await openWaitingChat(chatDraft, "RUN: touch chat-stop-stale");
     try {
       const stopStale = await turn(
         tool("chat_stop", { project: "alpha", sessionId: chatDraft }),

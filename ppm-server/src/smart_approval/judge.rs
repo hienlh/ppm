@@ -179,7 +179,6 @@ pub(crate) async fn judge_call(input: &JudgeInput<'_>, ask: &JudgeAsk, timeout_m
 }
 
 /// Claude Haiku on the user's account through a cold one-shot CLI, no tools, no thinking.
-#[allow(dead_code)] // Called by the chat socket from P1 family 3.
 pub(crate) fn claude_judge_ask(s: crate::Server) -> JudgeAsk {
     Arc::new(move |req: JudgeRequest| {
         let s = s.clone();

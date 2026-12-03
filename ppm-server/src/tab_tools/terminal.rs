@@ -541,8 +541,14 @@ pub(crate) async fn run_with_options(
         }
     };
     let created = {
-        let (terminals, home, dir) = (s.terminals.clone(), s.home.clone(), dir.clone());
-        tokio::task::spawn_blocking(move || terminals.create_marked(&home, dir)).await.map_err(|e| e.to_string()).and_then(|r| r)
+        let (terminals, home, dir, instance_env) =
+            (s.terminals.clone(), s.home.clone(), dir.clone(), s.instance_env());
+        tokio::task::spawn_blocking(move || {
+            terminals.create_marked_with_env(&home, dir, &instance_env)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
     };
     let id = match created {
         Ok(id) => id,

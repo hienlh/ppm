@@ -14,7 +14,6 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
 
-#[allow(dead_code)] // Called by the chat socket from P1 family 3.
 pub(crate) fn project_approval_settings(
     db: &Connection,
     project_path: Option<&str>,
@@ -67,7 +66,6 @@ pub(crate) fn smart_facts_for(
 }
 
 /// The hard limits a Claude tool call hits in this project: what the Bypass hook asks about.
-#[allow(dead_code)] // Called by the chat socket from P1 family 3.
 pub(crate) fn claude_hard_limits(
     db: &Connection,
     tool: &str,

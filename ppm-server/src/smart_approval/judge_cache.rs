@@ -198,6 +198,5 @@ impl JudgeCache {
     }
 }
 
-#[allow(dead_code)] // Called by the chat socket from P1 family 3.
 pub(crate) static JUDGE_CACHE: LazyLock<JudgeCache> =
     LazyLock::new(|| JudgeCache::new(JUDGE_CACHE_TTL_MS, JUDGE_CACHE_MAX));

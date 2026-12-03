@@ -1,0 +1,53 @@
+//! `ppm` CLI slice (c): the project/workflow command groups (`tags`, `manager`, `design`, `spec`,
+//! then `schedule`, `git`, `chat`, `db`). Each family declares its tree with the Commander
+//! emulation in `slice_d::cmdr`, so usage errors, help pages and "Did you mean" hints come from
+//! one place and match `commander@14`.
+
+mod design;
+mod manager;
+pub(crate) mod project_ctx;
+mod spec;
+mod tags;
+
+use super::{
+    client::CliContext,
+    slice_d::cmdr::{self, Cmd},
+};
+use crate::ops::upgrade::VERSION;
+
+pub(super) const COMMANDS: &[&str] = &["tags", "manager", "design", "spec"];
+
+pub(super) const HELP_LINES: &str = "\
+\x20 tags ...               Manage a project's chat tags\n\
+\x20 manager ...            Each project's manager chat: the chat PPM Assistant messages without asking\n\
+\x20 design ...             A project's designs: list, create, rename, delete, history, restore, export\n\
+\x20 spec ...               Spec mode: requirements → design → tasks, approved step by step\n";
+
+fn family(cmd: &str) -> Cmd {
+    match cmd {
+        "tags" => tags::family(),
+        "manager" => manager::family(),
+        "design" => design::family(),
+        "spec" => spec::family(),
+        other => unreachable!("not a slice (c) command: {other}"),
+    }
+}
+
+pub(super) async fn dispatch(cmd: &str, ctx: CliContext, args: &[String]) {
+    let root = Cmd::program("ppm", "Personal Project Manager — mobile-first web IDE", VERSION)
+        .sub(family(cmd));
+    let mut argv = vec![cmd.to_owned()];
+    argv.extend(args.iter().cloned());
+    let matched = cmdr::parse(&root, &argv).unwrap_or_else(|exit| exit.emit());
+    // The root `preAction` hook: one banner line, unless the command's stdout is JSON.
+    if !matched.flag("--json") {
+        super::slice_d::print_banner();
+    }
+    match cmd {
+        "tags" => tags::run(ctx, &matched).await,
+        "manager" => manager::run(ctx, &matched).await,
+        "design" => design::run(ctx, &matched).await,
+        "spec" => spec::run(ctx, &matched).await,
+        other => unreachable!("not a slice (c) command: {other}"),
+    }
+}
