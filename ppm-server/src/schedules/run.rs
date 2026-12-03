@@ -1,8 +1,12 @@
 //! One run of a prompt schedule (`scheduler-prompt-run.ts`, `scheduler-runner.ts`): the schedule's own
-//! chat, the prompt run through the Claude or Codex CLI in the project folder, and the row that records it.
+//! chat, the prompt run through its configured provider (`claude`, `codex`, `mock`, `cursor`, or
+//! `antigravity`) in the project folder, and the row that records it.
 //! Remaining gaps: the CLI's own context window (`cliContextWindow`: only the model's window from the
 //! result's `modelUsage` is used).
-use crate::{accounts::CliLogin, api, chat::sessions::insert_session, claude::Connection, Server};
+use super::providers::{
+    self, check_provider_available, insert_provider_session, lookup_existing_session, ProviderClis,
+};
+use crate::{accounts::CliLogin, api, claude::Connection, Server};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{ffi::OsStr, path::Path, time::Duration};
@@ -43,19 +47,20 @@ impl Buffer {
     }
 }
 
-struct Outcome {
-    error: Option<String>,
-    output: String,
-    cost: Option<f64>,
-    context_pct: Option<f64>,
-    resolved_session_id: Option<String>,
+pub(super) struct Outcome {
+    pub(super) error: Option<String>,
+    pub(super) output: String,
+    pub(super) cost: Option<f64>,
+    pub(super) context_pct: Option<f64>,
+    pub(super) resolved_session_id: Option<String>,
 }
 
-struct SessionTarget {
-    session_id: String,
-    in_chat_sessions: bool,
-    codex_thread: Option<String>,
-    resume: bool,
+pub(super) struct SessionTarget {
+    pub(super) session_id: String,
+    pub(super) in_chat_sessions: bool,
+    pub(super) project_name: Option<String>,
+    pub(super) provider_id_on_disk: Option<String>,
+    pub(super) resume: bool,
 }
 
 /// A run past this share of its context window moves the schedule to a fresh chat for its next run.
@@ -92,11 +97,11 @@ fn codex_context_pct(params: &Value) -> Option<f64> {
 }
 
 pub async fn execute(s: &Server, schedule: &Value, run_id: i64) {
-    let claude_cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-    let codex_cli = std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into());
-    execute_with_clis(s, schedule, run_id, &claude_cli, &codex_cli).await;
+    let clis = ProviderClis::live(s);
+    execute_with_provider_clis(s, schedule, run_id, &clis).await;
 }
 
+#[cfg(all(test, unix))]
 async fn execute_with_clis(
     s: &Server,
     schedule: &Value,
@@ -104,10 +109,26 @@ async fn execute_with_clis(
     claude_cli: &OsStr,
     codex_cli: &OsStr,
 ) {
+    let clis = ProviderClis {
+        claude: claude_cli.to_os_string(),
+        codex: codex_cli.to_os_string(),
+        cursor: None,
+        agy: None,
+        agy_available: false,
+    };
+    execute_with_provider_clis(s, schedule, run_id, &clis).await;
+}
+
+async fn execute_with_provider_clis(
+    s: &Server,
+    schedule: &Value,
+    run_id: i64,
+    clis: &ProviderClis,
+) {
     let started = std::time::Instant::now();
     let id = schedule["id"].as_i64().unwrap_or(0);
-    let outcome = match session_for(s, schedule, run_id).await {
-        Ok(target) => drive_with_clis(s, schedule, run_id, &target, claude_cli, codex_cli).await,
+    let outcome = match session_for(s, schedule, run_id, clis).await {
+        Ok(target) => drive_with_clis(s, schedule, run_id, &target, clis).await,
         Err(e) => Err(e),
     };
     let (status, output, cost, error, pct, resolved_sid) = match outcome {
@@ -151,14 +172,14 @@ async fn execute_with_clis(
 /// logged and leaves the schedule on its current chat, as the reference does.
 fn rotate(db: &rusqlite::Connection, schedule: &Value) -> Option<String> {
     let id = schedule["id"].as_i64().unwrap_or(0);
-    let codex = schedule["provider_id"] == "codex";
+    let provider = schedule["provider_id"].as_str().unwrap_or("claude");
     let key = super::view::folder_key(schedule["project_path"].as_str().unwrap_or(""));
     let made = (|| -> rusqlite::Result<Option<String>> {
         let mut st = db.prepare("SELECT name,path FROM projects")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let Some((project, _)) = rows.into_iter().find(|(_, p)| super::view::folder_key(p) == key) else { return Ok(None) };
         let tx = db.unchecked_transaction()?;
-        let (session, _) = insert_session(&tx, &project, &format!("Schedule: {}", schedule["name"].as_str().unwrap_or("")), codex)?;
+        let (session, _) = insert_provider_session(&tx, &project, &format!("Schedule: {}", schedule["name"].as_str().unwrap_or("")), provider)?;
         tx.execute("UPDATE schedules SET session_id=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![session, id])?;
         tx.commit()?;
         Ok(Some(session))
@@ -174,11 +195,19 @@ fn rotate(db: &rusqlite::Connection, schedule: &Value) -> Option<String> {
 
 /// `ensureScheduleSession`: the schedule's own chat, or a new one named for it. Answers the chat's
 /// id and whether the CLI already holds a conversation under it.
-async fn session_for(s: &Server, schedule: &Value, run_id: i64) -> Result<SessionTarget, String> {
+async fn session_for(
+    s: &Server,
+    schedule: &Value,
+    run_id: i64,
+    clis: &ProviderClis,
+) -> Result<SessionTarget, String> {
+    let provider = schedule["provider_id"].as_str().unwrap_or("claude");
+    check_provider_available(provider, clis)?;
     let schedule = schedule.clone();
     api::db(s.clone(), move |db| {
         let id = schedule["id"].as_i64().unwrap_or(0);
-        let codex = schedule["provider_id"] == "codex";
+        let provider = schedule["provider_id"].as_str().unwrap_or("claude");
+        let codex = provider == "codex";
         let path = schedule["project_path"].as_str().unwrap_or("");
         let key = super::view::folder_key(path);
         let project: Option<String> = {
@@ -187,51 +216,16 @@ async fn session_for(s: &Server, schedule: &Value, run_id: i64) -> Result<Sessio
             rows.into_iter().find(|(_, p)| super::view::folder_key(p) == key).map(|(n, _)| n)
         };
         if let Some(existing) = schedule["session_id"].as_str() {
-            if codex {
-                let row: Option<(String, Option<String>)> = db
-                    .query_row(
-                        "SELECT s.id, c.thread_id FROM chat_sessions s
-                         LEFT JOIN codex_sessions c ON c.id = s.id
-                         WHERE s.id = ?1 OR c.thread_id = ?1",
-                        [existing],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((chat_id, thread_id)) = row {
-                    return Ok(SessionTarget {
-                        session_id: chat_id,
-                        in_chat_sessions: true,
-                        resume: thread_id.is_some(),
-                        codex_thread: thread_id,
-                    });
-                }
-                if project.is_none() {
-                    return Ok(SessionTarget {
-                        session_id: existing.to_owned(),
-                        in_chat_sessions: false,
-                        codex_thread: Some(existing.to_owned()),
-                        resume: true,
-                    });
-                }
-                eprintln!("Schedule {id}: chat {existing} is gone; created a new one");
-            } else {
-                let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?)", [existing], |r| r.get(0))?;
-                if known || project.is_none() {
-                    let started: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)", [existing], |r| r.get(0))?;
-                    return Ok(SessionTarget {
-                        session_id: existing.to_owned(),
-                        in_chat_sessions: known,
-                        codex_thread: None,
-                        resume: started,
-                    });
-                }
-                eprintln!("Schedule {id}: chat {existing} is gone; created a new one");
+            if let Some(mut target) = lookup_existing_session(db, provider, existing, project.is_some(), path)? {
+                target.project_name = project;
+                return Ok(target);
             }
+            eprintln!("Schedule {id}: chat {existing} is gone; created a new one");
         }
         let (session, in_chat_sessions) = match &project {
             Some(name) => {
                 let tx = db.unchecked_transaction()?;
-                let (session, _) = insert_session(&tx, name, &format!("Schedule: {}", schedule["name"].as_str().unwrap_or("")), codex)?;
+                let (session, _) = insert_provider_session(&tx, name, &format!("Schedule: {}", schedule["name"].as_str().unwrap_or("")), provider)?;
                 tx.commit()?;
                 (session, true)
             }
@@ -246,7 +240,8 @@ async fn session_for(s: &Server, schedule: &Value, run_id: i64) -> Result<Sessio
         Ok(SessionTarget {
             session_id: session,
             in_chat_sessions,
-            codex_thread: None,
+            project_name: project,
+            provider_id_on_disk: None,
             resume: false,
         })
     })
@@ -260,14 +255,24 @@ async fn drive_with_clis(
     schedule: &Value,
     run_id: i64,
     target: &SessionTarget,
-    claude_cli: &OsStr,
-    codex_cli: &OsStr,
+    clis: &ProviderClis,
 ) -> Result<Outcome, String> {
     let provider = schedule["provider_id"].as_str().unwrap_or("claude");
     match provider {
-        "claude" => drive_claude(s, schedule, &target.session_id, target.resume, claude_cli).await,
-        "codex" => drive_codex(s, schedule, run_id, target, codex_cli).await,
-        other => Err(format!("Provider {other} is unavailable for schedules in this build")),
+        "claude" => drive_claude(s, schedule, &target.session_id, target.resume, &clis.claude).await,
+        "codex" => drive_codex(s, schedule, run_id, target, &clis.codex).await,
+        "mock" => providers::drive_mock(schedule, target).await,
+        "cursor" => {
+            let exe = clis
+                .cursor
+                .as_deref()
+                .ok_or_else(|| "Provider \"cursor\" not found".to_owned())?;
+            providers::drive_cursor(s, schedule, run_id, target, exe).await
+        }
+        "antigravity" => {
+            providers::drive_antigravity(s, schedule, run_id, target, clis.agy.as_deref()).await
+        }
+        other => Err(format!("Provider \"{other}\" not found")),
     }
 }
 
@@ -443,7 +448,7 @@ async fn drive_codex(
             .await
             .map_err(|e| e.1)?;
         let home = account.as_ref().map(|(_, home)| home.clone());
-        if let (Some(dir), Some(thread_id)) = (&home, &target.codex_thread) {
+        if let (Some(dir), Some(thread_id)) = (&home, &target.provider_id_on_disk) {
             let (server, dir, cwd_buf, tid) = (
                 s.clone(),
                 std::path::PathBuf::from(dir),
@@ -474,7 +479,7 @@ async fn drive_codex(
         if let Some(ref model) = codex_model {
             params["model"] = json!(model);
         }
-        let method = if let Some(ref thread_id) = target.codex_thread {
+        let method = if let Some(ref thread_id) = target.provider_id_on_disk {
             params["threadId"] = json!(thread_id);
             "thread/resume"
         } else {
@@ -486,7 +491,7 @@ async fn drive_codex(
             .ok_or_else(|| "Codex returned no thread id".to_owned())?
             .to_owned();
         canonical = Some(thread.clone());
-        if target.codex_thread.is_none() {
+        if target.provider_id_on_disk.is_none() {
             let sched_id = schedule["id"].as_i64().unwrap_or(0);
             let chat_id = target.session_id.clone();
             let in_chat_sessions = target.in_chat_sessions;
@@ -905,14 +910,15 @@ for line in sys.stdin:
             .collect();
         assert!(frames5.iter().any(|f| f["method"] == "turn/interrupt"), "expected turn/interrupt: {frames5:?}");
 
-        // 6. Unsupported provider -> status="error".
+        // 6. Unknown / unavailable provider -> status="error" with TS exact error wording.
         let mut unsupported = sched5.clone();
-        unsupported["provider_id"] = json!("antigravity");
+        unsupported["provider_id"] = json!("no-such-provider");
+        unsupported["session_id"] = Value::Null;
         let (_, run6) = run_once("FIRST", 10_000);
         execute_with_clis(&server, &unsupported, run6, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
         let (status6, _, _, err6, _, _) = fetch_run(run6);
         assert_eq!(status6, "error");
-        assert!(err6.as_deref().unwrap_or("").contains("unavailable for schedules"));
+        assert_eq!(err6.as_deref(), Some("Provider \"no-such-provider\" not found"));
     }
 
     #[cfg(unix)]
@@ -1043,5 +1049,355 @@ for line in sys.stdin:
             .collect();
         assert!(frames2.iter().any(|f| f["method"] == "thread/start"), "expected thread/start: {frames2:?}");
         assert!(!frames2.iter().any(|f| f["method"] == "turn/start"), "unexpected turn/start: {frames2:?}");
+    }
+
+    #[tokio::test]
+    async fn mock_and_unknown_providers_match_ts_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let server = crate::test_server(&home);
+        let insert_sched = |provider: &str, prompt: &str, timeout_ms: i64| -> (i64, Value, i64) {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT OR IGNORE INTO projects(name,path,sort_order) VALUES('mp',?,0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Mock job','0 0 1 1 ?',?,?,'placeholder','bypassPermissions',?,1,'prompt')",
+                rusqlite::params![provider, proj.to_str().unwrap(), timeout_ms],
+            )
+            .unwrap();
+            let sid = db.last_insert_rowid();
+            db.execute("UPDATE schedules SET prompt=?1 WHERE id=?2", rusqlite::params![prompt, sid])
+                .unwrap();
+            let sched = super::super::store::get(&db, sid).unwrap().unwrap();
+            db.execute(
+                "INSERT INTO schedule_runs(schedule_id, status, session_id, started_at) VALUES(?1, 'running', ?2, ?3)",
+                rusqlite::params![sid, sched["session_id"].as_str(), super::super::store::iso_now()],
+            )
+            .unwrap();
+            (sid, sched, db.last_insert_rowid())
+        };
+        let fetch = |run_id: i64| -> (String, Option<String>, Option<String>, Option<String>) {
+            let db = server._db_anchor.lock().unwrap();
+            db.query_row(
+                "SELECT status, output_truncated, error, session_id FROM schedule_runs WHERE id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let clis = ProviderClis {
+            claude: "/no-claude".into(),
+            codex: "/no-codex".into(),
+            cursor: None,
+            agy: None,
+            agy_available: false,
+        };
+
+        // 1. Mock provider succeeds with TS response + code block when prompt mentions "code", and reuses session.
+        let (sid1, sched1, run1) = insert_sched("mock", "show an example code snippet", 10_000);
+        execute_with_provider_clis(&server, &sched1, run1, &clis).await;
+        let (st1, out1, err1, sess1) = fetch(run1);
+        assert_eq!(st1, "done", "err={err1:?}");
+        assert!(err1.is_none());
+        let text1 = out1.unwrap_or_default();
+        assert!(text1.contains("function hello()"), "missing code block: {text1:?}");
+        assert!(sess1.is_some());
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let prov: String = db
+                .query_row("SELECT provider FROM other_chat_providers WHERE id=?", [sess1.as_deref().unwrap()], |r| r.get(0))
+                .unwrap();
+            assert_eq!(prov, "mock");
+        }
+
+        // Second run on same mock schedule reuses session_id and times out cleanly when timeout_ms is tiny.
+        let (sched1b, run1b) = {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("UPDATE schedules SET timeout_ms=80, prompt='quick ping' WHERE id=?", [sid1]).unwrap();
+            let sched = super::super::store::get(&db, sid1).unwrap().unwrap();
+            db.execute(
+                "INSERT INTO schedule_runs(schedule_id, status, session_id, started_at) VALUES(?1, 'running', ?2, ?3)",
+                rusqlite::params![sid1, sched["session_id"].as_str(), super::super::store::iso_now()],
+            )
+            .unwrap();
+            (sched, db.last_insert_rowid())
+        };
+        execute_with_provider_clis(&server, &sched1b, run1b, &clis).await;
+        let (st1b, _, err1b, sess1b) = fetch(run1b);
+        assert_eq!(st1b, "error");
+        assert_eq!(err1b.as_deref(), Some("Timed out after 80ms (aborted)"));
+        assert_eq!(sess1b, sess1);
+
+        // 2. Unregistered cursor / antigravity / unknown provider fail BEFORE creating any chat session.
+        for missing in ["cursor", "antigravity", "bogus"] {
+            let (sid, sched, run_id) = insert_sched(missing, "hi", 10_000);
+            execute_with_provider_clis(&server, &sched, run_id, &clis).await;
+            let (st, _, err, sess) = fetch(run_id);
+            assert_eq!(st, "error");
+            assert_eq!(err.as_deref(), Some(format!("Provider \"{missing}\" not found").as_str()));
+            assert!(sess.is_none(), "missing provider {missing} must not create a session");
+            let db = server._db_anchor.lock().unwrap();
+            let saved_sid: Option<String> = db
+                .query_row("SELECT session_id FROM schedules WHERE id=?", [sid], |r| r.get(0))
+                .unwrap();
+            assert!(saved_sid.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cursor_and_antigravity_prompt_schedules_resume_handle_errors_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        let agy_home = dir.path().join("agy-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&agy_home).unwrap();
+
+        let server = crate::test_server(&home);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let _ = crate::antigravity::accounts(&db).unwrap();
+            db.execute(
+                "INSERT INTO antigravity_accounts(id, label, home, status) VALUES('test-agy', 'Test Agy', ?, 'active')",
+                [agy_home.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        let mk_sched = |provider: &str| -> i64 {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT OR IGNORE INTO projects(name,path,sort_order) VALUES('prov-p',?,0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,permission_mode,timeout_ms,enabled,kind)
+                 VALUES('Prov job','0 0 1 1 *',?,?,'HELLO','bypassPermissions',10000,1,'prompt')",
+                rusqlite::params![provider, proj.to_str().unwrap()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        let start_run = |sched_id: i64, prompt: &str, perm: &str, timeout_ms: i64| -> (Value, i64) {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "UPDATE schedules SET prompt=?1, permission_mode=?2, timeout_ms=?3 WHERE id=?4",
+                rusqlite::params![prompt, perm, timeout_ms, sched_id],
+            )
+            .unwrap();
+            let sched = super::super::store::get(&db, sched_id).unwrap().unwrap();
+            db.execute(
+                "INSERT INTO schedule_runs(schedule_id, status, session_id, started_at) VALUES(?1, 'running', ?2, ?3)",
+                rusqlite::params![sched_id, sched["session_id"].as_str(), super::super::store::iso_now()],
+            )
+            .unwrap();
+            (sched, db.last_insert_rowid())
+        };
+        let fetch = |run_id: i64| -> (String, Option<String>, Option<String>, Option<String>) {
+            let db = server._db_anchor.lock().unwrap();
+            db.query_row(
+                "SELECT status, output_truncated, error, session_id FROM schedule_runs WHERE id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+
+        // 1. Cursor stub: echoes resume flag & prompt, fails on FAIL, sleeps on SLOW.
+        let fake_cursor = dir.path().join("fake-cursor.sh");
+        std::fs::write(
+            &fake_cursor,
+            "#!/bin/sh\n\
+             resume=none\n\
+             prompt=''\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --resume=*) resume=${1#--resume=} ;;\n\
+                 -p) shift; prompt=$1 ;;\n\
+               esac\n\
+               shift\n\
+             done\n\
+             printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cur-cli-1\"}\\n'\n\
+             if [ \"$prompt\" = SLOW ]; then\n\
+               printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"slow-partial\"}]}}\\n'\n\
+               sleep 10\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$prompt\" = FAIL ]; then\n\
+               printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"before-fail\"}]}}\\n'\n\
+               exit 1\n\
+             fi\n\
+             printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"CUR:%s:%s\"}]}}\\n' \"$resume\" \"$prompt\"\n",
+        )
+        .unwrap();
+        let mut p = std::fs::metadata(&fake_cursor).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&fake_cursor, p).unwrap();
+
+        // 2. Antigravity ACP stub: supports initialize, session/new, session/load, session/prompt,
+        //    permission request, max_tokens stopReason, and session/cancel.
+        let cancel_flag = dir.path().join("agy-cancelled.txt");
+        let fake_agy = dir.path().join("fake-agy.py");
+        std::fs::write(
+            &fake_agy,
+            r#"#!/usr/bin/python3
+import json, os, sys, threading
+from pathlib import Path
+cancel_flag = Path(__CANCEL__)
+home = Path(os.environ['HOME'])
+sid = 'agy-conv-1'
+cancel_ev = threading.Event()
+lock = threading.Lock()
+def send(o):
+    with lock:
+        sys.stdout.write(json.dumps(o) + '\n')
+        sys.stdout.flush()
+def write_tr(s):
+    d = home / '.gemini' / 'antigravity-cli' / 'brain' / s / '.system_generated' / 'logs'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / 'transcript.jsonl').write_text('{"type":"USER_INPUT","content":"hi"}\n')
+perm_ev = {}
+def handle_prompt(rid, params):
+    txt = ''.join(b.get('text','') for b in (params.get('prompt') or []) if b.get('type')=='text')
+    if txt == 'MAX_TOK':
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'half'}}}})
+        send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'max_tokens'}})
+        return
+    if txt == 'ASK_PERM':
+        ev = threading.Event(); box = {}
+        perm_ev[901] = (ev, box)
+        send({'jsonrpc':'2.0','id':901,'method':'session/request_permission','params':{'sessionId':sid,'options':[{'optionId':'allow-1','kind':'allow_once'}]}})
+        ev.wait(timeout=5)
+        out = (box.get('r') or {}).get('outcome') or {}
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'PERM:' + str(out.get('optionId') or out.get('outcome'))}}}})
+        send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})
+        return
+    if txt == 'SLOW':
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'waiting'}}}})
+        if cancel_ev.wait(timeout=5):
+            cancel_flag.write_text('cancelled')
+            send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'cancelled'}})
+        return
+    write_tr(sid)
+    send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'AGY:' + open_kind + ':' + txt}}}})
+    send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})
+open_kind = 'none'
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line)
+    if 'id' in m and 'method' not in m:
+        if m['id'] in perm_ev:
+            ev, box = perm_ev.pop(m['id'])
+            box['r'] = m.get('result')
+            ev.set()
+        continue
+    meth = m.get('method')
+    if meth == 'initialize':
+        send({'jsonrpc':'2.0','id':m['id'],'result':{}})
+    elif meth == 'session/new':
+        open_kind = 'new'
+        send({'jsonrpc':'2.0','id':m['id'],'result':{'sessionId':sid,'models':{'currentModelId':'m1'},'modes':{'currentModeId':'default'}}})
+    elif meth == 'session/load':
+        open_kind = 'load'
+        send({'jsonrpc':'2.0','id':m['id'],'result':{'sessionId':m['params']['sessionId'],'models':{'currentModelId':'m1'},'modes':{'currentModeId':'default'}}})
+    elif meth == 'session/prompt':
+        threading.Thread(target=handle_prompt, args=(m['id'], m.get('params') or {}), daemon=True).start()
+    elif meth == 'session/cancel':
+        cancel_ev.set()
+"#
+            .replace("__CANCEL__", &format!("{:?}", cancel_flag.to_str().unwrap())),
+        )
+        .unwrap();
+        let mut p2 = std::fs::metadata(&fake_agy).unwrap().permissions();
+        p2.set_mode(0o755);
+        std::fs::set_permissions(&fake_agy, p2).unwrap();
+
+        let clis = ProviderClis {
+            claude: "/no-claude".into(),
+            codex: "/no-codex".into(),
+            cursor: Some(fake_cursor.clone()),
+            agy: Some(fake_agy.clone()),
+            agy_available: true,
+        };
+
+        // Cursor: Run 1 (new) -> Run 2 (resumes cur-cli-1) -> FAIL -> SLOW timeout.
+        let cur_id = mk_sched("cursor");
+        let (sc1, r1) = start_run(cur_id, "ONE", "bypassPermissions", 10_000);
+        execute_with_provider_clis(&server, &sc1, r1, &clis).await;
+        let (st, out, err, _) = fetch(r1);
+        assert_eq!(st, "done", "err={err:?}");
+        assert_eq!(out.as_deref(), Some("CUR:none:ONE"));
+
+        let (sc2, r2) = start_run(cur_id, "TWO", "bypassPermissions", 10_000);
+        execute_with_provider_clis(&server, &sc2, r2, &clis).await;
+        let (st, out, err, _) = fetch(r2);
+        assert_eq!(st, "done", "err={err:?}");
+        assert_eq!(out.as_deref(), Some("CUR:cur-cli-1:TWO"));
+
+        let (sc3, r3) = start_run(cur_id, "FAIL", "bypassPermissions", 10_000);
+        execute_with_provider_clis(&server, &sc3, r3, &clis).await;
+        let (st, out, err, _) = fetch(r3);
+        assert_eq!(st, "error");
+        assert_eq!(out.as_deref(), Some("before-fail"));
+        assert_eq!(err.as_deref(), Some("result: error_during_execution"));
+
+        let (sc4, r4) = start_run(cur_id, "SLOW", "bypassPermissions", 500);
+        execute_with_provider_clis(&server, &sc4, r4, &clis).await;
+        let (st, _, err, _) = fetch(r4);
+        assert_eq!(st, "error");
+        assert_eq!(err.as_deref(), Some("Timed out after 500ms (aborted)"));
+
+        // Antigravity: Run 1 (session/new) -> Run 2 (session/load) -> ASK_PERM bypass -> ASK_PERM default timeout -> MAX_TOK -> SLOW cancel.
+        let ag_id = mk_sched("antigravity");
+        let (sa1, ar1) = start_run(ag_id, "FIRST", "bypassPermissions", 10_000);
+        execute_with_provider_clis(&server, &sa1, ar1, &clis).await;
+        let (st, out, err, _) = fetch(ar1);
+        assert_eq!(st, "done", "err={err:?}");
+        assert_eq!(out.as_deref(), Some("AGY:new:FIRST"));
+
+        let (sa2, ar2) = start_run(ag_id, "SECOND", "bypassPermissions", 10_000);
+        execute_with_provider_clis(&server, &sa2, ar2, &clis).await;
+        let (st, out, err, _) = fetch(ar2);
+        assert_eq!(st, "done", "err={err:?}");
+        assert_eq!(out.as_deref(), Some("AGY:load:SECOND"));
+
+        let (sa3, ar3) = start_run(ag_id, "ASK_PERM", "bypassPermissions", 10_000);
+        execute_with_provider_clis(&server, &sa3, ar3, &clis).await;
+        let (st, out, err, _) = fetch(ar3);
+        assert_eq!(st, "done", "err={err:?}");
+        assert_eq!(out.as_deref(), Some("PERM:allow-1"));
+
+        let (sa4, ar4) = start_run(ag_id, "ASK_PERM", "default", 400);
+        execute_with_provider_clis(&server, &sa4, ar4, &clis).await;
+        let (st, _, err, _) = fetch(ar4);
+        assert_eq!(st, "error");
+        assert_eq!(err.as_deref(), Some("Timed out after 400ms (aborted)"));
+
+        let (sa5, ar5) = start_run(ag_id, "MAX_TOK", "bypassPermissions", 10_000);
+        execute_with_provider_clis(&server, &sa5, ar5, &clis).await;
+        let (st, out, err, _) = fetch(ar5);
+        assert_eq!(st, "error");
+        assert_eq!(out.as_deref(), Some("half"));
+        assert_eq!(err.as_deref(), Some("Antigravity stopped: the reply reached its length limit."));
+
+        let (sa6, ar6) = start_run(ag_id, "SLOW", "bypassPermissions", 500);
+        execute_with_provider_clis(&server, &sa6, ar6, &clis).await;
+        let (st, _, err, _) = fetch(ar6);
+        assert_eq!(st, "error");
+        assert_eq!(err.as_deref(), Some("Timed out after 500ms (aborted)"));
+        assert_eq!(std::fs::read_to_string(&cancel_flag).ok().as_deref(), Some("cancelled"));
     }
 }

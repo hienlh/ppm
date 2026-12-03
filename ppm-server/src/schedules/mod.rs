@@ -10,6 +10,7 @@ mod notify;
 pub(crate) mod owner;
 mod problem;
 pub(crate) mod proposals;
+mod providers;
 mod run;
 mod run_block;
 pub(crate) use run_block::neutralize_ppm_tags;

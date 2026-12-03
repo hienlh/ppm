@@ -1,5 +1,5 @@
 use super::{
-    connection::agy_command,
+    connection::{agy_command, apply_agy_env},
     history::map_tool_call,
     models::AgyModels,
 };
@@ -210,9 +210,26 @@ impl AcpClient {
         account_home: bool,
         store_args: &[String],
     ) -> Result<Self, String> {
-        let mut cmd = agy_command(home, account_home).ok_or_else(|| {
-            "Antigravity's command-line tool (agy) was not found. Install it and sign in with `agy acp --login`, then send the message again.".to_string()
-        })?;
+        Self::spawn_with_exe(None, cwd, home, account_home, store_args)
+    }
+
+    pub fn spawn_with_exe(
+        exe_override: Option<&Path>,
+        cwd: &Path,
+        home: Option<&Path>,
+        account_home: bool,
+        store_args: &[String],
+    ) -> Result<Self, String> {
+        let mut cmd = match exe_override {
+            Some(exe) => {
+                let mut c = tokio::process::Command::new(exe);
+                apply_agy_env(&mut c, home, account_home);
+                c
+            }
+            None => agy_command(home, account_home).ok_or_else(|| {
+                "Antigravity's command-line tool (agy) was not found. Install it and sign in with `agy acp --login`, then send the message again.".to_string()
+            })?,
+        };
         cmd.arg("acp")
             .args(store_args)
             .current_dir(cwd)
