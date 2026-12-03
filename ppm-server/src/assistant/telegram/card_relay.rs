@@ -185,6 +185,8 @@ pub struct Relay {
     pub scrubber: Option<TurnSecretScrubber>,
     /// User's timezone for notice timestamps.
     pub zone: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// The assistant's clock (`assistantClock`): what "today" means when an end line places an answer in time.
+    pub clock: Arc<dyn Clock>,
     /// Rewrites a task-changes card's body per project detail (`task_card_extras::card_for_telegram`).
     pub rewrite_card: Option<Arc<dyn Fn(&Value) -> Value + Send + Sync>>,
     /// Extra `Open chat` links and `Undo` buttons PPM Tasks adds under a card (`task_card_extras::task_card_extras`).
@@ -999,7 +1001,7 @@ impl Sink for Relay {
             format_manager_card(Self::view(shown, base.as_deref()), (self.detail_of)(card)).html
         };
         let zone = self.zone.as_ref().and_then(|f| f());
-        let end = card_end_line_with(card, &EndLineOptions { detail: (self.detail_of)(card), zone: zone.as_deref(), now: None });
+        let end = card_end_line_with(card, &EndLineOptions { detail: (self.detail_of)(card), zone: zone.as_deref(), now: Some(self.clock.now()) });
         let html = format!("{body}\n\n{end}");
         let reachable = (self.recipients)();
         for (chat, message_id) in self.store.refs(id) {
@@ -1346,6 +1348,7 @@ mod tests {
             open_cards: None,
             scrubber: None,
             zone: None,
+            clock: Arc::new(SystemClock),
             rewrite_card: None,
             task_extras: None,
             prime_paths: None,
@@ -1836,5 +1839,43 @@ mod tests {
         assert_eq!(err.encode_utf16().count(), 300);
         assert_eq!(err, long_why[..300]);
         assert!(updated > 10);
+    }
+
+    /// A clock the test moves.
+    struct MovedClock(std::sync::atomic::AtomicI64);
+    impl Clock for MovedClock {
+        fn now(&self) -> i64 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn set_timer(&self, _f: Box<dyn FnOnce() + Send>, _ms: i64) -> Cancel {
+            Box::new(|| {})
+        }
+    }
+
+    #[tokio::test]
+    async fn the_end_line_places_the_answer_on_the_assistants_clock() {
+        // 2026-12-01T13:33:12Z, answered on Telegram; the end line is written the same day, then two days on.
+        const AT: i64 = 1_796_131_992_000;
+        let mut r = rig(vec!["5"], Detail::Full);
+        r.relay.zone = Some(Arc::new(|| Some("Asia/Saigon".into())));
+        let clock = Arc::new(MovedClock(std::sync::atomic::AtomicI64::new(AT + 60_000)));
+        r.relay.clock = clock.clone();
+        let mut sent = decision("c9");
+        sent["payload"] = json!({"options":[{"id":"a","label":"Red"},{"id":"b","label":"Blue"}]});
+        r.relay.send(&[sent.clone()], None);
+        r.relay.queue.when_idle().await;
+
+        let mut pressed = sent;
+        pressed["status"] = json!("answered");
+        pressed["okOffered"] = json!(false);
+        pressed["answer"] = json!({"by":"user","channel":"telegram","at":AT,"choice":{"id":"b","label":"Blue"}});
+        r.relay.changed(&pressed);
+        clock.0.store(AT + 2 * 86_400_000, std::sync::atomic::Ordering::SeqCst);
+        r.relay.changed(&pressed);
+        r.relay.queue.when_idle().await;
+        let edits = r.fake.sent("editMessageText");
+        assert_eq!(edits.len(), 2);
+        assert!(edits[0]["text"].as_str().unwrap().ends_with("<i>on Telegram · 20:33</i>"), "{}", edits[0]["text"]);
+        assert!(edits[1]["text"].as_str().unwrap().ends_with("<i>on Telegram · 1 Dec 20:33</i>"), "{}", edits[1]["text"]);
     }
 }
