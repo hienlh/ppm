@@ -15,6 +15,10 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/approval-rules", get(list))
         .route("/api/approval-rules/enabled", put(set_enabled))
+        .route(
+            "/api/approval-rules/hard-limits-in-bypass",
+            put(set_hard_limits_in_bypass),
+        )
         .route("/api/approval-rules/{id}", delete(remove))
         .route("/api/settings/approval-rules", get(project_rules).delete(remove_project_rule))
 }
@@ -48,9 +52,31 @@ async fn list(State(s): State<Server>) -> Reply {
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ok(json!({ "enabled": enabled(c)?, "rules": rules })))
+        Ok(ok(json!({
+            "enabled": enabled(c)?,
+            "rules": rules,
+            "hardLimitsInBypass": crate::smart_approval::hard_limits_in_bypass::hard_limits_in_bypass(c),
+        })))
     })
     .await
+}
+
+async fn set_hard_limits_in_bypass(State(s): State<Server>, body: Bytes) -> Reply {
+    let Ok(body) = json_body(&body) else {
+        return Err(bad("Expected a JSON body"));
+    };
+    let Some(on) = body.get("enabled").and_then(Value::as_bool) else {
+        return Err(bad("enabled must be true or false"));
+    };
+    let events = s.clone();
+    let reply = db(s, move |c| {
+        crate::smart_approval::hard_limits_in_bypass::set_hard_limits_in_bypass(c, on)?;
+        let now = crate::smart_approval::hard_limits_in_bypass::hard_limits_in_bypass(c);
+        Ok(ok(json!({ "hardLimitsInBypass": now })))
+    })
+    .await?;
+    tell(&events);
+    Ok(reply)
 }
 
 async fn set_enabled(State(s): State<Server>, body: Bytes) -> Reply {

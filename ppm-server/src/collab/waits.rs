@@ -68,6 +68,12 @@ impl Waits {
             rx,
         })
     }
+    pub(crate) fn is_waiting(&self, caller: &str, target: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .contains_key(&(caller.to_owned(), target.to_owned()))
+    }
     pub(crate) fn settle(&self, caller: &str, target: Option<&str>, outcome: Value) -> usize {
         let mut waits = self.0.lock().unwrap();
         let keys: Vec<_> = waits
@@ -175,6 +181,8 @@ mod tests {
     async fn turn_end_and_stop_are_scoped_to_the_delivery() {
         let waits = Waits::default();
         let first = waits.start("caller", "child", "one").unwrap();
+        assert!(waits.is_waiting("caller", "child"));
+        assert!(!waits.is_waiting("child", "caller"));
         assert!(waits.start("caller", "child", "two").is_err());
         waits.turn_ended("child", "older-turn");
         assert!(waits.start("caller", "child", "two").is_err());

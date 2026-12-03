@@ -32,6 +32,8 @@ const CORE_SETTINGS_KEYS: &[&str] = &[
     "log_level",
     "query_audit",
     "remembered_approvals",
+    "smart_approvals",
+    "hard_limits_in_bypass",
     "session_trace",
     "share_host",
     "tunnel",
@@ -47,7 +49,7 @@ const CORE_SETTINGS_KEYS: &[&str] = &[
 const PROXY_CONFIG_KEYS: &[&str] = &["proxy_enabled", "proxy_auth_key"];
 
 /// Dead TS migration/feature keys that Rust never reads.
-const OBSOLETE_CONFIG_KEYS: &[&str] = &["ppmbot_migrated", "smart_approvals"];
+const OBSOLETE_CONFIG_KEYS: &[&str] = &["ppmbot_migrated"];
 
 /// Normalizes a TS `config.value` string into valid JSON text for Rust's
 /// `settings(key, value)`. TS stores most rows as JSON (`{...}`, `"info"`,

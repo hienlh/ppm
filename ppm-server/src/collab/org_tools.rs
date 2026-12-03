@@ -734,6 +734,7 @@ mod tests {
                 tool: "ppm:session_collab",
                 input: &json!({"kind": "org", "action": "update_member"}),
                 project_path: "/p/a",
+                hard_limits: &[],
             }
         )
         .is_none());
