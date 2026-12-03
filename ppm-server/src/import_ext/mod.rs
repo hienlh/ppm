@@ -1,5 +1,6 @@
 //! Extended snapshot importers for the 10 cutover families.
 pub(crate) mod schedules;
+pub(crate) mod tasks;
 
 use crate::{
     import::{ImportCtx, ImportReport},
@@ -23,6 +24,17 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     report.add_count("schedule_chats", s.chats);
     report.add_count("schedule_ai_turns", s.ai_turns);
     report.add_count("schedule_runtime", s.runtime);
+    let t = tasks::import_db(ctx.source, ctx.tx)?;
+    report.add_count("task_projects", t.projects);
+    report.add_count("task_statuses", t.statuses);
+    report.add_count("task_members", t.members);
+    report.add_count("task_field_defs", t.field_defs);
+    report.add_count("tasks", t.tasks);
+    report.add_count("task_links", t.links);
+    report.add_count("task_link_state", t.link_state);
+    report.add_count("task_child_checks", t.child_checks);
+    report.add_count("task_history", t.history);
+    report.add_count("task_settings", t.settings);
     Ok(())
 }
 
@@ -91,6 +103,32 @@ pub(crate) fn copy_table(
         }
         insert.execute(rusqlite::params_from_iter(values.iter()))?;
         count += 1;
+    }
+    Ok(count)
+}
+
+/// Copies named JSON/text rows verbatim from TS `config` into Rust `settings` without logging values.
+pub(crate) fn copy_config_keys(
+    src: &Connection,
+    tx: &Connection,
+    keys: &[&str],
+) -> Result<usize> {
+    if !table_exists(src, "config")? {
+        return Ok(0);
+    }
+    let mut select = src.prepare("SELECT value FROM config WHERE key=?1")?;
+    let mut upsert = tx.prepare(
+        "INSERT INTO settings(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    )?;
+    let mut count = 0usize;
+    for &key in keys {
+        let mut rows = select.query([key])?;
+        if let Some(r) = rows.next()? {
+            let raw: String = r.get(0)?;
+            upsert.execute(rusqlite::params![key, raw])?;
+            count += 1;
+        }
     }
     Ok(count)
 }
