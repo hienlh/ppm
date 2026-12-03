@@ -15,7 +15,10 @@ const writeStatus = (obj) => {
     else writeFileSync(p, typeof obj === "string" ? obj : JSON.stringify(obj));
   }
 };
+// The paired reference (b22b8718) predates `update_channel` (TS 76b70b9d1): its answer has no `channel`, ppm-rs's has,
+// and a stable machine is never offered a prerelease. Both are checked on ppm-rs alone below.
 const normalizeUpgrade = (r) => {
+  if (r.body?.data) delete r.body.data.channel;
   if (r.body?.data?.installMethod) {
     r.body.data.installMethod = ["bun", "binary"].includes(r.body.data.installMethod) ? "<method>" : r.body.data.installMethod;
   }
@@ -51,7 +54,6 @@ for (const [label, data] of [
   ["same recorded version", { availableVersion: "0.26.48" }],
   ["same version prerelease", { availableVersion: "0.26.48-beta.1" }],
   ["newer recorded version", { availableVersion: "0.26.99" }],
-  ["newer prerelease version", { availableVersion: "0.27.0-beta.1" }],
 ]) {
   writeStatus(data);
   await compare(`status.json: ${label}`, "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
@@ -77,6 +79,39 @@ await compare("newer status.json beats older registry", "/api/upgrade", "GET", u
 writeStatus({ availableVersion: "0.26.50" });
 await compare("newer registry beats older status.json", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
 writeStatus(null);
+
+// ---- update channel (76b70b9d1; ppm-rs only, the paired reference b22b8718 has none)
+{
+  const rsGet = async (path = "/api/upgrade") => (await call("rs", path)).body.data;
+  const channelOf = async () => (await rsGet()).channel;
+  check("a fresh machine is on the stable channel", (await channelOf()) === "stable", await rsGet());
+  writeStatus({ availableVersion: "0.27.0-beta.1" });
+  check("stable never offers a recorded prerelease", (await rsGet()).availableVersion === null, await rsGet());
+  await setPeer({ npmNext: "0.27.0-beta.2" });
+  check("stable ignores the next dist-tag on refresh", (await rsGet("/api/upgrade?refresh=1")).availableVersion === null, await rsGet());
+  const bad = await call("rs", "/api/upgrade/channel", "PUT", { channel: "canary" });
+  check("PUT /api/upgrade/channel refuses an unknown channel",
+    bad.status === 400 && bad.body.error === "channel must be one of: stable, beta", bad);
+  const none = await call("rs", "/api/upgrade/channel", "PUT", {});
+  check("PUT /api/upgrade/channel refuses a body with no channel", none.status === 400, none);
+  const beta = await call("rs", "/api/upgrade/channel", "PUT", { channel: "beta" });
+  check("PUT /api/upgrade/channel beta answers with the newest beta now",
+    beta.status === 200 && beta.body.data.channel === "beta" && beta.body.data.availableVersion === "0.27.0-beta.2",
+    beta);
+  writeStatus(null);
+  const betaNext = await rsGet("/api/upgrade?refresh=1");
+  check("beta follows next while it is newer than latest",
+    betaNext.channel === "beta" && betaNext.availableVersion === "0.27.0-beta.2", betaNext);
+  await setPeer({ npmVersion: "0.27.0", npmNext: "0.27.0-beta.4" });
+  check("beta takes a stable that has caught up with the beta line",
+    (await rsGet("/api/upgrade?refresh=1")).availableVersion === "0.27.0", await rsGet());
+  const back = await call("rs", "/api/upgrade/channel", "PUT", { channel: "stable" });
+  check("switching back to stable drops the beta record",
+    back.status === 200 && back.body.data.channel === "stable", back);
+  await setPeer({ npmVersion: "0.26.100", npmNext: null });
+  writeStatus(null);
+  check("the channel is stable again", (await channelOf()) === "stable", await rsGet());
+}
 
 // ---- binary upgrade apply (staged disposable copy in /scratch/upgrade-stage, fake GitHub + fake supervisor)
 const stageDir = "/scratch/upgrade-stage";
