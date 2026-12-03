@@ -339,12 +339,27 @@ const fake = Bun.serve({
     }
     if (fakeMode === "rpc-error") return Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "no such tool" } });
     if (fakeMode === "empty") return Response.json({ jsonrpc: "2.0", id: 1, result: {} });
+    // An answer that parses as JSON but is falsy is "no body" to the reference (`HTTP <status>`).
+    const rawBodies = { "null-body": "null", "false-body": "false", "zero-body": "0", "empty-string-body": '""', "string-body": '"hello"', "array-body": "[]" };
+    if (fakeMode in rawBodies) return new Response(rawBodies[fakeMode], { headers: { "Content-Type": "application/json" } });
+    const contents = {
+      "null-text": [{ type: "text", text: null }, { type: "text", text: "ok" }],
+      "missing-text": [{ type: "text" }, { type: "text", text: "ok" }],
+      "number-text": [{ type: "text", text: 5 }, { type: "text", text: 0 }, { type: "text", text: false }],
+    };
+    if (fakeMode in contents) return Response.json({ jsonrpc: "2.0", id: 1, result: { content: contents[fakeMode] } });
+    if (fakeMode === "string-error") return Response.json({ jsonrpc: "2.0", id: 1, error: "plain" });
+    if (fakeMode === "null-text-error") return Response.json({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ text: null }] } });
     return new Response("<html>boom</html>", { status: 502 });
   },
 });
 try {
   const env = { PPM_SPEC_URL: `http://127.0.0.1:${FAKE_MCP_PORT}/api/specs-mcp`, PPM_SPEC_TOKEN: "tok-123" };
-  for (const mode of ["ok", "tool-error", "rpc-error", "empty", "not-json"]) {
+  for (const mode of [
+    "ok", "tool-error", "rpc-error", "empty", "not-json",
+    "null-body", "false-body", "zero-body", "empty-string-body", "string-body", "array-body",
+    "null-text", "missing-text", "number-text", "string-error", "null-text-error",
+  ]) {
     fakeMode = mode;
     await same(`spec call, endpoint answers "${mode}"`, ["spec", "call", "task_done", '{"task":"1"}'], { env });
   }

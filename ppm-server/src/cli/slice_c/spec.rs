@@ -196,8 +196,11 @@ async fn call_tool(tool: &str, json_arg: Option<&str>) {
     )
     .await
     .unwrap_or_else(|e| did_not_answer(&e.to_string()));
-    let Ok(answer) = serde_json::from_slice::<Value>(&reply.body) else {
-        fail(&format!("HTTP {}", reply.status));
+    // `if (!body) fail("HTTP <status>")`: a body that is not JSON, or JSON that is falsy (`null`,
+    // `false`, `0`, `""`), is no answer.
+    let answer = match serde_json::from_slice::<Value>(&reply.body) {
+        Ok(v) if js_truthy(&v) => v,
+        _ => fail(&format!("HTTP {}", reply.status)),
     };
     if let Some(err) = answer.get("error").filter(|e| js_truthy(e)) {
         fail(&js_field(err, "message"));
@@ -206,7 +209,11 @@ async fn call_tool(tool: &str, json_arg: Option<&str>) {
         .as_array()
         .map(|c| {
             c.iter()
-                .map(|x| x.get("text").map_or_else(String::new, crate::basic::settings_config::js_string))
+                // `c.text ?? ""`: absent and `null` both read as empty.
+                .map(|x| match x.get("text") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(t) => crate::basic::settings_config::js_string(t),
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         })
