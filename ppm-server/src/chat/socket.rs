@@ -4252,9 +4252,19 @@ impl Turn {
         let (gate_cancel_init, mut gate_cancel_rx) = tokio::sync::watch::channel(false);
         let mut gate_cancel = GateCancelOnDrop(gate_cancel_init);
         let mut gate_gen: u64 = 0;
+        let mut nested_spy = super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id)
+            .ok()
+            .map(|p| crate::basic::subagent_merge::NestedSubagentSpy::new(p.with_extension("")));
+        let mut nested_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        nested_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         'frames: loop {
             tokio::select! {
+                _ = nested_tick.tick(), if nested_spy.as_ref().is_some_and(|s| !s.is_empty()) => {
+                    if let Some(spy) = nested_spy.as_mut() {
+                        for child in spy.tick() { self.emit(child); }
+                    }
+                }
                 Some((completion_gen, gate_done)) = gate_rx.recv() => {
                     if completion_gen != gate_gen || *gate_cancel_rx.borrow() {
                         continue;
@@ -4331,7 +4341,12 @@ impl Turn {
                     interrupted_for_queue=true;
                     conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;
                 }
-                input=rx.recv(false)=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
+                input=rx.recv(false)=>{let Some(v)=input else{
+                    if let Some(spy) = nested_spy.as_mut() {
+                        for child in spy.stop_all() { self.emit(child); }
+                    }
+                    return Ok(())
+                };match v["type"].as_str(){
                     Some("cancel")=>{let _ = gate_cancel.0.send(true);self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
                         {let mut trace=self.trace.lock().unwrap();trace.server(json!({"type":"turn_aborted","reason":"ws_cancel"}));trace.claude_stopped(&self.id);}
                         self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");
@@ -4363,6 +4378,9 @@ impl Turn {
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         {let mut state=self.state.lock().unwrap();self.cards.lock().unwrap().clear_all(&mut state,&self.events,"cancelled",true);}
                         {let mut p=self.preview.lock().unwrap();p.warm=false;p.teardown_reason=Some("ws_cancel".into());}
+                        if let Some(spy) = nested_spy.as_mut() {
+                            for child in spy.stop_all() { self.emit(child); }
+                        }
                         self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
@@ -4643,6 +4661,9 @@ impl Turn {
                                     let (id,user,recorded_turn,answer,tools)=(self.id.clone(),std::mem::take(&mut active_content),turn.clone(),std::mem::take(&mut answer),std::mem::take(&mut tools));
                                     api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
                                 }
+                                if let Some(spy) = nested_spy.as_mut() {
+                                    for child in spy.stop_all() { self.emit(child); }
+                                }
                                 self.claude_done(done);return Ok(()) }
                             }
                         }
@@ -4681,7 +4702,12 @@ impl Turn {
                         }
                         if subtype == "task_notification" && terminal {
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                            if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":status}));}
+                            if let Some(uid)=f["tool_use_id"].as_str().filter(|s|!s.is_empty()){
+                                if let Some(spy)=nested_spy.as_mut(){
+                                    for child in spy.stop_card(uid){self.emit(child);}
+                                }
+                                self.emit(json!({"type":"subagent_status","toolUseId":uid,"status":status}));
+                            }
                             if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
                         }
                     }
@@ -4734,8 +4760,16 @@ impl Turn {
                         }).await.map_err(|e|io::Error::other(e.1))?;
                         self.started=true;
                     }
-                    Some("stream_event") if f["event"]["delta"]["type"]=="text_delta"=>{if let Some(delta)=f["event"]["delta"]["text"].as_str(){answer.push_str(delta);}
-                        self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":f["event"]["delta"]["text"]}));}
+                    Some("stream_event") if f["event"]["delta"]["type"]=="text_delta"=>{
+                        let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
+                        if parent_id.is_none() {
+                            if let Some(delta)=f["event"]["delta"]["text"].as_str(){answer.push_str(delta);}
+                            self.emit(json!({"type":"phase_changed","phase":"streaming"}));
+                        }
+                        let mut ev = json!({"type":"text","content":f["event"]["delta"]["text"]});
+                        if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
+                        self.emit(ev);
+                    }
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
                         if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="capture-write" {
@@ -4989,13 +5023,49 @@ impl Turn {
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some(kind@("assistant"|"user"))=>{
-                        if kind=="assistant" && f["parent_tool_use_id"].is_null() && f["error"].is_null(){progressed=true;}
-                        if kind=="assistant" && f["parent_tool_use_id"].is_null(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
+                        let parent_id = f["parent_tool_use_id"].as_str().filter(|s| !s.is_empty());
+                        if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
+                        if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
                         for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
-                        Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__") || n.starts_with("mcp__ppm-sessions__") || n=="mcp__ppm-design__design_check"{if let Some(id)=block["id"].as_str(){ppm_mcp_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
+                        Some("tool_use")=>{
+                            let name = block["name"].as_str().unwrap_or("");
+                            let uid = block["id"].as_str().unwrap_or("");
+                            if parent_id.is_none() {
+                                if !name.is_empty() {
+                                    tools.push(name.to_owned());
+                                    if name.starts_with("mcp__ppm-db__") || name.starts_with("mcp__ppm-sessions__") || name=="mcp__ppm-design__design_check"{
+                                        if !uid.is_empty(){ppm_mcp_calls.insert(uid.to_owned());}
+                                    }
+                                }
+                                if matches!(name, "Agent" | "Task") && !uid.is_empty() {
+                                    if let Some(spy) = nested_spy.as_mut() { spy.start_card(uid); }
+                                }
+                            }
+                            let mut ev = json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]});
+                            if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
+                            self.emit(ev);
+                        },
                         Some("tool_result")=>{
                             let uid = block["tool_use_id"].as_str().unwrap_or("");
-                            let mut ev = json!({"type":"tool_result","output":if ppm_mcp_calls.remove(uid) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]});
+                            let output = if parent_id.is_none() && ppm_mcp_calls.remove(uid) && block["content"].is_array(){
+                                crate::design_mcp::transcript_content(&block["content"])
+                            }else{
+                                block["content"].clone()
+                            };
+                            if parent_id.is_none() && !uid.is_empty() {
+                                let out_text = output.as_str().map(str::to_owned).or_else(|| {
+                                    output.as_array().map(|arr| {
+                                        arr.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("")
+                                    })
+                                });
+                                if !crate::basic::subagent_merge::is_async_agent_launch_ack(out_text.as_deref()) {
+                                    if let Some(spy) = nested_spy.as_mut() {
+                                        for child in spy.stop_card(uid) { self.emit(child); }
+                                    }
+                                }
+                            }
+                            let mut ev = json!({"type":"tool_result","output":output,"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]});
+                            if let Some(pid) = parent_id { ev["parentToolUseId"] = json!(pid); }
                             if auto_approved_readonly.remove(uid) {
                                 ev["autoApproved"] = json!("readonly");
                             }
@@ -5062,6 +5132,9 @@ impl Turn {
                             p.background_followup_active = false;
                         }
                         if !live_tasks.is_empty(){continue;}
+                        if let Some(spy) = nested_spy.as_mut() {
+                            for child in spy.stop_all() { self.emit(child); }
+                        }
                         self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
                         let _=conn.finish().await;return Ok(())},
                     _=>{}

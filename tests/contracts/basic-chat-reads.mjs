@@ -187,4 +187,128 @@ await compare("pre-compact in an unknown project", "/api/project/nope/chat/pre-c
 await compare("pre-compact needs the login", c + "/pre-compact-messages?jsonlPath=x.jsonl", "GET", undefined, { login: false });
 
 check("the reference parsed the rich segment", (await call("ts", pre("ts", { before: S(2) }))).body.data?.length > 5, null);
+
+// ---- subagent transcript merging (<session>/subagents/*.jsonl) ----
+const subId = "abababab-0000-4000-8000-abababababab";
+const subTurnPromptId = "77777777-7777-4777-8777-777777777777";
+const subPlanChained = (id, cwd) => {
+  const steps = [
+    user("run nested subagent", { promptId: subTurnPromptId }),
+    reply("msg_sub_cards", [
+      { type: "tool_use", id: "toolu_sub_card", name: "Agent", input: { description: "reviewer" } },
+      { type: "tool_use", id: "toolu_empty_card", name: "Task", input: { description: "empty" } },
+    ]),
+    results([
+      { type: "tool_result", tool_use_id: "toolu_sub_card", content: "Async agent launched successfully. agentId: r1" },
+      { type: "tool_result", tool_use_id: "toolu_empty_card", content: "done" },
+    ]),
+    user("<task-notification><tool-use-id>toolu_sub_card</tool-use-id><status>completed</status></task-notification>"),
+    reply("msg_sub_fin", { type: "text", text: "all finished" }),
+  ];
+  const lines = [];
+  let prev = null;
+  for (const step of steps) {
+    const u = step.uuid ?? uuid();
+    lines.push(JSON.stringify({
+      parentUuid: prev,
+      isSidechain: false,
+      userType: "external",
+      cwd,
+      sessionId: id,
+      version: "2.1.0",
+      gitBranch: "main",
+      type: step.type,
+      uuid: u,
+      timestamp: stamp(),
+      ...step,
+    }));
+    prev = u;
+  }
+  return lines.join("\n") + "\n";
+};
+const writeSubagentsFixture = (side) => {
+  clock = Date.parse("2026-11-02T10:00:00.000Z");
+  counter = 900;
+  const mainFile = fileOf(side, subId);
+  writeFileSync(mainFile, subPlanChained(subId, roots[side]));
+  const subDir = projectsDir + slugOf(side) + "/" + subId + "/subagents";
+  mkdirSync(subDir, { recursive: true });
+  writeFileSync(subDir + "/agent-r1.meta.json", JSON.stringify({ agentType: "reviewer", toolUseId: "toolu_sub_card", spawnDepth: 1 }));
+  writeFileSync(
+    subDir + "/agent-r1.jsonl",
+    [
+      { type: "user", uuid: "u-r1-0", timestamp: "2026-11-02T10:01:00.000Z", message: { role: "user", content: "spawn prompt r1" } },
+      { type: "assistant", uuid: "a-r1-1", timestamp: "2026-11-02T10:01:01.000Z", message: { content: [{ type: "tool_use", id: "toolu_skill", name: "Skill", input: { skill: "review" } }] } },
+      { type: "user", uuid: "u-r1-1", timestamp: "2026-11-02T10:01:10.000Z", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_skill", content: "review ok" }] } },
+      { type: "assistant", uuid: "a-r1-2", timestamp: "2026-11-02T10:01:11.000Z", message: { content: [{ type: "text", text: "reviewer done" }] } },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+  );
+  writeFileSync(subDir + "/agent-n2.meta.json", JSON.stringify({ agentType: "general-purpose", parentAgentId: "r1", spawnDepth: 2 }));
+  writeFileSync(
+    subDir + "/agent-n2.jsonl",
+    [
+      { type: "user", uuid: "u-n2-0", timestamp: "2026-11-02T10:01:03.000Z", message: { role: "user", content: "spawn prompt n2" } },
+      { type: "assistant", uuid: "a-n2-1", timestamp: "2026-11-02T10:01:04.000Z", message: { content: [{ type: "tool_use", id: "toolu_grep", name: "Grep", input: { pattern: "needle" } }] } },
+      { type: "user", uuid: "u-n2-1", timestamp: "2026-11-02T10:01:05.000Z", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_grep", content: "found needle" }] } },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+  );
+  writeFileSync(subDir + "/agent-empty.meta.json", JSON.stringify({ toolUseId: "toolu_empty_card" }));
+  writeFileSync(subDir + "/agent-empty.jsonl", "");
+};
+writeSubagentsFixture("ts");
+writeSubagentsFixture("rs");
+
+await comparePaths("subagent merge in pre-compact-messages", {
+  ts: pre("ts", { jsonlPath: fileOf("ts", subId) }),
+  rs: pre("rs", { jsonlPath: fileOf("rs", subId) }),
+});
+await same("subagent merge in turn-window", S_(subId) + "/turn-window?turn=" + subTurnPromptId);
+await same("subagent tasks stay scoped to parent", S_(subId) + "/tasks");
+
+// GET /turn-window & GET /messages: verify Agent/Task cards carry identical transcriptAvailable, bgStatus, and interleaved children
+const extractSubagentCards = (resp) => {
+  const msgs = resp.body?.data?.messages ?? [];
+  const cards = [];
+  for (const m of msgs) {
+    for (const ev of m.events ?? []) {
+      if (ev.type === "tool_use" && (ev.tool === "Agent" || ev.tool === "Task")) {
+        cards.push({
+          tool: ev.tool,
+          toolUseId: ev.toolUseId,
+          transcriptAvailable: ev.transcriptAvailable ?? null,
+          bgStatus: ev.bgStatus ?? null,
+          children: ev.children ?? null,
+        });
+      }
+    }
+  }
+  return cards;
+};
+const rsWindowResp = await call("rs", S_(subId) + "/turn-window?turn=" + subTurnPromptId);
+const rsWindowCards = extractSubagentCards(rsWindowResp);
+check(
+  "turn-window returns 200 with merged subagent children",
+  rsWindowResp.status === 200 &&
+    rsWindowCards.length === 2 &&
+    rsWindowCards[0].transcriptAvailable === true &&
+    rsWindowCards[0].children?.length === 5 &&
+    rsWindowCards[1].transcriptAvailable === true &&
+    rsWindowCards[1].children === null,
+  { status: rsWindowResp.status, cards: rsWindowCards },
+);
+const tsMsgCards = extractSubagentCards(await call("ts", S_(subId) + "/messages"));
+const rsMsgCards = extractSubagentCards(await call("rs", S_(subId) + "/messages"));
+check("subagent cards in GET /messages TS==Rust", JSON.stringify(tsMsgCards) === JSON.stringify(rsMsgCards), { ts: tsMsgCards, rs: rsMsgCards });
+check(
+  "subagent cards have interleaved depth-1/depth-2 children, transcriptAvailable, and bgStatus",
+  rsMsgCards.length === 2 &&
+    rsMsgCards[0].transcriptAvailable === true &&
+    rsMsgCards[0].bgStatus === "completed" &&
+    rsMsgCards[0].children?.map((e) => (e.type === "tool_use" ? `use:${e.tool}` : e.type === "tool_result" ? `res:${e.toolUseId}` : e.type)).join(",") ===
+      "use:Skill,use:Grep,res:toolu_grep,res:toolu_skill,text" &&
+    rsMsgCards[1].transcriptAvailable === true &&
+    rsMsgCards[1].children === null,
+  { ts: tsMsgCards, rs: rsMsgCards },
+);
+
 finish("basic-chat-reads");

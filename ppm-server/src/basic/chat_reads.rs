@@ -216,7 +216,8 @@ async fn tasks(State(s): State<Server>, Path((name, id)): Path<(String, String)>
     let outcome = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
         let real = validate_jsonl(&file.to_string_lossy())?;
         let lines = lines_of(&real).map_err(|e| e.to_string())?;
-        Ok(aggregate(&parse(&lines, &Options { before_uuid: None, one_segment: false })))
+        let session_dir = real.with_extension("");
+        Ok(aggregate(&parse(&lines, &Options { before_uuid: None, one_segment: false, session_dir: Some(&session_dir) })))
     })
     .await
     .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -282,7 +283,8 @@ async fn pre_compact(State(s): State<Server>, Path(name): Path<String>, RawQuery
         let lines = lines_of(&real).map_err(|e| e.to_string())?;
         let (from, to) = segment(&lines, before.as_deref());
         let window = &lines[from..to.max(from)];
-        let parsed = parse(window, &Options { before_uuid: before.as_deref(), one_segment: true });
+        let session_dir = real.with_extension("");
+        let parsed = parse(window, &Options { before_uuid: before.as_deref(), one_segment: true, session_dir: Some(&session_dir) });
         let mut messages: Vec<Value> = parsed.iter().map(Msg::to_value).collect();
         // Stamp each message with its turn, by record uuid, the way the history paths do.
         let id = real.file_stem().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
