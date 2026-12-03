@@ -107,6 +107,22 @@ async function same(label, args, opts = {}) {
   return r;
 }
 
+/**
+ * An error the reference lets escape as an uncaught exception: Bun prints a source excerpt and a
+ * stack that Rust cannot reproduce. Both must exit 1 with the same stdout and say the same error;
+ * Rust says it as `✗ <message>` (docs/deviations.md).
+ */
+async function escapes(label, args, message) {
+  const r = await both(args);
+  check(
+    "TS and RS both fail with " + message + ": " + label,
+    r.ts.exitCode === 1 && r.rs.exitCode === 1 && r.ts.stdout === r.rs.stdout &&
+      r.ts.stderr.includes("SQLiteError: " + message) && r.rs.stderr === "✗ " + message + "\n",
+    r,
+  );
+  return r;
+}
+
 async function waitFor(fn, timeoutMs = 15_000, stepMs = 100) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -271,6 +287,8 @@ await same("add an always-on script", ["schedule", "add", "--name", "forever", "
 await same("add a script with a mode that is not one", ["schedule", "add", "--name", "odd", "--project", "app", "--script", "tick.mjs", "--mode", "weird"]);
 await same("add a tick script with no cron", ["schedule", "add", "--name", "nocron", "--project", "app", "--script", "tick.mjs"]);
 await same("add by the project's path", (side) => ["schedule", "add", "--name", "bypath", "--project", app(side), "--cron", CRON, "--prompt", "x"]);
+const hugeAdd = await same("add a schedule that will be given an id past 2^53", ["schedule", "add", "--name", "huge", "--project", "app", "--cron", CRON, "--prompt", "x"]);
+const hugeFrom = /#(\d+)/.exec(hugeAdd.rs.stdout)?.[1];
 const listed = await same("list", ["schedule", "list"]);
 check(
   "the offline adds really made prompt, tick, always-on and by-path schedules",
@@ -292,6 +310,9 @@ for (const side of SIDES) {
   insert.run(1, "running", null, null, "2026-12-01T12:00:00.000Z", null);
   insert.run(1, "cancelled", 0.1, "stopped\nby the user", "2026-12-01T13:00:00.000Z", "2026-12-01T13:00:01.000Z");
   insert.run(1, "done", 12, null, "2026-12-01T13:00:00.000Z", "2026-12-01T13:00:09.000Z");
+  // An INTEGER PRIMARY KEY past 2^53 is still matched by Number("9007199254740992").
+  db.prepare("UPDATE schedules SET id = ? WHERE id = ?").run(9007199254740992n, Number(hugeFrom));
+  insert.run(9007199254740992n, "done", 1, null, "2026-12-02T10:00:00.000Z", "2026-12-02T10:00:01.000Z");
   db.close();
 }
 await same("list shows the newest run's status", ["schedule", "list"]);
@@ -306,6 +327,25 @@ await same("runs --limit 2", ["schedule", "runs", "1", "--limit", "2"]);
 await same("runs --limit 0 reads as 20", ["schedule", "runs", "1", "--limit", "0"]);
 await same("runs --limit abc reads as 20", ["schedule", "runs", "1", "--limit", "abc"]);
 await same("runs --limit -1 is every run", ["schedule", "runs", "1", "--limit", "-1"]);
+// Number(text) and SQLite's binding of the result: a limit that is infinite, fractional or past
+// int64 is a "datatype mismatch" the reference lets escape; any whole number inside int64 is a limit.
+for (const limit of ["1e999", "-1e999", "Infinity", "-Infinity", "9223372036854775808", "-9223372036854775809", "1.5", "-9223372036854775808", "0x10000000000000000"]) {
+  await escapes("runs --limit " + JSON.stringify(limit), ["schedule", "runs", "1", "--limit", limit], "datatype mismatch");
+}
+for (const limit of ["0x10", "1e18", "9223372036854774784", " 2 ", "1e1", "0b11", "-9223372036854774784"]) {
+  await same("runs --limit " + JSON.stringify(limit), ["schedule", "runs", "1", "--limit", limit]);
+}
+// Ids: any whole number inside int64 can name a row, even past 2^53; a number that rounds to one does too.
+for (const id of ["9007199254740992", "9007199254740993", "9.007199254740992e15", "9007199254740992.0", "9007199254740994", "1e999", "9223372036854775808", "-0", "0x1"]) {
+  await same("runs of id " + JSON.stringify(id), ["schedule", "runs", id]);
+}
+for (const side of SIDES) {
+  const dbFile = readdirSync(HOMES[side]).find((f) => /^ppm(-rs)?\.db$/.test(f));
+  const db = new Database(join(HOMES[side], dbFile));
+  db.prepare("DELETE FROM schedule_runs WHERE schedule_id = ?").run(9007199254740992n);
+  db.prepare("DELETE FROM schedules WHERE id = ?").run(9007199254740992n);
+  db.close();
+}
 await same("runs of a schedule with no runs", ["schedule", "runs", ids.later]);
 await same("runs of a schedule that is not there", ["schedule", "runs", "99"]);
 await same("runs of 1.5", ["schedule", "runs", "1.5"]);

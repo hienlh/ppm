@@ -83,18 +83,42 @@ pub(super) fn js_num(text: &str) -> f64 {
         "" => 0.0,
         "Infinity" | "+Infinity" => f64::INFINITY,
         "-Infinity" => f64::NEG_INFINITY,
-        _ => js_number(t).unwrap_or(f64::NAN),
+        _ => js_number(t).unwrap_or_else(|| too_big(t)),
     }
 }
 
-/// `db.getSchedule(Number(id))`: only a whole number can name a row.
-fn find_schedule(ctx: &CliContext, id: &str) -> Option<Value> {
-    let n = js_num(id);
-    if !n.is_finite() || n.fract() != 0.0 || n.abs() >= 9_007_199_254_740_992.0 {
-        return None;
+/// `js_number` answers `None` both for NaN and for a number past what an f64 holds; the second is
+/// ±Infinity in JavaScript (`Number("1e999")`, a hex literal of more than 64 bits).
+fn too_big(t: &str) -> f64 {
+    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0o", 8), ("0O", 8), ("0b", 2), ("0B", 2)] {
+        if let Some(digits) = t.strip_prefix(prefix) {
+            return if !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix)) { f64::INFINITY } else { f64::NAN };
+        }
     }
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let shaped = body.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && !body.contains(|c: char| c == '_' || c.is_alphabetic() && c != 'e' && c != 'E');
+    match t.parse::<f64>() {
+        Ok(f) if shaped && f.is_infinite() => f,
+        _ => f64::NAN,
+    }
+}
+
+/// A double of 2^63 or more, or of -2^63 or less, is not a row id or a `LIMIT` SQLite can take.
+const INT64_EDGE: f64 = 9_223_372_036_854_775_808.0;
+
+/// What SQLite does with a JavaScript number bound to an integer column or a `LIMIT`: a whole number
+/// inside int64 is that integer (even past 2^53, where a double still names it exactly); anything
+/// else — fractional, infinite, NaN, out of range — is no integer.
+fn as_sqlite_int(n: f64) -> Option<i64> {
+    (n.is_finite() && n.fract() == 0.0 && n > -INT64_EDGE && n < INT64_EDGE).then_some(n as i64)
+}
+
+/// `db.getSchedule(Number(id))`: only a whole number inside int64 can name a row.
+fn find_schedule(ctx: &CliContext, id: &str) -> Option<Value> {
+    let n = as_sqlite_int(js_num(id))?;
     let db = open_schedules_db(ctx)?;
-    store::get(&db, n as i64).unwrap_or_else(|e| fail(&e.to_string()))
+    store::get(&db, n).unwrap_or_else(|e| fail(&e.to_string()))
 }
 
 /// `getSchedule` or `✗ Schedule not found: <id>` (the id as typed).
@@ -381,12 +405,11 @@ async fn runs(ctx: CliContext, id: &str, limit: Option<&str>) {
     // `Number(opts.limit) || 20`
     let n = js_num(limit.unwrap_or("20"));
     let n = if n.is_nan() || n == 0.0 { 20.0 } else { n };
-    if !n.is_finite() || n.fract() != 0.0 {
-        // SQLite refuses a fractional LIMIT; the reference lets that error escape.
-        fail("datatype mismatch");
-    }
+    // SQLite refuses a LIMIT that is fractional, infinite or past int64; the reference lets that
+    // error escape.
+    let Some(n) = as_sqlite_int(n) else { fail("datatype mismatch") };
     let rows = open_schedules_db(&ctx)
-        .map(|db| store::runs(&db, s["id"].as_i64().unwrap_or(0), n as i64).unwrap_or_else(|e| fail(&e.to_string())))
+        .map(|db| store::runs(&db, s["id"].as_i64().unwrap_or(0), n).unwrap_or_else(|e| fail(&e.to_string())))
         .unwrap_or_default();
     if rows.is_empty() {
         println!("{C_DIM}No runs yet.{C_RESET}");
@@ -447,6 +470,30 @@ mod tests {
         assert!(js_num("abc").is_nan());
         assert!(js_num("1_0").is_nan());
         assert_eq!(js_num("-Infinity"), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn js_num_reads_a_number_too_big_for_a_double_as_infinity() {
+        assert_eq!(js_num("1e999"), f64::INFINITY);
+        assert_eq!(js_num("-1e999"), f64::NEG_INFINITY);
+        assert_eq!(js_num(&"9".repeat(400)), f64::INFINITY);
+        assert_eq!(js_num("0x10000000000000000"), f64::INFINITY);
+        assert!(js_num("0xg").is_nan());
+        assert!(js_num("-0x10000000000000000").is_nan());
+        assert!(js_num("1e").is_nan());
+    }
+
+    #[test]
+    fn as_sqlite_int_takes_whole_numbers_inside_int64_only() {
+        assert_eq!(as_sqlite_int(9_007_199_254_740_992.0), Some(9_007_199_254_740_992));
+        assert_eq!(as_sqlite_int(-0.0), Some(0));
+        // SQLite keeps a REAL of exactly -2^63 a REAL, which a LIMIT refuses.
+        assert_eq!(as_sqlite_int(-9_223_372_036_854_775_808.0), None);
+        assert_eq!(as_sqlite_int(9_223_372_036_854_774_784.0), Some(9_223_372_036_854_774_784));
+        assert_eq!(as_sqlite_int(9_223_372_036_854_775_808.0), None);
+        assert_eq!(as_sqlite_int(1.5), None);
+        assert_eq!(as_sqlite_int(f64::INFINITY), None);
+        assert_eq!(as_sqlite_int(f64::NAN), None);
     }
 
     #[test]
