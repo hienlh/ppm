@@ -1,0 +1,294 @@
+//! Smart approvals on the Claude approval path, end to end through a scripted CLI: what runs without
+//! a card, what the card shows, the judge's verdicts and marks, and what the trace keeps.
+
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+/// The fake CLI: after the handshake and the prompt, each step optionally streams a `tool_use`, then
+/// asks PreToolUse through `approve-write`; every answer is appended to `answers.jsonl`.
+const FAKE_CLI: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+steps = json.load(open(os.path.join(here, "steps.json")))
+out = open(os.path.join(here, "answers.jsonl"), "a")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+init = recv()
+send({"type": "control_response", "response": {"subtype": "success", "request_id": init["request_id"], "response": {}}})
+user = recv()
+sid = user["session_id"]
+for step in steps:
+    if step.get("toolUseId"):
+        send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-" + step["id"],
+              "message": {"role": "assistant", "content": [{"type": "tool_use", "id": step["toolUseId"], "name": step["tool"], "input": step["input"]}]}})
+    send({"type": "control_request", "request_id": step["id"], "request": {
+        "subtype": "hook_callback", "callback_id": "approve-write",
+        "input": {"hook_event_name": "PreToolUse", "tool_name": step["tool"], "tool_input": step["input"]}}})
+    answer = recv()
+    out.write(json.dumps(answer["response"]) + "\n")
+    out.flush()
+send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "ok"})
+"#;
+
+struct Run {
+    cards: Vec<Value>,
+    auto: Vec<Value>,
+    /// The CLI's answers by request id: `allow`, `deny` or `{}` (no decision).
+    answers: HashMap<String, Value>,
+}
+
+async fn run_turn(server: &Server, proj: &std::path::Path, dir: &std::path::Path, sid: &str, mode: &str, steps: Value, deny: &[&str], flags: Value) -> Run {
+    std::fs::create_dir_all(dir).unwrap();
+    let cli_path = dir.join("fake-claude.py");
+    std::fs::write(&cli_path, FAKE_CLI).unwrap();
+    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("steps.json"), steps.to_string()).unwrap();
+
+    let (events_tx, mut events_rx) = broadcast::channel(256);
+    let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","pendingApproval":null})));
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (wakes_tx, wakes_rx) = mpsc::channel(4);
+    let (deleted_tx, deleted_rx) = tokio::sync::watch::channel(false);
+    let delete_scope = server.chats.begin_scope();
+    let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (cards_watch, state_watch) = (cards.clone(), state.clone());
+    let mut turn = Turn {
+        provider: Provider::Claude,
+        acp: None,
+        cancel_origin: None,
+        last_error: None,
+        cards: cards.clone(),
+        acks: Default::default(),
+        preview: preview.clone(),
+        project: "demo".into(),
+        server: server.clone(),
+        id: sid.to_owned(),
+        cwd: proj.to_path_buf(),
+        events: events_tx.clone(),
+        state: state.clone(),
+        deleted: deleted.clone(),
+        delete_scope: delete_scope.clone(),
+        started: false,
+        queue: Default::default(),
+        queue_paused: false,
+        held_cards: Vec::new(),
+        trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+            (*server.home).clone(),
+            sid.to_owned(),
+            "claude",
+            server.vault.scrubber.clone(),
+            Box::new(Vec::new),
+        ))),
+    };
+    server.chats.0.lock().unwrap().insert(
+        format!("demo/{sid}"),
+        Handle {
+            server: server.weak.clone(),
+            project_path: proj.to_path_buf(),
+            project: "demo".into(),
+            provider: Provider::Claude,
+            wakes: wakes_tx,
+            deleted_signal: deleted_tx,
+            acks: turn.acks.clone(),
+            ack_timeout: std::time::Duration::from_secs(10),
+            cards,
+            tab_results: broadcast::channel(1).0,
+            preview: preview.clone(),
+            commands: cmd_tx.clone(),
+            events: events_tx,
+            state,
+            deleted,
+            delete_scope,
+        },
+    );
+    let mut inbox = CommandInbox::new(cmd_rx, wakes_rx, deleted_rx, turn.acks.clone());
+    inbox.requests = Some(preview.clone());
+    // The person's words reach the judge as the request it weighs.
+    preview.lock().unwrap().requests.note(&json!({"type":"message","content":"build it and ship","_fromUserSocket":true}));
+    let cli = cli_path.as_os_str().to_os_string();
+    let mode = mode.to_owned();
+    let exec = tokio::spawn(async move {
+        let mut msg = json!({"type":"message","content":"go","permissionMode":mode,"clientMessageId":uuid::Uuid::new_v4().to_string(),"_fromUserSocket":true});
+        for (k, v) in flags.as_object().into_iter().flatten() {
+            msg[k] = v.clone();
+        }
+        turn.execute_with_cli(msg, false, &mut inbox, cli).await
+    });
+    let (mut cards_seen, mut auto) = (Vec::new(), Vec::new());
+    loop {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(20), events_rx.recv()).await.expect("event timeout").expect("event recv");
+        match ev["type"].as_str() {
+            Some("approval_request") => {
+                let req_id = ev["requestId"].as_str().unwrap().to_owned();
+                cards_seen.push(ev);
+                let ClaimOutcome::Claimed { token, .. } = cards_watch.lock().unwrap().claim(&state_watch.lock().unwrap(), &req_id) else {
+                    panic!("expected a claimable card for {req_id}");
+                };
+                let approved = !deny.contains(&req_id.as_str());
+                cmd_tx
+                    .send(json!({"type":"approval_response","requestId":req_id,"_claimToken":token,"approved":approved,"_fromUserSocket":true,"_answerBy":"ws"}))
+                    .await
+                    .unwrap();
+            }
+            Some("auto_approved") => auto.push(ev),
+            Some("done") => break,
+            _ => {}
+        }
+    }
+    exec.await.unwrap().expect("execute_with_cli");
+    let answers = std::fs::read_to_string(dir.join("answers.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            let decision = v["response"]["hookSpecificOutput"]["permissionDecision"].clone();
+            (v["request_id"].as_str().unwrap().to_owned(), if decision.is_null() { json!({}) } else { decision })
+        })
+        .collect();
+    Run { cards: cards_seen, auto, answers }
+}
+
+/// The server rows of the trace that name one of these requests, oldest first, once they are written.
+async fn trace_rows(server: &Server, want: usize) -> Vec<Value> {
+    for _ in 0..100 {
+        let rows: Vec<Value> = crate::session_trace::open(&server.home)
+            .and_then(|db| {
+                let mut q = db.prepare("SELECT payload_json FROM session_events WHERE type IN ('approval_request','approval_resolved','smart_judgement','ai_approved') ORDER BY ts, seq")?;
+                let rows = q.query_map([], |r| r.get::<_, String>(0))?.filter_map(Result::ok).map(|s| serde_json::from_str(&s).unwrap()).collect();
+                Ok(rows)
+            })
+            .unwrap_or_default();
+        if rows.len() >= want {
+            return rows;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the trace never held {want} rows");
+}
+
+fn setup() -> (tempfile::TempDir, Server, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("demo");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    let home = tmp.path().join("ppm-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let server = crate::test_server(home);
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy()]).unwrap();
+    (tmp, server, proj)
+}
+
+#[tokio::test]
+async fn smart_runs_reads_and_project_edits_asks_the_judge_and_shows_hard_limits_on_the_card() {
+    let (tmp, server, proj) = setup();
+    let p = proj.to_string_lossy().into_owned();
+    // The judge allows the build and names a hard limit for the deploy.
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    super::super::smart::TEST_JUDGES.lock().unwrap().insert(
+        p.clone(),
+        Arc::new(move |req: crate::smart_approval::judge::JudgeRequest| {
+            seen.lock().unwrap().push(req.prompt.clone());
+            let answer = if req.prompt.contains("make build") {
+                r#"{"verdict":"allow","hard_limit":null,"reason":"a build inside the project"}"#
+            } else {
+                r#"{"verdict":"ask","hard_limit":"production","reason":"it deploys"}"#
+            };
+            Box::pin(async move { Ok::<_, String>(answer.to_owned()) })
+        }),
+    );
+    let steps = json!([
+        {"id":"r-edit","tool":"Edit","input":{"file_path":format!("{p}/src/a.rs"),"old_string":"a","new_string":"b"}},
+        {"id":"r-ls","tool":"Bash","input":{"command":"ls -la"}},
+        {"id":"r-env","tool":"Read","input":{"file_path":format!("{p}/.env")}},
+        {"id":"r-make","tool":"Bash","input":{"command":"make build"},"toolUseId":"tu-make"},
+        {"id":"r-deploy","tool":"Bash","input":{"command":"./deploy.sh"},"toolUseId":"tu-deploy"},
+        {"id":"r-rm","tool":"Bash","input":{"command":"rm -rf /"}},
+    ]);
+    let sid = uuid::Uuid::new_v4().to_string();
+    let run = run_turn(&server, &proj, &tmp.path().join("smart"), &sid, "acceptEdits", steps, &["r-deploy"], json!({})).await;
+    super::super::smart::TEST_JUDGES.lock().unwrap().remove(&p);
+
+    let answers = |id: &str| run.answers[id].clone();
+    assert_eq!(answers("r-edit"), json!("allow"), "an edit inside the project runs in Smart");
+    assert_eq!(answers("r-ls"), json!("allow"), "a read runs");
+    assert_eq!(answers("r-env"), json!("allow"), "a read of a secrets file runs only once the card is approved");
+    assert_eq!(answers("r-make"), json!("allow"), "the judge allowed the build");
+    assert_eq!(answers("r-deploy"), json!("deny"), "the person denied the deploy the judge held");
+    assert_eq!(answers("r-rm"), json!("allow"));
+
+    let card = |id: &str| run.cards.iter().find(|c| c["requestId"] == id).cloned();
+    assert_eq!(run.cards.len(), 3, "{:?}", run.cards);
+    assert_eq!(card("r-env").unwrap()["hardLimits"], json!([{"category":"secrets","reason":"it reads a file that holds secrets"}]));
+    assert!(card("r-env").unwrap().get("rule").is_none(), "a hard-limited call offers no saved rule");
+    assert_eq!(card("r-deploy").unwrap()["hardLimits"], json!([{"category":"production","reason":"it deploys"}]));
+    assert_eq!(card("r-rm").unwrap()["hardLimits"][0]["category"], "destructive");
+
+    // Only the judge's allow marks its tool card.
+    assert_eq!(run.auto, vec![json!({"type":"auto_approved","requestId":"r-make","tool":"Bash","source":"judge","label":"a build inside the project","reason":"a build inside the project","toolUseId":"tu-make"})]);
+    let prompts = asked.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "the judge is asked about the build and the deploy only");
+    assert!(prompts[0].contains("build it and ship"), "the person's words reach the judge: {}", prompts[0]);
+
+    let rows = trace_rows(&server, 15).await;
+    let of = |id: &str| rows.iter().filter(|r| r["requestId"] == id).cloned().collect::<Vec<_>>();
+    assert_eq!(of("r-edit"), vec![
+        json!({"type":"approval_request","requestId":"r-edit","tool":"Edit","input":{"file_path":format!("{p}/src/a.rs"),"old_string":"a","new_string":"b"},"rule":{"label":"file edits","project":true}}),
+        json!({"type":"approval_resolved","requestId":"r-edit","approved":true,"reason":"smart:project_edit"}),
+    ]);
+    assert_eq!(of("r-ls")[1]["reason"], "smart:read_only");
+    let make = of("r-make");
+    assert_eq!(make.len(), 4, "{make:?}");
+    assert_eq!(make[1]["type"], "smart_judgement");
+    assert_eq!(make[1]["allow"], true);
+    assert_eq!(make[1]["cached"], false);
+    assert!(make[1]["ms"].is_u64());
+    assert_eq!(make[2], json!({"type":"approval_resolved","requestId":"r-make","approved":true,"reason":"smart:judge"}));
+    assert_eq!(make[3], json!({"type":"ai_approved","toolUseId":"tu-make","tool":"Bash","reason":"a build inside the project","requestId":"r-make"}));
+    let deploy = of("r-deploy");
+    assert_eq!(deploy[0]["type"], "approval_request");
+    assert!(deploy[0].get("hardLimits").is_none(), "the trace keeps the provider's request: {deploy:?}");
+    assert_eq!(deploy[1]["hardLimit"], "production");
+    assert_eq!(deploy[1]["failed"], false);
+    assert_eq!(deploy.iter().filter(|r| r["type"] == "approval_request").count(), 1, "the card is not traced twice: {deploy:?}");
+    assert!(of("r-env").iter().all(|r| r.get("hardLimits").is_none()));
+}
+
+#[tokio::test]
+async fn ask_mode_cards_a_shell_command_after_the_wider_read_check_and_never_asks_the_judge() {
+    let (tmp, server, proj) = setup();
+    let steps = json!([
+        {"id":"r-make","tool":"Bash","input":{"command":"make build"}},
+        {"id":"r-ls","tool":"Bash","input":{"command":"ls -la"}},
+        {"id":"r-edit","tool":"Edit","input":{"file_path":format!("{}/src/a.rs", proj.display()),"old_string":"a","new_string":"b"}},
+    ]);
+    let sid = uuid::Uuid::new_v4().to_string();
+    let run = run_turn(&server, &proj, &tmp.path().join("ask"), &sid, "default", steps, &[], json!({})).await;
+    let ids: Vec<&str> = run.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
+    assert_eq!(ids, vec!["r-make", "r-edit"], "Ask runs reads only");
+    assert!(run.cards.iter().all(|c| c.get("hardLimits").is_none()));
+    assert_eq!(run.answers["r-ls"], json!("allow"));
+    assert!(run.auto.is_empty());
+    let rows = trace_rows(&server, 6).await;
+    assert!(rows.iter().all(|r| r["type"] != "smart_judgement"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_watch_turn_gets_nothing_from_smart() {
+    let (tmp, server, proj) = setup();
+    // A wake opens the turn: Smart never runs a call for it, so even a read goes to the card flow.
+    let steps = json!([{"id":"r-ls","tool":"Bash","input":{"command":"ls -la"}}]);
+    let sid = uuid::Uuid::new_v4().to_string();
+    let flags = json!({"_watchTurn": true, "_fromUserSocket": false});
+    let run = run_turn(&server, &proj, &tmp.path().join("watch"), &sid, "acceptEdits", steps, &[], flags).await;
+    assert_eq!(run.cards.len(), 1, "{:?}", run.answers);
+}
