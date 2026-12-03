@@ -252,7 +252,8 @@ pub(crate) fn list_sessions_inner(
 
     let has_claude = db_rows.iter().any(|r| r.provider == "claude");
     let has_codex = db_rows.iter().any(|r| r.provider == "codex");
-    let claude_base: Option<std::path::PathBuf> = if has_claude {
+    let list_claude_disk = matches!(provider_filter, None | Some("claude"));
+    let claude_base: Option<std::path::PathBuf> = if has_claude || list_claude_disk {
         claude_base_override
             .map(std::path::Path::to_path_buf)
             .or_else(crate::platform::claude_config_dir)
@@ -292,10 +293,10 @@ pub(crate) fn list_sessions_inner(
 
     let list_ag_disk = name != crate::assistant::sessions::PROJECT
         && matches!(provider_filter, None | Some("antigravity"));
-    let ag_disk = if list_ag_disk {
-        crate::antigravity::history::list_disk_sessions(db, home, &path)
+    let (ag_disk, ag_excluded) = if list_ag_disk {
+        crate::antigravity::history::list_disk_sessions_for_project(db, home, &path)
     } else {
-        Vec::new()
+        (Vec::new(), std::collections::HashSet::new())
     };
     let ag_disk_titles: HashMap<&str, &str> = ag_disk
         .iter()
@@ -320,15 +321,25 @@ pub(crate) fn list_sessions_inner(
                     continue;
                 }
                 let file_name = format!("{}.jsonl", row.live_id);
+                let projects_root = claude_base.as_deref().map(|b| b.join("projects"));
                 let mut found_jsonl = resolve_claude_dir(&mut claude_dir_cache, &path)
                     .map(|d| d.join(&file_name))
-                    .filter(|p| p.is_file());
+                    .filter(|p| {
+                        super::history::open_claude_transcript_safe(p, projects_root.as_deref())
+                            .is_some()
+                    });
                 if found_jsonl.is_none() {
                     if let Some(ref bp) = row.backing_path {
                         if bp != &path {
                             found_jsonl = resolve_claude_dir(&mut claude_dir_cache, bp)
                                 .map(|d| d.join(&file_name))
-                                .filter(|p| p.is_file());
+                                .filter(|p| {
+                                    super::history::open_claude_transcript_safe(
+                                        p,
+                                        projects_root.as_deref(),
+                                    )
+                                    .is_some()
+                                });
                         }
                     }
                 }
@@ -363,22 +374,29 @@ pub(crate) fn list_sessions_inner(
                     .or_else(|| super::rollout::read_rollout_title(rollout_path))
                     .unwrap_or_else(|| "Codex session".into())
             }
-            "antigravity" => st_title
-                .or_else(|| ag_disk_titles.get(row.live_id.as_str()).map(|s| (*s).to_owned()))
-                .or_else(|| {
-                    let dirs = ag_brain_dirs.get_or_insert_with(|| {
-                        crate::antigravity::history::all_brain_dirs(db, home)
-                    });
-                    crate::antigravity::history::extract_session_title_from_dirs(
-                        dirs,
-                        &row.live_id,
-                    )
-                })
-                .or_else(|| {
-                    let t = row.base_title.trim();
-                    (!t.is_empty() && t != "New Chat").then(|| row.base_title.clone())
-                })
-                .unwrap_or_else(|| antigravity_default_title(&row.live_id)),
+            "antigravity" => {
+                if !ag_disk_titles.contains_key(row.live_id.as_str())
+                    && ag_excluded.contains(&row.live_id.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                st_title
+                    .or_else(|| ag_disk_titles.get(row.live_id.as_str()).map(|s| (*s).to_owned()))
+                    .or_else(|| {
+                        let dirs = ag_brain_dirs.get_or_insert_with(|| {
+                            crate::antigravity::history::all_brain_dirs(db, home)
+                        });
+                        crate::antigravity::history::extract_session_title_from_dirs(
+                            dirs,
+                            &row.live_id,
+                        )
+                    })
+                    .or_else(|| {
+                        let t = row.base_title.trim();
+                        (!t.is_empty() && t != "New Chat").then(|| row.base_title.clone())
+                    })
+                    .unwrap_or_else(|| antigravity_default_title(&row.live_id))
+            }
             _ => st_title.unwrap_or_else(|| row.base_title.clone()),
         };
         seen.insert(row.live_id.clone());
@@ -401,6 +419,40 @@ pub(crate) fn list_sessions_inner(
             title,
             json: json_row,
         });
+    }
+
+    if list_claude_disk {
+        if let Some(cdir) = resolve_claude_dir(&mut claude_dir_cache, &path) {
+            for (sid, disk_title, created_at) in super::history::list_disk_claude_sessions(&cdir) {
+                if !seen.insert(sid.clone()) {
+                    continue;
+                }
+                let (st_title, pinned, tag, archive) = lookup_disk_meta(db, &sid)?;
+                let raw_title = st_title
+                    .filter(|t| !t.trim_matches(is_ecmascript_whitespace).is_empty())
+                    .unwrap_or(disk_title);
+                let title = session_title_without_context(&raw_title);
+                let json_row = json!({
+                    "id": sid,
+                    "providerId": "claude",
+                    "title": title,
+                    "projectName": name,
+                    "projectPath": path,
+                    "createdAt": created_at,
+                    "updatedAt": created_at,
+                    "pinned": pinned,
+                    "tag": tag,
+                    "archive": archive,
+                });
+                items.push(ListedRow {
+                    pinned,
+                    created_at,
+                    rowid: 0,
+                    title,
+                    json: json_row,
+                });
+            }
+        }
     }
 
     if list_ag_disk {
@@ -757,5 +809,142 @@ mod tests {
         )
         .unwrap();
         assert!(q_hidden["sessions"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn disk_only_claude_and_antigravity_subagent_and_workspace_attribution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("ppm-home");
+        let proj_a = tmp.path().join("proj-a");
+        let proj_b = tmp.path().join("proj-b");
+        let claude_base = tmp.path().join("claude-cfg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        let db = crate::storage::open(&home).unwrap();
+        db.execute(
+            "INSERT INTO projects(name,path,sort_order) VALUES('a',?1,0),('b',?2,1)",
+            rusqlite::params![
+                proj_a.to_string_lossy().as_ref(),
+                proj_b.to_string_lossy().as_ref()
+            ],
+        )
+        .unwrap();
+
+        // 1. Disk-only Claude CLI session + non-UUID agent sidecar file (ignored)
+        let cli_id = "aaaaaaaa-1111-4111-8111-111111111111";
+        let agent_name = "agent-abc123";
+        let cdir = crate::chat::history::project_transcript_dir_in(
+            &claude_base,
+            &proj_a.to_string_lossy(),
+        );
+        fs::create_dir_all(&cdir).unwrap();
+        fs::write(
+            cdir.join(format!("{cli_id}.jsonl")),
+            format!(
+                "{}\n",
+                json!({"type":"user","message":{"content":"Disk CLI Session"}})
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cdir.join(format!("{agent_name}.jsonl")),
+            format!(
+                "{}\n",
+                json!({"type":"user","isSidechain":true,"message":{"content":"Subagent File"}})
+            ),
+        )
+        .unwrap();
+
+        // 2. Antigravity parent + spawned subagent + workspace-mismatched DB row under isolated account
+        let ag_acct = home.join("antigravity-accounts/acct1/.gemini/antigravity");
+        let brain = ag_acct.join("brain");
+        let ag_parent = "11111111-aaaa-4aaa-8aaa-111111111111";
+        let ag_sub = "22222222-bbbb-4bbb-8bbb-222222222222";
+        let ag_other = "33333333-cccc-4ccc-8ccc-333333333333";
+        for (sid, content) in [
+            (
+                ag_parent,
+                format!(
+                    "{}\n{}\n{}\n",
+                    json!({"step_index":0,"created_at":"2026-12-03T01:00:00.000Z","type":"USER_INPUT","content":format!("Command Working Directory: {}\n<USER_REQUEST>\nAG Parent\n</USER_REQUEST>", proj_a.display())}),
+                    json!({"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","id":"c1"}]}),
+                    json!({"step_index":2,"type":"GENERIC","source":"MODEL","content":format!("conversationId: {ag_sub}")}),
+                ),
+            ),
+            (
+                ag_sub,
+                format!(
+                    "{}\n",
+                    json!({"step_index":0,"created_at":"2026-12-03T01:00:05.000Z","type":"USER_INPUT","content":format!("Command Working Directory: {}\n<USER_REQUEST>\nAG Spawned Child\n</USER_REQUEST>", proj_a.display())}),
+                ),
+            ),
+            (
+                ag_other,
+                format!(
+                    "{}\n",
+                    json!({"step_index":0,"created_at":"2026-12-03T01:01:00.000Z","type":"USER_INPUT","content":"<USER_REQUEST>\nAG Belongs To B\n</USER_REQUEST>"}),
+                ),
+            ),
+        ] {
+            let logs = brain.join(sid).join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(logs.join("transcript.jsonl"), content).unwrap();
+        }
+        // conversation_summaries.db assigns ag_other to proj_b, even though DB row says proj a
+        let sdb = Connection::open(ag_acct.join("conversation_summaries.db")).unwrap();
+        sdb.execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER);",
+        )
+        .unwrap();
+        let proj_b_uri = url::Url::from_file_path(&proj_b).unwrap().to_string();
+        sdb.execute(
+            "INSERT INTO conversation_summaries VALUES(?1, ?2, '', 0)",
+            rusqlite::params![ag_other, serde_json::to_string(&vec![proj_b_uri]).unwrap()],
+        )
+        .unwrap();
+        drop(sdb);
+
+        db.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'a','Wrong Proj Row','2026-12-03T01:01:00.000Z')",
+            [ag_other],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO other_chat_providers(id,provider) VALUES(?1,'antigravity')",
+            [ag_other],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO antigravity_sessions(id,acp_id) VALUES(?1,?1)",
+            [ag_other],
+        )
+        .unwrap();
+
+        let res_a =
+            list_sessions_inner(&db, &home, "a", None, "", 50, 0, Some(&claude_base)).unwrap();
+        let ids_a: Vec<&str> = res_a["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert!(ids_a.contains(&cli_id), "disk-only Claude missing: {ids_a:?}");
+        assert!(!ids_a.contains(&agent_name), "non-UUID agent file leaked: {ids_a:?}");
+        assert!(ids_a.contains(&ag_parent), "AG parent missing: {ids_a:?}");
+        assert!(!ids_a.contains(&ag_sub), "AG spawned subagent leaked: {ids_a:?}");
+        assert!(!ids_a.contains(&ag_other), "AG workspace-mismatched DB row leaked into proj a: {ids_a:?}");
+
+        let res_b =
+            list_sessions_inner(&db, &home, "b", Some("antigravity"), "", 50, 0, Some(&claude_base))
+                .unwrap();
+        let ids_b: Vec<&str> = res_b["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert_eq!(ids_b, vec![ag_other]);
     }
 }

@@ -907,6 +907,13 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
   const provCount = { ts: {}, rs: {} };
   const diffs = [];
 
+  const fmtProv = (m) =>
+    Object.entries(m)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}:${v}`)
+      .join(",");
+
+  const perProject = [];
   for (const name of targets) {
     const [aRes, bRes] = await Promise.all([
       fetchAllSessions((lim, off) => fetchPage("ts", name, lim, off), { limit, maxPages }),
@@ -915,6 +922,7 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
     if (aRes.error || bRes.error) {
       hadErrors = true;
       diffs.push(`${name}(ts=${aRes.error ?? "ok"} rs=${bRes.error ?? "ok"})`);
+      perProject.push({ project: name, error: { ts: aRes.error ?? null, rs: bRes.error ?? null } });
       continue;
     }
     const a = aRes.items;
@@ -931,11 +939,14 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
     let titleDiff = 0;
     let pinDiff = 0;
     let otherDiff = 0;
+    const missProv = {};
+    const extraProv = {};
     for (const [id, x] of aMap) {
       if (x.pinned) tsPinnedTotal++;
       const y = bMap.get(id);
       if (!y) {
         missingRs++;
+        missProv[x.providerId] = (missProv[x.providerId] ?? 0) + 1;
       } else {
         overlapTotal++;
         if (x.pinned && y.pinned) tsPinnedMatched++;
@@ -950,19 +961,34 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
         }
       }
     }
-    for (const id of bMap.keys()) if (!aMap.has(id)) extraRs++;
+    for (const [id, y] of bMap) {
+      if (!aMap.has(id)) {
+        extraRs++;
+        extraProv[y.providerId] = (extraProv[y.providerId] ?? 0) + 1;
+      }
+    }
+    const projEntry = {
+      project: name,
+      ts: a.length,
+      rs: b.length,
+      missingRs,
+      extraRs,
+      titleDiff,
+      pinDiff,
+      otherDiff,
+      missProv,
+      extraProv,
+    };
+    perProject.push(projEntry);
     if (missingRs || extraRs || titleDiff || pinDiff || otherDiff) {
+      const missStr = missingRs ? `${missingRs}[${fmtProv(missProv)}]` : "0";
+      const extraStr = extraRs ? `${extraRs}[${fmtProv(extraProv)}]` : "0";
+      const otherPart = otherDiff ? ` other=${otherDiff}` : "";
       diffs.push(
-        `${name}(ts=${a.length} rs=${b.length} miss=${missingRs} extra=${extraRs} title=${titleDiff} pin=${pinDiff})`,
+        `${name}(ts=${a.length} rs=${b.length} miss=${missStr} extra=${extraStr} title=${titleDiff} pin=${pinDiff}${otherPart})`,
       );
     }
   }
-
-  const fmtProv = (m) =>
-    Object.entries(m)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${k}:${v}`)
-      .join(",");
 
   return {
     sessionsRow: {
@@ -972,7 +998,7 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
       details:
         !hadErrors && diffs.length === 0
           ? `all ${targets.length} projects match (${fmtProv(provCount.ts)})`
-          : `prov ts[${fmtProv(provCount.ts)}] rs[${fmtProv(provCount.rs)}]; ${diffs.slice(0, 3).join("; ")}`,
+          : `mismatched=${diffs.length}/${targets.length}p prov ts[${fmtProv(provCount.ts)}] rs[${fmtProv(provCount.rs)}]; ${diffs.join("; ")}`,
     },
     titlesPinsRow: {
       pass: !hadErrors && overlapTitleDiffs === 0 && overlapPinDiffs === 0 && tsPinnedMatched === tsPinnedTotal,
@@ -988,6 +1014,7 @@ export async function compareChatSessions({ targets, fetchPage, limit = 200, max
     rsTotal,
     hadErrors,
     diffs,
+    perProject,
   };
 }
 
