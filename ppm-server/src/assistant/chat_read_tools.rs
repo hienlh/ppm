@@ -246,26 +246,31 @@ fn budget_messages(page_start: usize, total: usize, slice: &[Value]) -> (usize, 
     (start, total, kept)
 }
 
-async fn chat_read_messages(s: &Server, args: &Value) -> Result<(Value, Option<&'static str>), String> {
-    let projects = registered_projects(s).await?;
-    let project = resolve_in(&args["project"], &projects)?.clone();
-    let sid_arg = args["sessionId"].clone();
-    let provider_arg = args.get("providerId").cloned();
+pub(crate) struct ChatPage {
+    pub session_id: String,
+    pub provider_id: &'static str,
+    pub start: usize,
+    pub total: usize,
+    pub messages: Vec<Value>,
+}
+
+/// Shared chat-page reader for `chat_read_messages` and `ui_read_tab` (`assistant-chat-page.ts`).
+pub(crate) async fn read_chat_page(
+    s: &Server,
+    project: &Listed,
+    session_id_arg: &Value,
+    provider_arg: Option<&Value>,
+    limit: usize,
+    before: Option<usize>,
+) -> Result<ChatPage, String> {
+    let sid_arg = session_id_arg.clone();
+    let provider_arg = provider_arg.cloned();
     let proj_for_db = project.clone();
     let target = api::db(s.clone(), move |db| {
         Ok(resolve_session_target(db, &proj_for_db, &sid_arg, provider_arg.as_ref()))
     })
     .await
     .map_err(|e| e.1)??;
-
-    let limit = int_arg(args.get("limit"), 30, 1, MAX_MESSAGES_READ);
-    let before = match args.get("before") {
-        None | Some(Value::Null) => Some(None),
-        Some(v) => int_arg(Some(v), 0, 0, MAX_SAFE_INTEGER).map(Some),
-    };
-    let (Some(limit), Some(before)) = (limit, before) else {
-        return Err(format!("`limit` must be 1–{MAX_MESSAGES_READ} and `before` a whole number from 0."));
-    };
 
     let server = s.clone();
     let project_path = project.path.clone();
@@ -276,19 +281,50 @@ async fn chat_read_messages(s: &Server, args: &Value) -> Result<(Value, Option<&
         .map_err(|e| e.to_string())?
         .map_err(|e| e.1)?;
 
-    let (page_start, total, slice) = page_messages(&all, limit as usize, before.map(|b| b as usize));
+    let (page_start, total, slice) = page_messages(&all, limit, before);
     let (start, total, messages) = budget_messages(page_start, total, slice);
+    Ok(ChatPage {
+        session_id: target.session_id,
+        provider_id: target.provider_id,
+        start,
+        total,
+        messages,
+    })
+}
+
+async fn chat_read_messages(s: &Server, args: &Value) -> Result<(Value, Option<&'static str>), String> {
+    let projects = registered_projects(s).await?;
+    let project = resolve_in(&args["project"], &projects)?.clone();
+
+    let limit = int_arg(args.get("limit"), 30, 1, MAX_MESSAGES_READ);
+    let before = match args.get("before") {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => int_arg(Some(v), 0, 0, MAX_SAFE_INTEGER).map(Some),
+    };
+    let (Some(limit), Some(before)) = (limit, before) else {
+        return Err(format!("`limit` must be 1–{MAX_MESSAGES_READ} and `before` a whole number from 0."));
+    };
+
+    let page = read_chat_page(
+        s,
+        &project,
+        &args["sessionId"],
+        args.get("providerId"),
+        limit as usize,
+        before.map(|b| b as usize),
+    )
+    .await?;
 
     let mut out = json!({
         "project": project.name,
-        "sessionId": target.session_id,
-        "providerId": target.provider_id,
-        "start": start,
-        "total": total,
-        "messages": messages,
+        "sessionId": page.session_id,
+        "providerId": page.provider_id,
+        "start": page.start,
+        "total": page.total,
+        "messages": page.messages,
     });
-    if start > 0 {
-        out["olderMessages"] = json!(format!("{start} older; call again with before: {start}"));
+    if page.start > 0 {
+        out["olderMessages"] = json!(format!("{} older; call again with before: {}", page.start, page.start));
     }
     Ok((out, None))
 }
