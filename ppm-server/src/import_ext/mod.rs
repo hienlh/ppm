@@ -1,4 +1,5 @@
 //! Extended snapshot importers for the 10 cutover families.
+pub(crate) mod assistant;
 pub(crate) mod journal;
 pub(crate) mod manager;
 pub(crate) mod org;
@@ -11,12 +12,20 @@ use crate::{
 };
 use rusqlite::{types::Value as SqlValue, Connection};
 use std::{collections::HashSet, path::Path};
+use crate::storage::platform_win;
+use std::fs;
 
 pub(crate) fn stage_files(
-    _source_home: Option<&Path>,
-    _stage_root: &Path,
-    _report: &mut ImportReport,
+    source_home: Option<&Path>,
+    stage_root: &Path,
+    report: &mut ImportReport,
 ) -> Result<()> {
+    let Some(src_home) = source_home else {
+        return Ok(());
+    };
+    for dir in assistant::stage_files(src_home, stage_root)? {
+        report.copied_dirs.push(dir);
+    }
     Ok(())
 }
 
@@ -52,6 +61,15 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     report.add_count("manager_chats", m.chats);
     report.add_count("manager_approvals", m.approvals);
     report.add_count("manager_project_settings", m.project_settings);
+    let a = assistant::import_db(ctx.source, ctx.tx)?;
+    report.add_count("assistant_cards", a.cards);
+    report.add_count("assistant_notes", a.notes);
+    report.add_count("assistant_watches", a.watches);
+    report.add_count("assistant_telegram_bindings", a.telegram_bindings);
+    report.add_count("assistant_setting_changes", a.setting_changes);
+    report.add_count("assistant_sessions", a.sessions);
+    if a.main_session { report.add_count("assistant_main", 1); }
+    report.add_count("assistant_settings", a.settings);
     Ok(())
 }
 
@@ -214,5 +232,84 @@ pub(crate) fn copy_private_file(
         return Err(e.into());
     }
     Ok(true)
+}
+
+/// Copies regular non-symlink files recursively from `src_dir` to `dst_dir`.
+pub(crate) fn copy_dir_files(src_dir: &Path, dst_dir: &Path, private: bool) -> Result<usize> {
+    let meta = match fs::symlink_metadata(src_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    if platform_win::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Ok(0);
+    }
+    match fs::symlink_metadata(dst_dir) {
+        Ok(dst_meta) => {
+            if platform_win::is_symlink_or_reparse(&dst_meta) || !dst_meta.is_dir() {
+                return Err(format!(
+                    "refusing non-directory or symlinked destination {}",
+                    dst_dir.display()
+                )
+                .into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if private {
+                platform_win::create_private_dir_all(dst_dir)?;
+            } else {
+                fs::create_dir_all(dst_dir)?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let mut copied = 0usize;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_child = entry.path();
+        let dst_child = dst_dir.join(&name);
+        let child_meta = fs::symlink_metadata(&src_child)?;
+        if platform_win::is_symlink_or_reparse(&child_meta) {
+            continue;
+        }
+        if child_meta.is_dir() {
+            copied += copy_dir_files(&src_child, &dst_child, private)?;
+        } else if child_meta.is_file() {
+            match fs::symlink_metadata(&dst_child) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let mut src_file = crate::platform::open_regular_nofollow(&src_child)?;
+            let tmp = dst_dir.join(format!(
+                ".{}.{}.tmp",
+                name.to_string_lossy(),
+                uuid::Uuid::new_v4()
+            ));
+            let res = if private {
+                platform_win::open_private_create_new(&tmp)
+            } else {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+            }
+            .and_then(|mut dst_file| {
+                std::io::copy(&mut src_file, &mut dst_file)?;
+                dst_file.sync_all()
+            });
+            if let Err(e) = res {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            if let Err(e) = fs::rename(&tmp, &dst_child) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
