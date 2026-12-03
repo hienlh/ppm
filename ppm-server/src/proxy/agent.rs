@@ -129,6 +129,7 @@ async fn spawn_claude_cli(
 ) -> Result<(tokio::process::Child, BufReader<tokio::process::ChildStdout>), String> {
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
     let mut cmd = Command::new(cli);
+    crate::claude::strip_claude_child_env(&mut cmd, false);
     cmd.current_dir(cwd)
         .args([
             "-p",

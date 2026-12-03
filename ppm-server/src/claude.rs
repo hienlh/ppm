@@ -17,6 +17,20 @@ pub struct Connection {
     partial_frame: Vec<u8>,
 }
 
+/// Strip host environment variables that alter the Claude CLI's built-in tool set or ripgrep search
+/// scope (`claudeChildBaseEnv` in TS `src/providers/claude-agent-sdk.ts`, commit `c56cd8679`).
+///
+/// - `EMBEDDED_SEARCH_TOOLS`: Claude CLI 2.1.322 removes native `Grep`/`Glob` when set unless
+///   listed in `--allowedTools`, which Assistant and design chats never list. Strip for every chat.
+/// - `RIPGREP_CONFIG_PATH`: stripped for Assistant sessions so a user's ripgrep config cannot
+///   enable `--follow` inside Assistant `Glob`/`Grep` (when PATH ripgrep or another CLI runs).
+pub(crate) fn strip_claude_child_env(command: &mut Command, assistant_isolated: bool) {
+    command.env_remove("EMBEDDED_SEARCH_TOOLS");
+    if assistant_isolated {
+        command.env_remove("RIPGREP_CONFIG_PATH");
+    }
+}
+
 impl Connection {
     pub fn spawn(cli: &Path, cwd: &Path, login: &CliLogin, args: &[&str]) -> io::Result<Self> {
         Self::spawn_with_options(cli, cwd, login, args, false)
@@ -30,10 +44,7 @@ impl Connection {
         assistant_isolated: bool,
     ) -> io::Result<Self> {
         let mut command = Command::new(cli);
-        if assistant_isolated {
-            // Prevent a user's ripgrep config from enabling `--follow` inside Assistant Glob/Grep.
-            command.env_remove("RIPGREP_CONFIG_PATH");
-        }
+        strip_claude_child_env(&mut command, assistant_isolated);
         if let Some(token)=&login.token{
             command.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_API_KEY").env_remove("CLAUDE_CODE_OAUTH_TOKEN");
             command.env(if token.starts_with("sk-ant-oat"){"CLAUDE_CODE_OAUTH_TOKEN"}else{"ANTHROPIC_API_KEY"},token);
@@ -288,4 +299,77 @@ pub(crate) async fn one_shot_completion(
     })
     .await
     .map_err(|_| ("Claude took too long to answer".to_string(), None))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn strip_claude_child_env_removes_embedded_search_tools_for_all_chats_and_ripgrep_for_assistant() {
+        let mut ordinary = Command::new("claude");
+        ordinary.env("PPM_TEST_NEIGHBOUR_VAR", "kept");
+        strip_claude_child_env(&mut ordinary, false);
+        let ord_envs: Vec<(&OsStr, Option<&OsStr>)> = ordinary.as_std().get_envs().collect();
+        assert!(
+            ord_envs.contains(&(OsStr::new("EMBEDDED_SEARCH_TOOLS"), None)),
+            "ordinary/design chats must strip EMBEDDED_SEARCH_TOOLS: {ord_envs:?}"
+        );
+        assert!(
+            !ord_envs.iter().any(|(k, _)| *k == OsStr::new("RIPGREP_CONFIG_PATH")),
+            "ordinary chats must leave RIPGREP_CONFIG_PATH untouched: {ord_envs:?}"
+        );
+        assert!(
+            ord_envs.contains(&(OsStr::new("PPM_TEST_NEIGHBOUR_VAR"), Some(OsStr::new("kept")))),
+            "unrelated env vars must be preserved: {ord_envs:?}"
+        );
+
+        let mut assistant = Command::new("claude");
+        assistant.env("PPM_TEST_NEIGHBOUR_VAR", "kept");
+        strip_claude_child_env(&mut assistant, true);
+        let ast_envs: Vec<(&OsStr, Option<&OsStr>)> = assistant.as_std().get_envs().collect();
+        assert!(
+            ast_envs.contains(&(OsStr::new("EMBEDDED_SEARCH_TOOLS"), None)),
+            "assistant chats must strip EMBEDDED_SEARCH_TOOLS: {ast_envs:?}"
+        );
+        assert!(
+            ast_envs.contains(&(OsStr::new("RIPGREP_CONFIG_PATH"), None)),
+            "assistant chats must strip RIPGREP_CONFIG_PATH: {ast_envs:?}"
+        );
+        assert!(
+            ast_envs.contains(&(OsStr::new("PPM_TEST_NEIGHBOUR_VAR"), Some(OsStr::new("kept")))),
+            "unrelated env vars must be preserved: {ast_envs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn strip_claude_child_env_prevents_child_process_from_inheriting_embedded_search_tools() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s|%s|%s' \"${EMBEDDED_SEARCH_TOOLS:-<unset>}\" \"${RIPGREP_CONFIG_PATH:-<unset>}\" \"${PPM_TEST_NEIGHBOUR_VAR:-<unset>}\"",
+        ]);
+        cmd.env("EMBEDDED_SEARCH_TOOLS", "1");
+        cmd.env("RIPGREP_CONFIG_PATH", "/tmp/rg.conf");
+        cmd.env("PPM_TEST_NEIGHBOUR_VAR", "kept");
+        strip_claude_child_env(&mut cmd, true);
+        let out = cmd.output().await.expect("spawn /bin/sh");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "<unset>|<unset>|kept");
+
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.args([
+            "-c",
+            "printf '%s|%s|%s' \"${EMBEDDED_SEARCH_TOOLS:-<unset>}\" \"${RIPGREP_CONFIG_PATH:-<unset>}\" \"${PPM_TEST_NEIGHBOUR_VAR:-<unset>}\"",
+        ]);
+        cmd2.env("EMBEDDED_SEARCH_TOOLS", "1");
+        cmd2.env("RIPGREP_CONFIG_PATH", "/tmp/rg.conf");
+        cmd2.env("PPM_TEST_NEIGHBOUR_VAR", "kept");
+        strip_claude_child_env(&mut cmd2, false);
+        let out2 = cmd2.output().await.expect("spawn /bin/sh");
+        assert!(out2.status.success());
+        assert_eq!(String::from_utf8_lossy(&out2.stdout), "<unset>|/tmp/rg.conf|kept");
+    }
 }
