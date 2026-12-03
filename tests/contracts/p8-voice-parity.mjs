@@ -553,7 +553,7 @@ async function runSide(side) {
       providerId: "claude",
       title,
     });
-    assert.equal(r.status, 200, `${side} create ${title} failed: ${JSON.stringify(r.body)}`);
+    assert.equal(r.status, 201, `${side} create ${title} failed: ${JSON.stringify(r.body)}`);
     return r.body?.data?.id;
   }
   const chatD1 = await createProjChat("Voice Learn Chat 1");
