@@ -325,7 +325,7 @@ await runPaired("Assistant database tools",async kit=>{
 
     const itemsA=readItems(dispA);
     const itemsB=readItems(dispB);
-    if(label==="rust"){
+    if(kit.label==="rust"){
       assert.ok(retargetQuery.results[0].includes("changed while the approval waited"),`rust: expected stale refusal, got ${retargetQuery.results[0]}`);
       assert.equal(itemsA[0].price,10,"rust: original DB must remain untouched");
       assert.equal(itemsB[0].price,999,"rust: replacement DB must NOT receive the stale write");
@@ -343,7 +343,7 @@ await runPaired("Assistant database tools",async kit=>{
     assert.equal(retargetDelete.cards.length,1);
     const [,afterDelBody]=await call("GET","/api/db/connections");
     const surviving=afterDelBody.data.find((c)=>c.id===dispId);
-    if(label==="rust"){
+    if(kit.label==="rust"){
       assert.ok(retargetDelete.results[0].includes("was renamed, changed or removed while the card waited"),`rust: expected stale delete refusal, got ${retargetDelete.results[0]}`);
       assert.ok(surviving,"rust: edited connection must survive stale delete");
       assert.equal(surviving.name,"disp-rw");
