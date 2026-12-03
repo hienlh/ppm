@@ -1,0 +1,198 @@
+// Paired TS (76b70b9d1) == Rust (ppm-server) contract for P3-b, the agent org chart changes an AI makes:
+// 1. `org_member_update` applies at once (title, icon, department, superior, `archive: true`), refuses what
+//    the caller may not do, and leaves a `rules_note` card carrying `payload.teamChange` that names the chat.
+// 2. `create_session { role }` makes the agent without a card; its starting rules are held on a `rules_change`
+//    card (`approval_required`) by default and in force at once when the user turned that off; either way a
+//    "created the agent" note card carries the whole role.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { toolText } from "./p8-assistant-tools-lib.mjs";
+
+const FIXTURE = "http://127.0.0.1:8295";
+const TS_PORT = Number(process.env.PPM_TS_PORT || 8485);
+const RS_PORT = Number(process.env.PPM_RS_PORT || 8483);
+const TS_HOME = process.env.PPM_HOME || "/scratch/reference";
+const RS_HOME = process.env.PPM_RS_HOME || "/scratch/rust";
+const SERVERS = [
+  { label: "ts", port: TS_PORT, home: TS_HOME, dbFile: "ppm.db", tokenSql: "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'" },
+  { label: "rs", port: RS_PORT, home: RS_HOME, dbFile: "ppm-rs.db", tokenSql: "SELECT token FROM auth" },
+];
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+
+let passed = 0;
+function check(name, a, b) {
+  assert.deepStrictEqual(a, b, `mismatch on ${name}`);
+  passed++;
+  console.log(`  ok  ${name}`);
+}
+async function waitFor(fn, label, timeoutMs = 30_000) {
+  const end = Date.now() + timeoutMs;
+  let last;
+  while (Date.now() < end) {
+    last = await fn();
+    if (last) return last;
+    await Bun.sleep(50);
+  }
+  throw new Error(`timed out waiting for ${label} (last=${JSON.stringify(last)})`);
+}
+const toolCall = (name, input = {}) => `TOOL: ${JSON.stringify({ name: `mcp__ppm-sessions__${name}`, input })}`;
+
+function openApi(srv) {
+  const db = new Database(`${srv.home}/${srv.dbFile}`, { readonly: true });
+  const { token } = db.query(srv.tokenSql).get();
+  db.close();
+  const call = async (method, path, body, extraHeaders = {}) => {
+    const res = await fetch(`http://127.0.0.1:${srv.port}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...extraHeaders },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
+    });
+    let json = null;
+    try { json = await res.json(); } catch {}
+    return [res.status, json];
+  };
+  return { token, call };
+}
+
+async function runSide(srv) {
+  const { label, port } = srv;
+  const { token, call } = openApi(srv);
+  const projDir = `/scratch/p3b-alpha-${label}`;
+  mkdirSync(projDir, { recursive: true });
+  execFileSync("git", ["init", "-q", projDir]);
+  const scrub = (raw) => String(raw).replaceAll(projDir, "<ALPHA_DIR>").replaceAll(`:${port}`, ":<PORT>").replace(UUID, "<ID>");
+  const rec = {};
+
+  async function chatTurn(sessionId, content) {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/project/alpha/chat/${encodeURIComponent(sessionId)}?providerId=claude&token=${encodeURIComponent(token)}`,
+    );
+    const frames = [];
+    ws.onmessage = (e) => frames.push(JSON.parse(e.data));
+    await waitFor(() => frames.find((f) => f.type === "session_state"), `${label} ws ready`);
+    const from = frames.length;
+    ws.send(JSON.stringify({ type: "message", content, permissionMode: "bypassPermissions", clientMessageId: crypto.randomUUID() }));
+    await waitFor(() => frames.slice(from).find((f) => f.type === "done" || f.type === "error"), `${label} ws done`, 60_000);
+    ws.close();
+    const first = frames.slice(from).find((f) => f.type === "tool_result");
+    return first ? { isError: !!first.isError, text: scrub(toolText(first.output)) } : null;
+  }
+  const listCards = async () => {
+    const [st, b] = await call("GET", "/api/assistant/cards?limit=100");
+    assert.equal(st, 200);
+    return b.data.cards;
+  };
+  // A new chat's start-up state (model, phase, time) is a race, not part of what is compared.
+  const created = (r) => {
+    if (!r) return r;
+    try {
+      const o = JSON.parse(r.text);
+      delete o.model;
+      if (o.status) { delete o.status.model; delete o.status.phase; delete o.status.updatedAt; }
+      return { isError: r.isError, ...o };
+    } catch { return r; }
+  };
+  const noteOf = (c) => c && {
+    kind: c.kind, status: c.status, title: scrub(c.title), body: scrub(c.body), projectName: c.projectName,
+    teamChange: c.payload.teamChange && JSON.parse(scrub(JSON.stringify({ ...c.payload.teamChange, agentSessionId: "x" }))),
+    added: c.payload.added, hasSession: !!c.sessionId,
+  };
+  const chart = async () => {
+    const [st, b] = await call("GET", "/api/org?project=alpha");
+    assert.equal(st, 200);
+    const p = b.data.projects[0];
+    return p.members.map((m) => ({
+      title: m.title, icon: m.icon, archived: m.archivedAt !== null,
+      reportsTo: m.reportsTo?.kind, department: p.departments.find((d) => d.id === m.departmentId)?.name ?? null,
+    })).sort((a, b) => a.title.localeCompare(b.title));
+  };
+
+  assert.equal((await call("POST", "/api/projects", { path: projDir, name: "alpha" }))[0], 201);
+  assert.equal((await call("PUT", "/api/org/settings", { enabled: true }))[0], 200);
+  // A chat's tool list is fixed when its CLI starts, so the switch goes on before any turn.
+  assert.equal((await call("PUT", "/api/settings/ai", { ppm_tools: { create_session: true } }))[0], 200);
+  const [mgrSt, mgrBody] = await call("POST", "/api/assistant/managers/alpha/create", { title: "Manager Alpha" });
+  assert.equal(mgrSt, 201);
+  const managerId = mgrBody.data.sessionId;
+  const [deptSt, deptBody] = await call("POST", "/api/org/departments", { project: "alpha", name: "Core" });
+  assert.equal(deptSt, 201);
+  const [, d2] = await call("POST", "/api/org/departments", { project: "alpha", name: "Ops" });
+  assert.ok(d2.data.department.id);
+  async function addAgent(title, superior) {
+    const [st, b] = await call("POST", "/api/project/alpha/chat/sessions", { providerId: "claude", title: `CHAT-${title}` });
+    assert.equal(st, 201);
+    const id = b.data.id;
+    assert.equal((await call("POST", "/api/org/members", {
+      project: "alpha", sessionId: id, providerId: "claude", title, icon: "bot", superiorSessionId: superior,
+    }))[0], 201);
+    return id;
+  }
+  const qa = await addAgent("QA Lead", managerId);
+  const dev = await addAgent("Dev", qa);
+  const sub = await addAgent("Intern", dev);
+  const other = await addAgent("Other", managerId);
+
+  // ---- 1. org_member_update: applies at once, note card ----
+  rec.titleChange = await chatTurn(managerId, toolCall("org_member_update", { session: qa, title: "QA Chief" }));
+  const titleNote = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("changed the agent")), `${label} change note`);
+  rec.titleNote = noteOf(titleNote);
+  rec.afterTitle = await chart();
+  rec.noop = await chatTurn(managerId, toolCall("org_member_update", { session: qa, title: "QA Chief" }));
+  rec.multi = await chatTurn(managerId, toolCall("org_member_update", { session: dev, icon: "bug", department: "Core" }));
+  rec.badDepartment = await chatTurn(managerId, toolCall("org_member_update", { session: dev, department: "Nowhere" }));
+  rec.superiorSet = await chatTurn(managerId, toolCall("org_member_update", { session: other, superior: qa }));
+  rec.afterMulti = await chart();
+
+  // ---- 2. refusals ----
+  rec.nothingToChange = await chatTurn(managerId, toolCall("org_member_update", { session: qa }));
+  rec.devChangesQa = await chatTurn(dev, toolCall("org_member_update", { session: qa, title: "Nope" }));
+  rec.qaChangesSub = await chatTurn(qa, toolCall("org_member_update", { session: sub, title: "Junior" }));
+  rec.qaMovesSelf = await chatTurn(qa, toolCall("org_member_update", { session: qa, superior: null }));
+  rec.qaArchivesSelf = await chatTurn(qa, toolCall("org_member_update", { session: qa, archive: true }));
+  rec.archiveFalse = await chatTurn(managerId, toolCall("org_member_update", { session: dev, archive: false }));
+  rec.archiveWithField = await chatTurn(managerId, toolCall("org_member_update", { session: dev, archive: true, title: "X" }));
+  rec.notAnAgent = await chatTurn(managerId, toolCall("org_member_update", { session: "nobody", title: "X" }));
+
+  // ---- 3. archive: those under it move up ----
+  rec.archive = await chatTurn(managerId, toolCall("org_member_update", { session: dev, archive: true }));
+  const archiveNote = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("changed the agent \"Dev\"") && JSON.stringify(c.payload).includes("Archived")), `${label} archive note`);
+  rec.archiveNote = noteOf(archiveNote);
+  rec.afterArchive = await chart();
+  rec.archivedAgain = await chatTurn(managerId, toolCall("org_member_update", { session: dev, title: "Late" }));
+
+  // ---- 4. create_session { role }: no approval card; starting rules held, then in force ----
+  const role = { title: "Mail manager", icon: "send", department: "Ops", rules: "- Be brief.\n- Never send without a draft." };
+  rec.createHeld = created(await chatTurn(managerId, toolCall("create_session", { title: "mail", task: "Say hi", role })));
+  const heldCard = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_change" && c.status === "open" && c.payload.rulesScope?.kind === "self"), `${label} role rules card`);
+  rec.heldCard = { title: scrub(heldCard.title), body: scrub(heldCard.body), reason: heldCard.payload.rulesReason, changes: heldCard.payload.changes };
+  const createdNote = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("created the agent \"Mail manager\"")), `${label} created note`);
+  rec.createdNoteHeld = noteOf(createdNote);
+  // Rules of nothing but a BOM are no rules (JS trim): no card waits for them.
+  const selfCards = async () => (await listCards()).filter((c) => c.kind === "rules_change" && c.status === "open" && c.payload.rulesScope?.kind === "self").length;
+  const heldBefore = await selfCards();
+  rec.createBomRules = created(await chatTurn(managerId, toolCall("create_session", { title: "bom", task: "Say hi", role: { title: "Bom rules", rules: "\uFEFF" } })));
+  await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("created the agent \"Bom rules\"")), label + " bom note");
+  rec.bomRulesCards = (await selfCards()) - heldBefore;
+  assert.equal((await call("PUT", "/api/assistant/settings", { instructions: "", mcp_servers: [], rule_changes_need_approval: false }))[0], 200);
+  rec.createSaved = created(await chatTurn(managerId, toolCall("create_session", { title: "mail2", task: "Say hi", role: { ...role, title: "Mail two" } })));
+  const savedNote = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("created the agent \"Mail two\"")), `${label} saved note`);
+  rec.createdNoteSaved = noteOf(savedNote);
+  // Blank lines (JS white space) are dropped before the 40-line cap on the note.
+  const manyBlank = ["Keep", ...Array(40).fill("﻿"), "Last"].join("\n");
+  rec.createBlankLines = created(await chatTurn(managerId, toolCall("create_session", { title: "mail4", task: "Say hi", role: { title: "Blank lines", rules: manyBlank } })));
+  const blankNote = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("created the agent \"Blank lines\"")), label + " blank-lines note");
+  rec.blankLinesNote = noteOf(blankNote);
+  rec.badRoleRules = await chatTurn(managerId, toolCall("create_session", { title: "mail3", task: "Say hi", role: { title: "Big", rules: "x".repeat(4 * 1024 + 1) } }));
+  rec.afterCreate = await chart();
+  return { rec };
+}
+
+console.log("=== P3-b: paired TS (76b70b9d1) == RS org member update, archive, role creation, notes ===");
+await fetch(`${FIXTURE}/reset`, { method: "POST" });
+const ts = await runSide(SERVERS[0]);
+const rs = await runSide(SERVERS[1]);
+for (const key of Object.keys(ts.rec)) check(key, rs.rec[key], ts.rec[key]);
+console.log(`PASS p15-assistant-delta-org (${passed} checks)`);

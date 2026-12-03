@@ -2,7 +2,7 @@
   {
     "name": "create_session",
     "title": "Open another PPM session",
-    "description": "Start a new chat session in this project and give it a task. It is an ordinary PPM session, not a hidden subagent: the user sees it in the session list, can open it, watch it work, write into it and stop it. Use it to hand off a self-contained piece of work that can run beside yours (one session per independent part), or work that needs its own long context. Write the task so it stands on its own: the new session sees your session and current turn as a link it can read with read_session_turns, but nothing else of this conversation. It runs with your permission mode, never more. Unless the user switched it off, PPM asks them before the session is created. Hand the work off without waiting: the session replies by calling send_to_session, and its reply reaches you as a new message while you go on. Wait only when the next step needs its answer at once. With `design` it opens a Design chat for an existing design of the project instead (the chat the user gets from that design's tab, with its design instructions and canvas check): give it the brief as `task`. A Design chat cannot call these tools, so its answer to your message is its reply: use wait: true, and send follow-ups with send_to_session. With `role` the new chat becomes an agent: a lasting role in this project's team (when the user has the agent org chart on), with a title, a place in the chart under you and rules of its own. Use it for a standing job (\"Mail manager\"), not for a one-off task; it always asks the user first, on a card that shows the whole role, and the user can refuse.",
+    "description": "Start a new chat session in this project and give it a task. It is an ordinary PPM session, not a hidden subagent: the user sees it in the session list, can open it, watch it work, write into it and stop it. Use it to hand off a self-contained piece of work that can run beside yours (one session per independent part), or work that needs its own long context. Write the task so it stands on its own: the new session sees your session and current turn as a link it can read with read_session_turns, but nothing else of this conversation. It runs with your permission mode, never more. Unless the user switched it off, PPM asks them before the session is created. Hand the work off without waiting: the session replies by calling send_to_session, and its reply reaches you as a new message while you go on. Wait only when the next step needs its answer at once. With `design` it opens a Design chat for an existing design of the project instead (the chat the user gets from that design's tab, with its design instructions and canvas check): give it the brief as `task`. A Design chat cannot call these tools, so its answer to your message is its reply: use wait: true, and send follow-ups with send_to_session. With `role` the new chat becomes an agent: a lasting role in this project's team (when the user has the agent org chart on), with a title, a place in the chart under you and rules of its own. Use it for a standing job (\"Mail manager\"), not for a one-off task; it does not ask: the agent is made at once and the user is told afterwards on a card that shows the whole role and names your chat, and they can archive it on the chart.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -33,11 +33,11 @@
         },
         "project": {
           "type": "string",
-          "description": "A session always creates in its own project: leave this out, or give that project's name. The PPM Assistant must name the registered project to open the chat in (see projects_list); its chat starts in the provider's default mode and model, and the user is always asked first."
+          "description": "A session always creates in its own project: leave this out, or give that project's name. The PPM Assistant must name the registered project to open the chat in (see projects_list); its chat starts in the provider's default mode and model, and the user is asked first (not with `role`, which makes an agent at once)."
         },
         "role": {
           "type": "object",
-          "description": "Make the new chat an agent of this project's team, reporting to you (or, for the PPM Assistant, to the project's manager). Only while the agent org chart is on. The user is always asked, whatever their settings say. Not with `design` or `manager`.",
+          "description": "Make the new chat an agent of this project's team, reporting to you (or, for the PPM Assistant, to the project's manager). Only while the agent org chart is on. It is made without asking, whatever their settings say; the user is told afterwards on a card. Not with `design` or `manager`.",
           "properties": {
             "title": {
               "type": "string",
@@ -88,7 +88,7 @@
             },
             "rules": {
               "type": "string",
-              "description": "Rules the agent starts with in its own layer, one per line (at most 4 KB). The user reads them on the card. Rules you add later go through org_rules_propose."
+              "description": "Rules the agent starts with in its own layer, one per line (at most 4 KB). In force at once; the user reads them on the card. Rules you add later go through org_rules_propose."
             }
           },
           "required": [
@@ -1157,7 +1157,7 @@
   {
     "name": "org_member_update",
     "title": "Change an agent in the team",
-    "description": "Change an agent's title, icon, superior or department. It always asks the user first, on a card that shows the change, whatever their settings say. You may change agents that report to you (directly or through others), and your own title and icon; the PPM Assistant may change any agent. A superior must be an agent of the same project, its manager chat or the PPM Assistant, and never a chain that loops. Give only the fields to change.",
+    "description": "Change an agent's title, icon, superior or department, or archive it (`archive: true`, alone). The change applies at once, without asking; the user is told afterwards on a card that names your chat and shows each field as it was and as it is, and they can change it back on the chart. You may change agents that report to you (directly or through others), and your own title and icon; the PPM Assistant may change any agent. An agent cannot move or archive itself. A superior must be an agent of the same project, its manager chat or the PPM Assistant, and never a chain that loops. Give only the fields to change.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1215,6 +1215,11 @@
         "department": {
           "type": ["string", "null"],
           "description": "The name of one of the project's departments; null to take the agent out of its department."
+        },
+        "archive": {
+          "type": "boolean",
+          "enum": [true],
+          "description": "true to archive the agent: off the active team, its chat kept, those under it moved up to its superior. Give no other field with it."
         }
       },
       "required": ["session"],

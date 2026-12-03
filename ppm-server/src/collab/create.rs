@@ -454,11 +454,9 @@ where
             None
         }
     });
-    let grant = if ask || role.is_some() {
-        let mut card = if let Some(role) = &role {
-            let asked_by = if is_assistant { "PPM Assistant" } else { &parent.title };
-            role.card(&target_project,asked_by,&provider,&perm_mode,task)
-        } else if is_assistant {
+    // An agent (`role`) is made without asking, whatever Settings say: the user is told after, on a note card.
+    let grant = if role.is_none() && ask {
+        let mut card = if is_assistant {
             json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":0,"askedBy":"assistant","projectName":target_project,"permissionMode":perm_mode,"modeSource":"provider-default"})
         } else {
             json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":depth})
@@ -469,7 +467,7 @@ where
                 card["permissionMode"] = json!(perm_mode);
             }
         }
-        match approvals::ask(&s, &project, &parent.original, card, !is_assistant && role.is_none()).await {
+        match approvals::ask(&s, &project, &parent.original, card, !is_assistant).await {
             Ok(a) => !is_assistant && a == "allow_session",
             Err(e) => {
                 return Ok(text_result(
@@ -481,6 +479,13 @@ where
     } else {
         false
     };
+    // The chart may have changed since the role was parsed (another create took the last place).
+    if let Some(role) = role.clone() {
+        let scope = target_project.clone();
+        if let Some(unfit) = api::db(s.clone(), move |db| role.still_fits(db, &scope)).await? {
+            return Ok(text_result(&unfit, true));
+        }
+    }
     let scope = target_project.clone();
     let id = child.clone();
     let parent_id = parent.original.clone();
@@ -513,7 +518,19 @@ where
     } else {
         let _=s.events.send(json!({"type":"session:created","sessionId":child,"providerId":provider,"projectName":target_project,"title":title,"spawnedBy":parent.id,"parentTitle":parent.title,"parentProviderId":parent.provider,"depth":depth,"createdAt":format!("{:.3}",jiff::Timestamp::now())}).to_string());
     }
-    if role.is_some(){let _=s.events.send(json!({"type":"org:changed","projects":[target_project]}).to_string());}
+    let mut role_problem: Option<String> = None;
+    if let Some(role) = &role {
+        let _=s.events.send(json!({"type":"org:changed","projects":[target_project]}).to_string());
+        // The agent's first rules go in after the agent exists, as the AI's own change (or held on a card).
+        let rules = match role.rules.as_deref() {
+            Some(text) => Some(crate::org::save_own_rules(&s, &child, text, role.actor).await),
+            None => None,
+        };
+        if let Some(Err(why)) = &rules {
+            role_problem = Some(format!("the agent exists, but its rules were not saved: {why} Tell the user; they can write them on the Rules screen."));
+        }
+        announce_agent_created(&s, role, &target_project, &child, &provider, &perm_mode, rules.as_ref()).await;
+    }
     let delivery = uuid::Uuid::new_v4().to_string();
     let wait = if args["wait"] == true {
         Some(
@@ -568,10 +585,76 @@ where
     if let Some(role)=role {
         result["agent"]=json!({"title":role.title,"icon":role.icon,"department":role.department,"reportsTo":role.reports_to});
     }
+    if let Some(note) = role_problem {
+        result["note"] = json!(note);
+    }
     if let Some(reply) = reply {
         result["reply"] = reply
     }
     Ok(text_result(&serde_json::to_string_pretty(&result)?, false))
+}
+
+/// Tells the user, after the fact, that an AI made this agent: the note card in PPM and on Telegram
+/// (`collab-create-role.ts:announceAgentCreated`).
+#[allow(clippy::too_many_arguments)]
+async fn announce_agent_created(
+    s: &Server,
+    role: &crate::org::role::Role,
+    project: &str,
+    agent: &str,
+    provider: &str,
+    permission_mode: &str,
+    rules: Option<&Result<crate::org::OwnRules, String>>,
+) {
+    use crate::org::{OrgChange, OrgChangeKind, OrgFieldChange, OwnRules};
+    let provider_label = match provider {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        other => other,
+    };
+    let mode_label = match permission_mode {
+        "plan" => "Plan",
+        "default" => "Ask",
+        "acceptEdits" => "Smart",
+        "bypassPermissions" => "Bypass permissions",
+        other => other,
+    };
+    let saved = matches!(rules, Some(Ok(OwnRules::Saved)));
+    let mut warning = Vec::new();
+    if permission_mode == "bypassPermissions" {
+        warning.push("This agent runs every tool without asking.");
+    }
+    if role.rules.is_some() && matches!(rules, Some(Err(_))) {
+        warning.push("Its first rules were not saved: write them on the Rules screen.");
+    }
+    if role.rules.is_some() && matches!(rules, Some(Ok(OwnRules::Held))) {
+        warning.push("Its first rules wait for your approval on their own card.");
+    }
+    let mut changes = vec![
+        OrgFieldChange { label: "Title", from: None, to: role.title.clone() },
+        OrgFieldChange { label: "Icon", from: None, to: role.icon.clone() },
+    ];
+    if let Some(department) = &role.department {
+        changes.push(OrgFieldChange { label: "Department", from: None, to: department.clone() });
+    }
+    changes.push(OrgFieldChange { label: "Reports to", from: None, to: role.reports_to.clone() });
+    changes.push(OrgFieldChange { label: "Runs on", from: None, to: format!("{provider_label} · {mode_label}") });
+    crate::org::announce_org_change(
+        s,
+        OrgChange {
+            kind: OrgChangeKind::AgentCreated,
+            project_name: project.to_owned(),
+            project_key: role.project_key().to_owned(),
+            agent_session_id: agent.to_owned(),
+            agent_provider_id: Some(provider.to_owned()),
+            agent_title: role.title.clone(),
+            by_chat: role.by_chat.clone(),
+            changes,
+            rules: if saved { role.rules.clone() } else { None },
+            warning: (!warning.is_empty()).then(|| warning.join(" ")),
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]

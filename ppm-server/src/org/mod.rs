@@ -19,6 +19,10 @@ pub(crate) use rules::guard::{
     check_manager_rules, seed_manager_rules, RulesGuard, RulesTarget,
 };
 pub(crate) use rules::manager_rules_view;
+pub(crate) use rules::change_cards::{
+    announce_org_change, OrgChange, OrgChangeKind, OrgFieldChange,
+};
+pub(crate) use rules::own_rules::{save_own_rules, OwnRules};
 pub(crate) use rules::review::{
     review_rules_change, sweep_stale_rules_cards_in_db,
 };

@@ -246,7 +246,7 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             super::terminal_type_tool::call(&s, &caller, provenance_before_call.as_ref(), &p["arguments"]).await
         }
         Some("tools/call") if p["name"] == super::org_tools::TOOL => {
-            match super::org_tools::call(&s, &p["arguments"]).await {
+            match super::org_tools::call(&s, Some(caller.as_str()), &p["arguments"]).await {
                 Ok(text) => text_result(&text, false),
                 Err(error) => text_result(&error, true),
             }

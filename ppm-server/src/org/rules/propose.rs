@@ -208,7 +208,7 @@ pub(super) fn read_org_rules_row(
         .optional()?)
 }
 
-fn read_stored(
+pub(super) fn read_stored(
     db: &Connection,
     kind: &str,
     id: &str,
@@ -221,7 +221,7 @@ fn read_stored(
     read_org_rules_row(db, kind, id)
 }
 
-fn write_layer_tx(
+pub(super) fn write_layer_tx(
     tx: &rusqlite::Transaction<'_>,
     kind: &str,
     id: &str,
@@ -428,7 +428,7 @@ fn resolve_scope(
     }
 }
 
-fn by_words(actor: &str) -> &'static str {
+pub(super) fn by_words(actor: &str) -> &'static str {
     if actor == "manager" {
         "A manager"
     } else {
@@ -436,14 +436,14 @@ fn by_words(actor: &str) -> &'static str {
     }
 }
 
-fn with_note(body: &str, note: Option<&str>) -> String {
+pub(super) fn with_note(body: &str, note: Option<&str>) -> String {
     match note.filter(|n| !n.is_empty()) {
         Some(n) => format!("{body} Its reason: \u{201c}{}\u{201d}", guard::clean_card_body(n, 400)),
         None => body.to_owned(),
     }
 }
 
-fn held_text_for_actor(reason: &str, detail: Option<&str>, actor: &str) -> String {
+pub(super) fn held_text_for_actor(reason: &str, detail: Option<&str>, actor: &str) -> String {
     let base = guard::held_text(reason, detail);
     if (reason == "over_org_limit" && detail.is_some_and(|d| !d.is_empty()))
         || (reason == "check_failed"
