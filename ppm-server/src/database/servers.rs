@@ -341,7 +341,8 @@ pub(super) fn move_folder(db: &Connection, from: &str, to: Option<&str>) -> Resu
 // ---- export / import ---------------------------------------------------------------------------------------------
 
 pub(super) fn export_rows(s: &Server, db: &Connection, body: &Value) -> Result<Response, Failure> {
-    if let Some((status, message)) = ppm_password::refusal(body.get("ppmPassword"), &s.token.get()) {
+    let required = crate::api::auth_enabled_in(db);
+    if let Some((status, message)) = ppm_password::refusal_when(body.get("ppmPassword"), &s.token.get(), required) {
         return Ok(refuse(StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN), &message));
     }
     let key = key(s)?;

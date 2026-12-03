@@ -499,13 +499,16 @@ impl Bridge {
                     }
                     let db = crate::storage::open_known(&link_server.home, Some(link_server.db_id)).ok()?;
                     let main = crate::assistant::sessions::main_id(&db).ok().flatten()?;
+                    let base = crate::notifications::cached_link_base(&link_server);
                     Some(format!(
-                        "http://localhost:{}{}",
-                        crate::notifications::port(),
+                        "{base}{}",
                         crate::notifications::format::notification_path("__assistant__", &main, Some("claude"), None)
                     ))
                 })),
-                file_link_base: Some(Arc::new(|| Some(format!("http://localhost:{}", crate::notifications::port())))),
+                file_link_base: {
+                    let file_link_server = s.clone();
+                    Some(Arc::new(move || Some(crate::notifications::cached_link_base(&file_link_server))))
+                },
                 answering: Some(Arc::new(|sid| {
                     let mut out = card_followup::tracker().map(|t| t.answering(sid)).unwrap_or_default();
                     out.extend(task_words_followup::answering(sid));

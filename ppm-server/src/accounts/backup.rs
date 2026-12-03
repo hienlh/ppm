@@ -76,8 +76,9 @@ fn open(data: &str, password: &str) -> Result<Value, api::Failure> {
         .map_err(|_| api::bad("Wrong password or corrupted backup"))?;
     serde_json::from_slice(&ct).map_err(|_| api::bad("Invalid backup format"))
 }
-fn guard(s: &Server, body: &Value) -> Result<(), api::Failure> {
-    if let Some((code, reason)) = ppm_password::refusal(body.get("ppmPassword"), &s.token.get()) {
+async fn guard(s: &Server, body: &Value) -> Result<(), api::Failure> {
+    let required = api::auth_enabled(s).await;
+    if let Some((code, reason)) = ppm_password::refusal_when(body.get("ppmPassword"), &s.token.get(), required) {
         return Err(api::Failure(
             StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN),
             reason,
@@ -192,7 +193,7 @@ async fn export_with(
     uri: OriginalUri,
     body: Value,
 ) -> Result<Response, api::Failure> {
-    guard(&s, &body)?;
+    guard(&s, &body).await?;
     let password = body["password"]
         .as_str()
         .filter(|v| !v.is_empty())
@@ -217,7 +218,7 @@ async fn export_with(
     }).await
 }
 pub(super) async fn test_export(State(s): State<Server>, crate::body::Body(body, _): crate::body::Body<Value, crate::body::Caught400>) -> api::Reply {
-    guard(&s, &body)?;
+    guard(&s, &body).await?;
     if body["accountIds"].as_array().is_none_or(Vec::is_empty) {
         return Err(api::bad("accountIds required"));
     }

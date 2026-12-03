@@ -159,7 +159,7 @@ pub fn get_local_ip() -> Option<String> {
 #[derive(Default)]
 struct Inner {
     child_pid: Option<u32>,
-    stop_tx: Option<oneshot::Sender<()>>,
+    stop_tx: Option<oneshot::Sender<Option<oneshot::Sender<()>>>>,
     external_pid: Option<u32>,
     url: Option<String>,
     supervisor_managed: bool,
@@ -209,6 +209,18 @@ impl TunnelService {
         out
     }
 
+    /// PID of the active quick tunnel (server-owned child, else adopted external PID).
+    pub fn get_tunnel_pid(&self) -> Option<u32> {
+        let g = self.inner.lock().unwrap();
+        g.child_pid.or(g.external_pid)
+    }
+
+    /// Syncs any supervisor-published `shareUrl` / `tunnelPid` from `status.json` at startup,
+    /// starting the PPM Cloud heartbeat immediately when the machine is linked.
+    pub fn adopt_from_status_on_startup(&self, home: &Path) {
+        let _ = self.get_tunnel_url(home);
+    }
+
     pub async fn start_tunnel(&self, home: &Path, port: u16) -> Result<String, String> {
         let bin = cloudflared::ensure_cloudflared(home).await?;
         let args = cloudflared::quick_tunnel_args_to(home, &format!("http://127.0.0.1:{port}"))?;
@@ -218,7 +230,7 @@ impl TunnelService {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(false)
             .spawn()
             .map_err(|e| e.to_string())?;
 
@@ -257,11 +269,11 @@ impl TunnelService {
             }
         });
 
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = oneshot::channel::<Option<oneshot::Sender<()>>>();
         {
             let mut g = self.inner.lock().unwrap();
             if let Some(prev_tx) = g.stop_tx.take() {
-                let _ = prev_tx.send(());
+                let _ = prev_tx.send(None);
             }
             g.child_pid = Some(pid);
             g.stop_tx = Some(stop_tx);
@@ -293,9 +305,16 @@ impl TunnelService {
                         cloud_exit.stop_heartbeat();
                     }
                 }
-                _ = stop_rx => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                res = stop_rx => {
+                    // `Ok(...)` means an explicit stop; `Err(_)` means detached for `.restarting`,
+                    // so leave the tunnel process running across the restart.
+                    if let Ok(done_tx) = res {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        if let Some(tx) = done_tx {
+                            let _ = tx.send(());
+                        }
+                    }
                 }
             }
         });
@@ -303,18 +322,20 @@ impl TunnelService {
         Ok(url)
     }
 
-    pub fn stop_tunnel(&self, home: &Path) {
+    fn stop_tunnel_inner(&self, home: &Path) -> Option<oneshot::Receiver<()>> {
         let mut g = self.inner.lock().unwrap();
         if home.join(".restarting").exists() {
             g.child_pid = None;
             g.stop_tx = None;
             g.external_pid = None;
             g.url = None;
-            return;
+            return None;
         }
-        if let Some(tx) = g.stop_tx.take() {
-            let _ = tx.send(());
-        }
+        let done_rx = g.stop_tx.take().map(|tx| {
+            let (done_tx, done_rx) = oneshot::channel();
+            let _ = tx.send(Some(done_tx));
+            done_rx
+        });
         g.child_pid = None;
         g.external_pid = None;
         g.url = None;
@@ -324,6 +345,17 @@ impl TunnelService {
             Self::persist_to_status_file(home, None, None);
         }
         self.cloud.stop_heartbeat();
+        done_rx
+    }
+
+    pub fn stop_tunnel(&self, home: &Path) {
+        let _ = self.stop_tunnel_inner(home);
+    }
+
+    pub async fn stop_tunnel_and_wait(&self, home: &Path) {
+        if let Some(done_rx) = self.stop_tunnel_inner(home) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
+        }
     }
 
     fn persist_to_status_file(home: &Path, url: Option<&str>, pid: Option<u32>) {
@@ -367,5 +399,67 @@ mod tests {
             extract_app_tunnel_url("ERR https://api.trycloudflare.com/x INF https://good-one.trycloudflare.com"),
             Some("https://good-one.trycloudflare.com".into())
         );
+    }
+
+    #[test]
+    fn startup_adoption_populates_url_and_pid_and_stop_preserves_supervisor_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("status.json");
+        std::fs::write(
+            &status_path,
+            r#"{"shareUrl":"https://adopted-demo.trycloudflare.com","tunnelPid":4242}"#,
+        )
+        .unwrap();
+        let svc = TunnelService::default();
+        svc.adopt_from_status_on_startup(dir.path());
+        assert_eq!(svc.get_tunnel_pid(), Some(4242));
+        assert_eq!(
+            svc.get_tunnel_url(dir.path()).as_deref(),
+            Some("https://adopted-demo.trycloudflare.com")
+        );
+        // Stopping a supervisor-managed tunnel clears in-memory state without wiping status.json.
+        svc.stop_tunnel(dir.path());
+        assert_eq!(svc.get_tunnel_pid(), None);
+        let status_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&status_path).unwrap()).unwrap();
+        assert_eq!(status_after["shareUrl"], "https://adopted-demo.trycloudflare.com");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_tunnel_respects_restarting_marker_and_kills_child_normally() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake = bin_dir.join("cloudflared");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'INF https://unit-stop.trycloudflare.com' >&2\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Normal stop kills the child and waits for exit.
+        let svc = TunnelService::default();
+        let url = svc.start_tunnel(dir.path(), 18080).await.unwrap();
+        assert_eq!(url, "https://unit-stop.trycloudflare.com");
+        let pid = svc.get_tunnel_pid().unwrap();
+        assert!(crate::platform::ProcessId::from_u32(pid).is_some_and(crate::platform::pid_is_alive));
+        svc.stop_tunnel_and_wait(dir.path()).await;
+        assert!(!crate::platform::ProcessId::from_u32(pid).is_some_and(crate::platform::pid_is_alive));
+
+        // 2. Stop with `.restarting` marker detaches WITHOUT killing the child.
+        let url2 = svc.start_tunnel(dir.path(), 18080).await.unwrap();
+        assert_eq!(url2, "https://unit-stop.trycloudflare.com");
+        let pid2 = svc.get_tunnel_pid().unwrap();
+        std::fs::write(dir.path().join(".restarting"), "").unwrap();
+        svc.stop_tunnel_and_wait(dir.path()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let still_alive =
+            crate::platform::ProcessId::from_u32(pid2).is_some_and(crate::platform::pid_is_alive);
+        // Clean up the intentionally detached sleep child before asserting.
+        crate::network::tunnel_registry::kill_process_tree(pid2);
+        assert!(still_alive, "expected child to survive stop_tunnel when .restarting exists");
     }
 }

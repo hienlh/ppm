@@ -46,11 +46,29 @@ async fn device_name(State(s): State<Server>, body: Bytes) -> Reply {
     if utf16_len(&name) > 100 {
         return Err(bad("device_name must be 100 characters or less"));
     }
-    db(s, move |c| {
-        store::put(c, "device_name", &json!(name))?;
-        Ok(ok(json!({ "device_name": name, "cloud_synced": false })))
+    let saved = name.clone();
+    db(s.clone(), move |c| {
+        store::put(c, "device_name", &json!(saved))?;
+        Ok(())
     })
-    .await
+    .await?;
+
+    let mut cloud_synced = false;
+    let mut cloud_error: Option<String> = None;
+    if !name.is_empty() && crate::network::cloud::get_cloud_device(&s.home).is_some() {
+        match crate::network::cloud::rename_cloud_device(&s.home, &name).await {
+            Ok(Some(_)) => cloud_synced = true,
+            Ok(None) => {}
+            Err(e) => cloud_error = Some(e),
+        }
+    }
+    let mut out = Map::new();
+    out.insert("device_name".into(), json!(name));
+    out.insert("cloud_synced".into(), json!(cloud_synced));
+    if let Some(err) = cloud_error {
+        out.insert("cloud_error".into(), json!(err));
+    }
+    Ok(ok(Value::Object(out)))
 }
 
 // ---- the active theme

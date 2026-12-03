@@ -86,7 +86,8 @@ pub(super) async fn script(s: Server, q: Params, t: Target, headers: HeaderMap, 
     };
     let blocked = |message: &str| log(&Entry { sql: &sql, source: "editor", operation, params: params.clone(), status: "blocked", error: Some(message), count: None, duration: started.elapsed().as_millis(), result: None });
     if write_once {
-        if let Some((status, message)) = ppm_password::refusal(body["writeOnce"].get("password"), &s.token.get()) {
+        let required = crate::api::auth_enabled(&s).await;
+        if let Some((status, message)) = ppm_password::refusal_when(body["writeOnce"].get("password"), &s.token.get(), required) {
             let message = if status == 429 { message } else { WRONG_PASSWORD.to_string() };
             let failed = blocked(&message);
             return Ok(refused(StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN), &message, failed));

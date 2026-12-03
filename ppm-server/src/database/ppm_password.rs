@@ -35,16 +35,26 @@ fn lock_seconds(st: &State, now: u128) -> u128 {
 
 /// `None` to go on; else the status and the words to answer. Like the pinned `ppmPasswordRefusal`: the lock is
 /// looked at again after the check, so the fifth wrong guess already answers 429, not 403.
-pub(crate) fn refusal(typed: Option<&serde_json::Value>, token: &str) -> Option<(u16, String)> {
-    refusal_at(typed, token, now_ms())
+/// When authentication is disabled or no token is configured (`!auth_enabled || token.is_empty()`),
+/// no password is required and the failure counter is untouched.
+pub(crate) fn refusal_when(typed: Option<&serde_json::Value>, token: &str, auth_enabled: bool) -> Option<(u16, String)> {
+    refusal_at(typed, token, auth_enabled, now_ms())
 }
 
-fn refusal_at(typed: Option<&serde_json::Value>, token: &str, now: u128) -> Option<(u16, String)> {
+#[allow(dead_code)]
+pub(crate) fn refusal(typed: Option<&serde_json::Value>, token: &str) -> Option<(u16, String)> {
+    refusal_when(typed, token, true)
+}
+
+fn refusal_at(typed: Option<&serde_json::Value>, token: &str, auth_enabled: bool, now: u128) -> Option<(u16, String)> {
+    if !auth_enabled || token.is_empty() {
+        return None;
+    }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if lock_seconds(&st, now) == 0 {
         let right = typed
             .and_then(|v| v.as_str())
-            .is_some_and(|t| !t.is_empty() && t.chars().count() <= 1_000 && constant_time_eq(&digest(t), &digest(token)));
+            .is_some_and(|t| !t.is_empty() && t.encode_utf16().count() <= 1_000 && constant_time_eq(&digest(t), &digest(token)));
         if right {
             st.failures = 0;
             return None;
@@ -60,23 +70,35 @@ fn refusal_at(typed: Option<&serde_json::Value>, token: &str, now: u128) -> Opti
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset_for_tests() {
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = State { failures: 0, locked_until: 0 };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     #[test]
     fn the_fifth_wrong_guess_already_answers_429_and_the_right_one_is_locked_out_too() {
-        *STATE.lock().unwrap() = State { failures: 0, locked_until: 0 };
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_tests();
         let t = 1_000_000u128;
-        assert!(refusal_at(Some(&json!("tok")), "tok", t).is_none());
+        assert!(refusal_at(Some(&json!("tok")), "tok", true, t).is_none());
         for _ in 0..4 {
-            assert_eq!(refusal_at(Some(&json!("x")), "tok", t).unwrap(), (403, "Wrong PPM password".into()));
+            assert_eq!(refusal_at(Some(&json!("x")), "tok", true, t).unwrap(), (403, "Wrong PPM password".into()));
         }
-        let fifth = refusal_at(None, "tok", t).unwrap();
+        let fifth = refusal_at(None, "tok", true, t).unwrap();
         assert_eq!(fifth, (429, "Too many wrong PPM passwords. Try again in 5 min.".into()));
-        assert_eq!(refusal_at(Some(&json!("tok")), "tok", t + 1_000).unwrap().0, 429);
+        assert_eq!(refusal_at(Some(&json!("tok")), "tok", true, t + 1_000).unwrap().0, 429);
+        // With auth disabled or an empty token, checks are skipped even while a prior lock exists.
+        assert!(refusal_at(Some(&json!("wrong")), "tok", false, t + 1_500).is_none());
+        assert!(refusal_at(Some(&json!("wrong")), "", true, t + 1_500).is_none());
         // The lock ends after five minutes, and the right password clears the count.
-        assert!(refusal_at(Some(&json!("tok")), "tok", t + LOCK_MS + 1).is_none());
-        assert_eq!(refusal_at(Some(&json!("x")), "tok", t + LOCK_MS + 2).unwrap().0, 403);
-        *STATE.lock().unwrap() = State { failures: 0, locked_until: 0 };
+        assert!(refusal_at(Some(&json!("tok")), "tok", true, t + LOCK_MS + 1).is_none());
+        assert_eq!(refusal_at(Some(&json!("x")), "tok", true, t + LOCK_MS + 2).unwrap().0, 403);
+        reset_for_tests();
     }
 }

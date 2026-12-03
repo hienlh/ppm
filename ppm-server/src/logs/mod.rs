@@ -123,8 +123,9 @@ async fn report_draft(State(s): State<Server>, body: Bytes) -> Reply {
 
 async fn environment(State(s): State<Server>) -> Reply {
     let home = s.home.clone();
+    let tunnel_running = s.network.tunnel_service.get_tunnel_url(&home).is_some();
     let tunnel = db(s, |c| Ok(crate::basic::settings_store::get(c, "tunnel")?)).await?;
-    Ok(ok(report::environment(&home, tunnel.as_ref()).await))
+    Ok(ok(report::environment(&home, tunnel.as_ref(), tunnel_running).await))
 }
 
 async fn github_labels() -> Reply {

@@ -58,16 +58,31 @@ struct AccessContext {
 
 async fn load_access_context(s: &Server) -> Result<AccessContext, Response> {
     let home = s.home.clone();
+    let live_tunnel = s.network.tunnel_service.get_tunnel_url(&s.home);
     api::db(s.clone(), move |db| {
         let auth_enabled = choices::read(db, "auth")?["enabled"]
             .as_bool()
             .unwrap_or(true);
         let wb_raw = choices::read(db, "web_browser")?;
         let share_host = choices::read(db, "share_host")?;
+        let mut public_hosts = settings::forwarded_public_hosts(&home, &share_host);
+        if let Some(raw_url) = live_tunnel.as_deref() {
+            if let Ok(u) = url::Url::parse(raw_url) {
+                if let Some(h) = u.host_str() {
+                    let host = match u.port() {
+                        Some(p) => format!("{}:{p}", h.to_ascii_lowercase()),
+                        None => h.to_ascii_lowercase(),
+                    };
+                    if !public_hosts.contains(&host) {
+                        public_hosts.push(host);
+                    }
+                }
+            }
+        }
         Ok(AccessContext {
             auth_enabled,
             settings: settings::parse_settings(&wb_raw),
-            public_hosts: settings::forwarded_public_hosts(&home, &share_host),
+            public_hosts,
         })
     })
     .await

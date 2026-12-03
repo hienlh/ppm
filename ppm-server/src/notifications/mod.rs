@@ -82,6 +82,75 @@ pub(crate) async fn public_base_url(s: &crate::Server) -> Option<String> {
     crate::network::tailscale::active_service_url(s).await
 }
 
+/// Non-blocking origin for links built inside synchronous callbacks (`ppmLinkBase`): active tunnel
+/// URL immediately, else the last cached Tailscale Service URL (refreshed in the background every
+/// 5 minutes), else `http://localhost:<port>`.
+pub(crate) fn cached_link_base(s: &crate::Server) -> String {
+    use std::{
+        collections::HashMap,
+        path::PathBuf,
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant},
+    };
+    const TTL: Duration = Duration::from_secs(5 * 60);
+    struct Entry {
+        at: Option<Instant>,
+        url: Option<String>,
+        refreshing: bool,
+    }
+    static TS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+
+    if let Some(url) = s.network.tunnel_service.get_tunnel_url(&s.home) {
+        let trimmed = url.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+
+    let home = (*s.home).clone();
+    let cache = TS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let (cached_url, should_refresh) = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(home.clone()).or_insert(Entry {
+            at: None,
+            url: None,
+            refreshing: false,
+        });
+        let stale = entry.at.is_none_or(|t| t.elapsed() >= TTL);
+        let start = stale && !entry.refreshing;
+        if start {
+            entry.refreshing = true;
+        }
+        (entry.url.clone(), start)
+    };
+    if should_refresh {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let server = s.clone();
+            handle.spawn(async move {
+                let ts_url = crate::network::tailscale::active_service_url(&server)
+                    .await
+                    .map(|u| u.trim_end_matches('/').to_owned())
+                    .filter(|u| !u.is_empty());
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(
+                    home,
+                    Entry {
+                        at: Some(Instant::now()),
+                        url: ts_url,
+                        refreshing: false,
+                    },
+                );
+            });
+        } else {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&home) {
+                entry.refreshing = false;
+            }
+        }
+    }
+    cached_url.unwrap_or_else(|| format!("http://localhost:{}", port()))
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

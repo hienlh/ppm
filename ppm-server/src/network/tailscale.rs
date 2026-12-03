@@ -671,6 +671,115 @@ pub async fn active_service_url(s: &Server) -> Option<String> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StartupAction {
+    Retry,
+    Ok,
+    Foreign,
+    Unavailable,
+    Apply(String),
+}
+
+fn decide_startup_action(setting: &ServiceSetting, state: &SetupState) -> StartupAction {
+    if state.backend_state.as_deref() != Some("Running") {
+        return StartupAction::Retry;
+    }
+    if state.service_points_at_ppm {
+        return StartupAction::Ok;
+    }
+    if state.service_target.is_some() && state.service_target != setting.target {
+        return StartupAction::Foreign;
+    }
+    if state.missing_for_service().is_some() {
+        return StartupAction::Unavailable;
+    }
+    StartupAction::Apply(format!("http://127.0.0.1:{}", state.ppm_port))
+}
+
+/// Re-applies `svc:<name> -> http://127.0.0.1:<port>` on server startup when the Tailscale
+/// Service is enabled and went missing, without overwriting a foreign target (`ensureServiceOnStartup`).
+pub async fn ensure_service_on_startup_with(
+    s: &Server,
+    attempts: usize,
+    delay: std::time::Duration,
+) -> &'static str {
+    let setting = read_service_setting(s).await;
+    if setting.enabled != Some(true) || tailscale_binary().is_none() {
+        return "off";
+    }
+    let mut last_backend: Option<String> = None;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(delay).await;
+        }
+        let current = read_service_setting(s).await;
+        if current.enabled != Some(true) {
+            return "off";
+        }
+        let state = read_state(s, Some(&current.name)).await;
+        last_backend = state.backend_state.clone();
+        match decide_startup_action(&current, &state) {
+            StartupAction::Retry => continue,
+            StartupAction::Ok => return "ok",
+            StartupAction::Foreign => {
+                eprintln!(
+                    "[tailscale] svc:{} now serves {}; leaving it alone",
+                    current.name,
+                    state.service_target.as_deref().unwrap_or("")
+                );
+                return "foreign";
+            }
+            StartupAction::Unavailable => {
+                eprintln!(
+                    "[tailscale] svc:{} not re-applied at startup: {}",
+                    current.name,
+                    state.missing_for_service().unwrap_or("unavailable")
+                );
+                return "unavailable";
+            }
+            StartupAction::Apply(target) => {
+                let args = [
+                    format!("--service=svc:{}", current.name),
+                    "--https=443".into(),
+                    "--bg".into(),
+                    "--yes".into(),
+                    target.clone(),
+                ];
+                if let Err(err) = run_serve(&args).await {
+                    eprintln!(
+                        "[tailscale] Could not point svc:{} at {target}: {}",
+                        current.name, err.message
+                    );
+                    return "failed";
+                }
+                let latest = read_service_setting(s).await;
+                let _ = write_service_setting(
+                    s,
+                    &ServiceSetting {
+                        enabled: latest.enabled,
+                        name: latest.name,
+                        target: Some(target),
+                    },
+                )
+                .await;
+                announce_service(&s.events);
+                return "applied";
+            }
+        }
+    }
+    eprintln!(
+        "[tailscale] svc:{} not re-applied at startup: tailscaled not Running after {} checks (last state: {})",
+        setting.name,
+        attempts,
+        last_backend.as_deref().unwrap_or("unknown")
+    );
+    "unavailable"
+}
+
+pub async fn ensure_service_on_startup(s: Server) {
+    let _ = ensure_service_on_startup_with(&s, 40, std::time::Duration::from_secs(15)).await;
+}
+
 fn reject_cross_origin(headers: &HeaderMap) -> Result<(), Response> {
     let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
         return Ok(());
@@ -1420,5 +1529,41 @@ mod tests {
         assert_eq!(target_port(Some("3210")), Some(3210));
         assert_eq!(target_port(Some("https://localhost")), Some(443));
         assert_eq!(target_port(Some("http://10.0.0.1:3210")), None);
+    }
+
+    #[test]
+    fn startup_ensure_decisions_match_ts_rules() {
+        let base_status = json!({
+            "BackendState": "Running",
+            "CertDomains": ["box.tail.ts.net"],
+            "CurrentTailnet": { "MagicDNSSuffix": "tail.ts.net", "MagicDNSEnabled": true },
+            "Self": { "HostName": "box", "DNSName": "box.tail.ts.net.", "Tags": ["tag:ppm"], "CapMap": { "https": [] } }
+        });
+        let base_prefs = json!({ "OperatorUser": "alice" });
+        let setting = ServiceSetting {
+            enabled: Some(true),
+            name: "ppm".into(),
+            target: Some("http://127.0.0.1:3210".into()),
+        };
+
+        // 1. Not running -> Retry
+        let stopped_status = json!({ "BackendState": "Starting" });
+        let st_retry = build_setup_state(true, Some(&stopped_status), Some(&base_prefs), None, "ppm", true, 3210, "linux", "alice", false);
+        assert_eq!(decide_startup_action(&setting, &st_retry), StartupAction::Retry);
+
+        // 2. Missing service -> Apply
+        let empty_serve = json!({ "Services": {} });
+        let st_missing = build_setup_state(true, Some(&base_status), Some(&base_prefs), Some(&empty_serve), "ppm", true, 3210, "linux", "alice", false);
+        assert_eq!(decide_startup_action(&setting, &st_missing), StartupAction::Apply("http://127.0.0.1:3210".into()));
+
+        // 3. Already pointing at PPM -> Ok
+        let own_serve = json!({ "Services": { "svc:ppm": { "Web": { "ppm.tail.ts.net:443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:3210" } } } } } } });
+        let st_ok = build_setup_state(true, Some(&base_status), Some(&base_prefs), Some(&own_serve), "ppm", true, 3210, "linux", "alice", false);
+        assert_eq!(decide_startup_action(&setting, &st_ok), StartupAction::Ok);
+
+        // 4. Pointing at foreign target -> Foreign (never overwrite)
+        let foreign_serve = json!({ "Services": { "svc:ppm": { "Web": { "ppm.tail.ts.net:443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:9999" } } } } } } });
+        let st_foreign = build_setup_state(true, Some(&base_status), Some(&base_prefs), Some(&foreign_serve), "ppm", true, 3210, "linux", "alice", false);
+        assert_eq!(decide_startup_action(&setting, &st_foreign), StartupAction::Foreign);
     }
 }

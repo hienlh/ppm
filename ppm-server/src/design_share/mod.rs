@@ -116,9 +116,10 @@ fn read_limit(
     budget: limits::Read,
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
+    let hosts = address::cached_forwarded_hosts(state);
     let wait = state
         .share_limits
-        .take_read(budget, &limits::client_key(headers));
+        .take_read(budget, &limits::client_key(headers, &hosts));
     if wait == 0 {
         return None;
     }

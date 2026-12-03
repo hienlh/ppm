@@ -183,21 +183,17 @@ impl Limits {
     }
 }
 
-/// The public hostnames (`host[:port]`, lower-cased) whose tunnels end on this machine. None
-/// are configured in this server yet, so `CF-Connecting-IP` is never believed.
-fn public_hosts() -> Vec<String> {
-    vec![]
-}
-
 /// Which client a request is counted against. The listener is loopback-only, so the peer is
 /// always loopback: `CF-Connecting-IP` is believed only when `Host` is one of this machine's
-/// own public hostnames, and everything else shares the key `local`.
-pub fn client_key(headers: &HeaderMap) -> String {
+/// own public hostnames (`public_hosts`), and everything else shares the key `local`.
+pub fn client_key(headers: &HeaderMap, public_hosts: &[String]) -> String {
     let get = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::trim);
     let forwarded = get("cf-connecting-ip").and_then(|v| v.parse::<std::net::IpAddr>().ok());
     let host = get("host").map(str::to_lowercase);
     match (forwarded, host) {
-        (Some(ip), Some(h)) if public_hosts().contains(&h) => format!("cf:{}", ip.to_string().to_lowercase()),
+        (Some(ip), Some(h)) if public_hosts.iter().any(|known| known == &h) => {
+            format!("cf:{}", ip.to_string().to_lowercase())
+        }
         _ => "local".into(),
     }
 }
@@ -260,5 +256,16 @@ mod tests {
             l.take_read_at(Read::Api, &format!("k{i}"), 7);
         }
         assert_eq!(l.sizes()[1], MAX_CLIENT_KEYS);
+    }
+
+    #[test]
+    fn client_key_honours_cf_ip_only_for_own_public_hosts() {
+        let mut h = HeaderMap::new();
+        h.insert("host", "Review.Example.Com".parse().unwrap());
+        h.insert("cf-connecting-ip", "203.0.113.9".parse().unwrap());
+        let known = vec!["review.example.com".to_string()];
+        assert_eq!(client_key(&h, &known), "cf:203.0.113.9");
+        assert_eq!(client_key(&h, &["other.example.com".to_string()]), "local");
+        assert_eq!(client_key(&h, &[]), "local");
     }
 }

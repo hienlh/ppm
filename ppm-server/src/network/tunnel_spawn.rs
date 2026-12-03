@@ -36,15 +36,25 @@ struct LiveTunnel {
     started_at: i64,
     probe_failures: AtomicU32,
     hop: Arc<ForwardHop>,
-    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    stop_tx: Mutex<Option<oneshot::Sender<Option<oneshot::Sender<()>>>>>,
 }
 
 impl LiveTunnel {
     fn stop(&self) {
         if let Some(tx) = self.stop_tx.lock().unwrap().take() {
-            let _ = tx.send(());
+            let _ = tx.send(None);
         }
         self.hop.stop();
+    }
+
+    fn stop_with_ack(&self) -> Option<oneshot::Receiver<()>> {
+        let rx = self.stop_tx.lock().unwrap().take().map(|tx| {
+            let (done_tx, done_rx) = oneshot::channel();
+            let _ = tx.send(Some(done_tx));
+            done_rx
+        });
+        self.hop.stop();
+        rx
     }
 }
 
@@ -187,6 +197,22 @@ impl ActiveTunnels {
         }
     }
 
+    /// Stops every server-spawned port-forward tunnel and its loopback hop (clean server shutdown),
+    /// awaiting child termination up to a bounded timeout.
+    pub async fn stop_all_and_wait(&self) {
+        let entries: Vec<Arc<LiveTunnel>> = {
+            let mut guard = self.inner.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        let rxs: Vec<_> = entries.iter().filter_map(|e| e.stop_with_ack()).collect();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+            for rx in rxs {
+                let _ = rx.await;
+            }
+        })
+        .await;
+    }
+
     fn remove_seq(&self, seq: u64) -> Option<Arc<LiveTunnel>> {
         let mut guard = self.inner.lock().unwrap();
         guard
@@ -285,7 +311,7 @@ impl ActiveTunnels {
         hop.set_public_url(&url);
 
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = oneshot::channel::<Option<oneshot::Sender<()>>>();
         let entry = Arc::new(LiveTunnel {
             seq,
             port,
@@ -310,9 +336,12 @@ impl ActiveTunnels {
         tokio::spawn(async move {
             tokio::select! {
                 _ = child.wait() => {}
-                _ = stop_rx => {
+                res = stop_rx => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    if let Ok(Some(tx)) = res {
+                        let _ = tx.send(());
+                    }
                 }
             }
             hop.stop();

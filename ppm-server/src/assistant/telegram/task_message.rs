@@ -524,6 +524,9 @@ impl TelegramTaskMessages {
 
     async fn send_words(&self, chat_id: &str, aim: &TaskWordsAim, m: &TaskWordsMessage) -> (bool, String) {
         let now = self.clock.now();
+        let link_base = super::path_links::link_base(&self.server)
+            .await
+            .unwrap_or_else(|| format!("http://localhost:{}", crate::notifications::port()));
         let (chat, task_ref, main_session) = {
             let Ok(db) = store::open_db(&self.server) else {
                 return (false, "⚠️ Not sent: PPM could not read its database.".into());
@@ -541,7 +544,6 @@ impl TelegramTaskMessages {
                     return (false, not_sent_html(&r, task["title"].as_str().unwrap_or_default(), &e));
                 }
             };
-            let link_base = format!("http://localhost:{}", crate::notifications::port());
             let task_ref = match store::resolve_task_ref(&db, &self.server.chats, &aim.task_id, None, true, &link_base, &today) {
                 Ok(r) => r,
                 Err(e) => return (false, not_sent_html(&chat.reference, &chat.title, &e)),
