@@ -17,30 +17,42 @@ static DB_PROFILE: OnceLock<String> = OnceLock::new();
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn validate_profile(profile: &str) -> Result<&str> {
-    let trimmed = profile.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('.')
-        || trimmed.contains("..")
-        || !trimmed
-            .bytes()
+/// Validate and normalize a DB profile name matching TS `profile-argv.ts`:
+/// `None`, `""`, and `"default"` select the default database (`ppm-rs.db`).
+/// Otherwise 1..=32 ASCII `[A-Za-z0-9][A-Za-z0-9._-]*` with no `".."`.
+pub fn resolve_profile_name(profile: Option<&str>) -> Result<Option<String>> {
+    let raw = match profile {
+        Some(s) => s.trim(),
+        None => "",
+    };
+    if raw.is_empty() || raw == "default" {
+        return Ok(None);
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() > 32
+        || !bytes[0].is_ascii_alphanumeric()
+        || raw.contains("..")
+        || !bytes
+            .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(format!("invalid database profile: {profile:?}").into());
+        return Err(format!(
+            "Invalid profile name \"{raw}\": letters, digits, \".\", \"_\" and \"-\", up to 32 characters, starting with a letter or digit"
+        )
+        .into());
     }
-    Ok(trimmed)
+    Ok(Some(raw.to_owned()))
 }
 
-/// Set the active DB profile for this server process (`"dev"` -> `ppm.dev.db`, `None` -> `ppm-rs.db`).
+/// Set the active DB profile for this server process (`"dev"` -> `ppm.dev.db`, `None`/`"default"` -> `ppm-rs.db`).
 pub fn set_db_profile(profile: Option<String>) -> Result<()> {
-    if let Some(p) = profile {
-        let valid = validate_profile(&p)?.to_owned();
+    if let Some(valid) = resolve_profile_name(profile.as_deref())? {
         let _ = DB_PROFILE.set(valid);
     }
     Ok(())
 }
 
-/// Active DB profile from `set_db_profile` or `PPM_PROFILE`, or `None` for the default DB.
+/// Raw active DB profile from `set_db_profile` or `PPM_PROFILE` (before `"default"` normalization).
 pub fn active_profile() -> Option<String> {
     DB_PROFILE
         .get()
@@ -48,10 +60,10 @@ pub fn active_profile() -> Option<String> {
         .or_else(|| env::var("PPM_PROFILE").ok().filter(|v| !v.trim().is_empty()))
 }
 
-/// Database filename for `profile`: `ppm-rs.db` by default, `ppm.<profile>.db` when set.
+/// Database filename for `profile`: `ppm-rs.db` by default (including `"default"`), `ppm.<profile>.db` otherwise.
 pub fn db_file_name(profile: Option<&str>) -> Result<String> {
-    match profile.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => Ok(format!("ppm.{}.db", validate_profile(p)?)),
+    match resolve_profile_name(profile)? {
+        Some(p) => Ok(format!("ppm.{p}.db")),
         None => Ok("ppm-rs.db".into()),
     }
 }

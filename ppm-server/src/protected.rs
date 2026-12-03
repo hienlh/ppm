@@ -49,6 +49,10 @@ pub struct Protected {
 }
 impl Protected {
     pub fn new(data: &Path, home: &Path) -> io::Result<Self> {
+        let active_db = crate::storage::db_path(data).unwrap_or_else(|_| data.join("ppm-rs.db"));
+        Self::new_for_db(data, home, &active_db)
+    }
+    pub fn new_for_db(data: &Path, home: &Path, active_db: &Path) -> io::Result<Self> {
         let mut files = vec![home.join(".ppm/ppm.db"), home.join(".cloudflared/cert.pem")];
         files.extend(
             [
@@ -65,14 +69,33 @@ impl Protected {
             ]
             .map(|n| data.join(n)),
         );
+        for sidecar in [
+            active_db.to_path_buf(),
+            PathBuf::from(format!("{}-wal", active_db.display())),
+            PathBuf::from(format!("{}-shm", active_db.display())),
+            PathBuf::from(format!("{}-journal", active_db.display())),
+        ] {
+            if !files.contains(&sidecar) {
+                files.push(sidecar);
+            }
+        }
+        let mut trees = vec![
+            data.join("secrets"),
+            data.join("vault-files"),
+            data.join("backups"),
+            home.join(".ppm-rs-backups"),
+        ];
+        for extra in [
+            crate::database::backup::vault_files_dir_for(active_db),
+            crate::database::backup::backups_dir_with_user_home(data, Some(home)),
+        ] {
+            if !trees.contains(&extra) {
+                trees.push(extra);
+            }
+        }
         let guard = Self {
             files,
-            trees: vec![
-                data.join("secrets"),
-                data.join("vault-files"),
-                data.join("backups"),
-                home.join(".ppm-rs-backups"),
-            ],
+            trees,
             known: Default::default(),
         };
         guard.refresh()?;
@@ -242,6 +265,36 @@ mod tests {
             set.refresh().unwrap();
             assert!(set.refuses(&fs::metadata(file).unwrap()).unwrap());
             assert!(set.refuses(&fs::metadata(alias).unwrap()).unwrap());
+        }
+    }
+
+    #[test]
+    fn protects_active_profile_db_sidecars_vault_and_resolved_backups_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let data = home.join(".ppm-rs");
+        let active_db = data.join("ppm.dev.db");
+        let files = [
+            active_db.clone(),
+            PathBuf::from(format!("{}-wal", active_db.display())),
+            PathBuf::from(format!("{}-shm", active_db.display())),
+            PathBuf::from(format!("{}-journal", active_db.display())),
+            data.join("vault-files.dev/0123456789abcdef0123456789abcdef.bin"),
+            home.join(".ppm-backups/ppm.dev-20261203T100000Z-hourly.db"),
+        ];
+        for path in &files {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"dev-secret-sentinel").unwrap();
+        }
+        let set = Protected::new_for_db(&data, &home, &active_db).unwrap();
+        for (i, file) in files.iter().enumerate() {
+            let alias = temp.path().join(format!("dev-alias-{i}"));
+            fs::hard_link(file, &alias).unwrap();
+            assert!(
+                set.refuses(&fs::metadata(&alias).unwrap()).unwrap(),
+                "expected protected refusal for {}",
+                file.display()
+            );
         }
     }
 }

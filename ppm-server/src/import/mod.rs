@@ -998,10 +998,10 @@ where
         )?;
         crate::import_ext::stage_files(opts.source_home.as_deref(), &temp_dir, &mut report)?;
 
-        // Build and commit `ppm-rs.db` offline inside `temp_dir`, then checkpoint and
-        // switch to `journal_mode=DELETE` so no WAL/SHM sidecars remain when closed.
+        // Build and commit `ppm-rs.db` offline inside `temp_dir` (pinned regardless of `PPM_PROFILE`),
+        // then checkpoint and switch to `journal_mode=DELETE` so no WAL/SHM sidecars remain when closed.
         {
-            let mut dest_db = storage::open(&temp_dir)?;
+            let mut dest_db = storage::open_at(&temp_dir.join("ppm-rs.db"), None)?;
             crate::database::ensure_schema_for_import(&dest_db)?;
             let tx = dest_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let ctx = ImportCtx {
