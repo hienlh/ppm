@@ -108,22 +108,27 @@ async fn post_install(State(s): State<Server>, body: Bytes) -> Response {
 }
 
 async fn post_uninstall(State(s): State<Server>, body: Bytes) -> Response {
-    let parsed: Value = if body.is_empty() {
-        json!({})
+    let expected_model = if body.is_empty() {
+        None
     } else {
-        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
-    };
-    let expected_model = match parsed.get("expectedModel") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
-        Some(_) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "expectedModel must be a non-empty string",
-            )
+        let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
+            return err_resp(StatusCode::BAD_REQUEST, "Invalid JSON body");
+        };
+        let Some(obj) = parsed.as_object() else {
+            return err_resp(StatusCode::BAD_REQUEST, "Body must be a JSON object");
+        };
+        match obj.get("expectedModel") {
+            None => None,
+            Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+            Some(_) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "expectedModel must be a non-empty string",
+                )
+            }
         }
     };
-    match install::uninstall_whisper_expected(&s.speech, &s.home, expected_model) {
+    match install::uninstall_whisper_expected(&s.speech, &s.home, expected_model.as_deref()) {
         Ok(()) => api::ok(full_whisper_status(&s).await).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e),
     }
@@ -273,5 +278,90 @@ mod tests {
             "check status",
             "here is a completely unrelated essay with many brand new words invented by the model"
         ));
+    }
+
+    #[tokio::test]
+    async fn post_uninstall_rejects_malformed_non_object_and_null_expected_model_without_deleting() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("ppm-home");
+        let server = crate::test_server(home.clone());
+        let app = routes().with_state(server);
+
+        let seed = || {
+            let model = catalog::model_by_id("base-q5_1").unwrap();
+            let bin_dir = catalog::whisper_bin_dir(&home);
+            let model_dir = catalog::whisper_model_dir(&home);
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::write(bin_dir.join(catalog::cli_name(catalog::current_platform())), b"bin").unwrap();
+            std::fs::write(catalog::vad_model_path(&home), b"vad").unwrap();
+            let model_path = model_dir.join(model.file);
+            std::fs::write(&model_path, b"model").unwrap();
+            model_path
+        };
+
+        let send = |body: &'static [u8]| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/api/speech/uninstall")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+
+        let model_path = seed();
+        for bad in [
+            b"{bad".as_slice(),
+            b"not-json".as_slice(),
+            b"   ".as_slice(),
+            b"null".as_slice(),
+            b"[]".as_slice(),
+            b"123".as_slice(),
+            b"\"base-q5_1\"".as_slice(),
+            b"true".as_slice(),
+            br#"{"expectedModel":null}"#.as_slice(),
+            br#"{"expectedModel":""}"#.as_slice(),
+            br#"{"expectedModel":123}"#.as_slice(),
+            br#"{"expectedModel":true}"#.as_slice(),
+            br#"{"expectedModel":[]}"#.as_slice(),
+            br#"{"expectedModel":{}}"#.as_slice(),
+        ] {
+            assert_eq!(
+                send(bad).await,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for body {:?}",
+                std::str::from_utf8(bad)
+            );
+            assert!(
+                model_path.exists(),
+                "installed model must survive invalid body {:?}",
+                std::str::from_utf8(bad)
+            );
+        }
+
+        // Wrong expectedModel returns 409 and preserves the installed model.
+        assert_eq!(send(br#"{"expectedModel":"small-q5_1"}"#).await, StatusCode::CONFLICT);
+        assert!(model_path.exists());
+
+        // Matching expectedModel removes Whisper.
+        assert_eq!(send(br#"{"expectedModel":"base-q5_1"}"#).await, StatusCode::OK);
+        assert!(!catalog::whisper_dir(&home).exists());
+
+        // Empty JSON object `{}` and empty body preserve Settings UI compatibility.
+        let model_path = seed();
+        assert_eq!(send(b"{}").await, StatusCode::OK);
+        assert!(!model_path.exists() && !catalog::whisper_dir(&home).exists());
+
+        let model_path = seed();
+        assert_eq!(send(b"").await, StatusCode::OK);
+        assert!(!model_path.exists() && !catalog::whisper_dir(&home).exists());
     }
 }
