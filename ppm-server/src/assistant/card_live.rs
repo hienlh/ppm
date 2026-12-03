@@ -5,39 +5,14 @@ use super::card_actions::{Cards, Chats, Env, Transition};
 use super::card_followup;
 use super::card_followup_tracker::{Expect, FollowupHandle};
 use super::card_forward::{ForwardEnv, ForwardTarget, LiveForward};
+use super::card_notes::{note_card_answered, CardAnswerNote};
 use super::card_images::{write_reply_images, ValidImage, WrittenImage};
 use super::card_store;
 use super::telegram::ports::{self, BoxFut, DeliverWords, Delivered, Image, SendRequest};
 use crate::{api, Server};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-
-const MAX_NOTES: usize = 30;
-
-fn notes() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    static NOTES: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-    NOTES.get_or_init(Default::default)
-}
-
-/// One line of news for the main Assistant session's next turn (TS `noteCardAnswered`): the user answered a card
-/// themselves, and PPM forwarded it.
-pub fn note_card_answered(session_id: &str, line: &str) {
-    let mut all = notes().lock().unwrap();
-    let list = all.entry(session_id.to_owned()).or_default();
-    list.push(line.to_owned());
-    if list.len() > MAX_NOTES {
-        list.drain(..list.len() - MAX_NOTES);
-    }
-}
-
-/// The shared-context entry for this session's turn, once; `None` when there is no news (TS `takeCardAnswerNotes`).
-pub fn take_card_answer_notes(session_id: &str) -> Option<String> {
-    let list = notes().lock().unwrap().remove(session_id).filter(|l| !l.is_empty())?;
-    let lines: Vec<String> = list.iter().map(|l| format!("- {l}")).collect();
-    Some(format!("Cards the user answered themselves since your last turn (written by PPM; nothing to do unless asked):\n{}", lines.join("\n")))
-}
+use std::sync::Arc;
 
 fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
@@ -217,8 +192,8 @@ impl ForwardEnv for Live {
         Box::pin(async move { api::db(s, |db| Ok(super::sessions::main_id(db)?)).await.ok().flatten() })
     }
 
-    fn note(&self, main_session: &str, line: &str) {
-        note_card_answered(main_session, line);
+    fn note(&self, main_session: &str, note: CardAnswerNote) {
+        note_card_answered(main_session, note);
     }
 
     fn trace(&self, session_id: &str, provider_id: &str, payload: Value) {
@@ -239,28 +214,5 @@ impl ForwardEnv for Live {
 
     fn expect_followup(&self, input: Expect) -> Option<FollowupHandle> {
         Some(card_followup::tracker()?.expect(input))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_main_session_hears_about_answered_cards_once() {
-        note_card_answered("main-note-test", "The user answered the done card X.");
-        note_card_answered("main-note-test", "The user gave their OK on the Y.");
-        let text = take_card_answer_notes("main-note-test").unwrap();
-        assert!(text.starts_with("Cards the user answered themselves since your last turn (written by PPM; nothing to do unless asked):\n- The user answered the done card X.\n- The user gave"));
-        assert!(take_card_answer_notes("main-note-test").is_none());
-    }
-
-    #[test]
-    fn only_the_newest_thirty_notes_are_kept() {
-        for n in 0..35 {
-            note_card_answered("main-note-cap", &format!("n{n}"));
-        }
-        let text = take_card_answer_notes("main-note-cap").unwrap();
-        assert!(!text.contains("- n4\n") && text.contains("- n5\n") && text.ends_with("- n34"));
     }
 }

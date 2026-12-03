@@ -102,6 +102,32 @@
     }
   },
   {
+    "name": "card_lookup",
+    "title": "Look up a card",
+    "description": "One of your cards in full, by its id or its first 8 characters (from chats_attention, the answered-cards list in your context, or a card the user quotes): kind, project, status, title, body, choices or draft, who answered it, how (OK, which choice, a reply, Allow or Deny, dismissed), when and where (PPM or Telegram), what that answer set off, and what came after (the manager's answer to a reply, cards that chat filed next, a withdrawal). Leave `card` out to list the cards the user answered most recently, latest first: use it when the user says they pressed the wrong card. In a turn from Telegram, a project that shows card titles only there keeps its details out. Never asks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "card": {
+          "type": "string",
+          "description": "The card's id, or at least its first 4 characters. Leave out to list the latest answers."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "How many of the latest answers to list (default 10)."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "ppm_cli_reference",
     "title": "PPM CLI reference",
     "description": "How to run the `ppm` command line against this PPM: how a command finds this PPM and prints the one it reached, that writes go through the running server, which commands need no server, which steps only the user takes, and the secret rule. Without `group`, that plus an index of the command groups; with `group`, that group's commands and options. For what the Assistant's own tools do not cover (extensions, rarer git operations such as worktrees, settings): projects, chats, git, schedules, forwards and database connections have tools of their own, with cards. Running a command is a shell call, which asks the user; a refusal from an AI chat is advice, not a lock.",

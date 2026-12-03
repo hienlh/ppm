@@ -200,7 +200,7 @@ fn attention_assistant_card(card: &Value) -> Value {
     out
 }
 
-fn resolve_migrated_in_db(db: &Connection, id: &str) -> String {
+pub(crate) fn resolve_migrated_in_db(db: &Connection, id: &str) -> String {
     db.query_row(
         "SELECT thread_id FROM codex_sessions WHERE id=?1 AND thread_id IS NOT NULL",
         [id],

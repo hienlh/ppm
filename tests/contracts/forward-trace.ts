@@ -1,4 +1,4 @@
-// Runs `forwardUserWords` (b22b8718 at ~/Projects/ppm) against a fake environment and prints, per case, what it answered and
+// Runs `forwardUserWords` (76b70b9d1 at ~/Projects/ppm) against a fake environment and prints, per case, what it answered and
 // everything it asked of the environment: the words handed to the chat, the images written or discarded, the pair-count reset,
 // the trace entry, the note to the main session and the message to the Assistant.
 // Usage: PPM_HOME=$(mktemp -d) bun forward-trace.ts forward-traces/forward.json > forward-traces/forward.golden.json
@@ -31,7 +31,7 @@ for (const c of cases) {
     },
     userWrote: (s: string) => calls.push({ userWrote: s }),
     mainSession: () => (e.main === undefined ? "main-1" : e.main),
-    note: (s: string, line: string) => calls.push({ note: { session: s, line } }),
+    note: (s: string, note: any) => calls.push({ note: { session: s, note } }),
     trace: (s: string, p: string, payload: any) => calls.push({ trace: { session: s, provider: p, payload } }),
     writeImages: (images: any[]) => {
       if (e.writeFails) throw new Error(e.writeFails);

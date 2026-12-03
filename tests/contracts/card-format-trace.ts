@@ -1,4 +1,4 @@
-// Runs the card formatter corpus through the pinned TypeScript service (b22b8718 at ~/Projects/ppm) and prints what it says:
+// Runs the card formatter corpus through the pinned TypeScript service (76b70b9d1 at ~/Projects/ppm) and prints what it says:
 // `cardOkOffered`, the Telegram copy of a card at both detail levels (`formatManagerCard`), the line under a finished card,
 // and the pure helpers the Rust port must agree with (secret hiding with its count, hidden characters, file sizes).
 // Usage: PPM_HOME=$(mktemp -d) bun card-format-trace.ts card-format-traces/<name>.json > card-format-traces/<name>.golden.json

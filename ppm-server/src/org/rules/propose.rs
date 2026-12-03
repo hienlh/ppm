@@ -93,7 +93,7 @@ fn es_trim_end(s: &str) -> &str {
     s.trim_end_matches(is_es_whitespace)
 }
 
-pub(super) fn es_collapse_whitespace(s: &str) -> String {
+pub(crate) fn es_collapse_whitespace(s: &str) -> String {
     s.split(is_es_whitespace)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()

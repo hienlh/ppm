@@ -56,6 +56,38 @@ pub fn is_waiting(card: &Value) -> bool {
     card["status"] == "open" && card["kind"].as_str().is_some_and(|k| WAITING_CARD_KINDS.contains(&k))
 }
 
+/// Cards in any state whose id starts with `prefix` (hex digits and dashes only), newest first.
+pub fn list_with_id_prefix(db: &Connection, prefix: &str, limit: usize) -> Vec<Value> {
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-') {
+        return Vec::new();
+    }
+    cards_where(db, "c.id LIKE ?1 ORDER BY c.created_at DESC LIMIT ?2", params![format!("{prefix}%"), limit as i64])
+}
+
+/// Cards the user answered or dismissed themselves, the latest answer first. `resolved` is in: Allow or Deny pressed on
+/// Telegram ends a tool card that way.
+pub fn list_user_answered(db: &Connection, limit: usize) -> Vec<Value> {
+    cards_where(
+        db,
+        "c.status IN ('answered','dismissed','resolved') AND json_extract(c.answer_json,'$.by')='user' ORDER BY json_extract(c.answer_json,'$.at') DESC, c.rowid DESC LIMIT ?1",
+        params![limit as i64],
+    )
+}
+
+/// Cards one chat filed after `after` (ms), oldest first: what it did once a card was answered.
+pub fn list_session_after(db: &Connection, session: &str, after: i64, limit: usize) -> Vec<Value> {
+    cards_where(db, "c.session_id=?1 AND c.created_at>?2 ORDER BY c.created_at LIMIT ?3", params![session, after, limit as i64])
+}
+
+fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> Vec<Value> {
+    let run = || -> rusqlite::Result<Vec<Value>> {
+        let mut stmt = db.prepare(&format!("{SELECT} WHERE {clause}"))?;
+        let rows = stmt.query_map(args, render)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    run().unwrap_or_default()
+}
+
 pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     db.query_row(&format!("{SELECT} WHERE c.id=?"), [id], render).optional()
 }

@@ -8,7 +8,7 @@ use super::{
     approval_cards::Relayed,
     buttons::Codes,
     card_followups::CARD_FOLLOWUP_LOUD_MS,
-    card_format::{card_end_line, card_icon, format_file_size, format_manager_card, CardView, Detail, Op},
+    card_format::{card_end_line_with, card_icon, EndLineOptions, format_file_size, format_manager_card, CardView, Detail, Op},
     card_reminders::{CardReminders, ReminderRequest},
     card_replies::{Actions, CardPress},
     cards_desk::{CardsDesk, DeskEntry},
@@ -998,7 +998,9 @@ impl Sink for Relay {
         } else {
             format_manager_card(Self::view(shown, base.as_deref()), (self.detail_of)(card)).html
         };
-        let html = format!("{body}\n\n{}", card_end_line(card));
+        let zone = self.zone.as_ref().and_then(|f| f());
+        let end = card_end_line_with(card, &EndLineOptions { detail: (self.detail_of)(card), zone: zone.as_deref(), now: None });
+        let html = format!("{body}\n\n{end}");
         let reachable = (self.recipients)();
         for (chat, message_id) in self.store.refs(id) {
             self.codes.drop_group(&group_of(id, &chat));
@@ -1127,14 +1129,24 @@ impl LiveStore {
 /// The detail a project's cards show on a phone: a project with no setting gets the title only (the safe side for
 /// work whose details must not reach a phone); PPM's own cards with no project are shown in full.
 pub fn live_detail(s: &Server, card: &Value) -> Detail {
+    if card["projectKey"].as_str().is_none_or(str::is_empty) {
+        return Detail::Full;
+    }
+    match open(s) {
+        Ok(db) => detail_in(&db, card),
+        Err(_) => Detail::Title,
+    }
+}
+
+/// `live_detail` on a connection already open.
+pub fn detail_in(db: &Connection, card: &Value) -> Detail {
     let Some(key) = card["projectKey"].as_str().filter(|k| !k.is_empty()) else { return Detail::Full };
-    let found = open(s).ok().and_then(|db| {
-        db.query_row("SELECT telegram_detail FROM manager_chats WHERE project_key=?", [key], |r| r.get::<_, String>(0))
-            .optional()
-            .ok()
-            .flatten()
-            .or_else(|| db.query_row("SELECT telegram_detail FROM manager_project_settings WHERE project_key=?", [key], |r| r.get::<_, String>(0)).optional().ok().flatten())
-    });
+    let found = db
+        .query_row("SELECT telegram_detail FROM manager_chats WHERE project_key=?", [key], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .or_else(|| db.query_row("SELECT telegram_detail FROM manager_project_settings WHERE project_key=?", [key], |r| r.get::<_, String>(0)).optional().ok().flatten());
     match found.as_deref() {
         Some("full") => Detail::Full,
         _ => Detail::Title,

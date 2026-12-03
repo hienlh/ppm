@@ -621,17 +621,17 @@ impl TelegramTaskMessages {
                 }
                 ports.control.server_trace(&delivered.session_id, &chat.provider_id, "user_words_forwarded", &trace);
                 if let Some(main) = main_session {
-                    let what = if m.voice.is_some() { "sent a voice message" } else { "wrote" };
-                    let dest = if chat.kind == TaskChatKind::Manager {
-                        format!("the {} manager chat", chat.project_name)
-                    } else {
-                        format!("the chat working on it in {}", chat.project_name)
-                    };
-                    crate::assistant::card_live::note_card_answered(
+                    crate::assistant::card_notes::note_card_answered(
                         &main,
-                        &format!(
-                            "The user {what} about task {task_ref_code} ({task_ref_id}) on Telegram; PPM forwarded it word for word to {dest}."
-                        ),
+                        crate::assistant::card_notes::CardAnswerNote::Task {
+                            at: self.clock.now(),
+                            channel: crate::assistant::card_notes::NoteChannel::Telegram,
+                            task_ref: task_ref_code,
+                            task_id: task_ref_id,
+                            project_name: chat.project_name.clone(),
+                            voice: m.voice.is_some(),
+                            to_child: chat.kind != TaskChatKind::Manager,
+                        },
                     );
                 }
                 (true, sent_html(&chat))
