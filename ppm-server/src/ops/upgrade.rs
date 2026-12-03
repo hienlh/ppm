@@ -381,15 +381,9 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
             };
         }
     };
-    if !(200..300).contains(&reply.status) {
-        note_registry_check(Some(&format!("HTTP {}", reply.status)));
-        return UpdateCheck {
-            available: false,
-            current: VERSION,
-            latest: None,
-            channel,
-        };
-    }
+    // Like TS `checkForUpdate`: a non-2xx answer is only named by its status when its body does not
+    // parse into dist-tags (a 429/5xx page has no version); a body that does is used as it stands.
+    let http_status = (!(200..300).contains(&reply.status)).then_some(reply.status);
     let parsed: Result<Value, String> = serde_json::from_slice::<Value>(&reply.body)
         .map_err(|e| e.to_string())
         .and_then(|val| {
@@ -397,7 +391,8 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
                 return Err("registry answer has no latest dist-tag".into());
             }
             Ok(val)
-        });
+        })
+        .map_err(|e| http_status.map_or(e, |status| format!("HTTP {status}")));
     match parsed {
         Ok(val) => {
             let latest = channel_target(
