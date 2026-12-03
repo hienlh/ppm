@@ -157,13 +157,15 @@ pub fn get_local_ip() -> Option<String> {
 }
 
 enum StopSignal {
-    Kill(Option<oneshot::Sender<()>>),
+    Kill,
     DetachForRestart,
 }
 
 #[derive(Default)]
 struct Inner {
     generation: u64,
+    next_child_id: u64,
+    tracked_children: std::collections::HashMap<u64, tokio::sync::watch::Receiver<bool>>,
     pending_pid: Option<u32>,
     pending_stop_tx: Option<oneshot::Sender<StopSignal>>,
     child_generation: u64,
@@ -174,6 +176,19 @@ struct Inner {
     supervisor_managed: bool,
     recorded_for_adoption: bool,
     shutting_down: bool,
+}
+
+struct ChildTrackedGuard {
+    inner: Arc<Mutex<Inner>>,
+    child_id: u64,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for ChildTrackedGuard {
+    fn drop(&mut self) {
+        self.inner.lock().unwrap().tracked_children.remove(&self.child_id);
+        let _ = self.done_tx.send(true);
+    }
 }
 
 struct PendingCancelGuard {
@@ -196,7 +211,7 @@ impl Drop for PendingCancelGuard {
                 g.generation = g.generation.wrapping_add(1);
                 g.pending_pid = None;
                 if let Some(tx) = g.pending_stop_tx.take() {
-                    let _ = tx.send(StopSignal::Kill(None));
+                    let _ = tx.send(StopSignal::Kill);
                 }
                 if g.child_pid.is_some()
                     && g.child_generation == self.generation
@@ -207,7 +222,7 @@ impl Drop for PendingCancelGuard {
                     g.url = None;
                     g.recorded_for_adoption = false;
                     if let Some(tx) = g.stop_tx.take() {
-                        let _ = tx.send(StopSignal::Kill(None));
+                        let _ = tx.send(StopSignal::Kill);
                     }
                     clear_status = true;
                 }
@@ -280,7 +295,7 @@ impl TunnelService {
     }
 
     pub async fn start_tunnel(&self, home: &Path, port: u16) -> Result<String, String> {
-        self.start_tunnel_with_hooks(home, port, None, None).await
+        self.start_tunnel_with_hooks(home, port, None, None, None).await
     }
 
     async fn start_tunnel_with_hooks(
@@ -289,6 +304,7 @@ impl TunnelService {
         port: u16,
         pre_spawn_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
         spawned_pid_out: Option<Arc<std::sync::atomic::AtomicU32>>,
+        mut before_kill_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     ) -> Result<String, String> {
         let my_gen = {
             let mut g = self.inner.lock().unwrap();
@@ -297,7 +313,7 @@ impl TunnelService {
             }
             g.generation = g.generation.wrapping_add(1);
             if let Some(prev_pending) = g.pending_stop_tx.take() {
-                let _ = prev_pending.send(StopSignal::Kill(None));
+                let _ = prev_pending.send(StopSignal::Kill);
             }
             g.pending_pid = None;
             g.generation
@@ -320,8 +336,8 @@ impl TunnelService {
         }
 
         // Serialize the final shutdown/generation check, synchronous spawn, pending registration,
-        // and owner-task handoff under the same `Inner` lock so `shutdown()` can never observe an
-        // empty state and return while a child is about to spawn or unregistered.
+        // tracked-child registration, and owner-task handoff under the same `Inner` lock so
+        // `shutdown()` can never observe an empty state while any child is spawning or retiring.
         let url_rx = {
             let mut g = self.inner.lock().unwrap();
             if g.shutting_down || g.generation != my_gen {
@@ -348,9 +364,20 @@ impl TunnelService {
             if let Some(slot) = spawned_pid_out {
                 slot.store(pid, std::sync::atomic::Ordering::SeqCst);
             }
+            let child_id = g.next_child_id;
+            g.next_child_id = g.next_child_id.wrapping_add(1);
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+            g.tracked_children.insert(child_id, done_rx);
+            let tracked_guard = ChildTrackedGuard {
+                inner: self.inner.clone(),
+                child_id,
+                done_tx,
+            };
+
             let Some(mut stderr) = child.stderr.take() else {
                 let _ = child.start_kill();
                 tokio::spawn(async move {
+                    let _guard = tracked_guard;
                     let _ = child.wait().await;
                 });
                 cancel_guard.armed = false;
@@ -366,6 +393,7 @@ impl TunnelService {
             let cloud_task = self.cloud.clone();
             let home_task = home.to_path_buf();
             tokio::spawn(async move {
+                let _tracked = tracked_guard;
                 // Phase 1: pending startup (awaiting quick-tunnel URL). Never detached for restart.
                 let url_res = tokio::select! {
                     res = tokio::time::timeout(Duration::from_secs(30), scan_app_stderr_for_url(&mut stderr)) => {
@@ -375,7 +403,11 @@ impl TunnelService {
                             Err(_) => Err("Tunnel timed out after 30s — no URL found".to_owned()),
                         }
                     }
-                    sig = &mut stop_rx => {
+                    _sig = &mut stop_rx => {
+                        if let Some((paused_tx, release_rx)) = before_kill_pause.take() {
+                            let _ = paused_tx.send(());
+                            let _ = release_rx.await;
+                        }
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                         {
@@ -384,9 +416,6 @@ impl TunnelService {
                                 g.pending_pid = None;
                                 g.pending_stop_tx = None;
                             }
-                        }
-                        if let Ok(StopSignal::Kill(Some(done_tx))) = sig {
-                            let _ = done_tx.send(());
                         }
                         let _ = url_tx.send(Err("Tunnel start cancelled".to_owned()));
                         return;
@@ -405,9 +434,6 @@ impl TunnelService {
                                 g.pending_stop_tx = None;
                             }
                         }
-                        if let Ok(StopSignal::Kill(Some(done_tx))) = stop_rx.try_recv() {
-                            let _ = done_tx.send(());
-                        }
                         let _ = url_tx.send(Err(err));
                         return;
                     }
@@ -422,7 +448,7 @@ impl TunnelService {
                         g.pending_pid = None;
                         let active_stop_tx = g.pending_stop_tx.take();
                         if let Some(prev_tx) = g.stop_tx.take() {
-                            let _ = prev_tx.send(StopSignal::Kill(None));
+                            let _ = prev_tx.send(StopSignal::Kill);
                         }
                         g.child_generation = my_gen;
                         g.child_pid = Some(pid);
@@ -437,11 +463,12 @@ impl TunnelService {
                 };
 
                 if !published {
+                    if let Some((paused_tx, release_rx)) = before_kill_pause.take() {
+                        let _ = paused_tx.send(());
+                        let _ = release_rx.await;
+                    }
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    if let Ok(StopSignal::Kill(Some(done_tx))) = stop_rx.try_recv() {
-                        let _ = done_tx.send(());
-                    }
                     let _ = url_tx.send(Err("Tunnel start cancelled".to_owned()));
                     return;
                 }
@@ -484,14 +511,11 @@ impl TunnelService {
                             Ok(StopSignal::DetachForRestart) => {
                                 // Recorded tunnel intentionally left running for the restarted process.
                             }
-                            Ok(StopSignal::Kill(done_tx)) => {
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
-                                if let Some(tx) = done_tx {
-                                    let _ = tx.send(());
+                            Ok(StopSignal::Kill) | Err(_) => {
+                                if let Some((paused_tx, release_rx)) = before_kill_pause.take() {
+                                    let _ = paused_tx.send(());
+                                    let _ = release_rx.await;
                                 }
-                            }
-                            Err(_) => {
                                 let _ = child.kill().await;
                                 let _ = child.wait().await;
                             }
@@ -511,11 +535,14 @@ impl TunnelService {
         result
     }
 
-    fn stop_tunnel_inner(&self, home: &Path, is_shutdown: bool) -> Vec<oneshot::Receiver<()>> {
-        let mut wait_rxs = Vec::new();
+    fn stop_tunnel_inner(
+        &self,
+        home: &Path,
+        is_shutdown: bool,
+    ) -> Vec<tokio::sync::watch::Receiver<bool>> {
         let mut clear_status = false;
         let mut stop_cloud = false;
-        {
+        let wait_rxs = {
             let mut g = self.inner.lock().unwrap();
             g.generation = g.generation.wrapping_add(1);
             if is_shutdown {
@@ -524,9 +551,7 @@ impl TunnelService {
             // Any unrecorded pending startup child is ALWAYS killed, even if `.restarting` exists.
             g.pending_pid = None;
             if let Some(pending_tx) = g.pending_stop_tx.take() {
-                let (done_tx, done_rx) = oneshot::channel();
-                let _ = pending_tx.send(StopSignal::Kill(Some(done_tx)));
-                wait_rxs.push(done_rx);
+                let _ = pending_tx.send(StopSignal::Kill);
             }
 
             let restarting = home.join(".restarting").exists();
@@ -546,9 +571,7 @@ impl TunnelService {
                 g.recorded_for_adoption = false;
             } else {
                 if let Some(tx) = g.stop_tx.take() {
-                    let (done_tx, done_rx) = oneshot::channel();
-                    let _ = tx.send(StopSignal::Kill(Some(done_tx)));
-                    wait_rxs.push(done_rx);
+                    let _ = tx.send(StopSignal::Kill);
                 }
                 let sup_managed = g.supervisor_managed;
                 g.child_pid = None;
@@ -561,7 +584,10 @@ impl TunnelService {
                 }
                 stop_cloud = !restarting;
             }
-        }
+            // Wait for EVERY tracked child (newly stopped, previously cancelled, or superseded)
+            // until its owner task finishes reaping or detaches for restart.
+            g.tracked_children.values().cloned().collect::<Vec<_>>()
+        };
         if clear_status {
             let _ = Self::persist_to_status_file(home, None, None);
         }
@@ -571,6 +597,14 @@ impl TunnelService {
         wait_rxs
     }
 
+    async fn drain_tracked(rxs: Vec<tokio::sync::watch::Receiver<bool>>) {
+        for mut rx in rxs {
+            if !*rx.borrow() {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        }
+    }
+
     pub fn stop_tunnel(&self, home: &Path) {
         let _ = self.stop_tunnel_inner(home, false);
     }
@@ -578,24 +612,14 @@ impl TunnelService {
     #[allow(dead_code)]
     pub async fn stop_tunnel_and_wait(&self, home: &Path) {
         let rxs = self.stop_tunnel_inner(home, false);
-        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-            for rx in rxs {
-                let _ = rx.await;
-            }
-        })
-        .await;
+        Self::drain_tracked(rxs).await;
     }
 
-    /// Graceful server shutdown: prevents late URL publication, kills and reaps any pending
-    /// startup child, and stops any server-owned tunnel unless recorded for restart adoption.
+    /// Graceful server shutdown: prevents late URL publication, kills and reaps every pending,
+    /// retiring (cancelled/superseded), and non-detached server-owned tunnel before returning.
     pub async fn shutdown(&self, home: &Path) {
         let rxs = self.stop_tunnel_inner(home, true);
-        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-            for rx in rxs {
-                let _ = rx.await;
-            }
-        })
-        .await;
+        Self::drain_tracked(rxs).await;
     }
 
     fn persist_to_status_file(home: &Path, url: Option<&str>, pid: Option<u32>) -> bool {
@@ -882,6 +906,7 @@ mod tests {
                         18080,
                         Some((reached_tx, proceed_rx)),
                         Some(pid_bg),
+                        None,
                     )
                     .await
             });
@@ -930,6 +955,7 @@ mod tests {
                         18080,
                         Some((reached_tx, proceed_rx)),
                         Some(pid_bg),
+                        None,
                     )
                     .await
             });
@@ -967,6 +993,183 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(dir.path().join("status.json")).unwrap()).unwrap();
             assert!(status["shareUrl"].is_null());
             assert!(status["tunnelPid"].is_null());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_retiring_cancelled_and_superseded_children_to_be_reaped() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let install_withholding_fake = |home: &Path| {
+            let bin_dir = home.join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let fake = bin_dir.join("cloudflared");
+            let marker = home.join("started.pid");
+            let marker_tmp = home.join("started.pid.tmp");
+            let script = format!(
+                "#!/bin/sh\necho $$ > '{}'\nmv '{}' '{}'\nexec sleep 30\n",
+                marker_tmp.display(),
+                marker_tmp.display(),
+                marker.display(),
+            );
+            std::fs::write(&fake, script).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(home.join("status.json"), r#"{"shareUrl":null,"tunnelPid":null}"#).unwrap();
+            marker
+        };
+
+        // Case 1: Abort waiting start while owner is paused before kill/reap; shutdown must
+        // remain pending until the owner is released and finishes reaping the child.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let _marker = install_withholding_fake(dir.path());
+            let svc = TunnelService::default();
+            let spawned_pid = Arc::new(AtomicU32::new(0));
+            let (paused_tx, paused_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+
+            let svc_bg = svc.clone();
+            let home_bg = dir.path().to_path_buf();
+            let pid_bg = spawned_pid.clone();
+            let start_handle = tokio::spawn(async move {
+                svc_bg
+                    .start_tunnel_with_hooks(
+                        &home_bg,
+                        18080,
+                        None,
+                        Some(pid_bg),
+                        Some((paused_tx, release_rx)),
+                    )
+                    .await
+            });
+
+            // Wait until the child is spawned and registered.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let pid = loop {
+                let p = spawned_pid.load(Ordering::SeqCst);
+                if p != 0 {
+                    break p;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "timed out waiting for child spawn");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+
+            // Abort the waiting start -> PendingCancelGuard clears pending_pid/pending_stop_tx
+            // and sends Kill, which pauses the owner right before child.kill()/child.wait().
+            start_handle.abort();
+            let _ = start_handle.await;
+            paused_rx.await.unwrap();
+
+            // Start shutdown while the cancelled child is retiring (not yet killed/reaped).
+            let svc_sd = svc.clone();
+            let home_sd = dir.path().to_path_buf();
+            let shutdown_handle = tokio::spawn(async move {
+                svc_sd.shutdown(&home_sd).await;
+            });
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !shutdown_handle.is_finished(),
+                "shutdown must stay pending while retiring cancelled child pid={pid} is not yet reaped"
+            );
+            assert!(
+                crate::platform::ProcessId::from_u32(pid).is_some_and(crate::platform::pid_exists),
+                "child pid={pid} should still be alive while owner is paused before kill"
+            );
+
+            // Release owner so it kills and reaps the child; shutdown must then complete.
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), shutdown_handle)
+                .await
+                .expect("shutdown timed out after releasing retiring owner")
+                .unwrap();
+
+            assert!(
+                !crate::platform::ProcessId::from_u32(pid).is_some_and(crate::platform::pid_exists),
+                "retiring cancelled child pid={pid} must be reaped before shutdown returns"
+            );
+            assert_eq!(svc.get_tunnel_url(dir.path()), None);
+            assert_eq!(svc.get_tunnel_pid(), None);
+            let status: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.path().join("status.json")).unwrap()).unwrap();
+            assert!(status["shareUrl"].is_null());
+            assert!(status["tunnelPid"].is_null());
+        }
+
+        // Case 2: Superseding start sends Kill to child #1 while owner #1 is paused before kill;
+        // shutdown must wait until BOTH retiring child #1 and active pending child #2 are reaped.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let _marker = install_withholding_fake(dir.path());
+            let svc = TunnelService::default();
+            let pid1_slot = Arc::new(AtomicU32::new(0));
+            let pid2_slot = Arc::new(AtomicU32::new(0));
+            let (paused1_tx, paused1_rx) = oneshot::channel();
+            let (release1_tx, release1_rx) = oneshot::channel();
+
+            let svc1 = svc.clone();
+            let home1 = dir.path().to_path_buf();
+            let p1s = pid1_slot.clone();
+            let h1 = tokio::spawn(async move {
+                svc1.start_tunnel_with_hooks(&home1, 18080, None, Some(p1s), Some((paused1_tx, release1_rx)))
+                    .await
+            });
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let pid1 = loop {
+                let p = pid1_slot.load(Ordering::SeqCst);
+                if p != 0 {
+                    break p;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+
+            // Start #2 supersedes #1, triggering Kill on owner #1 (which pauses before kill).
+            let svc2 = svc.clone();
+            let home2 = dir.path().to_path_buf();
+            let p2s = pid2_slot.clone();
+            let h2 = tokio::spawn(async move {
+                svc2.start_tunnel_with_hooks(&home2, 18080, None, Some(p2s), None)
+                    .await
+            });
+
+            paused1_rx.await.unwrap();
+            let pid2 = loop {
+                let p = pid2_slot.load(Ordering::SeqCst);
+                if p != 0 {
+                    break p;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+
+            let svc_sd = svc.clone();
+            let home_sd = dir.path().to_path_buf();
+            let shutdown_handle = tokio::spawn(async move {
+                svc_sd.shutdown(&home_sd).await;
+            });
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !shutdown_handle.is_finished(),
+                "shutdown must remain pending until superseded child pid={pid1} is reaped"
+            );
+
+            let _ = release1_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), shutdown_handle)
+                .await
+                .expect("shutdown timed out after releasing superseded owner")
+                .unwrap();
+            let _ = h1.await;
+            let _ = h2.await;
+
+            assert!(!crate::platform::ProcessId::from_u32(pid1).is_some_and(crate::platform::pid_exists));
+            assert!(!crate::platform::ProcessId::from_u32(pid2).is_some_and(crate::platform::pid_exists));
+            assert_eq!(svc.get_tunnel_url(dir.path()), None);
+            assert_eq!(svc.get_tunnel_pid(), None);
         }
     }
 }
