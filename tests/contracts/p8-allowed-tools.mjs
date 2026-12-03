@@ -352,6 +352,95 @@ async function runSide(side) {
     designLsRuleRecorded: finalRules.some((r) => r.kind === "command" && r.pattern === "ls"),
   };
 
+  // ---- Scenario 6: Claude built-in cron tool hiding (ai.hide_builtin_cron -> --disallowedTools) ----
+  const probeCronTools = async (label, project, createBody) => {
+    await fetch("http://127.0.0.1:8295/reset");
+    const sessRes = await call(side, `/api/project/${encodeURIComponent(project)}/chat/sessions`, "POST", {
+      providerId: "claude",
+      title: label,
+      ...createBody,
+    });
+    assert.equal(sessRes.status, 201);
+    const ws = openChatWs(side, project, sessRes.body.data.id);
+    await ws.ready();
+    await ws.runTurn(
+      label,
+      "TOOL: " +
+        JSON.stringify({
+          name: "ToolSearch",
+          input: { query: "select:CronCreate,CronList,CronDelete,mcp__ppm-sessions__session_schedule_create" },
+        }),
+      {
+        permissionMode: "default",
+        onApproval: (f, sock) => {
+          sock.send(
+            JSON.stringify({
+              type: "approval_response",
+              requestId: f.requestId,
+              approved: f.tool === "ToolSearch",
+            }),
+          );
+        },
+      },
+    );
+    ws.close();
+    const reqs = (await (await fetch("http://127.0.0.1:8295/requests")).json()).requests ?? [];
+    assert.ok(reqs.length >= 2, `${side} ${label} recorded ToolSearch follow-up request`);
+    const tools = new Set(reqs.at(-1).tools ?? []);
+    return {
+      cronCreate: tools.has("CronCreate"),
+      cronList: tools.has("CronList"),
+      cronDelete: tools.has("CronDelete"),
+      scheduleWakeup: tools.has("ScheduleWakeup"),
+      ppmScheduleCreate: tools.has("mcp__ppm-sessions__session_schedule_create"),
+    };
+  };
+
+  // 6a: session_schedule_create on, hide_builtin_cron omitted (default true) -> hidden on ordinary chat
+  assert.equal(
+    (await call(side, "/api/settings/ai", "PUT", {
+      ppm_tools: { session_schedule_create: true },
+    })).status,
+    200,
+  );
+  const s6OrdHidden = await probeCronTools("cron-ord-hidden", "demo", {});
+  // 6b: Assistant & Design chats keep Claude's built-in cron tools even when setting is on
+  const s6Asst = await probeCronTools("cron-asst", "__assistant__", { assistant: true });
+  const s6Design = await probeCronTools("cron-design", "demo", { designSlug: "demo" });
+  // 6c: hide_builtin_cron: false -> ordinary chat keeps Claude's built-in cron tools
+  assert.equal(
+    (await call(side, "/api/settings/ai", "PUT", {
+      hide_builtin_cron: false,
+      ppm_tools: { session_schedule_create: true },
+    })).status,
+    200,
+  );
+  const s6OrdOptOut = await probeCronTools("cron-ord-opt-out", "demo", {});
+  // 6d: hide_builtin_cron: true, ppm-sessions attached via create_session, session_schedule_create off -> kept
+  assert.equal(
+    (await call(side, "/api/settings/ai", "PUT", {
+      hide_builtin_cron: true,
+      ppm_tools: {
+        create_session: true,
+        session_schedule_create: false,
+        session_schedule_list: false,
+        session_schedule_delete: false,
+        session_schedule_set_enabled: false,
+        session_schedule_claim: false,
+      },
+    })).status,
+    200,
+  );
+  const s6OrdSchedOff = await probeCronTools("cron-ord-sched-off", "demo", {});
+
+  out.scenario6_builtinCronHiding = {
+    ordHidden: s6OrdHidden,
+    asst: s6Asst,
+    design: s6Design,
+    ordOptOut: s6OrdOptOut,
+    ordSchedOff: s6OrdSchedOff,
+  };
+
   return out;
 }
 
@@ -364,12 +453,28 @@ for (const key of [
   "scenario3_assistantNegative",
   "scenario4_designNegative",
   "scenario5_storedRulesPaired",
+  "scenario6_builtinCronHiding",
 ]) {
   check(`p8-allowed-tools ${key} TS==Rust`, JSON.stringify(tsOut[key]) === JSON.stringify(rsOut[key]), {
     ts: tsOut[key],
     rs: rsOut[key],
   });
 }
+
+check(
+  "TS+Rust hide CronCreate/CronList/CronDelete only when session_schedule_create is attached and hide_builtin_cron!=false",
+  !rsOut.scenario6_builtinCronHiding.ordHidden.cronCreate &&
+    !rsOut.scenario6_builtinCronHiding.ordHidden.cronList &&
+    !rsOut.scenario6_builtinCronHiding.ordHidden.cronDelete &&
+    rsOut.scenario6_builtinCronHiding.ordHidden.ppmScheduleCreate &&
+    rsOut.scenario6_builtinCronHiding.ordOptOut.cronCreate &&
+    rsOut.scenario6_builtinCronHiding.ordOptOut.cronList &&
+    rsOut.scenario6_builtinCronHiding.ordOptOut.cronDelete &&
+    rsOut.scenario6_builtinCronHiding.ordSchedOff.cronCreate &&
+    rsOut.scenario6_builtinCronHiding.design.cronCreate &&
+    rsOut.scenario6_builtinCronHiding.asst.cronCreate,
+  { ts: tsOut.scenario6_builtinCronHiding, rs: rsOut.scenario6_builtinCronHiding },
+);
 
 // Explicit absolute invariants (prevent matching on a shared bug).
 check("TS+Rust manager report_to_assistant has 0 approvals in default", tsOut.scenario1_managerMcpDefault.approvals.length === 0 && rsOut.scenario1_managerMcpDefault.approvals.length === 0 && rsOut.scenario1_managerMcpDefault.cardCreated, { ts: tsOut.scenario1_managerMcpDefault, rs: rsOut.scenario1_managerMcpDefault });

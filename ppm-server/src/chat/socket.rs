@@ -3698,7 +3698,7 @@ impl Turn {
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on,design,binding,ext_bound,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
+        let (ai,recovery_on,design,binding,ext_bound,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -3724,8 +3724,11 @@ impl Turn {
             } else {
                 Value::Null
             };
-            Ok((ai["providers"]["claude"].clone(), ai["resume_recovery"] != false, design, binding, ext_bound, sessions_on, crate::tab_tools::any_on(&ai), assistant_cfg))
+            let recovery_on = ai["resume_recovery"] != false;
+            let tabs_on = crate::tab_tools::any_on(&ai);
+            Ok((ai, recovery_on, design, binding, ext_bound, sessions_on, tabs_on, assistant_cfg))
         }).await.map_err(|e|io::Error::other(e.1))?;
+        let provider = &ai["providers"]["claude"];
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
             None => stored.as_deref().or(provider["permission_mode"].as_str()).unwrap_or("bypassPermissions"),
@@ -3855,11 +3858,13 @@ impl Turn {
             session_collab: !restricted && policy.is_none() && !design && spec_access.as_ref().is_some_and(|a| a.has_sessions()),
             spec_tools: !restricted && policy.is_none() && !design && spec_access.as_ref().is_some_and(|a| a.has_specs()),
         };
-        let assistant_disallowed = if restricted {
-            crate::assistant::persona::disallowed_tools(&assistant_cfg).join(",")
-        } else {
-            String::new()
-        };
+        let disallowed_csv = super::allowed_tools::disallowed_tools_for(
+            &ai,
+            attached_ppm_mcp.session_collab,
+            restricted,
+            &assistant_cfg,
+        )
+        .join(",");
         let assistant_instructions = if restricted {
             Some(crate::assistant::persona::build_instructions(
                 &assistant_cfg,
@@ -3869,8 +3874,8 @@ impl Turn {
             None
         };
         if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
-        if !assistant_disallowed.is_empty() {
-            args.extend(["--disallowedTools", assistant_disallowed.as_str()]);
+        if !disallowed_csv.is_empty() {
+            args.extend(["--disallowedTools", disallowed_csv.as_str()]);
         }
         if let Some(instructions) = assistant_instructions.as_deref() {
             args.extend(["--append-system-prompt", instructions]);
