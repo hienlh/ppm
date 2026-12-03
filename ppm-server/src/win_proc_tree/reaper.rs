@@ -170,8 +170,15 @@ pub(crate) fn parse_windows_process_list(buf: &[u8], base_addr: u64) -> Vec<Proc
 
 /// Every process below `root_pid` whose start time is no earlier than its parent's
 /// (`descendantsOf` in `process-tree-memory.ts`). If `root_pid` itself has already exited,
-/// direct children naming `ppid == root_pid` are still discovered.
-pub(crate) fn descendants_of(root_pid: u32, list: &[ProcessEntry]) -> Vec<Descendant> {
+/// direct children naming `ppid == root_pid` are still discovered; when
+/// `root_min_create_time_100ns` is provided (from `PinnedProcess::creation_time_100ns`),
+/// older unrelated processes whose dead parent happened to share `root_pid` (and their
+/// subtrees) are still rejected.
+pub(crate) fn descendants_of_since(
+    root_pid: u32,
+    root_min_create_time_100ns: Option<u64>,
+    list: &[ProcessEntry],
+) -> Vec<Descendant> {
     let mut by_parent: HashMap<u32, Vec<&ProcessEntry>> = HashMap::new();
     let mut by_pid: HashMap<u32, &ProcessEntry> = HashMap::with_capacity(list.len());
     for p in list {
@@ -186,7 +193,14 @@ pub(crate) fn descendants_of(root_pid: u32, list: &[ProcessEntry]) -> Vec<Descen
     let root = by_pid.get(&root_pid).copied();
     if let Some(children) = by_parent.get(&root_pid) {
         for &c in children {
-            if root.is_none_or(|r| started_no_earlier(c, r)) {
+            let allowed = match root {
+                Some(r) => started_no_earlier(c, r),
+                None => match root_min_create_time_100ns {
+                    Some(min_ticks) if c.create_time_100ns > 0 => c.create_time_100ns >= min_ticks,
+                    _ => true,
+                },
+            };
+            if allowed {
                 queue.push_back((c, 1, c.pid));
             }
         }
@@ -224,13 +238,17 @@ fn started_no_earlier(child: &ProcessEntry, parent: &ProcessEntry) -> bool {
     }
 }
 
-/// Non-shell MCP subtrees below `cli_pids` (`cliDescendants` in `cli-leftover-reaper.ts`).
-/// Direct children whose normalized name is in `SHELLS` (and everything below them) are excluded.
-pub(crate) fn cli_descendants(list: &[ProcessEntry], cli_pids: &[u32]) -> Vec<CliLeftover> {
+/// Non-shell MCP subtrees below `cli_roots` (`(pid, optional_root_creation_ticks)`), matching
+/// `cliDescendants` in `cli-leftover-reaper.ts`. Direct children whose normalized name is in
+/// `SHELLS` (and everything below them) are excluded.
+pub(crate) fn cli_descendants_for_roots(
+    list: &[ProcessEntry],
+    cli_roots: &[(u32, Option<u64>)],
+) -> Vec<CliLeftover> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for &pid in cli_pids {
-        let tree = descendants_of(pid, list);
+    for &(pid, min_ticks) in cli_roots {
+        let tree = descendants_of_since(pid, min_ticks, list);
         let shell_branches: HashSet<u32> = tree
             .iter()
             .filter(|d| d.depth == 1 && SHELLS.contains(&d.entry.name.as_str()))
@@ -248,6 +266,12 @@ pub(crate) fn cli_descendants(list: &[ProcessEntry], cli_pids: &[u32]) -> Vec<Cl
         }
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn cli_descendants(list: &[ProcessEntry], cli_pids: &[u32]) -> Vec<CliLeftover> {
+    let roots: Vec<(u32, Option<u64>)> = cli_pids.iter().map(|&pid| (pid, None)).collect();
+    cli_descendants_for_roots(list, &roots)
 }
 
 /// Which entries in `snapshot` are still the exact same live processes in `list`
@@ -330,15 +354,15 @@ mod imp {
         None
     }
 
-    /// Snapshot non-shell MCP descendants of `cli_pids` right now. Never panics.
-    pub(crate) fn snapshot_cli_leftovers(cli_pids: &[u32]) -> Vec<CliLeftover> {
-        if cli_pids.is_empty() {
+    /// Snapshot non-shell MCP descendants of `cli_roots` right now. Never panics.
+    pub(crate) fn snapshot_cli_leftovers(cli_roots: &[(u32, Option<u64>)]) -> Vec<CliLeftover> {
+        if cli_roots.is_empty() {
             return Vec::new();
         }
         let Some(list) = read_windows_process_list() else {
             return Vec::new();
         };
-        cli_descendants(&list, cli_pids)
+        cli_descendants_for_roots(&list, cli_roots)
     }
 
     /// After `grace`, end whatever of `snapshot` is still the exact same live process (verifying
@@ -474,6 +498,23 @@ mod tests {
     }
 
     #[test]
+    fn descendants_of_since_rejects_older_reused_ppid_subtrees_after_root_exits() {
+        // Root PID 10 already exited (absent from list), but we pinned its creation ticks at 5000.
+        let list = vec![
+            // Real MCP child started after root 10.
+            ProcessEntry { pid: 11, ppid: 10, name: "node".into(), create_time_100ns: 5100, started_at: 51 },
+            // Unrelated older process whose dead parent happened to have PID 10, plus its younger child.
+            ProcessEntry { pid: 99, ppid: 10, name: "unrelated".into(), create_time_100ns: 2000, started_at: 20 },
+            ProcessEntry { pid: 100, ppid: 99, name: "unrelated-child".into(), create_time_100ns: 6000, started_at: 60 },
+        ];
+        let found: Vec<u32> = cli_descendants_for_roots(&list, &[(10, Some(5000))])
+            .into_iter()
+            .map(|c| c.pid)
+            .collect();
+        assert_eq!(found, vec![11]);
+    }
+
+    #[test]
     fn still_running_matches_exact_pid_and_start_time_and_skips_reused_pids() {
         let snapshot = vec![
             CliLeftover { pid: 11, started_at: 3, create_time_100ns: Some(1000) },
@@ -539,5 +580,22 @@ mod tests {
         assert_eq!(process_name("foo.com"), "foo");
         assert_eq!(process_name(""), "unknown");
         assert_eq!(process_name(&"a".repeat(60)).len(), 40);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_process_list_matches_self_pinned_creation_time() {
+        let self_pid = std::process::id();
+        let pinned = crate::terminal::proc_id::win::PinnedProcess::open(self_pid, false)
+            .expect("open self process");
+        let expected_ticks = pinned.creation_time_100ns().expect("self creation time");
+        assert!(expected_ticks > 0);
+        let list = imp::read_windows_process_list().expect("NtQuerySystemInformation");
+        let me = list
+            .iter()
+            .find(|e| e.pid == self_pid)
+            .expect("self PID present in SYSTEM_PROCESS_INFORMATION");
+        assert_eq!(me.create_time_100ns, expected_ticks);
+        assert!(me.started_at > 1_500_000_000_000);
     }
 }

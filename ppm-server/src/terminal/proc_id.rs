@@ -290,6 +290,13 @@ pub(crate) mod win {
         fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
         fn CloseHandle(object: *mut c_void) -> i32;
         fn CreateJobObjectW(job_attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn QueryInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *mut c_void,
+            info_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
         fn SetInformationJobObject(
             job: *mut c_void,
             info_class: u32,
@@ -430,6 +437,36 @@ pub(crate) mod win {
             } else {
                 None
             }
+        }
+
+        /// Clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` via read-modify-write so closing this
+        /// handle after a graceful CLI exit does not kill background shell-tool processes or
+        /// cut short the leftover reaper's grace window.
+        pub(crate) fn disarm_kill_on_close(&self) -> bool {
+            let mut info = JobObjectExtendedLimitInformation::default();
+            let size = std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32;
+            let ok_q = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&mut info as *mut JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok_q == 0 {
+                return false;
+            }
+            info.basic_limit_information.limit_flags &= !JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_s = unsafe {
+                SetInformationJobObject(
+                    self.0.as_raw(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size,
+                )
+            };
+            ok_s != 0
         }
 
         pub(crate) fn terminate(&self) {

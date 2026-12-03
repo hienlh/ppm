@@ -3,6 +3,7 @@ use super::{
     history::map_tool_call,
     models::AgyModels,
 };
+#[cfg(not(windows))]
 use crate::platform::{kill_pid, terminate_pid, ProcessId};
 use crate::provider_input::ProviderInput;
 #[cfg(test)]
@@ -199,7 +200,14 @@ impl AcpRpc {
 pub struct AcpClient {
     pub rpc: AcpRpc,
     pub incoming: mpsc::UnboundedReceiver<AcpIncoming>,
+    #[cfg(not(windows))]
     child_pid: Option<u32>,
+    #[cfg(windows)]
+    tree: Arc<Mutex<crate::win_proc_tree::CliProcessTree>>,
+    #[cfg(windows)]
+    closing: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(windows)]
+    exit_notify: Arc<tokio::sync::Notify>,
     _child_task: tokio::task::JoinHandle<()>,
 }
 
@@ -237,7 +245,16 @@ impl AcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child: Child = cmd.spawn().map_err(|e| e.to_string())?;
+        #[cfg(not(windows))]
         let child_pid = child.id();
+        #[cfg(windows)]
+        let tree = Arc::new(Mutex::new(crate::win_proc_tree::CliProcessTree::attach(
+            child.id(),
+        )));
+        #[cfg(windows)]
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(windows)]
+        let exit_notify = Arc::new(tokio::sync::Notify::new());
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -312,10 +329,25 @@ impl AcpClient {
         let closed_exit = closed.clone();
         let pending_exit = pending.clone();
         let stderr_exit = last_stderr.clone();
+        #[cfg(windows)]
+        let tree_exit = tree.clone();
+        #[cfg(windows)]
+        let closing_exit = closing.clone();
+        #[cfg(windows)]
+        let exit_notify_exit = exit_notify.clone();
         let child_task = tokio::spawn(async move {
             let status = child.wait().await.ok();
             let _ = stdout_task.await;
-            closed_exit.store(true, Ordering::Relaxed);
+            closed_exit.store(true, Ordering::Release);
+            #[cfg(windows)]
+            {
+                exit_notify_exit.notify_waiters();
+                if !closing_exit.load(Ordering::Acquire) {
+                    let mut guard = tree_exit.lock().unwrap();
+                    let leftovers = guard.snapshot_leftovers();
+                    guard.finish_and_reap("agy-acp", leftovers);
+                }
+            }
             for (_, waiter) in pending_exit.lock().unwrap().drain() {
                 let _ = waiter.send(Err("agy exited".into()));
             }
@@ -334,29 +366,75 @@ impl AcpClient {
                 closed,
             },
             incoming,
+            #[cfg(not(windows))]
             child_pid,
+            #[cfg(windows)]
+            tree,
+            #[cfg(windows)]
+            closing,
+            #[cfg(windows)]
+            exit_notify,
             _child_task: child_task,
         })
     }
 
     pub async fn close(self) {
-        self.rpc.close_stdin().await;
-        let pid = self.child_pid.and_then(ProcessId::from_u32);
-        let closed = self.rpc.closed.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if !closed.load(Ordering::Relaxed) {
-                if let Some(p) = pid {
-                    let _ = terminate_pid(p);
-                }
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                if !closed.load(Ordering::Relaxed) {
-                    if let Some(p) = pid {
-                        let _ = kill_pid(p);
+        #[cfg(windows)]
+        {
+            let leftovers = self.tree.lock().unwrap().snapshot_leftovers();
+            self.rpc.close_stdin().await;
+            // Arm `closing` only after the last `.await` so dropping this future mid-close
+            // still triggers `Drop` -> `terminate()` instead of leaking the child tree.
+            self.closing.store(true, Ordering::Release);
+            let closed = self.rpc.closed.clone();
+            let tree = self.tree.clone();
+            let exit_notify = self.exit_notify.clone();
+            tokio::spawn(async move {
+                if !closed.load(Ordering::Acquire) {
+                    let notified = exit_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !closed.load(Ordering::Acquire) {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
                     }
                 }
-            }
-        });
+                let mut guard = tree.lock().unwrap();
+                if closed.load(Ordering::Acquire) {
+                    guard.finish_and_reap("agy-acp", leftovers);
+                } else {
+                    guard.terminate();
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            self.rpc.close_stdin().await;
+            let pid = self.child_pid.and_then(ProcessId::from_u32);
+            let closed = self.rpc.closed.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !closed.load(Ordering::Relaxed) {
+                    if let Some(p) = pid {
+                        let _ = terminate_pid(p);
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    if !closed.load(Ordering::Relaxed) {
+                        if let Some(p) = pid {
+                            let _ = kill_pid(p);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        if !self.closing.load(Ordering::Acquire) {
+            self.tree.lock().unwrap().terminate();
+        }
     }
 }
 

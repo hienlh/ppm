@@ -73,7 +73,7 @@ mod imp {
     /// `GetProcessInformation` / `SetProcessInformation` class `ProcessMemoryPriority`.
     const PROCESS_MEMORY_PRIORITY: i32 = 0;
     /// `NtQueryInformationProcess` / `NtSetInformationProcess` class `ProcessIoPriority`.
-    const PROCESS_IO_PRIORITY: i32 = 33;
+    const PROCESS_IO_PRIORITY: u32 = 33;
     /// `(HANDLE)-1`, the pseudo handle for the calling process.
     const CURRENT_PROCESS: *mut c_void = (-1isize) as *mut c_void;
 
@@ -99,14 +99,14 @@ mod imp {
     extern "system" {
         fn NtQueryInformationProcess(
             process_handle: *mut c_void,
-            process_information_class: i32,
+            process_information_class: u32,
             process_information: *mut c_void,
             process_information_length: u32,
             return_length: *mut u32,
         ) -> i32;
         fn NtSetInformationProcess(
             process_handle: *mut c_void,
-            process_information_class: i32,
+            process_information_class: u32,
             process_information: *const c_void,
             process_information_length: u32,
         ) -> i32;

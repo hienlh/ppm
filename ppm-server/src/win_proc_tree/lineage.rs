@@ -210,6 +210,9 @@ pub(crate) fn plan_tracked_reap(
     }
     let mut plan = TrackedReapPlan::default();
     for t in tracked {
+        if t.ticks.is_empty() {
+            continue;
+        }
         let Some(info) = procs.get(&t.pid) else {
             continue;
         };
@@ -277,10 +280,10 @@ mod imp {
             ".{TRACKED_FILE_NAME}.tmp.{}",
             uuid::Uuid::new_v4().simple()
         ));
-        if std::fs::write(&tmp, body).is_ok() {
+        if std::fs::write(&tmp, &body).is_ok() {
             if std::fs::rename(&tmp, &target).is_err() {
                 let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::write(&target, serde_json::to_string(items).unwrap_or_default());
+                let _ = std::fs::write(&target, &body);
             }
         }
     }
@@ -412,6 +415,8 @@ pub(crate) use imp::{
     collect_live_lineage_targets, kill_verified_targets, reap_tracked_descendants,
     snapshot_server_descendants,
 };
+#[cfg(all(windows, test))]
+pub(crate) use imp::list_processes_win;
 
 #[cfg(test)]
 mod tests {
@@ -554,6 +559,7 @@ mod tests {
             TrackedProc { pid: 50360, ticks: "100".into() },
             TrackedProc { pid: 50000, ticks: "200".into() },
             TrackedProc { pid: 12001, ticks: "999".into() }, // PID reused
+            TrackedProc { pid: 12002, ticks: "".into() }, // empty ticks cannot prove identity
         ];
         let plan = plan_tracked_reap(&tracked, &procs, &[50360], 50000);
         assert_eq!(plan.trees, vec![(77777, vec![77777])]);

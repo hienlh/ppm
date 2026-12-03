@@ -217,11 +217,25 @@ pub async fn fetch_usage_via_agy(home: Option<&Path>, account_home: bool) -> Res
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = tokio::time::timeout(Duration::from_secs(AGY_USAGE_TIMEOUT_SECS), cmd.output())
-        .await
-        .map_err(|_| "agy /usage timed out".to_string())?
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("failed to run agy /usage: {e}"))?;
+    #[cfg(windows)]
+    let mut cli_tree = crate::win_proc_tree::CliProcessTree::attach(child.id());
+    let output = tokio::time::timeout(
+        Duration::from_secs(AGY_USAGE_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| "agy /usage timed out".to_string())?
+    .map_err(|e| format!("failed to run agy /usage: {e}"))?;
+    #[cfg(windows)]
+    {
+        let leftovers = cli_tree.snapshot_leftovers();
+        cli_tree.finish_and_reap("agy-usage", leftovers);
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let parsed = serde_json::from_str::<Value>(&stdout).ok();

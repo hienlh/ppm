@@ -1065,6 +1065,7 @@ pub(crate) fn pid_exists(pid: ProcessId) -> bool {
 }
 
 /// Requests graceful termination of `pid` (Unix `SIGTERM`; Windows `TerminateProcess`).
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn terminate_pid(pid: ProcessId) -> io::Result<()> {
     #[cfg(unix)]
     {

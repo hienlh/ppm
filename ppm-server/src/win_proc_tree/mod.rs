@@ -43,30 +43,55 @@ mod cli_guard {
         /// Snapshot non-shell MCP descendants while the CLI is still alive (or just exited).
         pub(crate) fn snapshot_leftovers(&self) -> Vec<reaper::CliLeftover> {
             match self.pid {
-                Some(pid) => reaper::snapshot_cli_leftovers(&[pid]),
+                Some(pid) => {
+                    let min_ticks = self.pinned.as_ref().and_then(|p| p.creation_time_100ns());
+                    reaper::snapshot_cli_leftovers(&[(pid, min_ticks)])
+                }
                 None => Vec::new(),
             }
         }
 
-        /// Called after a CLI exited cleanly on stdin EOF: drops the Job Object (reaping any
-        /// lingering in-job processes) and schedules the delayed `(pid, started_at)` leftover
-        /// reaper for any non-shell MCP children that escaped or pre-dated Job assignment.
+        /// Called after a CLI exited cleanly on stdin EOF: disarms `KILL_ON_JOB_CLOSE` so
+        /// background shell-tool processes are spared and MCP children get their grace window,
+        /// then schedules the delayed `(pid, started_at, creation_ticks)` leftover reaper.
         pub(crate) fn finish_and_reap(
             &mut self,
             session_label: impl Into<String>,
             leftovers: Vec<reaper::CliLeftover>,
         ) {
+            if self.terminated {
+                return;
+            }
             self.terminated = true;
-            // Closing a KILL_ON_JOB_CLOSE handle reaps any lingering in-job MCP children.
-            drop(self.job.take());
             drop(self.pinned.take());
-            if !leftovers.is_empty() {
+            let held_job = if let Some(job) = self.job.take() {
+                if job.disarm_kill_on_close() {
+                    drop(job);
+                    None
+                } else {
+                    Some(job)
+                }
+            } else {
+                None
+            };
+            if !leftovers.is_empty() || held_job.is_some() {
                 let label = session_label.into();
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     rt.spawn(async move {
-                        let _ = reaper::reap_cli_leftovers(label, leftovers, LEFTOVER_REAP_GRACE)
+                        if !leftovers.is_empty() {
+                            let _ = reaper::reap_cli_leftovers(
+                                label,
+                                leftovers,
+                                LEFTOVER_REAP_GRACE,
+                            )
                             .await;
+                        } else if held_job.is_some() {
+                            tokio::time::sleep(LEFTOVER_REAP_GRACE).await;
+                        }
+                        drop(held_job);
                     });
+                } else {
+                    drop(held_job);
                 }
             }
         }
@@ -104,3 +129,71 @@ mod cli_guard {
 
 #[cfg(windows)]
 pub(crate) use cli_guard::CliProcessTree;
+
+#[cfg(all(windows, test))]
+mod windows_tests {
+    use super::{lineage, CliProcessTree};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn windows_cli_process_tree_terminates_parent_and_child_subtree() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd.exe");
+        let root_pid = child.id();
+        let mut tree = CliProcessTree::attach(Some(root_pid));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tracked_kids: Vec<(u32, String)> = Vec::new();
+        let mut root_ticks = String::new();
+        while Instant::now() < deadline {
+            if let Some(procs) = lineage::list_processes_win() {
+                if let Some(root) = procs.get(&root_pid) {
+                    root_ticks = root.ticks.clone();
+                }
+                let kids = lineage::descendants_by_lineage(root_pid, &procs);
+                if !kids.is_empty() {
+                    tracked_kids = kids
+                        .into_iter()
+                        .filter_map(|p| procs.get(&p).map(|i| (p, i.ticks.clone())))
+                        .collect();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !tracked_kids.is_empty(),
+            "expected cmd.exe (pid {root_pid}) to spawn ping.exe descendant"
+        );
+
+        tree.terminate();
+        let _ = child.wait();
+
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let procs = lineage::list_processes_win().unwrap_or_default();
+            let root_alive = procs
+                .get(&root_pid)
+                .is_some_and(|i| root_ticks.is_empty() || i.ticks == root_ticks);
+            let kids_alive = tracked_kids.iter().any(|(pid, ticks)| {
+                procs
+                    .get(pid)
+                    .is_some_and(|i| ticks.is_empty() || i.ticks == *ticks)
+            });
+            if !root_alive && !kids_alive {
+                break;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "process tree survived terminate(): root_alive={root_alive} kids={tracked_kids:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
