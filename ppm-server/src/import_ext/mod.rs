@@ -1,4 +1,5 @@
 //! Extended snapshot importers for the 10 cutover families.
+pub(crate) mod journal;
 pub(crate) mod schedules;
 pub(crate) mod tasks;
 
@@ -35,6 +36,10 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     report.add_count("task_child_checks", t.child_checks);
     report.add_count("task_history", t.history);
     report.add_count("task_settings", t.settings);
+    let j = journal::import_db(ctx.source, ctx.tx)?;
+    report.add_count("journal_pages", j.pages);
+    report.add_count("journal_history", j.history);
+    report.add_count("journal_runs", j.runs);
     Ok(())
 }
 
