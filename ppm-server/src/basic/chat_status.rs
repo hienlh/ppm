@@ -121,12 +121,19 @@ pub(crate) fn list_chat_session_status(
     let traces = deps.recent_traces(now - since_hours * 3_600_000);
 
     // One conversation, one row: a trace and the id it migrated to are the same session.
+    // TS uses a `Map`: a key keeps its first-seen position when a newer trace replaces its value,
+    // and the final sort is stable, so sessions with equal `updatedAt` stay in that order.
     let mut by_id: HashMap<String, (String, i64, Option<String>)> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
     for t in traces {
         let session_id = deps.current_session_id(&t.trace_id);
         match by_id.get(&session_id) {
             Some((_, prev_updated, _)) if t.updated_at <= *prev_updated => {}
-            _ => {
+            Some(_) => {
+                by_id.insert(session_id, (t.trace_id, t.updated_at, t.provider_id));
+            }
+            None => {
+                order.push(session_id.clone());
                 by_id.insert(session_id, (t.trace_id, t.updated_at, t.provider_id));
             }
         }
@@ -143,7 +150,10 @@ pub(crate) fn list_chat_session_status(
     let live = deps.live_state();
 
     let mut sessions: Vec<(String, Value)> = Vec::new();
-    for (session_id, (trace_id, updated_at, trace_provider)) in by_id {
+    for session_id in order {
+        let Some((trace_id, updated_at, trace_provider)) = by_id.remove(&session_id) else {
+            continue;
+        };
         // Written under either id: the row the session goes by now wins, the original fills gaps.
         let current = meta.get(&session_id);
         let original = (trace_id != session_id).then(|| meta.get(&trace_id)).flatten();
@@ -553,6 +563,48 @@ mod tests {
                 "unreadType": "done",
             }])
         );
+    }
+
+    fn ids_of(out: &Value) -> Vec<String> {
+        out["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["sessionId"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn sessions_updated_in_the_same_millisecond_keep_first_seen_order() {
+        // TS keeps `Map` insertion order on ties; a HashMap walk would shuffle 20 ids at random.
+        let names: Vec<String> = (0..20).map(|i| format!("tie-{i:02}")).collect();
+        let deps = FakeDeps {
+            traces: names.iter().map(|n| trace(n, NOW - H, None)).collect(),
+            meta: names.iter().map(|n| meta(n)).collect(),
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            assert_eq!(ids_of(&list_chat_session_status(&deps, 24, None)), names);
+        }
+    }
+
+    #[test]
+    fn newer_trace_replacing_an_older_one_keeps_the_sessions_first_seen_slot() {
+        // `a` is seen first at T-2h, then again at T-1h (replacing its row); `b` is seen between
+        // at T-1h. TS's `Map.set` on an existing key does not move it, so the tie lists `a` first.
+        let deps = FakeDeps {
+            traces: vec![
+                trace("a", NOW - 2 * H, None),
+                trace("b", NOW - H, None),
+                trace("a", NOW - H, None),
+                trace("c", NOW - H, None),
+            ],
+            meta: vec![meta("a"), meta("b"), meta("c")],
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            assert_eq!(ids_of(&list_chat_session_status(&deps, 24, None)), ["a", "b", "c"]);
+        }
     }
 
     #[test]
