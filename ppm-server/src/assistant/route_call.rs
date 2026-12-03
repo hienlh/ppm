@@ -101,6 +101,20 @@ pub(crate) fn is_tunnel_family_path(path: &str) -> bool {
     )
 }
 
+/// The exact saved-connection routes the `db_connection_*` family may reach: never export/import,
+/// never query/data/tables/structure, never login/disconnect, never unsaved `/api/db/test`.
+pub(crate) fn is_db_connection_family_rule(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/api/db/connections")
+            | ("GET", "/api/db/connections/:id/config")
+            | ("POST", "/api/db/connections")
+            | ("PUT", "/api/db/connections/:id")
+            | ("DELETE", "/api/db/connections/:id")
+            | ("POST", "/api/db/connections/:id/test")
+    )
+}
+
 /// Why `rule` is not one this caller can enforce exactly as written, or None.
 pub(crate) fn rule_problem(rule: &Rule) -> Option<String> {
     if !METHODS.contains(&rule.method) {
@@ -115,8 +129,11 @@ pub(crate) fn rule_problem(rule: &Rule) -> Option<String> {
     }
     // Stricter than the reference, which only fences the routers it mounts: here the router also holds the file and
     // filesystem routes, so a family may name nothing but its own prefixes.
-    if !["projects", "project", "schedules", "tunnels", "tunnel", "tailscale"].contains(&seg[1]) {
+    if !["projects", "project", "schedules", "tunnels", "tunnel", "tailscale", "db"].contains(&seg[1]) {
         return Some(format!("no tool family reaches /api/{}", seg[1]));
+    }
+    if seg[1] == "db" && !is_db_connection_family_rule(rule.method, rule.path) {
+        return Some("a database route may only reach the saved connections' list, config, save, delete and test routes".into());
     }
     if ["tunnels", "tunnel", "tailscale"].contains(&seg[1]) && !is_tunnel_family_path(rule.path) {
         return Some("a tunnel route may only reach port-forward and link status/toggle routes".into());
@@ -389,6 +406,11 @@ mod tests {
             ("POST", "/api/tunnel/named/setup"), ("POST", "/api/tunnel/named/login"), ("POST", "/api/tunnel/named/disable"),
             ("POST", "/api/tailscale/enable"), ("POST", "/api/tailscale/disable"), ("POST", "/api/tailscale/login"),
             ("GET", "/api/share-host"), ("GET", "/api/cloud/status"), ("GET", "/api/preview/sessions"),
+            // DB connection boundary: only the 6 saved-connection routes may be ruled in.
+            ("POST", "/api/db/connections/export"), ("POST", "/api/db/connections/import"),
+            ("POST", "/api/db/connections/:id/query"), ("GET", "/api/db/connections/:id/tables"),
+            ("POST", "/api/db/connections/:id/login"), ("POST", "/api/db/connections/:id/disconnect"),
+            ("GET", "/api/db/connections/:id"), ("POST", "/api/db/test"), ("POST", "/api/db/ai-approvals/:id"),
         ] {
             assert!(rule_problem(&allow(m, p)).is_some(), "{m} {p}");
         }
@@ -399,6 +421,8 @@ mod tests {
             ("POST", "/api/project/:project/chat/sessions/:id/pin"), ("GET", "/api/project/:project/chat/sessions/:id/file-changes/diff"), ("GET", "/api/schedules"), ("PATCH", "/api/schedules/:id"),
             ("GET", "/api/tunnels"), ("GET", "/api/tunnels/transports"), ("POST", "/api/tunnels"), ("DELETE", "/api/tunnels/:pid"),
             ("GET", "/api/tunnel"), ("POST", "/api/tunnel/enabled"), ("GET", "/api/tunnel/named/status"), ("GET", "/api/tailscale/state"),
+            ("GET", "/api/db/connections"), ("GET", "/api/db/connections/:id/config"), ("POST", "/api/db/connections"),
+            ("PUT", "/api/db/connections/:id"), ("DELETE", "/api/db/connections/:id"), ("POST", "/api/db/connections/:id/test"),
         ] {
             assert_eq!(rule_problem(&allow(m, p)), None, "{m} {p}");
         }

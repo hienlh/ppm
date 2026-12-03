@@ -46,6 +46,18 @@ pub(super) struct Target {
 }
 
 impl Target {
+    pub(super) fn saved_target(s: &Server, id: i64, name: &str, written: &str, readonly: bool) -> Self {
+        Self {
+            saved: Some((id, name.to_owned())),
+            readonly,
+            project: false,
+            written: written.to_owned(),
+            held: None,
+            guard: s.protected.clone(),
+            home: s.home.as_ref().clone(),
+        }
+    }
+
     pub(super) fn subject(&self) -> Subject<'_> {
         match &self.saved {
             Some((id, name)) => Subject { id: Some(*id), name, db_type: "sqlite" },
@@ -177,7 +189,7 @@ pub(super) fn refusal(home: &Path, guard: &Protected, file: &str) -> Option<Stri
     refusal_with_user_home(home, user_home.as_deref(), guard, file)
 }
 
-fn refusal_with_user_home(
+pub(super) fn refusal_with_user_home(
     home: &Path,
     user_home: Option<&Path>,
     guard: &Protected,

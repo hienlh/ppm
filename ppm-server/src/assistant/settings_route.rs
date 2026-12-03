@@ -93,6 +93,7 @@ fn app(s: &Server) -> Router {
         .merge(crate::schedules::routes())
         .merge(crate::git::routes())
         .merge(crate::database::audit_retention::routes())
+        .merge(crate::database::connection_tool_routes())
         .merge(crate::accounts::routes())
         .merge(crate::voice_settings::routes())
         .route("/api/project/{name}/git/repos", axum::routing::get(crate::api::repos))

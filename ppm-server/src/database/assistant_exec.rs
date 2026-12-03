@@ -1,0 +1,600 @@
+//! Database execution, connection lookup, URL secret checks, and AI SQLite path guards used by the
+//! PPM Assistant's database tools (`assistant/db_tools.rs`, `assistant/db_write_old_rows.rs`,
+//! `assistant/db_connection_tools.rs`).
+//!
+//! Lives inside `database` so it reuses the exact same saved-connection schema, SQLite authorizer,
+//! `QuerySession`, `readonly::is_read_only_query`, `audit::insert`, `config::normalize`, and
+//! `sqlite_target::refusal` that the HTTP routes and `ppm-db` MCP endpoint use.
+use super::{
+    assistant_proof::table::dialect_of,
+    audit::{self, Caller, Entry, Subject},
+    config, introspect_routes, query,
+    query_session::{self, QuerySession},
+    readonly::{self, READONLY_MESSAGE},
+    servers, sqlite_run,
+    sqlite_target::{self, Target},
+    url::{self, Engine, Parse},
+    *,
+};
+use crate::assistant::private_paths::{self, Places};
+use regex::Regex;
+use rusqlite::{
+    hooks::{AuthAction, AuthContext, Authorization},
+    OptionalExtension,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+
+pub(crate) const READ_ONLY_RUN_MESSAGE: &str = "Only a plain read runs here — this statement may change data.";
+
+#[derive(Clone, Debug)]
+pub(crate) struct SavedConnectionInfo {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub group_name: Option<String>,
+    pub readonly: bool,
+    pub ai_access: bool,
+    pub path: Option<String>,
+    pub sort_order: i64,
+}
+
+fn sqlite_row(r: &rusqlite::Row) -> rusqlite::Result<SavedConnectionInfo> {
+    Ok(SavedConnectionInfo {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        kind: "sqlite".into(),
+        group_name: r.get(2)?,
+        readonly: r.get::<_, i64>(3)? != 0,
+        ai_access: r.get::<_, i64>(4)? != 0,
+        path: Some(r.get(5)?),
+        sort_order: r.get(6)?,
+    })
+}
+
+fn server_row(r: &rusqlite::Row) -> rusqlite::Result<SavedConnectionInfo> {
+    Ok(SavedConnectionInfo {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        name: r.get(2)?,
+        group_name: r.get(3)?,
+        readonly: r.get::<_, i64>(4)? != 0,
+        ai_access: r.get::<_, i64>(5)? != 0,
+        path: None,
+        sort_order: r.get(6)?,
+    })
+}
+
+/// Every saved connection (both SQLite and server), in the sidebar's `(sort_order, id)` order.
+pub(crate) fn list_connections_for_assistant(db: &Connection) -> Result<Vec<SavedConnectionInfo>, Failure> {
+    servers::schema(db)?;
+    let mut out = Vec::new();
+    let mut st = db.prepare("SELECT id,name,group_name,readonly,ai_access,path,sort_order FROM saved_sqlite")?;
+    for r in st.query_map([], sqlite_row)? {
+        out.push(r?);
+    }
+    let mut st = db.prepare("SELECT id,type,name,group_name,readonly,ai_access,sort_order FROM saved_servers")?;
+    for r in st.query_map([], server_row)? {
+        out.push(r?);
+    }
+    out.sort_by_key(|c| (c.sort_order, c.id));
+    Ok(out)
+}
+
+pub(crate) fn find_connection_by_id(db: &Connection, id: i64) -> Result<Option<SavedConnectionInfo>, Failure> {
+    servers::schema(db)?;
+    if let Some(c) = db
+        .query_row(
+            "SELECT id,type,name,group_name,readonly,ai_access,sort_order FROM saved_servers WHERE id=?1",
+            [id],
+            server_row,
+        )
+        .optional()?
+    {
+        return Ok(Some(c));
+    }
+    Ok(db
+        .query_row(
+            "SELECT id,name,group_name,readonly,ai_access,path,sort_order FROM saved_sqlite WHERE id=?1",
+            [id],
+            sqlite_row,
+        )
+        .optional()?)
+}
+
+fn find_connection_by_name(db: &Connection, name: &str) -> Result<Option<SavedConnectionInfo>, Failure> {
+    servers::schema(db)?;
+    if let Some(c) = db
+        .query_row(
+            "SELECT id,type,name,group_name,readonly,ai_access,sort_order FROM saved_servers WHERE name=?1",
+            [name],
+            server_row,
+        )
+        .optional()?
+    {
+        return Ok(Some(c));
+    }
+    Ok(db
+        .query_row(
+            "SELECT id,name,group_name,readonly,ai_access,path,sort_order FROM saved_sqlite WHERE name=?1",
+            [name],
+            sqlite_row,
+        )
+        .optional()?)
+}
+
+fn json_integer(v: &Value) -> Option<i64> {
+    let n = v.as_f64()?;
+    (n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0).then_some(n as i64)
+}
+
+/// Finds a saved connection by id or name and verifies `ai_access != 0`, matching TS `findAiConnection`.
+pub(crate) fn find_ai_connection_full(db: &Connection, reference: &Value) -> Result<SavedConnectionInfo, String> {
+    let found = if reference.is_number() {
+        json_integer(reference).and_then(|id| find_connection_by_id(db, id).ok().flatten())
+    } else if let Some(raw) = reference.as_str() {
+        let trimmed = js_trim(raw);
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| find_connection_by_id(db, id).ok().flatten())
+                .or_else(|| find_connection_by_name(db, trimmed).ok().flatten())
+        } else {
+            find_connection_by_name(db, trimmed).ok().flatten()
+        }
+    } else {
+        None
+    };
+    let Some(conn) = found else {
+        return Err("No saved connection has that id or name. Call db_list_connections for the list.".into());
+    };
+    if !conn.ai_access {
+        return Err(format!(
+            "Connection \"{}\" is not available to the AI: \"Available to the AI chat\" is off in its settings in PPM. Ask the user to do this themselves, or to turn that setting on.",
+            conn.name
+        ));
+    }
+    Ok(conn)
+}
+
+// ---- Query execution & audit -------------------------------------------------------------------------------------
+
+pub(crate) struct QueryOutcome {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub rows_affected: u64,
+    pub change_type: &'static str,
+    pub truncated: bool,
+    pub execution_time_ms: u64,
+}
+
+pub(crate) enum RunQueryResult {
+    Ok(QueryOutcome),
+    Blocked(String),
+    Failed(String),
+}
+
+pub(crate) fn audit_blocked(home: &Path, conn: &SavedConnectionInfo, sql: &str, ua: &str, error: &str) {
+    let subject = Subject { id: Some(conn.id), name: &conn.name, db_type: &conn.kind };
+    let caller = Caller::agent(ua);
+    let entry = Entry {
+        sql,
+        source: "editor",
+        operation: audit::operation(sql),
+        params: None,
+        status: "blocked",
+        error: Some(error),
+        count: None,
+        duration: 0,
+        result: None,
+    };
+    let _ = audit::insert(home, &subject, &caller, &entry);
+}
+
+pub(crate) fn audit_write_tx(
+    home: &Path,
+    conn: &SavedConnectionInfo,
+    sql: &str,
+    ua: &str,
+    status: &'static str,
+    error: Option<&str>,
+    row_count: Option<u64>,
+    duration: u128,
+) {
+    let subject = Subject { id: Some(conn.id), name: &conn.name, db_type: &conn.kind };
+    let caller = Caller::agent(ua);
+    let entry = Entry {
+        sql,
+        source: "editor",
+        operation: audit::operation(sql),
+        params: None,
+        status,
+        error,
+        count: row_count,
+        duration,
+        result: None,
+    };
+    let _ = audit::insert(home, &subject, &caller, &entry);
+}
+
+async fn response_error_message(resp: axum::response::Response) -> String {
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap_or_default();
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("Connection unavailable (HTTP {status})"))
+}
+
+/// Runs one query on a saved connection and audits it as the Assistant (`runConnectionQuery`).
+pub(crate) async fn run_connection_query(
+    s: &Server,
+    conn: &SavedConnectionInfo,
+    sql: &str,
+    ua: &str,
+    force_readonly: bool,
+    timeout_ms: Option<u64>,
+) -> RunQueryResult {
+    let started = Instant::now();
+    let dialect = dialect_of(&conn.kind).0;
+    let readonly = conn.readonly || force_readonly;
+    let subject_name = conn.name.clone();
+    let subject_kind = conn.kind.clone();
+    let subject_id = conn.id;
+    let home = s.home.clone();
+    let log = |status: &'static str, error: Option<&str>, count: Option<u64>, sample: Option<&Value>| {
+        let subject = Subject { id: Some(subject_id), name: &subject_name, db_type: &subject_kind };
+        let caller = Caller::agent(ua);
+        let entry = Entry {
+            sql,
+            source: "editor",
+            operation: audit::operation(sql),
+            params: None,
+            status,
+            error,
+            count,
+            duration: started.elapsed().as_millis(),
+            result: sample,
+        };
+        let _ = audit::insert(&home, &subject, &caller, &entry);
+    };
+
+    if readonly && !readonly::is_read_only_query(sql, dialect) {
+        let msg = if conn.readonly { READONLY_MESSAGE } else { READ_ONLY_RUN_MESSAGE };
+        log("blocked", Some(msg), None, None);
+        return RunQueryResult::Blocked(msg.to_owned());
+    }
+
+    if conn.kind == "sqlite" {
+        let path = conn.path.clone().unwrap_or_default();
+        let target = Target::saved_target(s, conn.id, &conn.name, &path, conn.readonly);
+        let sql_owned = sql.to_owned();
+        let res = tokio::task::spawn_blocking(move || run_sqlite_blocking(target, readonly, &sql_owned, timeout_ms)).await;
+        match res {
+            Ok(Ok(out)) => {
+                let cols_json: Vec<Value> = out.columns.iter().map(|n| json!({"name": n})).collect();
+                let sample = json!({"columns": cols_json, "rows": out.rows});
+                let count = if out.change_type == "select" { out.rows.len() as u64 } else { out.rows_affected };
+                log("ok", None, Some(count), Some(&sample));
+                RunQueryResult::Ok(out)
+            }
+            Ok(Err(SqliteErr::Blocked(msg))) => {
+                log("blocked", Some(&msg), None, None);
+                RunQueryResult::Blocked(msg)
+            }
+            Ok(Err(SqliteErr::Failed(msg))) => {
+                log("error", Some(&msg), None, None);
+                RunQueryResult::Failed(msg)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                log("error", Some(&msg), None, None);
+                RunQueryResult::Failed(msg)
+            }
+        }
+    } else {
+        let ready = match introspect_routes::ready(s, conn.id.to_string(), &Params::new(), true).await {
+            Ok(r) => r,
+            Err(resp) => {
+                let msg = response_error_message(resp).await;
+                log("error", Some(&msg), None, None);
+                return RunQueryResult::Failed(msg);
+            }
+        };
+        match query_session::run_query_with_timeout(&ready.cfg, readonly, sql, timeout_ms).await {
+            Ok(r) => {
+                let columns: Vec<String> = r.cols.iter().map(|c| c.name.clone()).collect();
+                let cols_json: Vec<Value> = columns.iter().map(|n| json!({"name": n})).collect();
+                let sample = json!({"columns": cols_json, "rows": r.rows});
+                let change_type = if r.select { "select" } else { "modify" };
+                let count = if r.select { r.rows.len() as u64 } else { r.rows_affected };
+                log("ok", None, Some(count), Some(&sample));
+                RunQueryResult::Ok(QueryOutcome {
+                    columns,
+                    rows: r.rows,
+                    rows_affected: r.rows_affected,
+                    change_type,
+                    truncated: false,
+                    execution_time_ms: r.millis as u64,
+                })
+            }
+            Err(e) if e.refusal => {
+                let msg = if e.message == READONLY_MESSAGE {
+                    e.message
+                } else {
+                    format!("Connection is readonly — the database refused a write: {}", e.message)
+                };
+                log("blocked", Some(&msg), None, None);
+                RunQueryResult::Blocked(msg)
+            }
+            Err(e) => {
+                log("error", Some(&e.message), None, None);
+                RunQueryResult::Failed(e.message)
+            }
+        }
+    }
+}
+
+enum SqliteErr {
+    Blocked(String),
+    Failed(String),
+}
+
+fn run_sqlite_blocking(target: Target, readonly: bool, sql: &str, timeout_ms: Option<u64>) -> Result<QueryOutcome, SqliteErr> {
+    let mut db = target.open(readonly).map_err(|f| SqliteErr::Failed(f.1))?;
+    if !readonly {
+        let _ = db.execute_batch("PRAGMA foreign_keys=ON");
+    }
+    db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .map_err(|e| SqliteErr::Failed(Failure::from(e).1))?;
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    if let Some(ms) = timeout_ms.filter(|&m| m > 0) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let flag = timed_out.clone();
+        let _ = db.progress_handler(
+            10_000,
+            Some(move || {
+                if Instant::now() >= deadline {
+                    flag.store(true, Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            }),
+        );
+    }
+
+    let started = Instant::now();
+    let run = || -> Result<QueryOutcome, Failure> {
+        let (mut stmt, more) = sqlite_run::prepare_first(&db, sql)?;
+        let columns: Vec<String> = stmt.columns().map(|col| col.name().to_owned()).collect();
+        let select = !columns.is_empty();
+        let mut rows = Vec::new();
+        let rows_affected = if select {
+            let mut cursor = stmt.raw_query();
+            while let Some(row) = cursor.next()? {
+                let mut values = Vec::with_capacity(columns.len());
+                for i in 0..columns.len() {
+                    values.push(query::cell(row.get_ref(i)?));
+                }
+                rows.push(values);
+            }
+            0u64
+        } else {
+            let before = db.total_changes();
+            if more {
+                drop(stmt);
+                db.execute_batch(sql)?;
+            } else {
+                stmt.raw_execute()?;
+            }
+            db.total_changes() - before
+        };
+        Ok(QueryOutcome {
+            columns,
+            rows,
+            rows_affected,
+            change_type: if select { "select" } else { "modify" },
+            truncated: false,
+            execution_time_ms: started.elapsed().as_millis() as u64,
+        })
+    };
+
+    match run() {
+        Ok(out) => Ok(out),
+        Err(f) => {
+            if timed_out.load(Ordering::Relaxed) {
+                return Err(SqliteErr::Failed(format!("Query timed out after {}ms", timeout_ms.unwrap_or(0))));
+            }
+            if f.1.contains("readonly database") {
+                return Err(SqliteErr::Blocked(format!("Connection is readonly — the database refused a write: {}", f.1)));
+            }
+            if f.1 == "not authorized" {
+                return Err(SqliteErr::Failed("ATTACH and DETACH are not allowed".into()));
+            }
+            Err(SqliteErr::Failed(f.1))
+        }
+    }
+}
+
+/// Opens a writable `QuerySession` on `conn`, for running an approved UPDATE/DELETE alongside its old-rows SELECT.
+pub(crate) async fn open_write_session(s: &Server, conn: &SavedConnectionInfo) -> Result<QuerySession, String> {
+    if conn.kind == "sqlite" {
+        let path = conn.path.clone().unwrap_or_default();
+        let target = Target::saved_target(s, conn.id, &conn.name, &path, false);
+        let db = tokio::task::spawn_blocking(move || target.open(false))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|f| f.1)?;
+        return QuerySession::open_sqlite(db, false, None).map_err(|e| Failure::from(e).1);
+    }
+    let ready = match introspect_routes::ready(s, conn.id.to_string(), &Params::new(), true).await {
+        Ok(r) => r,
+        Err(resp) => return Err(response_error_message(resp).await),
+    };
+    QuerySession::open(&ready.cfg, false).await.map_err(|e| e.message)
+}
+
+// ---- URL helpers & SQLite AI path guard --------------------------------------------------------------------------
+
+pub(crate) fn url_has_password(raw: &str) -> bool {
+    config::has_password(raw)
+}
+
+/// Exact port of TS `redactUrl` (`src/shared/db-url-secret.ts`).
+pub(crate) fn url_redact(raw: &str) -> String {
+    if !config::has_password(raw) {
+        return js_trim(raw).to_owned();
+    }
+    match url::parse(raw) {
+        Parse::Url(mut parts) => {
+            if !parts.password.is_empty() {
+                parts.password = "***".into();
+            }
+            for (name, val) in &mut parts.params {
+                if (name.eq_ignore_ascii_case("pass") || name.eq_ignore_ascii_case("password")) && !val.is_empty() {
+                    *val = "***".into();
+                }
+            }
+            url::build(&parts, true)
+        }
+        _ => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| Regex::new(r"(://[^/?#:]*:)[^/?#]*(@)").unwrap());
+            re.replace(js_trim(raw), "${1}***${2}").into_owned()
+        }
+    }
+}
+
+/// Exact port of TS `urlEndpoint` (`src/services/database/connection-endpoint-reset.ts`).
+pub(crate) fn url_endpoint_of(raw: Option<&str>) -> Option<String> {
+    raw.map(config::url_endpoint)
+}
+
+pub(crate) fn validate_server_url(kind: &str, raw: &str) -> Result<(), String> {
+    let engine = Engine::from_type(kind).ok_or_else(|| format!("Unknown connection type: {kind}"))?;
+    config::normalize(engine, &json!({"type": kind, "connectionString": raw}), None)
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
+fn is_windows_non_drive_path(target: &str, win32: bool) -> bool {
+    if !win32 {
+        return false;
+    }
+    let bytes = target.as_bytes();
+    !(bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
+}
+
+fn user_home_dir(home_override: Option<&Path>) -> PathBuf {
+    if let Some(h) = home_override {
+        return h.to_path_buf();
+    }
+    std::env::var_os("HOME")
+        .or_else(|| cfg!(windows).then(|| std::env::var_os("USERPROFILE")).flatten())
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+/// `sqliteFullPath`: expands `~` against `home` and resolves lexically.
+pub(crate) fn sqlite_full_path(file: &str, home_override: Option<&Path>) -> PathBuf {
+    let trimmed = file.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let rest = if trimmed.len() > 2 { &trimmed[2..] } else { "" };
+        return private_paths::resolve(&user_home_dir(home_override).join(rest));
+    }
+    private_paths::resolve(Path::new(trimmed))
+}
+
+/// `sqliteRealPath`: where `file` really is (without touching a Windows non-drive path).
+pub(crate) fn sqlite_real_path(file: &str, home_override: Option<&Path>) -> String {
+    let full = sqlite_full_path(file, home_override);
+    let full_str = full.to_string_lossy().into_owned();
+    if is_windows_non_drive_path(&full_str, cfg!(windows)) {
+        return full_str;
+    }
+    let real = crate::platform::strip_windows_verbatim_path(&private_paths::real_or_self(&full));
+    real.to_string_lossy().into_owned()
+}
+
+/// `sqlitePathRefusal(file, { aiTool: { projectRoots, home } })`: checks Windows non-drive paths,
+/// PPM's credential/snapshot dirs & hard links, and the Assistant's private roots + home app-state area.
+pub(crate) fn sqlite_path_refusal_ai(
+    s: &Server,
+    file: &str,
+    project_roots: &[PathBuf],
+    home_override: Option<&Path>,
+) -> Option<String> {
+    sqlite_path_refusal_ai_with(s, file, project_roots, home_override, cfg!(windows))
+}
+
+pub(crate) fn sqlite_path_refusal_ai_with(
+    s: &Server,
+    file: &str,
+    project_roots: &[PathBuf],
+    home_override: Option<&Path>,
+    win32: bool,
+) -> Option<String> {
+    let home = user_home_dir(home_override);
+    let full = sqlite_full_path(file, Some(&home));
+    let full_str = full.to_string_lossy().into_owned();
+    if is_windows_non_drive_path(&full_str, win32) {
+        return Some(format!(
+            "{full_str} is not a path on a local drive. PPM opens a SQLite file only by its drive path (like C:\\data\\app.db)."
+        ));
+    }
+    let real = crate::platform::strip_windows_verbatim_path(&private_paths::real_or_self(&full));
+    let real_str = real.to_string_lossy().into_owned();
+    let shown = if real_str == full_str {
+        full_str.clone()
+    } else {
+        format!("{full_str} (really {real_str})")
+    };
+
+    // 1. Standard PPM SQLite credential/snapshot/hard-link refusal.
+    if let Some(msg) = sqlite_target::refusal_with_user_home(&s.home, Some(&home), &s.protected, file) {
+        return Some(msg);
+    }
+    // Also cover TS's `~/.ppm-backups` snapshot directory alongside `.ppm-rs-backups`.
+    let ts_backups = home.join(".ppm-backups");
+    let ts_backups_real = crate::platform::strip_windows_verbatim_path(&private_paths::real_or_self(&ts_backups));
+    if crate::storage::platform_win::path_starts_with(&full, &ts_backups)
+        || crate::storage::platform_win::path_starts_with(&real, &ts_backups)
+        || crate::storage::platform_win::path_starts_with(&real, &ts_backups_real)
+    {
+        return Some(format!(
+            "{shown} is in a protected location: PPM's database snapshots. PPM does not open it as a database."
+        ));
+    }
+
+    // 2. Assistant private stores & home application-state area outside registered projects.
+    let mut places = Places::live(&s.home);
+    if let Some(h) = home_override {
+        places.home = h.to_path_buf();
+        places.backups = vec![h.join(".ppm-backups"), h.join(".ppm-rs-backups"), s.home.join("backups")];
+    }
+    let mut roots = Vec::with_capacity(project_roots.len() + 1);
+    roots.push(home);
+    roots.extend(project_roots.iter().cloned());
+    if private_paths::is_private_path(&full, &places, &roots)
+        || private_paths::is_private_path(&real, &places, &roots)
+    {
+        return Some(format!(
+            "{shown} is in a protected location, where logins and keys are kept. The Assistant does not open it; the user can add it themselves in PPM."
+        ));
+    }
+    None
+}
