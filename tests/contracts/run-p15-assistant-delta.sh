@@ -1,5 +1,5 @@
 #!/bin/sh
-# Paired TS (76b70b9d1) == Rust (ppm-server) runner for p15-assistant-delta (P3-a, P3-b, P4).
+# Paired TS (76b70b9d1) == Rust (ppm-server) runner for p15-assistant-delta (P3-a, P3-b, P4, cli reference).
 # Uses fake Anthropic + fake Telegram peers inside an unshared bwrap sandbox (zero real network/credentials).
 set -eu
 if [ "${1:-}" != --inside-scope ]; then
@@ -9,7 +9,7 @@ shift
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 suite=${1:-p15-assistant-delta-rules}
 case "$suite" in
-    p15-assistant-delta-rules|p15-assistant-delta-org|p15-assistant-delta-cards) ;;
+    p15-assistant-delta-rules|p15-assistant-delta-org|p15-assistant-delta-cards|p15-assistant-delta-cli) ;;
     *) echo "Unknown suite: $suite" >&2; exit 2 ;;
 esac
 reference=${PPM_REFERENCE:-"$repo/../ppm"}
