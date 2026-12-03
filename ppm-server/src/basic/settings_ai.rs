@@ -179,7 +179,7 @@ enum ProbeOutcome {
 
 type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type ProbeRunner = dyn Fn() -> BoxFut<ProbeOutcome> + Send + Sync;
-type OnRegistered = Arc<dyn Fn() -> BoxFut<()> + Send + Sync>;
+type OnRegistered = Arc<dyn Fn() -> BoxFut<Result<(), String>> + Send + Sync>;
 
 /// The one line of a failed probe's stderr worth showing a user (`src/providers/provider-probe.ts`).
 fn stderr_reason(stderr: &str) -> String {
@@ -421,27 +421,40 @@ impl CodexProbeManager {
                             armed: true,
                         };
                         let last_probe_at = chrono::Utc::now();
-                        let outcome = runner().await;
-                        let status = match outcome {
+                        let outcome = match runner().await {
                             ProbeOutcome::Ok => {
                                 if let Some(cb) = &on_registered {
-                                    cb().await;
-                                }
-                                ProviderProbeStatus {
-                                    id: "codex",
-                                    registered: true,
-                                    reason: None,
-                                    attempts,
-                                    last_probe_at,
-                                    next_probe_at: None,
+                                    match cb().await {
+                                        Ok(()) => ProbeOutcome::Ok,
+                                        Err(e) => ProbeOutcome::Failed {
+                                            reason: e,
+                                            retryable: true,
+                                        },
+                                    }
+                                } else {
+                                    ProbeOutcome::Ok
                                 }
                             }
+                            failed => failed,
+                        };
+                        let status = match outcome {
+                            ProbeOutcome::Ok => ProviderProbeStatus {
+                                id: "codex",
+                                registered: true,
+                                reason: None,
+                                attempts,
+                                last_probe_at,
+                                next_probe_at: None,
+                            },
                             ProbeOutcome::Failed { reason, retryable } => {
+                                // Compute nextProbeAt from scheduling/completion time (matching TS
+                                // `scheduleCodexRetry`), not from `last_probe_at` before the probe ran.
+                                let scheduled_at = chrono::Utc::now();
                                 let delay = retryable.then(|| mgr.delay_for(attempts));
                                 let next_probe_at = delay.and_then(|d| {
                                     chrono::Duration::from_std(d)
                                         .ok()
-                                        .map(|cd| last_probe_at + cd)
+                                        .map(|cd| scheduled_at + cd)
                                 });
                                 ProviderProbeStatus {
                                     id: "codex",
@@ -606,7 +619,10 @@ fn persist_codex_cb(server: Server) -> OnRegistered {
         Box::pin(async move {
             let has_cursor = crate::cursor::is_available();
             let has_antigravity = crate::antigravity::connection::is_available(None);
-            let _ = db(s, move |c| Ok(ensure_codex_config_entry_db(c, has_cursor, has_antigravity)?)).await;
+            db(s, move |c| Ok(ensure_codex_config_entry_db(c, has_cursor, has_antigravity)?))
+                .await
+                .map(|_| ())
+                .map_err(|f| f.1)
         })
     })
 }
@@ -736,6 +752,7 @@ mod tests {
             let c = Arc::clone(&cb_calls);
             Box::pin(async move {
                 c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             })
         });
 
@@ -877,5 +894,82 @@ mod tests {
             .unwrap();
         let after_val: Value = serde_json::from_str(&after).unwrap();
         assert_eq!(after_val["providers"]["codex"]["permission_mode"], "default");
+    }
+
+    #[tokio::test]
+    async fn slow_failed_probe_schedules_next_probe_at_from_completion_time() {
+        let runner: Arc<ProbeRunner> = Arc::new(|| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                ProbeOutcome::Failed {
+                    reason: "timed out".into(),
+                    retryable: true,
+                }
+            })
+        });
+        let backoff = Duration::from_millis(200);
+        let mgr = CodexProbeManager::new(runner, [backoff; 5]);
+        let st = mgr.probe_now(None).await;
+        let finished = chrono::Utc::now();
+        assert!(!st.registered);
+        let next = st.next_probe_at.expect("retryable failure must set nextProbeAt");
+        let since_start_ms = (next - st.last_probe_at).num_milliseconds();
+        assert!(
+            since_start_ms >= 300,
+            "expected nextProbeAt >= lastProbeAt + 120ms probe + 200ms backoff (~320ms), got {since_start_ms}ms"
+        );
+        let from_finish_ms = (next - finished).num_milliseconds();
+        assert!(
+            (150..=250).contains(&from_finish_ms),
+            "expected nextProbeAt ~200ms after completion, got {from_finish_ms}ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_codex_persistence_stays_retryable_and_recovers_on_retry() {
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let persist_calls = Arc::new(AtomicUsize::new(0));
+        let pc = Arc::clone(&probe_calls);
+        let runner: Arc<ProbeRunner> = Arc::new(move || {
+            pc.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { ProbeOutcome::Ok })
+        });
+        let dbc = Arc::clone(&persist_calls);
+        let cb: OnRegistered = Arc::new(move || {
+            let n = dbc.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if n == 1 {
+                    Err("database is locked".into())
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        let mgr = CodexProbeManager::new(runner, [Duration::from_millis(60); 5]);
+
+        // Attempt 1: CLI probe succeeds, but DB persistence fails -> retryable failure, NOT registered.
+        let first = mgr.probe_now(Some(Arc::clone(&cb))).await;
+        assert!(!first.registered, "DB error must prevent caching registered=true");
+        assert_eq!(first.attempts, 1);
+        assert_eq!(first.reason.as_deref(), Some("database is locked"));
+        assert!(first.next_probe_at.is_some());
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(persist_calls.load(Ordering::SeqCst), 1);
+
+        // Background retry fires after 60ms, persistence succeeds -> now registered and sticky.
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        let second = mgr.current_or_probe(Some(Arc::clone(&cb))).await;
+        assert!(second.registered, "expected recovery after retry: {second:?}");
+        assert_eq!(second.attempts, 2);
+        assert!(second.reason.is_none());
+        assert!(second.next_probe_at.is_none());
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(persist_calls.load(Ordering::SeqCst), 2);
+
+        // Sticky once persisted cleanly.
+        let third = mgr.probe_now(Some(Arc::clone(&cb))).await;
+        assert_eq!(third, second);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(persist_calls.load(Ordering::SeqCst), 2);
     }
 }
