@@ -103,6 +103,7 @@ pub struct Server {
     spec_tokens:specs::mcp::Tokens,
     spec_runs:specs::testing::Runs,
     spec_schedulers:specs::scheduler::Controllers,
+    pub(crate) spec_holds:specs::manager_hold::SpecHold,
     ext_tokens:extensions::mcp::Tokens,
     extensions:extensions::Runtime,
     extension_browser:extensions::chat_tab::Recent,
@@ -252,6 +253,7 @@ async fn run() -> storage::Result<()> {
         spec_tokens:Default::default(),
         spec_runs:Default::default(),
         spec_schedulers:Default::default(),
+        spec_holds:Default::default(),
         ext_tokens:Default::default(),
         extensions:Default::default(),
         extension_browser:Default::default(),
@@ -336,6 +338,7 @@ async fn run() -> storage::Result<()> {
     speech::voice_chat_learning::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
+    specs::manager_hold::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
@@ -698,6 +701,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         spec_tokens: Default::default(),
         spec_runs: Default::default(),
         spec_schedulers: Default::default(),
+        spec_holds: Default::default(),
         ext_tokens: Default::default(),
         extensions: Default::default(),
         extension_browser: Default::default(),

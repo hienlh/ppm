@@ -501,6 +501,17 @@ impl Sessions {
         Some((raw.to_owned(), state.cols, state.rows))
     }
 
+    /// The terminal's working directory and raw output buffer (without exit notice) for `ui_read_tab`.
+    pub(crate) fn tab_read_source(&self, id: &str) -> Option<(PathBuf, String)> {
+        let session = self.0.lock().unwrap().get(id).cloned()?;
+        let state = session.state.lock().unwrap();
+        let mut raw = state.replay.as_str();
+        if state.exited {
+            raw = raw.strip_suffix("\r\n[Process exited]\r\n").unwrap_or(raw);
+        }
+        Some((session.cwd.clone(), raw.to_owned()))
+    }
+
     /// `None` once the shell is gone or exited; otherwise when it last printed.
     pub(crate) fn live_output_at(&self, id: &str) -> Option<Option<u64>> {
         let session = self.0.lock().unwrap().get(id).cloned()?;

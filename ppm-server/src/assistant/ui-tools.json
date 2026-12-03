@@ -29,6 +29,10 @@
    "description": "Show another registered project on the chatting device. Answers `previousProject`, which this tool takes to switch back.",
    "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "description": "Name of a registered PPM project, as projects_list gives it."}}, "required": ["project"], "additionalProperties": false},
    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}},
+  {"name": "ui_close_tab", "title": "Close a tab",
+   "description": "Close an open tab on the chatting device. A tab whose close would lose work — unsaved editor text, unsaved SQL or table edits, a terminal and whatever runs in it — is closed only once the user approves the card this shows them. Answers what was closed, enough to open it again.",
+   "inputSchema": {"type": "object", "properties": {"tabId": {"type": "string", "description": "The tab's id, from ui_get_state."}}, "required": ["tabId"], "additionalProperties": false},
+   "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}},
   {"name": "ui_move_tab", "title": "Move a tab",
    "description": "Move an open tab to another panel on the chatting device, as dragging it would. `to`: \"panel\" — into the open panel `panelId` (a grid panel, or the dock for a terminal), at `index` or at the end; \"split\" — into a new panel beside `panelId` (the tab's own panel when left out), to the `direction` \"right\" (the default) or \"down\"; \"window\" — into a new floating window. Panel ids come from ui_get_state. A desktop only: a phone has no split panels or windows and refuses. Answers where the tab is `now` and where it was (`previous`); to move it back, move it to `previous.panelId` at `previous.index`, or, when `previousPanelClosed` says that panel went away, split beside its neighbour or back into a window.",
    "inputSchema": {"type": "object", "properties": {
@@ -38,5 +42,38 @@
      "direction": {"type": "string", "enum": ["right", "down"]},
      "index": {"type": "integer", "minimum": 0, "description": "Position among the panel's tabs, 0 first."}},
      "required": ["tabId", "to"], "additionalProperties": false},
-   "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}}
+   "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}},
+  {"name": "ui_reveal_path", "title": "Show a folder or file in the Explorer",
+   "description": "Show a folder or file of `project` in that project's file tree (the Explorer: the sidebar on a desktop, the navigation drawer on a phone) on the chatting device: the project is switched to first when another is showing, the Explorer opened, every parent folder expanded, and the row scrolled into view and selected; a folder is expanded too. `path` is relative to the project's folder (\".\" for the folder itself) or absolute, and must lie inside the project; places PPM keeps private are refused. This is not the OS File Explorer window, and it opens no file: to show a file's content use ui_open_tab kind \"file\". Answers the path shown, whether it is a file or a folder, and `previousProject`.",
+   "inputSchema": {"type": "object", "properties": {
+     "project": {"type": "string", "description": "Name of a registered PPM project, as projects_list gives it."},
+     "path": {"type": "string", "description": "A folder or file of the project, relative to its folder, or absolute."}},
+     "required": ["project", "path"], "additionalProperties": false},
+   "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}},
+  {"name": "ui_open_file_browser", "title": "Open the file browser at a folder",
+   "description": "Open PPM's file browser (the File Explorer window on a desktop, the full-screen file browser on a phone) on the chatting device, at any folder on this machine's drives: inside a project or not. A folder opens as itself; a file opens its folder with the file selected. Use it when the user wants to see a folder, find where a file is, or \"open\" a folder that is not a project's. `path` is absolute (\"~\" for the home folder, `~/x` under it). PPM's own folder and the places logins or keys are kept (`~/.ssh`, `~/.aws`…) are refused: ask the user to open those themselves. Opens no file's content (that is ui_open_tab kind \"file\"). Answers the folder opened, the file selected, and whether it shows as a window or a phone's sheet.",
+   "inputSchema": {"type": "object", "properties": {
+     "path": {"type": "string", "minLength": 1, "description": "An absolute folder or file path, e.g. D:\\Projects\\app, ~/Downloads or /srv/data/report.csv."}},
+     "required": ["path"], "additionalProperties": false},
+   "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}},
+  {"name": "ui_read_tab", "title": "Read a tab",
+   "description": "Read what one open tab shows on the device the user is chatting from (ids from ui_get_state). An editor: the file's absolute `path` and its project, never the file itself — read the saved file with your own file-reading tool. When the editor has changes not saved yet, also its unsaved text, up to 2000 lines a call; read on with `offset` (the line the answer's `nextOffset` gives). A terminal: its newest 400 lines, colours removed; `offset` skips that many newest lines to read further back. A chat: its newest 30 messages; `offset` reads the ones before that index. A database tab: its SQL and up to 200 of the rows it shows — for a saved connection only when it is available to the AI. Other tabs: a description only. Unsaved text, a terminal or a database file outside every registered project, or a file where logins or keys are kept, is read only after the user approves the card this shows them. Read only what the task needs.",
+   "inputSchema": {"type": "object", "properties": {
+     "tabId": {"type": "string", "description": "The tab's id, from ui_get_state."},
+     "offset": {"type": "integer", "minimum": 0, "description": "Where to continue reading, from an earlier answer."}},
+     "required": ["tabId"], "additionalProperties": false},
+   "annotations": {"readOnlyHint": true, "openWorldHint": false}},
+  {"name": "ui_list_commands", "title": "List PPM commands",
+   "description": "List the commands of PPM's command palette as the device the user is chatting from offers them right now (they depend on its project, screen size and extensions): id, label, keyboard shortcut and `changesData` — whether running it asks the user first. `query` keeps those whose id, label or keywords contain every word of it. At most 200; `total` says how many matched.",
+   "inputSchema": {"type": "object", "properties": {
+     "query": {"type": "string", "description": "Words to look for."}},
+     "required": [], "additionalProperties": false},
+   "annotations": {"readOnlyHint": true, "openWorldHint": false}},
+  {"name": "ui_run_command", "title": "Run a PPM command",
+   "description": "Run one command from ui_list_commands on the device the user is chatting from, exactly as picking it in the command palette would, in the project that device shows. A command that changes data — every extension command among them — runs only once the user approves the card this shows them. Runs once, on that one device. Answers what ran and in which project.",
+   "inputSchema": {"type": "object", "properties": {
+     "id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "The command's id, from ui_list_commands."},
+     "args": {"type": "object", "description": "Arguments, for a command that takes them. No PPM command takes any yet: leave it out."}},
+     "required": ["id"], "additionalProperties": false},
+   "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true}}
 ]

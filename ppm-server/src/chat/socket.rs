@@ -3480,7 +3480,7 @@ impl Turn {
         // the chat's state is taken (lock order at the top of the file).
         let done_suppressed = (event["type"] == "done").then(|| {
             let id = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
-            crate::notifications::chat_notify::done_suppressed(&id)
+            crate::notifications::chat_notify::done_suppressed(&self.server, &id)
         });
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {

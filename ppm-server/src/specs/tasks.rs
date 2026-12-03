@@ -8,6 +8,25 @@ pub(super) async fn run(
     if !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(api::bad("Unknown task"));
     }
+    let (message, view) = run_in_spec_chat_with_view(s, name, slug, id).await?;
+    Ok(api::ok(json!({"message": message, "spec": view})))
+}
+
+pub(super) async fn run_in_spec_chat(
+    s: Server,
+    name: String,
+    slug: String,
+    id: String,
+) -> Result<String, Failure> {
+    Ok(run_in_spec_chat_with_view(s, name, slug, id).await?.0)
+}
+
+async fn run_in_spec_chat_with_view(
+    s: Server,
+    name: String,
+    slug: String,
+    id: String,
+) -> Result<(String, Value), Failure> {
     let view = read::detail(s.clone(), name.clone(), slug).await?;
     let task = view["tasks"]
         .as_array()
@@ -41,9 +60,7 @@ pub(super) async fn run(
             "The spec's chat could not take the task.".into(),
         ));
     }
-    Ok(api::ok(
-        json!({"message":format!("Task {id} was handed to the spec's chat."),"spec":view}),
-    ))
+    Ok((format!("Task {id} was handed to the spec's chat."), view))
 }
 
 pub(super) async fn reset(
@@ -54,30 +71,58 @@ pub(super) async fn reset(
     if !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(api::bad("Unknown task"));
     }
-    let view = update(s, name, slug, move |state| {
+    Ok(api::ok(reset_task(s, name, slug, id).await?))
+}
+
+pub(super) async fn reset_task(
+    s: Server,
+    name: String,
+    slug: String,
+    id: String,
+) -> Result<Value, Failure> {
+    update(s, name, slug, move |state| {
         state["tasks"]
             .as_object_mut()
             .and_then(|tasks| tasks.remove(&id))
             .is_some()
     })
-    .await?;
-    Ok(api::ok(view))
+    .await
 }
 
 pub(super) async fn stop(
     State(s): State<Server>,
     Path((name, slug)): Path<(String, String)>,
 ) -> api::Reply {
-    if scheduler::stop(&s,&name,&slug).await {
-        let view=read::detail(s,name,slug).await?;
-        return Ok(api::ok(json!({"message":"Stopped. Tasks that were running are back to not started.","spec":view})));
+    let (message, view) = stop_run_with_view(s, name, slug).await?;
+    Ok(api::ok(json!({"message": message, "spec": view})))
+}
+
+pub(super) async fn stop_run(
+    s: Server,
+    name: String,
+    slug: String,
+) -> Result<String, Failure> {
+    Ok(stop_run_with_view(s, name, slug).await?.0)
+}
+
+async fn stop_run_with_view(
+    s: Server,
+    name: String,
+    slug: String,
+) -> Result<(String, Value), Failure> {
+    if scheduler::stop(&s, &name, &slug).await {
+        let view = read::detail(s, name, slug).await?;
+        return Ok((
+            "Stopped. Tasks that were running are back to not started.".to_owned(),
+            view,
+        ));
     }
     let view = update(s, name, slug, |state| {
         state.as_object_mut().unwrap().remove("run");
         true
     })
     .await?;
-    Ok(api::ok(json!({"message":"Stopped.","spec":view})))
+    Ok(("Stopped.".to_owned(), view))
 }
 
 pub(super) async fn update(
