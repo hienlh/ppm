@@ -84,6 +84,18 @@ interface ResumeTicket { ticketId: string; secret: string; expiresAt: number }
 
 /** A challenge older than this is not worth a scan: the service drops its nonce at 60 s. */
 const CHALLENGE_FRESH_MS = 50_000;
+/** How long a scan waits for a fresh challenge before asking for another tap: the browser keeps a
+ *  tap's permission for WebAuthn only a few seconds. */
+const FRESH_CHALLENGE_WAIT_MS = 4_000;
+
+/**
+ * States in which the viewer only waits for the person (to type a code, or to tap scan). The
+ * service gives up on an unanswered challenge after 60 s and closes, which is its business and
+ * not an error to show: the gate stays as it is, and the next action opens a fresh handshake.
+ */
+const WAITING_ON_PERSON: ReadonlySet<TransportState> = new Set(["needs-enroll", "ready-to-scan"]);
+/** What such an idle drop arrives as: the pipe closed, or the service's own `bye{timeout}`. */
+const IDLE_DROP_REASONS: ReadonlySet<string> = new Set(["closed", "timeout"]);
 const PING_MS = 5_000;
 
 export class ServiceTransport {
@@ -112,6 +124,8 @@ export class ServiceTransport {
   private sessionId: string | null = null;
   private pendingConfirm: { resolve: (m: ConfirmChallengeMsg) => void; reject: (e: Error) => void } | null = null;
   private pendingConfirmed: { n: number; resolve: (m: ConfirmedMsg) => void; reject: (e: Error) => void } | null = null;
+  /** A scan waiting for the challenge of the connection it just opened. */
+  private challengeWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
 
   constructor(private readonly opts: ServiceTransportOptions, private readonly events: ServiceTransportEvents = {}) {
     this.now = opts.now ?? Date.now;
@@ -199,6 +213,25 @@ export class ServiceTransport {
       return this.sendPre({ t: "resume", ticketId: t.ticketId, proof: await resumeProof(t.secret, th) });
     }
     this.setState(pin ? "ready-to-scan" : "needs-enroll");
+    const waiter = this.challengeWaiter;
+    this.challengeWaiter = null;
+    waiter?.resolve();
+  }
+
+  /** Opens a fresh connection and waits for its challenge, within `FRESH_CHALLENGE_WAIT_MS`. */
+  private async freshChallenge(): Promise<void> {
+    const arrived = new Promise<void>((resolve, reject) => { this.challengeWaiter = { resolve, reject }; });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("The connection was idle too long. Tap again to scan.")), FRESH_CHALLENGE_WAIT_MS);
+    });
+    try {
+      await this.connect();
+      await Promise.race([arrived, late]);
+    } finally {
+      clearTimeout(timer);
+      this.challengeWaiter = null;
+    }
   }
 
   /**
@@ -211,13 +244,14 @@ export class ServiceTransport {
    * the holder of that key's private half got this far, and the session keys are bound to it.
    */
   async scan(): Promise<void> {
-    if ((this.state !== "ready-to-scan" && this.state !== "needs-enroll") || !this.th || !this.challenge) {
-      throw new Error("not ready to scan");
-    }
-    if (this.now() - this.challengeAt > CHALLENGE_FRESH_MS) {
-      // Too old for the service; start over. The next tap scans.
-      await this.connect();
-      throw new Error("The connection was idle too long. Tap again to scan.");
+    if (this.state !== "ready-to-scan" && this.state !== "needs-enroll") throw new Error("not ready to scan");
+    if (!this.th || !this.challenge || this.now() - this.challengeAt > CHALLENGE_FRESH_MS) {
+      // No challenge in hand (the service let an idle one go) or one too old for it: open a fresh
+      // connection and scan on its challenge, still within this tap.
+      await this.freshChallenge();
+      if ((this.state !== "ready-to-scan" && this.state !== "needs-enroll") || !this.th || !this.challenge) {
+        throw new Error("The machine is not ready for a scan. Tap again.");
+      }
     }
     const pin = this.opts.pins.get(this.opts.path, this.pinScope);
     const challenge = this.challenge;
@@ -452,8 +486,18 @@ export class ServiceTransport {
 
   private lastByeReason: string | null = null;
 
-  private finish(reason: string): void {
+  /** `explicit`: the viewer itself is closing (unmount, Try again), which is never an idle drop. */
+  private finish(reason: string, explicit = false): void {
     if (this.state === "closed" && !this.socket) return;
+    const waiter = this.challengeWaiter;
+    this.challengeWaiter = null;
+    waiter?.reject(new Error(`The machine closed the connection (${reason}).`));
+    // The service let an unanswered challenge go while the person was still reading or typing:
+    // drop the connection quietly and keep the gate as it is (see WAITING_ON_PERSON).
+    if (!explicit && WAITING_ON_PERSON.has(this.state) && IDLE_DROP_REASONS.has(reason) && !this.pendingEnroll) {
+      this.teardown();
+      return;
+    }
     this.lastByeReason = reason;
     this.teardown();
     const closed = new Error(`The machine closed the connection (${reason}).`);
@@ -486,6 +530,6 @@ export class ServiceTransport {
   /** Close for good: no resume ticket survives an explicit close. */
   close(): void {
     this.ticket = null;
-    this.finish("closed");
+    this.finish("closed", true);
   }
 }

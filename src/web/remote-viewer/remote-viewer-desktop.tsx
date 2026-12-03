@@ -71,6 +71,8 @@ export function RemoteViewerDesktop({
       className="relative flex h-full w-full items-center justify-center bg-black"
       data-testid="remote-desktop-window"
       data-conn-state={connState}
+      // Focus inside owns the keyboard: PPM's shortcuts stand aside (src/web/lib/keyboard-owner.ts).
+      data-keyboard-owner="remote-viewer"
     >
       {/* The scroll container is a child rather than this root, because the overlays below are
           absolutely positioned against the root — inside a scroller they would scroll away with

@@ -195,6 +195,9 @@ export function ConsoleHostViewer({
       className="h-full w-full"
       data-testid="console-host-viewer"
       data-path={path}
+      // Focus inside (the enrol gate, the toolbar, the picture) owns the keyboard: PPM's shortcuts
+      // stand aside (src/web/lib/keyboard-owner.ts).
+      data-keyboard-owner="remote-viewer"
       // What is on the wire, for diagnostics and the end-to-end tests.
       data-video-codec={ch.video?.codec}
       data-first-key={ch.video ? String(ch.video.firstKey) : undefined}

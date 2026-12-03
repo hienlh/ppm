@@ -65,7 +65,7 @@ async function setup(path: Path, opts: { code?: string; relayConfirm?: boolean; 
   let videos = 0;
   let closedWith: string | null = null;
   const rtts: number[] = [];
-  const { factory } = wire(host, path);
+  const { factory, sockets } = wire(host, path);
   const make = () => {
     const t = new ServiceTransport(
       { url: "mock://", path, pageOrigin, pins, socketFactory: factory, signer: auth.sign, creator: auth.create },
@@ -77,8 +77,126 @@ async function setup(path: Path, opts: { code?: string; relayConfirm?: boolean; 
     transports.push(t);
     return t;
   };
-  return { host, auth, pins, states, messages, rtts, make, session: () => session, videos: () => videos, closedWith: () => closedWith };
+  return { host, auth, pins, states, messages, rtts, make, sockets, session: () => session, videos: () => videos, closedWith: () => closedWith };
 }
+
+/** The service's side of the newest socket goes away, as when it drops an unanswered challenge. */
+function serviceDrops(sockets: SocketLike[]): void {
+  const sock = sockets[sockets.length - 1]!;
+  sock.readyState = 3;
+  sock.onclose?.({});
+}
+
+describe("waiting at the gate outlasts the service's challenge", () => {
+  test("a code typed after the service dropped the idle handshake opens a fresh one and enrols", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    const statesBefore = s.states.length;
+    serviceDrops(s.sockets);
+    await tick(20);
+    expect(t.currentState).toBe("needs-enroll");
+    expect(s.closedWith()).toBeNull();
+    expect(s.states.slice(statesBefore)).not.toContain("closed");
+    await t.enroll("7K3M-9QXR-2ABP", "Phone");
+    expect(t.currentState).toBe("session");
+    expect(s.sockets.length).toBe(2);
+  });
+
+  test("a scan after the drop waits for the fresh challenge and opens the session in one tap", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    t.close();
+    const t2 = s.make();
+    await t2.connect();
+    await until(() => t2.currentState === "ready-to-scan");
+    serviceDrops(s.sockets);
+    await tick(20);
+    expect(t2.currentState).toBe("ready-to-scan");
+    const socketsBefore = s.sockets.length;
+    await t2.scan();
+    await until(() => t2.currentState === "session");
+    expect(s.sockets.length).toBe(socketsBefore + 1);
+    expect(s.host.events.filter((e) => e.kind === "auth").length).toBe(1);
+  });
+
+  test("a scan whose fresh challenge never comes asks for another tap", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    t.close();
+    // The next connection is opened but the service never answers its hello.
+    let silent = false;
+    const { factory, sockets } = wire(s.host, "direct");
+    const t2 = new ServiceTransport({
+      url: "mock://", path: "direct", pageOrigin: DIRECT_ORIGIN, pins: s.pins, signer: s.auth.sign, creator: s.auth.create,
+      socketFactory: (u) => {
+        if (!silent) return factory(u);
+        const mute: SocketLike = { binaryType: "arraybuffer", readyState: 1, send: () => {}, close: () => {}, onopen: null, onmessage: null, onclose: null, onerror: null };
+        return mute;
+      },
+    });
+    transports.push(t2);
+    await t2.connect();
+    await until(() => t2.currentState === "ready-to-scan");
+    silent = true;
+    serviceDrops(sockets);
+    await tick(20);
+    const started = Date.now();
+    await expect(t2.scan()).rejects.toThrow(/Tap again/);
+    expect(Date.now() - started).toBeLessThan(6_000);
+  }, 10_000);
+
+  test("the viewer's own close at the enrol screen is a close: state closed, onClose called", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    t.close();
+    expect(t.currentState).toBe("closed");
+    expect(s.closedWith()).toBe("closed");
+  });
+
+  test("the viewer's own close after an idle drop still closes", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "ready-to-scan" || t.currentState === "needs-enroll");
+    serviceDrops(s.sockets);
+    await tick(20);
+    expect(t.currentState).toBe("needs-enroll");
+    t.close();
+    expect(t.currentState).toBe("closed");
+    expect(s.closedWith()).toBe("closed");
+  });
+
+  test("a drop in the middle of enrolling is still reported", async () => {
+    const s = await setup("relay");
+    // Hold the passkey creation, so the service goes away while enrolment is under way.
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    const { factory, sockets } = wire(s.host, "relay");
+    const t = new ServiceTransport({
+      url: "mock://", path: "relay", pageOrigin: RELAY_ORIGIN, pins: s.pins, socketFactory: factory,
+      signer: s.auth.sign, creator: async (o) => { await held; return s.auth.create(o); },
+    });
+    transports.push(t);
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    const enrolling = t.enroll("7K3M-9QXR-2ABP");
+    await until(() => t.currentState === "authenticating");
+    serviceDrops(sockets);
+    await expect(enrolling).rejects.toThrow(/closed the connection/);
+    expect(t.currentState).toBe("closed");
+    release();
+  });
+});
 
 describe("service transport against the mock console host", () => {
   for (const path of ["direct", "relay", "tunnel"] as const) {

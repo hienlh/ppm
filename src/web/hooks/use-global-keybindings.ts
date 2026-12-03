@@ -1,4 +1,5 @@
 import { isMinimalTab } from "@/lib/minimal-mode";
+import { insideKeyboardOwner } from "@/lib/keyboard-owner";
 import { useEffect, useState, useCallback } from "react";
 import { useTabStore } from "@/stores/tab-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -88,6 +89,8 @@ export function useGlobalKeybindings() {
     }
 
     function handler(e: KeyboardEvent) {
+      // A remote desktop viewer with focus owns every key: it goes to the machine, not to PPM.
+      if (insideKeyboardOwner(e.target)) return;
       if (useSettingsStore.getState().minimalMode) {
         if (e.type !== "keydown" || composing || e.isComposing) return;
         const { matchesEvent: match } = useKeybindingsStore.getState();
