@@ -4,8 +4,8 @@ import { evaluateSpec, type GateDocs } from "./spec-gates.ts";
 import { phaseFileName, SPECS_DIR, type SpecPhase, type SpecState } from "../../src/shared/spec-types.ts";
 import type {SpecView} from "../../src/shared/spec-view.ts";
 
-function toView(state: SpecState, docs: GateDocs, runs: string[] = [], taskRuns:Record<string,unknown> = {}, runLive=false) {
-  const ev = evaluateSpec(docs, state, { drawingHash: null });
+function toView(state: SpecState, docs: GateDocs, runs: string[] = [], taskRuns:Record<string,unknown> = {}, runLive=false, drawingHash: string | null = null) {
+  const ev = evaluateSpec(docs, state, { drawingHash });
   const waveOf = new Map<string, number>();
   ev.waves.waves.forEach((w, i) => w.forEach((id) => waveOf.set(id, i)));
   const tasks = (ev.tasks?.topLevel ?? []).map((t) => {
@@ -120,14 +120,15 @@ export function approvalMessage(view: ApprovalView, phase: SpecPhase | "drawing"
   return lines.join(" ");
 }
 
-function submission(state: SpecState, docs: GateDocs, phase: SpecPhase, approve: boolean) {
-  const ev = evaluateSpec(docs, state, {drawingHash: null});
+function submission(state: SpecState, docs: GateDocs, phase: SpecPhase, approve: boolean, by?: unknown, drawingHash: string | null = null) {
+  const ev = evaluateSpec(docs, state, { drawingHash });
   const quick = state.kind === "quick" && !(phase === "design" && state.checks === "thorough");
   const check = approve || quick ? ev.canApprove(phase) : ev.canSubmit(phase);
   if (!check.ok) return {error: check.reason};
   const hash = ev.phases[phase].hash;
   if (quick || approve) {
     state.approvals[phase] = {hash: hash!, at: new Date().toISOString(),
+      ...(by ? { by: by as SpecState["approvals"][SpecPhase] extends { by?: infer B } ? B : never } : {}),
       ...(phase === "tasks" ? {preDone: ev.tasks?.topLevel.filter(t => t.done).map(t => t.id) ?? []} : {})};
   } else if (hash) {
     (state.submitted ??= {})[phase] = hash;
@@ -136,12 +137,12 @@ function submission(state: SpecState, docs: GateDocs, phase: SpecPhase, approve:
   return {state, approved: quick || approve, next: (quick || approve) && next && docs[next] === null ? next : null};
 }
 
-function tickTask(state:SpecState,docs:GateDocs,id:string) {
-  const task=evaluateSpec(docs,state,{drawingHash:null}).task(id);
+function tickTask(state:SpecState,docs:GateDocs,id:string,drawingHash:string|null=null) {
+  const task=evaluateSpec(docs,state,{drawingHash}).task(id);
   return task && !task.heading && docs.tasks!==null ? setTaskChecked(docs.tasks,task.line,true) : docs.tasks;
 }
-function finishTask(state: SpecState,docs: GateDocs,id:string) {
-  const ev=evaluateSpec(docs,state,{drawingHash:null});
+function finishTask(state: SpecState,docs: GateDocs,id:string,drawingHash:string|null=null) {
+  const ev=evaluateSpec(docs,state,{drawingHash});
   const step=ev.nextStep(id);
   if (step !== "done") return {error:step === "red" ? "This spec is Thorough: call task_red once the task's tests fail, then task_green."
     : step === "green" ? "Call task_green: PPM runs the tests and finishes the task when they pass."
@@ -169,13 +170,13 @@ export function runAllMessage(view: Pick<SpecView, "checks">): string {
 
 const input = await Bun.stdin.json();
 const result = Array.isArray(input)
-  ? input.map(({state,docs})=>summary(toView(state,docs))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
+  ? input.map(({state,docs,drawingHash})=>summary(toView(state,docs,[],{},false,drawingHash ?? null))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
   : input.format === "judge" ? runReport(input)
-  : input.format === "tick" ? tickTask(input.state,input.docs,input.task)
-  : input.format === "done" ? finishTask(input.state,input.docs,input.task)
-  : input.format === "start" ? evaluateSpec(input.docs,input.state,{drawingHash:null}).canStartTask(input.task)
+  : input.format === "tick" ? tickTask(input.state,input.docs,input.task,input.drawingHash ?? null)
+  : input.format === "done" ? finishTask(input.state,input.docs,input.task,input.drawingHash ?? null)
+  : input.format === "start" ? evaluateSpec(input.docs,input.state,{drawingHash:input.drawingHash ?? null}).canStartTask(input.task)
   : input.format === "runAllMessage" ? runAllMessage(input.view)
   : input.format === "approvalMessage" ? approvalMessage(input.view,input.phase)
-  : ["submit","approve"].includes(input.format) ? submission(input.state,input.docs,input.phase,input.format === "approve")
-  : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs,input.runs,input.taskRuns,input.runLive) as SpecView) : toView(input.state,input.docs,input.runs,input.taskRuns,input.runLive);
+  : ["submit","approve"].includes(input.format) ? submission(input.state,input.docs,input.phase,input.format === "approve",input.by,input.drawingHash ?? null)
+  : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs,input.runs,input.taskRuns,input.runLive,input.drawingHash ?? null) as SpecView) : toView(input.state,input.docs,input.runs,input.taskRuns,input.runLive,input.drawingHash ?? null);
 await Bun.write(Bun.stdout, JSON.stringify(result));

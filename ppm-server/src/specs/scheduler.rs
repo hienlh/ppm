@@ -38,6 +38,42 @@ fn ready(view: &Value) -> Result<usize, Failure> {
     }
     Ok(n)
 }
+pub(super) fn run_all_blocker(view: &Value) -> Option<String> {
+    ready(view).err().map(|e| e.1)
+}
+
+pub(super) async fn run_all_for_mode(
+    s: Server,
+    name: String,
+    slug: String,
+    mode: &str,
+) -> Result<String, Failure> {
+    if mode == "sessions" {
+        let res = start(s, name, slug, String::new(), String::new()).await?;
+        return Ok(res["message"].as_str().unwrap_or_default().to_owned());
+    }
+    if s.spec_schedulers.live(&name, &slug) {
+        return Err(blocked(
+            "The tasks are already running in task chats; stop that run first.",
+        ));
+    }
+    let view = read::detail(s.clone(), name.clone(), slug).await?;
+    ready(&view)?;
+    let session = view["sessionId"]
+        .as_str()
+        .ok_or_else(|| blocked("This spec has no chat to run the tasks in."))?;
+    let message = read::view(json!({"format":"runAllMessage","view":view})).await?;
+    crate::chat::socket::send_project_turn(
+        s,
+        name,
+        session.into(),
+        message.as_str().unwrap().into(),
+    )
+    .await
+    .map_err(|_| blocked("The spec's chat could not take the tasks."))?;
+    Ok("The tasks were handed to the spec's chat.".to_owned())
+}
+
 pub(super) async fn run(
     State(s): State<Server>,
     Path((name, slug)): Path<(String, String)>,

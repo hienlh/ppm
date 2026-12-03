@@ -81,7 +81,97 @@ pub(super) fn load(s: &Server, name: &str, path: &str, slug: &str) -> Result<Val
         };
         docs[phase] = json!(load_file(&dir, &format!("{base}.md"), s)?);
     }
-    Ok(json!({"state":state,"docs":docs,"runs":s.spec_runs.active(name,slug),"taskRuns":s.spec_runs.tasks(name,slug),"runLive":s.spec_schedulers.live(name,slug)}))
+    let drawing_hash = state["designSlug"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .and_then(|dslug| drawing_hash(s, path, dslug));
+    Ok(json!({
+        "state": state,
+        "docs": docs,
+        "runs": s.spec_runs.active(name, slug),
+        "taskRuns": s.spec_runs.tasks(name, slug),
+        "runLive": s.spec_schedulers.live(name, slug),
+        "drawingHash": drawing_hash
+    }))
+}
+
+/// Port of TS `drawingHash` (`src/services/specs/spec-design-link.ts` + `safeWalkDesignTree`).
+pub(super) fn drawing_hash(s: &Server, project_path: &str, design_slug: &str) -> Option<String> {
+    let real_root = crate::design_comments::store::resolve_design_dir(s, project_path, design_slug).ok()?;
+    let mut hasher = Sha256::new();
+    let mut files = 0usize;
+    fn walk(
+        s: &Server,
+        real_root: &std::path::Path,
+        dir_abs: &std::path::Path,
+        rel_dir: &str,
+        depth: usize,
+        hasher: &mut Sha256,
+        files: &mut usize,
+    ) -> Result<(), ()> {
+        if depth > 32 {
+            return Err(());
+        }
+        let entries = fs::read_dir(dir_abs).map_err(|_| ())?;
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        let dir_fd = crate::platform::open_dir_readonly(dir_abs).map_err(|_| ())?;
+        for name in names {
+            if depth == 0 && name == ".design" {
+                continue;
+            }
+            let abs = dir_abs.join(&name);
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if crate::storage::platform_win::is_symlink_or_reparse(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                let real = fs::canonicalize(&abs).map_err(|_| ())?;
+                if !crate::storage::platform_win::path_starts_with(&real, real_root)
+                    || s.protected.refuses(&meta).unwrap_or(true)
+                {
+                    return Err(());
+                }
+                walk(s, real_root, &real, &rel, depth + 1, hasher, files)?;
+            } else if meta.is_file() {
+                if rel == "design.json" {
+                    continue;
+                }
+                let real = fs::canonicalize(&abs).map_err(|_| ())?;
+                if !crate::storage::platform_win::path_starts_with(&real, real_root) {
+                    return Err(());
+                }
+                let fd = crate::platform::openat_file_nofollow(&dir_fd, &name).map_err(|_| ())?;
+                let st = fd.metadata().map_err(|_| ())?;
+                if !st.is_file() || s.protected.refuses(&st).unwrap_or(true) {
+                    return Err(());
+                }
+                let mut bytes = Vec::new();
+                fd.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| ())?;
+                if bytes.len() as u64 > LIMIT {
+                    return Err(());
+                }
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&bytes);
+                hasher.update(b"\0");
+                *files += 1;
+            }
+        }
+        Ok(())
+    }
+    walk(s, &real_root, &real_root, "", 0, &mut hasher, &mut files).ok()?;
+    (files > 0).then(|| format!("{:x}", hasher.finalize()))
 }
 pub(super) async fn view(input: Value) -> Result<Value, Failure> {
     let bytes = serde_json::to_vec(&input).map_err(internal)?;
@@ -127,25 +217,30 @@ pub(crate) async fn detail(s: Server, name: String, slug: String) -> Result<Valu
     view(input).await
 }
 
-pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
+pub(super) fn slugs(s: &Server, name: &str, path: &str) -> Result<Vec<String>, Failure> {
+    let project = Project::open(path.into(), &s.home, name, s.protected.clone())?;
+    let root = match folder(
+        &project.directory(".")?,
+        "specs",
+        "Spec folder missing",
+        "specs/ must be a real directory",
+    ) {
+        Err(Failure(StatusCode::NOT_FOUND, _)) => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut names: Vec<String> = crate::platform::read_dir_names_of_dirs(&root)
+        .map_err(internal)?
+        .into_iter()
+        .filter(|slug| valid(slug))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+pub(super) async fn list_summaries(s: Server, name: String) -> Result<Value, Failure> {
     let rows = api::db(s.clone(), move |db| {
         let path = api::project_path(db, &name)?;
-        let project = Project::open(path.clone().into(), &s.home, &name, s.protected.clone())?;
-        let root = match folder(
-            &project.directory(".")?,
-            "specs",
-            "Spec folder missing",
-            "specs/ must be a real directory",
-        ) {
-            Err(Failure(StatusCode::NOT_FOUND, _)) => return Ok(Vec::new()),
-            other => other?,
-        };
-        let mut names: Vec<String> = crate::platform::read_dir_names_of_dirs(&root)
-            .map_err(internal)?
-            .into_iter()
-            .filter(|slug| valid(slug))
-            .collect();
-        names.sort();
+        let names = slugs(&s, &name, &path)?;
         Ok(names
             .iter()
             .filter_map(|slug| load(&s, &name, &path, slug).ok())
@@ -153,7 +248,11 @@ pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> a
     })
     .await?;
     if rows.is_empty() {
-        return Ok(api::ok(json!([])));
+        return Ok(json!([]));
     }
-    Ok(api::ok(view(Value::Array(rows)).await?))
+    view(Value::Array(rows)).await
+}
+
+pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
+    Ok(api::ok(list_summaries(s, name).await?))
 }

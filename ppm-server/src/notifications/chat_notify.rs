@@ -541,12 +541,42 @@ pub fn done_payload(
     }
 }
 
+/// Why the user is notified about a waiting spec document (`SpecWaitingReason` in TS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecWaitingReason {
+    Submitted,
+    LeftToUser,
+    HoldEnded,
+}
+
+impl SpecWaitingReason {
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Submitted => "Approve it or ask for changes in the Spec pane.",
+            Self::LeftToUser => "Your manager chat left this one to you.",
+            Self::HoldEnded => "Your manager chat did not review it in time.",
+        }
+    }
+}
+
 /// Port of TS `specWaitingPayload` (`src/services/notification-format.ts`).
+#[cfg(test)]
 pub fn spec_waiting_payload(
     project_name: &str,
     title: &str,
     file: &str,
     session_id: Option<&str>,
+) -> Payload {
+    spec_waiting_payload_for(project_name, title, file, session_id, SpecWaitingReason::Submitted)
+}
+
+/// `spec_waiting_payload` with explicit `SpecWaitingReason`.
+pub fn spec_waiting_payload_for(
+    project_name: &str,
+    title: &str,
+    file: &str,
+    session_id: Option<&str>,
+    reason: SpecWaitingReason,
 ) -> Payload {
     let body = [project_name, title, file]
         .into_iter()
@@ -558,7 +588,7 @@ pub fn spec_waiting_payload(
         body,
         project: project_name.to_owned(),
         session_id: session_id.unwrap_or("").to_owned(),
-        detail: Some("Approve it or ask for changes in the Spec pane.".to_owned()),
+        detail: Some(reason.detail().to_owned()),
         detail_style: Some(DetailStyle::Quote),
         ..Default::default()
     }
@@ -715,9 +745,10 @@ async fn run_approval_shown_inner(
 
 /// Whether the chat's own "Chat completed" is held back now. It reads the wake queue and the chats, so a caller holding a
 /// chat's `state` samples it before taking that lock (`chat::socket`'s lock order) and passes it to `on_chat_done_sampled`.
-pub(crate) fn done_suppressed(session_id: &str) -> bool {
+pub(crate) fn done_suppressed(s: &Server, session_id: &str) -> bool {
     crate::assistant::telegram::bridge::suppresses_notification(session_id, "done")
         || crate::assistant::startup::suppresses_done_notification(session_id)
+        || s.spec_holds.suppresses(s, session_id)
 }
 
 /// Called when a chat turn finishes (`done` or cancel), synchronously reserving an unread-order
@@ -735,7 +766,7 @@ pub fn on_chat_done(
 ) {
     // Evaluate suppressors synchronously before `Lifecycle::TurnEnded` clears active wake/mirror state
     // (matching TS `ws/chat.ts:2212`).
-    let suppressed = done_suppressed(&session_id);
+    let suppressed = done_suppressed(&s, &session_id);
     on_chat_done_sampled(s, project, session_id, provider_id, final_text, turn_stop, is_extension, notify_on_done, suppressed);
 }
 
@@ -866,7 +897,7 @@ async fn run_chat_done_inner(
     if is_extension && !notify_on_done {
         return Outcome::Off;
     }
-    if suppressed || done_suppressed(&session_id) {
+    if suppressed || done_suppressed(&s, &session_id) {
         return Outcome::Off;
     }
     let payload = done_payload(
@@ -895,27 +926,36 @@ async fn run_chat_done_inner(
     .await
 }
 
-/// Called when a spec phase is submitted for user approval (`spec_review`).
-pub fn on_spec_submitted(
+/// Called when a spec phase waits for user approval (`spec_review`).
+pub fn on_spec_waiting(
     s: Server,
     project: String,
     slug: String,
     title: String,
     file: String,
     session_id: Option<String>,
+    reason: SpecWaitingReason,
 ) {
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
         return;
     };
     rt.spawn(async move {
         let sid_opt = session_id.filter(|v| !v.is_empty());
-        let payload = spec_waiting_payload(&project, &title, &file, sid_opt.as_deref());
+        let payload = spec_waiting_payload_for(&project, &title, &file, sid_opt.as_deref(), reason);
         let own_key = format!("spec-{slug}-{}", sid_opt.as_deref().unwrap_or(&project));
         let db_id = s.db_id;
-        let still_unseen: Option<Box<dyn Fn() -> bool + Send + Sync>> = sid_opt.map(|sid| {
-            let home = s.home.clone();
-            Box::new(move || unread_count_on_disk(&home, db_id, &sid)) as Box<dyn Fn() -> bool + Send + Sync>
-        });
+        // Fresh news only for initial submission; a document left to the user or whose hold ended
+        // always notifies even if the user already saw the spec chat.
+        let still_unseen: Option<Box<dyn Fn() -> bool + Send + Sync>> =
+            if reason == SpecWaitingReason::Submitted {
+                sid_opt.map(|sid| {
+                    let home = s.home.clone();
+                    Box::new(move || unread_count_on_disk(&home, db_id, &sid))
+                        as Box<dyn Fn() -> bool + Send + Sync>
+                })
+            } else {
+                None
+            };
         let _ = broadcast(
             &s,
             "spec_review",

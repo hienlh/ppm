@@ -1,3 +1,5 @@
+pub(crate) mod manager_actions;
+pub(crate) mod manager_hold;
 pub(crate) mod mcp;
 pub(crate) mod read;
 mod tasks;
@@ -155,6 +157,21 @@ async fn request_changes(
     if note.is_empty() {
         return Err(api::bad("Say what should change"));
     }
+    let tell = body["continue"] == true;
+    Ok(api::ok(
+        request_changes_and_tell(s, name, slug, phase, note, tell).await?,
+    ))
+}
+
+pub(super) async fn request_changes_and_tell(
+    s: Server,
+    name: String,
+    slug: String,
+    phase: String,
+    note: String,
+    tell: bool,
+) -> Result<Value, Failure> {
+    let note: String = note.chars().take(4000).collect();
     let entry = json!({"phase":phase,"note":note,"at":format!("{:.3}", jiff::Timestamp::now())});
     let view = tasks::update(s.clone(), name.clone(), slug, move |state| {
         if !state["changeRequests"].is_array() {
@@ -164,8 +181,9 @@ async fn request_changes(
         notes.push(entry);
         notes.drain(..notes.len().saturating_sub(20));
         true
-    }).await?;
-    if body["continue"] == true {
+    })
+    .await?;
+    if tell {
         if let Some(session) = view["sessionId"].as_str() {
             let file = match phase.as_str() {
                 "drawing" => "the UI drawing".to_owned(),
@@ -179,7 +197,7 @@ async fn request_changes(
             });
         }
     }
-    Ok(api::ok(view))
+    Ok(view)
 }
 
 async fn checks(
@@ -194,14 +212,38 @@ async fn checks(
         Some("thorough") => "thorough",
         _ => return Err(api::bad("checks must be standard or thorough")),
     };
-    let view = tasks::update(s, name, slug, move |state| {
+    Ok(api::ok(set_checks(s, name, slug, checks).await?))
+}
+
+pub(super) async fn set_checks(
+    s: Server,
+    name: String,
+    slug: String,
+    checks: &'static str,
+) -> Result<Value, Failure> {
+    let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let changed_flag = changed.clone();
+    let view = tasks::update(s.clone(), name.clone(), slug.clone(), move |state| {
         if state["checks"] == checks {
             return false;
         }
         state["checks"] = json!(checks);
+        changed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         true
-    }).await?;
-    Ok(api::ok(view))
+    })
+    .await?;
+    if changed.load(std::sync::atomic::Ordering::SeqCst)
+        && checks == "thorough"
+        && view["current"] == "execution"
+        && view["baseline"].is_null()
+        && !view["testCommand"].is_null()
+    {
+        let proj = name.clone();
+        if let Ok(path) = api::db(s.clone(), move |db| api::project_path(db, &proj)).await {
+            testing::baseline(&s, &name, &slug, &path, &view);
+        }
+    }
+    Ok(view)
 }
 
 async fn attach(
@@ -211,7 +253,16 @@ async fn attach(
 ) -> api::Reply {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let session: String = field(&body, "sessionId").chars().take(200).collect();
-    let result = api::db(s.clone(), move |db| {
+    Ok(api::ok(attach_session(s, name, slug, session).await?))
+}
+
+pub(super) async fn attach_session(
+    s: Server,
+    name: String,
+    slug: String,
+    session: String,
+) -> Result<Value, Failure> {
+    api::db(s.clone(), move |db| {
         let path = api::project_path(db, &name)?;
         if session.is_empty() {
             return Err(api::bad("sessionId is required"));
@@ -247,8 +298,7 @@ async fn attach(
         }
         let _ = s.events.send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
         Ok(view)
-    }).await?;
-    Ok(api::ok(result))
+    }).await
 }
 
 pub(crate) fn create_in_project(
