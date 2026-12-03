@@ -614,6 +614,7 @@ fn build_app(state: Server, instance: String, minimal_mode: bool) -> Router {
         .merge(basic::routes())
         .merge(ops::debug_crash::routes())
         .merge(ops::upgrade::routes())
+        .merge(ops::console_host::routes())
         .merge(web_browser::routes())
         .merge(android::routes())
         .merge(remote_desktop::routes())
