@@ -14,7 +14,7 @@
 use super::{
     ai_chat_refusal_text, cmdr, coerce_config_value, config_key_has_prefix, encode_uri_component,
     fail, flatten_config, get_nested_value, js_field, js_truthy, js_value_string, pretty_json,
-    print_banner, refuse_in_ai_chat, settings_request, ConfigValueType, C_CYAN, C_DIM, C_GREEN,
+    refuse_in_ai_chat, settings_request, ConfigValueType, C_CYAN, C_DIM, C_GREEN,
     C_RESET, C_YELLOW, DEFAULT_TIMEOUT,
 };
 use crate::{
@@ -158,11 +158,8 @@ pub(super) fn family(name: &str) -> Cmd {
     }
 }
 
-/// Runs a matched command: the banner (the root `preAction` hook), then the action.
+/// Runs a matched command (the banner has been printed by `dispatch`).
 pub(super) async fn run(ctx: CliContext, m: Matches) {
-    if !m.flag("--json") {
-        print_banner();
-    }
     let path: Vec<&str> = m.path.iter().map(String::as_str).collect();
     let mut client = CliClient::new(ctx);
     let c = &mut client;
@@ -262,7 +259,7 @@ fn js_join(list: Option<&Vec<Value>>) -> String {
         .join(", ")
 }
 
-fn pad_end(text: &str, width: usize) -> String {
+pub(super) fn pad_end(text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(utf16_len(text))))
 }
 
@@ -381,7 +378,7 @@ async fn theme_list(client: &mut CliClient, m: &Matches) {
 }
 
 /// Node's `fs.readFileSync` error text for the failures a typo produces.
-fn node_read_error(e: &std::io::Error, abs: &Path) -> String {
+pub(super) fn node_read_error(e: &std::io::Error, abs: &Path) -> String {
     match e.raw_os_error() {
         Some(2) => format!("ENOENT: no such file or directory, open '{}'", abs.display()),
         Some(13) => format!("EACCES: permission denied, open '{}'", abs.display()),
