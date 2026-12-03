@@ -376,15 +376,17 @@ pub(crate) mod win {
         }
 
         /// Opens `pid` and terminates it only if it is still live and its `FILETIME` creation
-        /// ticks match `expected_ticks` (when provided), preventing a reused PID from being hit.
-        pub(crate) fn terminate_if_matches(pid: u32, expected_ticks: Option<u64>) -> bool {
+        /// ticks exactly match `expected_ticks` (non-zero), preventing a reused PID from ever
+        /// being terminated without verified creation-time identity.
+        pub(crate) fn terminate_if_matches(pid: u32, expected_ticks: u64) -> bool {
+            if expected_ticks == 0 {
+                return false;
+            }
             let Ok(proc) = Self::open(pid, false) else {
                 return false;
             };
-            if let Some(expected) = expected_ticks {
-                if proc.creation_time_100ns() != Some(expected) {
-                    return false;
-                }
+            if proc.creation_time_100ns() != Some(expected_ticks) {
+                return false;
             }
             proc.terminate()
         }

@@ -191,6 +191,12 @@ pub(crate) fn descendants_of_since(
 
     let mut queue: VecDeque<(&ProcessEntry, usize, u32)> = VecDeque::new();
     let root = by_pid.get(&root_pid).copied();
+    if let (Some(r), Some(expected_ticks)) = (root, root_min_create_time_100ns) {
+        // Root PID is live with a different creation time: PID was reused by an unrelated process.
+        if r.create_time_100ns > 0 && r.create_time_100ns != expected_ticks {
+            return Vec::new();
+        }
+    }
     if let Some(children) = by_parent.get(&root_pid) {
         for &c in children {
             let allowed = match root {
@@ -405,7 +411,10 @@ mod imp {
                 if target.pid <= 1 || own.contains(&target.pid) {
                     continue;
                 }
-                if PinnedProcess::terminate_if_matches(target.pid, target.create_time_100ns) {
+                let Some(expected_ticks) = target.create_time_100ns.filter(|&t| t > 0) else {
+                    continue;
+                };
+                if PinnedProcess::terminate_if_matches(target.pid, expected_ticks) {
                     ended += 1;
                 }
             }
@@ -512,6 +521,14 @@ mod tests {
             .map(|c| c.pid)
             .collect();
         assert_eq!(found, vec![11]);
+
+        // Root PID 10 was reused by a newer unrelated process (ticks 9000 != pinned 5000):
+        // must return empty so neither the reused root's children nor older entries are touched.
+        let reused_root_list = vec![
+            ProcessEntry { pid: 10, ppid: 1, name: "other".into(), create_time_100ns: 9000, started_at: 90 },
+            ProcessEntry { pid: 11, ppid: 10, name: "node".into(), create_time_100ns: 9100, started_at: 91 },
+        ];
+        assert!(cli_descendants_for_roots(&reused_root_list, &[(10, Some(5000))]).is_empty());
     }
 
     #[test]

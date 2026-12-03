@@ -41,13 +41,16 @@ mod cli_guard {
         }
 
         /// Snapshot non-shell MCP descendants while the CLI is still alive (or just exited).
+        /// Returns empty when initial pinning failed, since the root's identity cannot be verified.
         pub(crate) fn snapshot_leftovers(&self) -> Vec<reaper::CliLeftover> {
-            match self.pid {
-                Some(pid) => {
-                    let min_ticks = self.pinned.as_ref().and_then(|p| p.creation_time_100ns());
-                    reaper::snapshot_cli_leftovers(&[(pid, min_ticks)])
+            match (
+                self.pid,
+                self.pinned.as_ref().and_then(|p| p.creation_time_100ns()),
+            ) {
+                (Some(pid), Some(ticks)) if ticks > 0 => {
+                    reaper::snapshot_cli_leftovers(&[(pid, Some(ticks))])
                 }
-                None => Vec::new(),
+                _ => Vec::new(),
             }
         }
 
@@ -96,27 +99,36 @@ mod cli_guard {
             }
         }
 
-        /// Immediately terminate the CLI and its entire verified lineage subtree.
+        /// Immediately terminate the CLI (via its owned Job Object and pinned process handle)
+        /// and any verified creation-time lineage descendants. Never reopens the root by PID
+        /// and never issues PID-based termination without verified creation ticks.
         pub(crate) fn terminate(&mut self) {
             if self.terminated {
                 return;
             }
             self.terminated = true;
-            // Snapshot creation-time lineage BEFORE killing the root so children are captured
-            // while their parent link is still live, even if Job assignment failed or raced.
-            let targets = self
-                .pid
-                .map(|p| lineage::collect_live_lineage_targets(p, &[]))
-                .unwrap_or_default();
+            // Keep the owned `PinnedProcess` handle open across the lineage snapshot so the OS
+            // cannot recycle the root PID while we verify its identity and collect descendants.
+            let pinned_ticks = self.pinned.as_ref().and_then(|p| p.creation_time_100ns());
+            let descendants = match (self.pid, pinned_ticks) {
+                (Some(p), Some(ticks)) => {
+                    lineage::collect_live_verified_descendants(p, Some(ticks), &[])
+                }
+                _ => Vec::new(),
+            };
             if let Some(job) = self.job.take() {
                 job.terminate();
             }
-            if let Some(pinned) = self.pinned.take() {
-                let _ = pinned.terminate();
+            // Keep `pinned` open until after `kill_verified_targets` so `self.pid` cannot be
+            // recycled in the meantime, and terminate the root exclusively through this handle.
+            let pinned = self.pinned.take();
+            if let Some(ref p) = pinned {
+                let _ = p.terminate();
             }
-            if !targets.is_empty() {
-                lineage::kill_verified_targets(&targets);
+            if !descendants.is_empty() {
+                lineage::kill_verified_targets(&descendants);
             }
+            drop(pinned);
         }
     }
 

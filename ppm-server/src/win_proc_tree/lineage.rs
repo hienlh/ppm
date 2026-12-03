@@ -130,6 +130,7 @@ pub(crate) fn self_and_ancestors(pid: u32, procs: &HashMap<u32, ProcInfo>) -> Ve
 /// caller's own chain. When `procs` is `None`, empty, or missing `root_pid`, still yields
 /// `[root_pid]` (unless `root_pid` is in `own`) so an unreadable process table never leaves
 /// the target running. `root_pid` is refused only when it is in `own`, never via `protect`.
+#[cfg(test)]
 pub(crate) fn lineage_kill_targets(
     root_pid: u32,
     procs: Option<&HashMap<u32, ProcInfo>>,
@@ -160,6 +161,60 @@ pub(crate) fn lineage_kill_targets(
     targets.push(root_pid);
     targets.extend(below);
     targets
+}
+
+/// Verified `(pid, creation_ticks)` descendants to terminate after ending a pinned root via its
+/// owned kernel handle.
+///
+/// Never returns `root_pid` itself (the root is ended exclusively through its owned handle).
+/// Returns empty when initial pinning failed (`pinned_root_ticks` is `None` or `0`), when the
+/// process snapshot is unavailable (`procs` is `None`), when `root_pid` is missing or its live
+/// creation ticks no longer match `pinned_root_ticks` (reused PID), or when `root_pid` is the
+/// caller or an ancestor of the caller. Any descendant without valid non-zero creation ticks is
+/// skipped so PID-based termination never runs unverified.
+pub(crate) fn verified_descendant_targets(
+    root_pid: u32,
+    pinned_root_ticks: Option<u64>,
+    procs: Option<&HashMap<u32, ProcInfo>>,
+    protect: &[u32],
+    self_pid: u32,
+) -> Vec<(u32, u64)> {
+    let Some(expected_root_ticks) = pinned_root_ticks.filter(|&t| t > 0) else {
+        return Vec::new();
+    };
+    let Some(procs) = procs else {
+        return Vec::new();
+    };
+    let Some(root_info) = procs.get(&root_pid) else {
+        return Vec::new();
+    };
+    let live_root_ticks = root_info.ticks.parse::<u64>().ok().filter(|&t| t > 0);
+    if live_root_ticks != Some(expected_root_ticks) {
+        return Vec::new();
+    }
+    let own: HashSet<u32> = self_and_ancestors(self_pid, procs).into_iter().collect();
+    if own.contains(&root_pid) {
+        return Vec::new();
+    }
+    let mut guarded = own;
+    for &p in protect {
+        if p > 0 {
+            guarded.insert(p);
+        }
+    }
+    descendants_by_lineage(root_pid, procs)
+        .into_iter()
+        .filter(|pid| *pid != root_pid && !guarded.contains(pid))
+        .filter_map(|pid| {
+            let ticks = procs
+                .get(&pid)?
+                .ticks
+                .parse::<u64>()
+                .ok()
+                .filter(|&t| t >= expected_root_ticks)?;
+            Some((pid, ticks))
+        })
+        .collect()
 }
 
 /// Pure merge for `snapshotServerDescendants`: retains previously tracked processes that still
@@ -309,29 +364,30 @@ mod imp {
         Some(map)
     }
 
-    /// Collect `(pid, expected_filetime_ticks)` in parents-first order for `root_pid` by
-    /// creation-time lineage, sparing `protect` and the calling process's ancestor chain.
-    pub(crate) fn collect_live_lineage_targets(
+    /// Collect verified `(pid, creation_ticks)` descendants in parents-first order for a pinned
+    /// root, sparing `protect` and the calling process's ancestor chain. Never includes `root_pid`
+    /// itself and returns empty when pinning or snapshot failed or `root_pid` was reused.
+    pub(crate) fn collect_live_verified_descendants(
         root_pid: u32,
+        pinned_root_ticks: Option<u64>,
         protect: &[u32],
-    ) -> Vec<(u32, Option<u64>)> {
+    ) -> Vec<(u32, u64)> {
+        if pinned_root_ticks.is_none_or(|t| t == 0) {
+            return Vec::new();
+        }
         let procs = list_processes_win();
-        let pids = lineage_kill_targets(root_pid, procs.as_ref(), protect, std::process::id());
-        pids.into_iter()
-            .map(|pid| {
-                let ticks = procs
-                    .as_ref()
-                    .and_then(|m| m.get(&pid))
-                    .and_then(|info| info.ticks.parse::<u64>().ok())
-                    .filter(|&t| t > 0);
-                (pid, ticks)
-            })
-            .collect()
+        verified_descendant_targets(
+            root_pid,
+            pinned_root_ticks,
+            procs.as_ref(),
+            protect,
+            std::process::id(),
+        )
     }
 
-    /// Terminate `targets` deepest-first (leaves before parents), verifying each PID's creation
-    /// time immediately before calling `TerminateProcess`.
-    pub(crate) fn kill_verified_targets(targets: &[(u32, Option<u64>)]) {
+    /// Terminate `targets` deepest-first (leaves before parents), verifying each PID's non-zero
+    /// creation time immediately before calling `TerminateProcess`.
+    pub(crate) fn kill_verified_targets(targets: &[(u32, u64)]) {
         let self_pid = std::process::id();
         let pids_only: Vec<u32> = targets.iter().map(|&(p, _)| p).collect();
         let allowed: HashSet<u32> = killable_pids(&pids_only, self_pid).into_iter().collect();
@@ -383,16 +439,21 @@ mod imp {
                 eprintln!("[win-proc-tree] {msg}");
             }
             for (root_pid, tree) in plan.trees {
-                let verified: Vec<(u32, Option<u64>)> = tree
+                let verified: Vec<(u32, u64)> = tree
                     .iter()
-                    .map(|&pid| {
+                    .filter_map(|&pid| {
                         let ticks = procs
-                            .get(&pid)
-                            .and_then(|info| info.ticks.parse::<u64>().ok())
-                            .filter(|&t| t > 0);
-                        (pid, ticks)
+                            .get(&pid)?
+                            .ticks
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&t| t > 0)?;
+                        Some((pid, ticks))
                     })
                     .collect();
+                if verified.is_empty() {
+                    continue;
+                }
                 kill_verified_targets(&verified);
                 killed += 1;
                 if tree.len() > 1 {
@@ -412,7 +473,7 @@ mod imp {
 
 #[cfg(windows)]
 pub(crate) use imp::{
-    collect_live_lineage_targets, kill_verified_targets, reap_tracked_descendants,
+    collect_live_verified_descendants, kill_verified_targets, reap_tracked_descendants,
     snapshot_server_descendants,
 };
 #[cfg(all(windows, test))]
@@ -568,5 +629,59 @@ mod tests {
         assert!(plan.skipped_messages.iter().any(|m| m.contains("Not reaping PID 50360: it is protected")));
 
         assert_eq!(killable_pids(&[0, 1, 50000, 77777], 50000), vec![77777]);
+    }
+
+    #[test]
+    fn verified_descendant_targets_handles_missing_snapshot_missing_pin_and_reused_root() {
+        let incident = incident_table();
+
+        // Valid pinned root 23860 (ticks 220): returns ONLY verified descendants (parents-first),
+        // never root 23860 itself, and never follows reused PID 51116 into older supervisor/edge/tunnel.
+        let got = verified_descendant_targets(23860, Some(220), Some(&incident), &[50360, 24628], 50000);
+        assert_eq!(got, vec![(12001, 300), (51116, 400), (12002, 410)]);
+        assert!(!got.iter().any(|&(pid, _)| pid == 23860));
+
+        // Missing snapshot: returns empty (root is terminated only via its owned handle).
+        assert!(verified_descendant_targets(23860, Some(220), None, &[], 50000).is_empty());
+
+        // Missing pin (None or 0): refuses to walk or select any PID from a later snapshot.
+        assert!(verified_descendant_targets(23860, None, Some(&incident), &[], 50000).is_empty());
+        assert!(verified_descendant_targets(23860, Some(0), Some(&incident), &[], 50000).is_empty());
+
+        // Reused root (live ticks 220 != pinned ticks 150): refuses to touch reused root or its children.
+        assert!(verified_descendant_targets(23860, Some(150), Some(&incident), &[], 50000).is_empty());
+
+        // Absent root (not in snapshot): returns empty.
+        let without_root: HashMap<u32, ProcInfo> = incident
+            .iter()
+            .filter(|&(&pid, _)| pid != 23860)
+            .map(|(&pid, info)| (pid, info.clone()))
+            .collect();
+        assert!(verified_descendant_targets(23860, Some(220), Some(&without_root), &[], 50000).is_empty());
+
+        // Descendants without valid non-zero ticks (or older than the pinned root via an
+        // unknown-ticks intermediate) are skipped (never killed unverified).
+        let unverified_kid = proc_map(&[
+            (10, 1, "100"),
+            (11, 10, ""),      // unknown ticks -> skipped
+            (12, 10, "0"),     // zero ticks -> skipped
+            (13, 10, "150"),   // verified -> kept
+            (14, 11, "160"),   // child of 11 with verified ticks >= root -> kept
+            (15, 11, "50"),    // older than root via unknown-ticks bridge -> skipped
+        ]);
+        assert_eq!(
+            verified_descendant_targets(10, Some(100), Some(&unverified_kid), &[], 999),
+            vec![(13, 150), (14, 160)]
+        );
+
+        // Caller or ancestor root is refused even with matching ticks.
+        assert!(verified_descendant_targets(50000, Some(200), Some(&incident), &[], 50000).is_empty());
+        assert!(verified_descendant_targets(23860, Some(220), Some(&incident), &[], 12002).is_empty());
+
+        // Protected descendants are spared.
+        assert_eq!(
+            verified_descendant_targets(23860, Some(220), Some(&incident), &[51116], 50000),
+            vec![(12001, 300), (12002, 410)]
+        );
     }
 }
