@@ -1614,12 +1614,16 @@ mod tests {
         assert!(writer.submit(row(0)));
         assert!(writer.submit(Job::Flush));
         std::thread::sleep(Duration::from_millis(50));
+        // Pre-build jobs before timing so the bound measures non-blocking `submit()` latency rather
+        // than unoptimized debug-build `format!` allocations under parallel test contention.
+        let total = 10_000usize;
+        let jobs: Vec<Job> = (1..=total).map(row).collect();
         let started = std::time::Instant::now();
-        let taken = (1..=100_000).filter(|n| writer.submit(row(*n))).count();
+        let taken: usize = jobs.into_iter().map(|job| usize::from(writer.submit(job))).sum();
         assert!(started.elapsed() < Duration::from_secs(2), "a full queue never blocks: {:?}", started.elapsed());
         assert!(taken > 0 && taken < 1_000, "taken {taken}");
         assert!(writer.backlog() <= 1024 * 1024, "the backlog stays under its cap: {}", writer.backlog());
-        assert_eq!(writer.dropped.load(Ordering::SeqCst) as usize, 100_000 - taken);
+        assert_eq!(writer.dropped.load(Ordering::SeqCst) as usize, total - taken);
         drop(release);
         for _ in 0..200 {
             if writer.backlog() == 0 {

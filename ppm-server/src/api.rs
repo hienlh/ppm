@@ -480,20 +480,99 @@ pub(crate) fn chat_project_path(
     project_path(c, name)
 }
 
+fn repos_for_registered_path(
+    path: &str,
+    before_walk: impl FnOnce(),
+) -> std::result::Result<Value, Failure> {
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"root":path,"rootIsRepo":false,"repos":[]}));
+        }
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    if canonical.components().any(|p| p.as_os_str() == ".ppm") {
+        return Err(Failure(StatusCode::FORBIDDEN, "Private directory".into()));
+    }
+    before_walk();
+    Ok(crate::git_repos::list_with_display(
+        &canonical,
+        std::path::Path::new(path),
+    ))
+}
+
 pub async fn repos(State(s): State<Server>, Path(name): Path<String>) -> Reply {
     db(s, move |c| {
         let path = project_path(c, &name)?;
-        let root = match std::fs::canonicalize(&path) {
-            Ok(root) => root,
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(ok(json!({"root":path,"rootIsRepo":false,"repos":[]}))),
-            Err(e)=>return Err(bad(e.to_string())),
-        };
-        if root.components().any(|p| p.as_os_str() == ".ppm") {
-            return Err(Failure(StatusCode::FORBIDDEN, "Private directory".into()));
-        }
-        Ok(ok(crate::git_repos::list(&root)))
+        Ok(ok(repos_for_registered_path(&path, || {})?))
     })
     .await
+}
+
+#[cfg(all(test, unix))]
+mod repos_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn repos_preserves_registered_symlink_path_while_confining_canonical_ppm_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_root = tmp.path().join("real-root");
+        std::fs::create_dir_all(real_root.join("child/.git")).unwrap();
+        let link_root = tmp.path().join("link-root");
+        symlink(&real_root, &link_root).unwrap();
+
+        let ppm_target = tmp.path().join(".ppm/secret");
+        std::fs::create_dir_all(ppm_target.join("leaked/.git")).unwrap();
+        let ppm_link = tmp.path().join("innocent-link");
+        symlink(&ppm_target, &ppm_link).unwrap();
+
+        let server = crate::test_server(tmp.path());
+        {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('linked',?1,0)",
+                [link_root.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('priv',?1,1)",
+                [ppm_link.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        }
+
+        let Json(body) = repos(State(server.clone()), Path("linked".into())).await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["root"], link_root.to_string_lossy().as_ref());
+        assert_eq!(body["data"]["rootIsRepo"], false);
+        assert_eq!(body["data"]["repos"][0]["relative"], "child");
+        assert_eq!(
+            body["data"]["repos"][0]["path"],
+            link_root.join("child").to_string_lossy().as_ref()
+        );
+
+        let err = repos(State(server.clone()), Path("priv".into())).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // Retargeting the registered symlink to `.ppm/secret` between validation and the walk
+        // MUST still walk the validated canonical target (`real_root`), never the swapped target,
+        // while projecting relative entries onto the registered spelling.
+        let swapped = repos_for_registered_path(link_root.to_str().unwrap(), || {
+            std::fs::remove_file(&link_root).unwrap();
+            symlink(&ppm_target, &link_root).unwrap();
+        })
+        .unwrap();
+        assert_eq!(swapped["root"], link_root.to_string_lossy().as_ref());
+        let rows = swapped["repos"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["relative"], "child");
+        assert_eq!(rows[0]["path"], link_root.join("child").to_string_lossy().as_ref());
+
+        // Subsequent request after the retarget fails validation with 403.
+        let after = repos(State(server), Path("linked".into())).await.unwrap_err();
+        assert_eq!(after.0, StatusCode::FORBIDDEN);
+    }
 }
 
 // Until a manager is assigned or Tasks explicitly enabled, project task lists stay disabled.

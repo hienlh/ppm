@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port, home, file, sql] of [
@@ -11,7 +11,7 @@ for (const [port, home, file, sql] of [
   const db = new Database(home + "/" + file, { readonly: true });
   const { token } = db.query(sql).get();
   db.close();
-  const root = mkdtempSync("/tmp/git-contract-");
+  const root = realpathSync(mkdtempSync("/tmp/git-contract-"));
   const repo = root + "/nested";
   mkdirSync(repo);
   const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });

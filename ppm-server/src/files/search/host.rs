@@ -143,7 +143,9 @@ impl Matches {
             let text = String::from_utf8_lossy(&bytes[a..b]);
             let suffix = String::from_utf8_lossy(&bytes[b..]);
             let before = context(&prefix, 26, true);
-            let before_trimmed = before.trim_start();
+            // Match JS `String.prototype.trimStart()`, which strips UTF-8 BOM (U+FEFF) alongside
+            // Unicode whitespace (exposed by grep fallback when ripgrep is absent, e.g. macOS).
+            let before_trimmed = before.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
             let after = context(&suffix, 250, false);
             let mut rep_len = 0usize;
             let mut m = json!({"line":d["line_number"],"column":prefix.encode_utf16().count(),"length":text.encode_utf16().count(),"text":text,"before":before_trimmed,"cutBefore":before.len()!=prefix.len(),"after":after});
@@ -2175,5 +2177,27 @@ mod xplat_tests {
             assert_eq!(resp["limitHit"], false, "timeout alone must not flip limitHit");
             assert_eq!(resp["incomplete"], "timeout");
         }
+    }
+
+    #[test]
+    fn bom_prefix_trimmed_in_before_context_like_js_trim_start() {
+        let line = "\u{feff}🌱needle\n";
+        let start = "\u{feff}🌱".len();
+        let end = start + "needle".len();
+        let event = json!({
+            "type": "match",
+            "data": {
+                "path": { "text": "bom.txt" },
+                "lines": { "text": line },
+                "line_number": 1,
+                "submatches": [{ "match": { "text": "needle" }, "start": start, "end": end }]
+            }
+        });
+        let mut found = Matches::default();
+        found.collect_parsed(&event, "bom.txt", false, None);
+        let m = &found.files["bom.txt"][0];
+        assert_eq!(m["before"], "🌱", "leading UTF-8 BOM must be trimmed like JS trimStart()");
+        assert_eq!(m["column"], 3, "UTF-16 column still counts BOM (1) + surrogate pair (2)");
+        assert_eq!(m["text"], "needle");
     }
 }

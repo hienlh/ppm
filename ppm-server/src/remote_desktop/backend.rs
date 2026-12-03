@@ -2152,6 +2152,13 @@ impl HostBackend for SystemHostBackend {
     }
 
     fn list_resolutions(&self) -> HostResolutions {
+        if super::host::node_platform() != "linux" {
+            return HostResolutions {
+                output: None,
+                modes: Vec::new(),
+                reason: Some("Only implemented on Linux (X11) so far.".into()),
+            };
+        }
         match detect_linux_session() {
             Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_list_resolutions(&d),
             _ => HostResolutions {
