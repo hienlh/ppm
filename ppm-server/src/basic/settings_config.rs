@@ -208,6 +208,7 @@ const DEDICATED: &[(&str, &str)] = &[
     ("clawbot", "`ppm ppmbot set` (or PPM's Settings → PPM Assistant → Telegram)"),
     ("projects", "`ppm projects`"),
     ("remembered_approvals", "PPM's Settings → Approvals"),
+    ("hard_limits_in_bypass", "PPM's Settings → Approvals"),
     ("agent_org", "PPM's new-features step (or `PUT /api/org/settings`)"),
 ];
 

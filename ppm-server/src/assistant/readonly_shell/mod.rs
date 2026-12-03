@@ -132,6 +132,20 @@ pub(crate) fn judge_working_directory(ctx: &PolicyContext, recursive: bool) -> S
 /// Whether a bash command only reads what the Assistant may read unasked.
 /// Exact port of `bash-readonly-classifier.ts:classifyBashCommand`.
 pub(crate) fn classify_bash_command(command: &str, ctx: &PolicyContext) -> ShellVerdict {
+    classify_bash_command_with_policy(command, ctx, false)
+}
+
+/// Same bash classifier under Smart approvals' wider `policy: "smart"` rule (`git fetch`,
+/// extra read-only `git` subcommands, and `gh` read commands).
+pub(crate) fn classify_bash_command_smart(command: &str, ctx: &PolicyContext) -> ShellVerdict {
+    classify_bash_command_with_policy(command, ctx, true)
+}
+
+fn classify_bash_command_with_policy(
+    command: &str,
+    ctx: &PolicyContext,
+    smart_policy: bool,
+) -> ShellVerdict {
     if command.trim().is_empty() {
         return ShellVerdict::ask("the command is empty");
     }
@@ -150,7 +164,7 @@ pub(crate) fn classify_bash_command(command: &str, ctx: &PolicyContext) -> Shell
         }
     }
     for (words, piped) in segments {
-        let verdict = judge_segment(&words, piped, ctx);
+        let verdict = judge_segment(&words, piped, ctx, smart_policy);
         if verdict.is_ask() {
             return verdict;
         }
@@ -158,7 +172,12 @@ pub(crate) fn classify_bash_command(command: &str, ctx: &PolicyContext) -> Shell
     ShellVerdict::readonly("every part of the command only reads inside a read root")
 }
 
-fn judge_segment(words: &[(String, bool)], piped: bool, ctx: &PolicyContext) -> ShellVerdict {
+fn judge_segment(
+    words: &[(String, bool)],
+    piped: bool,
+    ctx: &PolicyContext,
+    smart_policy: bool,
+) -> ShellVerdict {
     let Some((name, quoted)) = words.first() else {
         return ShellVerdict::ask("a part of the command is empty");
     };
@@ -178,5 +197,5 @@ fn judge_segment(words: &[(String, bool)], piped: bool, ctx: &PolicyContext) -> 
         return ShellVerdict::ask(format!("{name} after | is not a filter that only reads its input"));
     }
     let argv: Vec<String> = words.iter().map(|(v, _)| v.clone()).collect();
-    command_specs::judge_native_argv(&argv, ctx)
+    command_specs::judge_native_argv_with_policy(&argv, ctx, smart_policy)
 }

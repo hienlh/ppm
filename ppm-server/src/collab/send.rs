@@ -254,6 +254,7 @@ pub(crate) async fn call(
     let is_assistant = project == crate::assistant::sessions::PROJECT;
     let scope = project.clone();
     let target_lookup = target.clone();
+    let waits = s.collab_waits.clone();
     let (from, to, limit, minutes, replying, allowed, is_manager) = api::db(s.clone(), move |db| {
         let ai = crate::chat::prepare::config(db)?;
         let from = resolve_caller(db, &scope, &caller, &ai)?;
@@ -270,7 +271,8 @@ pub(crate) async fn call(
         let replying = if is_assistant {
             false
         } else {
-            db.query_row("SELECT EXISTS(SELECT 1 FROM chat_spawns WHERE child=?1 AND parent=?2 UNION ALL SELECT 1 FROM collab_directions WHERE sender=?2 AND target=?1 AND asked_at>unixepoch()-86400)",params![from.original,to.original],|r|r.get::<_,bool>(0))?
+            waits.is_waiting(&to.original, &from.original)
+                || db.query_row("SELECT EXISTS(SELECT 1 FROM chat_spawns WHERE child=?1 AND parent=?2 UNION ALL SELECT 1 FROM collab_directions WHERE sender=?2 AND target=?1 AND asked_at>unixepoch()-86400)",params![from.original,to.original],|r|r.get::<_,bool>(0))?
         };
         let allowed = if is_assistant {
             false

@@ -63,6 +63,7 @@ mod remote_desktop;
 mod static_files;
 mod supervisor;
 pub(crate) mod memory_guard;
+mod smart_approval;
 #[cfg(any(windows, test))]
 pub(crate) mod win_proc_tree;
 use axum::response::IntoResponse;
@@ -193,6 +194,9 @@ fn main() -> storage::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("__judge_shell__") {
         return assistant::shell_decision::run_judge_shell_cli().map_err(Into::into);
+    }
+    if std::env::args().nth(1).as_deref() == Some("__smart_check__") {
+        return smart_approval::run_smart_check_cli().map_err(Into::into);
     }
     if std::env::args().nth(1).as_deref() == Some("autostart") {
         let args: Vec<String> = std::env::args().collect();

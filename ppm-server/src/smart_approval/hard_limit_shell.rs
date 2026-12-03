@@ -1,0 +1,943 @@
+//! Shell hard-limit detection rules and tables.
+//! Exact port of `src/services/smart-approval/hard-limit-shell-tables.ts` and
+//! `src/services/smart-approval/hard-limit-shell.ts` (TS `76b70b9d1`).
+
+use super::{
+    pr_discussion::PR_API_COMMENT_PATH,
+    shell_temp_paths::{
+        expand_word, has_win_drive, inside_temp, is_git_bash_drive, lexical_resolve,
+        shell_variables, ExpandedWord, ShellVar,
+    },
+    shell_words::{base_name, simple_commands},
+    types::{has_secret_env_ref, is_secret_path, HardLimitCategory, HardLimitHit},
+};
+use regex::Regex;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::LazyLock,
+};
+
+// ---- Tables (hard-limit-shell-tables.ts) ----
+
+pub(crate) static MESSAGE_HOSTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)hooks\.slack\.com|slack\.com/api|api\.telegram\.org|discord(?:app)?\.com/api|api\.twilio\.com|graph\.microsoft\.com|gmail\.googleapis\.com|api\.sendgrid\.com|api\.mailgun\.net|outlook\.office(?:365)?\.com|api\.zalo|graph\.facebook\.com").unwrap()
+});
+
+static MAIL_PROGRAMS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| HashSet::from(["sendmail", "mail", "mailx", "mutt", "msmtp", "swaks"]));
+
+static MESSAGE_WORDS_CORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)slack|telegram|discord|whatsapp|zalo|teams|gmail|email|e-mail|sms|messenger")
+        .unwrap()
+});
+
+static SEND_WORDS_CORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)send|post|reply|message|comment|chat|notify|dm").unwrap()
+});
+
+static SEND_API: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)postMessage|sendMessage|send_message|post_message|chat\.post|chat_post|\.send\(|smtplib|sendmail|requests\.post|httpx\.post|urlopen\([^)]*data=|method\s*[:=]\s*["']POST"#).unwrap()
+});
+
+static INLINE_CODE_FLAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(-c|-e|--eval|-p|--print|-r)$").unwrap());
+
+static SCRIPT_RUNNERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(python3?|py|node|bun|deno|ruby|php|perl|curl|wget|https?|xh|pwsh|powershell|bash|sh|.+\.(py|js|ts|sh|rb|ps1))$").unwrap()
+});
+
+static TEST_RUNNERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(test|jest|vitest|pytest|mocha|ava|tap|playwright)$").unwrap()
+});
+
+static DEPLOY: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    vec![
+        ("kubectl", Regex::new(r"^(apply|delete|rollout|scale|patch|replace|set|create|edit|drain|cordon)$").unwrap()),
+        ("helm", Regex::new(r"^(install|upgrade|uninstall|rollback|delete)$").unwrap()),
+        ("terraform", Regex::new(r"^(apply|destroy|import)$").unwrap()),
+        ("tofu", Regex::new(r"^(apply|destroy)$").unwrap()),
+        ("pulumi", Regex::new(r"^(up|destroy|update)$").unwrap()),
+        ("fly", Regex::new(r"^(deploy|launch|scale|secrets)$").unwrap()),
+        ("flyctl", Regex::new(r"^(deploy|launch|scale|secrets)$").unwrap()),
+        ("firebase", Regex::new(r"^deploy$").unwrap()),
+        ("wrangler", Regex::new(r"^(deploy|publish)$").unwrap()),
+        ("serverless", Regex::new(r"^deploy$").unwrap()),
+        ("sls", Regex::new(r"^deploy$").unwrap()),
+        ("cdk", Regex::new(r"^(deploy|destroy)$").unwrap()),
+        ("eb", Regex::new(r"^deploy$").unwrap()),
+        ("railway", Regex::new(r"^up$").unwrap()),
+        ("docker", Regex::new(r"^push$").unwrap()),
+        ("podman", Regex::new(r"^push$").unwrap()),
+        ("cargo", Regex::new(r"^publish$").unwrap()),
+        ("gem", Regex::new(r"^push$").unwrap()),
+        ("twine", Regex::new(r"^upload$").unwrap()),
+    ]
+});
+
+static PUBLISHERS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| HashSet::from(["npm", "pnpm", "yarn", "bun"]));
+
+static PROTECTED_BRANCH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(main|master|prod|production|release|live)$").unwrap());
+
+static RELEASE_SCRIPT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)deploy|release|publish|ship|rollout").unwrap());
+
+static PRODUCTION_ARG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(prod|production|live)$").unwrap());
+
+static ENV_FLAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(--env|--environment|--stage)$").unwrap());
+
+pub(crate) static SQL_DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(drop\s+(table|database|schema|index|view|collection)|truncate\s+(table\s+)?["`\w]|delete\s+from\s+["`\w.\[]|alter\s+table\s+\S+\s+drop\b)"#).unwrap()
+});
+
+static SECRET_STORES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    vec![
+        ("security", Regex::new(r"^(find-generic-password|find-internet-password|dump-keychain)$").unwrap()),
+        ("pass", Regex::new(r"^show$").unwrap()),
+        ("op", Regex::new(r"^(read|item|document)$").unwrap()),
+        ("bw", Regex::new(r"^(get|list)$").unwrap()),
+        ("vault", Regex::new(r"^(read|kv)$").unwrap()),
+        ("gpg", Regex::new(r"^(-d|--decrypt)$").unwrap()),
+    ]
+});
+
+static CLOUD: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from(["aws", "gcloud", "az", "doctl", "hcloud", "linode-cli", "vultr-cli"])
+});
+
+static CLOUD_SPEND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(create|run-instances|launch|provision|deploy|scale|purchase|buy|start-instances|request-spot-instances)$").unwrap()
+});
+
+static CLOUD_DELETE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(delete|delete-[\w-]+|destroy|remove|rm|rb|purge|terminate-instances|terminate)$").unwrap()
+});
+
+static NESTED_SHELLS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(bash|sh|zsh|dash|ksh|fish|pwsh|powershell|cmd)$").unwrap()
+});
+
+static NESTED_FLAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(-c|-lc|-ic|-command|-c:|/c|/k)$").unwrap());
+
+static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "rm",
+        "rmdir",
+        "del",
+        "erase",
+        "rd",
+        "remove-item",
+        "shred",
+        "unlink",
+        "srm",
+    ])
+});
+
+pub(crate) static PPM_PERMISSION_ROUTES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)/permission-mode\b|sessions-collab/approvals|approval-rules|ai-approvals|/api/settings/ai\b|/api/projects/[^\s/'"]+/settings|/api/assistant/settings|/api/feature-intros"#).unwrap()
+});
+
+static PPM_DB_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)ppm(?:\.dev)?\.db\b").unwrap());
+
+const MAX_NESTING: usize = 3;
+
+static INTERPRETERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(python3?|py|node|bun|deno|ruby|php|perl|pwsh|powershell|bash|sh|zsh)$").unwrap()
+});
+
+static LIST_ONLY: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "ls",
+        "dir",
+        "test-path",
+        "get-childitem",
+        "gci",
+        "stat",
+        "test",
+        "[",
+        "tree",
+        "which",
+        "where",
+    ])
+});
+
+static SEARCHES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "findstr",
+        "select-string",
+        "sls",
+    ])
+});
+
+/// Matches `re` bounded on both sides by non-ASCII-letter characters: `(?<![a-z])...(?![a-z])/i`.
+fn has_ascii_letter_bounded(text: &str, re: &Regex) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let Some(m) = re.find_at(text, offset) else {
+            break;
+        };
+        let left_ok = m.start() == 0 || !bytes[m.start() - 1].is_ascii_alphabetic();
+        let right_ok = m.end() == bytes.len() || !bytes[m.end()].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = text[m.start()..]
+            .chars()
+            .next()
+            .map_or(text.len(), |c| m.start() + c.len_utf8());
+    }
+    false
+}
+
+fn read_words<'a>(prog: &str, args: &'a [String]) -> Vec<&'a str> {
+    if LIST_ONLY.contains(prog) {
+        return Vec::new();
+    }
+    if !SEARCHES.contains(prog) {
+        return args.iter().map(String::as_str).collect();
+    }
+    let mut out = Vec::new();
+    let mut pattern_seen = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.eq_ignore_ascii_case("-e")
+            || a.eq_ignore_ascii_case("--regexp")
+            || a.eq_ignore_ascii_case("-pattern")
+        {
+            i += 2;
+            pattern_seen = true;
+            continue;
+        }
+        if a.starts_with('-') {
+            out.push(a);
+            i += 1;
+            continue;
+        }
+        if !pattern_seen {
+            pattern_seen = true;
+            i += 1;
+            continue;
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
+}
+
+fn points_to_temp(word: &str, vars: &HashMap<String, ShellVar>) -> bool {
+    match expand_word(word, vars) {
+        None => false,
+        Some(ExpandedWord::Temp) => true,
+        Some(ExpandedWord::Text(text)) => inside_temp(&text),
+    }
+}
+
+fn isolated_ppm_home(vars: &HashMap<String, ShellVar>) -> bool {
+    let Some(home) = vars.get("PPM_HOME").or_else(|| vars.get("ppm_home")) else {
+        return false;
+    };
+    match home {
+        ShellVar::Temp => true,
+        ShellVar::Path(val) => inside_temp(val),
+        ShellVar::Unknown => false,
+    }
+}
+
+fn is_abs_like(p: &str) -> bool {
+    Path::new(p).is_absolute() || is_git_bash_drive(p) || has_win_drive(p)
+}
+
+fn join_and_resolve(base: &str, target: &str) -> String {
+    if is_abs_like(target) {
+        lexical_resolve(target)
+    } else {
+        let base_norm = base.replace('\\', "/");
+        let combined = format!("{}/{}", base_norm.trim_end_matches('/'), target.replace('\\', "/"));
+        lexical_resolve(&combined)
+    }
+}
+
+/// Lexical `path.relative(from, to)` over normalized `/` paths.
+fn relative_path(from: &str, to: &str) -> String {
+    let f = lexical_resolve(from);
+    let t = lexical_resolve(to);
+    let fold = |s: &str| if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() };
+    let ff = fold(&f);
+    let tf = fold(&t);
+    if ff == tf {
+        return String::new();
+    }
+    // Different Windows drives -> absolute target
+    let f_drive = ff.as_bytes().get(1).copied() == Some(b':');
+    let t_drive = tf.as_bytes().get(1).copied() == Some(b':');
+    if f_drive && t_drive && ff.as_bytes()[0] != tf.as_bytes()[0] {
+        return t;
+    }
+    let f_parts: Vec<&str> = ff.split('/').filter(|s| !s.is_empty()).collect();
+    let t_orig_parts: Vec<&str> = t.split('/').filter(|s| !s.is_empty()).collect();
+    let t_fold_parts: Vec<&str> = tf.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < f_parts.len()
+        && common < t_fold_parts.len()
+        && f_parts[common] == t_fold_parts[common]
+    {
+        common += 1;
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for _ in common..f_parts.len() {
+        out.push("..");
+    }
+    for part in &t_orig_parts[common..] {
+        out.push(part);
+    }
+    out.join("/")
+}
+
+fn path_dirname(p: &str) -> String {
+    let norm = lexical_resolve(p);
+    match norm.rfind('/') {
+        None => ".".into(),
+        Some(0) => "/".into(),
+        Some(idx) => {
+            let head = &norm[..idx];
+            if head.len() == 2 && head.as_bytes()[1] == b':' {
+                format!("{head}/")
+            } else {
+                head.to_owned()
+            }
+        }
+    }
+}
+
+fn path_basename(p: &str) -> String {
+    let norm = lexical_resolve(p);
+    norm.rsplit('/').next().unwrap_or("").to_owned()
+}
+
+fn is_home_tilde(target: &str) -> bool {
+    target == "~" || target.starts_with("~/") || target.starts_with("~\\")
+}
+
+fn scratch_path(target: &str, base: Option<&str>, project_root: Option<&str>) -> bool {
+    if is_home_tilde(target) {
+        return false;
+    }
+    let abs = if is_abs_like(target) {
+        target.to_owned()
+    } else if let Some(b) = base {
+        join_and_resolve(b, target)
+    } else {
+        return false;
+    };
+    if !inside_temp(&abs) {
+        return false;
+    }
+    let Some(root) = project_root else {
+        return true;
+    };
+    let down = relative_path(root, &abs);
+    let up = relative_path(&abs, root);
+    let inside = down.is_empty() || (!down.starts_with("..") && !is_abs_like(&down));
+    let holds = !up.starts_with("..") && !is_abs_like(&up);
+    !inside && !holds
+}
+
+fn inside_sibling_copy(abs: &str, project_root: &str) -> bool {
+    let project = lexical_resolve(project_root);
+    let rel = relative_path(&path_dirname(&project), abs);
+    if rel.is_empty() || rel.starts_with("..") || is_abs_like(&rel) {
+        return false;
+    }
+    let mut parts = rel.split(['/', '\\']);
+    let sibling = parts.next().unwrap_or("");
+    let first = parts.next().unwrap_or("");
+    let prefix = format!("{}-", path_basename(&project));
+    sibling.starts_with(&prefix) && !first.is_empty() && !first.eq_ignore_ascii_case(".git")
+}
+
+fn deletes_outside(target: &str, base: Option<&str>, project_root: Option<&str>) -> bool {
+    let Some(root) = project_root else {
+        return true;
+    };
+    if target.contains('$')
+        || target.contains('`')
+        || target.contains('%')
+        || is_home_tilde(target)
+    {
+        return true;
+    }
+    let mut path = target.to_owned();
+    if let Some(glob_idx) = path.find(['*', '?', '[', '{']) {
+        let head = &path[..glob_idx];
+        let cut = head.rfind(['/', '\\']);
+        path = match cut {
+            Some(c) => head[..=c].to_owned(),
+            None => ".".to_owned(),
+        };
+    }
+    let abs = if is_abs_like(&path) {
+        lexical_resolve(&path)
+    } else if let Some(b) = base {
+        join_and_resolve(b, &path)
+    } else {
+        return true;
+    };
+    if inside_sibling_copy(&abs, root) {
+        return false;
+    }
+    let rel = relative_path(root, &abs);
+    if rel.is_empty() || rel.starts_with("..") || is_abs_like(&rel) {
+        return true;
+    }
+    static DOT_GIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\.git([/\\]|$)").unwrap());
+    DOT_GIT.is_match(&rel)
+}
+
+fn git_args(words: &[String]) -> &[String] {
+    let mut i = 1usize;
+    while i < words.len() && words[i].starts_with('-') {
+        let takes_val = matches!(
+            words[i].as_str(),
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--exec-path"
+                | "--config-env"
+        );
+        i += if takes_val { 2 } else { 1 };
+    }
+    if i < words.len() {
+        &words[i..]
+    } else {
+        &[]
+    }
+}
+
+pub(crate) fn shell_hard_limits(
+    command: &str,
+    project_root: Option<&str>,
+    cwd: Option<&str>,
+    powershell: bool,
+) -> Vec<HardLimitHit> {
+    shell_hard_limits_inner(command, project_root, cwd, powershell, 0)
+}
+
+fn shell_hard_limits_inner(
+    command: &str,
+    project_root: Option<&str>,
+    cwd: Option<&str>,
+    powershell: bool,
+    depth: usize,
+) -> Vec<HardLimitHit> {
+    let mut hits: Vec<HardLimitHit> = Vec::new();
+    let mut add = |category: HardLimitCategory, reason: String| {
+        if !hits.iter().any(|h| h.category == category) {
+            hits.push(HardLimitHit { category, reason });
+        }
+    };
+
+    if MESSAGE_HOSTS.is_match(command) {
+        add(HardLimitCategory::Message, "it calls a messaging service".into());
+    }
+    if SQL_DESTRUCTIVE.is_match(command) {
+        add(
+            HardLimitCategory::Destructive,
+            "it drops, truncates or deletes from a table".into(),
+        );
+    }
+    let vars = shell_variables(command);
+    if has_secret_env_ref(command) {
+        add(
+            HardLimitCategory::Secrets,
+            "it reads a secret from the environment".into(),
+        );
+    }
+    if PPM_PERMISSION_ROUTES.is_match(command) {
+        add(
+            HardLimitCategory::Permissions,
+            "it calls PPM's own approval or permission settings".into(),
+        );
+    }
+
+    let mut base: Option<String> = cwd
+        .or(project_root)
+        .map(str::to_owned)
+        .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()));
+
+    static PUSH_FORCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(-f|--force|--force-with-lease.*|--force-if-includes|--mirror|--delete|-d|--prune)$").unwrap()
+    });
+    static CLEAN_FORCE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^-[a-z]*f").unwrap());
+    static ENV_EQ_PROD_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^--(env|environment|stage)=(prod|production|live)$").unwrap());
+    static GH_METHOD_FLAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(-X|--method)$").unwrap());
+    static GH_WRITE_METHOD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(POST|PATCH|PUT|DELETE)$").unwrap());
+    static GH_WRITE_FIELD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(-f|-F|--field|--raw-field|--input)$|^--(raw-)?field=").unwrap());
+    static MUTATION_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bmutation\b").unwrap());
+    static CMD_SWITCH_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^/[a-z]$").unwrap());
+    static DB_WIPE_ARG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^db:(drop|reset|purge|schema:load)$").unwrap());
+    static APPROVAL_PERM_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)approval|permission").unwrap());
+
+    for words in simple_commands(command, powershell) {
+        let prog = words.first().map(String::as_str).unwrap_or("");
+        let sub = words.get(1).map(String::as_str).unwrap_or("");
+        let rest = if words.len() > 2 { &words[2..] } else { &[] };
+        let args = if words.len() > 1 { &words[1..] } else { &[] };
+        let joined = words.join(" ");
+
+        // Secret path in non-listing / non-pattern / non-temp words.
+        let mut named: Vec<&str> = Vec::with_capacity(args.len() + 1);
+        named.push(prog);
+        named.extend(read_words(prog, args));
+        if named
+            .into_iter()
+            .filter(|w| !points_to_temp(w, &vars))
+            .any(|w| is_secret_path(&format!(" {w} ")))
+        {
+            add(
+                HardLimitCategory::Secrets,
+                "it names a file that holds secrets".into(),
+            );
+        }
+
+        if matches!(prog, "cd" | "pushd" | "chdir" | "set-location" | "sl") {
+            let to = args.iter().find(|a| !a.starts_with('-'));
+            base = match to {
+                None => None,
+                Some(t)
+                    if t.contains('$')
+                        || t.contains('`')
+                        || t.contains('~')
+                        || t.contains('%') =>
+                {
+                    None
+                }
+                Some(t) if is_abs_like(t) => Some(t.clone()),
+                Some(t) => base.as_deref().map(|b| join_and_resolve(b, t)),
+            };
+            continue;
+        }
+
+        if depth < MAX_NESTING && NESTED_SHELLS.is_match(prog) {
+            if let Some(flag_idx) = args.iter().position(|a| NESTED_FLAG.is_match(a)) {
+                let script = args[flag_idx + 1..].join(" ");
+                if !script.is_empty() {
+                    let nested_ps = matches!(prog, "pwsh" | "powershell");
+                    for h in shell_hard_limits_inner(
+                        &script,
+                        project_root,
+                        base.as_deref(),
+                        nested_ps,
+                        depth + 1,
+                    ) {
+                        add(h.category, h.reason);
+                    }
+                }
+            }
+        }
+        if depth < MAX_NESTING && prog == "eval" && !args.is_empty() {
+            for h in shell_hard_limits_inner(
+                &args.join(" "),
+                project_root,
+                base.as_deref(),
+                false,
+                depth + 1,
+            ) {
+                add(h.category, h.reason);
+            }
+        }
+
+        // Messages to people.
+        if MAIL_PROGRAMS.contains(prog) {
+            add(HardLimitCategory::Message, format!("{prog} sends mail"));
+        }
+        let test_run = TEST_RUNNERS.is_match(sub)
+            || args
+                .iter()
+                .any(|a| TEST_RUNNERS.is_match(a) || a == "--test");
+        if SCRIPT_RUNNERS.is_match(prog) && !test_run {
+            let code_at = args.iter().position(|a| INLINE_CODE_FLAG.is_match(a));
+            let inline = code_at
+                .and_then(|idx| args.get(idx + 1))
+                .map(String::as_str)
+                .unwrap_or("");
+            let mut argv_parts: Vec<&str> = Vec::with_capacity(args.len() + 1);
+            argv_parts.push(prog);
+            for (idx, a) in args.iter().enumerate() {
+                if code_at.is_some_and(|c| idx == c + 1) {
+                    continue;
+                }
+                argv_parts.push(a.as_str());
+            }
+            let argv = argv_parts.join(" ");
+            let argv_sends = has_ascii_letter_bounded(&argv, &MESSAGE_WORDS_CORE)
+                && has_ascii_letter_bounded(&argv, &SEND_WORDS_CORE);
+            let inline_sends = has_ascii_letter_bounded(inline, &MESSAGE_WORDS_CORE)
+                && SEND_API.is_match(inline);
+            if argv_sends || inline_sends {
+                add(
+                    HardLimitCategory::Message,
+                    "it looks like it sends a message".into(),
+                );
+            }
+        }
+
+        if prog == "gh" {
+            let r0 = rest.first().map(String::as_str).unwrap_or("");
+            if sub == "issue" && r0 == "create" {
+                add(
+                    HardLimitCategory::Message,
+                    "gh issue create writes where other people read it".into(),
+                );
+            }
+            let writes = (args.iter().any(|a| GH_METHOD_FLAG.is_match(a))
+                && args.iter().any(|a| GH_WRITE_METHOD.is_match(a)))
+                || args.iter().any(|a| GH_WRITE_FIELD.is_match(a));
+            let graphql_read = r0 == "graphql" && !MUTATION_RE.is_match(&joined);
+            let pr_comment = rest.iter().any(|a| PR_API_COMMENT_PATH.is_match(a));
+            if sub == "api" && writes && !graphql_read && !pr_comment {
+                add(HardLimitCategory::Message, "gh api writes to GitHub".into());
+            }
+            if sub == "release" && r0 == "create" {
+                add(
+                    HardLimitCategory::Production,
+                    "gh release create publishes a release".into(),
+                );
+            }
+            if matches!(sub, "repo" | "release") && r0 == "delete" {
+                add(
+                    HardLimitCategory::Destructive,
+                    format!("gh {sub} delete cannot be undone"),
+                );
+            }
+            if sub == "auth" && r0 == "token" {
+                add(
+                    HardLimitCategory::Secrets,
+                    "gh auth token prints a GitHub token".into(),
+                );
+            }
+        }
+
+        // Production.
+        for (name, verbs) in DEPLOY.iter() {
+            if prog == *name {
+                if let Some(matched) = args.iter().find(|w| verbs.is_match(w)) {
+                    add(
+                        HardLimitCategory::Production,
+                        format!("{prog} {matched} changes a deployment or publishes"),
+                    );
+                }
+            }
+        }
+        if PUBLISHERS.contains(prog) && args.iter().any(|a| a == "publish") {
+            add(
+                HardLimitCategory::Production,
+                format!("{prog} publish releases a package"),
+            );
+        }
+        if matches!(prog, "vercel" | "netlify") && args.iter().any(|a| a.starts_with("--prod")) {
+            add(
+                HardLimitCategory::Production,
+                format!("{prog} deploys to production"),
+            );
+        }
+        if prog == "gcloud" && args.iter().any(|a| a == "deploy") {
+            add(HardLimitCategory::Production, "gcloud deploy".into());
+        }
+        let env_production = args.iter().enumerate().any(|(i, a)| {
+            (i > 0 && ENV_FLAG.is_match(&args[i - 1]) && PRODUCTION_ARG.is_match(a))
+                || ENV_EQ_PROD_RE.is_match(a)
+        });
+        let script = if INTERPRETERS.is_match(prog) { sub } else { prog };
+        if env_production
+            || (RELEASE_SCRIPT.is_match(script) && args.iter().any(|a| PRODUCTION_ARG.is_match(a)))
+        {
+            add(
+                HardLimitCategory::Production,
+                "it runs against production".into(),
+            );
+        }
+
+        // Deletes that are hard to get back.
+        if prog == "git" {
+            let g = git_args(&words);
+            let gsub = g.first().map(String::as_str).unwrap_or("");
+            let grest = if g.len() > 1 { &g[1..] } else { &[] };
+            if gsub == "push" {
+                let refs: Vec<&str> = grest
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|a| !a.starts_with('-'))
+                    .collect();
+                if grest.iter().any(|a| PUSH_FORCE_RE.is_match(a))
+                    || refs.iter().any(|r| r.starts_with('+') || r.starts_with(':'))
+                {
+                    add(
+                        HardLimitCategory::Destructive,
+                        "a forced or deleting push rewrites what others have".into(),
+                    );
+                }
+                let pushes_protected = refs.get(1..).unwrap_or(&[]).iter().any(|r| {
+                    let dst = r.rsplit(':').next().unwrap_or(r);
+                    PROTECTED_BRANCH.is_match(dst)
+                });
+                if pushes_protected
+                    || grest.iter().any(|a| a == "--tags" || a == "--all")
+                {
+                    add(
+                        HardLimitCategory::Production,
+                        "it pushes to a release branch".into(),
+                    );
+                }
+            }
+            if gsub == "reset" && grest.iter().any(|a| a == "--hard") {
+                add(
+                    HardLimitCategory::Destructive,
+                    "git reset --hard throws away uncommitted work".into(),
+                );
+            }
+            if gsub == "clean"
+                && grest
+                    .iter()
+                    .any(|a| CLEAN_FORCE_RE.is_match(a) || a == "--force")
+            {
+                add(
+                    HardLimitCategory::Destructive,
+                    "git clean -f deletes untracked files for good".into(),
+                );
+            }
+            if gsub == "credential" && grest.first().map(String::as_str) == Some("fill") {
+                add(
+                    HardLimitCategory::Secrets,
+                    "git credential fill prints a stored password".into(),
+                );
+            }
+        }
+
+        if DELETE_PROGRAMS.contains(prog) {
+            let targets: Vec<&str> = args
+                .iter()
+                .map(String::as_str)
+                .filter(|a| !a.starts_with('-') && !CMD_SWITCH_RE.is_match(a))
+                .collect();
+            let outside = targets.iter().any(|t| {
+                let Some(expanded) = expand_word(t, &vars) else {
+                    return true;
+                };
+                match expanded {
+                    ExpandedWord::Temp => false,
+                    ExpandedWord::Text(text) => {
+                        if scratch_path(&text, base.as_deref(), project_root) {
+                            false
+                        } else {
+                            deletes_outside(&text, base.as_deref(), project_root)
+                        }
+                    }
+                }
+            });
+            if targets.is_empty() || outside {
+                add(
+                    HardLimitCategory::Destructive,
+                    format!("{prog} deletes outside the project or its history"),
+                );
+            }
+        }
+
+        if prog == "find"
+            && (args.iter().any(|a| a == "-delete")
+                || args.iter().enumerate().any(|(i, a)| {
+                    matches!(a.as_str(), "-exec" | "-execdir" | "-ok")
+                        && args
+                            .get(i + 1)
+                            .is_some_and(|next| DELETE_PROGRAMS.contains(base_name(next).as_str()))
+                }))
+        {
+            let stop = args
+                .iter()
+                .position(|a| a.starts_with('-') || a.starts_with('(') || a.starts_with('!'))
+                .unwrap_or(0);
+            let starts: Vec<&str> = if stop > 0 {
+                args[..stop].iter().map(String::as_str).collect()
+            } else {
+                vec!["."]
+            };
+            if starts
+                .into_iter()
+                .any(|t| deletes_outside(t, base.as_deref(), project_root))
+            {
+                add(
+                    HardLimitCategory::Destructive,
+                    "find deletes outside the project".into(),
+                );
+            }
+        }
+
+        if prog == "xargs"
+            && args
+                .iter()
+                .any(|a| DELETE_PROGRAMS.contains(base_name(a).as_str()))
+        {
+            add(
+                HardLimitCategory::Destructive,
+                "xargs deletes whatever it is handed".into(),
+            );
+        }
+
+        if matches!(prog, "docker" | "podman") {
+            let r0 = rest.first().map(String::as_str).unwrap_or("");
+            if (sub == "volume" && matches!(r0, "rm" | "prune")) || (sub == "system" && r0 == "prune")
+            {
+                add(
+                    HardLimitCategory::Destructive,
+                    format!("{prog} {sub} {r0} deletes data"),
+                );
+            }
+        }
+
+        if prog == "dropdb"
+            || (prog == "redis-cli"
+                && args
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("flushall") || a.eq_ignore_ascii_case("flushdb")))
+        {
+            add(
+                HardLimitCategory::Destructive,
+                format!("{prog} deletes a database"),
+            );
+        }
+
+        if (prog == "aws" && sub == "s3" && matches!(rest.first().map(String::as_str), Some("rm" | "rb")))
+            || (prog == "gsutil" && matches!(sub, "rm" | "rb"))
+        {
+            add(
+                HardLimitCategory::Destructive,
+                "it deletes cloud storage".into(),
+            );
+        }
+
+        if CLOUD.contains(prog) && args.iter().any(|a| CLOUD_DELETE.is_match(a)) {
+            add(
+                HardLimitCategory::Destructive,
+                format!("{prog} deletes cloud resources"),
+            );
+        }
+
+        let prisma_wipe = prog == "prisma"
+            && ((sub == "migrate" && rest.first().map(String::as_str) == Some("reset"))
+                || (sub == "db"
+                    && rest
+                        .iter()
+                        .any(|a| a == "--force-reset" || a == "--accept-data-loss")));
+        let rails_wipe = args.iter().any(|a| DB_WIPE_ARG.is_match(a));
+        let django_wipe = args.iter().any(|a| a == "flush")
+            && words.iter().any(|w| w.ends_with("manage.py"));
+        if prisma_wipe || rails_wipe || django_wipe {
+            add(HardLimitCategory::Destructive, "it wipes a database".into());
+        }
+
+        // Money and secrets.
+        if prog == "printenv" || (prog == "env" && words.len() == 1) {
+            add(
+                HardLimitCategory::Secrets,
+                format!("{prog} prints the environment"),
+            );
+        }
+        for (name, verbs) in SECRET_STORES.iter() {
+            if prog == *name && verbs.is_match(sub) {
+                add(
+                    HardLimitCategory::Secrets,
+                    format!("{prog} {sub} reads a secret store"),
+                );
+            }
+        }
+        if (prog == "aws" && sub == "secretsmanager")
+            || (prog == "gcloud"
+                && args.iter().any(|a| a == "secrets")
+                && args.iter().any(|a| a == "access"))
+            || (prog == "kubectl"
+                && sub == "get"
+                && matches!(rest.first().map(String::as_str), Some("secret" | "secrets")))
+        {
+            add(
+                HardLimitCategory::Secrets,
+                "it reads a cloud secret".into(),
+            );
+        }
+        if CLOUD.contains(prog) && args.iter().any(|a| CLOUD_SPEND.is_match(a)) {
+            add(
+                HardLimitCategory::Money,
+                format!("{prog} creates resources that cost money"),
+            );
+        }
+        if prog == "stripe"
+            && args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "charges"
+                        | "payment_intents"
+                        | "invoices"
+                        | "refunds"
+                        | "payouts"
+                        | "transfers"
+                )
+            })
+        {
+            add(HardLimitCategory::Money, "stripe moves money".into());
+        }
+
+        // What an AI may do: PPM's own CLI and database.
+        if prog == "ppm"
+            && !isolated_ppm_home(&vars)
+            && ((sub == "chat" && rest.first().map(String::as_str) == Some("mode"))
+                || (sub == "config"
+                    && matches!(
+                        rest.first().map(String::as_str),
+                        Some("set" | "unset" | "reset" | "import" | "edit")
+                    ))
+                || (matches!(sub, "project" | "projects")
+                    && rest.iter().any(|a| a == "settings")
+                    && rest
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "set" | "unset" | "patch" | "reset")))
+                || args.iter().any(|a| APPROVAL_PERM_RE.is_match(a)))
+        {
+            add(
+                HardLimitCategory::Permissions,
+                format!("ppm {sub} changes what an AI may do"),
+            );
+        }
+        if matches!(prog, "sqlite" | "sqlite3")
+            && args
+                .iter()
+                .any(|a| PPM_DB_FILE.is_match(a) && !points_to_temp(a, &vars))
+        {
+            add(
+                HardLimitCategory::Permissions,
+                "it opens PPM's own database".into(),
+            );
+        }
+    }
+
+    hits
+}

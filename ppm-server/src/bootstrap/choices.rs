@@ -36,6 +36,7 @@ fn key(item: &Value) -> Option<(&str, &str)> {
         "remembered_approvals" => ("remembered_approvals", "enabled"),
         "telegram_card_desk" => ("clawbot", "card_desk"),
         "agent_org" => ("agent_org", "enabled"),
+        "smart_approvals" => ("smart_approvals", "enabled"),
         _ => return None,
     })
 }
@@ -61,6 +62,10 @@ fn effective(db: &rusqlite::Connection, item: &Value) -> Result<Option<bool>, ap
     Ok(choices.next().map(|first| first || choices.any(|b| b)))
 }
 fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<(), api::Failure> {
+    if item["setting"] == "smart_approvals" && on {
+        let _ = crate::smart_approval::upgrade::apply_smart_approvals_upgrade(db)?;
+        return Ok(());
+    }
     if let Some((k, f)) = key(item) {
         let mut value = read(db, k)?;
         value[f] = if f == "permission_mode" {
@@ -210,6 +215,10 @@ async fn change(
             s.assistant_saves.notify(before,after);
             if item["setting"]=="telegram_card_desk"{
                 crate::assistant::telegram::bridge::refresh_card_desk(&s);
+            }
+            if item["setting"]=="smart_approvals" && state["answer"]=="on" {
+                let _ = s.events.send(json!({"type":"approvals:rules_changed"}).to_string());
+                let _ = s.events.send(json!({"type":"settings:changed","section":"ai"}).to_string());
             }
         }
         if before!=state || action=="skip"{let _=s.events.send(json!({"type":"feature-intros:changed","id":id,"change":if action=="seen-in-settings"{"seen"}else{&action},"answer":state["answer"]}).to_string());}

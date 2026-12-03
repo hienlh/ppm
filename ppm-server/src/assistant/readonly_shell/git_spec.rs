@@ -311,7 +311,11 @@ fn judge_formats(values: &[&str]) -> Option<String> {
     None
 }
 
-pub(crate) fn judge_git_argv(args: &[String], ctx: &PolicyContext) -> ShellVerdict {
+pub(crate) fn judge_git_argv_with_policy(
+    args: &[String],
+    ctx: &PolicyContext,
+    smart_policy: bool,
+) -> ShellVerdict {
     if let Some(&override_key) = GIT_ENV_OVERRIDES
         .iter()
         .find(|&&k| ctx.places.env.get(k).is_some_and(|v| !v.is_empty()))
@@ -336,6 +340,17 @@ pub(crate) fn judge_git_argv(args: &[String], ctx: &PolicyContext) -> ShellVerdi
     let Some(sub) = args.get(i).map(String::as_str) else {
         return ShellVerdict::ask("git is not a subcommand PPM knows to only read");
     };
+    if smart_policy && sub == "fetch" {
+        return judge_smart_fetch(&args[i + 1..], dir, ctx);
+    }
+    if smart_policy {
+        if let Some(refusal) = judge_smart_read(sub, &args[i + 1..]) {
+            return match refusal {
+                Some(reason) => ShellVerdict::ask(format!("git {sub}: {reason}")),
+                None => judge_repository(dir, ctx),
+            };
+        }
+    }
     let Some(sub_spec) = subcommand_spec(sub) else {
         return ShellVerdict::ask(format!("git {sub} is not a subcommand PPM knows to only read"));
     };
@@ -358,6 +373,71 @@ pub(crate) fn judge_git_argv(args: &[String], ctx: &PolicyContext) -> ShellVerdi
         ));
     }
     judge_repository(dir, ctx)
+}
+
+const FETCH_FLAGS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+    "--all",
+    "-p",
+    "--prune",
+    "--tags",
+    "--no-tags",
+    "--multiple",
+    "--no-recurse-submodules",
+];
+
+fn judge_smart_fetch(args: &[String], dir: Option<&str>, ctx: &PolicyContext) -> ShellVerdict {
+    for arg in args {
+        if arg.starts_with('-') {
+            if !FETCH_FLAGS.contains(&arg.as_str()) {
+                return ShellVerdict::ask(format!(
+                    "git fetch {arg} is not an option PPM knows to only read"
+                ));
+            }
+            continue;
+        }
+        if arg.contains(':') {
+            return ShellVerdict::ask(format!(
+                "git fetch {arg} may write a local ref or use a transport that runs a program"
+            ));
+        }
+    }
+    judge_repository(dir, ctx)
+}
+
+/// Returns `Some(None)` if `sub` is a smart read-only subcommand with acceptable args,
+/// `Some(Some(reason))` if `sub` is handled by `SMART_READS` but refused, or `None` if not in `SMART_READS`.
+fn judge_smart_read(sub: &str, args: &[String]) -> Option<Option<&'static str>> {
+    match sub {
+        "grep" => {
+            if args
+                .iter()
+                .any(|x| x.starts_with("-O") || x.starts_with("--open-files-in-pager"))
+            {
+                Some(Some("-O opens the matches in a program"))
+            } else {
+                Some(None)
+            }
+        }
+        "merge-base" | "rev-list" | "ls-tree" | "describe" | "show-ref" | "for-each-ref"
+        | "cat-file" | "name-rev" => Some(None),
+        "tag" => {
+            static TAG_MUTATION: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"^(-d|--delete|-a|--annotate|-s|--sign|-f|--force|-m|--message|-F|--file|-u)").unwrap()
+            });
+            let is_list = args.iter().any(|x| x == "-l" || x == "--list");
+            let mutates = args.iter().any(|x| TAG_MUTATION.is_match(x));
+            if is_list && !mutates {
+                Some(None)
+            } else {
+                Some(Some("a tag that is not a listing creates or deletes one"))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn judge_repository(dir: Option<&str>, ctx: &PolicyContext) -> ShellVerdict {

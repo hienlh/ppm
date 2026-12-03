@@ -2,7 +2,7 @@
 //! Exact port of `services/assistant/readonly-shell/readonly-command-specs.ts` (pin `b22b8718`).
 use super::{
     argv::{flag_values, has_flag, parse_argv, FlagSpec, ParsedArgv, ValueKind},
-    git_spec::judge_git_argv,
+    git_spec::judge_git_argv_with_policy,
     judge_read_paths, judge_working_directory,
     tool_specs::{judge_docker_argv, judge_find_argv, judge_ps_argv, judge_sqlite3_argv},
     ShellVerdict,
@@ -521,16 +521,44 @@ pub(crate) fn is_pipe_filter(name: &str) -> bool {
 
 pub(crate) fn is_known_readonly_command(name: &str) -> bool {
     simple_spec(name).is_some()
-        || matches!(name, "git" | "find" | "ps" | "sqlite3" | "docker" | "echo" | "date")
+        || matches!(name, "git" | "gh" | "find" | "ps" | "sqlite3" | "docker" | "echo" | "date")
 }
 
-pub(crate) fn judge_native_argv(argv: &[String], ctx: &PolicyContext) -> ShellVerdict {
+fn judge_gh_argv(args: &[String], smart_policy: bool) -> ShellVerdict {
+    if !smart_policy {
+        return ShellVerdict::ask("gh is not a program PPM knows to only read");
+    }
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let verb = args.get(1).map(String::as_str).unwrap_or("");
+    let ok = match sub {
+        "pr" => matches!(verb, "view" | "list" | "diff" | "checks" | "status"),
+        "issue" => matches!(verb, "view" | "list" | "status"),
+        "run" => matches!(verb, "view" | "list"),
+        "repo" => verb == "view",
+        _ => false,
+    };
+    if !ok {
+        return ShellVerdict::ask(
+            format!("gh {sub} {verb} is not a command PPM knows to only read")
+                .trim()
+                .to_owned(),
+        );
+    }
+    ShellVerdict::readonly(format!("gh {sub} {verb} only reads"))
+}
+
+pub(crate) fn judge_native_argv_with_policy(
+    argv: &[String],
+    ctx: &PolicyContext,
+    smart_policy: bool,
+) -> ShellVerdict {
     let Some(name) = argv.first().map(String::as_str) else {
         return ShellVerdict::ask("there is no command");
     };
     let args = &argv[1..];
     match name {
-        "git" => judge_git_argv(args, ctx),
+        "git" => judge_git_argv_with_policy(args, ctx, smart_policy),
+        "gh" => judge_gh_argv(args, smart_policy),
         "find" => judge_find_argv(args, ctx),
         "ps" => judge_ps_argv(args, ctx),
         "sqlite3" => judge_sqlite3_argv(args, ctx),

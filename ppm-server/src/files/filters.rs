@@ -105,7 +105,19 @@ async fn update_project(
         let mut result=load_project(&tx,&name)?;
         let mut body=crate::body::parse_or_failure(&bytes,StatusCode::BAD_REQUEST)?;
         if let Some(f)=body.get_mut("files"){validate(f,"files.")?;}
-        let Value::Object(patch)=body else {return Err(bad("Patch must be a plain object"));};
+        let Value::Object(mut patch)=body else {return Err(bad("Patch must be a plain object"));};
+        if let Some(err) = crate::smart_approval::project_settings::project_settings_patch_error(&patch) {
+            return Err(bad(err));
+        }
+        for key in [
+            crate::smart_approval::project_settings::PROJECT_PROD_KEYWORDS_KEY,
+            crate::smart_approval::project_settings::PROJECT_PROD_HOSTS_KEY,
+        ] {
+            if patch.get(key).is_some_and(Value::is_array) {
+                let cleaned = crate::smart_approval::project_settings::clean_markers(patch.get(key));
+                patch.insert(key.to_owned(), json!(cleaned));
+            }
+        }
         for (key,value) in patch {
             match (result.get_mut(&key),value) {
                 (Some(Value::Object(previous)),Value::Object(fields))=>previous.extend(fields),

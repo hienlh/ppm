@@ -3,7 +3,11 @@
 //! Exact port of `src/shared/remembered-approval-{denylist,pattern}.ts`,
 //! `src/shared/remembered-approvals.ts`, `src/services/project-key.ts`, and
 //! `src/services/remembered-approvals/` (pin `b22b8718`).
-use crate::{api, storage, Server};
+use crate::{
+    api,
+    smart_approval::types::{is_waivable_hard_limit, HardLimitCategory},
+    storage, Server,
+};
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -16,6 +20,7 @@ use std::{
 pub(crate) const REMEMBER_SUGGEST_AFTER: i64 = 3;
 pub(crate) const SESSION_COLLAB_TOOL: &str = "ppm:session_collab";
 const MAX_PATTERN: usize = 200;
+const MAX_WAIVER_PATTERN: usize = 2000;
 const CHANGED_EVENT: &str = "approvals:rules_changed";
 
 // ---- Denylist (exact port of src/shared/remembered-approval-denylist.ts) ----
@@ -152,6 +157,7 @@ pub(crate) struct ApprovalRequestShape<'a> {
     pub tool: &'a str,
     pub input: &'a Value,
     pub project_path: &'a str,
+    pub hard_limits: &'a [HardLimitCategory],
 }
 
 fn is_shell_tool(tool: &str) -> bool {
@@ -164,6 +170,9 @@ fn is_file_tool(tool: &str) -> bool {
 
 /// The pattern a card's request can be remembered as; `None` when it can never be remembered.
 pub(crate) fn approval_pattern_for(req: &ApprovalRequestShape<'_>) -> Option<ApprovalPattern> {
+    if !req.hard_limits.is_empty() {
+        return hard_limit_pattern(req);
+    }
     if DENIED_TOOLS.contains(req.tool) {
         return None;
     }
@@ -213,9 +222,107 @@ pub(crate) fn matches_rule(rule_kind: &str, rule_pattern: &str, req: &ApprovalRe
     now.pattern == rule_pattern
 }
 
+/// Object keys in a fixed lexicographic order, so the same input always serializes identically.
+fn stable_json(value: &Value, depth: usize) -> Value {
+    if depth > 8 {
+        return value.clone();
+    }
+    match value {
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| stable_json(v, depth + 1)).collect()),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for k in keys {
+                out.insert(k.clone(), stable_json(&map[k], depth + 1));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn hard_limit_pattern(req: &ApprovalRequestShape<'_>) -> Option<ApprovalPattern> {
+    let mut categories: Vec<HardLimitCategory> = req.hard_limits.to_vec();
+    categories.sort_by_key(|c| c.as_str());
+    categories.dedup();
+    if categories.is_empty() || categories.iter().any(|c| !is_waivable_hard_limit(*c)) {
+        return None;
+    }
+    static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+").unwrap());
+    let (base, shown) = if is_shell_tool(req.tool) {
+        let raw = req
+            .input
+            .as_object()
+            .and_then(|o| o.get("command"))
+            .and_then(Value::as_str)?;
+        let command = SPACES.replace_all(raw.trim(), " ").into_owned();
+        if command.is_empty() {
+            return None;
+        }
+        let shown = if command.encode_utf16().count() > 120 {
+            let mut units = 0usize;
+            let prefix: String = command
+                .chars()
+                .take_while(|c| {
+                    let next = units + c.len_utf16();
+                    if next <= 117 {
+                        units = next;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .collect();
+            format!("{prefix}...")
+        } else {
+            command.clone()
+        };
+        (format!("{}:{command}", req.tool), shown)
+    } else {
+        if req.tool == SESSION_COLLAB_TOOL || req.tool.is_empty() {
+            return None;
+        }
+        let input_val = if req.input.is_null() {
+            json!({})
+        } else {
+            stable_json(req.input, 0)
+        };
+        let args = serde_json::to_string(&input_val).ok()?;
+        (
+            format!("{}:{args}", req.tool),
+            format!("{} with these exact arguments", req.tool),
+        )
+    };
+    let cat_key = categories
+        .iter()
+        .map(|c| c.as_str())
+        .collect::<Vec<_>>()
+        .join("+");
+    let pattern = format!("{cat_key}|{base}");
+    if pattern.encode_utf16().count() > MAX_WAIVER_PATTERN {
+        return None;
+    }
+    let what = categories
+        .iter()
+        .map(|c| c.label().to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Some(ApprovalPattern {
+        kind: "hard_limit",
+        pattern,
+        label: format!("Allow `{shown}` here, exactly as written, even though it counts as {what}"),
+    })
+}
+
 fn collab_pattern(input: &Value) -> Option<ApprovalPattern> {
     let obj = input.as_object()?;
     if obj.get("askedBy").and_then(Value::as_str) == Some("assistant") {
+        return None;
+    }
+    if obj.get("kind").and_then(Value::as_str) == Some("create")
+        && obj.get("moreRightsThanCreator").and_then(Value::as_bool) == Some(true)
+    {
         return None;
     }
     match obj.get("kind").and_then(Value::as_str) {
@@ -547,6 +654,7 @@ pub(crate) struct RememberRequest<'a> {
     pub input: &'a Value,
     pub project_path: &'a str,
     pub project_name: &'a str,
+    pub hard_limits: &'a [HardLimitCategory],
 }
 
 /// Exact port of `src/providers/codex-app-server/codex-approval-input.ts`: normalizes Codex
@@ -664,6 +772,7 @@ pub(crate) fn rule_for_db(
         tool: req.tool,
         input: req.input,
         project_path: req.project_path,
+        hard_limits: req.hard_limits,
     };
     let matched = rows.filter_map(Result::ok).find(|r| matches_rule(&r.kind, &r.pattern, &shape))?;
     let _ = db.execute(
@@ -681,6 +790,7 @@ pub(crate) fn offer_for_db(db: &Connection, req: &RememberRequest<'_>) -> Option
         tool: req.tool,
         input: req.input,
         project_path: req.project_path,
+        hard_limits: req.hard_limits,
     };
     let pattern = approval_pattern_for(&shape)?;
     let key = project_key(req.project_path);
@@ -717,6 +827,7 @@ pub(crate) fn record_answer_db(
         tool: req.tool,
         input: req.input,
         project_path: req.project_path,
+        hard_limits: req.hard_limits,
     };
     let pattern = approval_pattern_for(&shape)?;
     let key = project_key(req.project_path);
@@ -796,6 +907,7 @@ pub(crate) async fn rule_for(
             input: &input,
             project_path: &project_path,
             project_name: &project_name,
+            hard_limits: &[],
         };
         Ok(rule_for_db(db, &req, is_extension_turn, now))
     })
@@ -826,6 +938,7 @@ pub(crate) async fn offer_for(
             input: &input,
             project_path: &project_path,
             project_name: &project_name,
+            hard_limits: &[],
         };
         Ok(offer_for_db(db, &req))
     })
@@ -861,6 +974,7 @@ pub(crate) async fn record_answer(
             input: &input,
             project_path: &project_path,
             project_name: &project_name,
+            hard_limits: &[],
         };
         Ok(record_answer_db(db, &req, approved, remember, &origin, now)
             .is_some_and(|(_, created)| created))
@@ -896,6 +1010,7 @@ pub(crate) fn record_answer_sync(
         input,
         project_path,
         project_name,
+        hard_limits: &[],
     };
     let now = jiff::Timestamp::now().as_millisecond();
     if record_answer_db(&db, &req, approved, remember, origin, now)
@@ -932,7 +1047,7 @@ mod tests {
     fn pattern_extraction_and_denylist_match_ts() {
         let proj = "/tmp/my-app";
         let pat = |tool: &str, input: Value| {
-            approval_pattern_for(&ApprovalRequestShape { tool, input: &input, project_path: proj })
+            approval_pattern_for(&ApprovalRequestShape { tool, input: &input, project_path: proj, hard_limits: &[] })
         };
 
         // Allowed commands
@@ -1061,7 +1176,7 @@ mod tests {
             (tool, input)
         };
         let check = |rk: &str, rp: &str, tool: &str, input: &Value| {
-            matches_rule(rk, rp, &ApprovalRequestShape { tool, input, project_path: proj })
+            matches_rule(rk, rp, &ApprovalRequestShape { tool, input, project_path: proj, hard_limits: &[] })
         };
         // Command prefix rule re-checks denylist on every request
         assert!(check("command", "git status", "Bash", &json!({"command": "git status --short"})));
@@ -1089,6 +1204,7 @@ mod tests {
             input: &input,
             project_path: "/tmp/app",
             project_name: "app",
+            hard_limits: &[],
         };
         // Off by default: no offer, no rule recorded
         assert_eq!(offer_for_db(&db, &req), None);
@@ -1153,6 +1269,7 @@ mod tests {
             tool: "Bash",
             input: &norm,
             project_path: "/tmp/app",
+            hard_limits: &[],
         })
         .unwrap();
         assert_eq!(pat.kind, "command");
@@ -1169,6 +1286,7 @@ mod tests {
             tool: "Edit",
             input: &norm_patch,
             project_path: "/tmp/app",
+            hard_limits: &[],
         })
         .unwrap();
         assert_eq!(edit_pat.kind, "file_edit");
@@ -1177,13 +1295,13 @@ mod tests {
         // assistant_card and telegram origins record their exact created_via
         let db = test_db();
         set_enabled(&db, true);
-        let req1 = RememberRequest { tool: "Bash", input: &norm, project_path: "/tmp/app", project_name: "app" };
+        let req1 = RememberRequest { tool: "Bash", input: &norm, project_path: "/tmp/app", project_name: "app", hard_limits: &[] };
         let (id1, created1) = record_answer_db(&db, &req1, true, true, "assistant_card", 500).unwrap();
         assert!(created1);
         let via1: String = db.query_row("SELECT created_via FROM approval_rules WHERE id=?1", [&id1], |r| r.get(0)).unwrap();
         assert_eq!(via1, "assistant_card");
 
-        let req2 = RememberRequest { tool: "Edit", input: &norm_patch, project_path: "/tmp/app", project_name: "app" };
+        let req2 = RememberRequest { tool: "Edit", input: &norm_patch, project_path: "/tmp/app", project_name: "app", hard_limits: &[] };
         let (id2, created2) = record_answer_db(&db, &req2, true, true, "telegram", 501).unwrap();
         assert!(created2);
         let via2: String = db.query_row("SELECT created_via FROM approval_rules WHERE id=?1", [&id2], |r| r.get(0)).unwrap();

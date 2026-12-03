@@ -449,6 +449,7 @@ mod tests {
                 tool: "mcp__ppm-tabs__browser_open",
                 input: &serde_json::json!({"url": "https://example.com"}),
                 project_path: "/tmp/proj",
+                hard_limits: &[],
             }
         )
         .is_none());
@@ -457,6 +458,7 @@ mod tests {
                 tool: "Bash",
                 input: &serde_json::json!({"command": "rm -rf /tmp/x"}),
                 project_path: "/tmp/proj",
+                hard_limits: &[],
             }
         )
         .is_none());
