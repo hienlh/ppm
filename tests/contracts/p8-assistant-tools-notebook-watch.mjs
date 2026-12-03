@@ -527,7 +527,7 @@ await runPaired(
     const waitCardTurn = await runWsMessage("__assistant__", waitCardChat, {
       content: [
         "Wait card probe",
-        sessionCall("send_to_session", { session_id: mgrWaitId, message: "RUN: echo wait-card-probe", wait: true }),
+        sessionCall("send_to_session", { session_id: mgrWaitId, message: "RUN: touch wait-card-probe", wait: true }),
         asstCall("notebook_add", { text: "Note after waiting_for_user card" }),
         sessionCall("send_to_session", { session_id: mgrOtherId, message: "PROV_WAIT_CARD" }),
       ].join("\n"),

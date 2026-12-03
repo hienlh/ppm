@@ -199,11 +199,11 @@ async function runSide(name, base, wsBase, home) {
     const c1 = await createClaudeChat("legacy-1");
     await fetch(`${fixture}/reset`);
     // 1a. Deny with custom message (remembered_approvals is OFF -> rule present, remember absent)
-    const denyTurn = await runTurn(c1.sock, `${name}:legacy-deny`, "RUN: echo hello", {
+    const denyTurn = await runTurn(c1.sock, `${name}:legacy-deny`, "RUN: touch hello", {
       onApproval: (f, s) => s.send({ type: "approval_response", requestId: f.requestId, approved: false, data: { message: "use printf instead" } }),
     });
     assert.equal(denyTurn.approvals.length, 1, `${name}: denyTurn 1 approval`);
-    assert.deepEqual(denyTurn.approvals[0].rule, { label: "`echo hello` commands", project: true }, `${name}: legacy rule shape`);
+    assert.deepEqual(denyTurn.approvals[0].rule, { label: "`touch hello` commands", project: true }, `${name}: legacy rule shape`);
     assert.equal(denyTurn.approvals[0].remember, undefined, `${name}: no remember offer when switch OFF`);
     const denyToolRes = denyTurn.toolResults.find((r) => r.isError);
     assert.ok(denyToolRes, `${name}: denied tool result isError`);
@@ -213,17 +213,17 @@ async function runSide(name, base, wsBase, home) {
     );
 
     // 1b. Allow with scope="chat": second matching command in SAME chat does NOT ask
-    const chatScope1 = await runTurn(c1.sock, `${name}:chat-scope-1`, "RUN: echo hello", {
+    const chatScope1 = await runTurn(c1.sock, `${name}:chat-scope-1`, "RUN: touch hello", {
       onApproval: (f, s) => s.send({ type: "approval_response", requestId: f.requestId, approved: true, data: { scope: "chat" } }),
     });
     assert.equal(chatScope1.approvals.length, 1);
-    const chatScope2 = await runTurn(c1.sock, `${name}:chat-scope-2`, "RUN: echo hello world");
+    const chatScope2 = await runTurn(c1.sock, `${name}:chat-scope-2`, "RUN: touch hello world");
     assert.equal(chatScope2.approvals.length, 0, `${name}: chat scope must auto-allow second call in same chat`);
     c1.sock.close();
 
     // 1c. New chat in SAME project STILL asks; allow with scope="project" -> saved to approval-rules.json (0600)
     const c2 = await createClaudeChat("legacy-2");
-    const projScope1 = await runTurn(c2.sock, `${name}:proj-scope-1`, "RUN: echo hello", {
+    const projScope1 = await runTurn(c2.sock, `${name}:proj-scope-1`, "RUN: touch hello", {
       onApproval: (f, s) => s.send({ type: "approval_response", requestId: f.requestId, approved: true, data: { scope: "project" } }),
     });
     assert.equal(projScope1.approvals.length, 1, `${name}: chat scope must not leak to second chat`);
@@ -233,26 +233,26 @@ async function runSide(name, base, wsBase, home) {
     const projRulesGet = await api(base, token, "/api/settings/approval-rules");
     assert.equal(projRulesGet.status, 200);
     assert.equal(projRulesGet.body.data.length, 1);
-    assert.equal(projRulesGet.body.data[0].key, "bash:echo hello");
-    assert.equal(projRulesGet.body.data[0].label, "`echo hello` commands");
+    assert.equal(projRulesGet.body.data[0].key, "bash:touch hello");
+    assert.equal(projRulesGet.body.data[0].label, "`touch hello` commands");
     c2.sock.close();
 
     // 1d. Third chat in SAME project auto-allows without card; DELETE removes rule -> fourth chat asks again
     const c3 = await createClaudeChat("legacy-3");
-    const projScope2 = await runTurn(c3.sock, `${name}:proj-scope-2`, "RUN: echo hello again");
+    const projScope2 = await runTurn(c3.sock, `${name}:proj-scope-2`, "RUN: touch hello again");
     assert.equal(projScope2.approvals.length, 0, `${name}: project scope auto-allows in new chat`);
     c3.sock.close();
 
     const delProjRule = await api(base, token, "/api/settings/approval-rules", "DELETE", {
       projectPath: projRulesGet.body.data[0].projectPath,
-      key: "bash:echo hello",
+      key: "bash:touch hello",
     });
     assert.equal(delProjRule.status, 200);
     const c4 = await createClaudeChat("legacy-4");
-    const afterDelProj = await runTurn(c4.sock, `${name}:after-del-proj`, "RUN: echo hello");
+    const afterDelProj = await runTurn(c4.sock, `${name}:after-del-proj`, "RUN: touch hello");
     assert.equal(afterDelProj.approvals.length, 1, `${name}: deleting project rule makes chat ask again`);
     // Also verify pressing remember:true while switch is OFF creates NO remembered rule!
-    const offRem = await runTurn(c4.sock, `${name}:off-rem`, "RUN: git status", {
+    const offRem = await runTurn(c4.sock, `${name}:off-rem`, "RUN: git add", {
       onApproval: (f, s) => s.send({ type: "approval_response", requestId: f.requestId, approved: true, remember: true }),
     });
     assert.equal(offRem.approvals.length, 1);
@@ -269,19 +269,19 @@ async function runSide(name, base, wsBase, home) {
     const cRem = await createClaudeChat("rem-claude");
     const suggestTrace = [];
     for (let i = 1; i <= 3; i++) {
-      const t = await runTurn(cRem.sock, `${name}:tally-${i}`, "RUN: git status");
+      const t = await runTurn(cRem.sock, `${name}:tally-${i}`, "RUN: git add");
       assert.equal(t.approvals.length, 1);
       suggestTrace.push(t.approvals[0].remember);
     }
     assert.deepEqual(suggestTrace, [
-      { label: "Run `git status`", suggest: false },
-      { label: "Run `git status`", suggest: false },
-      { label: "Run `git status`", suggest: false },
+      { label: "Run `git add`", suggest: false },
+      { label: "Run `git add`", suggest: false },
+      { label: "Run `git add`", suggest: false },
     ], `${name}: first 3 cards suggest=false`);
 
     // 4th card shows suggest=true; approve with remember:true + FORGED kind/pattern/rule
     globalSock.clear();
-    const t4 = await runTurn(cRem.sock, `${name}:tally-4-remember`, "RUN: git status", {
+    const t4 = await runTurn(cRem.sock, `${name}:tally-4-remember`, "RUN: git add", {
       onApproval: (f, s) => s.send({
         type: "approval_response",
         requestId: f.requestId,
@@ -294,15 +294,15 @@ async function runSide(name, base, wsBase, home) {
       }),
     });
     assert.equal(t4.approvals.length, 1);
-    assert.deepEqual(t4.approvals[0].remember, { label: "Run `git status`", suggest: true }, `${name}: 4th card flips suggest=true`);
+    assert.deepEqual(t4.approvals[0].remember, { label: "Run `git add`", suggest: true }, `${name}: 4th card flips suggest=true`);
     await globalSock.waitFor((e) => e.type === "approvals:rules_changed", 5000, `${name}: rules_changed on rule create`);
 
     const rulesAfterCreate = (await api(base, token, "/api/approval-rules")).body.data.rules;
     assert.deepEqual(normalizeRules(rulesAfterCreate), [{
       projectName: "remapp",
       kind: "command",
-      pattern: "git status",
-      label: "Run `git status`",
+      pattern: "git add",
+      label: "Run `git add`",
       createdVia: "chat",
       hasLastUsedAt: false,
       useCount: 0,
@@ -310,12 +310,12 @@ async function runSide(name, base, wsBase, home) {
     const gitRuleId = rulesAfterCreate[0].id;
 
     // 2b. Next matching command auto-approves with `auto_approved`, NO card, increments useCount
-    const tAuto = await runTurn(cRem.sock, `${name}:auto-git`, "RUN: git status --short");
-    assert.equal(tAuto.approvals.length, 0, `${name}: remembered git status must show NO card`);
+    const tAuto = await runTurn(cRem.sock, `${name}:auto-git`, "RUN: git add --all");
+    assert.equal(tAuto.approvals.length, 0, `${name}: remembered git add must show NO card`);
     assert.equal(tAuto.autoApproved.length, 1, `${name}: must emit auto_approved`);
     assert.equal(tAuto.autoApproved[0].tool, "Bash");
     assert.equal(tAuto.autoApproved[0].ruleId, gitRuleId);
-    assert.equal(tAuto.autoApproved[0].label, "Run `git status`");
+    assert.equal(tAuto.autoApproved[0].label, "Run `git add`");
     const rulesAfterUse = (await api(base, token, "/api/approval-rules")).body.data.rules;
     assert.equal(rulesAfterUse[0].useCount, 1, `${name}: useCount incremented`);
     assert.ok(rulesAfterUse[0].lastUsedAt != null, `${name}: lastUsedAt recorded`);
@@ -330,18 +330,18 @@ async function runSide(name, base, wsBase, home) {
 
     // ── 3. Denylist re-checked on EVERY request ──
     const hackedPath = join(projDir, "hacked.txt");
-    const tDenyCompound = await runTurn(cRem.sock, `${name}:deny-compound`, `RUN: git status; printf bad > '${hackedPath}'`, {
+    const tDenyCompound = await runTurn(cRem.sock, `${name}:deny-compound`, `RUN: git add .; printf bad > '${hackedPath}'`, {
       onApproval: (f, s) => s.send({ type: "approval_response", requestId: f.requestId, approved: false }),
     });
-    assert.equal(tDenyCompound.approvals.length, 1, `${name}: compound git status; ... must ask`);
+    assert.equal(tDenyCompound.approvals.length, 1, `${name}: compound git add; ... must ask`);
     assert.equal(tDenyCompound.autoApproved.length, 0);
     assert.equal(tDenyCompound.approvals[0].remember, undefined, `${name}: compound command offers NO remember`);
     assert.equal(existsSync(hackedPath), false);
 
-    const tDenyFlag = await runTurn(cRem.sock, `${name}:deny-flag`, "RUN: git status --force", {
+    const tDenyFlag = await runTurn(cRem.sock, `${name}:deny-flag`, "RUN: git add --force", {
       onApproval: (f, s) => s.send({ type: "approval_response", requestId: f.requestId, approved: false }),
     });
-    assert.equal(tDenyFlag.approvals.length, 1, `${name}: --force must ask even when git status is remembered`);
+    assert.equal(tDenyFlag.approvals.length, 1, `${name}: --force must ask even when git add is remembered`);
     assert.equal(tDenyFlag.approvals[0].remember, undefined);
 
     const tDenyRm = await runTurn(cRem.sock, `${name}:deny-rm`, `RUN: rm -rf '${join(projDir, "keep.txt")}'`, {
@@ -356,18 +356,18 @@ async function runSide(name, base, wsBase, home) {
     const cNv = await createClaudeChat("non-viewer");
     const nvSock = await openSocket(`${wsBase}/ws/project/remapp/chat/${encodeURIComponent(cNv.sid)}?providerId=claude&viewer=0&token=${encodeURIComponent(token)}`);
     await nvSock.waitFor((e) => e.type === "session_state", 10000, `${name} nv session_state`);
-    const tNv = await runTurn(cNv.sock, `${name}:nv-pwd`, "RUN: pwd", {
+    const tNv = await runTurn(cNv.sock, `${name}:nv-pwd`, "RUN: touch nv-probe", {
       onApproval: (f) => {
-        assert.deepEqual(f.remember, { label: "Run `pwd`", suggest: false });
+        assert.deepEqual(f.remember, { label: "Run `touch`", suggest: false });
         // Answer through the ?viewer=0 socket with remember:true -> must NOT create a rule!
         nvSock.send({ type: "approval_response", requestId: f.requestId, approved: true, remember: true });
       },
     });
     assert.equal(tNv.approvals.length, 1);
     const rulesAfterNv = (await api(base, token, "/api/approval-rules")).body.data.rules;
-    assert.equal(rulesAfterNv.some((r) => r.pattern === "pwd"), false, `${name}: ?viewer=0 socket must NOT create rule`);
-    const tNv2 = await runTurn(cNv.sock, `${name}:nv-pwd-2`, "RUN: pwd");
-    assert.equal(tNv2.approvals.length, 1, `${name}: pwd must still ask after ?viewer=0 remember attempt`);
+    assert.equal(rulesAfterNv.some((r) => r.pattern === "touch"), false, `${name}: ?viewer=0 socket must NOT create rule`);
+    const tNv2 = await runTurn(cNv.sock, `${name}:nv-pwd-2`, "RUN: touch nv-probe");
+    assert.equal(tNv2.approvals.length, 1, `${name}: touch must still ask after ?viewer=0 remember attempt`);
     nvSock.close();
     cNv.sock.close();
 
@@ -447,20 +447,21 @@ async function runSide(name, base, wsBase, home) {
     const rulesAll = (await api(base, token, "/api/approval-rules")).body.data.rules;
     const allNormalized = normalizeRules(rulesAll).sort((a, b) => a.pattern.localeCompare(b.pattern));
 
-    // Delete `git status` rule -> next `git status` asks again
+    // Delete `git add` rule -> next `git add` asks again
     globalSock.clear();
     const delGit = await api(base, token, `/api/approval-rules/${encodeURIComponent(gitRuleId)}`, "DELETE");
     assert.equal(delGit.status, 200);
     await globalSock.waitFor((e) => e.type === "approvals:rules_changed", 5000, `${name}: rules_changed on delete`);
     const cAfterDel = await createClaudeChat("after-del-rem");
-    const tAfterDel = await runTurn(cAfterDel.sock, `${name}:after-del-git`, "RUN: git status");
-    assert.equal(tAfterDel.approvals.length, 1, `${name}: deleted git status rule asks again`);
+    const tAfterDel = await runTurn(cAfterDel.sock, `${name}:after-del-git`, "RUN: git add");
+    assert.equal(tAfterDel.approvals.length, 1, `${name}: deleted git add rule asks again`);
     assert.equal(tAfterDel.autoApproved.length, 0);
 
-    // Disable switch -> `ls` rule still in DB does NOT auto-approve and card has NO remember offer
+    // Disable switch -> no auto-approve and the card has NO remember offer. Not a read: Smart approvals
+    // (TS 76b70b9d1) run reads without any card, so every Claude probe here is a command that writes.
     const enOff = await api(base, token, "/api/approval-rules/enabled", "PUT", { enabled: false });
     assert.equal(enOff.status, 200);
-    const tWhenOff = await runTurn(cAfterDel.sock, `${name}:when-off-ls`, "RUN: ls");
+    const tWhenOff = await runTurn(cAfterDel.sock, `${name}:when-off-ls`, "RUN: touch off-probe");
     assert.equal(tWhenOff.approvals.length, 1, `${name}: switch OFF stops auto-approve`);
     assert.equal(tWhenOff.approvals[0].remember, undefined, `${name}: switch OFF drops remember offer`);
     cAfterDel.sock.close();
@@ -526,7 +527,7 @@ assert.deepEqual(rsRes, tsRes, "TS vs Rust remembered approvals mismatch");
   const sock = await openSocket(`${rsWs}/ws/project/remapp/chat/${encodeURIComponent(sid)}?providerId=claude&token=${encodeURIComponent(rsToken)}`);
   await sock.waitFor((e) => e.type === "session_state", 10000, "rs save-err session_state");
 
-  const t1 = await runTurn(sock, "rs:save-err-one-shot", "RUN: printf persist-check-1", {
+  const t1 = await runTurn(sock, "rs:save-err-one-shot", "RUN: git init persist-check-1", {
     onApproval: (f, s) => s.send({
       type: "approval_response",
       requestId: f.requestId,
@@ -534,7 +535,7 @@ assert.deepEqual(rsRes, tsRes, "TS vs Rust remembered approvals mismatch");
       data: { scope: "project" },
     }),
   });
-  assert.equal(t1.approvals.length, 1, "rs: first printf asks");
+  assert.equal(t1.approvals.length, 1, "rs: first git init asks");
   assert.ok(t1.done, "rs: one-shot approved turn still completes");
   assert.ok(
     typeof t1.error === "string" && t1.error.includes("could not save the project approval rule"),
@@ -547,7 +548,7 @@ assert.deepEqual(rsRes, tsRes, "TS vs Rust remembered approvals mismatch");
   assert.equal(readFileSync(rulesPath, "utf8"), preservedRaw, "rs: unsupported approval-rules.json bytes must remain intact");
 
   // Next turn with same prefix must still ask because persistence failed.
-  const t2 = await runTurn(sock, "rs:save-err-still-asks", "RUN: printf persist-check-2", {
+  const t2 = await runTurn(sock, "rs:save-err-still-asks", "RUN: git init persist-check-2", {
     onApproval: (f, s) => s.send({ type: "approval_response", requestId: f.requestId, approved: false }),
   });
   assert.equal(t2.approvals.length, 1, "rs: failed save must not grant future calls");

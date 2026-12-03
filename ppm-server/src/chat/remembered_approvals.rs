@@ -891,6 +891,19 @@ pub(crate) async fn rule_for(
     project_name: &str,
     is_extension_turn: bool,
 ) -> Option<MatchedRule> {
+    rule_for_limits(server, tool, input, project_path, project_name, is_extension_turn, &[]).await
+}
+
+/// [`rule_for`] for a request that hits Smart hard limits: only a waiver of exactly those matches.
+pub(crate) async fn rule_for_limits(
+    server: &Server,
+    tool: &str,
+    input: &Value,
+    project_path: &str,
+    project_name: &str,
+    is_extension_turn: bool,
+    hard_limits: &[HardLimitCategory],
+) -> Option<MatchedRule> {
     if project_name == "__assistant__" || project_path.is_empty() || is_extension_turn {
         return None;
     }
@@ -900,6 +913,7 @@ pub(crate) async fn rule_for(
         project_path.to_owned(),
         project_name.to_owned(),
     );
+    let hard_limits = hard_limits.to_vec();
     let now = jiff::Timestamp::now().as_millisecond();
     api::db(server.clone(), move |db| {
         let req = RememberRequest {
@@ -907,7 +921,7 @@ pub(crate) async fn rule_for(
             input: &input,
             project_path: &project_path,
             project_name: &project_name,
-            hard_limits: &[],
+            hard_limits: &hard_limits,
         };
         Ok(rule_for_db(db, &req, is_extension_turn, now))
     })
@@ -923,6 +937,18 @@ pub(crate) async fn offer_for(
     project_path: &str,
     project_name: &str,
 ) -> Option<Value> {
+    offer_for_limits(server, tool, input, project_path, project_name, &[]).await
+}
+
+/// [`offer_for`] for a request that hits Smart hard limits: the offer is a waiver of exactly those.
+pub(crate) async fn offer_for_limits(
+    server: &Server,
+    tool: &str,
+    input: &Value,
+    project_path: &str,
+    project_name: &str,
+    hard_limits: &[HardLimitCategory],
+) -> Option<Value> {
     if project_name == "__assistant__" || project_path.is_empty() {
         return None;
     }
@@ -932,13 +958,14 @@ pub(crate) async fn offer_for(
         project_path.to_owned(),
         project_name.to_owned(),
     );
+    let hard_limits = hard_limits.to_vec();
     api::db(server.clone(), move |db| {
         let req = RememberRequest {
             tool: &tool,
             input: &input,
             project_path: &project_path,
             project_name: &project_name,
-            hard_limits: &[],
+            hard_limits: &hard_limits,
         };
         Ok(offer_for_db(db, &req))
     })
@@ -957,6 +984,22 @@ pub(crate) async fn record_answer(
     remember: bool,
     origin: &str,
 ) {
+    record_answer_limits(server, tool, input, project_path, project_name, approved, remember, origin, &[]).await;
+}
+
+/// [`record_answer`] for a card that showed Smart hard limits: a rule it makes waives exactly those.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_answer_limits(
+    server: &Server,
+    tool: &str,
+    input: &Value,
+    project_path: &str,
+    project_name: &str,
+    approved: bool,
+    remember: bool,
+    origin: &str,
+    hard_limits: &[HardLimitCategory],
+) {
     if !approved || !is_person_origin(origin) || project_name == "__assistant__" || project_path.is_empty() {
         return;
     }
@@ -968,13 +1011,14 @@ pub(crate) async fn record_answer(
         origin.to_owned(),
     );
     let now = jiff::Timestamp::now().as_millisecond();
+    let hard_limits = hard_limits.to_vec();
     let created = api::db(server.clone(), move |db| {
         let req = RememberRequest {
             tool: &tool,
             input: &input,
             project_path: &project_path,
             project_name: &project_name,
-            hard_limits: &[],
+            hard_limits: &hard_limits,
         };
         Ok(record_answer_db(db, &req, approved, remember, &origin, now)
             .is_some_and(|(_, created)| created))
