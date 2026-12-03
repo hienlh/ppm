@@ -37,6 +37,7 @@ export interface BashScriptApi {
   requests: ScriptedRequest[];
   prompts: string[];
   nextReplies: { match?: string; text: string }[];
+  scriptRules: { match: string; script: string }[];
 }
 
 const enc = new TextEncoder();
@@ -134,6 +135,7 @@ export function startBashScriptApi(): BashScriptApi {
   const requests: ScriptedRequest[] = [];
   const prompts: string[] = [];
   const nextReplies: { match?: string; text: string }[] = [];
+  const scriptRules: { match: string; script: string }[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -173,12 +175,18 @@ export function startBashScriptApi(): BashScriptApi {
         const [queued] = nextReplies.splice(nextIdx, 1);
         return reply({ type: "text", text: queued!.text });
       }
+      const parseScript = (txt: string): ToolCall[] =>
+        [...txt.matchAll(/^(RUN|PS|EDIT|TOOL|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|VAULTTOOL|TABTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!));
       let scriptAt = -1;
       let calls: ToolCall[] = [];
       messages.forEach((m, i) => {
-        const found = m.role === "user"
-          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|TOOL|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|VAULTTOOL|TABTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
-          : [];
+        if (m.role !== "user") return;
+        const txt = textOf(m.content);
+        let found = parseScript(txt);
+        if (!found.length) {
+          const rule = scriptRules.find((r) => txt.includes(r.match));
+          if (rule) found = parseScript(rule.script);
+        }
         if (found.length) [scriptAt, calls] = [i, found];
       });
       const echoOf = (txt: string) => [...txt.matchAll(/^ECHO: (.*)$/gm)].map((m) => m[1]!);
@@ -201,5 +209,5 @@ export function startBashScriptApi(): BashScriptApi {
       return reply({ type: "text", text: followup ? "FOLLOW-UP RECEIVED" : "DONE" });
     },
   });
-  return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests, prompts, nextReplies };
+  return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests, prompts, nextReplies, scriptRules };
 }

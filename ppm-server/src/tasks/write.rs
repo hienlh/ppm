@@ -231,9 +231,6 @@ pub(super) fn record_with(
     )?;
     Ok(db.last_insert_rowid())
 }
-fn record(db: &Connection, id: &str, key: &str, kind: &str, changes: &[Value], now: i64) -> R<i64> {
-    record_with(db, id, key, kind, changes, now, &WriteActor::ppm_user())
-}
 pub(crate) fn create_row_with(
     db: &Connection,
     key: &str,
@@ -241,7 +238,7 @@ pub(crate) fn create_row_with(
     now: i64,
     actor: &WriteActor<'_>,
 ) -> R<(String, i64)> {
-    let mut values = super::input::normalize(db, key, b, &Value::Null, now)?;
+    let mut values = super::input::normalize_with_actor(db, key, b, &Value::Null, now, actor.label)?;
     let title = get(&values, &Value::Null, "title")
         .as_str()
         .ok_or_else(|| api::bad("title is required"))?;
@@ -394,7 +391,7 @@ pub(crate) fn patch_row_with(
     now: i64,
 ) -> R<Option<i64>> {
     let key = current["projectKey"].as_str().unwrap();
-    let mut values = super::input::normalize(db, key, b, current, now)?;
+    let mut values = super::input::normalize_with_actor(db, key, b, current, now, actor.label)?;
     let urgency = get(&values, current, "urgency").as_str().unwrap();
     let importance = get(&values, current, "importance").as_str().unwrap();
     if current["urgency"] != urgency || current["importance"] != importance {
@@ -571,6 +568,18 @@ async fn edit(s: Server, id: String, bytes: Bytes, action: Action) -> Reply {
 }
 
 fn move_rank(db: &Connection, t: &Value, b: &Value) -> R<bool> {
+    let now = jiff::Timestamp::now().as_millisecond();
+    move_rank_with(db, t, b, now, &WriteActor::ppm_user())?;
+    Ok(true)
+}
+
+pub(crate) fn move_rank_with(
+    db: &Connection,
+    t: &Value,
+    b: &Value,
+    now: i64,
+    actor: &WriteActor<'_>,
+) -> R<i64> {
     let id = t["id"].as_str().unwrap();
     let before = b["beforeId"].as_str().filter(|s| !s.is_empty());
     let after = b["afterId"].as_str().filter(|s| !s.is_empty());
@@ -617,18 +626,17 @@ fn move_rank(db: &Connection, t: &Value, b: &Value) -> R<bool> {
         (None, Some(b)) => b - 1.,
         _ => 1.,
     };
-    let now = jiff::Timestamp::now().as_millisecond();
     db.execute(
         "UPDATE tasks SET rank=?,revision=revision+1,updated_at=? WHERE id=?",
         params![rank, now, id],
     )?;
-    record(
+    record_with(
         db,
         id,
         t["projectKey"].as_str().unwrap(),
         "reordered",
         &[json!({"field":"rank","before":t["rank"],"after":rank})],
         now,
-    )?;
-    Ok(true)
+        actor,
+    )
 }

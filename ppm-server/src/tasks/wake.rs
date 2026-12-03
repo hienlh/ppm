@@ -329,6 +329,15 @@ pub(crate) enum Outcome {
     Error(String),
 }
 
+pub(crate) enum DeliveryOutcome {
+    Sent { session: String, delivered: &'static str },
+    NoSession,
+    Nothing,
+    Busy,
+    Budget(String),
+    Error(String),
+}
+
 /// What a wake needs once the news is read and the budget has room: the manager, the text, and how to undo the counting.
 struct Ready {
     manager: String,
@@ -338,7 +347,13 @@ struct Ready {
     cursor: (i64, i64),
 }
 
-fn prepare(db: &mut Connection, key: &str, by_user: bool, now: i64) -> Result<Result<Ready, Outcome>, api::Failure> {
+fn prepare_with(
+    db: &mut Connection,
+    key: &str,
+    actor_label: &str,
+    by_user: bool,
+    now: i64,
+) -> Result<Result<Ready, Outcome>, api::Failure> {
     let Some(manager) = db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [key], |r| r.get::<_, String>(0)).optional()? else {
         return Ok(Err(Outcome::NoSession));
     };
@@ -363,33 +378,67 @@ fn prepare(db: &mut Connection, key: &str, by_user: bool, now: i64) -> Result<Re
         Ok(held) => held,
         Err(message) => return Ok(Err(Outcome::Budget(message))),
     };
-    let header = format!("PPM Tasks — {} asked PPM to tell you now about changes in {}:", neutralize_ppm_tags("You"), neutralize_ppm_tags(&project));
+    let header = format!(
+        "PPM Tasks — {} asked PPM to tell you now about changes in {}:",
+        neutralize_ppm_tags(actor_label),
+        neutralize_ppm_tags(&project)
+    );
     let text = std::iter::once(header).chain(lines).collect::<Vec<_>>().join("\n");
     Ok(Ok(Ready { manager, project, text, held, cursor: news.cursor }))
 }
 
-pub(crate) async fn wake_manager(s: Server, key: String) -> Result<Outcome, api::Failure> {
+#[cfg(test)]
+fn prepare(db: &mut Connection, key: &str, by_user: bool, now: i64) -> Result<Result<Ready, Outcome>, api::Failure> {
+    prepare_with(db, key, "You", by_user, now)
+}
+
+pub(crate) async fn wake_manager_with(
+    s: Server,
+    key: String,
+    actor_label: String,
+    by_user: bool,
+    unattended: bool,
+) -> Result<DeliveryOutcome, api::Failure> {
     let Some(_waking) = Waking::begin(&key) else {
-        return Ok(Outcome::Error("A wake of this manager is already on its way".into()));
+        return Ok(DeliveryOutcome::Error("A wake of this manager is already on its way".into()));
     };
     let now = jiff::Timestamp::now().as_millisecond();
     let key_for_prepare = key.clone();
-    let ready = api::db(s.clone(), move |db| prepare(db, &key_for_prepare, true, now)).await?;
+    let ready = api::db(s.clone(), move |db| prepare_with(db, &key_for_prepare, &actor_label, by_user, now)).await?;
     let ready = match ready {
         Ok(ready) => ready,
-        Err(outcome) => return Ok(outcome),
+        Err(Outcome::NoSession) => return Ok(DeliveryOutcome::NoSession),
+        Err(Outcome::Nothing) => return Ok(DeliveryOutcome::Nothing),
+        Err(Outcome::Budget(m)) => return Ok(DeliveryOutcome::Budget(m)),
+        Err(Outcome::Error(m)) => return Ok(DeliveryOutcome::Error(m)),
+        Err(Outcome::Sent(_)) => unreachable!(),
     };
     let Ready { manager, project, text, held, cursor } = ready;
-    match crate::chat::socket::send_project_turn(s.clone(), project, manager.clone(), text).await {
-        Ok(_) => {
+    match crate::chat::socket::send_project_turn_with_mode(s.clone(), project, manager.clone(), text, unattended).await {
+        Ok(delivered) => {
             api::db(s, move |db| Ok(advance(db, &key, cursor)?)).await?;
-            Ok(Outcome::Sent(manager))
+            Ok(DeliveryOutcome::Sent { session: manager, delivered })
         }
         Err(failure) => {
             api::db(s, move |db| Ok(budget::release(db, &held, jiff::Timestamp::now().as_millisecond())?)).await?;
-            Ok(Outcome::Error(failure.1))
+            if unattended && failure.0 == StatusCode::CONFLICT && failure.1 == "busy" {
+                Ok(DeliveryOutcome::Busy)
+            } else {
+                Ok(DeliveryOutcome::Error(failure.1))
+            }
         }
     }
+}
+
+pub(crate) async fn wake_manager(s: Server, key: String) -> Result<Outcome, api::Failure> {
+    Ok(match wake_manager_with(s, key, "You".into(), true, false).await? {
+        DeliveryOutcome::Sent { session, .. } => Outcome::Sent(session),
+        DeliveryOutcome::NoSession => Outcome::NoSession,
+        DeliveryOutcome::Nothing => Outcome::Nothing,
+        DeliveryOutcome::Busy => Outcome::Error("busy".into()),
+        DeliveryOutcome::Budget(e) => Outcome::Budget(e),
+        DeliveryOutcome::Error(e) => Outcome::Error(e),
+    })
 }
 
 pub(super) async fn notify_manager(State(s): State<Server>, bytes: Bytes) -> Result<(StatusCode, Json<Value>), api::Failure> {

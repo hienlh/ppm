@@ -39,6 +39,17 @@ pub(super) fn normalize(
     current: &Value,
     now: i64,
 ) -> R<Vec<(String, Value)>> {
+    normalize_with_actor(db, key, b, current, now, "You")
+}
+
+pub(super) fn normalize_with_actor(
+    db: &Connection,
+    key: &str,
+    b: &Value,
+    current: &Value,
+    now: i64,
+    actor_label: &str,
+) -> R<Vec<(String, Value)>> {
     let mut out = Vec::new();
     for (k, max) in [
         ("title", 200),
@@ -160,7 +171,7 @@ pub(super) fn normalize(
     if let Some(v) = b.get("workingSessionId") {
         let id = text("workingSessionId", v, 200, !v.is_null())?;
         if let Some(id) = id.as_str() {
-            let session=db.query_row("SELECT p.path,p.name,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s JOIN projects p ON p.name=s.project WHERE s.id=?",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()?;
+            let session=db.query_row("SELECT p.path,p.name,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id OR session_id=?1) FROM chat_sessions s JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1 LIMIT 1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()?;
             let Some((path, name, design)) = session else {
                 return Err(api::bad(format!(
                     "No PPM chat {id}: start the chat in PPM first"
@@ -214,7 +225,7 @@ pub(super) fn normalize(
         let result = if v.is_null() {
             Value::Null
         } else {
-            json!({"text":text("result",&v["text"],4000,true)?,"at":now,"by":"You"})
+            json!({"text":text("result",&v["text"],4000,true)?,"at":now,"by":actor_label})
         };
         out.push(("result".into(), result));
     }

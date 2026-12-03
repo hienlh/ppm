@@ -109,6 +109,30 @@ pub(super) async fn read(
     .await
 }
 
+pub(super) fn row_by_id(db: &Connection, history_id: i64) -> Result<Option<Value>, api::Failure> {
+    let Some(raw) = db
+        .query_row(&format!("{ENTRY} WHERE id=?"), [history_id], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_str(&raw)?))
+}
+
+pub(super) fn recent_for_task(
+    db: &Connection,
+    task_id: &str,
+    limit: usize,
+) -> Result<Vec<Value>, api::Failure> {
+    let mut stmt = db.prepare(&format!("{ENTRY} WHERE task_id=?1 ORDER BY id DESC LIMIT ?2"))?;
+    let rows = stmt.query_map(rusqlite::params![task_id, limit as i64], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(serde_json::from_str(&r?)?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn undo_in_tx(
     tx: &Connection,
     chats: &crate::chat::socket::Chats,
@@ -116,13 +140,30 @@ pub(crate) fn undo_in_tx(
     via: &str,
     now: i64,
 ) -> Result<Result<(Value, bool), (StatusCode, &'static str, String)>, api::Failure> {
-    let Some(raw) = tx
-        .query_row(&format!("{ENTRY} WHERE id=?"), [history], |r| r.get::<_, String>(0))
-        .optional()?
-    else {
+    let actor = write::WriteActor {
+        kind: "user",
+        session_id: None,
+        label: "You",
+        via,
+        unattended: false,
+        reason: None,
+    };
+    match undo_in_tx_with(tx, chats, history, now, &actor)? {
+        Ok((task, _undo_id, manager)) => Ok(Ok((task, manager))),
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+pub(crate) fn undo_in_tx_with(
+    tx: &Connection,
+    chats: &crate::chat::socket::Chats,
+    history: i64,
+    now: i64,
+    actor: &write::WriteActor<'_>,
+) -> Result<Result<(Value, i64, bool), (StatusCode, &'static str, String)>, api::Failure> {
+    let Some(h) = row_by_id(tx, history)? else {
         return Ok(Err((StatusCode::NOT_FOUND, "not_found", "History entry not found".into())));
     };
-    let h: Value = serde_json::from_str(&raw)?;
     let id = h["taskId"].as_str().unwrap_or("");
     let key = h["projectKey"].as_str().unwrap();
     let task = list::related(tx, chats, Some(id), None, true)?.pop().unwrap_or(Value::Null);
@@ -155,14 +196,27 @@ pub(crate) fn undo_in_tx(
     let changes = write::apply(tx, key, id, &values, &task, now)?;
     tx.execute("UPDATE tasks SET revision=revision+1,updated_at=? WHERE id=?", rusqlite::params![now, id])?;
     tx.execute(
-        "INSERT INTO task_history(task_id,project_key,at,actor_kind,actor_label,via,kind,changes_json,undo_of)
-            VALUES(?,?,?,'user','You',?,'undo',?,?)",
-        rusqlite::params![id, key, now, via, json!(changes).to_string(), history],
+        "INSERT INTO task_history(task_id,project_key,at,actor_kind,actor_session_id,actor_label,via,unattended,kind,changes_json,reason,undo_of)
+            VALUES(?,?,?,?,?,?,?,?,'undo',?,?,?)",
+        rusqlite::params![
+            id,
+            key,
+            now,
+            actor.kind,
+            actor.session_id,
+            actor.label,
+            actor.via,
+            actor.unattended as i64,
+            json!(changes).to_string(),
+            actor.reason,
+            history
+        ],
     )?;
-    tx.execute("UPDATE task_history SET undone_by=? WHERE id=?", rusqlite::params![tx.last_insert_rowid(), history])?;
+    let undo_id = tx.last_insert_rowid();
+    tx.execute("UPDATE task_history SET undone_by=? WHERE id=?", rusqlite::params![undo_id, history])?;
     let task = list::related(tx, chats, Some(id), None, true)?.pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let manager: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)", [key], |r| r.get(0))?;
-    Ok(Ok((task, manager)))
+    Ok(Ok((task, undo_id, manager)))
 }
 
 pub(super) async fn undo(State(s): State<Server>, Path(history): Path<i64>) -> Reply {

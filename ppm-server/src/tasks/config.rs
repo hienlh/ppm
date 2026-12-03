@@ -9,17 +9,61 @@ fn invalid(message: impl Into<String>) -> api::Failure {
     api::Failure(StatusCode::BAD_REQUEST, message.into())
 }
 
-fn history(db: &Connection, key: &str, field: &str, before: Value, after: Value) -> Result<()> {
+fn history_with(
+    db: &Connection,
+    key: &str,
+    field: &str,
+    before: Value,
+    after: Value,
+    actor: &write::WriteActor<'_>,
+) -> Result<()> {
     let changes = json!([{"field":field,"before":before,"after":after}]);
     db.execute(
-        "INSERT INTO task_history(project_key,at,actor_kind,actor_label,via,kind,changes_json)
-        VALUES(?,?,'user','You','ppm','project',?)",
+        "INSERT INTO task_history(project_key,at,actor_kind,actor_session_id,actor_label,via,unattended,kind,changes_json,reason)
+        VALUES(?,?,?,?,?,?,?,'project',?,?)",
         params![
             key,
             jiff::Timestamp::now().as_millisecond(),
-            changes.to_string()
+            actor.kind,
+            actor.session_id,
+            actor.label,
+            actor.via,
+            actor.unattended as i64,
+            changes.to_string(),
+            actor.reason
         ],
     )?;
+    Ok(())
+}
+
+fn history(db: &Connection, key: &str, field: &str, before: Value, after: Value) -> Result<()> {
+    history_with(db, key, field, before, after, &write::WriteActor::ppm_user())
+}
+
+pub(super) fn set_check_interval_with(
+    db: &Connection,
+    key: &str,
+    value: &Value,
+    actor: &write::WriteActor<'_>,
+) -> Result<()> {
+    let next = value
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && (5.0..=240.0).contains(n))
+        .ok_or_else(|| {
+            invalid("The check interval must be a whole number of minutes from 5 to 240")
+        })? as i64;
+    let old: i64 = db.query_row(
+        "SELECT check_interval_min FROM task_projects WHERE project_key=?",
+        [key],
+        |r| r.get(0),
+    )?;
+    if old != next {
+        db.execute(
+            "UPDATE task_projects SET check_interval_min=? WHERE project_key=?",
+            params![next, key],
+        )?;
+        history_with(db, key, "checkIntervalMin", json!(old), json!(next), actor)?;
+    }
     Ok(())
 }
 
@@ -64,24 +108,7 @@ fn change(db: &Connection, key: &str, body: &Value, enabled: bool) -> Result<()>
         }
     }
     if let Some(value) = body.get("checkIntervalMin") {
-        let next = value
-            .as_f64()
-            .filter(|n| n.fract() == 0.0 && (5.0..=240.0).contains(n))
-            .ok_or_else(|| {
-                invalid("The check interval must be a whole number of minutes from 5 to 240")
-            })? as i64;
-        let old: i64 = db.query_row(
-            "SELECT check_interval_min FROM task_projects WHERE project_key=?",
-            [key],
-            |r| r.get(0),
-        )?;
-        if old != next {
-            db.execute(
-                "UPDATE task_projects SET check_interval_min=? WHERE project_key=?",
-                params![next, key],
-            )?;
-            history(db, key, "checkIntervalMin", json!(old), json!(next))?;
-        }
+        set_check_interval_with(db, key, value, &write::WriteActor::ppm_user())?;
     }
     configure_definitions(db, key, body)
 }
@@ -199,6 +226,16 @@ fn configure_definitions(db: &Connection, key: &str, body: &Value) -> Result<()>
     Ok(())
 }
 fn status(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()> {
+    status_with(db, key, action, input, &write::WriteActor::ppm_user())
+}
+
+pub(super) fn status_with(
+    db: &Connection,
+    key: &str,
+    action: &str,
+    input: &Value,
+    actor: &write::WriteActor<'_>,
+) -> Result<()> {
     seed(db, key)?;
     let rows = config_rows(db, STATUSES, key)?;
     let adding = action == "add";
@@ -245,7 +282,7 @@ fn status(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()>
             db.execute("UPDATE tasks SET status_id=?,closed_at=CASE WHEN ? THEN coalesce(closed_at,?) END,updated_at=?,revision=revision+1 WHERE status_id=?",params![replacement,closed,now,now,id])?;
         }
         db.execute("DELETE FROM task_statuses WHERE id=?", [&id])?;
-        history(db, key, "status.delete", before, json!(replacement))?;
+        history_with(db, key, "status.delete", before, json!(replacement), actor)?;
     } else {
         let name = checked_name(input.get("name").unwrap_or(&before["name"]), 60)?;
         if rows.iter().any(|r| {
@@ -304,7 +341,7 @@ fn status(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()>
             after["position"] = json!(pos);
             after["projectKey"] = json!(key);
         }
-        history(
+        history_with(
             db,
             key,
             if adding {
@@ -314,6 +351,7 @@ fn status(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()>
             },
             before,
             after,
+            actor,
         )?;
     }
     for (group, message) in [
@@ -337,6 +375,16 @@ fn status(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()>
 }
 
 fn member(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()> {
+    member_with(db, key, action, input, &write::WriteActor::ppm_user())
+}
+
+pub(super) fn member_with(
+    db: &Connection,
+    key: &str,
+    action: &str,
+    input: &Value,
+    actor: &write::WriteActor<'_>,
+) -> Result<()> {
     let rows = config_rows(db, MEMBERS, key)?;
     let adding = action == "add";
     let id = if adding {
@@ -387,7 +435,7 @@ fn member(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()>
     let slack = opt("slackUserId");
     db.execute("INSERT INTO task_members(id,project_key,name,jira_account_id,github_login,slack_user_id,position,archived_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,jira_account_id=excluded.jira_account_id,github_login=excluded.github_login,slack_user_id=excluded.slack_user_id,position=excluded.position,archived_at=excluded.archived_at",params![id,key,name,jira,github,slack,pos,archived])?;
     let after = json!({"id":id,"projectKey":key,"name":name,"jiraAccountId":jira,"githubLogin":github,"slackUserId":slack,"position":pos,"archivedAt":archived});
-    history(
+    history_with(
         db,
         key,
         if adding {
@@ -397,10 +445,21 @@ fn member(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()>
         },
         before,
         after,
+        actor,
     )
 }
 
 fn field(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()> {
+    field_with(db, key, action, input, &write::WriteActor::ppm_user())
+}
+
+pub(super) fn field_with(
+    db: &Connection,
+    key: &str,
+    action: &str,
+    input: &Value,
+    actor: &write::WriteActor<'_>,
+) -> Result<()> {
     let rows = config_rows(db, FIELDS, key)?;
     let id = if action == "delete" {
         input
@@ -425,7 +484,7 @@ fn field(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()> 
             "DELETE FROM task_field_defs WHERE project_key=? AND key=?",
             params![key, id],
         )?;
-        return history(db, key, "field.delete", before, Value::Null);
+        return history_with(db, key, "field.delete", before, Value::Null, actor);
     }
     if matches!(id, "constructor" | "prototype" | "__proto__")
         || id.is_empty()
@@ -466,11 +525,12 @@ fn field(db: &Connection, key: &str, action: &str, input: &Value) -> Result<()> 
         .or(before["position"].as_i64())
         .unwrap_or(rows.len() as i64);
     db.execute("INSERT INTO task_field_defs(project_key,key,label,type,options_json,position) VALUES(?,?,?,?,?,?) ON CONFLICT(project_key,key) DO UPDATE SET label=excluded.label,type=excluded.type,options_json=excluded.options_json,position=excluded.position",params![key,id,label,kind,options.as_ref().map(|o|json!(o).to_string()),pos])?;
-    history(
+    history_with(
         db,
         key,
         "field.upsert",
         before,
         json!({"projectKey":key,"key":id,"label":label,"type":kind,"options":options,"position":pos}),
+        actor,
     )
 }

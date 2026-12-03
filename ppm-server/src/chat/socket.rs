@@ -2563,6 +2563,46 @@ pub(crate) async fn send_project_turn(s:Server,project:String,session:String,tex
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"priority":"later","_systemTurn":true})).map_err(|e|api::bad(e.to_string()))
 }
 
+pub(crate) async fn send_project_turn_with_mode(
+    s: Server,
+    project: String,
+    session: String,
+    text: String,
+    unattended: bool,
+) -> Result<&'static str, api::Failure> {
+    let handle = open_session(
+        s,
+        project,
+        session,
+        Provider::Claude,
+        OpenPolicy::ExistingProject { allow_design: false },
+    )
+    .await?;
+    if unattended {
+        let busy = {
+            let state = handle.state.lock().unwrap();
+            state["phase"].as_str().unwrap_or("idle") != "idle"
+                || !state["pendingApproval"].is_null()
+                || handle.commands.capacity() < handle.commands.max_capacity()
+        };
+        if busy {
+            return Err(api::Failure(StatusCode::CONFLICT, "busy".into()));
+        }
+    }
+    let mut payload = json!({
+        "type": "message",
+        "clientMessageId": uuid::Uuid::new_v4().to_string(),
+        "content": text,
+        "priority": "later",
+        "_systemTurn": true,
+    });
+    if unattended {
+        payload["_turnOrigin"] = json!("watch");
+    }
+    let queued = handle.submit(payload).map_err(|e| api::bad(e.to_string()))?;
+    Ok(if queued { "queued" } else { "started" })
+}
+
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
     let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,OpenPolicy::ExistingProject { allow_design: true }).await?;
     s.collab_unread.add(sender,&id,delivery);
@@ -3200,20 +3240,27 @@ impl Turn {
     fn publish_end(&self,subtype:&str,stop:Option<Value>){
         use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
         let stop=stop.filter(|s|s["message"].is_string());
-        let preview=self.preview.lock().unwrap();
-        let session_id=preview.canonical.clone().unwrap_or_else(||self.id.clone());
+        let (session_id, final_text, origin) = {
+            let preview = self.preview.lock().unwrap();
+            (
+                preview.canonical.clone().unwrap_or_else(|| self.id.clone()),
+                (!preview.final_text.is_empty()).then(|| preview.final_text.clone()),
+                preview.origin.map(|o| o.channel().into()),
+            )
+        };
         let turn_still_running=!self.queue_paused && !self.queue.is_empty();
         if self.project=="__assistant__" && !turn_still_running{
             self.server.assistant_provenance.turn_ended(&session_id);
+            self.server.task_unattended.flush(&self.server, &session_id, Some(&self.id));
         }
         if let Some(ports)=ports::get(){
             let outcome=if self.cancel_origin.is_some(){Outcome::Stopped}
                 else if subtype.starts_with("error") || self.last_error.is_some(){Outcome::Failed}else{Outcome::Done};
             let _=ports.lifecycle.send(Lifecycle::TurnEnded{
                 session_id,outcome,
-                final_text:(!preview.final_text.is_empty()).then(||preview.final_text.clone()),error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
+                final_text,error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
                 turn_still_running,
-                origin:preview.origin.map(|o|o.channel().into()),
+                origin,
                 stop,
             });
         }
@@ -3546,6 +3593,7 @@ impl Turn {
                     if let (Some(old),Some(new))=(event["oldSessionId"].as_str(),event["newSessionId"].as_str()){
                         self.server.assistant_provenance.migrated(old,new);
                         self.server.full_mode.migrated(old,new);
+                        self.server.task_unattended.migrated(old,new);
                     }
                 }
                 _=>{}
@@ -5448,7 +5496,7 @@ impl Turn {
         let id = self.id.clone();
         let project = self.project.clone();
         let ppm_home = self.server.home.clone();
-        let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension, org_on) = api::db(self.server.clone(), move |db| {
+        let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension, org_on, task_attach) = api::db(self.server.clone(), move |db| {
             db.execute(
                 "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
                 rusqlite::params![id, project],
@@ -5490,10 +5538,11 @@ impl Turn {
                 |r| r.get::<_, bool>(0),
             )?;
             let org_on = crate::org::enabled(db).unwrap_or(false);
+            let task_attach = crate::tasks::mcp_tools::attach_for(db, &ai, &project, design, extension);
             let dirs = all_brain_dirs(db, &ppm_home);
             let stored = stored_agy_models(db);
             let cfg = ai["providers"]["antigravity"].clone();
-            Ok((ai, cfg, acp_id, dirs, stored, design, extension, org_on))
+            Ok((ai, cfg, acp_id, dirs, stored, design, extension, org_on, task_attach))
         })
         .await
         .map_err(|e| io::Error::other(e.1))?;
@@ -5616,7 +5665,7 @@ impl Turn {
 
             let ppm_tools = !design && !extension && self.project != "__assistant__";
             let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
-            let sessions_on = ppm_tools && (org_on || crate::collab::any_enabled(&ai) || crate::collab::schedules::any_enabled(&ai));
+            let sessions_on = ppm_tools && (org_on || crate::collab::any_enabled(&ai) || crate::collab::schedules::any_enabled(&ai) || task_attach);
             let mut spec_access = if specs_on || sessions_on {
                 Some(crate::specs::mcp::Access::new_scoped(
                     &self.server,
