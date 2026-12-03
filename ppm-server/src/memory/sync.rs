@@ -11,8 +11,9 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) async fn run(State(s): State<Server>) -> api::Reply {
-    let projects = api::db(s.clone(), |db| {
-        if public(&prepare::config(db)?)["enabled"] != true {
+    let (ai, projects) = api::db(s.clone(), |db| {
+        let ai = prepare::config(db)?;
+        if public(&ai)["enabled"] != true {
             return Err(api::Failure(
                 StatusCode::CONFLICT,
                 "PPM memory is off".into(),
@@ -22,19 +23,11 @@ pub(super) async fn run(State(s): State<Server>) -> api::Reply {
         let projects = q
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(projects)
+        Ok((ai, projects))
     })
     .await?;
-    let mut result = status::dispatch(&s, json!({"projects":projects})).await?;
-    if let Some(events) = result.0["data"]
-        .as_object_mut()
-        .and_then(|v| v.remove("events"))
-    {
-        for event in events.as_array().into_iter().flatten() {
-            let _ = s.events.send(event.to_string());
-        }
-    }
-    Ok(result)
+    let result = s.memory_host.sync_all(&s, &ai, projects).await?;
+    Ok(api::ok(result))
 }
 fn read(path: &Path) -> Result<String> {
     let file = crate::platform::open_regular_nofollow(path)?;

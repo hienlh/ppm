@@ -113,19 +113,26 @@ fn find(root: &std::path::Path, id: &str, scope: Option<&'static str>, project: 
     Ok(None)
 }
 
-fn search_tool(root: &std::path::Path, ai: &Value, project: Option<&str>, args: &Value) -> Result<Value, Refusal> {
+fn parse_search_args(
+    project: Option<&str>,
+    args: &Value,
+) -> Result<(String, &'static str, usize), Refusal> {
     let query = args["query"].as_str().map(str::trim).unwrap_or("");
     if query.is_empty() || js_len(query) > MAX_QUERY_CHARS {
         return Err(format!("`query` must be 1 to {MAX_QUERY_CHARS} characters."));
     }
     let mut limit = DEFAULT_SEARCH_LIMIT;
     if !args["limit"].is_null() {
-        limit = int(&args["limit"]).filter(|n| (1..=MAX_SEARCH_LIMIT).contains(n)).ok_or_else(|| format!("`limit` must be a whole number from 1 to {MAX_SEARCH_LIMIT}."))?;
+        limit = int(&args["limit"])
+            .filter(|n| (1..=MAX_SEARCH_LIMIT).contains(n))
+            .ok_or_else(|| format!("`limit` must be a whole number from 1 to {MAX_SEARCH_LIMIT}."))?;
     }
     let mut scope = "all";
     if !args["scope"].is_null() {
         scope = match args["scope"].as_str() {
-            Some(s @ ("project" | "global" | "all")) => s,
+            Some("project") => "project",
+            Some("global") => "global",
+            Some("all") => "all",
             _ => return Err("`scope` must be \"project\", \"global\" or \"all\".".into()),
         };
     }
@@ -135,31 +142,88 @@ fn search_tool(root: &std::path::Path, ai: &Value, project: Option<&str>, args: 
         }
         scope = "global";
     }
-    // ppm-rs answers by keywords only: an embedding source the settings name is not used here (docs/deviations.md).
-    let reason = if matches!(ai["memory"]["embedding"]["source"].as_str(), None | Some("off")) {
-        "no embedding source is configured"
-    } else {
-        "embedding is not used by this server"
+    Ok((query.to_owned(), scope, limit as usize))
+}
+
+fn format_search_response(query: &str, response: &search::SearchResponse) -> Value {
+    let header = match response.mode {
+        search::SearchMode::Hybrid => "Search mode: keywords and meaning.".to_owned(),
+        search::SearchMode::Text => match response.reason.as_deref().filter(|r| !r.is_empty()) {
+            Some(reason) => format!("Search mode: keywords only ({reason})."),
+            None => "Search mode: keywords only.".to_owned(),
+        },
     };
-    let hits = search::find(root, project, query, scope, limit as usize).map_err(|e| format!("memory_search failed: {e}"))?;
-    let mut lines = vec![format!("Search mode: keywords only ({reason}).")];
+    let mut lines = vec![header];
     let shown_query: String = one_line(query).chars().take(80).collect();
-    if hits.is_empty() {
+    if response.results.is_empty() {
         lines.push(format!("No memory matches \"{shown_query}\"."));
-        return Ok(text_result(&lines.join("\n"), false));
+        return text_result(&lines.join("\n"), false);
     }
-    let row = |h: &search::Hit| format!("- {} · {} · {} · {} · {} — {}", h.id, h.scope, h.source, fixed2(h.score), one_line(&h.name), one_line(&h.description));
-    // Only results that hold the query's words are answers; the rest are whatever ranked next, and listed as such.
-    let strong: Vec<_> = hits.iter().filter(|h| h.strong).collect();
+    let row = |h: &search::Hit| {
+        format!(
+            "- {} · {} · {} · {} · {} — {}",
+            h.id,
+            h.scope,
+            h.source,
+            fixed2(h.score),
+            one_line(&h.name),
+            one_line(&h.description)
+        )
+    };
+    // Only results that hold the query's words or stand out by meaning are answers; the rest are whatever ranked next.
+    let strong: Vec<_> = response.results.iter().filter(|h| h.strong).collect();
     if !strong.is_empty() {
         lines.push("Memories (id · scope · source · score · name — description):".into());
         lines.extend(strong.into_iter().map(row));
     } else {
         lines.push(format!("No memory clearly matches \"{shown_query}\". The closest, probably unrelated (id · scope · source · score · name — description):"));
-        lines.extend(hits.iter().take(WEAK_SHOWN).map(row));
+        lines.extend(response.results.iter().take(WEAK_SHOWN).map(row));
     }
     lines.push("Read one with memory_read(id, scope).".into());
-    Ok(text_result(&lines.join("\n"), false))
+    text_result(&lines.join("\n"), false)
+}
+
+fn parse_host_search_response(v: &Value) -> Result<search::SearchResponse, Refusal> {
+    let mode = if v["mode"].as_str() == Some("hybrid") {
+        search::SearchMode::Hybrid
+    } else {
+        search::SearchMode::Text
+    };
+    let reason = v["reason"].as_str().map(str::to_owned);
+    let results = v["results"]
+        .as_array()
+        .ok_or_else(|| "memory_search failed: malformed response from memory host".to_owned())?
+        .iter()
+        .map(|h| search::Hit {
+            id: h["id"].as_str().unwrap_or("").to_owned(),
+            scope: h["scope"].as_str().unwrap_or("").to_owned(),
+            name: h["name"].as_str().unwrap_or("").to_owned(),
+            description: h["description"].as_str().unwrap_or("").to_owned(),
+            source: h["source"].as_str().unwrap_or("").to_owned(),
+            score: h["score"].as_f64().unwrap_or(0.0),
+            strong: h["strong"].as_bool().unwrap_or(false),
+        })
+        .collect();
+    Ok(search::SearchResponse {
+        mode,
+        reason,
+        results,
+    })
+}
+
+#[cfg(test)]
+fn search_tool(root: &std::path::Path, _ai: &Value, project: Option<&str>, args: &Value) -> Result<Value, Refusal> {
+    let (query, scope, limit) = parse_search_args(project, args)?;
+    let resp = search::find_hybrid(
+        root,
+        project,
+        &query,
+        scope,
+        limit,
+        Err("no embedding source is configured".to_owned()),
+    )
+    .map_err(|e| format!("memory_search failed: {e}"))?;
+    Ok(format_search_response(&query, &resp))
 }
 
 fn read_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Result<Value, Refusal> {
@@ -274,15 +338,34 @@ fn forget_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> R
 /// One memory tool call. A refusal is an error result with the reference's wording.
 pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -> Result<Value, Failure> {
     let project = project_of(s, session).await?.map(|p| p.path);
-    let root = crate::storage::data_home().map_err(|e| Failure(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("PPM memory is unavailable right now: {e}")))?.join("memory");
-    let (tool_name, ai, args, project_path) = (tool.to_owned(), ai.clone(), args.clone(), project.clone());
+    if tool == "memory_search" {
+        let (query, scope, limit) = match parse_search_args(project.as_deref(), args) {
+            Ok(parsed) => parsed,
+            Err(message) => return Ok(text_result(&message, true)),
+        };
+        let raw = match s
+            .memory_host
+            .search(s, ai, project.as_deref(), &query, scope, limit)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Ok(text_result(&format!("memory_search failed: {e}"), true)),
+        };
+        return Ok(match parse_host_search_response(&raw) {
+            Ok(resp) => format_search_response(&query, &resp),
+            Err(msg) => text_result(&msg, true),
+        });
+    }
+    let root = crate::storage::data_home()
+        .map_err(|e| Failure(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("PPM memory is unavailable right now: {e}")))?
+        .join("memory");
+    let (tool_name, args_owned, project_path) = (tool.to_owned(), args.clone(), project.clone());
     let done = tokio::task::spawn_blocking(move || -> Result<(Value, Option<&'static str>), Refusal> {
         let project = project_path.as_deref();
         match tool_name.as_str() {
-            "memory_search" => search_tool(&root, &ai, project, &args).map(|v| (v, None)),
-            "memory_read" => read_tool(&root, project, &args).map(|v| (v, None)),
-            "memory_write" => write_tool(&root, project, &args),
-            "memory_forget" => forget_tool(&root, project, &args),
+            "memory_read" => read_tool(&root, project, &args_owned).map(|v| (v, None)),
+            "memory_write" => write_tool(&root, project, &args_owned),
+            "memory_forget" => forget_tool(&root, project, &args_owned),
             other => Ok((text_result(&format!("Unknown tool: {other}"), true), None)),
         }
     })
@@ -291,9 +374,19 @@ pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args
     Ok(match done {
         Err(message) => text_result(&message, true),
         Ok((result, changed)) => {
-            // After a successful write or forget: the browser's memory views refresh.
+            // After a successful write or forget: reconcile index, queue embeddings, and notify browser.
             if let Some(scope) = changed {
-                let _ = s.events.send(json!({"type": "memory:changed", "projectPath": project.as_deref().unwrap_or(""), "scopes": [scope]}).to_string());
+                if let Err(e) = s
+                    .memory_host
+                    .written(s, ai, scope, project.as_deref())
+                    .await
+                {
+                    eprintln!("[memory-tools] after a memory write: {e}");
+                    let _ = s.events.send(
+                        json!({"type": "memory:changed", "projectPath": project.as_deref().unwrap_or(""), "scopes": [scope]})
+                            .to_string(),
+                    );
+                }
             }
             result
         }
@@ -351,5 +444,38 @@ mod tests {
         assert!(text(&gone.0).starts_with(&format!("Archived memory {id} (global)")) && gone.1 == Some("global"));
         let missing = forget_tool(r.path(), Some("/p"), &json!({"id":"m-nope"})).unwrap();
         assert_eq!((text(&missing.0).as_str(), missing.0["isError"].as_bool(), missing.1), ("No memory \"m-nope\" in this project's store or the global one.", Some(true), None));
+    }
+
+    #[test]
+    fn hybrid_search_header_matches_ts_exact_wording() {
+        let hybrid = format_search_response(
+            "ocean",
+            &search::SearchResponse {
+                mode: search::SearchMode::Hybrid,
+                reason: None,
+                results: vec![search::Hit {
+                    id: "m-1".into(),
+                    scope: "global".into(),
+                    name: "Voyage".into(),
+                    description: "crossing".into(),
+                    source: "ppm".into(),
+                    score: 1.0,
+                    strong: true,
+                }],
+            },
+        );
+        assert!(text(&hybrid).starts_with("Search mode: keywords and meaning.\n"));
+        let fallback = format_search_response(
+            "ocean",
+            &search::SearchResponse {
+                mode: search::SearchMode::Text,
+                reason: Some("embedding the query timed out after 3 s".into()),
+                results: vec![],
+            },
+        );
+        assert!(
+            text(&fallback)
+                .starts_with("Search mode: keywords only (embedding the query timed out after 3 s).\n")
+        );
     }
 }

@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, params_from_iter, Connection, Transaction};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,6 +9,154 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct IndexRow {
+    pub project_key: String,
+    pub id: String,
+    pub scope: String,
+    pub path: String,
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredVector {
+    pub project_key: String,
+    pub id: String,
+    pub revision: String,
+    pub vector: Vec<f32>,
+}
+
+/// Encodes `f32` vector as little-endian bytes (exact match with JS `Float32Array` buffer).
+pub(crate) fn encode_vector(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+/// Decodes little-endian `f32` bytes written by PPM (TS or Rust).
+pub(crate) fn decode_vector(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Some(out)
+}
+
+pub(crate) fn all_project_keys(root: &Path) -> Vec<String> {
+    let mut keys = vec!["global".to_owned()];
+    if let Ok(entries) = fs::read_dir(root.join("projects")) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if let Some(name) = entry.file_name().to_str() {
+                    keys.push(name.to_owned());
+                }
+            }
+        }
+    }
+    keys
+}
+
+pub(crate) fn list_active(db: &Connection, keys: &[String]) -> rusqlite::Result<Vec<IndexRow>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = vec!["?"; keys.len()].join(",");
+    let mut q = db.prepare(&format!(
+        "SELECT project_key,id,scope,path,name,description,source,revision FROM memories \
+         WHERE archived=0 AND project_key IN ({marks}) ORDER BY updated DESC, id"
+    ))?;
+    let rows = q.query_map(params_from_iter(keys), |r| {
+        Ok(IndexRow {
+            project_key: r.get(0)?,
+            id: r.get(1)?,
+            scope: r.get(2)?,
+            path: r.get(3)?,
+            name: r.get(4)?,
+            description: r.get(5)?,
+            source: r.get(6)?,
+            revision: r.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub(crate) fn get_vectors(
+    db: &Connection,
+    keys: &[String],
+    model: &str,
+) -> rusqlite::Result<Vec<StoredVector>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = vec!["?"; keys.len()].join(",");
+    let mut q = db.prepare(&format!(
+        "SELECT project_key,id,revision,data FROM vectors WHERE model=? AND project_key IN ({marks})"
+    ))?;
+    let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(keys.len() + 1);
+    args.push(model.to_owned().into());
+    args.extend(keys.iter().cloned().map(Into::into));
+    let rows = q.query_map(params_from_iter(args), |r| {
+        let project_key: String = r.get(0)?;
+        let id: String = r.get(1)?;
+        let revision: String = r.get(2)?;
+        let data: Vec<u8> = r.get(3)?;
+        Ok((project_key, id, revision, data))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (project_key, id, revision, data) = row?;
+        if let Some(vector) = decode_vector(&data) {
+            out.push(StoredVector {
+                project_key,
+                id,
+                revision,
+                vector,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn put_vector(
+    root: &Path,
+    project_key: &str,
+    id: &str,
+    scope: &str,
+    model: &str,
+    revision: &str,
+    vector: &[f32],
+) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let db = Connection::open(root.join("index.db"))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(include_str!("index.sql"))?;
+    let data = encode_vector(vector);
+    db.execute(
+        "INSERT OR REPLACE INTO vectors(id,scope,project_key,model,revision,dims,data) VALUES(?,?,?,?,?,?,?)",
+        params![id, scope, project_key, model, revision, vector.len() as i64, data],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_vectors_by_model(root: &Path, model: &str) -> Result<usize> {
+    let path = root.join("index.db");
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(include_str!("index.sql"))?;
+    Ok(db.execute("DELETE FROM vectors WHERE model=?", [model])?)
+}
 
 /// `đ`/`Đ` to `d`/`D`: FTS's `remove_diacritics` leaves `đ` alone (it is a letter, not a `d` with a mark), so "đồng bộ" would never
 /// meet "dong bo" without it. Applied to indexed text and to queries (`fold` in `memory-index.ts`).

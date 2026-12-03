@@ -1,4 +1,7 @@
 mod embedding;
+pub(crate) mod embed_queue;
+pub(crate) mod embedder;
+pub(crate) mod host;
 pub(crate) mod status;
 mod bounded;
 pub(crate) mod index;
@@ -102,22 +105,40 @@ async fn update(State(s): State<Server>, raw: Bytes) -> api::Reply {
         .ok()
         .filter(Value::is_object)
         .ok_or_else(|| api::bad("Expected a JSON object"))?;
+    let should_kick_trigger =
+        body.get("embedding").is_some() || body.get("enabled") == Some(&json!(true));
     let events = s.events.clone();
-    api::db(s,move|db|{
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut ai=prepare::config(&tx)?;
-        if ai["memory"].is_null(){ai["memory"]=json!({});}
-        if let Some(enabled)=body.get("enabled"){
-            if !enabled.is_boolean(){return Err(api::bad("enabled must be a boolean"))}
-            ai["memory"]["enabled"]=enabled.clone();
+    let (settings, ai) = api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut ai = prepare::config(&tx)?;
+        if ai["memory"].is_null() {
+            ai["memory"] = json!({});
         }
-        if let Some(fields)=body.get("embedding"){
-            ai["memory"]["embedding"]=merge_embedding(&ai["memory"]["embedding"],fields)?;
+        if let Some(enabled) = body.get("enabled") {
+            if !enabled.is_boolean() {
+                return Err(api::bad("enabled must be a boolean"));
+            }
+            ai["memory"]["enabled"] = enabled.clone();
         }
-        tx.execute("INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[ai.to_string()])?;
+        if let Some(fields) = body.get("embedding") {
+            ai["memory"]["embedding"] = merge_embedding(&ai["memory"]["embedding"], fields)?;
+        }
+        tx.execute(
+            "INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [ai.to_string()],
+        )?;
         tx.commit()?;
-        let settings=public(&ai);
-        let _=events.send(json!({"type":"memory:changed","settings":settings}).to_string());
-        Ok(api::ok(settings))
-    }).await
+        let settings = public(&ai);
+        Ok((settings, ai))
+    })
+    .await?;
+    let _ = s.memory_host.configure(&ai).await;
+    if settings["enabled"] == true && should_kick_trigger {
+        let s_kick = s.clone();
+        tokio::spawn(async move {
+            let _ = s_kick.memory_host.kick(&s_kick, None).await;
+        });
+    }
+    let _ = events.send(json!({"type":"memory:changed","settings":settings}).to_string());
+    Ok(api::ok(settings))
 }

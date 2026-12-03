@@ -1,13 +1,41 @@
-//! Memory search for the AI's `memory_search` (`memory-search.ts`, `memory-index.ts` of the pinned reference): full-text over name,
-//! description and body (bm25 weights 4, 2, 1, the query's words OR-ed, archived memories left out, scores relative to the top hit),
-//! plus a per-memory share of the query's words weighted by rarity, which decides whether a result is a real match. ppm-rs has no
-//! embeddings in the tool path, so the answer is always the text-only one the reference gives when no source is configured.
+//! Hybrid memory search (`src/services/memory/memory-search.ts` in TS `b22b8718`):
+//! full-text BM25 (weights 4, 2, 1, normalized relative to the top hit) fused with cosine
+//! similarity of current-model, current-revision vectors as `max(v, f) + 0.3 * min(v, f)`
+//! (missing side = 0).
+//!
+//! Strength (`strong` vs `weak`) is computed from two signals:
+//! - rarity-weighted query word coverage (`>= STRONG_COVERAGE = 0.3`), OR
+//! - similarity standing out above the store's distribution (`z >= STRONG_Z = 4.0`, when at least
+//!   `MIN_VECTORS_FOR_Z = 20` current vectors exist and `sd > 0`).
+//!
+//! Strong results sort first, then score descending, with stable ties keeping newest-first
+//! (`updated DESC, id`). Archived memories and stale-revision vectors are excluded.
+
 use regex::Regex;
 use rusqlite::{params_from_iter, Connection, OpenFlags};
 use std::{collections::HashMap, path::Path, sync::LazyLock};
 
 /// Share of the query's (rarity-weighted) words a memory must hold to match on words.
-const STRONG_COVERAGE: f64 = 0.3;
+pub(crate) const STRONG_COVERAGE: f64 = 0.3;
+/// How many standard deviations above the store's similarity a memory must stand to match on meaning.
+pub(crate) const STRONG_Z: f64 = 4.0;
+/// Below this many vectors a z-score says nothing; meaning alone then never makes a strong match.
+pub(crate) const MIN_VECTORS_FOR_Z: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchMode {
+    Hybrid,
+    Text,
+}
+
+impl SearchMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SearchMode::Hybrid => "hybrid",
+            SearchMode::Text => "text",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Hit {
@@ -20,137 +48,504 @@ pub(crate) struct Hit {
     pub strong: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SearchResponse {
+    pub mode: SearchMode,
+    pub reason: Option<String>,
+    pub results: Vec<Hit>,
+}
+
 /// The query's words, folded, as FTS sees them.
 fn terms(query: &str) -> Vec<String> {
     static SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\p{M}]+").unwrap());
-    SPLIT.split(&super::index::fold(query)).filter(|t| !t.is_empty()).map(str::to_owned).collect()
+    SPLIT
+        .split(&super::index::fold(query))
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn marks(n: usize) -> String {
     vec!["?"; n].join(",")
 }
 
+pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let (xf, yf) = (x as f64, y as f64);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na > 0.0 && nb > 0.0 {
+        dot / (na * nb).sqrt()
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn z_scores(sim: &HashMap<(String, String), f64>) -> HashMap<(String, String), f64> {
+    let mut out = HashMap::new();
+    if sim.len() < MIN_VECTORS_FOR_Z {
+        return out;
+    }
+    let n = sim.len() as f64;
+    let mean = sim.values().sum::<f64>() / n;
+    let variance = sim.values().map(|&s| (s - mean).powi(2)).sum::<f64>() / n;
+    let sd = variance.sqrt();
+    if sd == 0.0 {
+        return out;
+    }
+    for (k, &s) in sim {
+        out.insert(k.clone(), (s - mean) / sd);
+    }
+    out
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The stores a search covers: this project's (when there is one and the scope allows it) and the global one.
-pub(crate) fn find(root: &Path, project_path: Option<&str>, query: &str, scope: &str, limit: usize) -> Result<Vec<Hit>> {
-    let mut keys = vec![];
+pub(crate) fn keys_for_scope(project_path: Option<&str>, scope: &str) -> Vec<String> {
+    let mut keys = Vec::new();
     if let Some(path) = project_path.filter(|p| !p.is_empty() && scope != "global") {
         keys.push(super::status::project_key(path));
     }
     if scope != "project" {
         keys.push("global".to_owned());
     }
-    search(root, &keys, query, limit)
+    keys
 }
 
-/// Brings the index in line with the files, then answers. `keys` are the `project_key`s to look in.
-pub(crate) fn search(root: &Path, keys: &[String], query: &str, limit: usize) -> Result<Vec<Hit>> {
+/// Hybrid search across the project (when set and allowed by `scope`) and global stores.
+pub(crate) fn find_hybrid(
+    root: &Path,
+    project_path: Option<&str>,
+    query: &str,
+    scope: &str,
+    limit: usize,
+    query_vector: std::result::Result<(String, Vec<f32>), String>,
+) -> Result<SearchResponse> {
+    let keys = keys_for_scope(project_path, scope);
+    search_hybrid(root, &keys, query, limit, query_vector)
+}
+
+/// Brings the index in line with the files, then answers using hybrid or text-only scoring.
+pub(crate) fn search_hybrid(
+    root: &Path,
+    keys: &[String],
+    query: &str,
+    limit: usize,
+    query_vector: std::result::Result<(String, Vec<f32>), String>,
+) -> Result<SearchResponse> {
     super::index::reconcile(root)?;
+    let (mode, reason) = match &query_vector {
+        Ok(_) => (SearchMode::Hybrid, None),
+        Err(why) => (SearchMode::Text, Some(why.clone())),
+    };
+    if keys.is_empty() || limit == 0 {
+        return Ok(SearchResponse {
+            mode,
+            reason,
+            results: Vec::new(),
+        });
+    }
     let db = Connection::open_with_flags(root.join("index.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if keys.is_empty() {
-        return Ok(vec![]);
-    }
-    let marks = marks(keys.len());
+
     // Every active memory, newest first: the order a tie in score keeps.
-    let mut rows: Vec<(String, String, Hit)> = vec![];
-    {
-        let mut q = db.prepare(&format!("SELECT project_key,id,scope,name,description,source FROM memories WHERE archived=0 AND project_key IN ({marks}) ORDER BY updated DESC, id"))?;
-        let found = q.query_map(params_from_iter(keys), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, Hit { id: r.get(1)?, scope: r.get(2)?, name: r.get(3)?, description: r.get(4)?, source: r.get(5)?, score: 0.0, strong: false }))
-        })?;
-        for row in found {
-            rows.push(row?);
-        }
+    let rows = super::index::list_active(&db, keys)?;
+    if rows.is_empty() {
+        return Ok(SearchResponse {
+            mode,
+            reason,
+            results: Vec::new(),
+        });
     }
+
     let all = terms(query);
-    if all.is_empty() || limit == 0 {
-        return Ok(vec![]);
-    }
-    let expression = all.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR ");
+    let marks = marks(keys.len());
     let mut text: HashMap<(String, String), f64> = HashMap::new();
-    {
-        let mut q = db.prepare(&format!(
-            "SELECT m.project_key,m.id,bm25(memories_fts,4,2,1) AS rank FROM memories_fts JOIN memories m ON m.rid=memories_fts.rowid \
-             WHERE memories_fts MATCH ? AND m.archived=0 AND m.project_key IN ({marks}) ORDER BY rank LIMIT ?"
-        ))?;
-        let mut args: Vec<rusqlite::types::Value> = vec![expression.into()];
-        args.extend(keys.iter().map(|k| k.clone().into()));
-        args.push((rows.len() as i64).into());
-        let hits = q.query_map(params_from_iter(args), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))?;
-        let hits = hits.collect::<rusqlite::Result<Vec<_>>>()?;
-        let top = hits.first().map_or(0.0, |h| h.2);
-        for (key, id, rank) in hits {
-            text.insert((key, id), if top < 0.0 { rank / top } else { 1.0 });
-        }
-    }
-    // The share of the query each memory holds, each word weighted by its rarity among the active memories.
-    let mut unique: Vec<String> = vec![];
-    for t in all.iter().map(|t| t.to_lowercase()) {
-        if !unique.contains(&t) {
-            unique.push(t);
-        }
-    }
-    let total = rows.len() as f64;
+    // The FTS hits in the order SQLite ranked them: TS's `text` Map is iterated in this order when
+    // the query cannot be embedded, and the stable sort keeps it for equal strength and score.
+    let mut text_order: Vec<(String, String)> = Vec::new();
     let mut held: HashMap<(String, String), f64> = HashMap::new();
     let mut weight_of_all = 0.0;
-    let mut q = db.prepare(&format!(
-        "SELECT m.id,m.project_key FROM memories_fts JOIN memories m ON m.rid=memories_fts.rowid WHERE memories_fts MATCH ? AND m.archived=0 AND m.project_key IN ({marks})"
-    ))?;
-    for term in &unique {
-        let mut args: Vec<rusqlite::types::Value> = vec![format!("\"{term}\"").into()];
-        args.extend(keys.iter().map(|k| k.clone().into()));
-        let hits = q.query_map(params_from_iter(args), |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(0)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let weight = (1.0 + total / (hits.len() as f64 + 0.5)).ln();
-        weight_of_all += weight;
-        for hit in hits {
-            *held.entry(hit).or_insert(0.0) += weight;
+
+    if !all.is_empty() {
+        let expression = all
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        {
+            let mut q = db.prepare(&format!(
+                "SELECT m.project_key,m.id,bm25(memories_fts,4,2,1) AS rank \
+                 FROM memories_fts JOIN memories m ON m.rid=memories_fts.rowid \
+                 WHERE memories_fts MATCH ? AND m.archived=0 AND m.project_key IN ({marks}) \
+                 ORDER BY rank LIMIT ?"
+            ))?;
+            let mut args: Vec<rusqlite::types::Value> = vec![expression.into()];
+            args.extend(keys.iter().map(|k| k.clone().into()));
+            args.push((rows.len() as i64).into());
+            let hits = q
+                .query_map(params_from_iter(args), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let top = hits.first().map_or(0.0, |h| h.2);
+            for (key, id, rank) in hits {
+                let k = (key, id);
+                if text.insert(k.clone(), if top < 0.0 { rank / top } else { 1.0 }).is_none() {
+                    text_order.push(k);
+                }
+            }
+        }
+        // Rarity-weighted share of the query's unique words held by each memory.
+        let mut unique: Vec<String> = Vec::new();
+        for t in all.iter().map(|t| t.to_lowercase()) {
+            if !unique.contains(&t) {
+                unique.push(t);
+            }
+        }
+        let total = rows.len() as f64;
+        let mut q = db.prepare(&format!(
+            "SELECT m.id,m.project_key FROM memories_fts JOIN memories m ON m.rid=memories_fts.rowid \
+             WHERE memories_fts MATCH ? AND m.archived=0 AND m.project_key IN ({marks})"
+        ))?;
+        for term in &unique {
+            let mut args: Vec<rusqlite::types::Value> = vec![format!("\"{term}\"").into()];
+            args.extend(keys.iter().map(|k| k.clone().into()));
+            let hits = q
+                .query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(1)?, r.get::<_, String>(0)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let weight = (1.0 + total / (hits.len() as f64 + 0.5)).ln();
+            weight_of_all += weight;
+            for hit in hits {
+                *held.entry(hit).or_insert(0.0) += weight;
+            }
         }
     }
-    let mut scored: Vec<Hit> = vec![];
-    for (key, id, mut hit) in rows {
-        let k = (key, id);
-        let Some(f) = text.get(&k) else { continue };
-        hit.score = *f;
-        hit.strong = if weight_of_all > 0.0 { held.get(&k).copied().unwrap_or(0.0) / weight_of_all } else { 0.0 } >= STRONG_COVERAGE;
-        scored.push(hit);
+
+    let strong_by_words = |k: &(String, String)| -> bool {
+        if weight_of_all > 0.0 {
+            held.get(k).copied().unwrap_or(0.0) / weight_of_all >= STRONG_COVERAGE
+        } else {
+            false
+        }
+    };
+
+    let mut scored: Vec<Hit> = Vec::new();
+    match &query_vector {
+        Ok((model, q_vec)) => {
+            let row_rev: HashMap<(String, String), &str> = rows
+                .iter()
+                .map(|r| ((r.project_key.clone(), r.id.clone()), r.revision.as_str()))
+                .collect();
+            let mut sim: HashMap<(String, String), f64> = HashMap::new();
+            for v in super::index::get_vectors(&db, keys, model)? {
+                let k = (v.project_key, v.id);
+                // Only current-revision vectors of active memories with matching dimensions count.
+                if row_rev.get(&k).copied() != Some(v.revision.as_str())
+                    || v.vector.len() != q_vec.len()
+                {
+                    continue;
+                }
+                sim.insert(k, cosine(q_vec, &v.vector));
+            }
+            let stands_out = z_scores(&sim);
+            for row in rows {
+                let k = (row.project_key, row.id.clone());
+                let v_opt = sim.get(&k).copied();
+                let f_opt = text.get(&k).copied();
+                if v_opt.is_none() && f_opt.is_none() {
+                    continue;
+                }
+                let v = v_opt.unwrap_or(0.0);
+                let f = f_opt.unwrap_or(0.0);
+                let score = v.max(f) + 0.3 * v.min(f);
+                let strong = strong_by_words(&k)
+                    || stands_out.get(&k).is_some_and(|&z| z >= STRONG_Z);
+                scored.push(Hit {
+                    id: row.id,
+                    scope: row.scope,
+                    name: row.name,
+                    description: row.description,
+                    source: row.source,
+                    score,
+                    strong,
+                });
+            }
+        }
+        Err(_) => {
+            // Text only: rows in FTS rank order (TS walks `text`), not in `list_active`'s recency order.
+            let mut by_key: HashMap<(String, String), super::index::IndexRow> = rows
+                .into_iter()
+                .map(|r| ((r.project_key.clone(), r.id.clone()), r))
+                .collect();
+            for k in text_order {
+                let Some(row) = by_key.remove(&k) else {
+                    continue;
+                };
+                let f = text[&k];
+                scored.push(Hit {
+                    id: row.id,
+                    scope: row.scope,
+                    name: row.name,
+                    description: row.description,
+                    source: row.source,
+                    score: f,
+                    strong: strong_by_words(&k),
+                });
+            }
+        }
     }
-    // Strong results first, then by score; the sort is stable, so equal ones keep newest-first.
-    scored.sort_by(|a, b| b.strong.cmp(&a.strong).then(b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)));
+
+    // Strong results first, then by score; stable sort keeps newest-first ties.
+    scored.sort_by(|a, b| {
+        b.strong
+            .cmp(&a.strong)
+            .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+    });
     scored.truncate(limit);
-    Ok(scored)
+    Ok(SearchResponse {
+        mode,
+        reason,
+        results: scored,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn search(root: &Path, keys: &[String], query: &str, limit: usize) -> Result<Vec<Hit>> {
+    Ok(search_hybrid(
+        root,
+        keys,
+        query,
+        limit,
+        Err("no embedding source is configured".to_owned()),
+    )?
+    .results)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::store::{write_tool, Input};
+    use crate::memory::{
+        index,
+        store::{write_tool, Input},
+    };
 
-    fn save(root: &Path, name: &str, description: &str, body: &str) -> String {
-        write_tool(root, &Input { id: None, scope: "global", project_path: None, name, description, ty: "user", body }, None).unwrap().0.id
+    fn save(root: &Path, name: &str, description: &str, body: &str) -> (String, String) {
+        let rec = write_tool(
+            root,
+            &Input {
+                id: None,
+                scope: "global",
+                project_path: None,
+                name,
+                description,
+                ty: "user",
+                body,
+            },
+            None,
+        )
+        .unwrap()
+        .0;
+        (rec.id, rec.revision)
     }
 
     #[test]
     fn words_find_a_memory_and_a_query_of_unknown_words_finds_nothing_strong() {
         let root = tempfile::tempdir().unwrap();
-        let deploy = save(root.path(), "Deploy restart", "how to restart the live PPM", "Never restart ppm.service from inside a chat.");
-        save(root.path(), "Android emulator", "running tests on the emulator", "Use the pixel image.");
+        let (deploy, _) = save(
+            root.path(),
+            "Deploy restart",
+            "how to restart the live PPM",
+            "Never restart ppm.service from inside a chat.",
+        );
+        save(
+            root.path(),
+            "Android emulator",
+            "running tests on the emulator",
+            "Use the pixel image.",
+        );
         let keys = vec!["global".to_owned()];
         let hits = search(root.path(), &keys, "restart deploy", 10).unwrap();
-        assert_eq!((hits[0].id.as_str(), hits[0].strong, hits[0].score), (deploy.as_str(), true, 1.0));
+        assert_eq!(
+            (hits[0].id.as_str(), hits[0].strong, hits[0].score),
+            (deploy.as_str(), true, 1.0)
+        );
         assert!(search(root.path(), &keys, "zzzz qqqq", 10).unwrap().is_empty());
         // `đ` meets `d`, and FTS syntax in a query is only text.
-        let dong = save(root.path(), "đồng bộ", "dong bo memory", "x");
+        let (dong, _) = save(root.path(), "đồng bộ", "dong bo memory", "x");
         assert_eq!(search(root.path(), &keys, "dong bo", 10).unwrap()[0].id, dong);
         assert!(search(root.path(), &keys, "\"restart\" AND (", 10).is_ok());
     }
 
     #[test]
+    fn text_mode_keeps_fts_encounter_order_while_hybrid_keeps_recency_order() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, _) = save(root.path(), "Twin note", "same words", "identical indexed text");
+        let (b, _) = save(root.path(), "Twin note", "same words", "identical indexed text");
+        index::reconcile(root.path()).unwrap();
+        let keys = vec!["global".to_owned()];
+        let path = root.path().join("index.db");
+
+        // The id SQLite ranks first for the query (equal bm25: its own tie order), and the other one.
+        let db = Connection::open(&path).unwrap();
+        let fts_first: String = db
+            .query_row(
+                "SELECT m.id FROM memories_fts JOIN memories m ON m.rid=memories_fts.rowid \
+                 WHERE memories_fts MATCH '\"identical\"' ORDER BY bm25(memories_fts,4,2,1) LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let newest = if fts_first == a { b.clone() } else { a.clone() };
+        // Opposing recency: the one FTS does not rank first is the newest.
+        db.execute("UPDATE memories SET updated='2026-01-01T00:00:00.000Z'", []).unwrap();
+        db.execute("UPDATE memories SET updated='2026-06-01T00:00:00.000Z' WHERE id=?", [&newest]).unwrap();
+        drop(db);
+        assert_ne!(fts_first, newest);
+        assert_eq!(index::list_active(&Connection::open(&path).unwrap(), &keys).unwrap()[0].id, newest);
+
+        // Text only (no embedder): TS walks its FTS hits, so the FTS-first memory wins the tie.
+        let text = search(root.path(), &keys, "identical", 1).unwrap();
+        assert_eq!(text[0].id, fts_first, "text mode must keep FTS encounter order");
+        let all = search(root.path(), &keys, "identical", 10).unwrap();
+        assert_eq!(all[0].id, fts_first);
+
+        // Hybrid walks `rows` (newest first): with equal fused scores the newest memory wins.
+        let hybrid = search_hybrid(
+            root.path(),
+            &keys,
+            "identical",
+            1,
+            Ok(("api:http://test#m".to_owned(), vec![1.0, 0.0])),
+        )
+        .unwrap();
+        assert_eq!(hybrid.results[0].id, newest, "hybrid mode must keep recency order");
+    }
+
+    #[test]
     fn an_archived_memory_is_never_found() {
         let root = tempfile::tempdir().unwrap();
-        let id = save(root.path(), "Old fact", "x", "unique-word-body");
+        let (id, _) = save(root.path(), "Old fact", "x", "unique-word-body");
         crate::memory::store::archive_tool(root.path(), &id, "global", None).unwrap();
-        assert!(search(root.path(), &["global".to_owned()], "unique-word-body", 10).unwrap().is_empty());
+        assert!(search(root.path(), &["global".to_owned()], "unique-word-body", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn hybrid_fusion_zscore_threshold_and_stale_vector_exclusion_match_ts() {
+        let root = tempfile::tempdir().unwrap();
+        let model = "api:http://test#m";
+        // Seed 19 background memories (below MIN_VECTORS_FOR_Z = 20) plus 1 semantic target
+        // with zero overlapping words.
+        let (target_id, target_rev) = save(
+            root.path(),
+            "Ocean voyage",
+            "nautical vessel crossing",
+            "Sailing across deep blue seas.",
+        );
+        let mut bg = Vec::new();
+        for i in 0..19 {
+            bg.push(save(
+                root.path(),
+                &format!("Note {i}"),
+                "unrelated office log",
+                &format!("Routine entry number {i}."),
+            ));
+        }
+        index::reconcile(root.path()).unwrap();
+
+        // With 19 vectors (< 20): semantic match still ranks #1 via cosine, but is weak (no z-score).
+        index::put_vector(root.path(), "global", &target_id, "global", model, &target_rev, &[1.0, 0.0]).unwrap();
+        for (id, rev) in &bg[..18] {
+            index::put_vector(root.path(), "global", id, "global", model, rev, &[0.0, 1.0]).unwrap();
+        }
+        let keys = vec!["global".to_owned()];
+        let small = search_hybrid(
+            root.path(),
+            &keys,
+            "completely unmatched query",
+            5,
+            Ok((model.to_owned(), vec![1.0, 0.0])),
+        )
+        .unwrap();
+        assert_eq!(small.mode, SearchMode::Hybrid);
+        assert_eq!(small.results[0].id, target_id);
+        assert!(!small.results[0].strong, "below 20 vectors, meaning alone must stay weak");
+
+        // Adding the 19th background vector brings total to 20 (>= MIN_VECTORS_FOR_Z):
+        // target has cosine 1.0 vs 19 memories at 0.0 => z = sqrt(19) ≈ 4.36 >= STRONG_Z (4.0)!
+        index::put_vector(
+            root.path(),
+            "global",
+            &bg[18].0,
+            "global",
+            model,
+            &bg[18].1,
+            &[0.0, 1.0],
+        )
+        .unwrap();
+        let full = search_hybrid(
+            root.path(),
+            &keys,
+            "completely unmatched query",
+            5,
+            Ok((model.to_owned(), vec![1.0, 0.0])),
+        )
+        .unwrap();
+        assert_eq!(full.mode, SearchMode::Hybrid);
+        assert_eq!(full.results[0].id, target_id);
+        assert!(full.results[0].strong, "z >= 4.0 over 20 vectors must make semantic hit strong");
+        assert!((full.results[0].score - 1.0).abs() < 1e-6);
+
+        // Both text (f = 1.0) and vector (v = 1.0) fuse to max(1,1) + 0.3 * min(1,1) = 1.3.
+        let both = search_hybrid(
+            root.path(),
+            &keys,
+            "nautical vessel",
+            5,
+            Ok((model.to_owned(), vec![1.0, 0.0])),
+        )
+        .unwrap();
+        assert_eq!(both.results[0].id, target_id);
+        assert!((both.results[0].score - 1.3).abs() < 1e-6, "got {}", both.results[0].score);
+
+        // Stale-revision vector is excluded from cosine scoring.
+        index::put_vector(
+            root.path(),
+            "global",
+            &target_id,
+            "global",
+            model,
+            "stale0000000",
+            &[1.0, 0.0],
+        )
+        .unwrap();
+        let stale = search_hybrid(
+            root.path(),
+            &keys,
+            "completely unmatched query",
+            5,
+            Ok((model.to_owned(), vec![1.0, 0.0])),
+        )
+        .unwrap();
+        assert!(
+            stale.results.iter().all(|h| h.id != target_id),
+            "stale-revision vector must be ignored"
+        );
     }
 }
