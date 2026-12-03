@@ -1279,7 +1279,7 @@ impl Drop for RemoveDir {
     }
 }
 
-async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) -> Result<String, String> {
+pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) -> Result<String, String> {
     let check = check_for_update(channel).await;
     let Some(new_version) = check.latest.filter(|_| check.available) else {
         return Err("Already on latest version".into());

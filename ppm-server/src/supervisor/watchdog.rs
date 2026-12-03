@@ -492,6 +492,17 @@ fn inspect_process_image_and_start(pid: u32) -> ProcessLookup {
     }
 }
 
+pub(crate) fn is_live_recorded_pid(pid: u32, status_written: Option<i64>) -> bool {
+    if !is_pid_running(pid) {
+        return false;
+    }
+    match inspect_process_image_and_start(pid) {
+        ProcessLookup::Found { started_at, .. } => is_recorded_process(true, started_at, status_written),
+        ProcessLookup::NotFound => false,
+        ProcessLookup::Unavailable => true,
+    }
+}
+
 fn supervisor_runs(pid_val: Option<&Value>, status_written: Option<i64>) -> bool {
     let Some(pid) = json_positive_pid(pid_val) else {
         return false;

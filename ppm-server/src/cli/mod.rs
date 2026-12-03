@@ -4,6 +4,7 @@
 pub(crate) mod client;
 pub(crate) mod discovery;
 pub(crate) mod http_loopback;
+mod lifecycle;
 pub(crate) mod profile_argv;
 pub(crate) mod qr;
 
@@ -34,7 +35,22 @@ pub fn is_cli_invocation(args: &[String]) -> bool {
     };
     matches!(
         first,
-        "-h" | "--help" | "help" | "-V" | "--version" | "--profile" | "--instance" | "status" | "config"
+        "-h" | "--help"
+            | "help"
+            | "-V"
+            | "--version"
+            | "--profile"
+            | "--instance"
+            | "status"
+            | "config"
+            | "start"
+            | "stop"
+            | "down"
+            | "restart"
+            | "init"
+            | "open"
+            | "upgrade"
+            | "report"
     ) || first.starts_with("--profile=")
         || first.starts_with("--instance=")
 }
@@ -49,7 +65,15 @@ fn print_root_help() {
          \x20 --instance <pid|id>    select a specific running PPM server sharing the database\n\
          \x20 -h, --help             display help for command\n\n\
          Commands:\n\
+         \x20 start [options]        Start the PPM server (background by default)\n\
+         \x20 stop [options]         Stop the PPM server (supervisor stays alive)\n\
+         \x20 down                   Fully shut down PPM (supervisor + server + tunnel)\n\
+         \x20 restart [options]      Restart the server (keeps tunnel alive)\n\
          \x20 status [options]       Show PPM daemon status\n\
+         \x20 open                   Open PPM in browser\n\
+         \x20 init [options]         Interactive setup wizard for PPM\n\
+         \x20 upgrade [options]      Check for and install PPM updates\n\
+         \x20 report                 Open GitHub issue form pre-filled with system info\n\
          \x20 config <get|set> ...   Get or set PPM configuration\n\
          \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
          \x20 help [command]         display help for command"
@@ -58,6 +82,12 @@ fn print_root_help() {
 
 fn print_banner() {
     println!("  PPM v{VERSION}\n");
+}
+
+fn print_banner_unless_help(args: &[String]) {
+    if !args.iter().any(|a| a == "-h" || a == "--help") {
+        print_banner();
+    }
 }
 
 fn fail(msg: &str) -> ! {
@@ -113,6 +143,78 @@ pub async fn run(args: &[String]) -> storage::Result<()> {
                 Err(e) => fail(&e),
             };
             cmd_config(ctx, &cmd_args[1..]).await;
+            return Ok(());
+        }
+        "start" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle::cmd_start(&ctx, &cmd_args[1..]).await;
+            return Ok(());
+        }
+        "stop" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle::cmd_stop(&ctx, &cmd_args[1..], false).await;
+            return Ok(());
+        }
+        "down" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle::cmd_stop(&ctx, &cmd_args[1..], true).await;
+            return Ok(());
+        }
+        "restart" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle::cmd_restart(&ctx, &cmd_args[1..]).await;
+            return Ok(());
+        }
+        "init" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle::cmd_init(&ctx, &cmd_args[1..]);
+            return Ok(());
+        }
+        "open" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle::cmd_open(&ctx, &cmd_args[1..]);
+            return Ok(());
+        }
+        "upgrade" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle::cmd_upgrade(&ctx, &cmd_args[1..]).await;
+            return Ok(());
+        }
+        "report" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            print_banner_unless_help(&cmd_args[1..]);
+            lifecycle::cmd_report(&ctx, &cmd_args[1..]);
             return Ok(());
         }
         other => {
