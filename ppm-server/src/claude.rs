@@ -250,6 +250,8 @@ pub(crate) async fn one_shot_completion(
     let tools = if web { "WebSearch" } else { "" };
     let turns = if web { "12" } else if schema.is_some() { "3" } else { "1" };
     let mut args = vec!["--model",model,"--tools",tools,"--strict-mcp-config","--setting-sources","","--no-session-persistence","--max-turns",turns,"--system-prompt",system];
+    // `noThinking` is the SDK's `thinking: { type: "disabled" }` (`claude-complete-once.ts`).
+    if request["noThinking"] == true { args.push("--thinking=disabled"); }
     if let Some(effort) = effort { args.extend(["--effort",effort]); }
     if web { args.extend(["--allowedTools","WebSearch"]); }
     if let Some(schema) = &schema { args.extend(["--json-schema",schema]); }
