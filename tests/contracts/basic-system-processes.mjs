@@ -1,8 +1,7 @@
 // Paired fixture: the full tier of the resources stream (`?processes=1`) on both servers, over disposable child processes
 // this script starts. Both servers sit in one pid namespace, so they read the same table; only the rows of the
 // fixtures (and the groups they fall in) are compared by value, everything that depends on the instant is compared by
-// shape. Not compared, because this build does not collect it: the Apps page, GPUs, per-drive and per-interface devices
-// and the CPU's own detail fields.
+// shape (including `apps`, `system.disks`, `system.nics`, `system.gpus`, `system.cpu` and `system.mem` keys).
 import { mkdirSync, symlinkSync } from "node:fs";
 import { call, check, finish, tokens, PORTS } from "/contracts/basic-lib.mjs";
 
@@ -72,16 +71,17 @@ const second = { ts: await streams.ts.next(), rs: await streams.rs.next() };
 const snap = (s) => s.data;
 
 // ---- the shape of a snapshot
-const GAPS = new Set(["apps"]);
-const keys = (o) => Object.keys(o).filter((k) => !GAPS.has(k)).sort();
+const keys = (o) => Object.keys(o).sort();
 for (const [label, frames] of [["first", first], ["second", second]]) {
   same(`${label} snapshot: top-level keys`, keys(snap(frames.ts)), keys(snap(frames.rs)));
   same(`${label} snapshot: platform, tier, interval`, { p: snap(frames.ts).platform, t: snap(frames.ts).tier, i: snap(frames.ts).intervalMs }, { p: snap(frames.rs).platform, t: snap(frames.rs).tier, i: snap(frames.rs).intervalMs });
   same(`${label} snapshot: signals`, snap(frames.ts).signals, snap(frames.rs).signals);
   same(`${label} snapshot: process columns`, snap(frames.ts).processColumns, snap(frames.rs).processColumns);
   same(`${label} snapshot: the numbers in the total`, Object.keys(snap(frames.ts).total).sort(), Object.keys(snap(frames.rs).total).sort());
-  const ownSystem = (s) => Object.keys(snap(s).system).filter((k) => !["disks", "nics", "fans"].includes(k)).sort();
-  same(`${label} snapshot: system keys`, ownSystem(frames.ts), ownSystem(frames.rs));
+  same(`${label} snapshot: system keys`, Object.keys(snap(frames.ts).system).sort(), Object.keys(snap(frames.rs).system).sort());
+  same(`${label} snapshot: cpu keys`, Object.keys(snap(frames.ts).system.cpu).sort(), Object.keys(snap(frames.rs).system.cpu).sort());
+  same(`${label} snapshot: mem keys`, Object.keys(snap(frames.ts).system.mem).sort(), Object.keys(snap(frames.rs).system.mem).sort());
+  check(`${label} snapshot: apps is an array on both`, Array.isArray(snap(frames.ts).apps) && Array.isArray(snap(frames.rs).apps), { ts: snap(frames.ts).apps, rs: snap(frames.rs).apps });
   same(`${label} snapshot: disk and net rate shapes`, { d: Object.keys(snap(frames.ts).system.disk).sort(), n: Object.keys(snap(frames.ts).system.net).sort() }, { d: Object.keys(snap(frames.rs).system.disk).sort(), n: Object.keys(snap(frames.rs).system.net).sort() });
   same(`${label} snapshot: warnings`, snap(frames.ts).warnings, snap(frames.rs).warnings);
   for (const side of ["ts", "rs"]) check(`${label} snapshot (${side}): processCount is the table`, snap(frames[side]).system.processCount === snap(frames[side]).processes.length && snap(frames[side]).total.processCount === snap(frames[side]).processes.length, snap(frames[side]).system.processCount);

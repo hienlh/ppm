@@ -3,6 +3,10 @@
 //!
 //! Everything reads `/proc`, `/sys`, desktop entries or `systemctl`/`findmnt` as the reference does. Nothing here changes the machine
 //! except the service action, which runs `systemctl` after the same refusals the reference applies.
+#[path = "system_hardware_linux.rs"]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) mod hardware_linux;
+
 use super::appearance::js_trim;
 use crate::api::{ok, Failure};
 use crate::Server;
@@ -365,6 +369,7 @@ fn cache_size(raw: Option<String>) -> Option<f64> {
 }
 
 /// The populated memory slots from the SMBIOS record udev already decoded, and the board's maximum capacity.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn memory_info() -> Value {
     let props: HashMap<String, String> = read("/run/udev/data/+dmi:id")
         .map(|t| t.split('\n').filter_map(|l| l.strip_prefix("E:")).filter_map(|l| l.find('=').map(|i| (l[..i].to_string(), l[i + 1..].to_string()))).collect())
@@ -408,13 +413,23 @@ fn memory_info() -> Value {
     out
 }
 
-/// Drives, network adapters and GPUs are not read yet: the answer lists none (docs/deviations.md).
+/// Static hardware inventory (`GET /api/system/hardware`).
+/// On Linux reads disks/partitions/mounts/statvfs, NICs/addresses, GPUs/OpenGL/Vulkan, CPU and DMI memory.
 async fn hardware() -> Json<Value> {
-    let mut out = json!({"platform": "linux", "ts": now_ms(), "disks": [], "nics": [], "gpus": [], "memory": memory_info()});
-    if let Some(cpu) = cpu_info() {
-        out["cpu"] = cpu;
+    #[cfg(target_os = "linux")]
+    {
+        ok(hardware_linux::read_linux_hardware(now_ms(), cpu_info(), memory_info()).await)
     }
-    ok(out)
+    #[cfg(not(target_os = "linux"))]
+    {
+        ok(json!({
+            "platform": crate::metrics_full::current_platform(),
+            "ts": now_ms(),
+            "disks": [],
+            "nics": [],
+            "gpus": [],
+        }))
+    }
 }
 
 // ---- host

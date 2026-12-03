@@ -46,6 +46,10 @@ const cfgPath = home + "/.claude.json";
 const cfg = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8") || "{}") : {};
 cfg.mcpServers = { ...(cfg.mcpServers ?? {}) };
 for (const side of ["ts", "rs"]) for (const n of ["a", "b", "c", "d", "e"]) cfg.mcpServers[`oauthy-${side}-${n}`] = { type: "http", url: fakes[side].origin + "/mcp?s=" + n };
+// Invalid configs that validateMcpConfig must filter out before handing them to Claude.
+cfg.mcpServers["invalid-ftp"] = { type: "http", url: "ftp://bad.example/mcp" };
+cfg.mcpServers["invalid-empty-cmd"] = { type: "stdio", command: "" };
+cfg.mcpServers["invalid-transport"] = { type: "ws", url: "https://bad.example/ws" };
 writeFileSync(cfgPath, JSON.stringify(cfg));
 const name = (side, n) => `oauthy-${side}-${n}`;
 
@@ -79,6 +83,33 @@ const authOf = (r) => new URL(r.body.data.authUrl);
   await both("/api/mcp-auth/status");
   const cached = await both("/api/mcp-auth/status");
   same("status again (cached)", { s: cached.ts.status, n: cached.ts.body.data.length }, { s: cached.rs.status, n: cached.rs.body.data.length });
+  // Invalid ~/.claude.json entries must not be passed via --mcp-config (scope !== "dynamic") on either server.
+  for (const side of ["ts", "rs"]) {
+    const dynInvalid = (cached[side].body.data ?? []).filter((e) => e.name.startsWith("invalid-") && e.scope === "dynamic");
+    check(`status (${side}) excludes invalid ~/.claude.json entries from --mcp-config`, dynInvalid.length === 0, dynInvalid);
+  }
+  // Concurrent fresh status calls settle cleanly and match on both servers.
+  {
+    const [tsPair, rsPair] = await Promise.all([
+      Promise.all([call("ts", "/api/mcp-auth/status?fresh=1"), call("ts", "/api/mcp-auth/status?fresh=1")]),
+      Promise.all([call("rs", "/api/mcp-auth/status?fresh=1"), call("rs", "/api/mcp-auth/status?fresh=1")]),
+    ]);
+    same("concurrent fresh status pair matches (call 1)", view("ts", tsPair[0]), view("rs", rsPair[0]));
+    same("concurrent fresh status pair matches (call 2)", view("ts", tsPair[1]), view("rs", rsPair[1]));
+  }
+  // ai.providers.claude.inherit_claude_mcp = false stops passing ~/.claude.json via --mcp-config (scope drops from dynamic to user).
+  await both("/api/settings/ai", "PUT", { providers: { claude: { inherit_claude_mcp: false } } });
+  const noInherit = await both("/api/mcp-auth/status?fresh=1");
+  same("status with inherit_claude_mcp=false matches TS", view("ts", noInherit.ts), view("rs", noInherit.rs));
+  check("inherit_claude_mcp=false removes dynamic scope from inherited oauthy servers",
+    view("ts", noInherit.ts).b.every((e) => e.scope !== "dynamic") && view("rs", noInherit.rs).b.every((e) => e.scope !== "dynamic"),
+    { ts: view("ts", noInherit.ts), rs: view("rs", noInherit.rs) });
+  await both("/api/settings/ai", "PUT", { providers: { claude: { inherit_claude_mcp: true } } });
+  const reInherit = await both("/api/mcp-auth/status?fresh=1");
+  same("status after re-enabling inherit_claude_mcp", view("ts", reInherit.ts), view("rs", reInherit.rs));
+  check("re-enabling inherit_claude_mcp restores dynamic scope",
+    view("ts", reInherit.ts).b.every((e) => e.scope === "dynamic") && view("rs", reInherit.rs).b.every((e) => e.scope === "dynamic"),
+    { ts: view("ts", reInherit.ts), rs: view("rs", reInherit.rs) });
 }
 for (const [label, path] of [["a project nobody knows", "?project=nope"], ["the Assistant's project", "?project=__assistant__"], ["an empty project", "?project="], ["a path outside every project", "?project=/etc"]]) {
   const r = await both("/api/mcp-auth/status" + path);
@@ -99,9 +130,15 @@ for (const [label, body] of [["no body", undefined], ["an empty object", {}], ["
   same("start with null -> " + r.ts.status, { s: r.ts.status, b: r.ts.body }, { s: r.rs.status, b: r.rs.body });
   const t = await both("/api/mcp-auth/start", "POST", { raw: "{nope", type: "application/json" });
   same("start with text that is not JSON -> " + t.ts.status, { s: t.ts.status, b: t.ts.body }, { s: t.rs.status, b: t.rs.body });
-  for (const project of ["nope", "__assistant__"]) {
+  for (const project of ["nope", "__assistant__", 123, true, {}, []]) {
     const p = await both("/api/mcp-auth/start", "POST", { server: "x", project });
-    same("start in project " + project + " -> " + p.ts.status, { s: p.ts.status, b: p.ts.body }, { s: p.rs.status, b: p.rs.body });
+    same("start in project " + JSON.stringify(project) + " -> " + p.ts.status, { s: p.ts.status, b: p.ts.body }, { s: p.rs.status, b: p.rs.body });
+  }
+  for (const project of [0, false, null, ""]) {
+    const p = await both("/api/mcp-auth/start", "POST", { server: "nothing-here", project });
+    same("start with falsy project " + JSON.stringify(project) + " -> " + p.ts.status,
+      { s: p.ts.status, b: p.ts.body.data ? { ...p.ts.body.data, id: "ID" } : p.ts.body },
+      { s: p.rs.status, b: p.rs.body.data ? { ...p.rs.body.data, id: "ID" } : p.rs.body });
   }
   const n = await both("/api/mcp-auth/start", "POST", { server: "x" }, { login: false });
   same("start without the login", { s: n.ts.status, b: n.ts.body }, { s: n.rs.status, b: n.rs.body });

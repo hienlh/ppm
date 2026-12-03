@@ -18,8 +18,10 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 pub fn routes() -> Router<Server> {
     Router::new()
@@ -48,41 +50,129 @@ fn cli() -> std::ffi::OsString {
     std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into())
 }
 
-/// The servers a chat in `cwd` would be given: those Claude Code keeps in `~/.claude.json` (user scope, and this project's), and under
-/// them PPM's own (Settings → MCP), which win on a name. The CLI sees them all as `dynamic`, which is what the reference reports.
-async fn servers_for(s: &Server, cwd: &str) -> Value {
-    let valid = |v: &Value| v.is_object() && (v["command"].is_string() || v["url"].is_string());
-    let mut out = serde_json::Map::new();
-    let home = std::env::var("HOME").unwrap_or_default();
-    if let Some(data) = std::fs::read_to_string(format!("{home}/.claude.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-        let normal = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
-        let mut add = |servers: &Value| {
-            for (name, cfg) in servers.as_object().into_iter().flatten() {
-                if valid(cfg) {
-                    out.insert(name.clone(), cfg.clone());
+fn home_dir() -> String {
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| crate::platform::user_home_dir().map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "/root".into())
+}
+
+/// Exact port of `validateMcpConfig` (`src/types/mcp.ts`).
+fn validate_mcp_config(config: &Value) -> Vec<String> {
+    let Some(obj) = config.as_object() else {
+        return vec!["Config must be an object".into()];
+    };
+    let kind = match obj.get("type") {
+        None | Some(Value::Null) => Some("stdio"),
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => None,
+    };
+    let mut errors = Vec::new();
+    match kind {
+        Some("stdio") => {
+            if !obj
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                errors.push("command is required for stdio".into());
+            }
+        }
+        Some(t @ ("http" | "sse")) => {
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if url.is_none() {
+                errors.push(format!("url is required for {t}"));
+            }
+            if let Some(u) = url {
+                let ok_http = u
+                    .strip_prefix("http://")
+                    .or_else(|| u.strip_prefix("https://"))
+                    .is_some_and(|rest| {
+                        rest.chars()
+                            .next()
+                            .is_some_and(|ch| !matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+                    });
+                if !ok_http {
+                    errors.push("url must be HTTP(S)".into());
                 }
             }
-        };
-        add(&data["mcpServers"]);
-        if let Some(projects) = data["projects"].as_object() {
-            if let Some((_, project)) = projects.iter().find(|(key, _)| normal(key) == normal(cwd)) {
-                add(&project["mcpServers"]);
+        }
+        _ => {
+            errors.push("type must be stdio, http, or sse".into());
+        }
+    }
+    errors
+}
+
+fn merge_mcp_servers(
+    claude_json: Option<&Value>,
+    cwd: &str,
+    inherit_claude_mcp: bool,
+    ppm_rows: &[(String, String)],
+) -> Value {
+    let mut out = serde_json::Map::new();
+    if inherit_claude_mcp {
+        if let Some(data) = claude_json {
+            let normal = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
+            let mut add = |servers: &Value| {
+                for (name, cfg) in servers.as_object().into_iter().flatten() {
+                    if validate_mcp_config(cfg).is_empty() {
+                        out.insert(name.clone(), cfg.clone());
+                    }
+                }
+            };
+            add(&data["mcpServers"]);
+            if let Some(projects) = data["projects"].as_object() {
+                if let Some((_, project)) = projects.iter().find(|(key, _)| normal(key) == normal(cwd)) {
+                    add(&project["mcpServers"]);
+                }
             }
         }
     }
-    let rows = db(s.clone(), |c| {
-        let mut stmt = c.prepare("SELECT name, config FROM mcp_servers ORDER BY name")?;
-        let rows: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-        Ok(rows)
-    })
-    .await
-    .unwrap_or_default();
-    for (name, config) in rows {
-        if let Ok(cfg) = serde_json::from_str::<Value>(&config) {
-            out.insert(name, cfg);
+    for (name, config) in ppm_rows {
+        if let Ok(cfg) = serde_json::from_str::<Value>(config) {
+            out.insert(name.clone(), cfg);
         }
     }
     Value::Object(out)
+}
+
+/// The servers a chat in `cwd` would be given: those Claude Code keeps in `~/.claude.json` (when
+/// `ai.providers.claude.inherit_claude_mcp !== false`, user scope + matching project), and over
+/// them PPM's own (Settings → MCP), which win on a name. The CLI sees them all as `dynamic`.
+async fn servers_for(s: &Server, cwd: &str) -> Value {
+    let (inherit, rows) = db(s.clone(), |c| {
+        use rusqlite::OptionalExtension;
+        let ai_raw: Option<String> = c
+            .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
+            .optional()?;
+        let inherit = ai_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v["providers"]["claude"]["inherit_claude_mcp"].as_bool())
+            .unwrap_or(true);
+        let mut stmt = c.prepare("SELECT name, config FROM mcp_servers ORDER BY name")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok((inherit, rows))
+    })
+    .await
+    .unwrap_or_else(|_| (true, Vec::new()));
+
+    let claude_json = if inherit {
+        let path = std::path::PathBuf::from(home_dir()).join(".claude.json");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    } else {
+        None
+    };
+    merge_mcp_servers(claude_json.as_ref(), cwd, inherit, &rows)
 }
 
 async fn open_control(s: &Server, cwd: &str) -> Result<Control, String> {
@@ -143,12 +233,99 @@ async fn server_states(control: &Control, limit: Duration) -> Result<Vec<Value>,
 
 // ---- status of every server
 
-fn status_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<Value>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<Value>)>>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+type StatusResult = Result<Vec<Value>, String>;
+type StatusWaiter = watch::Receiver<Option<StatusResult>>;
+
+struct InFlightGuard {
+    in_flight: Arc<Mutex<HashMap<String, StatusWaiter>>>,
+    cwd: String,
+    armed: bool,
 }
 
-async fn probe(s: &Server, cwd: &str) -> Result<Vec<Value>, String> {
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.in_flight.lock().unwrap().remove(&self.cwd);
+        }
+    }
+}
+
+struct McpStatusProbe {
+    cache: Arc<Mutex<HashMap<String, (Instant, Vec<Value>)>>>,
+    in_flight: Arc<Mutex<HashMap<String, StatusWaiter>>>,
+    ttl: Duration,
+}
+
+impl McpStatusProbe {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            ttl,
+        }
+    }
+
+    fn invalidate(&self) {
+        self.cache.lock().unwrap().clear();
+    }
+
+    async fn status_with<F, Fut>(&self, cwd: &str, fresh: bool, run: F) -> StatusResult
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = StatusResult> + Send + 'static,
+    {
+        if !fresh {
+            if let Some((at, servers)) = self.cache.lock().unwrap().get(cwd) {
+                if at.elapsed() < self.ttl {
+                    return Ok(servers.clone());
+                }
+            }
+        }
+        let mut rx = {
+            let mut map = self.in_flight.lock().unwrap();
+            if let Some(existing) = map.get(cwd).cloned() {
+                existing
+            } else {
+                let (tx, rx) = watch::channel::<Option<StatusResult>>(None);
+                map.insert(cwd.to_string(), rx.clone());
+                let cache = Arc::clone(&self.cache);
+                let in_flight = Arc::clone(&self.in_flight);
+                let key = cwd.to_string();
+                tokio::spawn(async move {
+                    let mut guard = InFlightGuard {
+                        in_flight: Arc::clone(&in_flight),
+                        cwd: key.clone(),
+                        armed: true,
+                    };
+                    let outcome = run().await;
+                    if let Ok(ref slim) = outcome {
+                        cache.lock().unwrap().insert(key.clone(), (Instant::now(), slim.clone()));
+                    }
+                    in_flight.lock().unwrap().remove(&key);
+                    guard.armed = false;
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            }
+        };
+        if let Some(res) = rx.borrow().clone() {
+            return res;
+        }
+        while rx.changed().await.is_ok() {
+            if let Some(res) = rx.borrow().clone() {
+                return res;
+            }
+        }
+        Err("MCP status probe ended unexpectedly".into())
+    }
+}
+
+fn status_probe() -> &'static McpStatusProbe {
+    static PROBE: OnceLock<McpStatusProbe> = OnceLock::new();
+    PROBE.get_or_init(|| McpStatusProbe::new(STATUS_CACHE))
+}
+
+async fn probe_once(s: &Server, cwd: &str) -> Result<Vec<Value>, String> {
     let control = open_control(s, cwd).await?;
     let outcome = async {
         let deadline = Instant::now() + STATUS_SETTLE;
@@ -173,13 +350,12 @@ async fn probe(s: &Server, cwd: &str) -> Result<Vec<Value>, String> {
             out
         })
         .collect();
-    status_cache().lock().unwrap().insert(cwd.to_string(), (Instant::now(), slim.clone()));
     Ok(slim)
 }
 
 /// The directory whose MCP configuration applies: the project's, or the home directory.
 async fn cwd_for(s: &Server, project: Option<&str>) -> Result<String, Failure> {
-    let Some(name) = project.filter(|p| !p.is_empty()) else { return Ok(std::env::var("HOME").unwrap_or_else(|_| "/root".into())) };
+    let Some(name) = project.filter(|p| !p.is_empty()) else { return Ok(home_dir()) };
     if name == "__assistant__" {
         return Err(not_found(format!("Project not found: {name}")));
     }
@@ -200,6 +376,19 @@ async fn cwd_for(s: &Server, project: Option<&str>) -> Result<String, Failure> {
     .await
 }
 
+fn project_arg(val: &Value) -> Result<Option<&str>, Failure> {
+    match val {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Number(n) if n.as_f64() == Some(0.0) => Ok(None),
+        Value::String(s) if s.is_empty() => Ok(None),
+        Value::String(s) => Ok(Some(s.as_str())),
+        Value::Bool(true) => Err(not_found("The \"paths[0]\" property must be of type string, got boolean")),
+        Value::Number(_) => Err(not_found("The \"paths[0]\" property must be of type string, got number")),
+        Value::Array(_) => Err(not_found("The \"paths[0]\" property must be of type string, got array")),
+        Value::Object(_) => Err(not_found("The \"paths[0]\" property must be of type string, got object")),
+    }
+}
+
 fn refuse(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"ok": false, "error": message.into()}))).into_response()
 }
@@ -214,14 +403,14 @@ async fn status(State(s): State<Server>, Query(q): Query<HashMap<String, String>
         Err(f) => return refuse(StatusCode::NOT_FOUND, f.1),
     };
     let fresh = q.get("fresh").is_some_and(|v| v == "1");
-    if !fresh {
-        if let Some((at, servers)) = status_cache().lock().unwrap().get(&cwd) {
-            if at.elapsed() < STATUS_CACHE {
-                return ok(json!(servers)).into_response();
-            }
-        }
-    }
-    match probe(&s, &cwd).await {
+    let server = s.clone();
+    let cwd_owned = cwd.clone();
+    match status_probe()
+        .status_with(&cwd, fresh, move || async move {
+            probe_once(&server, &cwd_owned).await
+        })
+        .await
+    {
         Ok(servers) => ok(json!(servers)).into_response(),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not read MCP status: {e}")),
     }
@@ -290,7 +479,7 @@ fn settle(id: &str, status: &'static str, error: Option<String>) {
         close(control);
     }
     if status == "done" {
-        status_cache().lock().unwrap().clear();
+        status_probe().invalidate();
     }
     let id = id.to_string();
     tokio::spawn(async move {
@@ -465,7 +654,11 @@ async fn start(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Resp
         Err(r) => return r,
     };
     let Some(server) = body["server"].as_str().filter(|v| !v.is_empty()) else { return refuse(StatusCode::BAD_REQUEST, "Missing required field: server") };
-    let cwd = match cwd_for(&s, body["project"].as_str()).await {
+    let project = match project_arg(&body["project"]) {
+        Ok(p) => p,
+        Err(f) => return refuse(StatusCode::NOT_FOUND, f.1),
+    };
+    let cwd = match cwd_for(&s, project).await {
         Ok(cwd) => cwd,
         Err(f) => return refuse(StatusCode::NOT_FOUND, f.1),
     };
@@ -523,4 +716,181 @@ pub async fn callback(uri: axum::http::Uri) -> Response {
     }
     let message = result["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("Could not finish signing in to {server}."));
     html(StatusCode::BAD_REQUEST, page("Sign-in failed", &message, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn validate_mcp_config_matches_ts_rules() {
+        assert!(validate_mcp_config(&json!({"command": "npx"})).is_empty());
+        assert!(validate_mcp_config(&json!({"type": "stdio", "command": "node"})).is_empty());
+        assert!(validate_mcp_config(&json!({"type": null, "command": "node"})).is_empty());
+        assert!(validate_mcp_config(&json!({"type": "http", "url": "https://mcp.example/v1"})).is_empty());
+        assert!(validate_mcp_config(&json!({"type": "sse", "url": "http://127.0.0.1:8080/sse"})).is_empty());
+
+        assert_eq!(validate_mcp_config(&json!("nope")), vec!["Config must be an object"]);
+        assert_eq!(validate_mcp_config(&json!({"type": "stdio", "command": ""})), vec!["command is required for stdio"]);
+        assert_eq!(validate_mcp_config(&json!({"type": "stdio", "url": "https://a.com"})), vec!["command is required for stdio"]);
+        assert_eq!(validate_mcp_config(&json!({"type": "http", "command": "node"})), vec!["url is required for http"]);
+        assert_eq!(validate_mcp_config(&json!({"type": "http", "url": "ftp://example.com"})), vec!["url must be HTTP(S)"]);
+        assert_eq!(validate_mcp_config(&json!({"type": "sse", "url": "http://"})), vec!["url must be HTTP(S)"]);
+        assert_eq!(validate_mcp_config(&json!({"type": "sse", "url": "http://\nfoo"})), vec!["url must be HTTP(S)"]);
+        assert_eq!(validate_mcp_config(&json!({"type": "ws", "url": "https://a.com"})), vec!["type must be stdio, http, or sse"]);
+        assert_eq!(validate_mcp_config(&json!({"type": 123, "command": "node"})), vec!["type must be stdio, http, or sse"]);
+        assert_eq!(validate_mcp_config(&json!({"type": "", "command": "node"})), vec!["type must be stdio, http, or sse"]);
+    }
+
+    #[test]
+    fn merge_mcp_servers_respects_inherit_setting_and_validates_entries() {
+        let claude = json!({
+            "mcpServers": {
+                "good-global": {"type": "http", "url": "https://global.example/mcp"},
+                "bad-url": {"type": "http", "url": "ftp://bad.example"},
+                "shared": {"command": "global-cmd"}
+            },
+            "projects": {
+                "/work/repo/": {
+                    "mcpServers": {
+                        "shared": {"command": "project-cmd"},
+                        "bad-stdio": {"type": "stdio", "command": ""},
+                        "proj-only": {"type": "sse", "url": "https://proj.example/sse"}
+                    }
+                }
+            }
+        });
+        let ppm = vec![
+            ("shared".into(), json!({"command": "ppm-cmd"}).to_string()),
+            ("ppm-only".into(), json!({"type": "http", "url": "https://ppm.example"}).to_string()),
+        ];
+
+        // inherit_claude_mcp = true: valid global + project merged, invalid skipped, PPM wins on conflict.
+        let with_inherit = merge_mcp_servers(Some(&claude), "\\work\\repo", true, &ppm);
+        let obj = with_inherit.as_object().unwrap();
+        assert_eq!(obj.len(), 4);
+        assert_eq!(obj["good-global"]["url"], "https://global.example/mcp");
+        assert_eq!(obj["proj-only"]["url"], "https://proj.example/sse");
+        assert_eq!(obj["shared"]["command"], "ppm-cmd");
+        assert_eq!(obj["ppm-only"]["url"], "https://ppm.example");
+        assert!(!obj.contains_key("bad-url"));
+        assert!(!obj.contains_key("bad-stdio"));
+
+        // inherit_claude_mcp = false: ~/.claude.json skipped completely.
+        let without_inherit = merge_mcp_servers(Some(&claude), "/work/repo", false, &ppm);
+        let obj2 = without_inherit.as_object().unwrap();
+        assert_eq!(obj2.len(), 2);
+        assert!(obj2.contains_key("shared"));
+        assert!(obj2.contains_key("ppm-only"));
+    }
+
+    #[test]
+    fn project_arg_matches_ts_truthy_non_string_and_falsy_behavior() {
+        assert_eq!(project_arg(&Value::Null).unwrap(), None);
+        assert_eq!(project_arg(&json!(false)).unwrap(), None);
+        assert_eq!(project_arg(&json!(0)).unwrap(), None);
+        assert_eq!(project_arg(&json!("")).unwrap(), None);
+        assert_eq!(project_arg(&json!("demo")).unwrap(), Some("demo"));
+
+        assert_eq!(
+            project_arg(&json!(123)).unwrap_err().1,
+            "The \"paths[0]\" property must be of type string, got number"
+        );
+        assert_eq!(
+            project_arg(&json!(true)).unwrap_err().1,
+            "The \"paths[0]\" property must be of type string, got boolean"
+        );
+        assert_eq!(
+            project_arg(&json!({})).unwrap_err().1,
+            "The \"paths[0]\" property must be of type string, got object"
+        );
+        assert_eq!(
+            project_arg(&json!([])).unwrap_err().1,
+            "The \"paths[0]\" property must be of type string, got array"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_probe_dedupes_concurrent_calls_and_cleans_up_on_error() {
+        let probe = Arc::new(McpStatusProbe::new(Duration::from_secs(60)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = watch::channel(false);
+
+        // Two concurrent callers on the same cwd (one with fresh=true) share one probe.
+        let p1 = Arc::clone(&probe);
+        let p2 = Arc::clone(&probe);
+        let c1 = Arc::clone(&calls);
+        let c2 = Arc::clone(&calls);
+        let rx1 = gate_rx.clone();
+        let rx2 = gate_rx.clone();
+
+        let t1 = tokio::spawn(async move {
+            p1.status_with("/proj/a", false, move || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                let mut r = rx1;
+                let _ = r.wait_for(|v| *v).await;
+                Ok(vec![json!({"name": "srv", "status": "connected"})])
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let t2 = tokio::spawn(async move {
+            p2.status_with("/proj/a", true, move || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                let mut r = rx2;
+                let _ = r.wait_for(|v| *v).await;
+                Ok(vec![json!({"name": "second", "status": "connected"})])
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = gate_tx.send(true);
+        let (r1, r2) = (t1.await.unwrap().unwrap(), t2.await.unwrap().unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1, r2);
+        assert_eq!(r1[0]["name"], "srv");
+
+        // Cached hit skips the runner.
+        let cached = probe
+            .status_with("/proj/a", false, {
+                let c = Arc::clone(&calls);
+                move || async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![])
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cached[0]["name"], "srv");
+
+        // Invalidate + failing probe clears in_flight so next call retries cleanly.
+        probe.invalidate();
+        let err = probe
+            .status_with("/proj/a", false, {
+                let c = Arc::clone(&calls);
+                move || async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Err("boom".into())
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, "boom");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let recovered = probe
+            .status_with("/proj/a", false, {
+                let c = Arc::clone(&calls);
+                move || async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![json!({"name": "recovered", "status": "connected"})])
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(recovered[0]["name"], "recovered");
+    }
 }

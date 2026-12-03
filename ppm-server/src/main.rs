@@ -496,6 +496,7 @@ async fn run() -> storage::Result<()> {
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
+    basic::settings_ai::bootstrap_codex_probe((*root).clone());
     {
         let root_jira = (*root).clone();
         tokio::spawn(async move {
