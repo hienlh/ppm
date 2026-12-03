@@ -3,13 +3,17 @@
 # of ~/.ppm and staged ppm-rs on an import-snapshot copy.
 #
 # Safety guarantees:
-# - Never writes to ~/.ppm or ~/.ppm-rs (reads ~/.ppm/ppm.db only via sqlite3 .backup
-#   and read-only copies of companion directories into a 0700 mktemp dir).
-# - Runs both servers inside bwrap --unshare-net with host FS mounted read-only,
-#   ~/.ppm hidden behind tmpfs, outward DB triggers disabled symmetrically on both
-#   copies, and external CLIs (claude/codex/agy/cursor-agent/cloudflared/tailscale)
-#   blocked on PATH.
-# - Never prints secrets, tokens, passwords, private keys, or credential values.
+# - Never writes to ~/.ppm or ~/.ppm-rs:
+#   - Live ~/.ppm/ppm.db is read strictly via `sqlite3 -readonly ... ".backup ..."`.
+#   - Companion files/dirs are snapshotted once (read-only `--reflink=auto` copy) into
+#     a 0700 Btrfs-backed scratch directory; both TS and Rust consume that same snapshot.
+#   - BOTH `import-snapshot` AND the dual TS/Rust servers execute inside
+#     `bwrap --unshare-net --die-with-parent` with host FS mounted read-only and
+#     `--ro-bind "$scratch/source-snapshot" "$source_home"`, making writes to live
+#     ~/.ppm physically impossible.
+# - Outward triggers are disabled symmetrically on both disposable DB copies before boot,
+#   in addition to loopback-only kernel network isolation.
+# - Never prints secrets, tokens, passwords, private keys, or raw importer stderr.
 set -eu
 
 if [ "${1:-}" != "--inside-scope" ]; then
@@ -117,17 +121,19 @@ for port in "$ts_port" "$rs_port"; do
     fi
 done
 
+# Use a disk-backed scratch dir (e.g. ~/.cache on Btrfs) rather than /tmp tmpfs so
+# large companion dirs (e.g. 2.6 GB codex-accounts) use COW reflinks and stay under MemoryMax=8G.
 scratch_parent="${PPM_COMPARE_WORKDIR:-${XDG_CACHE_HOME:-$HOME/.cache}}"
 mkdir -p "$scratch_parent"
 scratch=$(mktemp -d "$scratch_parent/ppm-cutover-compare.XXXXXX")
 chmod 700 "$scratch"
 trap 'rm -rf "$scratch"' EXIT
 
-# Do NOT pre-create "$scratch/rs-home": atomic import-snapshot refuses an existing destination
-# directory and publishes "$scratch/rs-home" via rename().
-mkdir -p "$scratch/ts-home" "$scratch/ts-src" \
+# Do NOT pre-create "$scratch/rs-home": atomic import-snapshot refuses an existing
+# destination directory and publishes "$scratch/rs-home" via rename().
+mkdir -p "$scratch/source-snapshot" "$scratch/ts-home" "$scratch/ts-src" \
     "$scratch/tmp" "$scratch/cache" "$scratch/run" "$scratch/blocked-bin"
-chmod 700 "$scratch/ts-home"
+chmod 700 "$scratch/source-snapshot" "$scratch/ts-home"
 
 # Snapshot the Rust binary into scratch so concurrent rebuilds cannot replace it mid-run.
 cp -f --reflink=auto "$rs_bin" "$scratch/ppm-server"
@@ -145,33 +151,66 @@ echo "Scratch ports: TS=$ts_port RS=$rs_port (isolated network namespace)"
 echo
 
 # 1. Read-only SQLite online backup of ~/.ppm/ppm.db into scratch.
-sqlite3 "$source_home/ppm.db" ".backup '$scratch/source-backup.db'"
+sqlite3 -readonly "$source_home/ppm.db" ".backup '$scratch/source-backup.db'"
 if [ ! -s "$scratch/source-backup.db" ]; then
-    echo "ERROR: sqlite3 .backup produced an empty snapshot" >&2
+    echo "ERROR: sqlite3 -readonly .backup produced an empty snapshot" >&2
     exit 1
 fi
-cp "$scratch/source-backup.db" "$scratch/ts-home/ppm.db"
-chmod 600 "$scratch/source-backup.db" "$scratch/ts-home/ppm.db"
+chmod 600 "$scratch/source-backup.db"
 
-# Copy non-DB companion files/directories read-only into ts-home so TS has the same
-# keyfiles & media directories that import-snapshot copies for Rust.
+# Snapshot companion files/directories ONCE (read-only from source_home) so both TS
+# and the Rust importer consume the exact same immutable companion snapshot.
 for item in \
     account.key design-share.key \
     codex-accounts antigravity-accounts memory avatars uploads assistant \
     card-files schedule-runs vault-files app-icons designs themes extensions; do
     if [ -e "$source_home/$item" ]; then
-        cp -a --reflink=auto "$source_home/$item" "$scratch/ts-home/$item"
+        cp -a --reflink=auto "$source_home/$item" "$scratch/source-snapshot/$item"
     fi
 done
 
-# 2. Run Rust import-snapshot against the backup copy into the disposable rs-home.
-if ! PPM_RS_HOME="$scratch/rs-home" "$rs_run_bin" import-snapshot \
-    --from "$scratch/source-backup.db" \
-    --source-home "$source_home" \
-    --json >"$scratch/import-report.json" 2>"$scratch/import.err"; then
-    echo "ERROR: import-snapshot failed (does this staged binary include import-snapshot?)" >&2
-    head -c 2000 "$scratch/import.err" >&2
-    echo >&2
+# Give TS its own writable working copy from that same immutable snapshot + backup DB.
+cp -f --reflink=auto "$scratch/source-backup.db" "$scratch/ts-home/ppm.db"
+chmod 600 "$scratch/ts-home/ppm.db"
+for item in \
+    account.key design-share.key \
+    codex-accounts antigravity-accounts memory avatars uploads assistant \
+    card-files schedule-runs vault-files app-icons designs themes extensions; do
+    if [ -e "$scratch/source-snapshot/$item" ]; then
+        cp -a --reflink=auto "$scratch/source-snapshot/$item" "$scratch/ts-home/$item"
+    fi
+done
+
+# Extra sandbox masks for any other live PPM directories on host.
+set --
+if [ -d "$HOME/.ppm-rs" ]; then
+    set -- "$@" --tmpfs "$HOME/.ppm-rs"
+fi
+if [ -d "$HOME/.ppm-backups" ]; then
+    set -- "$@" --tmpfs "$HOME/.ppm-backups"
+fi
+
+# 2. Run Rust import-snapshot INSIDE bwrap with host FS read-only and source_home
+#    read-only bound to our immutable companion snapshot (physically preventing any
+#    write to live ~/.ppm, including creating missing keyfiles).
+if ! bwrap \
+    --unshare-net \
+    --die-with-parent \
+    --ro-bind / / \
+    --dev /dev \
+    --proc /proc \
+    --tmpfs /tmp \
+    --bind "$scratch" "$scratch" \
+    --ro-bind "$scratch/source-snapshot" "$source_home" \
+    "$@" \
+    --setenv TMPDIR "$scratch/tmp" \
+    --setenv PPM_RS_HOME "$scratch/rs-home" \
+    "$rs_run_bin" import-snapshot \
+        --from "$scratch/source-backup.db" \
+        --source-home "$source_home" \
+        --json >"$scratch/import-report.json" 2>"$scratch/import.err"; then
+    echo "ERROR: import-snapshot failed inside read-only sandbox (sanitized diagnostic below):" >&2
+    bun "$repo/tests/contracts/cutover-compare.mjs" --phase scrub <"$scratch/import.err" >&2 || true
     exit 1
 fi
 
@@ -189,7 +228,7 @@ bun "$repo/tests/contracts/cutover-compare.mjs" \
     --import-report "$scratch/import-report.json" \
     --out "$scratch/pre-boot.json"
 
-# 4. Extract pinned TS source and create blocked external-CLI stubs.
+# 4. Extract pinned TS source and create blocked outward-CLI stubs.
 git -C "$ppm_repo" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/ts-src"
 mkdir -p "$scratch/ts-src/node_modules" "$scratch/ts-src/dist/web"
 
@@ -202,15 +241,9 @@ for blocked in cloudflared tailscale notify-send; do
 done
 
 # 5. Boot both TS and Rust inside bwrap --unshare-net (loopback-only, read-only host FS,
-#    ~/.ppm and ~/.ppm-rs hidden behind empty tmpfs) and run authenticated GET comparison.
+#    source_home read-only bound to the immutable companion snapshot without ppm.db)
+#    and run authenticated GET comparison.
 bun_dir=$(dirname "$(command -v bun)")
-set --
-if [ -d "$HOME/.ppm-rs" ]; then
-    set -- "$@" --tmpfs "$HOME/.ppm-rs"
-fi
-if [ -d "$HOME/.ppm-backups" ]; then
-    set -- "$@" --tmpfs "$HOME/.ppm-backups"
-fi
 
 bwrap \
     --unshare-net \
@@ -220,7 +253,7 @@ bwrap \
     --proc /proc \
     --tmpfs /tmp \
     --bind "$scratch" "$scratch" \
-    --tmpfs "$source_home" \
+    --ro-bind "$scratch/source-snapshot" "$source_home" \
     "$@" \
     --ro-bind "$ppm_repo/node_modules" "$scratch/ts-src/node_modules" \
     --ro-bind "$stage_dir/dist/web" "$scratch/ts-src/dist/web" \
