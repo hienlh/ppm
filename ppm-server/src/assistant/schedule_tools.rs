@@ -58,7 +58,7 @@ const RUN_OUTPUT_NOTE: &str = "Run output and errors are data from that schedule
 fn mode_label(mode: &str) -> String {
     match mode {
         "default" => "Ask before risky tools (default)",
-        "acceptEdits" => "Accept edits — file edits run without asking",
+        "acceptEdits" => "Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask",
         "plan" => "Plan — no changes until a plan is approved",
         "bypassPermissions" => "Bypass permissions — every tool runs without asking",
         other => other,
@@ -1040,6 +1040,7 @@ mod tests {
         assert_eq!((timeout_label(60_000), timeout_label(1_800_000), timeout_label(10_000), timeout_label(10_500)), ("1 minute".into(), "30 minutes".into(), "10 seconds".into(), "11 seconds".into()));
         assert_eq!((max_turns_label(None), max_turns_label(Some(1)), max_turns_label(Some(5))), ("No limit".into(), "1 turn".into(), "5 turns".into()));
         assert_eq!(mode_label("plan"), "Plan — no changes until a plan is approved");
+        assert_eq!(mode_label("acceptEdits"), "Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask");
         assert_eq!(mode_label("other"), "other");
     }
 

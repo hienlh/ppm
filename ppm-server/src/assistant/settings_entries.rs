@@ -19,7 +19,7 @@ const THEME_STYLES: &[(&str, &str)] = &[("aurora", "Aurora"), ("slate", "Slate")
 const THEME_MODES: &[(&str, &str)] = &[("light", "Light"), ("dark", "Dark"), ("system", "Follow the system")];
 const MODE_LABELS: &[(&str, &str)] = &[
     ("default", "Ask before risky tools"),
-    ("acceptEdits", "Accept edits"),
+    ("acceptEdits", "Smart"),
     ("plan", "Plan first"),
     ("bypassPermissions", "Bypass permissions — every tool runs unasked"),
 ];
@@ -747,6 +747,12 @@ pub fn lookup(db: &Connection, key: &str) -> Lookup {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_execution_modes_are_named_as_the_reference_names_them() {
+        let names: Vec<_> = MODE_LABELS.iter().map(|(_, label)| *label).collect();
+        assert_eq!(names, ["Ask before risky tools", "Smart", "Plan first", "Bypass permissions — every tool runs unasked"]);
+    }
+
     use super::*;
     use crate::assistant::settings_catalog::{change_tier, check_value};
 

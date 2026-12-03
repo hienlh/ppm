@@ -50,7 +50,7 @@ pub(crate) fn provider_label(provider_id: &str) -> &'static str {
 pub(crate) fn mode_label(mode: &str) -> &str {
     match mode {
         "default" => "Ask before risky tools (default)",
-        "acceptEdits" => "Accept edits — file edits run without asking",
+        "acceptEdits" => "Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask",
         "plan" => "Plan — no changes until a plan is approved",
         "bypassPermissions" => "Bypass permissions — every tool runs without asking",
         other => other,
@@ -64,6 +64,15 @@ pub(crate) fn unnamed_chat(session_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modes_read_like_the_reference() {
+        assert_eq!(mode_label("default"), "Ask before risky tools (default)");
+        assert_eq!(mode_label("acceptEdits"), "Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask");
+        assert_eq!(mode_label("plan"), "Plan — no changes until a plan is approved");
+        assert_eq!(mode_label("bypassPermissions"), "Bypass permissions — every tool runs without asking");
+        assert_eq!(mode_label("other"), "other");
+    }
+
     use super::*;
 
     #[test]
