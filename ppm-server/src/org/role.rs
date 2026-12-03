@@ -23,6 +23,12 @@ pub(crate) struct Role {
 
 const OFF: &str = "The agent org chart is turned off in PPM, so this did nothing. The user turns it on in the tour's new-features step.";
 
+/// `rules.trim() ? rules.trim() : null` with JS `trim` (a BOM or a no-break space is white space).
+fn starting_rules(text: &str) -> Option<String> {
+    let trimmed = super::rules::propose::es_trim(text);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 impl Role {
     pub fn parse(db: &Connection, name: &str, parent: &str, is_assistant: bool, raw: &Value) -> Result<Self, Failure> {
         if !enabled(db)? {
@@ -100,9 +106,7 @@ impl Role {
                     "`role.rules` may be at most 4 KB: a layer of rules holds no more.",
                 ));
             }
-            if !text.trim().is_empty() {
-                rules = Some(text.trim().to_owned());
-            }
+            rules = starting_rules(text);
         }
         let mut role = Self {
             title,
@@ -207,5 +211,17 @@ impl Role {
             Err(Failure(status, message)) if status.is_client_error() => Ok(Some(message)),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starting_rules;
+
+    #[test]
+    fn starting_rules_are_trimmed_like_js_and_nothing_but_white_space_is_no_rules() {
+        assert_eq!(starting_rules("\u{FEFF}"), None);
+        assert_eq!(starting_rules("\u{A0}\n \u{FEFF}"), None);
+        assert_eq!(starting_rules("\u{FEFF}- Be brief.\n\u{A0}"), Some("- Be brief.".into()));
     }
 }

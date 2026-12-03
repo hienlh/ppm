@@ -170,10 +170,21 @@ async function runSide(srv) {
   rec.heldCard = { title: scrub(heldCard.title), body: scrub(heldCard.body), reason: heldCard.payload.rulesReason, changes: heldCard.payload.changes };
   const createdNote = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("created the agent \"Mail manager\"")), `${label} created note`);
   rec.createdNoteHeld = noteOf(createdNote);
+  // Rules of nothing but a BOM are no rules (JS trim): no card waits for them.
+  const selfCards = async () => (await listCards()).filter((c) => c.kind === "rules_change" && c.status === "open" && c.payload.rulesScope?.kind === "self").length;
+  const heldBefore = await selfCards();
+  rec.createBomRules = created(await chatTurn(managerId, toolCall("create_session", { title: "bom", task: "Say hi", role: { title: "Bom rules", rules: "\uFEFF" } })));
+  await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("created the agent \"Bom rules\"")), label + " bom note");
+  rec.bomRulesCards = (await selfCards()) - heldBefore;
   assert.equal((await call("PUT", "/api/assistant/settings", { instructions: "", mcp_servers: [], rule_changes_need_approval: false }))[0], 200);
   rec.createSaved = created(await chatTurn(managerId, toolCall("create_session", { title: "mail2", task: "Say hi", role: { ...role, title: "Mail two" } })));
   const savedNote = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("created the agent \"Mail two\"")), `${label} saved note`);
   rec.createdNoteSaved = noteOf(savedNote);
+  // Blank lines (JS white space) are dropped before the 40-line cap on the note.
+  const manyBlank = ["Keep", ...Array(40).fill("﻿"), "Last"].join("\n");
+  rec.createBlankLines = created(await chatTurn(managerId, toolCall("create_session", { title: "mail4", task: "Say hi", role: { title: "Blank lines", rules: manyBlank } })));
+  const blankNote = await waitFor(async () => (await listCards()).find((c) => c.kind === "rules_note" && c.title.includes("created the agent \"Blank lines\"")), label + " blank-lines note");
+  rec.blankLinesNote = noteOf(blankNote);
   rec.badRoleRules = await chatTurn(managerId, toolCall("create_session", { title: "mail3", task: "Say hi", role: { title: "Big", rules: "x".repeat(4 * 1024 + 1) } }));
   rec.afterCreate = await chart();
   return { rec };

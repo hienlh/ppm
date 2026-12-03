@@ -84,7 +84,7 @@ pub(crate) fn note_of(e: &OrgChange) -> (String, String, Value) {
         .unwrap_or("")
         .replace("\r\n", "\n")
         .split('\n')
-        .filter(|l| !l.trim().is_empty())
+        .filter(|l| !propose::es_trim(l).is_empty())
         .take(MAX_RULE_LINES)
         .map(|l| clean_card_body(l, MAX_LINE))
         .collect();
@@ -183,5 +183,14 @@ mod tests {
         let line = payload["added"][0].as_str().unwrap();
         assert_eq!(line.encode_utf16().count(), MAX_LINE);
         assert!(line.ends_with('…'));
+    }
+
+    #[test]
+    fn lines_of_only_js_white_space_are_dropped_before_the_cap() {
+        // A BOM is white space to JS `trim`: forty of them must not use up the forty slots.
+        let mut e = created();
+        e.rules = Some(format!("Keep\n{}\nLast", vec!["\u{FEFF}"; 40].join("\n")));
+        let (_, _, payload) = note_of(&e);
+        assert_eq!(payload["added"], json!(["Keep", "Last"]));
     }
 }
