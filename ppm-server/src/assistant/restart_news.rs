@@ -8,10 +8,10 @@
 //! and switch. News holds restarts oldest first and the chats they cut off; the payload is `serde_json::Value`, shaped
 //! as `src/shared/restart-news.ts` (camelCase), so the shared-context entry the chat engine builds can read it.
 //!
-//! Not ported (injected): reading which chats a restart cut off (`interrupted-chats.ts`) and whose background work it
-//! stopped (`background-work-chats.ts`) both read the session trace, which Rust does not have yet — `StartDeps::scan`
-//! supplies them, and answers nothing until the trace lands. The validation `parseRestartNews` applies to stored news is
-//! lenient here: restarts need `at`/`kind`/`toVersion`, chat lists must be arrays of objects.
+//! Live restart scanning (`interrupted-chats.ts` and `background-work-chats.ts`) lives in `assistant::restart_scan`
+//! and is injected into `StartDeps::scan` / `still_cut_off` from `assistant/startup.rs`. The validation
+//! `parseRestartNews` applies to stored news is lenient here: restarts need `at`/`kind`/`toVersion`, and chat lists
+//! must be arrays of objects.
 use super::wake::{WakeItem, WakeSource};
 use serde_json::{json, Map, Value};
 #[cfg(test)]
