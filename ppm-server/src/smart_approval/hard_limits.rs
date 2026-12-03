@@ -27,21 +27,21 @@ pub(crate) struct HardLimitContext<'a> {
 }
 
 static MESSAGE_SERVICE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)slack|telegram|discord|gmail|mail|outlook|email|whatsapp|teams|twilio|sms|zalo|messenger|intercom|zendesk|linear|jira|github|gitlab|notion|confluence|calendar").unwrap()
+    Regex::new(r"(?i-u)slack|telegram|discord|gmail|mail|outlook|email|whatsapp|teams|twilio|sms|zalo|messenger|intercom|zendesk|linear|jira|github|gitlab|notion|confluence|calendar").unwrap()
 });
 static MESSAGE_VERB: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)send|post|reply|comment|message|chat_post|forward|invite|notify|publish|share|create_issue|add_comment").unwrap()
+    Regex::new(r"(?i-u)send|post|reply|comment|message|chat_post|forward|invite|notify|publish|share|create_issue|add_comment").unwrap()
 });
 static DESTRUCTIVE_VERB: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)delete|drop|destroy|purge|truncate|wipe|remove_branch|delete_branch|delete_repo").unwrap()
+    Regex::new(r"(?i-u)delete|drop|destroy|purge|truncate|wipe|remove_branch|delete_branch|delete_repo").unwrap()
 });
 static MONEY_VERB: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)pay|purchase|buy|checkout|charge|invoice|refund|payout|transfer_funds|subscribe|place_order|create_order").unwrap()
+    Regex::new(r"(?i-u)pay|purchase|buy|checkout|charge|invoice|refund|payout|transfer_funds|subscribe|place_order|create_order").unwrap()
 });
 static SECRET_VERB: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)secret|password|credential|api_key|token").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)secret|password|credential|api_key|token").unwrap());
 static READ_VERB: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)get|read|reveal|show|list|fetch").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)get|read|reveal|show|list|fetch").unwrap());
 
 /// Whether `text` names one of the project's production hosts (substring, case-insensitive)
 /// or keywords (bounded by non-`[A-Za-z0-9]`, case-insensitive).
@@ -59,14 +59,41 @@ pub(crate) fn names_production(text: &str, markers: Option<&ProductionMarkers>) 
         if w.is_empty() {
             continue;
         }
-        let pat = format!(r"(?i)(^|[^A-Za-z0-9]){}($|[^A-Za-z0-9])", regex::escape(w));
-        if let Ok(re) = Regex::new(&pat) {
-            if re.is_match(text) {
-                return Some(w.to_owned());
-            }
+        if names_keyword(text, w) {
+            return Some(w.to_owned());
         }
     }
     None
+}
+
+/// TS `new RegExp("(^|[^A-Za-z0-9])" + escapeRe(w) + "($|[^A-Za-z0-9])", "i")`, which has no
+/// `u` flag: it compares UTF-16 units by ECMAScript's non-Unicode `Canonicalize`, so the Kelvin
+/// sign never equals `k` and only ASCII letters and digits are inside `[A-Za-z0-9]`.
+fn names_keyword(text: &str, word: &str) -> bool {
+    let t: Vec<u16> = text.encode_utf16().collect();
+    let w: Vec<u16> = word.encode_utf16().map(js_canonicalize).collect();
+    let bounded = |u: Option<&u16>| u.is_none_or(|&u| !(u < 128 && (u as u8).is_ascii_alphanumeric()));
+    if w.len() > t.len() {
+        return false;
+    }
+    (0..=t.len() - w.len()).any(|i| {
+        bounded(i.checked_sub(1).and_then(|j| t.get(j)))
+            && bounded(t.get(i + w.len()))
+            && t[i..i + w.len()].iter().zip(&w).all(|(&u, &c)| js_canonicalize(u) == c)
+    })
+}
+
+/// ECMAScript `Canonicalize(rer, ch)` for a pattern without the `u` flag (ECMA-262 §22.2.2.7.3).
+fn js_canonicalize(unit: u16) -> u16 {
+    let Some(ch) = char::from_u32(u32::from(unit)) else { return unit };
+    let mut upper = ch.to_uppercase();
+    let (Some(first), None) = (upper.next(), upper.next()) else { return unit };
+    let mut buf = [0u16; 2];
+    let encoded = first.encode_utf16(&mut buf);
+    if encoded.len() != 1 || (unit >= 128 && encoded[0] < 128) {
+        return unit;
+    }
+    encoded[0]
 }
 
 fn tool_hard_limits(tool: &str, input: &Map<String, Value>) -> Vec<HardLimitHit> {

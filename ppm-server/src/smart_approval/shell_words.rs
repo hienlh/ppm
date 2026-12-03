@@ -119,11 +119,14 @@ fn unwrap(words: Vec<String>) -> Vec<String> {
 /// `/usr/bin/rm` and `C:\tools\gh.exe` are `rm` and `gh`.
 pub(crate) fn base_name(word: &str) -> String {
     let last = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    let lower = last.to_ascii_lowercase();
+    // `/\.(exe|cmd|bat|ps1)$/i` folds ASCII only (no `u` flag), and the whole name is lowered after.
     for ext in [".exe", ".cmd", ".bat", ".ps1"] {
-        if let Some(stripped) = lower.strip_suffix(ext) {
-            return stripped.to_owned();
+        if last.len() >= ext.len()
+            && last.is_char_boundary(last.len() - ext.len())
+            && last[last.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            return last[..last.len() - ext.len()].to_lowercase();
         }
     }
-    lower
+    last.to_lowercase()
 }

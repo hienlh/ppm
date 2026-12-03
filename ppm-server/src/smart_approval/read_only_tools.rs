@@ -81,7 +81,7 @@ pub(crate) fn is_read_only_tool(tool: &str) -> bool {
     let Some((server, name)) = mcp_parts(tool) else {
         return false;
     };
-    let lower = server.to_ascii_lowercase();
+    let lower = server.to_lowercase();
     if lower.contains("playwright") {
         return PLAYWRIGHT_READS.contains(name.as_str());
     }

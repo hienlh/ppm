@@ -1,6 +1,7 @@
 //! Shell command local variable and temporary folder resolution for hard-limit rules.
 //! Exact port of `src/services/smart-approval/shell-temp-paths.ts` (TS `76b70b9d1`).
 
+use super::js_re::{WS, WS_CHARS};
 use regex::Regex;
 use std::{
     collections::{HashMap, HashSet},
@@ -22,19 +23,28 @@ pub(crate) enum ExpandedWord {
 }
 
 static MKTEMP_DIR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\$\(\s*mktemp\s+(?:-[A-Za-z]*d[A-Za-z]*\b[^)]*)\)|`\s*mktemp\s+-[A-Za-z]*d[A-Za-z]*\b[^`]*`)$").unwrap()
+    Regex::new(&format!(
+        r"^(?:\$\({WS}*mktemp{WS}+(?:-[A-Za-z]*d[A-Za-z]*(?-u:\b)[^)]*)\)|`{WS}*mktemp{WS}+-[A-Za-z]*d[A-Za-z]*(?-u:\b)[^`]*`)$"
+    ))
+    .unwrap()
 });
 
 static BASH_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|[;&|\n(]\s*|\bexport\s+)([A-Za-z_][A-Za-z0-9_]*)=(\$\([^)]*\)|`[^`]*`|"[^"$`]*"|'[^']*'|[^\s;&|"'`$()]+)"#).unwrap()
+    Regex::new(&format!(
+        r#"(?:^|[;&|\n(]{WS}*|(?-u:\b)export{WS}+)([A-Za-z_][A-Za-z0-9_]*)=(\$\([^)]*\)|`[^`]*`|"[^"$`]*"|'[^']*'|[^{WS_CHARS};&|"'`$()]+)"#
+    ))
+    .unwrap()
 });
 
 static PS_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\$(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("[^"$`]*"|'[^']*'|\(?\s*New-TemporaryFile\b[^;\n]*)"#).unwrap()
+    Regex::new(&format!(
+        r#"(?i-u)\$(?:env:)?([A-Za-z_][A-Za-z0-9_]*){WS}*={WS}*("(?u:[^"$`])*"|'(?u:[^'])*'|\(?{WS}*New-TemporaryFile\b(?u:[^;\n])*)"#
+    ))
+    .unwrap()
 });
 
 static NEW_TEMP_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)New-TemporaryFile").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)New-TemporaryFile").unwrap());
 
 fn unquote(v: &str) -> String {
     let b = v.as_bytes();
@@ -133,7 +143,7 @@ fn normal(p: &str) -> String {
     }
     let resolved = lexical_resolve(&s);
     if cfg!(windows) {
-        resolved.to_ascii_lowercase()
+        resolved.to_lowercase()
     } else {
         resolved
     }

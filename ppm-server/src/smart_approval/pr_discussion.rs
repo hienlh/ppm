@@ -9,7 +9,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 pub(crate) static PR_API_COMMENT_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(^|/)(pulls|issues)/\d+/comments(/\d+/replies)?$|(^|/)pulls/comments/\d+/replies$")
+    Regex::new(r"(^|/)(pulls|issues)/[0-9]+/comments(/[0-9]+/replies)?$|(^|/)pulls/comments/[0-9]+/replies$")
         .unwrap()
 });
 

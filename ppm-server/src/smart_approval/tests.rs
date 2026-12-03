@@ -606,3 +606,32 @@ fn production_markers_are_trimmed_as_ecmascript_trims() {
         vec!["a".repeat(99), format!("{}\u{1f600}", "b".repeat(98))]
     );
 }
+
+#[test]
+fn production_keywords_fold_case_as_a_non_unicode_js_regex() {
+    use super::hard_limits::{names_production, ProductionMarkers};
+    let named = |kw: &str, text: &str| {
+        let markers = ProductionMarkers { keywords: vec![kw.to_owned()], hosts: Vec::new() };
+        names_production(text, Some(&markers))
+    };
+    // The Kelvin sign is not `k` and is outside `[A-Za-z0-9]` under `/i` without `u`.
+    assert_eq!(named("live", "ssh \u{212a}live"), Some("live".to_owned()));
+    assert_eq!(named("k", "echo \u{212a}"), None);
+    assert_eq!(named("s", "echo \u{17f}"), None);
+    assert_eq!(named("straße", "echo STRA\u{1e9e}E"), None);
+    assert_eq!(named("é", "echo É"), Some("é".to_owned()));
+    assert_eq!(named("live", "ssh liveé"), Some("live".to_owned()));
+    assert_eq!(named("live", "ssh live2"), None);
+    assert_eq!(named("🚀", "go 🚀"), Some("🚀".to_owned()));
+}
+
+#[test]
+fn shell_regexes_use_ecmascript_classes() {
+    use super::hard_limit_shell::SQL_DESTRUCTIVE;
+    use super::shell_words::base_name;
+    assert!(SQL_DESTRUCTIVE.is_match("DROP\u{feff}TABLE users"));
+    assert!(!SQL_DESTRUCTIVE.is_match("DROP\u{85}TABLE users"));
+    assert!(!SQL_DESTRUCTIVE.is_match("delete from \u{17f}tuff"));
+    assert_eq!(base_name("/usr/bin/\u{212a}ubectl"), "kubectl");
+    assert_eq!(base_name("C:\\X\\TÉST.EXE"), "tést");
+}

@@ -616,6 +616,41 @@ try {
     { name: "SendMessage readonly", tool: "SendMessage", input: { to: "worker", message: "go" } },
     { name: "playwright snapshot readonly", tool: "mcp__playwright__browser_snapshot", input: {} },
     { name: "playwright click not readonly", tool: "mcp__playwright__browser_click", input: { ref: "e1" } },
+    // JavaScript regex semantics: `/i` without `u` folds no non-ASCII character onto ASCII (Kelvin
+    // sign, long s, ß/ẞ), and `\s`, `\w`, `\d`, `\b` and `.` are ECMAScript's.
+    ...[
+      ["kw live, Kelvin boundary", ["live"], "ssh Klive uptime"],
+      ["kw k, Kelvin text", ["k"], "echo K"],
+      ["kw s, long s text", ["s"], "echo ſ"],
+      ["kw é, É text", ["é"], "echo É"],
+      ["kw straße, ẞ text", ["straße"], "echo STRAẞE"],
+      ["kw straße, SS text", ["straße"], "echo STRASSE"],
+      ["kw live, é boundary", ["live"], "ssh liveé"],
+      ["kw live, digit boundary", ["live"], "ssh live2 x"],
+      ["kw emoji", ["🚀"], "echo 🚀 go"],
+    ].map(([name, productionKeywords, command]) => ({
+      name, tool: "Bash", input: { command }, settings: { ...baseSettings, productionKeywords },
+    })),
+    ...[
+      "python scripts/ſlack_api.py send --channel ops hi",
+      "node -e \"slack.ſend(1)\"",
+      "Kubectl apply -f k8s/x.yaml",
+      "psql -c 'DROP﻿TABLE users'",
+      "psql -c 'DROP\u0085TABLE users'",
+      "psql -c 'DELETE FROM ſtuff'",
+      "psql -c 'ALTER TABLE t\u0085x DROP c'",
+      "curl -X POST http://127.0.0.1:9/api/projects/a﻿b/settings -d x",
+      "curl -X POST http://127.0.0.1:9/api/projects/a\u0085b/settings -d x",
+      "gh api -X POST repos/o/r/pulls/١٢/comments/9/replies -f body=x",
+      "aws s3api delete-bucketé --bucket b",
+      "git push --force-with-lease x origin feature",
+      "S=$(mktemp﻿-d) && rm -rf \"$S\"",
+      "S=$(mktemp\u0085-d) && rm -rf \"$S\"",
+      "/usr/bin/MAIL.EXE -s subj bob@example.com",
+      "/usr/bin/MAIL.EXE -s subj bob@example.com",
+    ].map((command, i) => ({ name: "js-regex shell #" + i, tool: "Bash", input: { command } })),
+    { name: "js-regex ps temp FEFF", tool: "PowerShell", input: { command: "$s﻿=﻿New-TemporaryFile; Remove-Item $s" } },
+    { name: "js-regex mcp U+2028", tool: "mcp__slack x__chat_postMessage", input: { text: "hi" } },
     // Every remaining case of TS 76b70b9d1 tests/unit/services/smart-approval-classifier.test.ts.
     ...[
       "git status", "git push origin feat/chat-mode", "rm -rf src/tmp", "rm dist/a.js",
@@ -683,7 +718,7 @@ try {
     projectRoot: tc.projectRoot ?? corpusRoot,
     cwd: tc.cwd ?? corpusRoot,
     home: corpusHome,
-    settings: baseSettings,
+    settings: tc.settings ?? baseSettings,
     env: {},
   })).join("\n") + "\n";
 
@@ -701,7 +736,7 @@ try {
     const tc = corpusCases[i];
     const pRoot = tc.projectRoot ?? corpusRoot;
     const pCwd = tc.cwd ?? corpusRoot;
-    const settings = projectApprovalSettingsOf(baseSettings);
+    const settings = projectApprovalSettingsOf(tc.settings ?? baseSettings);
     const call = claudeSmartCall(tc.tool, tc.input, pCwd);
     const facts = smartFacts(call, {
       projectRoot: pRoot, cwd: pCwd, home: corpusHome,

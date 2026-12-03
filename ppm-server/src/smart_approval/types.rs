@@ -77,7 +77,7 @@ fn is_path_word_char(c: char) -> bool {
 pub(crate) fn is_secret_path(text: &str) -> bool {
     static CORE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)(?:",
+            r"(?i-u)(?:",
             r"\.env(?:\.[A-Za-z0-9_-]+)?|",
             r"\.ssh[/\\]|",
             r"\.aws[/\\]|",
@@ -178,10 +178,10 @@ pub(crate) fn is_secret_path(text: &str) -> bool {
 /// part of the name between underscores, so `$TOKENIZER_PATH` is not one.
 pub(crate) fn has_secret_env_ref(text: &str) -> bool {
     static ENV_REF: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\$(?:env:)?\{?([A-Za-z0-9_]+)").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i-u)\$(?:env:)?\{?([A-Za-z0-9_]+)").unwrap());
     static SECRET_IDENT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)^(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|PRIVATE_KEY|ACCESS_KEY|SECRET_KEY|CREDENTIALS?)(?:_[A-Za-z0-9]+)*$",
+            r"(?i-u)^(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|PRIVATE_KEY|ACCESS_KEY|SECRET_KEY|CREDENTIALS?)(?:_[A-Za-z0-9]+)*$",
         )
         .unwrap()
     });

@@ -1,6 +1,7 @@
 //! One tool call as Smart approvals judge it, whichever provider asked.
 //! Exact port of `src/services/smart-approval/smart-call.ts` (TS `76b70b9d1`).
 
+use super::js_re::DOT;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::{collections::HashSet, sync::LazyLock};
@@ -107,7 +108,8 @@ pub(crate) fn claude_smart_call(tool: &str, input: &Value, cwd: Option<&str>) ->
 
 /// `mcp__server__tool` → its parts (Claude); `server:tool` (Codex) the same; `None` for a built-in.
 pub(crate) fn mcp_parts(tool: &str) -> Option<(String, String)> {
-    static CLAUDE_MCP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^mcp__(.+?)__(.+)$").unwrap());
+    static CLAUDE_MCP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"^mcp__({DOT}+?)__({DOT}+)$")).unwrap());
     static CODEX_MCP: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+)$").unwrap());
     if let Some(c) = CLAUDE_MCP.captures(tool) {

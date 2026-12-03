@@ -49,15 +49,15 @@ pub(crate) struct SmartShellVerdict {
 }
 
 static AGENT_CONTROL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(\.git|\.claude|\.codex|\.ppm|\.husky)([/\\]|$)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)^(\.git|\.claude|\.codex|\.ppm|\.husky)([/\\]|$)").unwrap());
 
 static AGENT_RULES_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(CLAUDE|AGENTS|GEMINI)(\.local)?\.md$|^\.mcp\.json$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)^(CLAUDE|AGENTS|GEMINI)(\.local)?\.md$|^\.mcp\.json$").unwrap());
 
 /// Exact port of `LIVE_OBJECTS` in `smart-shell-readonly.ts` without lookarounds.
 pub(crate) fn is_live_objects_command(text: &str) -> bool {
     static CORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)get-process|gps|ps|get-ciminstance|gcim|get-wmiobject|gwmi|get-service|gsv")
+        Regex::new(r"(?i-u)get-process|gps|ps|get-ciminstance|gcim|get-wmiobject|gwmi|get-service|gsv")
             .unwrap()
     });
     let bytes = text.as_bytes();

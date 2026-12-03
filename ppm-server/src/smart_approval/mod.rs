@@ -7,6 +7,7 @@ pub(crate) mod classifier;
 pub(crate) mod hard_limit_shell;
 pub(crate) mod hard_limits;
 pub(crate) mod hard_limits_in_bypass;
+mod js_re;
 pub(crate) mod pr_discussion;
 pub(crate) mod project_settings;
 pub(crate) mod read_only_tools;

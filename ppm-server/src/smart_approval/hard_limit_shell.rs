@@ -9,6 +9,7 @@ use super::{
         shell_variables, ExpandedWord, ShellVar,
     },
     shell_words::{base_name, simple_commands},
+    js_re::{DOT, NOT_WS, WS, WS_CHARS},
     types::{has_secret_env_ref, is_secret_path, HardLimitCategory, HardLimitHit},
 };
 use regex::Regex;
@@ -21,30 +22,36 @@ use std::{
 // ---- Tables (hard-limit-shell-tables.ts) ----
 
 pub(crate) static MESSAGE_HOSTS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)hooks\.slack\.com|slack\.com/api|api\.telegram\.org|discord(?:app)?\.com/api|api\.twilio\.com|graph\.microsoft\.com|gmail\.googleapis\.com|api\.sendgrid\.com|api\.mailgun\.net|outlook\.office(?:365)?\.com|api\.zalo|graph\.facebook\.com").unwrap()
+    Regex::new(r"(?i-u)hooks\.slack\.com|slack\.com/api|api\.telegram\.org|discord(?:app)?\.com/api|api\.twilio\.com|graph\.microsoft\.com|gmail\.googleapis\.com|api\.sendgrid\.com|api\.mailgun\.net|outlook\.office(?:365)?\.com|api\.zalo|graph\.facebook\.com").unwrap()
 });
 
 static MAIL_PROGRAMS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| HashSet::from(["sendmail", "mail", "mailx", "mutt", "msmtp", "swaks"]));
 
 static MESSAGE_WORDS_CORE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)slack|telegram|discord|whatsapp|zalo|teams|gmail|email|e-mail|sms|messenger")
+    Regex::new(r"(?i-u)slack|telegram|discord|whatsapp|zalo|teams|gmail|email|e-mail|sms|messenger")
         .unwrap()
 });
 
 static SEND_WORDS_CORE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)send|post|reply|message|comment|chat|notify|dm").unwrap()
+    Regex::new(r"(?i-u)send|post|reply|message|comment|chat|notify|dm").unwrap()
 });
 
 static SEND_API: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)postMessage|sendMessage|send_message|post_message|chat\.post|chat_post|\.send\(|smtplib|sendmail|requests\.post|httpx\.post|urlopen\([^)]*data=|method\s*[:=]\s*["']POST"#).unwrap()
+    Regex::new(&format!(
+        r#"(?i-u)postMessage|sendMessage|send_message|post_message|chat\.post|chat_post|\.send\(|smtplib|sendmail|requests\.post|httpx\.post|urlopen\((?u:[^)])*data=|method{WS}*[:=]{WS}*["']POST"#
+    ))
+    .unwrap()
 });
 
 static INLINE_CODE_FLAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(-c|-e|--eval|-p|--print|-r)$").unwrap());
 
 static SCRIPT_RUNNERS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(python3?|py|node|bun|deno|ruby|php|perl|curl|wget|https?|xh|pwsh|powershell|bash|sh|.+\.(py|js|ts|sh|rb|ps1))$").unwrap()
+    Regex::new(&format!(
+        r"^(python3?|py|node|bun|deno|ruby|php|perl|curl|wget|https?|xh|pwsh|powershell|bash|sh|{DOT}+\.(py|js|ts|sh|rb|ps1))$"
+    ))
+    .unwrap()
 });
 
 static TEST_RUNNERS: LazyLock<Regex> = LazyLock::new(|| {
@@ -82,16 +89,19 @@ static PROTECTED_BRANCH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(main|master|prod|production|release|live)$").unwrap());
 
 static RELEASE_SCRIPT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)deploy|release|publish|ship|rollout").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)deploy|release|publish|ship|rollout").unwrap());
 
 static PRODUCTION_ARG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(prod|production|live)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)^(prod|production|live)$").unwrap());
 
 static ENV_FLAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(--env|--environment|--stage)$").unwrap());
 
 pub(crate) static SQL_DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(drop\s+(table|database|schema|index|view|collection)|truncate\s+(table\s+)?["`\w]|delete\s+from\s+["`\w.\[]|alter\s+table\s+\S+\s+drop\b)"#).unwrap()
+    Regex::new(&format!(
+        r#"(?i-u)\b(drop{WS}+(table|database|schema|index|view|collection)|truncate{WS}+(table{WS}+)?["`\w]|delete{WS}+from{WS}+["`\w.\[]|alter{WS}+table{WS}+{NOT_WS}+{WS}+drop\b)"#
+    ))
+    .unwrap()
 });
 
 static SECRET_STORES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
@@ -114,7 +124,7 @@ static CLOUD_SPEND: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static CLOUD_DELETE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(delete|delete-[\w-]+|destroy|remove|rm|rb|purge|terminate-instances|terminate)$").unwrap()
+    Regex::new(r"^(delete|delete-[A-Za-z0-9_-]+|destroy|remove|rm|rb|purge|terminate-instances|terminate)$").unwrap()
 });
 
 static NESTED_SHELLS: LazyLock<Regex> = LazyLock::new(|| {
@@ -122,7 +132,7 @@ static NESTED_SHELLS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static NESTED_FLAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(-c|-lc|-ic|-command|-c:|/c|/k)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)^(-c|-lc|-ic|-command|-c:|/c|/k)$").unwrap());
 
 static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
@@ -139,11 +149,14 @@ static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 });
 
 pub(crate) static PPM_PERMISSION_ROUTES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)/permission-mode\b|sessions-collab/approvals|approval-rules|ai-approvals|/api/settings/ai\b|/api/projects/[^\s/'"]+/settings|/api/assistant/settings|/api/feature-intros"#).unwrap()
+    Regex::new(&format!(
+        r#"(?i-u)/permission-mode\b|sessions-collab/approvals|approval-rules|ai-approvals|/api/settings/ai\b|/api/projects/(?u:[^{WS_CHARS}/'"])+/settings|/api/assistant/settings|/api/feature-intros"#
+    ))
+    .unwrap()
 });
 
 static PPM_DB_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)ppm(?:\.dev)?\.db\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)ppm(?:\.dev)?\.db\b").unwrap());
 
 const MAX_NESTING: usize = 3;
 
@@ -273,7 +286,7 @@ fn join_and_resolve(base: &str, target: &str) -> String {
 fn relative_path(from: &str, to: &str) -> String {
     let f = lexical_resolve(from);
     let t = lexical_resolve(to);
-    let fold = |s: &str| if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() };
+    let fold = |s: &str| if cfg!(windows) { s.to_lowercase() } else { s.to_owned() };
     let ff = fold(&f);
     let tf = fold(&t);
     if ff == tf {
@@ -401,7 +414,7 @@ fn deletes_outside(target: &str, base: Option<&str>, project_root: Option<&str>)
     if rel.is_empty() || rel.starts_with("..") || is_abs_like(&rel) {
         return true;
     }
-    static DOT_GIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\.git([/\\]|$)").unwrap());
+    static DOT_GIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)^\.git([/\\]|$)").unwrap());
     DOT_GIT.is_match(&rel)
 }
 
@@ -478,26 +491,29 @@ fn shell_hard_limits_inner(
         .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()));
 
     static PUSH_FORCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(-f|--force|--force-with-lease.*|--force-if-includes|--mirror|--delete|-d|--prune)$").unwrap()
+        Regex::new(&format!(
+            r"^(-f|--force|--force-with-lease{DOT}*|--force-if-includes|--mirror|--delete|-d|--prune)$"
+        ))
+        .unwrap()
     });
     static CLEAN_FORCE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^-[a-z]*f").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i-u)^-[a-z]*f").unwrap());
     static ENV_EQ_PROD_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^--(env|environment|stage)=(prod|production|live)$").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i-u)^--(env|environment|stage)=(prod|production|live)$").unwrap());
     static GH_METHOD_FLAG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(-X|--method)$").unwrap());
     static GH_WRITE_METHOD: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^(POST|PATCH|PUT|DELETE)$").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i-u)^(POST|PATCH|PUT|DELETE)$").unwrap());
     static GH_WRITE_FIELD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(-f|-F|--field|--raw-field|--input)$|^--(raw-)?field=").unwrap());
     static MUTATION_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\bmutation\b").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i-u)\bmutation\b").unwrap());
     static CMD_SWITCH_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^/[a-z]$").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i-u)^/[a-z]$").unwrap());
     static DB_WIPE_ARG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^db:(drop|reset|purge|schema:load)$").unwrap());
     static APPROVAL_PERM_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)approval|permission").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i-u)approval|permission").unwrap());
 
     for words in simple_commands(command, powershell) {
         let prog = words.first().map(String::as_str).unwrap_or("");
