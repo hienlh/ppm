@@ -2,6 +2,7 @@
 //! `/ws/remote-desktop` WebSocket endpoint (`src/server/routes/remote-desktop.ts`,
 //! `src/server/ws/remote-desktop.ts`, `src/services/remote-desktop/*`).
 pub(crate) mod backend;
+pub(crate) mod displays_win32;
 pub(crate) mod host;
 pub(crate) mod quality;
 pub(crate) mod relay;
