@@ -30,7 +30,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-#[cfg(unix)]
 use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -2289,55 +2288,54 @@ pub fn is_ppm_process(pid: u32) -> bool {
     }
 }
 
-#[cfg(unix)]
-fn collect_unix_process_tree(root_pid: u32) -> Vec<u32> {
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcessTableEntry {
+    pid: u32,
+    ppid: u32,
+    /// Pinned process identity (Linux `/proc/<pid>/stat` starttime ticks; macOS `ps lstart`).
+    /// `None` means identity could not be established; delayed kills skip such entries.
+    identity: Option<String>,
+}
+
+/// Parse Linux `/proc/<pid>/stat`, returning `(ppid, starttime_ticks)` when the process is live
+/// (not a zombie `Z` or dead `X`). Handles process names containing spaces and parentheses.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_proc_stat(stat: &str) -> Option<(u32, String)> {
+    let rparen = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+    let state = fields.first().copied()?;
+    if state == "Z" || state == "X" {
+        return None;
+    }
+    let ppid: u32 = fields.get(1)?.parse().ok()?;
+    let starttime_ticks: u64 = fields.get(19)?.parse().ok()?;
+    Some((ppid, starttime_ticks.to_string()))
+}
+
+/// Walk `table` BFS starting from `root_pid`, returning `(pid, pinned_identity)` for the root and
+/// all of its descendants in top-down order.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn collect_descendants_from_table(
+    root_pid: u32,
+    table: &[ProcessTableEntry],
+) -> Vec<(u32, Option<String>)> {
     let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(entries) = fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                    continue;
-                };
-                if let Ok(stat) = fs::read_to_string(entry.path().join("stat")) {
-                    if let Some(rparen) = stat.rfind(')') {
-                        let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
-                        if let Some(ppid) = fields.get(1).and_then(|s| s.parse::<u32>().ok()) {
-                            if pid != ppid {
-                                children_of.entry(ppid).or_default().push(pid);
-                            }
-                        }
-                    }
-                }
-            }
+    let mut identity_of: HashMap<u32, Option<String>> = HashMap::new();
+    for entry in table {
+        identity_of.insert(entry.pid, entry.identity.clone());
+        if entry.pid != entry.ppid {
+            children_of.entry(entry.ppid).or_default().push(entry.pid);
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        if let Ok(out) = std::process::Command::new("ps")
-            .args(["-eo", "pid=,ppid="])
-            .output()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let mut parts = line.split_whitespace();
-                if let (Some(Ok(pid)), Some(Ok(ppid))) =
-                    (parts.next().map(str::parse::<u32>), parts.next().map(str::parse::<u32>))
-                {
-                    if pid != ppid {
-                        children_of.entry(ppid).or_default().push(pid);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = vec![root_pid];
+    let mut out = vec![(root_pid, identity_of.get(&root_pid).cloned().flatten())];
     let mut visited = HashSet::from([root_pid]);
     let mut queue = VecDeque::from([root_pid]);
     while let Some(cur) = queue.pop_front() {
         if let Some(kids) = children_of.get(&cur) {
             for &kid in kids {
                 if visited.insert(kid) {
-                    out.push(kid);
+                    out.push((kid, identity_of.get(&kid).cloned().flatten()));
                     queue.push_back(kid);
                 }
             }
@@ -2346,19 +2344,196 @@ fn collect_unix_process_tree(root_pid: u32) -> Vec<u32> {
     out
 }
 
+/// Select PIDs from a pre-wait `snapshot` that are safe to force-kill after waiting.
+///
+/// Any entry whose pinned identity was unavailable at snapshot time (`None`), whose PID is no
+/// longer present in `current`, whose live identity is unavailable (`Some(None)`), or whose live
+/// identity changed (PID reused by an unrelated process) is skipped. Protected PIDs, `self_pid`,
+/// `<= 1`, and `exclude_root` are never selected. Returned bottom-up (children before parents).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn select_verified_delayed_kill_targets(
+    snapshot: &[(u32, Option<String>)],
+    current: &HashMap<u32, Option<String>>,
+    self_pid: u32,
+    protected: &[u32],
+    exclude_root: Option<u32>,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (pid, saved_id) in snapshot.iter().rev() {
+        let pid = *pid;
+        if pid <= 1 || pid == self_pid || Some(pid) == exclude_root || protected.contains(&pid) {
+            continue;
+        }
+        let Some(expected) = saved_id.as_deref() else {
+            continue;
+        };
+        let Some(Some(live)) = current.get(&pid) else {
+            continue;
+        };
+        if live == expected {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+struct PinnedUnixTarget {
+    pid: u32,
+    identity: Option<String>,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(unix)]
+fn read_unix_process_identity(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_linux_proc_stat(&stat).map(|(_, id)| id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+}
+
+#[cfg(unix)]
+fn snapshot_unix_process_tree(root_pid: u32) -> Vec<PinnedUnixTarget> {
+    let mut table = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if let Ok(stat) = fs::read_to_string(entry.path().join("stat")) {
+                    if let Some((ppid, starttime)) = parse_linux_proc_stat(&stat) {
+                        table.push(ProcessTableEntry {
+                            pid,
+                            ppid,
+                            identity: Some(starttime),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-eo", "pid=,ppid=,lstart="])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split_whitespace();
+                let Some(Ok(pid)) = parts.next().map(str::parse::<u32>) else {
+                    continue;
+                };
+                let Some(Ok(ppid)) = parts.next().map(str::parse::<u32>) else {
+                    continue;
+                };
+                let lstart = parts.collect::<Vec<_>>().join(" ");
+                table.push(ProcessTableEntry {
+                    pid,
+                    ppid,
+                    identity: (!lstart.is_empty()).then_some(lstart),
+                });
+            }
+        }
+    }
+
+    let raw = collect_descendants_from_table(root_pid, &table);
+    raw.into_iter()
+        .map(|(pid, mut identity)| {
+            #[cfg(target_os = "linux")]
+            let mut pidfd = None;
+            #[cfg(target_os = "linux")]
+            if let Some(ref expected) = identity {
+                if let Some(pid_t) = parse_positive_pid(&json!(pid))
+                    .and_then(|p| rustix::process::Pid::from_raw(p.as_raw_nonzero().get()))
+                {
+                    if let Ok(fd) =
+                        rustix::process::pidfd_open(pid_t, rustix::process::PidfdFlags::empty())
+                    {
+                        // Confirm the PID did not rotate between the /proc scan and pidfd_open.
+                        if read_unix_process_identity(pid).as_deref() == Some(expected.as_str()) {
+                            pidfd = Some(fd);
+                        } else {
+                            identity = None;
+                        }
+                    }
+                }
+            }
+            PinnedUnixTarget {
+                pid,
+                identity,
+                #[cfg(target_os = "linux")]
+                pidfd,
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn kill_pinned_unix_targets(
+    targets: Vec<PinnedUnixTarget>,
+    self_pid: u32,
+    protected: &[u32],
+    exclude_root: Option<u32>,
+) {
+    let snapshot_pairs: Vec<(u32, Option<String>)> = targets
+        .iter()
+        .map(|t| (t.pid, t.identity.clone()))
+        .collect();
+    let mut current: HashMap<u32, Option<String>> = HashMap::with_capacity(targets.len());
+    for t in &targets {
+        current.insert(t.pid, read_unix_process_identity(t.pid));
+    }
+    let verified = select_verified_delayed_kill_targets(
+        &snapshot_pairs,
+        &current,
+        self_pid,
+        protected,
+        exclude_root,
+    );
+    let mut by_pid: HashMap<u32, PinnedUnixTarget> =
+        targets.into_iter().map(|t| (t.pid, t)).collect();
+    for pid in verified {
+        let Some(target) = by_pid.remove(&pid) else {
+            continue;
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = target.pidfd {
+            let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::KILL);
+            continue;
+        }
+        // Fallback when pidfd is unavailable: re-verify pinned identity immediately before killing.
+        if let Some(expected) = target.identity.as_deref() {
+            if read_unix_process_identity(pid).as_deref() == Some(expected) {
+                if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
+                    let _ = platform::kill_pid(pid_t);
+                }
+            }
+        }
+    }
+}
+
 pub fn kill_process_tree(root_pid: u32) {
     let self_pid = std::process::id();
     #[cfg(unix)]
     {
-        let tree = collect_unix_process_tree(root_pid);
-        for pid in tree.into_iter().rev() {
-            if pid <= 1 || pid == self_pid {
-                continue;
-            }
-            if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
-                let _ = platform::kill_pid(pid_t);
-            }
-        }
+        let targets = snapshot_unix_process_tree(root_pid);
+        kill_pinned_unix_targets(targets, self_pid, &[], None);
     }
     #[cfg(windows)]
     {
@@ -2370,14 +2545,14 @@ pub fn kill_process_tree(root_pid: u32) {
     }
 }
 
-async fn request_pid_shutdown(pid: u32, _protected: &[u32], timeout_ms: u64) {
+async fn request_pid_shutdown(pid: u32, protected: &[u32], timeout_ms: u64) {
     let self_pid = std::process::id();
     if pid <= 1 || pid == self_pid {
         return;
     }
     #[cfg(unix)]
     {
-        let tree = collect_unix_process_tree(pid);
+        let targets = snapshot_unix_process_tree(pid);
         if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
             let _ = platform::terminate_pid(pid_t);
         }
@@ -2388,21 +2563,12 @@ async fn request_pid_shutdown(pid: u32, _protected: &[u32], timeout_ms: u64) {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // Reap any surviving descendants (and root if it ignored SIGTERM)
-        for p in tree.iter().rev() {
-            if *p <= 1 || *p == self_pid {
-                continue;
-            }
-            if is_pid_running(*p) {
-                if let Some(pid_t) = parse_positive_pid(&json!(*p)) {
-                    let _ = platform::kill_pid(pid_t);
-                }
-            }
-        }
+        // Force-kill only surviving processes whose pinned identity still matches the snapshot.
+        kill_pinned_unix_targets(targets, self_pid, protected, None);
     }
     #[cfg(windows)]
     {
-        let _ = timeout_ms;
+        let _ = (protected, timeout_ms);
         // Family 3 upgrades this to creation-time lineage tree kill + tracked orphan reap.
         if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
             let _ = platform::kill_pid(pid_t);
@@ -2423,7 +2589,7 @@ async fn stop_and_reap_child(
         write_ordered_stop(home, Some(pid), why, now_ms());
         #[cfg(unix)]
         {
-            let tree = collect_unix_process_tree(pid);
+            let targets = snapshot_unix_process_tree(pid);
             if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
                 let _ = platform::terminate_pid(pid_t);
             }
@@ -2434,18 +2600,9 @@ async fn stop_and_reap_child(
                 let _ = child.start_kill();
                 let _ = child.wait().await;
             }
-            // Reap any surviving descendants spawned by the child before termination.
-            let self_pid = std::process::id();
-            for p in tree.into_iter().rev() {
-                if p <= 1 || p == self_pid || p == pid || protected.contains(&p) {
-                    continue;
-                }
-                if is_pid_running(p) {
-                    if let Some(pid_t) = parse_positive_pid(&json!(p)) {
-                        let _ = platform::kill_pid(pid_t);
-                    }
-                }
-            }
+            // Kill only surviving descendants whose pinned identity still matches the snapshot;
+            // skip exited, reused, or unidentifiable PIDs.
+            kill_pinned_unix_targets(targets, std::process::id(), protected, Some(pid));
             return;
         }
         #[cfg(windows)]
@@ -2460,31 +2617,23 @@ async fn stop_and_reap_child(
     let _ = child.wait().await;
 }
 
-async fn kill_unresponsive_pid(pid: u32, _protected: &[u32]) {
+async fn kill_unresponsive_pid(pid: u32, protected: &[u32]) {
     let self_pid = std::process::id();
     if pid <= 1 || pid == self_pid {
         return;
     }
     #[cfg(unix)]
     {
-        let tree = collect_unix_process_tree(pid);
+        let targets = snapshot_unix_process_tree(pid);
         if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
             let _ = platform::terminate_pid(pid_t);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        for p in tree.into_iter().rev() {
-            if p <= 1 || p == self_pid {
-                continue;
-            }
-            if is_pid_running(p) {
-                if let Some(pid_t) = parse_positive_pid(&json!(p)) {
-                    let _ = platform::kill_pid(pid_t);
-                }
-            }
-        }
+        kill_pinned_unix_targets(targets, self_pid, protected, None);
     }
     #[cfg(windows)]
     {
+        let _ = protected;
         if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
             let _ = platform::kill_pid(pid_t);
         }
@@ -2755,5 +2904,75 @@ mod tests {
         );
         assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(sup.inner.lock().unwrap().edge_pid, None);
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_extracts_ppid_and_starttime_and_skips_zombies() {
+        // Comm with spaces and nested parentheses; field 19 after ')' is starttime = 472887.
+        let live = "714346 (my app (v2)) R 714345 714345 714345 34817 714345 4194304 94 0 0 0 0 0 0 0 20 0 1 0 472887 9592832";
+        assert_eq!(
+            parse_linux_proc_stat(live),
+            Some((714345, "472887".to_string()))
+        );
+
+        let zombie = "714346 (my app) Z 714345 714345 714345 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 472887 0";
+        assert_eq!(parse_linux_proc_stat(zombie), None);
+    }
+
+    #[test]
+    fn delayed_kill_skips_exited_descendant_whose_pid_was_reused_and_unidentified_entries() {
+        let table = vec![
+            // Root server child (PID 100)
+            ProcessTableEntry { pid: 100, ppid: 50, identity: Some("1000".into()) },
+            // Descendant 101: exits during wait, PID 101 reused by unrelated work (new identity "9999")
+            ProcessTableEntry { pid: 101, ppid: 100, identity: Some("1010".into()) },
+            // Descendant 102: exits during wait and is gone
+            ProcessTableEntry { pid: 102, ppid: 100, identity: Some("1020".into()) },
+            // Descendant 103: genuinely survives with same pinned identity
+            ProcessTableEntry { pid: 103, ppid: 100, identity: Some("1030".into()) },
+            // Grandchild 104 under 103: genuinely survives with same pinned identity
+            ProcessTableEntry { pid: 104, ppid: 103, identity: Some("1040".into()) },
+            // Descendant 105: identity could not be established at snapshot time -> must skip
+            ProcessTableEntry { pid: 105, ppid: 100, identity: None },
+            // Descendant 106: identity became unreadable after wait -> must skip
+            ProcessTableEntry { pid: 106, ppid: 100, identity: Some("1060".into()) },
+            // Descendant 107: in protected list (e.g., edge/tunnel) -> must skip
+            ProcessTableEntry { pid: 107, ppid: 100, identity: Some("1070".into()) },
+            // Unrelated process 200 (not under 100)
+            ProcessTableEntry { pid: 200, ppid: 1, identity: Some("2000".into()) },
+        ];
+
+        let snapshot = collect_descendants_from_table(100, &table);
+        let mut current: HashMap<u32, Option<String>> = HashMap::new();
+        current.insert(100, Some("1000".into()));
+        current.insert(101, Some("9999".into())); // PID 101 reused by unrelated process!
+        // 102 absent (exited)
+        current.insert(103, Some("1030".into())); // surviving descendant
+        current.insert(104, Some("1040".into())); // surviving grandchild
+        current.insert(105, Some("1050".into())); // live now, but snapshot had None identity
+        current.insert(106, None);                // live identity unreadable
+        current.insert(107, Some("1070".into())); // protected
+        current.insert(200, Some("2000".into())); // unrelated
+
+        // Like `stop_and_reap_child`: root 100 is already reaped (`exclude_root = Some(100)`).
+        let targets = select_verified_delayed_kill_targets(
+            &snapshot,
+            &current,
+            50,
+            &[107],
+            Some(100),
+        );
+        // Only surviving genuine descendants 104 (grandchild) and 103 (child), bottom-up.
+        assert_eq!(targets, vec![104, 103]);
+
+        // Without excluding root (like `request_pid_shutdown`), root 100 is included last.
+        let targets_with_root = select_verified_delayed_kill_targets(
+            &snapshot,
+            &current,
+            50,
+            &[107],
+            None,
+        );
+        assert_eq!(targets_with_root, vec![104, 103, 100]);
     }
 }
