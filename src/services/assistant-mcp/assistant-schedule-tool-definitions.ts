@@ -87,7 +87,9 @@ export const SCHEDULE_TOOL_DEFINITIONS: readonly AssistantToolDefinition[] = [
       + "always on), with no AI turn unless the script asks for one (ctx.ai.chat to message a chat, ctx.notify). It is "
       + "created, on, only if the user allows a card showing the whole script, the folder, the cron with its time zone "
       + "and next three runs, the timeout, every input value and the chats it names; that card can be allowed only in "
-      + "PPM, never from Telegram. Give `project` and either `file` (absolute path of a .ppm-schedule.json inside a "
+      + "PPM, never from Telegram, so the call does NOT wait for it: it answers `pending` at once. Tell the user in one "
+      + "line that it waits in PPM, carry on, and do not propose it again; PPM tells you in a message when they allow or "
+      + "deny it, or after a day with no answer. Give `project` and either `file` (absolute path of a .ppm-schedule.json inside a "
       + "registered project; if it changes before the user answers, nothing is created) or the fields. Secret inputs "
       + "cannot be given; the user sets them in Settings → Schedules. Pause one later with schedule_save (enabled: false).",
     inputSchema: object({

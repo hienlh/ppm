@@ -1,24 +1,38 @@
 /**
  * `schedule_propose_script`: the PPM Assistant proposes a script schedule in a registered project.
  * The same proposal rules and the same card as a chat's `session_schedule_propose_script`
- * (`src/services/schedule-proposals/`), asked through `ctx.ask` — so a watch turn, which refuses
- * every ask, creates nothing — and saved through `POST /api/schedules` like `schedule_save`.
- * The card is allowed only in PPM (`reviewInPpm`), never from Telegram.
+ * (`src/services/schedule-proposals/`). The card is allowed only in PPM (`reviewInPpm`), never from
+ * Telegram — the channel the user talks to the Assistant on most — so the call never waits on it:
+ * the proposal is kept as a deferred card (`deferred-approvals/`), the tool answers `pending` at
+ * once, and the outcome reaches this Assistant chat later as a message from PPM. A turn PPM
+ * started with nobody in it (a watch report) proposes nothing, as before.
  */
-import type { Schedule } from "../../types/scheduler.ts";
 import type { Json } from "../mcp-http-endpoint.ts";
-import { getSchedule } from "../scheduler-db.service.ts";
-import { SCHEDULE_PROPOSE_SCRIPT_TOOL } from "../../shared/assistant-schedule-tool-names.ts";
+import { getSessionProvider } from "../db.service.ts";
+import { isUnattendedTurn, UNATTENDED_TURN_REFUSAL } from "../chat-control/chat-control.ts";
+import { ASSISTANT_PROJECT_NAME } from "../../shared/assistant-project.ts";
 import { resolveAssistantProject } from "./assistant-project-scope.ts";
-import { errorResult, jsonResult, notApprovedResult } from "./assistant-tool-output.ts";
+import { errorResult, jsonResult } from "./assistant-tool-output.ts";
 import type { ToolContext } from "./assistant-tool-family.ts";
-import { defaultProviderOf, registeredProjects, schedulePath, scheduleView, timeZoneOf, type ScheduleDeps } from "./assistant-schedule-shape.ts";
-import { parseScriptProposal, proposalMismatch, proposalRouteBody } from "../schedule-proposals/script-proposal.ts";
+import { defaultProviderOf, registeredProjects, type ScheduleDeps } from "./assistant-schedule-shape.ts";
+import { parseScriptProposal } from "../schedule-proposals/script-proposal.ts";
 import { scriptProposalSummary, type ProposalCardDeps } from "../schedule-proposals/script-proposal-card.ts";
-import { liveProposalCardDeps, proposalStaleReason } from "../schedule-proposals/script-proposal-create.ts";
+import { liveProposalCardDeps } from "../schedule-proposals/script-proposal-create.ts";
+import type { NewDeferredApproval, ProposeResult } from "../deferred-approvals/deferred-approvals.service.ts";
+import { scriptProposalDedupeKey, type ScriptProposalPayload } from "../deferred-approvals/deferred-script-proposal.ts";
+import type { SessionCollabScheduleApproval } from "../../shared/session-collab.ts";
 
 export interface ProposeScriptDeps extends ScheduleDeps {
   card?: () => ProposalCardDeps;
+  /** Keeps the card as a deferred one (`deferredApprovals.propose`); the live store when left out. */
+  defer?: (input: NewDeferredApproval) => ProposeResult;
+  /** Whether PPM started this turn with nobody in it; `isUnattendedTurn` when left out. */
+  unattended?: (sessionId: string) => boolean;
+}
+
+async function liveDefer(input: NewDeferredApproval): Promise<ProposeResult> {
+  const { deferredApprovals } = await import("../deferred-approvals/deferred-approvals-live.ts");
+  return deferredApprovals.propose(input);
 }
 
 export async function scheduleProposeScript(ctx: ToolContext, args: Record<string, unknown>, deps: ProposeScriptDeps = {}): Promise<Json> {
@@ -33,28 +47,23 @@ export async function scheduleProposeScript(ctx: ToolContext, args: Record<strin
   if (!parsed.ok) return errorResult(parsed.error);
   const proposal = parsed.proposal;
 
-  const summary = scriptProposalSummary(proposal, provider, (deps.card ?? liveProposalCardDeps)());
-  const input = { project: proposal.project.name, name: proposal.name, ...(proposal.file ? { file: proposal.file.path, sha256: proposal.file.sha256 } : {}) };
-  const verdict = await ctx.ask({ tool: SCHEDULE_PROPOSE_SCRIPT_TOOL, input, summary });
-  if (verdict.verdict !== "approved") return notApprovedResult(SCHEDULE_PROPOSE_SCRIPT_TOOL, verdict, input);
+  if ((deps.unattended ?? isUnattendedTurn)(ctx.sessionId)) return errorResult(UNATTENDED_TURN_REFUSAL);
 
-  const stale = proposalStaleReason(proposal, provider, defaultProviderOf(deps));
-  if (stale) {
-    return errorResult(JSON.stringify({ outcome: "stale", action: SCHEDULE_PROPOSE_SCRIPT_TOOL, reason: stale, note: "Nothing was created. Propose it again only if it is still what the user wants." }, null, 1));
-  }
-  // Named as its creator, so this Assistant chat's footer chip lists the schedule.
-  const res = await ctx.callRoute<Schedule>("POST", "/api/schedules", { ...proposalRouteBody(proposal), created_by_session_id: ctx.sessionId });
-  if (!res.ok || !res.data) return errorResult(`Not created: ${res.error ?? `the route answered ${res.status}`}`);
-  // The route answers a view (inputs parsed, no secrets); the stored row is what runs, so that is compared.
-  const stored = getSchedule(res.data.id);
-  const mismatch = stored ? proposalMismatch(stored, proposal, provider) : "schedule itself";
-  if (mismatch) {
-    await ctx.callRoute("DELETE", schedulePath(res.data.id));
-    return errorResult(`Not created: the stored ${mismatch} differed from what the card showed, so it was removed again.`);
-  }
+  const summary = scriptProposalSummary(proposal, provider, (deps.card ?? liveProposalCardDeps)());
+  const card: SessionCollabScheduleApproval = { kind: "schedule", action: "create_script", summary };
+  const payload: ScriptProposalPayload = { proposal, providerId: provider };
+  const input: NewDeferredApproval = {
+    sessionId: ctx.sessionId, projectName: ASSISTANT_PROJECT_NAME, projectPath: "",
+    providerId: getSessionProvider(ctx.sessionId) ?? provider,
+    kind: "create_script", input: card, payload, dedupeKey: scriptProposalDedupeKey(proposal, provider),
+  };
+  const deferred = deps.defer ? deps.defer(input) : await liveDefer(input);
+  if (!deferred.ok) return errorResult(deferred.error);
   return jsonResult({
-    created: true,
-    schedule: { ...scheduleView(res.data, project.value, timeZoneOf(deps)), prompt: undefined, mode: res.data.mode },
-    note: "The user allowed it. It runs at its next fire; schedule_get reads its runs, and schedule_save with enabled: false pauses it.",
+    pending: true, card: deferred.id, project: project.value.name, expiresAt: new Date(deferred.expiresAt).toISOString(),
+    note: (deferred.existing ? "This proposal already waits for the user; no second card was made. " : "")
+      + "Nothing is created yet. The card waits in PPM (in this Assistant chat), the only place it can be allowed: tell "
+      + "the user so in one line — it cannot be allowed from Telegram. Do not wait for it and do not propose it again. "
+      + "PPM tells you in a message when the user allows or denies it, or after a day with no answer.",
   });
 }

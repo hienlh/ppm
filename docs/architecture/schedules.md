@@ -136,8 +136,13 @@ allowed a card. Code in `src/services/schedule-proposals/`.
   a registered project, then saves exactly what was shown. Allowed, denied, stale or expired, the
   chat is told in a `ppm_ui` message, whose turn counts as unattended (`markTurnUnattended`), so
   nothing in it may ask for anything. Kept in `deferred-approvals[.<profile>].json` beside the
-  database rather than a table, so it takes no migration number. The Assistant's own
-  `schedule_propose_script` still waits on its card.
+  database rather than a table, so it takes no migration number; written whole to a temp file and
+  renamed, so a server dying mid-write leaves the previous file. The file is **not** in `ppm
+  backup` snapshots (those hold the database and the vault files): a lost or restored file loses
+  the cards waiting in it, accepted because each is one proposal the chat can make again; at start
+  the Assistant's mirror of a card no longer known is closed, saying so
+  (`startDeferredApprovals`). The Assistant's own `schedule_propose_script` defers the same way, and
+  its cards wait in its own window (desktop) or tab (phone).
 - **What is created is what was shown.** The schedule is saved from the same frozen proposal the
   card was built from (`proposalRouteBody`, created on). After the answer, a `file` hashing
   differently, or a default provider that changed, creates nothing (`stale`); after the save the

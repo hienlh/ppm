@@ -1475,7 +1475,7 @@ if (process.argv.includes("__serve__")) {
 
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire
     import("../services/deferred-approvals/deferred-approvals-live.ts")
-      .then(({ deferredApprovals }) => deferredApprovals.start())
+      .then(({ startDeferredApprovals }) => startDeferredApprovals())
       .catch((e) => {
         console.error("[deferred-approvals] Startup error:", e);
       });

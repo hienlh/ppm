@@ -119,3 +119,30 @@ export const deferredApprovals = createDeferredApprovals({
     }
   },
 });
+
+/**
+ * Server start: deferred cards are armed again (overdue ones expire, and their chats are told).
+ * The file is not in `ppm backup` (it lives beside the database, not in it), so a restored or lost
+ * file loses its cards; the Assistant's mirror of a card no longer known is then closed, saying so,
+ * rather than waiting forever on the phone's pinned desk.
+ */
+export async function startDeferredApprovals(): Promise<void> {
+  deferredApprovals.start();
+  try {
+    const [{ listOpenCardRows }, { assistantCards }] = await Promise.all([
+      import("../assistant-cards/assistant-cards-db.ts"),
+      import("../assistant-cards/assistant-cards.service.ts"),
+    ]);
+    for (const row of listOpenCardRows(["approval"])) {
+      const requestId = row.payload.requestId;
+      if (row.payload.answerInPpm !== "review_in_ppm" || !requestId || deferredApprovals.waiting(requestId)) continue;
+      assistantCards.transition(row.id, "resolved", {
+        by: "ppm", channel: "ppm", at: assistantClock.now(),
+        note: "This card is no longer known (its record was lost), so nothing will be created; the chat can propose it again.",
+      });
+      log.info(`card ${row.id}: mirror of lost deferred card ${requestId} closed`);
+    }
+  } catch (e) {
+    log.warn(`mirrors of lost deferred cards not checked: ${(e as Error).message}`);
+  }
+}
