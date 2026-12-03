@@ -830,10 +830,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                 Ok(_) => {}
                 Err(e) => eprintln!("[assistant-cards] could not prune old cards: {e}"),
             }
-            match card_store::sweep_gone_request_cards(&mut db, now, |sid, rid| match (sid, rid) {
-                (Some(sid), Some(rid)) => s.chats.find_pending_card(sid, rid).is_some_and(|(_, card)| card.is_some()),
-                _ => false,
-            }) {
+            match card_store::sweep_gone_request_cards(&mut db, now, |sid| s.chats.live_card_state(sid)) {
                 Ok(swept) if !swept.is_empty() => {
                     eprintln!("[assistant-cards] {} approval or question card(s) no longer waiting after a restart", swept.len());
                 }

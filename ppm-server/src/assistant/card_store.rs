@@ -382,14 +382,19 @@ pub fn prune_old_card_rows(db: &Connection, before: i64) -> rusqlite::Result<usi
 }
 
 /// Settles open `approval` or `question` cards whose request is no longer live after a restart
-/// (TS `assistant-card-actions.ts::sweepGoneRequestCards`).
+/// (TS `assistant-card-actions.ts:144-154::sweepGoneRequestCards`).
+///
+/// `live_state(session_id)` returns `Some((showing_request_id, queued_cards))` when the chat is
+/// live, or `None` otherwise. Matches TS's predicate: a card is preserved when its session is live
+/// and either shows the same `requestId` OR has any queued card (`queued_cards > 0`), since queued
+/// request IDs are not visible through `liveState`.
 pub fn sweep_gone_request_cards<F>(
     db: &mut Connection,
     now: i64,
-    mut is_live_request: F,
+    mut live_state: F,
 ) -> rusqlite::Result<Vec<Value>>
 where
-    F: FnMut(Option<&str>, Option<&str>) -> bool,
+    F: FnMut(&str) -> Option<(Option<String>, usize)>,
 {
     let rows: Vec<(String, Option<String>, Option<String>)> = {
         let mut stmt = db.prepare(
@@ -414,7 +419,12 @@ where
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|v| v.get("requestId").and_then(Value::as_str).map(str::to_owned));
-        if is_live_request(session_id.as_deref(), request_id.as_deref()) {
+        let keep = session_id.as_deref().and_then(&mut live_state).is_some_and(
+            |(showing, queued)| {
+                queued > 0 || (showing.is_some() && showing == request_id)
+            },
+        );
+        if keep {
             continue;
         }
         let moved = cas(db, &id, "open", "gone", Some(&answer), now)?;
@@ -507,8 +517,12 @@ pub(crate) mod tests {
         // Unmatched open approval & question -> must move to gone.
         db.execute(insert, params!["c-appr-dead", "approval", "s-dead", "open", json!({"requestId":"r-dead-1"}).to_string(), None::<String>, 100]).unwrap();
         db.execute(insert, params!["c-q-dead", "question", "s-dead", "open", json!({"requestId":"r-dead-2"}).to_string(), None::<String>, 200]).unwrap();
-        // Live open approval -> must stay open.
+        // Live open approval matching the shown requestId -> must stay open.
         db.execute(insert, params!["c-appr-live", "approval", "s-live", "open", json!({"requestId":"r-live"}).to_string(), None::<String>, 300]).unwrap();
+        // Open question with a DIFFERENT requestId in a live session that has queuedCards > 0 -> must stay open (TS assistant-card-actions.ts:149).
+        db.execute(insert, params!["c-q-queued-other", "question", "s-queued", "open", json!({"requestId":"r-different-id"}).to_string(), None::<String>, 350]).unwrap();
+        // Open question with mismatched requestId in a live session with queuedCards == 0 -> must move to gone.
+        db.execute(insert, params!["c-q-live-mismatch", "question", "s-live", "open", json!({"requestId":"r-stale-in-live"}).to_string(), None::<String>, 360]).unwrap();
         // Non-request open cards -> must stay open.
         db.execute(insert, params!["c-dec-open", "needs_decision", "s-dead", "open", "{}", None::<String>, 400]).unwrap();
         db.execute(insert, params!["c-urg-open", "urgent", "s-dead", "open", "{}", None::<String>, 500]).unwrap();
@@ -516,17 +530,23 @@ pub(crate) mod tests {
         let orig_ans = json!({"by":"user","channel":"chat","at":550,"approved":true,"note":"Answered in the chat"}).to_string();
         db.execute(insert, params!["c-q-resolved", "question", "s-dead", "resolved", json!({"requestId":"r-done"}).to_string(), Some(&orig_ans), 600]).unwrap();
 
-        let swept = sweep_gone_request_cards(&mut db, 9999, |sid, rid| sid == Some("s-live") && rid == Some("r-live")).unwrap();
+        let swept = sweep_gone_request_cards(&mut db, 9999, |sid| match sid {
+            "s-live" => Some((Some("r-live".into()), 0)),
+            "s-queued" => Some((Some("r-front-other".into()), 1)),
+            _ => None,
+        })
+        .unwrap();
         let swept_ids: Vec<&str> = swept.iter().filter_map(|c| c["id"].as_str()).collect();
-        assert_eq!(swept_ids, vec!["c-appr-dead", "c-q-dead"]);
+        assert_eq!(swept_ids, vec!["c-appr-dead", "c-q-dead", "c-q-live-mismatch"]);
 
-        for id in ["c-appr-dead", "c-q-dead"] {
+        for id in ["c-appr-dead", "c-q-dead", "c-q-live-mismatch"] {
             let c = read(&db, id).unwrap().unwrap();
             assert_eq!(c["status"], "gone");
             assert_eq!(c["updatedAt"], 9999);
             assert_eq!(c["answer"], json!({"by":"ppm","channel":"ppm","at":9999,"note":"No longer waiting"}));
         }
         assert_eq!(read(&db, "c-appr-live").unwrap().unwrap()["status"], "open");
+        assert_eq!(read(&db, "c-q-queued-other").unwrap().unwrap()["status"], "open");
         assert_eq!(read(&db, "c-dec-open").unwrap().unwrap()["status"], "open");
         assert_eq!(read(&db, "c-urg-open").unwrap().unwrap()["status"], "open");
         let resolved = read(&db, "c-q-resolved").unwrap().unwrap();

@@ -452,6 +452,24 @@ impl Chats {
         }
         None
     }
+    /// Matches TS `sweepGoneRequestCards` (`assistant-card-actions.ts:149`): returns
+    /// `(showing_request_id, queued_cards)` for a live chat matching `session_id` (original or
+    /// canonical), or `None` when not live.
+    pub(crate) fn live_card_state(&self, session_id: &str) -> Option<(Option<String>, usize)> {
+        let handles: Vec<Handle> = self.0.lock().unwrap().values().cloned().collect();
+        for handle in handles {
+            let state = handle.state.lock().unwrap();
+            let canonical = handle.preview.lock().unwrap().canonical.clone();
+            let sid = state["sessionId"].as_str().unwrap_or("");
+            if sid != session_id && canonical.as_deref() != Some(session_id) {
+                continue;
+            }
+            let showing = state["pendingApproval"]["requestId"].as_str().map(str::to_owned);
+            let queued = handle.cards.lock().unwrap().queued_count();
+            return Some((showing, queued));
+        }
+        None
+    }
     /// Where a live chat's cards belong (`cardPlace`): its project's name and folder, its provider, and the card in
     /// front of it now.
     pub(crate) fn card_place(&self,id:&str)->Option<CardPlace>{
@@ -11311,4 +11329,77 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
         .query_row("SELECT use_count FROM approval_rules WHERE id=?1", [rule_id], |r| r.get(0))
         .unwrap();
     assert_eq!(use_count, 1, "ordinary chat must touch matching stored rule once");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn live_card_state_preserves_open_card_when_another_request_is_queued_in_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    let (tx, _rx) = mpsc::channel(8);
+    let (events, _) = broadcast::channel(8);
+    let cards = Arc::new(Mutex::new(crate::chat::approval_queue::Cards::default()));
+    let state = Arc::new(Mutex::new(json!({
+        "sessionId": "s-queued-live",
+        "phase": "thinking",
+        "pendingApproval": null
+    })));
+    {
+        let mut st = state.lock().unwrap();
+        let mut cq = cards.lock().unwrap();
+        assert!(cq.offer(&mut st, &events, json!({"requestId": "req-front", "tool": "Bash"})).is_some());
+        assert!(cq.offer(&mut st, &events, json!({"requestId": "req-queued-other", "tool": "Bash"})).is_none());
+    }
+    let scope = server.chats.begin_scope();
+    server.chats.0.lock().unwrap().insert(
+        "demo/s-queued-live".into(),
+        Handle {
+            server: server.weak.clone(),
+            project: "demo".into(),
+            project_path: tmp.path().to_path_buf(),
+            provider: Provider::Claude,
+            wakes: mpsc::channel(1).0,
+            cards,
+            tab_results: broadcast::channel(4).0,
+            preview: Arc::default(),
+            commands: tx,
+            events,
+            state,
+            deleted: Arc::default(),
+            delete_scope: scope,
+            deleted_signal: tokio::sync::watch::channel(false).0,
+            acks: Default::default(),
+            ack_timeout: std::time::Duration::from_secs(10),
+        },
+    );
+
+    assert_eq!(
+        server.chats.live_card_state("s-queued-live"),
+        Some((Some("req-front".into()), 1))
+    );
+    assert_eq!(server.chats.live_card_state("s-absent"), None);
+
+    let mut db = crate::assistant::card_store::memory_db();
+    let ins = "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+               VALUES(?1, 'question', '/proj', ?2, 'Q', 'B', 'open', ?3, ?4, ?4)";
+    // Card in s-queued-live with a DIFFERENT requestId than both req-front and req-queued-other:
+    // TS preserves it because live.queuedCards > 0.
+    db.execute(ins, rusqlite::params!["card-kept-by-queue", "s-queued-live", json!({"requestId":"req-unseen-id"}).to_string(), 100]).unwrap();
+    // Card in an absent session -> swept to gone.
+    db.execute(ins, rusqlite::params!["card-swept-absent", "s-absent", json!({"requestId":"req-dead"}).to_string(), 200]).unwrap();
+
+    let swept = crate::assistant::card_store::sweep_gone_request_cards(&mut db, 5000, |sid| {
+        server.chats.live_card_state(sid)
+    })
+    .unwrap();
+    let swept_ids: Vec<&str> = swept.iter().filter_map(|c| c["id"].as_str()).collect();
+    assert_eq!(swept_ids, vec!["card-swept-absent"]);
+    assert_eq!(
+        crate::assistant::card_store::read(&db, "card-kept-by-queue").unwrap().unwrap()["status"],
+        "open"
+    );
+    assert_eq!(
+        crate::assistant::card_store::read(&db, "card-swept-absent").unwrap().unwrap()["status"],
+        "gone"
+    );
 }

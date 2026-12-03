@@ -1029,25 +1029,41 @@ export function compareOrgRules({
         details: `TS b22b8718 dropped persisted agent_org on cold start, and Rust failed: ${rsCombined.reason}`,
       };
     }
-    const rsMgrCount = Array.isArray(bOrg.value.projects)
-      ? bOrg.value.projects.filter((p) => p.managerId).length
-      : -1;
+    const rsManagers = Array.isArray(bOrg.value.projects)
+      ? bOrg.value.projects
+          .filter((p) => p.managerId)
+          .map((p) => ({ projectName: p.projectName ?? null, sessionId: p.managerId }))
+          .sort((a, b) => String(a.projectName).localeCompare(String(b.projectName)))
+      : [];
+    const expectedManagers = Array.isArray(preBootTsOrg.managers) ? preBootTsOrg.managers : [];
     const gl = rsRules.globalLayer?.value;
+    const expectedGlobal = preBootTsOrg.globalLayer ?? {
+      approvedSha: null,
+      acceptedSha: null,
+      proposedSha: null,
+      pendingHash: null,
+    };
     const mismatch = [];
     if (bOrg.value.enabled !== true) mismatch.push("rs.org.enabled!=true");
-    if (rsMgrCount !== preBootTsOrg.managerCount) {
-      mismatch.push(`mgrCount rs=${rsMgrCount} backup=${preBootTsOrg.managerCount}`);
+    if (stableJson(rsManagers) !== stableJson(expectedManagers)) {
+      mismatch.push(`managers ${firstDiff(expectedManagers, rsManagers) ?? "mismatch"}`);
     }
-    if (!gl || gl.approvedSha !== preBootTsOrg.globalApprovedSha) {
-      mismatch.push(`global.approvedSha rs=${gl?.approvedSha ?? "missing"} backup=${preBootTsOrg.globalApprovedSha}`);
+    for (const f of ["approvedSha", "acceptedSha", "proposedSha", "pendingHash"]) {
+      if (!gl || (gl[f] ?? null) !== (expectedGlobal[f] ?? null)) {
+        mismatch.push(`global.${f} rs=${gl?.[f] ?? "missing"} backup=${expectedGlobal[f] ?? null}`);
+      }
     }
-    if (!gl || gl.pendingHash !== preBootTsOrg.globalPendingHash) {
-      mismatch.push(`global.pendingHash rs=${gl?.pendingHash ?? "missing"} backup=${preBootTsOrg.globalPendingHash}`);
-    }
-    for (const pName of preBootTsOrg.projectRuleNames ?? []) {
-      const m = rsRules[`merged:${pName}`]?.value;
-      if (!m || !(m.bytes > 0)) {
-        mismatch.push(`merged:${pName} empty (expected non-empty project rules from backup)`);
+    const expectedProjectLayers = isPlainObject(preBootTsOrg.projectLayers) ? preBootTsOrg.projectLayers : {};
+    for (const [pName, expectedLayer] of Object.entries(expectedProjectLayers).sort(([a], [b]) => a.localeCompare(b))) {
+      const actual = rsRules[`projectLayer:${pName}`]?.value;
+      if (!actual) {
+        mismatch.push(`projectLayer:${pName} missing`);
+        continue;
+      }
+      for (const f of ["approvedSha", "acceptedSha", "proposedSha", "pendingHash"]) {
+        if ((actual[f] ?? null) !== (expectedLayer[f] ?? null)) {
+          mismatch.push(`projectLayer:${pName}.${f} rs=${actual[f] ?? null} backup=${expectedLayer[f] ?? null}`);
+        }
       }
     }
     if (mismatch.length === 0) {
@@ -1056,7 +1072,7 @@ export function compareOrgRules({
         ts: "off(409)",
         rs: fmtOrg(rsCombined.value),
         details:
-          "RS honors persisted agent_org.enabled=true & matches backup org_rules (TS b22b8718 assembleConfig drops agent_org on cold start -> 409)",
+          "RS honors persisted agent_org.enabled=true & matches backup org_rules/managers (TS b22b8718 assembleConfig drops agent_org on cold start -> 409)",
       };
     }
     return {
@@ -1210,36 +1226,75 @@ function readPreBootSnapshot(db, side) {
   };
 
   const agentOrg = obj(readKvJson(db, kv, "agent_org"));
+  const hashRuleRow = (r) => ({
+    approvedSha: r?.approved != null ? sha16(r.approved) : null,
+    acceptedSha: r?.accepted != null ? sha16(r.accepted) : null,
+    proposedSha: r?.proposed != null ? sha16(r.proposed) : null,
+    pendingHash: r?.pending_hash ?? null,
+  });
   const globalRuleRow = tableExists(db, "org_rules")
     ? db
-        .query("SELECT approved, pending_hash FROM org_rules WHERE scope_kind = 'global' AND scope_id = '*' LIMIT 1")
+        .query("SELECT approved, accepted, proposed, pending_hash FROM org_rules WHERE scope_kind = 'global' AND scope_id = '*' LIMIT 1")
         .get()
     : null;
-  const managerCount =
-    tableExists(db, "manager_chats") && tableExists(db, "projects")
-      ? Number(
-          db
-            .query(
-              "SELECT COUNT(*) AS n FROM manager_chats m JOIN projects p ON p.path = m.project_key WHERE m.session_id IS NOT NULL",
-            )
-            .get()?.n ?? 0,
+  let managers = [];
+  if (tableExists(db, "manager_chats") && tableExists(db, "projects")) {
+    if (side === "ts" && tableExists(db, "session_metadata")) {
+      managers = db
+        .query(
+          "SELECT p.name AS projectName, coalesce(nullif(sm.migrated_to, ''), m.session_id) AS sessionId \
+           FROM manager_chats m JOIN projects p ON p.path = m.project_key \
+           LEFT JOIN session_metadata sm ON sm.session_id = m.session_id \
+           WHERE m.session_id IS NOT NULL ORDER BY p.name",
         )
-      : 0;
-  const projectRuleNames =
-    tableExists(db, "org_rules") && tableExists(db, "projects")
-      ? db
-          .query(
-            "SELECT DISTINCT p.name AS name FROM org_rules r JOIN projects p ON p.path = r.scope_id WHERE r.scope_kind = 'project' AND r.approved IS NOT NULL AND trim(r.approved) <> '' ORDER BY p.name",
-          )
-          .all()
-          .map((r) => String(r.name))
-      : [];
+        .all()
+        .map((r) => ({ projectName: String(r.projectName), sessionId: String(r.sessionId) }));
+    } else if (
+      side === "rs" &&
+      tableExists(db, "codex_sessions") &&
+      tableExists(db, "antigravity_sessions") &&
+      tableExists(db, "cursor_sessions")
+    ) {
+      managers = db
+        .query(
+          "SELECT p.name AS projectName, coalesce(cs.thread_id, ag.acp_id, cur.cli_id, m.session_id) AS sessionId \
+           FROM manager_chats m JOIN projects p ON p.path = m.project_key \
+           LEFT JOIN codex_sessions cs ON cs.id = m.session_id \
+           LEFT JOIN antigravity_sessions ag ON ag.id = m.session_id \
+           LEFT JOIN cursor_sessions cur ON cur.id = m.session_id \
+           WHERE m.session_id IS NOT NULL ORDER BY p.name",
+        )
+        .all()
+        .map((r) => ({ projectName: String(r.projectName), sessionId: String(r.sessionId) }));
+    } else {
+      managers = db
+        .query(
+          "SELECT p.name AS projectName, m.session_id AS sessionId \
+           FROM manager_chats m JOIN projects p ON p.path = m.project_key \
+           WHERE m.session_id IS NOT NULL ORDER BY p.name",
+        )
+        .all()
+        .map((r) => ({ projectName: String(r.projectName), sessionId: String(r.sessionId) }));
+    }
+  }
+  const projectLayers = {};
+  if (tableExists(db, "org_rules") && tableExists(db, "projects")) {
+    const rows = db
+      .query(
+        "SELECT p.name AS name, r.approved, r.accepted, r.proposed, r.pending_hash \
+         FROM org_rules r JOIN projects p ON p.path = r.scope_id \
+         WHERE r.scope_kind = 'project' ORDER BY p.name",
+      )
+      .all();
+    for (const r of rows) {
+      projectLayers[String(r.name)] = hashRuleRow(r);
+    }
+  }
   const org = {
     enabled: agentOrg.enabled === true,
-    globalApprovedSha: globalRuleRow?.approved != null ? sha16(globalRuleRow.approved) : null,
-    globalPendingHash: globalRuleRow?.pending_hash ?? null,
-    managerCount,
-    projectRuleNames,
+    globalLayer: hashRuleRow(globalRuleRow),
+    managers,
+    projectLayers,
   };
   const openRequestCardIds = tableExists(db, "assistant_cards")
     ? db
@@ -1619,6 +1674,12 @@ async function runCli() {
     const extraTs = {};
     const extraRs = {};
     const tsRuleHttpStatuses = [];
+    const rawRsProjects = Array.isArray(projectsResp.rs?.json?.data) ? projectsResp.rs.json.data : [];
+    const projectPathByName = new Map(
+      rawRsProjects
+        .filter((p) => typeof p?.name === "string" && typeof p?.path === "string")
+        .map((p) => [p.name, p.path]),
+    );
     if ((aOrg.valid && aOrg.value.enabled) || (bOrg.valid && bOrg.value.enabled)) {
       const glob = await getBoth("/api/org/rules/layer?kind=global&id=*");
       tsRuleHttpStatuses.push(glob.ts.status);
@@ -1629,6 +1690,14 @@ async function runCli() {
         tsRuleHttpStatuses.push(m.ts.status);
         extraTs[`merged:${p}`] = ex.orgMerged(m.ts);
         extraRs[`merged:${p}`] = ex.orgMerged(m.rs);
+      }
+      for (const pName of Object.keys(preBoot?.ts?.org?.projectLayers ?? {}).sort()) {
+        const pPath = projectPathByName.get(pName);
+        if (!pPath) continue;
+        const pl = await getBoth(`/api/org/rules/layer?kind=project&id=${encodeURIComponent(pPath)}`);
+        tsRuleHttpStatuses.push(pl.ts.status);
+        extraTs[`projectLayer:${pName}`] = ex.orgLayer(pl.ts);
+        extraRs[`projectLayer:${pName}`] = ex.orgLayer(pl.rs);
       }
     }
     pushCmp(
