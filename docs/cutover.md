@@ -4,9 +4,11 @@ Cut over live PPM on port **3210** from TypeScript (`ppm.service`, `~/.ppm`) to 
 
 ## 1. Key Safety Invariants
 
-- **Never modify `~/.ppm`:** `import-snapshot` reads only a SQLite `.backup` copy and read-only copies of auxiliary files/directories. `~/.ppm` remains intact so rollback restores `ppm.service` directly against the original data.
+- **Never modify `~/.ppm`:** Backups open `~/.ppm/ppm.db` strictly read-only (`?mode=ro` + `PRAGMA query_only=ON`), and `import-snapshot` reads only the backup snapshot plus read-only copies of auxiliary files/directories. `~/.ppm` remains intact so rollback restores `ppm.service` directly against the original data.
+- **Destination `~/.ppm-rs` must be absent before cutover:** `import-snapshot` builds the complete home offline in `~/.ppm-rs.importing-<pid>-<rand>` under an exclusive `~/.ppm-rs.lock` (`flock`) and publishes it atomically with one `rename()`. `scripts/cutover.sh` refuses to start if `~/.ppm-rs` already exists (before stopping `ppm.service`), leaving any existing directory untouched.
 - **Keep port `3210` (`0.0.0.0:3210`):** Tailscale Serve (`https://ppm.<tailnet>.ts.net`, `svc:ppm -> http://127.0.0.1:3210`), browser bookmarks, Android app, and webhooks keep working without reconfiguration.
 - **Always run detached outside `ppm.service`:** Stopping `ppm.service` from a chat or terminal inside `ppm.service`'s cgroup kills the cutover command mid-flight. `scripts/cutover.sh` checks `/proc/self/cgroup` and refuses to run inside `ppm.service` or `ppm-rs.service` unless launched detached via `systemd-run --user --slice=app.slice`.
+- **No fail-open while `ppm.service` is stopped:** Once Step 1 arms the `EXIT` rollback trap, any unexpected failure (backup error, importer failure, `systemctl daemon-reload` failure, or post-check failure) automatically restores `ppm.service` and verifies `GET /api/health == 200`.
 - **Keep backups and `~/.ppm-rs` on `/home` (Btrfs), never `/tmp` (`tmpfs`/RAM):** `/home` uses Btrfs CoW; copying multi-GB auxiliary directories into `/tmp` would exhaust RAM. `scripts/cutover.sh` refuses `tmpfs` by default.
 - **Never print secrets:** The cutover script reads the auth token silently from SQLite and passes it to `curl` on stdin (`curl -K -`), never on the command line or in logs.
 
@@ -61,23 +63,36 @@ Required entries checked by `scripts/cutover.sh precheck`:
 
 ### Importer Invocation & Intentionally Skipped Data
 
-`scripts/cutover.sh` invokes:
+`scripts/cutover.sh` requires `$HOME/.ppm-rs` to be **absent** before cutover (do NOT `mkdir ~/.ppm-rs`; if a prior run left one behind, move it aside with `mv ~/.ppm-rs ~/.ppm-rs.prev.$(date +%Y%m%d-%H%M%S)`). It invokes:
 
 ```bash
 PPM_RS_HOME="$HOME/.ppm-rs" "$HOME/.local/share/ppm-rs-release/current/ppm-server" import-snapshot \
   --from "$FINAL_BACKUP" \
   --source-home "$HOME/.ppm" \
-  --force \
   --json
 ```
 
 Pass `--include-large-dbs` to `scripts/cutover.sh` to forward `--include-large-dbs` if you also want `search-index-v3.db` (~1 GB) and `session-trace.db` (~544 MB) snapshotted via `VACUUM INTO`.
 
-- **Exit codes:** `0` on atomic commit + `PRAGMA foreign_key_check` == 0 + read-only copy of keys (`account.key`, `design-share.key`, `0600`), auxiliary dirs (`codex-accounts/`, `antigravity-accounts/`, `memory/`, `avatars/`, `uploads/`, `extensions/`, `extension-data/`, `vault-files/`, etc.), and `query-audit.db`; non-zero rolls back the target DB cleanly without touching `~/.ppm`.
+- **Atomic publish & locking:** `import-snapshot` acquires an exclusive lock on `~/.ppm-rs.lock` (`0600`, `flock`), cleans up any stale `~/.ppm-rs.importing-*` left by a killed run, builds the checkpointed DB (`journal_mode=DELETE`), keys (`account.key`, `design-share.key`, `0600`), copied auxiliary directories (`codex-accounts/`, `antigravity-accounts/`, `memory/`, `avatars/`, `uploads/`, `extensions/`, `extension-data/`, `vault-files/`, etc.), and `query-audit.db` inside `~/.ppm-rs.importing-<pid>-<rand>`, fsyncs, and publishes `~/.ppm-rs` with a single atomic `rename()`.
+- **Exit codes:** `0` on full atomic publish + `PRAGMA foreign_key_check` == 0; non-zero on existing destination, overlapping paths, invalid schema, missing `account.key`, or any SQL/FK/IO error (only the temp `.importing-*` dir is removed; `~/.ppm` is never modified).
 - **Intentionally skipped:**
   - Tables: `turn_usage`, `claude_limit_snapshots`.
   - Obsolete config keys: `ppmbot_migrated`, `smart_approvals`.
   - Large auxiliary DBs unless `--include-large-dbs`: `search-index-v3.db` (rebuilds lazily) and `session-trace.db`.
+
+### Imported Schedules & Missed-Fire Behavior
+
+`ppm-server` starts the scheduler automatically on boot (`main.rs` spawns `schedules::serve`), so **all enabled schedules (`enabled = 1`) imported from TypeScript start firing under Rust immediately after cutover** — no manual re-enable step is required.
+
+What `ppm-rs` (`ppm-server/src/schedules/scheduler.rs`) does on startup for fires missed during the switch:
+
+- **Session schedules (`kind = 'session'`, chat reminders created via `session_schedule_create`):** **Caught up once.** `catch_up()` checks each unpaused (`paused_reason IS NULL`) session schedule whose `next_fire_at <= now`, records a single pending fire (`pending_since`, advancing `next_fire_at` to the next future cron match for recurring schedules or `NULL` for one-shots), and `dispatch::hand_over_pending()` delivers it once the target chat is idle (multiple missed fires coalesce into one, never a backlog queue).
+- **Project prompt & script tick schedules (`kind != 'session'`, `mode = 'tick'`):** **Not caught up.** `start()` recalculates `next_fire_at` forward from `now` (`cron::next_fire_at(..., Utc::now())`), so any cron tick missed while PPM was stopped is skipped until its next scheduled match.
+- **Always-on script schedules (`mode = 'always-on'`):** Started automatically once boot settling finishes (`always_on::prepare()` + `always_on::sync()`).
+- **Stale `running` runs:** Non-script `schedule_runs` rows still marked `running` older than 2 hours are marked `error` (`orphaned: server restart`), and runs older than 30 days are pruned.
+
+If you do not want a specific schedule (for example an always-on watcher or an overdue session reminder) to fire immediately after cutover, pause it in Settings -> Schedules before cutover.
 
 ### Auxiliary Timer Note (`ppm-auto-retrigger.timer`)
 
@@ -91,9 +106,11 @@ systemctl --user disable --now ppm-auto-retrigger.timer
 
 ### Step A: Prepare Release Symlink & Unit (Non-Disruptive)
 
+Leave `$HOME/.ppm-rs` **absent** (do not `mkdir` it). If a prior test directory exists there, move it aside first (`mv "$HOME/.ppm-rs" "$HOME/.ppm-rs.prev.$(date +%Y%m%d-%H%M%S)"`).
+
 ```bash
 ln -sfn "$HOME/.local/share/ppm-rs-release/<short-sha>" "$HOME/.local/share/ppm-rs-release/current"
-mkdir -p -m 700 "$HOME/.ppm-rs" "$HOME/.config/systemd/user"
+mkdir -p "$HOME/.config/systemd/user"
 install -m 644 /home/thawngho/Projects/ppm-rs/scripts/ppm-rs.service "$HOME/.config/systemd/user/ppm-rs.service"
 
 # Optional: mirror non-secret Android emulator drop-in if present on this host
@@ -108,24 +125,27 @@ systemctl --user daemon-reload
 
 ### Step B: Run Pre-Checks (Non-Disruptive)
 
-Verify all chats are idle, staging layout is complete, disk is non-tmpfs, and a hot SQLite `.backup` succeeds:
+Verify `$HOME/.ppm-rs` is absent, staging layout is complete, disk is non-tmpfs, active chats are listed, and a read-only hot SQLite backup passes schema + row + integrity validation:
 
 ```bash
 /home/thawngho/Projects/ppm-rs/scripts/cutover.sh precheck
 ```
 
-Precheck fails if `/api/chat/sessions/running` reports turns in flight (wait for chats to finish, or pass `--allow-active-chats` only if you explicitly choose to interrupt them).
+If `/api/chat/sessions/running` reports turns in flight (for example, the manager chat and coder chats running at cutover time), `scripts/cutover.sh` prints the exact sessions that will be cut (`project`, `session`, `phase`) and refuses to proceed unless `--accept-active-chats` is passed explicitly.
 
 ### Step C: Execute Cutover Detached (Outside `ppm.service`)
+
+When chats are running and cutting them on purpose is expected, pass `--accept-active-chats` (omit it to require 0 active turns):
 
 ```bash
 env -u NOTIFY_SOCKET systemd-run --user --slice=app.slice --unit=ppm-cutover \
   --same-dir --collect -- \
   /home/thawngho/Projects/ppm-rs/scripts/cutover.sh cutover \
+  --accept-active-chats \
   --log-file "$HOME/.ppm-backups/cutover-$(date +%Y%m%d-%H%M%S).log"
 ```
 
-(Or equivalently: `/home/thawngho/Projects/ppm-rs/scripts/cutover.sh cutover --detach`, which wraps the exact `systemd-run` invocation above and prints the journal + log paths.)
+(Or equivalently: `/home/thawngho/Projects/ppm-rs/scripts/cutover.sh cutover --detach --accept-active-chats`, which wraps the exact `systemd-run` invocation above and prints the journal + log paths.)
 
 Follow progress from a local shell or SSH session:
 
@@ -135,19 +155,19 @@ journalctl --user -u ppm-cutover.service -f
 
 What `cutover` executes:
 
-1. Re-runs pre-checks + pre-stop hot backup (`~/.ppm-backups/ppm-pre-cutover-*.db`, `PRAGMA integrity_check=ok`).
-2. Stops and disables `ppm.service`; waits until port `3210` is free.
-3. Takes the final quiescent SQLite backup (`~/.ppm-backups/ppm-final-cutover-*.db`, `PRAGMA integrity_check=ok`).
-4. Runs `import-snapshot --from <final-backup> --source-home ~/.ppm --force --json` into `~/.ppm-rs` and checks `ppm-rs.db` integrity.
-5. Enables and starts `ppm-rs.service`.
+1. Re-runs pre-checks (including rejecting an existing `~/.ppm-rs` before stopping TS, listing any active chats that will be cut, and taking a read-only hot backup `~/.ppm-backups/ppm-pre-cutover-*.db` verified for non-zero SQLite header, `PRAGMA integrity_check=ok`, TS `projects`/`config` schema, and `projects > 0`).
+2. Arms the `EXIT` rollback trap, stops and disables `ppm.service`, and waits until port `3210` is free.
+3. Takes the final quiescent read-only SQLite backup (`~/.ppm-backups/ppm-final-cutover-*.db`) with the same explicit exit-code, non-zero size, header, `integrity_check=ok`, schema, and `projects > 0` validation.
+4. Runs `import-snapshot --from <final-backup> --source-home ~/.ppm --json` (no `mkdir`, no `--force`) to publish `~/.ppm-rs` atomically by rename, then validates `~/.ppm-rs/ppm-rs.db` (`integrity_check=ok`, auth token present, `projects > 0`).
+5. Runs `systemctl --user daemon-reload` and `systemctl --user enable --now ppm-rs.service`.
 6. Runs post-checks (30s bounded timeout):
    - `systemctl --user is-active ppm-rs.service`
    - `GET http://127.0.0.1:3210/api/health` -> HTTP `200`, `status: "running"`
-   - Authenticated `GET http://127.0.0.1:3210/api/projects` -> HTTP `200`, valid JSON list
+   - Authenticated `GET http://127.0.0.1:3210/api/projects` -> HTTP `200`, non-empty JSON project list
    - `GET http://127.0.0.1:3210/` -> HTTP `200` HTML shell
    - `GET http://127.0.0.1:3210/assets/monaco/vs/loader.js` -> HTTP `200`
    - `tailscale serve status` still proxies `svc:ppm -> http://127.0.0.1:3210` (restores if missing)
-7. **Automatic rollback:** if any step after stopping `ppm.service` fails, the script stops & disables `ppm-rs.service`, re-enables & starts `ppm.service` on untouched `~/.ppm`, verifies TS `/api/health` + Tailscale serve, and exits non-zero.
+7. **Automatic rollback on ANY failure in Steps 2–6:** the `EXIT` rollback guard catches every non-zero exit (including unexpected `set -e` failures such as `systemctl daemon-reload`), stops & disables `ppm-rs.service`, re-enables & starts `ppm.service` on untouched `~/.ppm`, verifies TS `GET /api/health == 200` + Tailscale serve, leaves any partially published `~/.ppm-rs` untouched for inspection, and exits non-zero.
 
 ### Step D: Post-Cutover Manual Smoke Checks
 

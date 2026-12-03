@@ -2,9 +2,11 @@
 #
 # Install:
 #   ln -sfn ~/.local/share/ppm-rs-release/<short-sha> ~/.local/share/ppm-rs-release/current
-#   mkdir -p -m 700 ~/.ppm-rs ~/.config/systemd/user
+#   mkdir -p ~/.config/systemd/user
 #   install -m 644 scripts/ppm-rs.service ~/.config/systemd/user/ppm-rs.service
 #   systemctl --user daemon-reload
+#   # Note: leave ~/.ppm-rs absent before cutover; `import-snapshot` builds it in
+#   # ~/.ppm-rs.importing-* under ~/.ppm-rs.lock and publishes it atomically by rename.
 #
 # Optional host drop-ins live in ~/.config/systemd/user/ppm-rs.service.d/*.conf
 # (mirroring ppm.service.d/, e.g. ANDROID_EMULATOR_ENABLED — never commit values

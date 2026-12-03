@@ -4,16 +4,21 @@
 #
 # Usage:
 #   scripts/cutover.sh precheck [options]
-#   scripts/cutover.sh cutover  [--detach] [options]
+#   scripts/cutover.sh cutover  [--detach] [--accept-active-chats] [options]
 #   scripts/cutover.sh rollback [--detach] [options]
 #   scripts/cutover.sh --rollback [--detach] [options]
 #
 # Launch detached outside ppm.service's cgroup (required when called from a PPM chat/terminal):
 #   env -u NOTIFY_SOCKET systemd-run --user --slice=app.slice --unit=ppm-cutover \
-#     --same-dir --collect -- ./scripts/cutover.sh cutover
+#     --same-dir --collect -- ./scripts/cutover.sh cutover --accept-active-chats
 #
-# Never prints auth tokens, database secrets, or environment values.
-# Never modifies TS_HOME (~/.ppm); rollback restores ppm.service directly against it.
+# Safety invariants:
+# - Never prints auth tokens, database secrets, or environment values.
+# - Never modifies TS_HOME (~/.ppm): backups open ppm.db strictly read-only, and
+#   import-snapshot reads only the backup + read-only copies of source-home files.
+# - Refuses an existing RS_HOME before stopping TS (leaves it untouched); import-snapshot
+#   builds offline in <RS_HOME>.importing-* under <RS_HOME>.lock and publishes by rename.
+# - Traps every failure after TS stops (EXIT trap) and automatically rolls back to TS.
 
 set -euo pipefail
 umask 077
@@ -35,7 +40,7 @@ HEALTH_HOST="${HEALTH_HOST:-127.0.0.1}"
 TAILSCALE_SERVICE="${TAILSCALE_SERVICE:-ppm}"
 SKIP_TAILSCALE="${SKIP_TAILSCALE:-0}"
 INCLUDE_LARGE_DBS="${INCLUDE_LARGE_DBS:-0}"
-ALLOW_ACTIVE_CHATS="${ALLOW_ACTIVE_CHATS:-0}"
+ACCEPT_ACTIVE_CHATS="${ACCEPT_ACTIVE_CHATS:-${ALLOW_ACTIVE_CHATS:-0}}"
 ALLOW_TMPFS="${ALLOW_TMPFS:-0}"
 ALLOW_IN_SERVICE_CGROUP="${ALLOW_IN_SERVICE_CGROUP:-0}"
 IMPORTER_CMD="${IMPORTER_CMD:-}"
@@ -48,22 +53,28 @@ LOG_FILE="${LOG_FILE:-}"
 MODE=""
 ORIG_ARGS=("$@")
 
+# Rollback guard state: armed immediately before stopping TS_UNIT, disarmed only after
+# all Rust post-checks succeed. Any non-zero exit while armed triggers automatic rollback.
+TS_STOPPED_FOR_CUTOVER=0
+ROLLBACK_IN_PROGRESS=0
+
 usage() {
     cat <<'EOF'
 Usage: scripts/cutover.sh <precheck|cutover|rollback> [options]
 
 Modes:
-  precheck                 Run non-destructive pre-checks and take a hot backup
+  precheck                 Run non-destructive pre-checks and take a read-only hot backup
   cutover                  Run pre-checks, switch TS -> Rust, post-check, auto-rollback on error
   rollback, --rollback     One-command rollback: stop Rust, re-enable & start TS, check Tailscale
 
 Options:
   --detach                 Relaunch outside ppm.service via systemd-run --user --slice=app.slice
   --detach-unit NAME       Transient unit name for --detach (default: ppm-cutover)
+  --accept-active-chats    Print active chat sessions that will be cut and proceed (required if chats are running)
   --ts-unit NAME           TypeScript systemd user unit (default: ppm.service)
   --rs-unit NAME           Rust systemd user unit (default: ppm-rs.service)
   --ts-home DIR            TypeScript data directory, read-only (default: ~/.ppm)
-  --rs-home DIR            Rust data directory (default: ~/.ppm-rs)
+  --rs-home DIR            Rust data directory, must NOT exist before cutover (default: ~/.ppm-rs)
   --backup-dir DIR         SQLite backup directory (default: ~/.ppm-backups)
   --release-dir DIR        Staged Rust release directory (default: ~/.local/share/ppm-rs-release/current)
   --unit-template FILE     Unit template used by --install-unit (default: scripts/ppm-rs.service)
@@ -73,9 +84,8 @@ Options:
   --tailscale-service NAME Tailscale Serve service name without svc: (default: ppm)
   --skip-tailscale         Skip Tailscale Serve verification/restore (for scratch dry-runs)
   --include-large-dbs      Pass --include-large-dbs to import-snapshot
-  --allow-active-chats     Proceed even if /api/chat/sessions/running reports running chats
   --allow-tmpfs            Allow backup/target dirs on tmpfs (not recommended for real cutover)
-  --importer-cmd CMD       Override importer command (testing/dry-run harness only)
+  --importer-cmd CMD       Override importer command (testing harness only)
   --health-timeout SEC     Seconds to wait for health/post-checks (default: 30)
   --stop-timeout SEC       Seconds to wait for service stop + port release (default: 20)
   --log-file PATH          Append timestamped cutover output to PATH
@@ -113,7 +123,7 @@ while (($# > 0)); do
         --tailscale-service) TAILSCALE_SERVICE="$2"; shift 2 ;;
         --skip-tailscale) SKIP_TAILSCALE=1; shift ;;
         --include-large-dbs) INCLUDE_LARGE_DBS=1; shift ;;
-        --allow-active-chats) ALLOW_ACTIVE_CHATS=1; shift ;;
+        --accept-active-chats|--allow-active-chats) ACCEPT_ACTIVE_CHATS=1; shift ;;
         --allow-tmpfs) ALLOW_TMPFS=1; shift ;;
         --allow-in-service-cgroup) ALLOW_IN_SERVICE_CGROUP=1; shift ;;
         --importer-cmd) IMPORTER_CMD="$2"; shift 2 ;;
@@ -242,7 +252,7 @@ check_not_tmpfs() {
     log "$label filesystem check ok ($probe: $fstype)"
 }
 
-validate_rs_home() {
+validate_rs_home_absent() {
     local dir="$1"
     local real_home
     real_home="$(realpath "$HOME")"
@@ -252,6 +262,11 @@ validate_rs_home() {
         */../*) die "RS_HOME must not contain '..': $dir" ;;
         */.ppm/*) die "RS_HOME must not contain a '.ppm' component (matches storage::data_home guard): $dir" ;;
     esac
+    # Reject an existing destination BEFORE stopping TS and leave it untouched:
+    # import-snapshot requires an absent destination and publishes it atomically by rename.
+    if [[ -e "$dir" || -L "$dir" ]]; then
+        die "RS_HOME already exists ($dir) — leaving it untouched. Move it aside first (e.g. mv \"$dir\" \"${dir}.prev.$(date +%Y%m%d-%H%M%S)\"); import-snapshot requires an absent destination and publishes it atomically by rename."
+    fi
     # Reject symlinks anywhere along existing ancestors (matches storage::data_home).
     local cur="$dir"
     while :; do
@@ -261,7 +276,10 @@ validate_rs_home() {
         [[ "$cur" == "/" ]] && break
         cur="$(dirname -- "$cur")"
     done
-    log "RS_HOME path validation ok ($dir)"
+    local parent
+    parent="$(dirname -- "$dir")"
+    [[ -d "$parent" && -w "$parent" ]] || die "Parent directory of RS_HOME must exist and be writable (for <dest>.lock and atomic rename): $parent"
+    log "RS_HOME validation ok ($dir is absent; parent $parent is writable)"
 }
 
 port_listening() {
@@ -305,16 +323,18 @@ read_ts_auth_token() {
     [[ -r "$db" ]] || return 0
     python3 - "$db" <<'PY' 2>/dev/null || true
 import json, sqlite3, sys
-uri = f"file:{sys.argv[1]}?mode=ro"
+from urllib.parse import quote
+uri = f"file:{quote(sys.argv[1], safe='/')}?mode=ro"
 try:
     con = sqlite3.connect(uri, uri=True, timeout=5)
+    con.execute("PRAGMA query_only=ON")
     row = con.execute("SELECT value FROM config WHERE key = 'auth'").fetchone()
     con.close()
     if not row:
         sys.exit(0)
     data = json.loads(row[0])
     if data.get("enabled", True) and data.get("token"):
-        sys.stdout.write(str(data["token"]))
+        sys.stdout.write(str(data["token"]).strip())
 except Exception:
     pass
 PY
@@ -328,20 +348,156 @@ read_rs_auth_token() {
 }
 
 take_sqlite_backup() {
+    # Takes an online SQLite backup opening src_db strictly read-only, writes to a private
+    # sibling temp file, validates non-zero SQLite header, integrity_check=ok, expected TS
+    # PPM tables (projects/config), and project_count > 0, then atomically renames into place.
     local src_db="$1"
     local dst_db="$2"
     local label="$3"
-    [[ "$dst_db" != *"'"* ]] || die "Backup path must not contain single quotes: $dst_db"
     mkdir -p -m 700 "$(dirname -- "$dst_db")"
-    rm -f "$dst_db"
-    sqlite3 "$src_db" ".timeout 10000" ".backup '$dst_db'"
-    chmod 600 "$dst_db"
-    local ic
-    ic="$(sqlite3 -readonly "$dst_db" "PRAGMA integrity_check;")"
-    [[ "$ic" == "ok" ]] || die "$label failed PRAGMA integrity_check: $ic"
-    local sz
-    sz="$(stat -c %s "$dst_db")"
-    log "$label ok: $dst_db (${sz} bytes, integrity_check=ok)"
+
+    local meta=""
+    local rc=0
+    meta="$(python3 - "$src_db" "$dst_db" <<'PY'
+import os, sqlite3, sys
+from urllib.parse import quote
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+tmp_path = f"{dst_path}.tmp.{os.getpid()}"
+
+def fail(msg: str) -> None:
+    try:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+    except OSError:
+        pass
+    sys.stderr.write(f"backup error: {msg}\n")
+    sys.exit(1)
+
+if not os.path.isfile(src_path) or os.path.getsize(src_path) < 100:
+    fail(f"source database missing or empty: {src_path}")
+
+try:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.close(fd)
+
+    src_uri = f"file:{quote(src_path, safe='/')}?mode=ro"
+    src = sqlite3.connect(src_uri, uri=True, timeout=10.0)
+    try:
+        src.execute("PRAGMA query_only=ON")
+        src.execute("PRAGMA busy_timeout=10000")
+        dst = sqlite3.connect(tmp_path, timeout=10.0)
+        try:
+            src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+    finally:
+        src.close()
+except Exception as e:
+    fail(f"sqlite online backup failed: {e}")
+
+try:
+    size = os.path.getsize(tmp_path)
+    if size < 4096:
+        fail(f"backup file too small ({size} bytes)")
+    with open(tmp_path, "rb") as f:
+        hdr = f.read(16)
+    if hdr != b"SQLite format 3\x00":
+        fail("backup file lacks valid SQLite header")
+
+    chk = sqlite3.connect(f"file:{quote(tmp_path, safe='/')}?mode=ro", uri=True, timeout=5.0)
+    try:
+        chk.execute("PRAGMA query_only=ON")
+        ic_rows = chk.execute("PRAGMA integrity_check").fetchall()
+        if ic_rows != [("ok",)]:
+            fail(f"PRAGMA integrity_check failed: {ic_rows!r}")
+
+        def cols(table: str) -> set[str]:
+            return {r[1] for r in chk.execute(f"PRAGMA table_info({table})").fetchall()}
+
+        proj_cols = cols("projects")
+        cfg_cols = cols("config")
+        if not {"name", "path"}.issubset(proj_cols):
+            fail("missing required TS table/columns: projects(name, path)")
+        if not {"key", "value"}.issubset(cfg_cols):
+            fail("missing required TS table/columns: config(key, value)")
+
+        tables = {r[0] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if ("managed_accounts" in tables and "accounts" not in tables) or (
+            "saved_servers" in tables and "connections" not in tables
+        ):
+            fail("backup looks like ppm-rs.db rather than a TypeScript ppm.db snapshot")
+
+        proj_count = chk.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+        if not isinstance(proj_count, int) or proj_count <= 0:
+            fail(f"expected projects count > 0, found {proj_count!r}")
+    finally:
+        chk.close()
+
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, dst_path)
+    print(f"{size} {proj_count}")
+except SystemExit:
+    raise
+except Exception as e:
+    fail(f"snapshot validation failed: {e}")
+PY
+    )" || rc=$?
+
+    if [[ "$rc" != "0" ]]; then
+        die "$label failed (exit $rc)"
+    fi
+    local sz proj_count
+    read -r sz proj_count <<<"$meta"
+    log "$label ok: $dst_db (${sz} bytes, integrity_check=ok, projects=${proj_count})"
+}
+
+validate_imported_rs_db() {
+    local rs_home="$1"
+    [[ -d "$rs_home" && ! -L "$rs_home" ]] || die "Imported RS_HOME is missing or is a symlink: $rs_home"
+    local db="$rs_home/ppm-rs.db"
+    local meta=""
+    local rc=0
+    meta="$(python3 - "$db" <<'PY'
+import os, sqlite3, sys
+from urllib.parse import quote
+db_path = sys.argv[1]
+if not os.path.isfile(db_path) or os.path.getsize(db_path) < 4096:
+    sys.stderr.write(f"imported ppm-rs.db missing or too small: {db_path}\n")
+    sys.exit(1)
+with open(db_path, "rb") as f:
+    if f.read(16) != b"SQLite format 3\x00":
+        sys.stderr.write("imported ppm-rs.db lacks valid SQLite header\n")
+        sys.exit(1)
+con = sqlite3.connect(f"file:{quote(db_path, safe='/')}?mode=ro", uri=True, timeout=5.0)
+try:
+    con.execute("PRAGMA query_only=ON")
+    ic = con.execute("PRAGMA integrity_check").fetchall()
+    if ic != [("ok",)]:
+        sys.stderr.write(f"imported ppm-rs.db integrity_check failed: {ic!r}\n")
+        sys.exit(1)
+    tok = con.execute("SELECT token FROM auth LIMIT 1").fetchone()
+    if not tok or not str(tok[0]).strip():
+        sys.stderr.write("imported ppm-rs.db missing auth token\n")
+        sys.exit(1)
+    proj_count = con.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+    if not isinstance(proj_count, int) or proj_count <= 0:
+        sys.stderr.write(f"imported ppm-rs.db has projects={proj_count!r} (expected > 0)\n")
+        sys.exit(1)
+    print(f"{os.path.getsize(db_path)} {proj_count}")
+finally:
+    con.close()
+PY
+    )" || rc=$?
+    if [[ "$rc" != "0" ]]; then
+        die "Imported database validation failed for $db"
+    fi
+    local sz proj_count
+    read -r sz proj_count <<<"$meta"
+    log "Imported database ok: $db (${sz} bytes, integrity_check=ok, projects=${proj_count})"
 }
 
 check_active_chats_idle() {
@@ -359,15 +515,17 @@ check_active_chats_idle() {
     local code
     code="$(http_get_with_optional_token "http://${HEALTH_HOST}:${PORT}/api/chat/sessions/running" "$token" "$tmp_body")"
     if [[ "$code" != "200" ]]; then
-        if [[ "$ALLOW_ACTIVE_CHATS" == "1" ]]; then
-            warn "GET /api/chat/sessions/running returned HTTP $code; continuing because --allow-active-chats is set."
+        rm -f "$tmp_body"
+        if [[ "$ACCEPT_ACTIVE_CHATS" == "1" ]]; then
+            warn "GET /api/chat/sessions/running returned HTTP $code; continuing because --accept-active-chats is set."
             return 0
         fi
-        die "GET /api/chat/sessions/running returned HTTP $code on active $TS_UNIT (pass --allow-active-chats to override)."
+        die "GET /api/chat/sessions/running returned HTTP $code on active $TS_UNIT (re-run with --accept-active-chats to proceed anyway)."
     fi
 
-    local status_out
-    if ! status_out="$(python3 - "$tmp_body" <<'PY'
+    local status_out=""
+    local parse_rc=0
+    status_out="$(python3 - "$tmp_body" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     payload = json.load(f)
@@ -379,32 +537,38 @@ if not isinstance(items, list):
     print("ERR:data is not a list")
     sys.exit(2)
 print(f"COUNT:{len(items)}")
-for item in items[:20]:
+for item in items:
     if isinstance(item, dict):
         sid = item.get("sessionId") or item.get("id") or "?"
-        proj = item.get("projectName") or item.get("project") or "?"
-        print(f"ACTIVE:{proj}/{sid}")
+        proj = item.get("projectName") or item.get("project") or "(none)"
+        phase = item.get("phase") or "running"
+        print(f"ACTIVE:project={proj} session={sid} phase={phase}")
     else:
         print(f"ACTIVE:{item}")
 PY
-    )"; then
-        if [[ "$ALLOW_ACTIVE_CHATS" == "1" ]]; then
-            warn "Could not parse /api/chat/sessions/running; continuing because --allow-active-chats is set."
+    )" || parse_rc=$?
+    rm -f "$tmp_body"
+
+    if [[ "$parse_rc" != "0" ]]; then
+        if [[ "$ACCEPT_ACTIVE_CHATS" == "1" ]]; then
+            warn "Could not parse /api/chat/sessions/running; continuing because --accept-active-chats is set."
             return 0
         fi
-        die "Failed to parse /api/chat/sessions/running response (pass --allow-active-chats to override)."
+        die "Failed to parse /api/chat/sessions/running response (re-run with --accept-active-chats to proceed anyway)."
     fi
 
     local count
     count="$(awk -F: '/^COUNT:/ {print $2; exit}' <<<"$status_out")"
     if [[ "${count:-0}" != "0" ]]; then
-        warn "Found $count active chat turn(s) in flight:"
-        grep '^ACTIVE:' <<<"$status_out" | sed 's/^ACTIVE:/  - /' >&2 || true
-        if [[ "$ALLOW_ACTIVE_CHATS" == "1" ]]; then
-            warn "Continuing despite active chat turns because --allow-active-chats is set."
+        warn "Active chat session(s) that will be cut when $TS_UNIT stops ($count active):"
+        while IFS= read -r line; do
+            log "  - ${line#ACTIVE:}"
+        done < <(grep '^ACTIVE:' <<<"$status_out" || true)
+        if [[ "$ACCEPT_ACTIVE_CHATS" == "1" ]]; then
+            warn "Proceeding because --accept-active-chats is set ($count active session(s) listed above will be cut)."
             return 0
         fi
-        die "Refusing to cut over while $count chat turn(s) are running. Wait for them to go idle, or pass --allow-active-chats."
+        die "Refusing to cut over while $count chat turn(s) are active. Wait for them to go idle, or re-run with --accept-active-chats to accept cutting those sessions."
     fi
     log "Active chats check ok: 0 running turns on http://${HEALTH_HOST}:${PORT}"
 }
@@ -427,7 +591,7 @@ check_tailscale_serve() {
         return 1
     fi
     warn "Tailscale serve missing svc:${TAILSCALE_SERVICE} -> 127.0.0.1:${PORT}; restoring..."
-    tailscale serve --service="svc:${TAILSCALE_SERVICE}" --https=443 --bg --yes "http://127.0.0.1:${PORT}"
+    tailscale serve --service="svc:${TAILSCALE_SERVICE}" --https=443 --bg --yes "http://127.0.0.1:${PORT}" || return 1
     status="$(tailscale serve status 2>&1 || true)"
     grep -q "127.0.0.1:${PORT}" <<<"$status" || {
         warn "Tailscale serve still missing 127.0.0.1:${PORT} after restore."
@@ -466,7 +630,7 @@ run_prechecks() {
     fi
 
     [[ -f "$TS_HOME/ppm.db" && -r "$TS_HOME/ppm.db" ]] || die "TypeScript database not found or unreadable: $TS_HOME/ppm.db"
-    validate_rs_home "$RS_HOME"
+    validate_rs_home_absent "$RS_HOME"
     check_not_tmpfs "$RS_HOME" "RS_HOME"
     check_not_tmpfs "$BACKUP_DIR" "BACKUP_DIR"
 
@@ -550,12 +714,12 @@ PY
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     d = json.load(f)
-assert d.get("ok") is True and isinstance(d.get("data"), list)
+assert d.get("ok") is True and isinstance(d.get("data"), list) and len(d["data"]) > 0
 print(len(d["data"]))
 PY
     )"
     if [[ "$proj_count" == "ERR" ]]; then
-        warn "Post-check failed: GET /api/projects did not return {ok:true, data:[...]}"
+        warn "Post-check failed: GET /api/projects did not return a non-empty {ok:true, data:[...]} list"
         return 1
     fi
     log "Post-check 2/5 ok: authenticated GET /api/projects == 200 (${proj_count} project(s))"
@@ -589,6 +753,12 @@ PY
 }
 
 do_rollback() {
+    # Run rollback with errexit disabled internally so a failure in any cleanup step
+    # (e.g. daemon-reload or stopping an unstarted RS_UNIT) never prevents restoring TS_UNIT.
+    local had_e=0
+    case $- in *e*) had_e=1; set +e ;; esac
+    local rb_rc=0
+
     log "=== Rollback: stopping $RS_UNIT and restoring $TS_UNIT on untouched $TS_HOME ==="
     systemctl --user stop "$RS_UNIT" 2>/dev/null || true
     systemctl --user disable "$RS_UNIT" 2>/dev/null || true
@@ -597,116 +767,108 @@ do_rollback() {
         warn "$RS_UNIT or port $PORT did not clear cleanly within ${STOP_TIMEOUT}s; continuing TS restore."
     fi
 
-    [[ -f "$TS_HOME/ppm.db" ]] || {
+    if [[ ! -f "$TS_HOME/ppm.db" ]]; then
         warn "TS database missing at $TS_HOME/ppm.db — cannot restore TS!"
-        return 1
-    }
+        rb_rc=1
+    else
+        systemctl --user daemon-reload 2>/dev/null || warn "systemctl --user daemon-reload failed during rollback; continuing to restore $TS_UNIT."
+        systemctl --user enable --now "$TS_UNIT" || warn "systemctl --user enable --now $TS_UNIT returned non-zero; probing health anyway."
 
-    systemctl --user daemon-reload
-    systemctl --user enable --now "$TS_UNIT"
+        local tmp_body
+        tmp_body="$(mktemp)"
+        local deadline=$((SECONDS + HEALTH_TIMEOUT))
+        local ts_ok=0
+        while ((SECONDS < deadline)); do
+            if systemctl --user is-active --quiet "$TS_UNIT" 2>/dev/null; then
+                local code
+                code="$(http_get_with_optional_token "http://${HEALTH_HOST}:${PORT}/api/health" "" "$tmp_body")"
+                if [[ "$code" == "200" ]]; then
+                    ts_ok=1
+                    break
+                fi
+            fi
+            sleep 0.5
+        done
+        rm -f "$tmp_body"
 
-    local tmp_body
-    tmp_body="$(mktemp)"
-    # shellcheck disable=SC2064
-    trap "rm -f '$tmp_body'" RETURN
-
-    local deadline=$((SECONDS + HEALTH_TIMEOUT))
-    local ts_ok=0
-    while ((SECONDS < deadline)); do
-        if systemctl --user is-active --quiet "$TS_UNIT" 2>/dev/null; then
-            local code
-            code="$(http_get_with_optional_token "http://${HEALTH_HOST}:${PORT}/api/health" "" "$tmp_body")"
-            if [[ "$code" == "200" ]]; then
-                ts_ok=1
-                break
+        if [[ "$ts_ok" != "1" ]]; then
+            warn "Rollback ERROR: $TS_UNIT did not pass GET /api/health within ${HEALTH_TIMEOUT}s!"
+            rb_rc=1
+        else
+            log "Rollback health check ok: $TS_UNIT active and GET /api/health == 200"
+            if ! check_tailscale_serve 1; then
+                warn "Rollback WARNING: Tailscale serve verification/restore failed; TS is running locally on 127.0.0.1:${PORT}."
+                rb_rc=1
+            else
+                log "=== Rollback complete: $TS_UNIT restored on untouched $TS_HOME ==="
+                if [[ -e "$RS_HOME" || -L "$RS_HOME" ]]; then
+                    log "Note: $RS_HOME was left intact for inspection; move it aside before retrying cutover."
+                fi
             fi
         fi
-        sleep 0.5
-    done
-
-    if [[ "$ts_ok" != "1" ]]; then
-        warn "Rollback ERROR: $TS_UNIT did not pass GET /api/health within ${HEALTH_TIMEOUT}s!"
-        return 1
-    fi
-    log "Rollback health check ok: $TS_UNIT active and GET /api/health == 200"
-
-    if ! check_tailscale_serve 1; then
-        warn "Rollback WARNING: Tailscale serve verification/restore failed; TS is running locally on 127.0.0.1:${PORT}."
-        return 1
     fi
 
-    log "=== Rollback complete: $TS_UNIT restored on untouched $TS_HOME ==="
-    return 0
+    [[ "$had_e" == "1" ]] && set -e
+    return "$rb_rc"
 }
+
+on_exit_guard() {
+    local rc=$?
+    if [[ "$rc" != "0" && "$TS_STOPPED_FOR_CUTOVER" == "1" && "$ROLLBACK_IN_PROGRESS" == "0" ]]; then
+        ROLLBACK_IN_PROGRESS=1
+        warn "Cutover failed (exit $rc) while $TS_UNIT was stopped — initiating automatic rollback..."
+        if do_rollback; then
+            warn "Cutover aborted and rolled back cleanly to $TS_UNIT."
+        else
+            warn "CRITICAL: Cutover failed AND automatic rollback failed — manual intervention required!"
+        fi
+    fi
+}
+trap on_exit_guard EXIT
 
 run_cutover() {
     guard_not_in_service_cgroup
     run_prechecks
 
     log "=== Step 1/5: Stopping and disabling $TS_UNIT ==="
+    # Arm the EXIT rollback trap BEFORE touching TS_UNIT so any failure from here onward
+    # (including unexpected set -e exits such as daemon-reload) automatically restores TS.
+    TS_STOPPED_FOR_CUTOVER=1
     systemctl --user stop "$TS_UNIT"
     systemctl --user disable "$TS_UNIT" 2>/dev/null || true
     if ! wait_unit_stopped_and_port_free "$TS_UNIT"; then
-        warn "Step 1 failed: $TS_UNIT did not stop or port $PORT remained busy after ${STOP_TIMEOUT}s."
-        do_rollback || true
-        die "Cutover aborted during Step 1 (rollback attempted)."
+        die "Step 1 failed: $TS_UNIT did not stop or port $PORT remained busy after ${STOP_TIMEOUT}s."
     fi
     log "Step 1/5 ok: $TS_UNIT stopped & disabled, port $PORT is free"
 
     local final_backup="$BACKUP_DIR/ppm-final-cutover-$(date +%Y%m%d-%H%M%S).db"
-    log "=== Step 2/5: Taking final quiescent SQLite backup ==="
-    if ! ( take_sqlite_backup "$TS_HOME/ppm.db" "$final_backup" "Final quiescent backup" ); then
-        warn "Step 2 failed: final backup failed."
-        do_rollback || true
-        die "Cutover aborted during Step 2 (rollback attempted)."
-    fi
+    log "=== Step 2/5: Taking final quiescent read-only SQLite backup ==="
+    take_sqlite_backup "$TS_HOME/ppm.db" "$final_backup" "Final quiescent backup"
 
-    log "=== Step 3/5: Importing snapshot into $RS_HOME ($TS_HOME remains untouched) ==="
-    mkdir -p -m 700 "$RS_HOME"
+    log "=== Step 3/5: Importing snapshot into absent $RS_HOME ($TS_HOME remains untouched) ==="
     if [[ -n "$IMPORTER_CMD" ]]; then
-        if ! FINAL_BACKUP="$final_backup" TS_HOME="$TS_HOME" RS_HOME="$RS_HOME" \
+        FINAL_BACKUP="$final_backup" TS_HOME="$TS_HOME" RS_HOME="$RS_HOME" \
             RELEASE_DIR="$RELEASE_DIR" INCLUDE_LARGE_DBS="$INCLUDE_LARGE_DBS" \
-            bash -c "$IMPORTER_CMD"; then
-            warn "Step 3 failed: custom importer command exited non-zero."
-            do_rollback || true
-            die "Cutover aborted during Step 3 (rollback attempted)."
-        fi
+            bash -c "$IMPORTER_CMD"
     else
-        local imp_args=(import-snapshot --from "$final_backup" --source-home "$TS_HOME" --force --json)
+        local imp_args=(import-snapshot --from "$final_backup" --source-home "$TS_HOME" --json)
         if [[ "$INCLUDE_LARGE_DBS" == "1" ]]; then
             imp_args+=(--include-large-dbs)
         fi
-        if ! PPM_RS_HOME="$RS_HOME" "$RELEASE_DIR/ppm-server" "${imp_args[@]}"; then
-            warn "Step 3 failed: import-snapshot exited non-zero."
-            do_rollback || true
-            die "Cutover aborted during Step 3 (rollback attempted)."
-        fi
+        PPM_RS_HOME="$RS_HOME" "$RELEASE_DIR/ppm-server" "${imp_args[@]}"
     fi
-
-    if [[ ! -r "$RS_HOME/ppm-rs.db" ]] || [[ "$(sqlite3 -readonly "$RS_HOME/ppm-rs.db" "PRAGMA integrity_check;")" != "ok" ]]; then
-        warn "Step 3 failed: $RS_HOME/ppm-rs.db missing or failed PRAGMA integrity_check."
-        do_rollback || true
-        die "Cutover aborted during Step 3 (rollback attempted)."
-    fi
-    log "Step 3/5 ok: imported $RS_HOME/ppm-rs.db (integrity_check=ok)"
+    validate_imported_rs_db "$RS_HOME"
+    log "Step 3/5 ok: imported $RS_HOME/ppm-rs.db"
 
     log "=== Step 4/5: Enabling and starting $RS_UNIT ==="
     systemctl --user daemon-reload
-    if ! systemctl --user enable --now "$RS_UNIT"; then
-        warn "Step 4 failed: systemctl enable --now $RS_UNIT failed."
-        do_rollback || true
-        die "Cutover aborted during Step 4 (rollback attempted)."
-    fi
+    systemctl --user enable --now "$RS_UNIT"
 
     log "=== Step 5/5: Running post-checks ==="
-    if ! verify_rs_postchecks; then
-        warn "Step 5 failed: post-checks did not pass; initiating automatic rollback..."
-        if do_rollback; then
-            die "Cutover failed post-checks and rolled back cleanly to $TS_UNIT."
-        else
-            die "Cutover failed post-checks AND automatic rollback failed — manual intervention required!"
-        fi
-    fi
+    verify_rs_postchecks || die "Step 5 failed: post-checks did not pass."
+
+    # All post-checks passed — disarm the rollback guard.
+    TS_STOPPED_FOR_CUTOVER=0
 
     log "=== CUTOVER SUCCEEDED ==="
     log "Active service: $RS_UNIT (port $PORT, home $RS_HOME)"
