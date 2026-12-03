@@ -59,8 +59,31 @@ function openChatWs(side, project, sessionId) {
   };
 }
 
+function canonicalizeJson(v) {
+  if (Array.isArray(v)) return v.map(canonicalizeJson);
+  if (v && typeof v === "object") {
+    const out = {};
+    for (const k of Object.keys(v).sort()) out[k] = canonicalizeJson(v[k]);
+    return out;
+  }
+  return v;
+}
+
+const SCHEMA_HINT_PREFIX = "\n\nThis tool's input schema was not in your prompt when you called it. The input schema is: ";
+
 function scrub(text, ids = {}) {
   let out = String(text ?? "");
+  const hintIdx = out.indexOf(SCHEMA_HINT_PREFIX);
+  if (hintIdx !== -1) {
+    const tail = out.slice(hintIdx + SCHEMA_HINT_PREFIX.length);
+    const jsonEnd = tail.lastIndexOf("}");
+    if (jsonEnd !== -1) {
+      try {
+        const canonical = JSON.stringify(canonicalizeJson(JSON.parse(tail.slice(0, jsonEnd + 1))));
+        out = out.slice(0, hintIdx) + SCHEMA_HINT_PREFIX + canonical + tail.slice(jsonEnd + 1);
+      } catch {}
+    }
+  }
   for (const [val, tag] of Object.entries(ids)) {
     if (val) out = out.replaceAll(val, tag);
   }
@@ -427,10 +450,16 @@ async function runSide(side) {
     (await call(side, "/api/settings/ai", "PUT", { ppm_tools: { ppm_task_close: false } })).status,
     200,
   );
-  const s5Toggle = await mgrWs.callTools("s5-toggle", [
+  // Open a fresh chat after the toggle so both TS and Rust fetch tools/list post-toggle.
+  const freshToggleId = await mkChat("alpha", "FreshToggle");
+  ids[freshToggleId] = "<freshToggle>";
+  const freshToggleWs = openChatWs(side, "alpha", freshToggleId);
+  await freshToggleWs.ready();
+  const s5Toggle = await freshToggleWs.callTools("s5-toggle", [
     ["ppm_task_close", { task: "alpha/2", revision: 3, reason: "should be off" }],
     ["ppm_task_list", {}],
   ]);
+  freshToggleWs.close();
   out.scenario5_toolToggle = {
     results: scrubResults(s5Toggle.results, ids),
   };

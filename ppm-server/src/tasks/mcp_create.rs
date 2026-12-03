@@ -30,7 +30,7 @@ enum Resolve<T> {
     Refuse(String),
 }
 
-/// Whether `ppm-sessions` should be attached to a project chat for `ppm_task_create` (`ppmTasksAttachFor`).
+/// Whether `ppm-sessions` should be attached to a project chat for any `ppm_task_*` tool (`ppmTasksAttachFor`).
 /// Fails closed (`false`, not attached) on any read error.
 pub(crate) fn attach_for(
     db: &Connection,
@@ -39,15 +39,7 @@ pub(crate) fn attach_for(
     design: bool,
     bound: bool,
 ) -> bool {
-    if design || bound || project == ASSISTANT_PROJECT || ai["ppm_tools"][PPM_TASK_CREATE_TOOL] == false {
-        return false;
-    }
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projects p JOIN task_projects t ON t.project_key=p.path WHERE p.name=? AND t.enabled=1)",
-        [project],
-        |r| r.get(0),
-    )
-    .unwrap_or(false)
+    super::mcp_tools::attach_for(db, ai, project, design, bound)
 }
 
 fn push_unique(out: &mut Vec<String>, val: String) {
@@ -56,7 +48,7 @@ fn push_unique(out: &mut Vec<String>, val: String) {
     }
 }
 
-fn resolve_live_id(db: &Connection, id: &str) -> rusqlite::Result<String> {
+pub(super) fn resolve_live_id(db: &Connection, id: &str) -> rusqlite::Result<String> {
     for (table, column) in crate::basic::sessions::PROVIDER_ID_MAPS {
         if let Some(mapped) = db
             .query_row(
@@ -72,7 +64,7 @@ fn resolve_live_id(db: &Connection, id: &str) -> rusqlite::Result<String> {
     Ok(id.to_owned())
 }
 
-fn session_aliases(db: &Connection, session: &str, canonical: &str) -> rusqlite::Result<Vec<String>> {
+pub(super) fn session_aliases(db: &Connection, session: &str, canonical: &str) -> rusqlite::Result<Vec<String>> {
     let mut out = Vec::with_capacity(4);
     push_unique(&mut out, session.to_owned());
     push_unique(&mut out, canonical.to_owned());
@@ -95,7 +87,7 @@ fn session_aliases(db: &Connection, session: &str, canonical: &str) -> rusqlite:
     Ok(out)
 }
 
-fn is_extension_bound(db: &Connection, aliases: &[String]) -> rusqlite::Result<bool> {
+pub(super) fn is_extension_bound(db: &Connection, aliases: &[String]) -> rusqlite::Result<bool> {
     for alias in aliases {
         let hit: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?1)",
@@ -109,7 +101,7 @@ fn is_extension_bound(db: &Connection, aliases: &[String]) -> rusqlite::Result<b
     Ok(false)
 }
 
-fn is_design_session(db: &Connection, aliases: &[String]) -> rusqlite::Result<bool> {
+pub(super) fn is_design_session(db: &Connection, aliases: &[String]) -> rusqlite::Result<bool> {
     for alias in aliases {
         let hit: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?1)",
@@ -143,49 +135,18 @@ pub(crate) fn off_reason(
     canonical: &str,
     is_assistant: bool,
 ) -> rusqlite::Result<Option<String>> {
-    if ai["ppm_tools"][PPM_TASK_CREATE_TOOL] == false {
-        return Ok(Some(format!(
-            "The user turned off {PPM_TASK_CREATE_TOOL} in PPM's settings (Settings → Tools), so it did nothing."
-        )));
-    }
-    if is_assistant {
-        let any_enabled: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_projects WHERE enabled=1)",
-            [],
-            |r| r.get(0),
-        )?;
-        return Ok(if any_enabled {
-            None
-        } else {
-            Some(format!(
-                "{PPM_TASK_CREATE_TOOL} did nothing: no project has Tasks switched on in PPM."
-            ))
-        });
-    }
-    let aliases = session_aliases(db, session, canonical)?;
-    if is_extension_bound(db, &aliases)? || is_design_session(db, &aliases)? {
-        return Ok(Some(format!("{PPM_TASK_CREATE_TOOL} is not available in this chat.")));
-    }
-    let project_key: Option<String> = db
-        .query_row("SELECT path FROM projects WHERE name=?", [project], |r| r.get(0))
-        .optional()?;
-    let Some(project_key) = project_key else {
-        return Ok(Some(format!("{PPM_TASK_CREATE_TOOL} did nothing: this chat has no project.")));
-    };
-    let enabled: bool = db.query_row(
-        "SELECT coalesce((SELECT enabled FROM task_projects WHERE project_key=?),0)",
-        [&project_key],
-        |r| r.get(0),
-    )?;
-    if !enabled {
-        return Ok(Some(format!(
-            "{PPM_TASK_CREATE_TOOL} did nothing: Tasks is switched off for this chat's project in PPM."
-        )));
-    }
-    Ok(None)
+    super::mcp_tools::off_reason(
+        db,
+        ai,
+        PPM_TASK_CREATE_TOOL,
+        project,
+        session,
+        canonical,
+        is_assistant,
+    )
 }
 
-fn read_ai_settings_strict(db: &Connection) -> Result<Value, api::Failure> {
+pub(super) fn read_ai_settings_strict(db: &Connection) -> Result<Value, api::Failure> {
     let raw: Option<String> = db
         .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
         .optional()?;
@@ -203,32 +164,23 @@ fn list_enabled_projects_strict(db: &Connection) -> rusqlite::Result<Vec<store::
     let mut stmt = db.prepare(
         "SELECT tp.project_key, tp.project_path, p.name
          FROM task_projects tp
-         LEFT JOIN projects p ON p.path = tp.project_key
-         WHERE tp.enabled = 1",
+         JOIN projects p ON p.path = tp.project_key
+         WHERE tp.enabled = 1
+         ORDER BY tp.project_path",
     )?;
-    let mut out: Vec<store::TaskProjectInfo> = stmt
+    let out: Vec<store::TaskProjectInfo> = stmt
         .query_map([], |r| {
-            let key: String = r.get(0)?;
-            let path: String = r.get(1)?;
-            let registered: Option<String> = r.get(2)?;
-            let name = registered
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| {
-                    std::path::Path::new(&path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&path)
-                        .to_owned()
-                });
-            Ok(store::TaskProjectInfo { project_key: key, project_path: path, name })
+            Ok(store::TaskProjectInfo {
+                project_key: r.get(0)?,
+                project_path: r.get(1)?,
+                name: r.get(2)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
     Ok(out)
 }
 
-fn list_statuses_strict(db: &Connection, project_key: &str) -> rusqlite::Result<Vec<store::TaskStatusInfo>> {
+pub(super) fn list_statuses_strict(db: &Connection, project_key: &str) -> rusqlite::Result<Vec<store::TaskStatusInfo>> {
     let mut stmt = db.prepare(
         "SELECT id, name, base_group, closed_as, position
          FROM task_statuses
@@ -249,7 +201,7 @@ fn list_statuses_strict(db: &Connection, project_key: &str) -> rusqlite::Result<
     out
 }
 
-fn current_target_manager(
+pub(super) fn current_target_manager(
     db: &Connection,
     project_key: &str,
     aliases: &[String],
@@ -269,7 +221,7 @@ fn current_target_manager(
     Ok((true, is_mgr))
 }
 
-fn session_title_strict(db: &Connection, aliases: &[String]) -> rusqlite::Result<Option<String>> {
+pub(super) fn session_title_strict(db: &Connection, aliases: &[String]) -> rusqlite::Result<Option<String>> {
     for alias in aliases {
         if let Some(title) = db
             .query_row(
@@ -293,9 +245,7 @@ fn session_title_strict(db: &Connection, aliases: &[String]) -> rusqlite::Result
 }
 
 fn clean_inline(text: &str, max: usize) -> String {
-    let neutral = crate::schedules::neutralize_ppm_tags(text);
-    let collapsed: String = neutral.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(max).collect()
+    super::mcp_format::clean(text, max)
 }
 
 fn ask_whom(has_manager: bool) -> &'static str {
@@ -325,7 +275,7 @@ fn resolve_target_project(
     if is_assistant {
         let Some(name) = named else {
             return Ok(Resolve::Refuse(format!(
-                "Name the project: pass `project`. Projects with Tasks on: {}.",
+                "Name the project. Projects with Tasks on: {}.",
                 enabled_list_text(&enabled)
             )));
         };
@@ -354,8 +304,7 @@ fn resolve_target_project(
     if let Some(name) = named {
         if !name.eq_ignore_ascii_case(own_project) {
             return Ok(Resolve::Refuse(format!(
-                "This chat can only access tasks in {own_project}, not \"{}\".",
-                clean_inline(name, 100)
+                "This chat can act on tasks of its own project ({own_project}) only."
             )));
         }
     }

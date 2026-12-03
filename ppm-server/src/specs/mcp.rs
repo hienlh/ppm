@@ -219,8 +219,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 if !ai.is_object() {
                     return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "Invalid ai settings".into()));
                 }
-                let task_create_off = if sessions {
-                    crate::tasks::mcp_create::off_reason(
+                let task_tools_off = if sessions {
+                    crate::tasks::mcp_tools::off_reasons(
                         db,
                         &ai,
                         &proj_lookup,
@@ -229,12 +229,12 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         is_assistant,
                     )?
                 } else {
-                    None
+                    HashMap::new()
                 };
-                Ok((ai, bound, is_manager, task_create_off))
+                Ok((ai, bound, is_manager, task_tools_off))
             })
             .await;
-            let Ok((ai, bound, is_manager, task_create_off)) = settings else {
+            let Ok((ai, bound, is_manager, task_tools_off)) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
             let enabled=|name:&str| if sessions {
@@ -242,8 +242,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     is_manager && !is_assistant
                 } else if name == "report_withdraw" {
                     is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
-                } else if name == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
-                    task_create_off.is_none()
+                } else if crate::tasks::mcp_tools::is_task_tool(name) {
+                    !task_tools_off.contains_key(name)
                 } else if crate::collab::schedules::is_tool(name) {
                     !is_assistant && crate::collab::enabled(&ai, name)
                 } else if crate::vault::tools::is_vault_tool(name) {
@@ -272,11 +272,12 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 if !enabled(tool) {
                     if sessions && (tool == "report_to_assistant" || (tool == "report_withdraw" && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
-                    } else if sessions && tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
+                    } else if sessions && crate::tasks::mcp_tools::is_task_tool(tool) {
                         text_result(
-                            task_create_off
-                                .as_deref()
-                                .unwrap_or("ppm_task_create is not available in this chat."),
+                            task_tools_off
+                                .get(tool)
+                                .map(String::as_str)
+                                .unwrap_or("This task tool is not available in this chat."),
                             true,
                         )
                     } else {
@@ -298,8 +299,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::assistant::report_tools::call_report(s, session, args).await
                         } else if tool == "report_withdraw" {
                             crate::assistant::report_tools::call_withdraw(s, session, args).await
-                        } else if tool == crate::tasks::mcp_create::PPM_TASK_CREATE_TOOL {
-                            crate::tasks::mcp_create::call(s, project, session, args).await
+                        } else if crate::tasks::mcp_tools::is_task_tool(tool) {
+                            crate::tasks::mcp_tools::call(s, project, session, tool, args).await
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }

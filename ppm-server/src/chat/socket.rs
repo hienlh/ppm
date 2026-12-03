@@ -2563,6 +2563,46 @@ pub(crate) async fn send_project_turn(s:Server,project:String,session:String,tex
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"priority":"later","_systemTurn":true})).map_err(|e|api::bad(e.to_string()))
 }
 
+pub(crate) async fn send_project_turn_with_mode(
+    s: Server,
+    project: String,
+    session: String,
+    text: String,
+    unattended: bool,
+) -> Result<&'static str, api::Failure> {
+    let handle = open_session(
+        s,
+        project,
+        session,
+        Provider::Claude,
+        OpenPolicy::ExistingProject { allow_design: false },
+    )
+    .await?;
+    if unattended {
+        let busy = {
+            let state = handle.state.lock().unwrap();
+            state["phase"].as_str().unwrap_or("idle") != "idle"
+                || !state["pendingApproval"].is_null()
+                || handle.commands.capacity() < handle.commands.max_capacity()
+        };
+        if busy {
+            return Err(api::Failure(StatusCode::CONFLICT, "busy".into()));
+        }
+    }
+    let mut payload = json!({
+        "type": "message",
+        "clientMessageId": uuid::Uuid::new_v4().to_string(),
+        "content": text,
+        "priority": "later",
+        "_systemTurn": true,
+    });
+    if unattended {
+        payload["_turnOrigin"] = json!("watch");
+    }
+    let queued = handle.submit(payload).map_err(|e| api::bad(e.to_string()))?;
+    Ok(if queued { "queued" } else { "started" })
+}
+
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
     let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,OpenPolicy::ExistingProject { allow_design: true }).await?;
     s.collab_unread.add(sender,&id,delivery);
@@ -5404,7 +5444,7 @@ impl Turn {
         let id = self.id.clone();
         let project = self.project.clone();
         let ppm_home = self.server.home.clone();
-        let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension) = api::db(self.server.clone(), move |db| {
+        let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension, task_attach) = api::db(self.server.clone(), move |db| {
             db.execute(
                 "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
                 rusqlite::params![id, project],
@@ -5445,10 +5485,11 @@ impl Turn {
                 [&id],
                 |r| r.get::<_, bool>(0),
             )?;
+            let task_attach = crate::tasks::mcp_tools::attach_for(db, &ai, &project, design, extension);
             let dirs = all_brain_dirs(db, &ppm_home);
             let stored = stored_agy_models(db);
             let cfg = ai["providers"]["antigravity"].clone();
-            Ok((ai, cfg, acp_id, dirs, stored, design, extension))
+            Ok((ai, cfg, acp_id, dirs, stored, design, extension, task_attach))
         })
         .await
         .map_err(|e| io::Error::other(e.1))?;
@@ -5571,7 +5612,7 @@ impl Turn {
 
             let ppm_tools = !design && !extension && self.project != "__assistant__";
             let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
-            let sessions_on = ppm_tools && (crate::collab::any_enabled(&ai) || crate::collab::schedules::any_enabled(&ai));
+            let sessions_on = ppm_tools && (crate::collab::any_enabled(&ai) || crate::collab::schedules::any_enabled(&ai) || task_attach);
             let mut spec_access = if specs_on || sessions_on {
                 Some(crate::specs::mcp::Access::new_scoped(
                     &self.server,
