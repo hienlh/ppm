@@ -7,7 +7,7 @@
 //! - `src/cli/utils/settings-request.ts` (`ppmApiRequest`, `settingsRequest`)
 //! - `src/cli/utils/config-key-path.ts` (`flattenConfig`, `getNestedValue`, `coerceConfigValue`)
 
-mod cmdr;
+pub(crate) mod cmdr;
 mod settings;
 
 use super::{

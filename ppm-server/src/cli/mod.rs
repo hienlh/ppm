@@ -12,6 +12,7 @@ pub(crate) mod profile_argv;
 mod projects;
 pub(crate) mod qr;
 mod skills;
+mod slice_c;
 mod slice_d;
 mod strict_args;
 
@@ -63,7 +64,8 @@ pub fn is_cli_subcommand(stripped_argv: &[String]) -> bool {
             | "autostart"
             | "skills"
             | "export"
-    ) || slice_d::owns_command(first)
+    ) || slice_c::COMMANDS.contains(&first)
+        || slice_d::owns_command(first)
 }
 
 fn print_root_help() {
@@ -98,8 +100,10 @@ fn print_root_help() {
          \x20 restore [options]      Restore the PPM config database from a snapshot\n\
          \x20 skills ...             Manage and inspect discovered skills & commands\n\
          \x20 export ...             Export PPM metadata for external tools (AI agents, editors)\n\
+         {slice_c_help}\
          \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
-         \x20 help [command]         display help for command"
+         \x20 help [command]         display help for command",
+        slice_c_help = slice_c::HELP_LINES
     );
 }
 
@@ -267,6 +271,14 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Err(e) => fail(&e),
             };
             export::cmd_export(&ctx, &cmd_args[1..]);
+            return Ok(());
+        }
+        cmd if slice_c::COMMANDS.contains(&cmd) => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            slice_c::dispatch(cmd, ctx, &cmd_args[1..]).await;
             return Ok(());
         }
         cmd if slice_d::owns_command(cmd) => {
