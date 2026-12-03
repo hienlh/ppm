@@ -1,5 +1,6 @@
 //! Extended snapshot importers for the 10 cutover families.
 pub(crate) mod assistant;
+pub(crate) mod clawbot;
 pub(crate) mod journal;
 pub(crate) mod manager;
 pub(crate) mod org;
@@ -70,6 +71,10 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     report.add_count("assistant_sessions", a.sessions);
     if a.main_session { report.add_count("assistant_main", 1); }
     report.add_count("assistant_settings", a.settings);
+    let c = clawbot::import_db(ctx.source, ctx.tx)?;
+    report.add_count("clawbot_paired_chats", c.paired_chats);
+    report.add_count("clawbot_memories", c.memories);
+    report.add_count("clawbot_settings", c.settings);
     Ok(())
 }
 
