@@ -10,6 +10,7 @@ mod logs;
 pub(crate) mod profile_argv;
 mod projects;
 pub(crate) mod qr;
+mod slice_d;
 mod strict_args;
 
 use crate::{
@@ -58,7 +59,7 @@ pub fn is_cli_subcommand(stripped_argv: &[String]) -> bool {
             | "backup"
             | "restore"
             | "autostart"
-    )
+    ) || slice_d::owns_command(first)
 }
 
 fn print_root_help() {
@@ -242,6 +243,14 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
         }
         "restore" => {
             cmd_restore(profile.as_deref(), &cmd_args[1..]);
+            return Ok(());
+        }
+        cmd if slice_d::owns_command(cmd) => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            slice_d::dispatch(ctx, cmd, &cmd_args[1..]).await;
             return Ok(());
         }
         other => {
