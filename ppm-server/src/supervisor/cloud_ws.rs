@@ -1166,6 +1166,33 @@ impl CloudWsController {
                 }
             });
 
+            // Dedicated reader task so partial TCP reads inside `read_server_ws_frame` are never
+            // cancelled/dropped when `auth_deadline` or `hb_interval` wins `tokio::select!`.
+            enum InboundEvent {
+                Frame(bool, u8, Vec<u8>),
+                ClosedOrError,
+            }
+            let (in_tx, mut in_rx) = mpsc::channel::<InboundEvent>(32);
+            let reader_task = tokio::spawn(async move {
+                loop {
+                    match read_server_ws_frame(&mut reader).await {
+                        Ok((fin, op, payload)) => {
+                            let is_close = op == 0x8;
+                            if in_tx.send(InboundEvent::Frame(fin, op, payload)).await.is_err() {
+                                break;
+                            }
+                            if is_close {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = in_tx.send(InboundEvent::ClosedOrError).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
             // Wait `auth_settle_ms` while still reading incoming frames so an immediate 4003/4010
             // close terminates cleanly before heartbeat is sent.
             let auth_deadline =
@@ -1180,6 +1207,7 @@ impl CloudWsController {
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => {
+                        reader_task.abort();
                         let _ = out_tx.send((0x8, encode_close_payload(1000, "shutdown")));
                         drop(out_tx);
                         let _ = tokio::time::timeout(Duration::from_millis(200), writer_task).await;
@@ -1225,9 +1253,9 @@ impl CloudWsController {
                         let hb = self.build_heartbeat(&sup);
                         self.send_json(&hb);
                     }
-                    frame_res = read_server_ws_frame(&mut reader) => {
-                        match frame_res {
-                            Ok((fin, op, payload)) => match op {
+                    inbound = in_rx.recv() => {
+                        match inbound {
+                            Some(InboundEvent::Frame(fin, op, payload)) => match op {
                                 0x1 => {
                                     if fin {
                                         if let Ok(text) = String::from_utf8(payload) {
@@ -1256,7 +1284,7 @@ impl CloudWsController {
                                 }
                                 _ => {}
                             },
-                            Err(_) => {
+                            Some(InboundEvent::ClosedOrError) | None => {
                                 close_info = (1006, String::new());
                                 break;
                             }
@@ -1265,6 +1293,7 @@ impl CloudWsController {
                 }
             }
 
+            reader_task.abort();
             drop(out_tx);
             let _ = tokio::time::timeout(Duration::from_millis(200), writer_task).await;
 
@@ -1613,5 +1642,201 @@ mod tests {
         let (fin2, op2, p2) = read_server_ws_frame(&mut ws).await.unwrap();
         assert!(fin2 && op2 == 0x8);
         assert_eq!(parse_close_payload(&p2), (4003, "bad key".into()));
+    }
+
+    #[tokio::test]
+    async fn split_status_frame_across_heartbeat_delivers_single_ack_and_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn encode_server_text_frame(payload: &[u8]) -> Vec<u8> {
+            let mut f = Vec::with_capacity(4 + payload.len());
+            f.push(0x81);
+            if payload.len() < 126 {
+                f.push(payload.len() as u8);
+            } else {
+                f.push(126);
+                f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            f.extend_from_slice(payload);
+            f
+        }
+
+        // Test both mid-header (1 byte) and mid-payload (17 bytes) splits across a heartbeat tick.
+        for (split_at, cmd_id) in [(1usize, "split-hdr-1"), (17usize, "split-body-2")] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let accept_count_srv = accept_count.clone();
+            let cmd_id_owned = cmd_id.to_owned();
+
+            let server_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.set_nodelay(true);
+
+                // Complete RFC 6455 handshake
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    sock.read_exact(&mut b).await.unwrap();
+                    req.push(b[0]);
+                }
+                let head = String::from_utf8_lossy(&req);
+                let key = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap();
+                let mut h = DigestContext::new(&SHA1_FOR_LEGACY_USE_ONLY);
+                h.update(key.as_bytes());
+                h.update(WS_GUID.as_bytes());
+                let accept = BASE64.encode(h.finish().as_ref());
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+
+                // Expect auth + first heartbeat
+                let (_, op_a, pa) = read_server_ws_frame(&mut sock).await.unwrap();
+                assert_eq!(op_a, 0x1);
+                let auth: Value = serde_json::from_slice(&pa).unwrap();
+                assert_eq!(auth["type"], "auth");
+
+                let (_, op_h1, ph1) = read_server_ws_frame(&mut sock).await.unwrap();
+                assert_eq!(op_h1, 0x1);
+                let hb1: Value = serde_json::from_slice(&ph1).unwrap();
+                assert_eq!(hb1["type"], "heartbeat");
+
+                // Write ONLY the first `split_at` bytes of a valid `status` command frame!
+                let cmd_json = json!({
+                    "type": "command",
+                    "id": cmd_id_owned,
+                    "action": "status",
+                    "timestamp": "2026-12-03T11:30:00.000Z",
+                })
+                .to_string();
+                let full_frame = encode_server_text_frame(cmd_json.as_bytes());
+                assert!(split_at < full_frame.len());
+                sock.write_all(&full_frame[..split_at]).await.unwrap();
+                sock.flush().await.unwrap();
+
+                // Wait until a heartbeat arrives WHILE the status frame is paused mid-read!
+                let mut saw_mid_hb = false;
+                let mut collected = Vec::<Value>::new();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !saw_mid_hb {
+                        let (_, op, payload) = read_server_ws_frame(&mut sock).await.unwrap();
+                        if op == 0x1 {
+                            let v: Value = serde_json::from_slice(&payload).unwrap();
+                            if v["type"] == "heartbeat" {
+                                saw_mid_hb = true;
+                            } else {
+                                collected.push(v);
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("timed out waiting for heartbeat while status frame was paused mid-read");
+
+                // Now finish delivering the remainder of the status frame on the same socket.
+                sock.write_all(&full_frame[split_at..]).await.unwrap();
+                sock.flush().await.unwrap();
+
+                // Collect frames until both ack & result arrive (plus 120ms to catch duplicates).
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let (_, op, payload) = read_server_ws_frame(&mut sock).await.unwrap();
+                        if op == 0x1 {
+                            let v: Value = serde_json::from_slice(&payload).unwrap();
+                            if v["type"] != "heartbeat" {
+                                collected.push(v);
+                            }
+                            let got_ack = collected
+                                .iter()
+                                .any(|m| m["type"] == "command_ack" && m["id"] == cmd_id_owned);
+                            let got_res = collected
+                                .iter()
+                                .any(|m| m["type"] == "command_result" && m["id"] == cmd_id_owned);
+                            if got_ack && got_res {
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("timed out waiting for command_ack + command_result after split frame");
+
+                // Drain briefly to ensure no duplicate ack/result arrives and no reconnect happens.
+                let drain_until = tokio::time::Instant::now() + Duration::from_millis(120);
+                while let Ok(Ok((_, op, payload))) =
+                    tokio::time::timeout_at(drain_until, read_server_ws_frame(&mut sock)).await
+                {
+                    if op == 0x1 {
+                        let v: Value = serde_json::from_slice(&payload).unwrap();
+                        if v["type"] != "heartbeat" {
+                            collected.push(v);
+                        }
+                    } else if op == 0x8 {
+                        break;
+                    }
+                }
+                // Verify listener never received a second connection.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                        .await
+                        .is_err(),
+                    "unexpected reconnect occurred on split frame"
+                );
+                collected
+            });
+
+            save_cloud_device(
+                dir.path(),
+                &CloudDevice {
+                    device_id: "dev-split".into(),
+                    secret_key: "secret-split".into(),
+                    name: "Split Test".into(),
+                    machine_id: "m-split".into(),
+                    cloud_url: format!("http://127.0.0.1:{port}"),
+                    linked_at: "2026-12-03T11:30:00.000Z".into(),
+                },
+            )
+            .unwrap();
+
+            let sup = Supervisor::new_for_cloud_ws_test(
+                dir.path().to_path_buf(),
+                CloudWsTimingConfig {
+                    backoff_steps_ms: vec![100],
+                    heartbeat_interval_ms: 80,
+                    auth_settle_ms: 40,
+                    monitor_interval_ms: 60_000,
+                },
+            );
+            assert!(sup.cloud_ws.connect_cloud(&sup));
+
+            let msgs = server_task.await.unwrap();
+            sup.cloud_ws.shutdown().await;
+
+            assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+            let acks: Vec<&Value> = msgs
+                .iter()
+                .filter(|m| m["type"] == "command_ack" && m["id"] == cmd_id)
+                .collect();
+            let results: Vec<&Value> = msgs
+                .iter()
+                .filter(|m| m["type"] == "command_result" && m["id"] == cmd_id)
+                .collect();
+            assert_eq!(acks.len(), 1, "expected exactly 1 ack for {cmd_id}, got: {msgs:?}");
+            assert_eq!(results.len(), 1, "expected exactly 1 result for {cmd_id}, got: {msgs:?}");
+            assert_eq!(results[0]["success"], true);
+            assert_eq!(results[0]["data"]["state"], "running");
+        }
     }
 }

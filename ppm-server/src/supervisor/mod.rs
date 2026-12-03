@@ -414,6 +414,71 @@ impl Supervisor {
         let _ = self.resume_tx.send(next);
     }
 
+    #[cfg(test)]
+    pub(super) fn new_for_cloud_ws_test(
+        home: PathBuf,
+        timing: cloud_ws::CloudWsTimingConfig,
+    ) -> Arc<Self> {
+        let (resume_tx, _) = watch::channel(0u64);
+        let (soft_stop_done_tx, _) = watch::channel(0u64);
+        let (upgrade_failed_tx, _) = watch::channel(0u64);
+        let (revive_tx, _) = watch::channel(None);
+        let (shutdown_done_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            home,
+            opts: SupervisorOpts {
+                port: 0,
+                host: "127.0.0.1".into(),
+                profile: None,
+                share: false,
+                minimal: false,
+            },
+            cfg: SupervisorConfig {
+                max_restarts: 10,
+                backoff_base_ms: 100,
+                health_interval_ms: 30_000,
+                health_timeout_ms: 5_000,
+            },
+            exe_path: PathBuf::from("ppm"),
+            original_argv: vec!["ppm".into(), "__supervise__".into()],
+            server_args: Vec::new(),
+            probe_spawn_gate: tokio::sync::Mutex::new(()),
+            stopped_page: tokio::sync::Mutex::new(None),
+            inner: Mutex::new(RuntimeState {
+                state: SupervisorState::Running,
+                shutting_down: false,
+                hard_shutdown: false,
+                server_pid: None,
+                server_published_port: None,
+                server_backoff_pending: false,
+                server_restart_requested: false,
+                health_fail_count: 0,
+                health_kill_mark: None,
+                no_server_child_cycles: 0,
+                server_restarts: 0,
+                last_server_crash_ms: 0,
+                edge_pid: None,
+                edge_death_streak: 0,
+                public_port: 0,
+                soft_stop_running: false,
+                self_replace_running: false,
+            }),
+            resume_tx,
+            soft_stop_done_tx,
+            upgrade_failed_tx,
+            revive_tx,
+            shutdown_done_tx,
+            skip_backoff: Notify::new(),
+            memory_guard: Arc::new(NoopMemoryGuardHook),
+            process_recycle: Arc::new(NoopProcessRecycleHook),
+            tunnel: Arc::new(TunnelController::new(tunnel::TunnelTimingConfig::default())),
+            share_host: Arc::new(ShareHostController::new()),
+            cloud_ws: Arc::new(CloudWsController::new(timing)),
+            tunnel_hook: Arc::new(NoopTunnelHook),
+            test_hooks: TestHooks::default(),
+        })
+    }
+
     fn take_request(&self) -> Option<StartReason> {
         take_restart_request(&self.home, now_ms())
     }
