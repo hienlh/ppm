@@ -6,6 +6,7 @@ pub(crate) mod manager;
 pub(crate) mod org;
 pub(crate) mod schedules;
 pub(crate) mod tasks;
+pub(crate) mod vault;
 
 use crate::{
     import::{ImportCtx, ImportReport},
@@ -25,6 +26,9 @@ pub(crate) fn stage_files(
         return Ok(());
     };
     for dir in assistant::stage_files(src_home, stage_root)? {
+        report.copied_dirs.push(dir);
+    }
+    if let Some(dir) = vault::stage_files(src_home, stage_root)? {
         report.copied_dirs.push(dir);
     }
     Ok(())
@@ -75,6 +79,10 @@ pub(crate) fn run(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> 
     report.add_count("clawbot_paired_chats", c.paired_chats);
     report.add_count("clawbot_memories", c.memories);
     report.add_count("clawbot_settings", c.settings);
+    let v = vault::import_db(ctx.source, ctx.tx)?;
+    report.add_count("vault_keys", v.keys);
+    report.add_count("vault_items", v.items);
+    report.add_count("vault_attachments", v.attachments);
     Ok(())
 }
 
