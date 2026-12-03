@@ -1,3 +1,7 @@
+pub(crate) mod browser;
+pub(crate) mod capture;
+pub(crate) use capture::mcp_call;
+
 use crate::Server;
 use axum::{
     body::Body,
@@ -6,7 +10,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
+use std::sync::Arc;
+use tokio::{io::AsyncReadExt, sync::Mutex};
+
+/// Serializes server-side headless screenshot captures (one browser at a time).
+#[derive(Clone, Default)]
+pub(crate) struct CaptureGate(pub(crate) Arc<Mutex<()>>);
 
 pub async fn content(State(state): State<Server>, Path(name): Path<String>) -> Response {
     let Some(id) = name.strip_suffix(".png").filter(|id| {

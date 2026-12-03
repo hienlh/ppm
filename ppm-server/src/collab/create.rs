@@ -44,7 +44,7 @@ fn sanitize_title(raw: &str) -> String {
         .to_owned()
 }
 
-fn resolve_target_project(
+pub(crate) fn resolve_target_project(
     db: &Connection,
     caller_project: &str,
     raw: Option<&Value>,

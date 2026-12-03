@@ -3,7 +3,7 @@ pub(crate) mod schedules;
 pub(crate) mod unread;
 pub(crate) use assistant_guards::AssistantSendGuards;
 pub(crate) use create::SpawnSlots;
-mod create;
+pub(crate) mod create;
 mod send;
 pub(crate) mod waits;
 pub(crate) mod approvals;
@@ -156,7 +156,20 @@ pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, arg
             return Ok(text_result(crate::assistant::full_mode::UNATTENDED_REFUSAL, true));
         }
     }
-    if tool!="session_status" {let Some(_slot)=s.collab_slots.acquire(&caller) else{return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))};if tool=="create_session"{create::call(s,project,caller,args).await}else{send::call(s,project,caller,args).await}} else {status(s,project,caller,args,true).await}
+    if tool!="session_status" {
+        let Some(_slot)=s.collab_slots.acquire(&caller) else{
+            return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))
+        };
+        if tool=="create_session"{
+            create::call(s,project,caller,args).await
+        } else if tool=="design_screenshot"{
+            crate::design_shots::mcp_call(s,project,caller,args).await
+        } else {
+            send::call(s,project,caller,args).await
+        }
+    } else {
+        status(s,project,caller,args,true).await
+    }
 }
 /// Matches TS `collab-status.ts::noteAiTextRead`: whether a session-collab result brings another AI's
 /// words (a chat's `lastAssistantText`, a reply it waited for, or a `waiting_for_user` card title).
@@ -268,7 +281,7 @@ pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
     })
 }
 
-pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session"].iter().any(|name|enabled(ai,name))}
+pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session","design_screenshot"].iter().any(|name|enabled(ai,name))}
 
 #[cfg(test)]
 mod tests {

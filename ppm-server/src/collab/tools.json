@@ -170,6 +170,41 @@
     }
   },
   {
+    "name": "design_screenshot",
+    "title": "Screenshot a design",
+    "description": "Render the variants (pages) of an existing design of this project to PNG, the way the page looks in a browser 1280 px wide, and return the pictures with an id for each. Use it to look at what a Design chat built, and to show the user: a manager chat puts the ids in `report_to_assistant`'s `images`, and PPM sends those pictures to the user's phone with the card. Every variant by default, at most 6 per call. Ids stop working after seven days. Web fonts and images from other sites may come out substituted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "design": {
+          "type": "string",
+          "description": "The design's slug: its folder under designs/."
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 6,
+          "description": "The variant files to render (e.g. \"index.html\", \"variant-2.html\"); all by default."
+        },
+        "project": {
+          "type": "string",
+          "description": "PPM Assistant only: the registered project the design belongs to."
+        }
+      },
+      "required": [
+        "design"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "session_schedule_create",
     "title": "Schedule a prompt in this chat",
     "description": "Schedule a prompt to be sent into this chat later, on a cron: a reminder, a daily check, a follow-up at a set time. When it fires, the prompt arrives in this chat as a message and you work on it then. PPM stores it, so it survives PPM and this chat's process restarting; prefer it to any built-in scheduler (CronCreate, durable or not) for anything that must still happen after a restart. It is delivered only while the chat is idle: a running turn finishes first, and fires missed while waiting (or while PPM was off) arrive once, not as a queue. When the user presses Stop in this chat, a fire waiting for it is held until the chat's next turn ends or the schedule's next fire, so it does not start the moment the user stopped. A prompt that starts with a slash command (\"/review-pr 42\") runs that command or skill in a Claude chat; PPM's note saying this is a scheduled run then follows it and reaches the command as part of its arguments, so write the arguments so that trailing text does not change what they mean. A chat holds at most 20 schedules; the user sees and can delete them in PPM. The result gives the schedule's id and its next fire time.",
