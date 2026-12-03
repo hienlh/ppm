@@ -82,6 +82,7 @@ async function runCli(side, args, extraEnv = {}) {
   ]);
   return {
     exitCode,
+    rawStdout: stdout,
     stdout: stripAnsi(stdout),
     stderr: stripAnsi(stderr),
   };
@@ -580,8 +581,62 @@ for (const side of SIDES) {
           !liveAllHuman.stdout.includes("supersecret999"),
         { exitCode: liveAllHuman.exitCode, stdout: liveAllHuman.stdout.slice(0, 400) },
       );
+
+      // When pgrep cannot be launched (absent from PATH), both TS and Rust return empty arrays.
+      const noPgrepJson = await runCli(side, ["status", "--all", "--json"], { PATH: "/tools" });
+      let noPgrepParsed = null;
+      try {
+        noPgrepParsed = JSON.parse(noPgrepJson.stdout.trim());
+      } catch {}
+      check(
+        `${side}: status --all --json returns empty ppm/cloudflared when pgrep is absent from PATH`,
+        noPgrepJson.exitCode === 0 &&
+          Array.isArray(noPgrepParsed?.ppm) &&
+          noPgrepParsed.ppm.length === 0 &&
+          Array.isArray(noPgrepParsed?.cloudflared) &&
+          noPgrepParsed.cloudflared.length === 0,
+        { exitCode: noPgrepJson.exitCode, ppm: noPgrepParsed?.ppm, cloudflared: noPgrepParsed?.cloudflared },
+      );
     } finally {
       await stopProc(probeProc);
+    }
+
+    // Human status with live daemon + shareUrl prints identical scannable terminal QR after Share line.
+    const statusJsonPath = join(HOMES[side], "status.json");
+    const testShareUrl = "https://example-share.trycloudflare.com";
+    writeFileSync(
+      statusJsonPath,
+      JSON.stringify({
+        pid: server.pid,
+        port,
+        host: "127.0.0.1",
+        state: "running",
+        shareUrl: testShareUrl,
+      }),
+    );
+    try {
+      const shareStatus = await runCli(side, ["status"]);
+      const shareIdx = shareStatus.rawStdout.indexOf(`Share:   ${testShareUrl}`);
+      const qrBlock = shareIdx >= 0 ? shareStatus.rawStdout.slice(shareIdx) : "";
+      check(
+        `${side}: human status with shareUrl prints terminal QR after Share line`,
+        shareStatus.exitCode === 0 &&
+          shareIdx >= 0 &&
+          qrBlock.includes("\x1b[40m  \x1b[0m") &&
+          qrBlock.includes("\x1b[47m  \x1b[0m"),
+        { exitCode: shareStatus.exitCode, hasShare: shareIdx >= 0, hasDark: qrBlock.includes("\x1b[40m  \x1b[0m") },
+      );
+      if (side === "ts") {
+        globalThis.__tsShareQrBlock = qrBlock;
+      } else {
+        check(
+          "paired: human status terminal QR block matches TS qrcode-terminal byte-for-byte",
+          globalThis.__tsShareQrBlock === qrBlock,
+          { tsLen: globalThis.__tsShareQrBlock?.length, rsLen: qrBlock.length },
+        );
+      }
+    } finally {
+      rmSync(statusJsonPath, { force: true });
     }
 
     // Bogus proof server + multi-server ambiguity + --instance disambiguation

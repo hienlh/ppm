@@ -5,6 +5,7 @@ pub(crate) mod client;
 pub(crate) mod discovery;
 pub(crate) mod http_loopback;
 pub(crate) mod profile_argv;
+pub(crate) mod qr;
 
 use crate::{
     basic::{settings_config, system_procs::redact_secrets},
@@ -154,41 +155,6 @@ fn parse_pgrep_output(output: &str, name: &str) -> Vec<ProcessInfo> {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
-fn scan_proc_processes(name: &str) -> Vec<ProcessInfo> {
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let Ok(pid) = fname.to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if raw.is_empty() {
-            continue;
-        }
-        let args = raw
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if args.contains(name) {
-            out.push(ProcessInfo {
-                pid,
-                command: name.to_owned(),
-                args,
-            });
-        }
-    }
-    out.sort_by_key(|p| p.pid);
-    out
-}
-
 fn find_system_processes(name: &str) -> Vec<ProcessInfo> {
     #[cfg(windows)]
     {
@@ -228,16 +194,7 @@ fn find_system_processes(name: &str) -> Vec<ProcessInfo> {
                 let text = String::from_utf8_lossy(&out.stdout);
                 parse_pgrep_output(&text, name)
             }
-            Err(_) => {
-                #[cfg(target_os = "linux")]
-                {
-                    scan_proc_processes(name)
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    Vec::new()
-                }
-            }
+            Err(_) => Vec::new(),
         }
     }
 }
@@ -445,6 +402,10 @@ async fn cmd_status(ctx: &CliContext, args: &[String]) {
     }
     if let Some(ref url) = share_url {
         println!("  Share:   {url}");
+        if let Some(code) = qr::render_terminal_qr(url, false) {
+            println!();
+            println!("{code}");
+        }
     }
     println!();
 }
