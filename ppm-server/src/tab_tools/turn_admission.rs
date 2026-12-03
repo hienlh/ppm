@@ -202,7 +202,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let server = crate::test_server(tmp.path());
         api::db(server.clone(), |db| {
-            db.execute("INSERT INTO projects(name, path) VALUES ('other', '/tmp/other')", [])?;
+            db.execute("INSERT INTO projects(name, path, sort_order) VALUES ('other', '/tmp/other', 0)", [])?;
             Ok(())
         })
         .await
@@ -241,7 +241,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let server = crate::test_server(tmp.path());
         api::db(server.clone(), |db| {
-            db.execute("INSERT INTO projects(name, path) VALUES ('other', '/tmp/other')", [])?;
+            db.execute("INSERT INTO projects(name, path, sort_order) VALUES ('other', '/tmp/other', 0)", [])?;
             Ok(())
         })
         .await
