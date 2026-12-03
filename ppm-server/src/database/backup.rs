@@ -10,7 +10,6 @@ use crate::{
     platform,
     storage::platform_win,
     vault::files as vault_files,
-    Server,
 };
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
@@ -602,14 +601,42 @@ pub fn verify_backup_file(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Replace `to` with `from` in one OS replacement call, preserving `to` untouched on failure.
+///
+/// On Unix, POSIX `rename(2)` is atomic and never removes `to` on error.
+/// On Windows, `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` performs a single replacement call
+/// without pre-deleting `to`, so a failing install leaves the existing database intact.
 fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        if to.exists() {
-            let _ = fs::remove_file(to);
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let to_wide = |p: &Path| -> Vec<u16> {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let src_w = to_wide(from);
+        let dst_w = to_wide(to);
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
-    fs::rename(from, to)
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
 }
 
 fn now_epoch_ms() -> i64 {
@@ -872,6 +899,20 @@ pub fn restore_db(
     force: bool,
     now: Option<DateTime<Utc>>,
 ) -> Result<RestoreResult, String> {
+    restore_db_with(backup_path, db_path, backups_root, force, now, replace_file)
+}
+
+fn restore_db_with<F>(
+    backup_path: &Path,
+    db_path: &Path,
+    backups_root: Option<&Path>,
+    force: bool,
+    now: Option<DateTime<Utc>>,
+    replace: F,
+) -> Result<RestoreResult, String>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
     if !backup_path.exists() {
         return Err(format!("Backup not found: {}", backup_path.display()));
     }
@@ -953,7 +994,7 @@ pub fn restore_db(
         let _ = fs::remove_file(s);
     }
 
-    if let Err(e) = replace_file(&staging, db_path) {
+    if let Err(e) = replace(&staging, db_path) {
         if let Some(ref arch) = archived_to {
             let mut stranded = false;
             for (src_side, dst_side) in sidecars(arch).into_iter().zip(sidecars(db_path)) {
@@ -961,7 +1002,8 @@ pub fn restore_db(
                     stranded = true;
                 }
             }
-            if !stranded {
+            // Only remove the archive link when the live DB is confirmed still in place and all sidecars returned.
+            if !stranded && db_path.exists() {
                 let _ = fs::remove_file(arch);
             }
         }
@@ -994,10 +1036,48 @@ pub fn restore_db(
 // CLI subcommands (`ppm backup` / `ppm restore`, TS `backup-cmd.ts`)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn run_backup_cli(args: &[String], home: &Path) -> Result<(), String> {
+pub(crate) fn parse_cli_profile_and_positionals(
+    args: &[String],
+) -> Result<(Option<String>, Vec<String>), String> {
+    let mut profile: Option<String> = None;
+    let mut positionals = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--profile" {
+            let Some(val) = args.get(i + 1) else {
+                return Err("--profile requires a value".into());
+            };
+            profile = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--profile=") {
+            profile = Some(val.to_owned());
+            i += 1;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            positionals.push(a.to_owned());
+            i += 1;
+        }
+    }
+    Ok((profile, positionals))
+}
+
+pub(crate) fn resolve_cli_db_path(
+    home: &Path,
+    profile_flag: Option<&str>,
+) -> Result<PathBuf, String> {
+    let active = crate::storage::active_profile();
+    let chosen = profile_flag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(active.as_deref());
+    crate::storage::db_path_for(home, chosen).map_err(|e| e.to_string())
+}
+
+pub(crate) fn run_backup_cli(args: &[String], db_path: &Path) -> Result<BackupResult, String> {
     let as_json = args.iter().any(|a| a == "--json");
-    let db_path = home.join("ppm-rs.db");
-    let result = backup_db_sync(BackupReason::Manual, BackupOptions::for_path(&db_path))?;
+    let result = backup_db_sync(BackupReason::Manual, BackupOptions::for_path(db_path))?;
     if as_json {
         let mut obj = json!({
             "path": result.path.to_string_lossy(),
@@ -1012,7 +1092,7 @@ pub(crate) fn run_backup_cli(args: &[String], home: &Path) -> Result<(), String>
             "{}",
             serde_json::to_string_pretty(&obj).unwrap_or_else(|_| obj.to_string())
         );
-        return Ok(());
+        return Ok(result);
     }
     let mb = result.bytes as f64 / 1_048_576.0;
     println!("Snapshot written {}", result.path.display());
@@ -1023,25 +1103,37 @@ pub(crate) fn run_backup_cli(args: &[String], home: &Path) -> Result<(), String>
             result.pruned.len()
         );
     }
-    Ok(())
+    Ok(result)
 }
 
-pub(crate) fn run_restore_cli(args: &[String], home: &Path) -> Result<(), String> {
+pub(crate) fn run_restore_cli(
+    args: &[String],
+    db_path: &Path,
+) -> Result<Option<RestoreResult>, String> {
+    run_restore_cli_with(args, db_path, in_ai_chat())
+}
+
+fn run_restore_cli_with(
+    args: &[String],
+    db_path: &Path,
+    ai_chat: bool,
+) -> Result<Option<RestoreResult>, String> {
     let list_only = args.iter().any(|a| a == "--list");
     let force = args.iter().any(|a| a == "--force");
     let as_json = args.iter().any(|a| a == "--json");
-    let backup_arg = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let (_, positionals) = parse_cli_profile_and_positionals(args)?;
+    let backup_arg = positionals.first().map(String::as_str);
 
-    if !list_only && in_ai_chat() {
+    if !list_only && ai_chat {
         return Err(
             "Restore refused: ppm restore replaces PPM's whole database, so it is refused here from an AI chat. Give the user the command to run at their own terminal (`ppm restore --list` shows the snapshots)."
                 .into(),
         );
     }
 
-    let db_path = home.join("ppm-rs.db");
+    let home = db_path.parent().unwrap_or_else(|| Path::new("."));
     let bdir = backups_dir(home);
-    let stem = db_stem(&db_path);
+    let stem = db_stem(db_path);
     let entries = list_backups(&bdir, Some(&stem));
 
     if list_only {
@@ -1062,18 +1154,18 @@ pub(crate) fn run_restore_cli(args: &[String], home: &Path) -> Result<(), String
                 "{}",
                 serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".into())
             );
-            return Ok(());
+            return Ok(None);
         }
         if entries.is_empty() {
             println!("No snapshots in {}", bdir.display());
-            return Ok(());
+            return Ok(None);
         }
         println!("Snapshots in {}", bdir.display());
         for e in entries {
             let mb = e.bytes as f64 / 1_048_576.0;
             println!("  {}  {mb:.1} MB  {}", e.name, e.reason.as_str());
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let target = match backup_arg {
@@ -1084,7 +1176,7 @@ pub(crate) fn run_restore_cli(args: &[String], home: &Path) -> Result<(), String
             .ok_or_else(|| format!("No snapshot to restore — nothing in {}", bdir.display()))?,
     };
 
-    let result = restore_db(&target, &db_path, Some(&bdir), force, None)?;
+    let result = restore_db(&target, db_path, Some(&bdir), force, None)?;
     if as_json {
         let mut obj = json!({
             "restoredFrom": result.restored_from.to_string_lossy(),
@@ -1099,23 +1191,26 @@ pub(crate) fn run_restore_cli(args: &[String], home: &Path) -> Result<(), String
             "{}",
             serde_json::to_string_pretty(&obj).unwrap_or_else(|_| obj.to_string())
         );
-        return Ok(());
+        return Ok(Some(result));
     }
     let mb = result.bytes as f64 / 1_048_576.0;
     println!("Restored {} ({mb:.1} MB)", result.db_path.display());
     println!("  from {}", result.restored_from.display());
-    if let Some(arch) = result.archived_to {
+    if let Some(ref arch) = result.archived_to {
         println!("  previous database kept at {}", arch.display());
     }
-    Ok(())
+    Ok(Some(result))
 }
 
 // ---------------------------------------------------------------------------
 // Periodic server scheduler (`start` + `hourly`, TS `supervisor.ts:1540`)
 // ---------------------------------------------------------------------------
 
-async fn run_backup_tick(home: PathBuf, reason: BackupReason) {
-    let db_path = home.join("ppm-rs.db");
+async fn run_backup_tick(db_path: PathBuf, reason: BackupReason) {
+    let home = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let stem = db_stem(&db_path);
     let bdir = backups_dir(&home);
     let tick_dir = bdir.clone();
@@ -1168,20 +1263,20 @@ fn env_ms(var: &str, default: u64) -> Duration {
         .unwrap_or_else(|| Duration::from_millis(default))
 }
 
-async fn schedule_with(home: PathBuf, start_delay: Duration, interval: Duration) {
+async fn schedule_with(db_path: PathBuf, start_delay: Duration, interval: Duration) {
     tokio::time::sleep(start_delay).await;
-    run_backup_tick(home.clone(), BackupReason::Start).await;
+    run_backup_tick(db_path.clone(), BackupReason::Start).await;
     loop {
         tokio::time::sleep(interval).await;
-        run_backup_tick(home.clone(), BackupReason::Hourly).await;
+        run_backup_tick(db_path.clone(), BackupReason::Hourly).await;
     }
 }
 
-pub(crate) async fn schedule(s: Server) {
+pub(crate) async fn schedule(db_path: PathBuf) {
     let start_delay = env_ms("PPM_DB_BACKUP_START_DELAY_MS", DB_BACKUP_START_DELAY_MS);
     let interval = env_ms("PPM_DB_BACKUP_INTERVAL_MS", DB_BACKUP_INTERVAL_MS)
         .max(Duration::from_millis(50));
-    schedule_with((*s.home).clone(), start_delay, interval).await;
+    schedule_with(db_path, start_delay, interval).await;
 }
 
 #[cfg(test)]
@@ -1424,7 +1519,7 @@ mod tests {
         drop(db);
 
         let handle = tokio::spawn(schedule_with(
-            home.clone(),
+            home.join("ppm-rs.db"),
             Duration::from_millis(20),
             Duration::from_millis(1050),
         ));
@@ -1455,5 +1550,213 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
             .collect();
         assert!(partials.is_empty(), "leftover .partial files: {partials:?}");
+    }
+
+    fn read_sentinel(db_path: &Path) -> String {
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        conn.query_row("SELECT value FROM settings WHERE key='sentinel'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn restore_install_failure_preserves_original_db_rows_and_archive_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("iso-fail-install");
+        fs::create_dir_all(&home).unwrap();
+        let db_path = home.join("ppm-rs.db");
+        {
+            let db = crate::storage::open_at(&db_path, None).unwrap();
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('sentinel','\"old-backup\"')",
+                [],
+            )
+            .unwrap();
+        }
+        let bdir = backups_dir(&home);
+        let snap =
+            backup_db_sync(BackupReason::Manual, BackupOptions::for_path(&db_path)).unwrap();
+        {
+            let db = crate::storage::open_at(&db_path, None).unwrap();
+            db.execute(
+                "UPDATE settings SET value='\"live-intact\"' WHERE key='sentinel'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Case 1: Single replacement call fails without removing destination (Windows MoveFileExW / POSIX rename).
+        let err = restore_db_with(&snap.path, &db_path, Some(&bdir), false, None, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected install failure",
+            ))
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("Current database was not changed"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(read_sentinel(&db_path), "\"live-intact\"");
+        let stray: Vec<_> = fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.contains(".restoring-") || n.contains(".replaced-")
+            })
+            .collect();
+        assert!(stray.is_empty(), "unexpected stray files: {stray:?}");
+
+        // Case 2: Real replace_file with missing source preserves destination untouched.
+        let missing_src = home.join("does-not-exist.partial");
+        assert!(replace_file(&missing_src, &db_path).is_err());
+        assert_eq!(read_sentinel(&db_path), "\"live-intact\"");
+
+        // Case 3: Belt-and-suspenders — if a failing hook somehow removed db_path, rollback keeps the archive.
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+        let err2 =
+            restore_db_with(&snap.path, &db_path, Some(&bdir), false, Some(t2), |_, to| {
+                let _ = fs::remove_file(to);
+                Err(io::Error::other("simulated broken fs"))
+            })
+            .unwrap_err();
+        assert!(err2.contains("Installing restored database"));
+        let arch = PathBuf::from(format!(
+            "{}.replaced-{}",
+            db_path.display(),
+            format_backup_stamp(t2)
+        ));
+        assert!(arch.exists(), "archive must be preserved when db_path is missing");
+        assert_eq!(read_sentinel(&arch), "\"live-intact\"");
+    }
+
+    #[tokio::test]
+    async fn profile_isolation_for_backup_list_restore_and_scheduled_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("iso-profiles");
+        fs::create_dir_all(&home).unwrap();
+        let default_db = crate::storage::db_path_for(&home, None).unwrap();
+        let dev_db = crate::storage::db_path_for(&home, Some("dev")).unwrap();
+        assert_eq!(default_db, home.join("ppm-rs.db"));
+        assert_eq!(dev_db, home.join("ppm.dev.db"));
+
+        // Seed contrasting sentinel rows in default vs dev databases inside the same home.
+        {
+            let db = crate::storage::open_at(&default_db, None).unwrap();
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('sentinel','\"default-sentinel\"')",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let db = crate::storage::open_at(&dev_db, None).unwrap();
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('sentinel','\"dev-sentinel\"')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Manual CLI backup for each profile writes to its own stem with its own sentinel.
+        let (p_flag, pos) = parse_cli_profile_and_positionals(&[
+            "--profile".into(),
+            "dev".into(),
+            "my-snap.db".into(),
+        ])
+        .unwrap();
+        assert_eq!(p_flag.as_deref(), Some("dev"));
+        assert_eq!(pos, vec!["my-snap.db".to_owned()]);
+        assert_eq!(
+            parse_cli_profile_and_positionals(&["--profile=dev".into()])
+                .unwrap()
+                .0
+                .as_deref(),
+            Some("dev")
+        );
+        assert!(parse_cli_profile_and_positionals(&["--profile".into()]).is_err());
+
+        let def_res = run_backup_cli(&[], &default_db).unwrap();
+        let dev_res = run_backup_cli(&["--profile".into(), "dev".into()], &dev_db).unwrap();
+        assert!(def_res
+            .path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("ppm-rs-"));
+        assert!(dev_res
+            .path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("ppm.dev-"));
+        assert_eq!(read_sentinel(&def_res.path), "\"default-sentinel\"");
+        assert_eq!(read_sentinel(&dev_res.path), "\"dev-sentinel\"");
+
+        // Listing by stem keeps default and dev snapshots strictly separated.
+        let bdir = backups_dir(&home);
+        let def_list = list_backups(&bdir, Some(&db_stem(&default_db)));
+        let dev_list = list_backups(&bdir, Some(&db_stem(&dev_db)));
+        assert_eq!(def_list.len(), 1);
+        assert_eq!(dev_list.len(), 1);
+        assert_eq!(def_list[0].path, def_res.path);
+        assert_eq!(dev_list[0].path, dev_res.path);
+
+        // Mutate both live DBs, then restore ONLY dev via run_restore_cli_with.
+        {
+            let db = crate::storage::open_at(&default_db, None).unwrap();
+            db.execute(
+                "UPDATE settings SET value='\"default-mutated\"' WHERE key='sentinel'",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let db = crate::storage::open_at(&dev_db, None).unwrap();
+            db.execute(
+                "UPDATE settings SET value='\"dev-mutated\"' WHERE key='sentinel'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(run_restore_cli_with(&["--list".into()], &dev_db, true).is_ok());
+        assert!(run_restore_cli_with(&[], &dev_db, true).is_err());
+        let restored = run_restore_cli_with(&["--profile".into(), "dev".into()], &dev_db, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.db_path, dev_db);
+        assert_eq!(read_sentinel(&dev_db), "\"dev-sentinel\"");
+        // Default DB must be completely untouched by a dev restore.
+        assert_eq!(read_sentinel(&default_db), "\"default-mutated\"");
+
+        // Scheduled ticks for dev_db back up ONLY ppm.dev.db (dev-sentinel), never ppm-rs.db.
+        let handle = tokio::spawn(schedule_with(
+            dev_db.clone(),
+            Duration::from_millis(20),
+            Duration::from_millis(1050),
+        ));
+        let mut saw_dev_ticks = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let entries = list_backups(&bdir, Some("ppm.dev"));
+            let has_start = entries.iter().any(|e| e.reason == BackupReason::Start);
+            let has_hourly = entries.iter().any(|e| e.reason == BackupReason::Hourly);
+            if has_start && has_hourly {
+                saw_dev_ticks = true;
+                break;
+            }
+        }
+        handle.abort();
+        assert!(saw_dev_ticks, "expected scheduled start + hourly snapshots for dev DB");
+
+        // Default stem still has only its original 1 manual snapshot; dev ticks hold dev-sentinel.
+        assert_eq!(list_backups(&bdir, Some("ppm-rs")).len(), 1);
+        for e in list_backups(&bdir, Some("ppm.dev")) {
+            assert_eq!(read_sentinel(&e.path), "\"dev-sentinel\"");
+        }
     }
 }

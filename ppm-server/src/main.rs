@@ -218,12 +218,22 @@ async fn run() -> storage::Result<()> {
     }
     if args.get(1).map(String::as_str) == Some("backup") {
         let home = storage::data_home_path()?;
-        database::backup::run_backup_cli(&args[2..], &home).map_err(|e| -> storage::Error { e.into() })?;
+        let (profile, _) = database::backup::parse_cli_profile_and_positionals(&args[2..])
+            .map_err(|e| -> storage::Error { e.into() })?;
+        let db_path = database::backup::resolve_cli_db_path(&home, profile.as_deref())
+            .map_err(|e| -> storage::Error { e.into() })?;
+        database::backup::run_backup_cli(&args[2..], &db_path)
+            .map_err(|e| -> storage::Error { e.into() })?;
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("restore") {
         let home = storage::data_home()?;
-        database::backup::run_restore_cli(&args[2..], &home).map_err(|e| -> storage::Error { e.into() })?;
+        let (profile, _) = database::backup::parse_cli_profile_and_positionals(&args[2..])
+            .map_err(|e| -> storage::Error { e.into() })?;
+        let db_path = database::backup::resolve_cli_db_path(&home, profile.as_deref())
+            .map_err(|e| -> storage::Error { e.into() })?;
+        database::backup::run_restore_cli(&args[2..], &db_path)
+            .map_err(|e| -> storage::Error { e.into() })?;
         return Ok(());
     }
     let home = storage::data_home()?;
@@ -234,6 +244,11 @@ async fn run() -> storage::Result<()> {
         return supervisor::edge::run_edge(home, edge_opts.public_port, edge_opts.host).await;
     }
     let serve_opts = supervisor::parse_serve_args(&args);
+    if let Some(ref so) = serve_opts {
+        if let Some(ref p) = so.profile {
+            storage::set_db_profile(Some(p.clone()))?;
+        }
+    }
     let (bind_addr, publish_server_port, minimal_mode) = if let Some(ref so) = serve_opts {
         let ip = supervisor::edge::parse_bind_ip(&so.host);
         (std::net::SocketAddr::new(ip, so.port), so.port == 0, so.minimal)
@@ -281,7 +296,8 @@ async fn run() -> storage::Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(1));
         if let Err(e)=refreshed.refresh(){eprintln!("Credential metadata refresh failed: {e}");}
     })?;
-    let db_id=platform::file_identity_from_path(&home.join("ppm-rs.db"))?;
+    let db_path = storage::db_path(&home)?;
+    let db_id = platform::file_identity_from_path(&db_path)?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         network:network::NetworkState::with_port(public_port),
         schedules:Default::default(),
@@ -432,7 +448,7 @@ async fn run() -> storage::Result<()> {
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     if serve_opts.is_some() || std::env::var_os("PPM_DB_BACKUP_ENABLE").is_some() {
-        tokio::spawn(database::backup::schedule((*root).clone()));
+        tokio::spawn(database::backup::schedule(db_path.clone()));
     }
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));

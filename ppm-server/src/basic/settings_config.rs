@@ -57,9 +57,9 @@ fn file_size_with_wal(path: &Path) -> u64 {
     a.saturating_add(b)
 }
 
-fn backups_storage(home: &Path) -> Value {
+fn backups_storage(home: &Path, db_path: &Path) -> Value {
     let dir = crate::database::backup::backups_dir(home);
-    let db_stem = "ppm-rs";
+    let db_stem = crate::database::backup::db_stem(db_path);
     let mut count = 0u64;
     let mut total_bytes = 0u64;
     let mut newest: Option<(String, f64)> = None;
@@ -198,13 +198,13 @@ async fn storage(State(s): State<Server>) -> Reply {
     let home = s.home.clone();
     let limits = db(s, |c| merged(c, "session_trace", json!({"retention_days":30,"max_size_mb":500}))).await?;
     let data = tokio::task::spawn_blocking(move || {
-        let db_path = home.join("ppm-rs.db");
+        let db_path = crate::storage::db_path(&home).unwrap_or_else(|_| home.join("ppm-rs.db"));
         json!({
             "appDb": {
                 "path": db_path.to_string_lossy(),
                 "sizeBytes": file_size_with_wal(&db_path),
             },
-            "backups": backups_storage(&home),
+            "backups": backups_storage(&home, &db_path),
             "sessionTrace": session_trace_storage(&home, limits["retention_days"].clone(), limits["max_size_mb"].clone()),
         })
     })
