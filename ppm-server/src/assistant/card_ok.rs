@@ -52,7 +52,7 @@ pub fn card_ok_offered(card: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assistant::telegram::card_format::{card_end_line, escape_hidden_characters, format_file_size, Formatted};
+    use crate::assistant::telegram::card_format::{card_end_line_with, escape_hidden_characters, format_file_size, EndLineOptions, Formatted};
     use serde_json::{json, Map};
 
     /// `{"$repeat": ["ab ", 3]}` stands for `"ab ab ab "`, as the TS runner reads it.
@@ -122,7 +122,7 @@ mod tests {
             .map(|c| {
                 let mut card = json!({"answer": null});
                 card.as_object_mut().unwrap().extend(c.as_object().unwrap().clone());
-                json!(card_end_line(&card))
+                json!(card_end_line_with(&card, &EndLineOptions::default()))
             })
             .collect();
         json!({"cards": cards, "texts": texts, "sizes": sizes, "ends": ends})

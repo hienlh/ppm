@@ -703,13 +703,16 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     }
 
     // 5. Card answer notes (news-once).
+    // A turn that answers on the phone (from Telegram, or one PPM started) leaves private projects' details out.
     let card_notes = if is_assistant && !slash {
-        crate::assistant::card_live::take_card_answer_notes(input.session_id)
-            .or_else(|| {
-                (active_sid != input.session_id)
-                    .then(|| crate::assistant::card_live::take_card_answer_notes(&active_sid))
-                    .flatten()
-            })
+        let from_phone = input.from_telegram || input.wake_context.is_some();
+        match crate::assistant::card_notes::entry::take_card_answers_entry(server, input.session_id, from_phone).await {
+            Some(text) => Some(text),
+            None if active_sid != input.session_id => {
+                crate::assistant::card_notes::entry::take_card_answers_entry(server, &active_sid, from_phone).await
+            }
+            None => None,
+        }
     } else {
         None
     };

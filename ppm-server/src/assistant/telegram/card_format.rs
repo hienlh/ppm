@@ -347,13 +347,15 @@ fn file_lines(files: &[Value], hidden: &mut usize, base: Option<&str>) -> Vec<St
     out
 }
 
-fn choice_lines(options: &[Value], hidden: &mut usize, cap: Option<usize>) -> Vec<String> {
+fn choice_lines(options: &[Value], hidden: &mut usize, cap: Option<usize>, chosen_id: Option<&str>) -> Vec<String> {
     let mut cut = false;
     let mut lines: Vec<String> = options
         .iter()
         .enumerate()
         .map(|(i, o)| {
-            let label = format!("<b>{}. {}</b>", i + 1, clean(&one_line(s(o, "label")), hidden));
+            // The one the user pressed is marked where it is listed, so a mis-tap shows at a glance.
+            let mark = if chosen_id.is_some_and(|c| o["id"].as_str() == Some(c)) { "✅ " } else { "" };
+            let label = format!("{mark}<b>{}. {}</b>", i + 1, clean(&one_line(s(o, "label")), hidden));
             let Some(description) = o["description"].as_str().filter(|d| !d.is_empty()) else { return label };
             let whole = one_line(description);
             match cap {
@@ -396,7 +398,8 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
     let options: &[Value] = if decision { payload["options"].as_array().unwrap_or(&empty) } else { &[] };
     if full && !options.is_empty() {
         lines.push(String::new());
-        lines.extend(choice_lines(options, &mut hidden, description_cap));
+        let chosen = (s(card, "status") == "answered" && card["answer"]["by"] == "user").then(|| card["answer"]["choice"]["id"].as_str()).flatten();
+        lines.extend(choice_lines(options, &mut hidden, description_cap, chosen));
     }
     let pictures = payload["images"].as_array().map_or(0, |a| a.len());
     if full && pictures > 0 {
@@ -510,8 +513,64 @@ pub fn format_manager_card(view: CardView, detail: Detail) -> Formatted {
     render(CardView { ok_offered: false, ..view }, detail, false, None)
 }
 
-/// The line under a card's Telegram copy once it no longer waits.
-pub fn card_end_line(card: &Value) -> String {
+/// How the end line places the answer in time, and how much of the card the project shows on Telegram.
+pub struct EndLineOptions<'a> {
+    /// A caller that does not say gets the cautious level: a label never reaches a title-only phone by omission.
+    pub detail: Detail,
+    pub zone: Option<&'a str>,
+    pub now: Option<i64>,
+}
+
+impl Default for EndLineOptions<'_> {
+    fn default() -> Self {
+        Self { detail: Detail::Title, zone: None, now: None }
+    }
+}
+
+/// The user's own press (OK or a choice), said plainly under the card: what was chosen, where and when, so a mis-tap is
+/// obvious at once. `None` for any other ending. A project that shows titles only on Telegram gets no label or draft
+/// recipient here either.
+fn pressed_line(card: &Value, opts: &EndLineOptions) -> Option<String> {
+    let a = &card["answer"];
+    let truthy = crate::assistant::card_store::truthy;
+    if s(card, "status") != "answered" || !truthy(a) || a["by"] != "user" || (!truthy(&a["ok"]) && !truthy(&a["choice"])) {
+        return None;
+    }
+    let mut hidden = 0usize;
+    let full = opts.detail == Detail::Full;
+    let place = match s(a, "channel") {
+        "telegram" => "on Telegram",
+        "chat" => "in the manager chat",
+        _ => "in PPM",
+    };
+    let now = opts.now.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond());
+    let when = format!("<i>{place} · {}</i>", escape_html(&crate::assistant::card_actions::card_time_text(a["at"].as_i64().unwrap_or(0), now, opts.zone)));
+    let what = if truthy(&a["choice"]) {
+        let id = a["choice"]["id"].as_str();
+        let n = card["payload"]["options"].as_array().and_then(|o| o.iter().position(|o| o["id"].as_str() == id));
+        if full {
+            format!("<b>You chose: {}{}</b>", n.map(|n| format!("{}. ", n + 1)).unwrap_or_default(), clean(&one_line(s(&a["choice"], "label")), &mut hidden))
+        } else {
+            "<b>You chose one of its choices</b>".to_owned()
+        }
+    } else if truthy(&card["payload"]["draft"]) {
+        if full {
+            format!("<b>You gave your OK:</b> send this draft to {}", clean(&one_line(s(&card["payload"]["draft"], "to")), &mut hidden))
+        } else {
+            "<b>You gave your OK on its draft</b>".to_owned()
+        }
+    } else {
+        format!("<b>You gave your OK:</b> {}", clean(&one_line(s(card, "title")), &mut hidden))
+    };
+    Some(format!("✅ {what}\n{when}"))
+}
+
+/// The line under a card's Telegram copy once it no longer waits, told how much the project shows on Telegram, the
+/// user's time zone and the time.
+pub fn card_end_line_with(card: &Value, opts: &EndLineOptions) -> String {
+    if let Some(pressed) = pressed_line(card, opts) {
+        return pressed;
+    }
     let note = card["answer"]["note"].as_str();
     let withdrawn = (s(card, "status") == "dismissed").then(|| &card["answer"]["withdrawn"]).filter(|w| w.is_object());
     if let Some(w) = withdrawn {
@@ -577,5 +636,73 @@ mod tests {
         let card = json!({"kind":"needs_decision","title":"x","body":"secret plan","payload":{}});
         let out = format_manager_card(view(&card, true), Detail::Title);
         assert!(!out.html.contains("secret plan") && out.buttons.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pressed_tests {
+    use super::*;
+    use serde_json::json;
+
+    // 2026-12-01T13:33:12Z
+    const AT: i64 = 1_796_131_992_000;
+
+    fn card(status: &str, payload: Value, answer: Value) -> Value {
+        json!({"id": "3f1c2a9e-5b7d-4e21-9a0c-7d1e2f3a4b5c", "kind": "needs_decision", "projectName": "nxsys", "title": "Slack draft to Top",
+            "body": "Pension <wrong> in period 32 & 33.", "status": status, "answer": answer,
+            "provenance": "Written by the nxsys manager AI", "payload": payload})
+    }
+
+    fn draft() -> Value {
+        json!({"draft": {"to": "#culi-devs", "text": "Fix is in PR #1301 — staging this afternoon.", "sha256": "a".repeat(64)}})
+    }
+
+    fn choices() -> Value {
+        json!({"options": [{"id": "tonight", "label": "Ship tonight", "description": "Merge and release tonight"}, {"id": "wait", "label": "Wait <review>"}]})
+    }
+
+    fn opts(detail: Detail, now: i64) -> EndLineOptions<'static> {
+        EndLineOptions { detail, zone: Some("Asia/Saigon"), now: Some(now) }
+    }
+
+    #[test]
+    fn says_plainly_which_choice_was_pressed_numbered_as_listed_with_where_and_when() {
+        let pressed = card("answered", choices(), json!({"by": "user", "channel": "telegram", "at": AT, "choice": {"id": "wait", "label": "Wait <review>"}, "note": "x"}));
+        assert_eq!(card_end_line_with(&pressed, &opts(Detail::Full, AT + 60_000)), "✅ <b>You chose: 2. Wait &lt;review&gt;</b>\n<i>on Telegram · 20:33</i>");
+        // The list on the card marks it too.
+        let listed = format_manager_card(CardView { card: &pressed, ok_offered: false, file_link_base: None }, Detail::Full).html;
+        assert!(listed.contains("✅ <b>2. Wait &lt;review&gt;</b>"), "{listed}");
+        assert!(!listed.contains("✅ <b>1."));
+    }
+
+    #[test]
+    fn says_what_an_ok_approved() {
+        let ok = card("answered", draft(), json!({"by": "user", "channel": "ppm", "at": AT - 86_400_000, "ok": true, "note": "OK given in PPM"}));
+        assert_eq!(card_end_line_with(&ok, &opts(Detail::Full, AT + 60_000)), "✅ <b>You gave your OK:</b> send this draft to #culi-devs\n<i>in PPM · 30 Nov 20:33</i>");
+        let no_draft = card("answered", json!({}), json!({"by": "user", "channel": "telegram", "at": AT, "ok": true}));
+        assert_eq!(card_end_line_with(&no_draft, &opts(Detail::Full, AT + 60_000)), "✅ <b>You gave your OK:</b> Slack draft to Top\n<i>on Telegram · 20:33</i>");
+    }
+
+    #[test]
+    fn a_title_only_project_names_no_choice_or_recipient() {
+        let pressed = card("answered", choices(), json!({"by": "user", "channel": "ppm", "at": AT, "choice": {"id": "tonight", "label": "Ship tonight"}}));
+        assert_eq!(card_end_line_with(&pressed, &opts(Detail::Title, AT + 60_000)), "✅ <b>You chose one of its choices</b>\n<i>in PPM · 20:33</i>");
+        let ok = card("answered", draft(), json!({"by": "user", "channel": "ppm", "at": AT, "ok": true}));
+        assert_eq!(card_end_line_with(&ok, &opts(Detail::Title, AT + 60_000)), "✅ <b>You gave your OK on its draft</b>\n<i>in PPM · 20:33</i>");
+    }
+
+    #[test]
+    fn a_caller_that_does_not_say_gets_the_cautious_level() {
+        let pressed = card("answered", choices(), json!({"by": "user", "channel": "ppm", "at": AT, "choice": {"id": "tonight", "label": "Ship tonight"}}));
+        let end = card_end_line_with(&pressed, &EndLineOptions { zone: Some("Asia/Saigon"), now: Some(AT), ..Default::default() });
+        assert_eq!(end, "✅ <b>You chose one of its choices</b>\n<i>in PPM · 20:33</i>");
+    }
+
+    #[test]
+    fn a_reply_a_dismissal_keep_the_old_ending() {
+        let reply = card("answered", json!({}), json!({"by": "user", "channel": "telegram", "at": AT, "note": "You replied on Telegram"}));
+        assert_eq!(card_end_line_with(&reply, &opts(Detail::Full, AT)), "<i>You replied on Telegram</i>");
+        let dismissed = card("dismissed", json!({}), json!({"by": "user", "channel": "ppm", "at": AT}));
+        assert_eq!(card_end_line_with(&dismissed, &opts(Detail::Full, AT)), "<i>Dismissed.</i>");
     }
 }

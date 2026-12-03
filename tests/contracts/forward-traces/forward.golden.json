@@ -48,7 +48,18 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user answered the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm in PPM; PPM forwarded it word for word to that project's manager chat."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "Please wait."
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
     }
    }
   ]
@@ -101,7 +112,18 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user answered the approval card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm on Telegram; PPM forwarded it word for word to that project's manager chat."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "telegram",
+      "answer": {
+       "type": "reply",
+       "text": "No, not like that."
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
     }
    }
   ]
@@ -156,7 +178,18 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user gave their OK on the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm in PPM; PPM forwarded it word for word to that project's manager chat."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "ok",
+       "draftTo": "client@example.com"
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
     }
    }
   ]
@@ -214,7 +247,19 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user picked the choice with id \"a\" on the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm on Telegram; PPM forwarded it word for word to that project's manager chat."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "telegram",
+      "answer": {
+       "type": "choice",
+       "id": "a",
+       "label": "Ship now"
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
     }
    }
   ]
@@ -380,7 +425,19 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user answered the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm on Telegram; PPM forwarded it word for word to that project's manager chat."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "telegram",
+      "answer": {
+       "type": "reply",
+       "text": "",
+       "images": 1
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
     }
    }
   ]
@@ -438,7 +495,19 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user answered by voice message the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm on Telegram; PPM forwarded it word for word to that project's manager chat."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "telegram",
+      "answer": {
+       "type": "reply",
+       "text": "spoken words",
+       "voice": true
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
     }
    }
   ]
@@ -505,7 +574,17 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user gave their OK on the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm in PPM; PPM forwarded it word for word to that project's manager chat."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "ok"
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
     }
    }
   ]
@@ -557,7 +636,18 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user answered the question card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm in PPM; PPM forwarded it word for word to the chat it came from."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "the first"
+      },
+      "projectName": "ppm",
+      "to": "chat"
+     }
     }
    }
   ]
@@ -713,10 +803,20 @@
    {
     "note": {
      "session": "main-1",
-     "line": "The user answered the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for other in PPM; PPM forwarded it word for word to that project's manager chat."
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "go"
+      },
+      "projectName": "other",
+      "to": "manager"
+     }
     }
    }
   ]
  }
 ]
-

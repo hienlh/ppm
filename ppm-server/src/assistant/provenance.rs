@@ -54,6 +54,7 @@ impl StartedBy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum UntrustedReason {
+    Cards,
     Forwarded,
     News,
     Read,
@@ -64,6 +65,7 @@ pub(crate) enum UntrustedReason {
 impl UntrustedReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Cards => "cards",
             Self::Forwarded => "forwarded",
             Self::News => "news",
             Self::Read => "read",

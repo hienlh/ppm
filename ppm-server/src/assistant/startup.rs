@@ -813,7 +813,15 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                             queue.schedule(&main);
                         }
                     }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    // The user's own press on a tool card, or a card they dismissed: silent news for the next turn.
+                    Ok(c) => {
+                        if let Some(note) = super::card_notes::listener::note_from_card_change(&c.card, c.change) {
+                            if let Some(main) = main_session(&s) {
+                                super::card_notes::note_card_answered(&main, note);
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => break,
                 }
             }

@@ -9,6 +9,7 @@
 //! one goes to the Assistant as an ordinary message instead.
 use super::card_actions::{replies_to_manager, Forward, Forwarded, How};
 use super::card_images::{ValidImage, WrittenImage};
+use super::card_notes::{CardAnswerNote, NoteChannel, NotedCardAnswer};
 use super::forward_blocks::{card_context_from, CardContext, UserWords};
 use super::card_followup_tracker::{Expect, FollowupHandle, Origin};
 use super::telegram::ports::{BoxFut, Delivery, DeliverWords, Delivered, Image};
@@ -36,7 +37,8 @@ pub trait ForwardEnv: Send + Sync {
     fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>) -> BoxFut<Result<(), String>>;
     fn user_wrote(&self, session_id: &str);
     fn main_session(&self) -> BoxFut<Option<String>>;
-    fn note(&self, main_session: &str, line: &str);
+    /// One answer for the main Assistant session's next turn (`card_notes`).
+    fn note(&self, main_session: &str, note: CardAnswerNote);
     fn trace(&self, session_id: &str, provider_id: &str, payload: Value);
     /// Writes a reply's images where the manager chat can read them.
     fn write_images(&self, images: &[ValidImage]) -> std::io::Result<Vec<WrittenImage>>;
@@ -62,14 +64,6 @@ pub fn kind_name(kind: &str) -> &'static str {
         "rules_change" => "rules change",
         "budget" => "messaging pause",
         _ => "card",
-    }
-}
-
-fn where_(channel: &str) -> &'static str {
-    if channel == "telegram" {
-        "on Telegram"
-    } else {
-        "in PPM"
     }
 }
 
@@ -191,19 +185,26 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
     }
     env.trace(&delivered.session_id, &target.provider_id, trace);
     if let Some(main) = env.main_session().await {
-        let what = if how.ok {
-            "gave their OK on".to_owned()
-        } else if let Some((id, _)) = &how.choice {
-            format!("picked the choice with id \"{id}\" on")
-        } else if how.voice.is_some() {
-            "answered by voice message".into()
+        let answer = if how.ok {
+            let draft_to = how.draft_sha256.as_deref().is_some_and(|sha| !sha.is_empty()).then(|| {
+                how.draft_to.clone().unwrap_or_else(|| card["payload"]["draft"]["to"].as_str().unwrap_or("").to_owned())
+            });
+            NotedCardAnswer::Ok { draft_to }
+        } else if let Some((id, label)) = &how.choice {
+            NotedCardAnswer::Choice { id: id.clone(), label: label.clone() }
         } else {
-            "answered".into()
+            NotedCardAnswer::Reply { text: text.to_owned(), voice: how.voice.is_some(), images: written.len() }
         };
-        let from = if truthy(&card["payload"]["chat"]) { "the chat it came from" } else { "that project's manager chat" };
         env.note(
             &main,
-            &format!("The user {what} the {} card {card_id} for {} {}; PPM forwarded it word for word to {from}.", kind_name(kind), target.project_name, where_(&actor.channel)),
+            CardAnswerNote::Card {
+                card_id: card_id.to_owned(),
+                at: env.now(),
+                channel: NoteChannel::of(&actor.channel),
+                answer,
+                project_name: target.project_name.clone(),
+                to_chat: truthy(&card["payload"]["chat"]),
+            },
         );
     }
     Forwarded::Manager { project_name: target.project_name, session_id: delivered.session_id, delivered: Some(delivered.delivered), client_message_id: Some(delivered.client_message_id) }
@@ -287,6 +288,38 @@ mod tests {
         v
     }
 
+    /// A note as the pinned `NotedCardAnswer` / `CardAnswerNote` print.
+    fn note_json(n: &CardAnswerNote) -> Value {
+        let channel = |c: &NoteChannel| if *c == NoteChannel::Telegram { "telegram" } else { "ppm" };
+        match n {
+            CardAnswerNote::Card { card_id, at, channel: c, answer, project_name, to_chat } => {
+                let answer = match answer {
+                    NotedCardAnswer::Ok { draft_to } => match draft_to {
+                        Some(to) => json!({"type":"ok","draftTo":to}),
+                        None => json!({"type":"ok"}),
+                    },
+                    NotedCardAnswer::Choice { id, label } => json!({"type":"choice","id":id,"label":label}),
+                    NotedCardAnswer::Reply { text, voice, images } => {
+                        let mut v = json!({"type":"reply","text":text});
+                        if *voice {
+                            v["voice"] = json!(true);
+                        }
+                        if *images > 0 {
+                            v["images"] = json!(images);
+                        }
+                        v
+                    }
+                    NotedCardAnswer::Decision { approved } => json!({"type":"decision","approved":approved}),
+                    NotedCardAnswer::Dismissed => json!({"type":"dismissed"}),
+                };
+                json!({"kind":"card","cardId":card_id,"at":at,"channel":channel(c),"answer":answer,"projectName":project_name,"to":if *to_chat {"chat"} else {"manager"}})
+            }
+            CardAnswerNote::Task { at, channel: c, task_ref, task_id, project_name, voice, to_child } => {
+                json!({"kind":"task","at":at,"channel":channel(c),"taskRef":task_ref,"taskId":task_id,"projectName":project_name,"voice":voice,"to":if *to_child {"child"} else {"manager"}})
+            }
+        }
+    }
+
     impl Fake {
         fn env(&self) -> &Value {
             &self.case["env"]
@@ -354,8 +387,8 @@ mod tests {
             let main = if self.env().get("main").is_some_and(Value::is_null) { None } else { Some(self.env()["main"].as_str().unwrap_or("main-1").to_owned()) };
             Box::pin(async move { main })
         }
-        fn note(&self, main: &str, line: &str) {
-            self.push(json!({"note":{"session":main,"line":line}}));
+        fn note(&self, main: &str, note: CardAnswerNote) {
+            self.push(json!({"note":{"session":main,"note":note_json(&note)}}));
         }
         fn trace(&self, session_id: &str, provider_id: &str, payload: Value) {
             self.push(json!({"trace":{"session":session_id,"provider":provider_id,"payload":payload}}));

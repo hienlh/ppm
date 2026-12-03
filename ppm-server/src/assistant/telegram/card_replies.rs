@@ -10,6 +10,7 @@
 //!
 //! Approve / Revert buttons on a rules-change card decide the held org layer or project manager
 //! rules change through the same service as PPM's Rules screen.
+use super::card_format::escape_hidden_characters;
 use super::ports::BoxFut;
 use crate::assistant::{
     card_actions::{Actor, Fail, Sent},
@@ -131,6 +132,33 @@ pub struct Say {
 pub struct CardReplies {
     actions: Box<dyn Actions>,
     pending: Mutex<Vec<Waiting>>,
+}
+
+/// Telegram cuts a button's toast at 200 characters.
+const TOAST_MAX: usize = 200;
+
+/// The toast a pressed OK or choice shows at once: what was pressed, then where it went, so a mis-tap is caught before the
+/// card's message is rewritten. Plain text (a toast takes no HTML), counted in whole characters.
+pub fn pressed_toast(card: &Value, sent: &str) -> String {
+    let choice = &card["answer"]["choice"];
+    let what: Vec<char> = if crate::assistant::card_store::truthy(choice) {
+        let label = escape_hidden_characters(&crate::org::rules::propose::es_collapse_whitespace(choice["label"].as_str().unwrap_or("")));
+        format!("You chose \"{label}\".").chars().collect()
+    } else if crate::assistant::card_store::truthy(&card["answer"]["ok"]) {
+        "You gave your OK.".chars().collect()
+    } else {
+        Vec::new()
+    };
+    let room = TOAST_MAX as i64 - sent.chars().count() as i64 - 1;
+    // A cut label keeps its closing quote: `…".` is three characters.
+    let head: String = if what.len() as i64 > room {
+        let keep = (room - 3).max(0) as usize;
+        format!("{}…\".", what[..keep].iter().collect::<String>())
+    } else {
+        what.iter().collect()
+    };
+    let whole = if head.is_empty() { sent.to_owned() } else { format!("{head} {sent}") };
+    whole.chars().take(TOAST_MAX).collect()
 }
 
 fn units_prefix(s: &str, max: usize) -> String {
@@ -275,11 +303,12 @@ impl CardReplies {
                 match result {
                     Ok(sent) => {
                         drop_group();
-                        if sent.to == "manager" {
+                        let said = if sent.to == "manager" {
                             format!("Sent to the {} manager.", sent.project_name.as_deref().filter(|p| !p.is_empty()).unwrap_or("project"))
                         } else {
                             "Sent.".into()
-                        }
+                        };
+                        pressed_toast(&sent.card, &said)
                     }
                     Err(f) => {
                         if f.status != 502 {
@@ -576,5 +605,41 @@ mod tests {
                 "decide_layer department/eng revert h2",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod pressed_toast_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn answered(answer: Value) -> Value {
+        json!({"status": "answered", "answer": answer})
+    }
+
+    #[test]
+    fn names_what_was_pressed_before_where_it_went() {
+        let said = "Sent to the nxsys manager.";
+        assert_eq!(
+            pressed_toast(&answered(json!({"by": "user", "channel": "telegram", "at": 1, "choice": {"id": "a", "label": "Ship\n tonight"}})), said),
+            "You chose \"Ship tonight\". Sent to the nxsys manager."
+        );
+        assert_eq!(pressed_toast(&answered(json!({"by": "user", "channel": "telegram", "at": 1, "ok": true})), said), "You gave your OK. Sent to the nxsys manager.");
+        assert_eq!(pressed_toast(&answered(json!({"by": "user", "channel": "telegram", "at": 1})), "Sent."), "Sent.");
+    }
+
+    #[test]
+    fn shows_a_labels_hidden_characters_as_its_button_did() {
+        assert_eq!(
+            pressed_toast(&answered(json!({"by": "user", "channel": "telegram", "at": 1, "choice": {"id": "a", "label": "Ship\u{202e} tonight"}})), "Sent."),
+            "You chose \"Ship⟨U+202E⟩ tonight\". Sent."
+        );
+    }
+
+    #[test]
+    fn fits_telegrams_200_characters_keeping_where_it_went_whole() {
+        let toast = pressed_toast(&answered(json!({"by": "user", "channel": "telegram", "at": 1, "choice": {"id": "a", "label": "x".repeat(300)}})), "Sent to the nxsys manager.");
+        assert!(toast.chars().count() <= 200);
+        assert!(toast.ends_with("…\". Sent to the nxsys manager."), "{toast}");
     }
 }
