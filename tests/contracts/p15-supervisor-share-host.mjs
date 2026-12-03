@@ -608,11 +608,183 @@ async function exerciseSide(side) {
         Boolean(minUp) && stMin?.minimalMode === true && stMin?.shareHostPid === null && stMin?.shareHostTunnelPid === null,
     };
 
+    // 6. Streaming response regression: slow 2-chunk upstream writes chunk 1 then blocks on a
+    //    barrier; verify downstream receives HTTP 200 + chunk 1 BEFORE releasing chunk 2, plus
+    //    raw Content-Encoding: br passthrough and HEAD empty-body handling.
+    out.streamingResponse = await exerciseStreamingWorker(side, home, trackedPids);
+
     return out;
   } finally {
     mock.stop();
     trackCurrent();
     for (const pid of trackedPids) killIfAlive(pid);
+  }
+}
+
+async function exerciseStreamingWorker(side, baseHome, trackedPids) {
+  const streamHome = join(baseHome, "stream-worker");
+  rmSync(streamHome, { recursive: true, force: true });
+  mkdirSync(streamHome, { recursive: true });
+
+  let releaseChunk2 = null;
+  const chunk2Barrier = new Promise((resolve) => {
+    releaseChunk2 = resolve;
+  });
+  let releaseHead = null;
+  const headBarrier = new Promise((resolve) => {
+    releaseHead = resolve;
+  });
+
+  const upstream = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(socket) {
+        socket.data = { buf: "", handled: false };
+      },
+      data(socket, chunk) {
+        if (socket.data.handled) return;
+        socket.data.buf += Buffer.from(chunk).toString("utf8");
+        if (!socket.data.buf.includes("\r\n\r\n")) return;
+        socket.data.handled = true;
+        const reqLine = socket.data.buf.split("\r\n")[0] || "";
+        const [method, path] = reqLine.split(" ");
+        if (method === "GET" && path === "/s/stream-chunked") {
+          socket.write(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\nb\r\nfirst-chunk\r\n",
+          );
+          socket.flush();
+          chunk2Barrier.then(() => {
+            try {
+              socket.write("c\r\nsecond-chunk\r\n0\r\n\r\n");
+              socket.flush();
+              socket.end();
+            } catch {}
+          });
+        } else if (method === "GET" && path === "/assets/share-br.js") {
+          socket.write(
+            Buffer.concat([
+              Buffer.from("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 4\r\n\r\n"),
+              Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+            ]),
+          );
+          socket.flush();
+          socket.end();
+        } else if (method === "HEAD" && path === "/s/head") {
+          socket.write("HTTP/1.1 200 OK\r\nContent-Length: 999\r\nContent-Encoding: br\r\n\r\n");
+          socket.flush();
+          headBarrier.then(() => {
+            try { socket.end(); } catch {}
+          });
+        } else {
+          socket.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+          socket.end();
+        }
+      },
+    },
+  });
+
+  writeFileSync(join(streamHome, ".server-port"), String(upstream.port));
+  const env = { ...process.env, PPM_HOME: streamHome, PPM_RS_HOME: streamHome };
+  const cmd = side === "ts"
+    ? ["/tools/bun", "/oracle/src/index.ts", "__share_host__", "0"]
+    : ["/tools/ppm-server", "__share_host__", "0"];
+  const worker = Bun.spawn(cmd, { stdin: "ignore", stdout: "ignore", stderr: "ignore", env });
+  trackedPids.add(worker.pid);
+
+  try {
+    const portFile = join(streamHome, ".share-host-port");
+    const ready = await waitFor(() => existsSync(portFile) && Number(readFileSync(portFile, "utf8").trim()) > 0, 8_000, 40);
+    if (!ready) {
+      return {
+        workerReady: false,
+        chunk1ArrivedBeforeRelease: false,
+        chunk2ArrivedAfterRelease: false,
+        compressedBytesPreserved: false,
+        headCompletesWithEmptyBody: false,
+      };
+    }
+    const gwPort = Number(readFileSync(portFile, "utf8").trim());
+
+    // 1. Slow 2-chunk streaming test
+    let chunk1ArrivedBeforeRelease = false;
+    let chunk2ArrivedAfterRelease = false;
+    try {
+      const res = await fetch(`http://127.0.0.1:${gwPort}/s/stream-chunked`, {
+        signal: AbortSignal.timeout(5_000),
+      });
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let got = "";
+      const readChunk1 = async () => {
+        while (!got.includes("first-chunk")) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          got += dec.decode(value, { stream: true });
+        }
+      };
+      await Promise.race([
+        readChunk1(),
+        Bun.sleep(2_500).then(() => { throw new Error("chunk1 timed out before barrier release"); }),
+      ]);
+      chunk1ArrivedBeforeRelease = res.status === 200 && got.includes("first-chunk") && !got.includes("second-chunk");
+
+      releaseChunk2();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        got += dec.decode(value, { stream: true });
+      }
+      got += dec.decode();
+      chunk2ArrivedAfterRelease = got === "first-chunksecond-chunk";
+    } catch {
+      releaseChunk2();
+    }
+
+    // 2. Raw compressed passthrough
+    let compressedBytesPreserved = false;
+    try {
+      const resBr = await fetch(`http://127.0.0.1:${gwPort}/assets/share-br.js`, {
+        decompress: false,
+        signal: AbortSignal.timeout(3_000),
+      });
+      const raw = new Uint8Array(await resBr.arrayBuffer());
+      compressedBytesPreserved =
+        resBr.status === 200 &&
+        resBr.headers.get("content-encoding") === "br" &&
+        raw.length === 4 &&
+        raw[0] === 0xde && raw[1] === 0xad && raw[2] === 0xbe && raw[3] === 0xef;
+    } catch {}
+
+    // 3. HEAD returns immediately with empty body even while upstream stays open
+    let headCompletesWithEmptyBody = false;
+    try {
+      const resHead = await fetch(`http://127.0.0.1:${gwPort}/s/head`, {
+        method: "HEAD",
+        signal: AbortSignal.timeout(2_500),
+      });
+      const headBody = new Uint8Array(await resHead.arrayBuffer());
+      headCompletesWithEmptyBody =
+        resHead.status === 200 &&
+        resHead.headers.get("content-length") === "999" &&
+        resHead.headers.get("content-encoding") === "br" &&
+        headBody.length === 0;
+    } catch {}
+
+    return {
+      workerReady: true,
+      chunk1ArrivedBeforeRelease,
+      chunk2ArrivedAfterRelease,
+      compressedBytesPreserved,
+      headCompletesWithEmptyBody,
+    };
+  } finally {
+    releaseChunk2?.();
+    releaseHead?.();
+    try { process.kill(worker.pid, "SIGTERM"); } catch {}
+    await waitFor(() => !isAlive(worker.pid), 4_000, 40);
+    killIfAlive(worker.pid);
+    upstream.stop(true);
   }
 }
 
@@ -630,6 +802,7 @@ for (const section of [
   "sharedModeHandover",
   "sharedUnavailableOnQuickPpm",
   "workerRecoveryAndMinimal",
+  "streamingResponse",
 ]) {
   check(`TS==RS ${section}`, JSON.stringify(tsOut[section]) === JSON.stringify(rsOut[section]), {
     ts: tsOut[section],

@@ -12,22 +12,29 @@ use axum::{
     routing::any,
     Router,
 };
+use bytes::Bytes;
+use futures_util::Stream;
 use regex::Regex;
 use std::{
-    fs,
+    fs, io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
 };
 
 use super::{edge::resolve_target_port, write_log_line};
 
 pub const MAX_FORWARDED_BODY_BYTES: usize = 64 * 1024;
+const STREAM_CHUNK_BUF_BYTES: usize = 16 * 1024;
+const STREAM_CHANNEL_CAPACITY: usize = 8;
 const DEFAULT_CONNECT_WINDOW_MS: u64 = 5_000;
 const CONNECT_RETRY_MS: u64 = 250;
 const DEFAULT_UPSTREAM_TIMEOUT_MS: u64 = 60_000;
@@ -190,37 +197,217 @@ enum ForwardError {
 struct UpstreamResponse {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: Body,
 }
 
-async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).await.map_err(|_| ())?;
-        if n == 0 {
-            return Err(());
-        }
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| ())?;
-        if chunk_len == 0 {
-            // Drain trailing headers until empty line
-            loop {
-                let mut trailer = String::new();
-                let m = reader.read_line(&mut trailer).await.map_err(|_| ())?;
-                if m == 0 || trailer == "\r\n" || trailer == "\n" {
-                    break;
+enum UpstreamBodyFraming {
+    Chunked,
+    ContentLength(u64),
+    UntilEof,
+}
+
+struct ChannelStream(mpsc::Receiver<Result<Bytes, io::Error>>);
+
+impl Stream for ChannelStream {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+async fn send_chunk(tx: &mpsc::Sender<Result<Bytes, io::Error>>, data: &[u8]) -> bool {
+    tx.send(Ok(Bytes::copy_from_slice(data))).await.is_ok()
+}
+
+async fn send_err(tx: &mpsc::Sender<Result<Bytes, io::Error>>, err: io::Error) {
+    let _ = tx.send(Err(err)).await;
+}
+
+/// Stream the raw upstream response body incrementally with bounded channel backpressure,
+/// preserving any Content-Encoding untouched and enforcing `deadline`.
+async fn stream_upstream_body(
+    mut reader: BufReader<TcpStream>,
+    framing: UpstreamBodyFraming,
+    deadline: tokio::time::Instant,
+    tx: mpsc::Sender<Result<Bytes, io::Error>>,
+) {
+    let mut buf = vec![0u8; STREAM_CHUNK_BUF_BYTES];
+    match framing {
+        UpstreamBodyFraming::Chunked => loop {
+            let mut size_line = String::new();
+            let line_res = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                res = tokio::time::timeout_at(deadline, reader.read_line(&mut size_line)) => res,
+            };
+            match line_res {
+                Ok(Ok(0)) => {
+                    send_err(&tx, io::Error::from(io::ErrorKind::UnexpectedEof)).await;
+                    return;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    send_err(&tx, e).await;
+                    return;
+                }
+                Err(_) => {
+                    send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                    return;
                 }
             }
-            break;
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            let Ok(mut remaining) = usize::from_str_radix(hex, 16) else {
+                send_err(&tx, io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))
+                    .await;
+                return;
+            };
+            if remaining == 0 {
+                // Drain optional trailing headers until empty line.
+                loop {
+                    let mut trailer = String::new();
+                    let tr_res = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        res = tokio::time::timeout_at(deadline, reader.read_line(&mut trailer)) => res,
+                    };
+                    match tr_res {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(_)) if trailer == "\r\n" || trailer == "\n" => break,
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) => break,
+                    }
+                }
+                return;
+            }
+            while remaining > 0 {
+                let to_read = remaining.min(STREAM_CHUNK_BUF_BYTES);
+                let read_res = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    res = tokio::time::timeout_at(deadline, reader.read(&mut buf[..to_read])) => res,
+                };
+                match read_res {
+                    Ok(Ok(0)) => {
+                        send_err(&tx, io::Error::from(io::ErrorKind::UnexpectedEof)).await;
+                        return;
+                    }
+                    Ok(Ok(n)) => {
+                        if !send_chunk(&tx, &buf[..n]).await {
+                            return;
+                        }
+                        remaining -= n;
+                    }
+                    Ok(Err(e)) => {
+                        send_err(&tx, e).await;
+                        return;
+                    }
+                    Err(_) => {
+                        send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                        return;
+                    }
+                }
+            }
+            // Consume chunk terminator CRLF (or bare LF).
+            let mut term = [0u8; 1];
+            let term_res = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                res = tokio::time::timeout_at(deadline, reader.read_exact(&mut term)) => res,
+            };
+            match term_res {
+                Ok(Ok(_)) if term[0] == b'\r' => {
+                    let mut lf = [0u8; 1];
+                    let lf_res = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        res = tokio::time::timeout_at(deadline, reader.read_exact(&mut lf)) => res,
+                    };
+                    match lf_res {
+                        Ok(Ok(_)) if lf[0] == b'\n' => {}
+                        _ => {
+                            send_err(
+                                &tx,
+                                io::Error::new(io::ErrorKind::InvalidData, "missing chunk LF"),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                Ok(Ok(_)) if term[0] == b'\n' => {}
+                Ok(Err(e)) => {
+                    send_err(&tx, e).await;
+                    return;
+                }
+                Err(_) => {
+                    send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                    return;
+                }
+                _ => {
+                    send_err(
+                        &tx,
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid chunk terminator"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        },
+        UpstreamBodyFraming::ContentLength(mut remaining) => {
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(STREAM_CHUNK_BUF_BYTES);
+                let read_res = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    res = tokio::time::timeout_at(deadline, reader.read(&mut buf[..to_read])) => res,
+                };
+                match read_res {
+                    Ok(Ok(0)) => {
+                        send_err(&tx, io::Error::from(io::ErrorKind::UnexpectedEof)).await;
+                        return;
+                    }
+                    Ok(Ok(n)) => {
+                        if !send_chunk(&tx, &buf[..n]).await {
+                            return;
+                        }
+                        remaining -= n as u64;
+                    }
+                    Ok(Err(e)) => {
+                        send_err(&tx, e).await;
+                        return;
+                    }
+                    Err(_) => {
+                        send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                        return;
+                    }
+                }
+            }
         }
-        let mut buf = vec![0u8; chunk_len];
-        reader.read_exact(&mut buf).await.map_err(|_| ())?;
-        out.extend_from_slice(&buf);
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).await.map_err(|_| ())?;
+        UpstreamBodyFraming::UntilEof => loop {
+            let read_res = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                res = tokio::time::timeout_at(deadline, reader.read(&mut buf)) => res,
+            };
+            match read_res {
+                Ok(Ok(0)) => return,
+                Ok(Ok(n)) => {
+                    if !send_chunk(&tx, &buf[..n]).await {
+                        return;
+                    }
+                }
+                Ok(Err(e)) => {
+                    send_err(&tx, e).await;
+                    return;
+                }
+                Err(_) => {
+                    send_err(&tx, io::Error::from(io::ErrorKind::TimedOut)).await;
+                    return;
+                }
+            }
+        },
     }
-    Ok(out)
 }
 
 async fn forward_http1(
@@ -231,8 +418,9 @@ async fn forward_http1(
     body: &[u8],
     timeout_ms: u64,
 ) -> Result<UpstreamResponse, ForwardError> {
-    let mut stream = match tokio::time::timeout(
-        Duration::from_millis(timeout_ms),
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut stream = match tokio::time::timeout_at(
+        deadline,
         TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
     )
     .await
@@ -269,7 +457,9 @@ async fn forward_http1(
     req_bytes.extend_from_slice(b"\r\n");
     req_bytes.extend_from_slice(body);
 
-    let io_fut = async move {
+    // Read ONLY the status line and headers before returning so downstream receives headers and
+    // body chunks as they arrive rather than buffering the full upstream response.
+    let head_fut = async move {
         if let Err(e) = stream.write_all(&req_bytes).await {
             return match e.kind() {
                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
@@ -302,7 +492,7 @@ async fn forward_http1(
 
         let mut resp_headers = Vec::new();
         let mut is_chunked = false;
-        let mut content_length: Option<usize> = None;
+        let mut content_length: Option<u64> = None;
 
         loop {
             let mut line = String::new();
@@ -319,33 +509,31 @@ async fn forward_http1(
                     is_chunked = true;
                 }
                 if name.eq_ignore_ascii_case("content-length") {
-                    content_length = val.parse::<usize>().ok();
+                    content_length = val.parse::<u64>().ok();
                 }
                 resp_headers.push((name, val));
             }
         }
 
+        if is_chunked {
+            // RFC 7230 §3.3.3: Transfer-Encoding overrides Content-Length; never forward both.
+            resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+        }
+
         let no_body = method == "HEAD" || status == 204 || status == 304;
-        let resp_body = if no_body {
-            Vec::new()
-        } else if is_chunked {
-            read_chunked_body(&mut reader)
-                .await
-                .map_err(|_| ForwardError::Other)?
-        } else if let Some(len) = content_length {
-            let mut buf = vec![0u8; len];
-            reader
-                .read_exact(&mut buf)
-                .await
-                .map_err(|_| ForwardError::Other)?;
-            buf
+        let resp_body = if no_body || (!is_chunked && content_length == Some(0)) {
+            Body::empty()
         } else {
-            let mut buf = Vec::new();
-            reader
-                .read_to_end(&mut buf)
-                .await
-                .map_err(|_| ForwardError::Other)?;
-            buf
+            let framing = if is_chunked {
+                UpstreamBodyFraming::Chunked
+            } else if let Some(len) = content_length {
+                UpstreamBodyFraming::ContentLength(len)
+            } else {
+                UpstreamBodyFraming::UntilEof
+            };
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+            tokio::spawn(stream_upstream_body(reader, framing, deadline, tx));
+            Body::from_stream(ChannelStream(rx))
         };
 
         Ok(UpstreamResponse {
@@ -355,7 +543,7 @@ async fn forward_http1(
         })
     };
 
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), io_fut).await {
+    match tokio::time::timeout_at(deadline, head_fut).await {
         Ok(res) => res,
         Err(_) => Err(ForwardError::TimedOut),
     }
@@ -458,11 +646,7 @@ async fn handle_gateway_request(cfg: Arc<GatewayConfig>, req: Request) -> Respon
                         }
                     }
                     let no_body = method == Method::HEAD || up.status == 204 || up.status == 304;
-                    let body = if no_body {
-                        Body::empty()
-                    } else {
-                        Body::from(up.body)
-                    };
+                    let body = if no_body { Body::empty() } else { up.body };
                     return builder.body(body).unwrap_or_else(|_| unavailable_page());
                 }
                 Err(ForwardError::TimedOut) => return timeout_page(),
@@ -703,8 +887,23 @@ mod tests {
             let _ = axum::serve(gw_listener, build_gateway_router(cfg)).await;
         });
 
+        async fn collect_http1(
+            port: u16,
+            method: &str,
+            path: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+        ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+            let r = forward_http1(port, method, path, headers, body, 5_000)
+                .await
+                .ok()
+                .unwrap();
+            let bytes = to_bytes(r.body, usize::MAX).await.unwrap().to_vec();
+            (r.status, r.headers, bytes)
+        }
+
         // 1. Allowed /s/review preserves Host and strips Authorization & Cookie
-        let r1 = forward_http1(
+        let (st1, _h1, b1) = collect_http1(
             gw_port,
             "GET",
             "/s/review",
@@ -714,51 +913,254 @@ mod tests {
                 ("Cookie".into(), "sid=abc".into()),
             ],
             &[],
-            5_000,
         )
-        .await
-        .ok()
-        .unwrap();
-        assert_eq!(r1.status, 200);
+        .await;
+        assert_eq!(st1, 200);
         assert_eq!(
-            String::from_utf8_lossy(&r1.body),
+            String::from_utf8_lossy(&b1),
             "host=share.example.test;auth=false;cookie=false"
         );
 
         // 2. Dot traversal `/s/../api/secret` blocked with 404 (never reaches upstream!)
-        let r2 = forward_http1(gw_port, "GET", "/s/../api/secret", &[], &[], 5_000)
-            .await
-            .ok()
-            .unwrap();
-        assert_eq!(r2.status, 404);
-        assert!(!String::from_utf8_lossy(&r2.body).contains("LEAK"));
+        let (st2, _h2, b2) = collect_http1(gw_port, "GET", "/s/../api/secret", &[], &[]).await;
+        assert_eq!(st2, 404);
+        assert!(!String::from_utf8_lossy(&b2).contains("LEAK"));
 
         // 3. Compressed asset preserves Content-Encoding: br and raw bytes untouched
-        let r3 = forward_http1(gw_port, "GET", "/assets/share-main.js", &[], &[], 5_000)
-            .await
-            .ok()
-            .unwrap();
-        assert_eq!(r3.status, 200);
-        assert_eq!(r3.body, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-        assert!(r3
-            .headers
+        let (st3, h3, b3) = collect_http1(gw_port, "GET", "/assets/share-main.js", &[], &[]).await;
+        assert_eq!(st3, 200);
+        assert_eq!(b3, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert!(h3
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "br"));
 
         // 4. POST to /assets/share-main.js blocked with 404
-        let r4 = forward_http1(gw_port, "POST", "/assets/share-main.js", &[], b"x", 5_000)
-            .await
-            .ok()
-            .unwrap();
-        assert_eq!(r4.status, 404);
+        let (st4, _h4, _b4) = collect_http1(gw_port, "POST", "/assets/share-main.js", &[], b"x").await;
+        assert_eq!(st4, 404);
 
         // 5. POST > 64 KiB to /s/review returns 413 Too large
         let big = vec![b'a'; MAX_FORWARDED_BODY_BYTES + 1];
-        let r5 = forward_http1(gw_port, "POST", "/s/review", &[], &big, 5_000)
+        let (st5, _h5, b5) = collect_http1(gw_port, "POST", "/s/review", &[], &big).await;
+        assert_eq!(st5, 413);
+        assert!(String::from_utf8_lossy(&b5).contains("Too large"));
+    }
+
+    #[tokio::test]
+    async fn gateway_streams_chunked_content_length_eof_and_no_body_responses() {
+        use tokio::sync::oneshot;
+
+        async fn spawn_barrier_upstream(
+            first_bytes: Vec<u8>,
+            second_bytes: Vec<u8>,
+            release_rx: oneshot::Receiver<()>,
+        ) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                // Drain HTTP request headers until blank line.
+                let mut req_buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !req_buf.ends_with(b"\r\n\r\n") {
+                    if sock.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    req_buf.push(byte[0]);
+                }
+                let _ = sock.write_all(&first_bytes).await;
+                let _ = sock.flush().await;
+                let _ = release_rx.await;
+                if !second_bytes.is_empty() {
+                    let _ = sock.write_all(&second_bytes).await;
+                    let _ = sock.flush().await;
+                }
+                let _ = sock.shutdown().await;
+            });
+            port
+        }
+
+        async fn spawn_gateway(up_port: u16) -> (u16, tempfile::TempDir) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = GatewayConfig::for_home(dir.path().to_path_buf());
+            cfg.target_port_override = Some(Arc::new(move || Some(up_port)));
+            cfg.connect_window_ms = 500;
+            let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_port = gw_listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let _ = axum::serve(gw_listener, build_gateway_router(cfg)).await;
+            });
+            (gw_port, dir)
+        }
+
+        // Helper: read from a raw downstream TCP connection until `needle` appears (within 2s).
+        async fn read_until_contains(stream: &mut TcpStream, acc: &mut Vec<u8>, needle: &[u8]) {
+            let mut tmp = [0u8; 1024];
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if acc.windows(needle.len()).any(|w| w == needle) {
+                        return;
+                    }
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "EOF before seeing {:?}", String::from_utf8_lossy(needle));
+                    acc.extend_from_slice(&tmp[..n]);
+                }
+            })
             .await
+            .expect("timed out waiting for streamed first chunk before barrier release");
+        }
+
+        // 1. Chunked response + Content-Encoding: br — status + first chunk MUST arrive BEFORE barrier!
+        {
+            let (tx, rx) = oneshot::channel();
+            let up_port = spawn_barrier_upstream(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nContent-Encoding: br\r\n\r\n5\r\nfirst\r\n"
+                    .to_vec(),
+                b"6\r\nsecond\r\n0\r\n\r\n".to_vec(),
+                rx,
+            )
+            .await;
+            let (gw_port, _dir) = spawn_gateway(up_port).await;
+
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, gw_port)).await.unwrap();
+            client
+                .write_all(b"GET /s/stream-chunked HTTP/1.1\r\nHost: review.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+
+            let mut acc = Vec::new();
+            read_until_contains(&mut client, &mut acc, b"first").await;
+            let before = String::from_utf8_lossy(&acc);
+            assert!(before.starts_with("HTTP/1.1 200"), "got: {before}");
+            assert!(before.to_ascii_lowercase().contains("content-encoding: br"), "got: {before}");
+            assert!(!before.contains("second"), "second chunk arrived before release");
+
+            tx.send(()).unwrap();
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest))
+                .await
+                .expect("timed out waiting for second chunk")
+                .unwrap();
+            acc.extend_from_slice(&rest);
+            let full = String::from_utf8_lossy(&acc);
+            assert!(full.contains("second"), "missing second chunk: {full}");
+            assert!(full.ends_with("0\r\n\r\n"), "missing clean chunked EOF: {full}");
+        }
+
+        // 2. Content-Length response — status + first bytes MUST arrive BEFORE barrier!
+        {
+            let (tx, rx) = oneshot::channel();
+            let up_port = spawn_barrier_upstream(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Type: text/plain\r\n\r\nfirst"
+                    .to_vec(),
+                b"second".to_vec(),
+                rx,
+            )
+            .await;
+            let (gw_port, _dir) = spawn_gateway(up_port).await;
+
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, gw_port)).await.unwrap();
+            client
+                .write_all(b"GET /s/stream-cl HTTP/1.1\r\nHost: review.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+
+            let mut acc = Vec::new();
+            read_until_contains(&mut client, &mut acc, b"first").await;
+            let before = String::from_utf8_lossy(&acc);
+            assert!(before.starts_with("HTTP/1.1 200"), "got: {before}");
+            assert!(before.to_ascii_lowercase().contains("content-length: 11"), "got: {before}");
+            assert!(!before.contains("second"));
+
+            tx.send(()).unwrap();
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest))
+                .await
+                .expect("timed out waiting for remaining Content-Length body")
+                .unwrap();
+            acc.extend_from_slice(&rest);
+            let full = String::from_utf8_lossy(&acc);
+            let body = full.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(body, "firstsecond");
+        }
+
+        // 3. EOF-delimited response (no CL, no TE) — status + first bytes MUST arrive BEFORE barrier!
+        {
+            let (tx, rx) = oneshot::channel();
+            let up_port = spawn_barrier_upstream(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nfirst".to_vec(),
+                b"second".to_vec(),
+                rx,
+            )
+            .await;
+            let (gw_port, _dir) = spawn_gateway(up_port).await;
+
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, gw_port)).await.unwrap();
+            client
+                .write_all(b"GET /s/stream-eof HTTP/1.1\r\nHost: review.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+
+            let mut acc = Vec::new();
+            read_until_contains(&mut client, &mut acc, b"first").await;
+            assert!(String::from_utf8_lossy(&acc).starts_with("HTTP/1.1 200"));
+
+            tx.send(()).unwrap();
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest))
+                .await
+                .expect("timed out waiting for EOF body")
+                .unwrap();
+            acc.extend_from_slice(&rest);
+            assert!(String::from_utf8_lossy(&acc).contains("second"));
+        }
+
+        // 4. HEAD, 204, and 304 complete immediately with empty body even while upstream holds open.
+        for (method, path, head_bytes, expect_status) in [
+            (
+                "HEAD",
+                "/s/head",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nContent-Encoding: br\r\n\r\n".as_slice(),
+                200u16,
+            ),
+            (
+                "GET",
+                "/s/no-content",
+                b"HTTP/1.1 204 No Content\r\nX-Test: ok\r\n\r\n".as_slice(),
+                204u16,
+            ),
+            (
+                "GET",
+                "/s/not-modified",
+                b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n".as_slice(),
+                304u16,
+            ),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            let up_port = spawn_barrier_upstream(head_bytes.to_vec(), Vec::new(), rx).await;
+            let (gw_port, _dir) = spawn_gateway(up_port).await;
+
+            let resp = tokio::time::timeout(
+                Duration::from_secs(2),
+                forward_http1(gw_port, method, path, &[], &[], 5_000),
+            )
+            .await
+            .expect("no-body response blocked waiting for upstream close")
             .ok()
             .unwrap();
-        assert_eq!(r5.status, 413);
-        assert!(String::from_utf8_lossy(&r5.body).contains("Too large"));
+            assert_eq!(resp.status, expect_status);
+            let bytes = to_bytes(resp.body, usize::MAX).await.unwrap();
+            assert!(bytes.is_empty(), "{method} {path} returned unexpected body");
+            if method == "HEAD" {
+                assert!(resp
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("content-length") && v == "999"));
+                assert!(resp
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "br"));
+            }
+            let _ = tx.send(());
+        }
     }
 }
