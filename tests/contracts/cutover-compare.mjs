@@ -36,13 +36,90 @@ export function hashValue(value) {
 
 export function scrubString(text) {
   return String(text ?? "")
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
+    // Scrub multiline and truncated PEM blocks FIRST (before any line processing).
     .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, "[REDACTED_KEY]")
+    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*$/g, "[REDACTED_KEY]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
     .replace(/\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[bpa]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,})\b/g, "[REDACTED]")
     .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]@")
     .replace(/\b[0-9]{7,12}:[A-Za-z0-9_-]{25,}\b/g, "[REDACTED_BOT_TOKEN]")
     .replace(/\b[A-Fa-f0-9]{48,}\b/g, "[REDACTED_HEX]")
-    .replace(/\b(token|password|passwd|secret|api[_-]?key|refresh[_-]?token|access[_-]?token)\s*[:=]\s*[^\s,;'"}\]]+/gi, "$1=[REDACTED]");
+    // Quoted JSON/JS secret fields (e.g. {"password":"SYNTHETIC_CANARY"}).
+    .replace(
+      /((?:"|')?(?:[a-z0-9_-]*?(?:token|password|passwd|secret|api[_-]?key|private[_-]?key|passphrase|credential)[a-z0-9_-]*)(?:"|')?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gi,
+      '$1"[REDACTED]"',
+    )
+    // Unquoted key=value or key: value secret fields.
+    .replace(
+      /(\b(?:[a-z0-9_-]*?(?:token|password|passwd|secret|api[_-]?key|private[_-]?key|passphrase|credential)[a-z0-9_-]*)\s*[:=]\s*)[^\s,;'"}\]]+/gi,
+      "$1[REDACTED]",
+    );
+}
+
+const VALID_ERROR_KINDS = new Set(["import-snapshot", "ts-server", "rs-server", "backup", "command"]);
+
+/**
+ * Classifies arbitrary subprocess stderr into a closed set of static error categories.
+ * Never copies, slices, or interpolates any bytes from `rawStderr` into the returned values.
+ */
+export function classifyStderr(rawStderr) {
+  const s = String(rawStderr ?? "");
+  if (!s.trim()) {
+    return { category: "no_stderr", hint: "process exited without stderr output" };
+  }
+  if (/already exists|destination exists|dest.*exists/i.test(s)) {
+    return { category: "destination_exists", hint: "destination home already exists" };
+  }
+  if (/overlapping|aliased/i.test(s)) {
+    return { category: "overlapping_paths", hint: "source and destination paths overlap" };
+  }
+  if (/not a supported|missing required|appears to be a ppm-rs\.db|schema/i.test(s)) {
+    return { category: "invalid_source_schema", hint: "source database schema is incompatible" };
+  }
+  if (/account\.key|decrypt|cipher|gcm/i.test(s)) {
+    return { category: "key_or_decrypt_error", hint: "encryption key missing or secret decryption failed" };
+  }
+  if (/foreign[_ ]key/i.test(s)) {
+    return { category: "foreign_key_error", hint: "foreign key integrity check failed" };
+  }
+  if (/sqlite|SQLITE_|database is locked|disk i\/o/i.test(s)) {
+    return { category: "sqlite_error", hint: "SQLite read/write error" };
+  }
+  if (/EACCES|EPERM|permission denied|read-only file system/i.test(s)) {
+    return { category: "permission_denied", hint: "filesystem permission or read-only mount error" };
+  }
+  if (/EADDRINUSE|address already in use/i.test(s)) {
+    return { category: "port_in_use", hint: "listener port already in use" };
+  }
+  if (/bwrap:|setting up uid map|namespace/i.test(s)) {
+    return { category: "sandbox_error", hint: "bwrap sandbox setup failed" };
+  }
+  if (/unknown.*argument|usage:|requires a (path|directory)/i.test(s)) {
+    return { category: "invalid_arguments", hint: "CLI argument validation failed" };
+  }
+  if (/ENOENT|no such file or directory/i.test(s)) {
+    return { category: "missing_file", hint: "required file or binary not found" };
+  }
+  return { category: "unknown_error", hint: "unclassified subprocess failure (raw stderr suppressed)" };
+}
+
+export function formatErrorCategory(kind, exitCode, rawStderr) {
+  const safeKind = VALID_ERROR_KINDS.has(kind) ? kind : "command";
+  const parsedCode = Number.isInteger(Number(exitCode)) && String(exitCode ?? "").trim() !== ""
+    ? String(Number(exitCode))
+    : "unknown";
+  const { category, hint } = classifyStderr(rawStderr);
+  return `ERROR: ${safeKind} failed (category=${category}, exit=${parsedCode}): ${hint}`;
+}
+
+function classifyFetchError(err) {
+  const name = String(err?.name ?? "");
+  const code = String(err?.code ?? "");
+  const msg = String(err?.message ?? "");
+  if (name === "TimeoutError" || /timed? ?out|abort/i.test(msg)) return "timeout";
+  if (code === "ECONNREFUSED" || /ECONNREFUSED|refused/i.test(msg)) return "connection_refused";
+  if (code === "ECONNRESET" || /ECONNRESET|reset/i.test(msg)) return "connection_reset";
+  return "network_error";
 }
 
 function safeStr(val, max = 140) {
@@ -753,6 +830,153 @@ export function buildExtractors({ maskPathStr, maskPathsDeep }) {
   };
 }
 
+/**
+ * Exhausts paginated `/chat/sessions` responses for one side/project.
+ * Fails closed (`{ error }`) on any HTTP/shape error, truncation at `maxPages` while
+ * `hasMore` is still true, or no progress (empty page or zero new IDs while `hasMore` is true).
+ */
+export async function fetchAllSessions(fetchPage, { limit = 200, maxPages = 10_000 } = {}) {
+  const out = [];
+  const seen = new Set();
+  let offset = 0;
+  let exhausted = false;
+  for (let page = 0; page < maxPages; page++) {
+    const resp = await fetchPage(limit, offset);
+    const chk = requireOk(resp, (data) => {
+      const arr = arrayOrField(data, "sessions");
+      if (!arr.ok) return arr;
+      return { ok: true, value: { list: arr.value, hasMore: Boolean(data?.hasMore) } };
+    });
+    if (!chk.valid) return { error: chk.error };
+    const { list, hasMore } = chk.value;
+    let added = 0;
+    for (const s of list) {
+      const id = s?.id ?? null;
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      added++;
+      out.push({
+        id,
+        title: s?.title ?? null,
+        pinned: Boolean(s?.isPinned ?? s?.pinned),
+        providerId: s?.providerId ?? s?.provider ?? "claude",
+        archive: s?.archive ?? (s?.archived ? "archived" : null),
+      });
+    }
+    if (!hasMore) {
+      exhausted = true;
+      break;
+    }
+    if (list.length === 0) {
+      return { error: `incomplete pagination (empty page at offset=${offset} while hasMore=true)` };
+    }
+    if (added === 0) {
+      return { error: `incomplete pagination (no progress at offset=${offset} while hasMore=true)` };
+    }
+    offset += limit;
+  }
+  if (!exhausted) {
+    return { error: `incomplete pagination (truncated after ${maxPages} pages while hasMore=true)` };
+  }
+  return { items: out.sort((x, y) => String(x.id).localeCompare(String(y.id))) };
+}
+
+export async function compareChatSessions({ targets, fetchPage, limit = 200, maxPages = 10_000 }) {
+  let tsTotal = 0;
+  let rsTotal = 0;
+  let overlapTotal = 0;
+  let overlapTitleDiffs = 0;
+  let overlapPinDiffs = 0;
+  let tsPinnedTotal = 0;
+  let tsPinnedMatched = 0;
+  let hadErrors = false;
+  const provCount = { ts: {}, rs: {} };
+  const diffs = [];
+
+  for (const name of targets) {
+    const [aRes, bRes] = await Promise.all([
+      fetchAllSessions((lim, off) => fetchPage("ts", name, lim, off), { limit, maxPages }),
+      fetchAllSessions((lim, off) => fetchPage("rs", name, lim, off), { limit, maxPages }),
+    ]);
+    if (aRes.error || bRes.error) {
+      hadErrors = true;
+      diffs.push(`${name}(ts=${aRes.error ?? "ok"} rs=${bRes.error ?? "ok"})`);
+      continue;
+    }
+    const a = aRes.items;
+    const b = bRes.items;
+    tsTotal += a.length;
+    rsTotal += b.length;
+    for (const x of a) provCount.ts[x.providerId] = (provCount.ts[x.providerId] ?? 0) + 1;
+    for (const y of b) provCount.rs[y.providerId] = (provCount.rs[y.providerId] ?? 0) + 1;
+
+    const aMap = new Map(a.map((x) => [x.id, x]));
+    const bMap = new Map(b.map((x) => [x.id, x]));
+    let missingRs = 0;
+    let extraRs = 0;
+    let titleDiff = 0;
+    let pinDiff = 0;
+    let otherDiff = 0;
+    for (const [id, x] of aMap) {
+      if (x.pinned) tsPinnedTotal++;
+      const y = bMap.get(id);
+      if (!y) {
+        missingRs++;
+      } else {
+        overlapTotal++;
+        if (x.pinned && y.pinned) tsPinnedMatched++;
+        if (x.title !== y.title) {
+          titleDiff++;
+          overlapTitleDiffs++;
+        } else if (x.pinned !== y.pinned) {
+          pinDiff++;
+          overlapPinDiffs++;
+        } else if (stableJson(x) !== stableJson(y)) {
+          otherDiff++;
+        }
+      }
+    }
+    for (const id of bMap.keys()) if (!aMap.has(id)) extraRs++;
+    if (missingRs || extraRs || titleDiff || pinDiff || otherDiff) {
+      diffs.push(
+        `${name}(ts=${a.length} rs=${b.length} miss=${missingRs} extra=${extraRs} title=${titleDiff} pin=${pinDiff})`,
+      );
+    }
+  }
+
+  const fmtProv = (m) =>
+    Object.entries(m)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}:${v}`)
+      .join(",");
+
+  return {
+    sessionsRow: {
+      pass: !hadErrors && diffs.length === 0,
+      ts: `${tsTotal}/${targets.length}p`,
+      rs: `${rsTotal}/${targets.length}p`,
+      details:
+        !hadErrors && diffs.length === 0
+          ? `all ${targets.length} projects match (${fmtProv(provCount.ts)})`
+          : `prov ts[${fmtProv(provCount.ts)}] rs[${fmtProv(provCount.rs)}]; ${diffs.slice(0, 3).join("; ")}`,
+    },
+    titlesPinsRow: {
+      pass: !hadErrors && overlapTitleDiffs === 0 && overlapPinDiffs === 0 && tsPinnedMatched === tsPinnedTotal,
+      ts: `pins=${tsPinnedTotal}`,
+      rs: `ovl=${overlapTotal}`,
+      details: hadErrors
+        ? "failed due to session list error"
+        : overlapTitleDiffs === 0 && overlapPinDiffs === 0 && tsPinnedMatched === tsPinnedTotal
+          ? `0 title diffs, 0 pin diffs across ${overlapTotal} overlapping sessions (${tsPinnedMatched}/${tsPinnedTotal} pins preserved)`
+          : `titleDiff=${overlapTitleDiffs} pinDiff=${overlapPinDiffs} pinsMatched=${tsPinnedMatched}/${tsPinnedTotal}`,
+    },
+    tsTotal,
+    rsTotal,
+    hadErrors,
+    diffs,
+  };
+}
+
 // ---- SQLite helpers for pre-boot & token reads ----
 
 function tableExists(db, name) {
@@ -948,14 +1172,9 @@ function neutralizeOutwardDb(db, side) {
 async function runCli() {
   const args = parseArgs(process.argv.slice(2));
 
-  if (args.phase === "scrub") {
+  if (args.phase === "classify-error" || args.phase === "scrub") {
     const raw = readFileSync(0, "utf8");
-    const lines = raw
-      .split(/\r?\n/)
-      .filter((l) => l.trim().length > 0)
-      .slice(0, 20)
-      .map((l) => scrubString(l).slice(0, 220));
-    console.log(lines.length ? lines.join("\n") : "(no stderr output)");
+    console.log(formatErrorCategory(args.kind ?? "command", args["exit-code"], raw));
     process.exit(0);
   }
 
@@ -987,7 +1206,7 @@ async function runCli() {
   }
 
   if (args.phase !== "compare") {
-    console.error("Usage: cutover-compare.mjs --phase pre-boot|compare|scrub ...");
+    console.error("Usage: cutover-compare.mjs --phase pre-boot|compare|classify-error ...");
     process.exit(2);
   }
 
@@ -1033,7 +1252,7 @@ async function runCli() {
       } catch {}
       return { status: res.status, ok: res.ok, json, rawLen: text.length };
     } catch (e) {
-      return { status: 0, ok: false, json: null, error: String(e?.message ?? e) };
+      return { status: 0, ok: false, json: null, error: classifyFetchError(e) };
     }
   }
 
@@ -1117,133 +1336,27 @@ async function runCli() {
     ),
   );
 
-  // 4. Chat session list per project (paginated; requires valid HTTP 200 {ok:true} on every project)
+  // 4. Chat session list per project (exhaustively paginated; requires valid HTTP 200 {ok:true} on every project)
   {
     const targets = [...projectNames, "__assistant__"];
-    let tsTotal = 0;
-    let rsTotal = 0;
-    let overlapTotal = 0;
-    let overlapTitleDiffs = 0;
-    let overlapPinDiffs = 0;
-    let tsPinnedTotal = 0;
-    let tsPinnedMatched = 0;
-    let hadErrors = false;
-    const provCount = { ts: {}, rs: {} };
-    const diffs = [];
-
-    async function fetchAllSessions(side, name) {
-      const out = [];
-      const seen = new Set();
-      let offset = 0;
-      const limit = 200;
-      for (let page = 0; page < 25; page++) {
-        const resp = await apiGet(
-          side,
-          `/api/project/${encodeURIComponent(name)}/chat/sessions?limit=${limit}&offset=${offset}`,
-        );
-        const chk = requireOk(resp, (data) => {
-          const arr = arrayOrField(data, "sessions");
-          if (!arr.ok) return arr;
-          return { ok: true, value: { list: arr.value, hasMore: Boolean(data?.hasMore) } };
-        });
-        if (!chk.valid) return { error: chk.error };
-        const { list, hasMore } = chk.value;
-        for (const s of list) {
-          const id = s?.id ?? null;
-          if (id && seen.has(id)) continue;
-          if (id) seen.add(id);
-          out.push({
-            id,
-            title: s?.title ?? null,
-            pinned: Boolean(s?.isPinned ?? s?.pinned),
-            providerId: s?.providerId ?? s?.provider ?? "claude",
-            archive: s?.archive ?? (s?.archived ? "archived" : null),
-          });
-        }
-        if (!hasMore || list.length === 0) break;
-        offset += limit;
-      }
-      return { items: out.sort((x, y) => String(x.id).localeCompare(String(y.id))) };
-    }
-
     if (!projTs.valid || !projRs.valid) {
-      hadErrors = true;
-      diffs.push("skipped: /api/projects invalid");
+      addRow("chat-sessions", false, `0/${targets.length}p`, `0/${targets.length}p`, "skipped: /api/projects invalid");
+      addRow("chat-titles-pins", false, "pins=0", "ovl=0", "failed due to session list error");
     } else {
-      for (const name of targets) {
-        const [aRes, bRes] = await Promise.all([fetchAllSessions("ts", name), fetchAllSessions("rs", name)]);
-        if (aRes.error || bRes.error) {
-          hadErrors = true;
-          diffs.push(`${name}(ts=${aRes.error ?? "ok"} rs=${bRes.error ?? "ok"})`);
-          continue;
-        }
-        const a = aRes.items;
-        const b = bRes.items;
-        tsTotal += a.length;
-        rsTotal += b.length;
-        for (const x of a) provCount.ts[x.providerId] = (provCount.ts[x.providerId] ?? 0) + 1;
-        for (const y of b) provCount.rs[y.providerId] = (provCount.rs[y.providerId] ?? 0) + 1;
-
-        const aMap = new Map(a.map((x) => [x.id, x]));
-        const bMap = new Map(b.map((x) => [x.id, x]));
-        let missingRs = 0;
-        let extraRs = 0;
-        let titleDiff = 0;
-        let pinDiff = 0;
-        let otherDiff = 0;
-        for (const [id, x] of aMap) {
-          if (x.pinned) tsPinnedTotal++;
-          const y = bMap.get(id);
-          if (!y) {
-            missingRs++;
-          } else {
-            overlapTotal++;
-            if (x.pinned && y.pinned) tsPinnedMatched++;
-            if (x.title !== y.title) {
-              titleDiff++;
-              overlapTitleDiffs++;
-            } else if (x.pinned !== y.pinned) {
-              pinDiff++;
-              overlapPinDiffs++;
-            } else if (stableJson(x) !== stableJson(y)) {
-              otherDiff++;
-            }
-          }
-        }
-        for (const id of bMap.keys()) if (!aMap.has(id)) extraRs++;
-        if (missingRs || extraRs || titleDiff || pinDiff || otherDiff) {
-          diffs.push(
-            `${name}(ts=${a.length} rs=${b.length} miss=${missingRs} extra=${extraRs} title=${titleDiff} pin=${pinDiff})`,
-          );
-        }
-      }
+      const cmp = await compareChatSessions({
+        targets,
+        fetchPage: (side, name, limit, offset) =>
+          apiGet(side, `/api/project/${encodeURIComponent(name)}/chat/sessions?limit=${limit}&offset=${offset}`),
+      });
+      addRow("chat-sessions", cmp.sessionsRow.pass, cmp.sessionsRow.ts, cmp.sessionsRow.rs, cmp.sessionsRow.details);
+      addRow(
+        "chat-titles-pins",
+        cmp.titlesPinsRow.pass,
+        cmp.titlesPinsRow.ts,
+        cmp.titlesPinsRow.rs,
+        cmp.titlesPinsRow.details,
+      );
     }
-
-    const fmtProv = (m) =>
-      Object.entries(m)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, v]) => `${k}:${v}`)
-        .join(",");
-    addRow(
-      "chat-sessions",
-      !hadErrors && diffs.length === 0,
-      `${tsTotal}/${targets.length}p`,
-      `${rsTotal}/${targets.length}p`,
-      !hadErrors && diffs.length === 0
-        ? `all ${targets.length} projects match (${fmtProv(provCount.ts)})`
-        : `prov ts[${fmtProv(provCount.ts)}] rs[${fmtProv(provCount.rs)}]; ${diffs.slice(0, 3).join("; ")}`,
-    );
-    addRow(
-      "chat-titles-pins",
-      !hadErrors && overlapTitleDiffs === 0 && overlapPinDiffs === 0 && tsPinnedMatched === tsPinnedTotal,
-      `pins=${tsPinnedTotal}`,
-      `ovl=${overlapTotal}`,
-      hadErrors
-        ? "failed due to session list error"
-        : overlapTitleDiffs === 0 && overlapPinDiffs === 0 && tsPinnedMatched === tsPinnedTotal
-          ? `0 title diffs, 0 pin diffs across ${overlapTotal} overlapping sessions (${tsPinnedMatched}/${tsPinnedTotal} pins preserved)`
-          : `titleDiff=${overlapTitleDiffs} pinDiff=${overlapPinDiffs} pinsMatched=${tsPinnedMatched}/${tsPinnedTotal}`,
-    );
   }
 
   // 5. Accounts (Claude, Codex, Antigravity — strict non-secret allowlist ONLY)

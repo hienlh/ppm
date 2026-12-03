@@ -150,10 +150,16 @@ fi
 echo "Scratch ports: TS=$ts_port RS=$rs_port (isolated network namespace)"
 echo
 
-# 1. Read-only SQLite online backup of ~/.ppm/ppm.db into scratch.
-sqlite3 -readonly "$source_home/ppm.db" ".backup '$scratch/source-backup.db'"
+# 1. Read-only SQLite online backup of ~/.ppm/ppm.db into scratch (never relay raw sqlite3 stderr).
+bak_rc=0
+sqlite3 -readonly "$source_home/ppm.db" ".backup '$scratch/source-backup.db'" 2>"$scratch/backup.err" || bak_rc=$?
+if [ "$bak_rc" -ne 0 ]; then
+    bun "$repo/tests/contracts/cutover-compare.mjs" --phase classify-error --kind backup --exit-code "$bak_rc" <"$scratch/backup.err" >&2 || \
+        echo "ERROR: backup failed (category=sqlite_error, exit=$bak_rc)" >&2
+    exit 1
+fi
 if [ ! -s "$scratch/source-backup.db" ]; then
-    echo "ERROR: sqlite3 -readonly .backup produced an empty snapshot" >&2
+    echo "ERROR: backup failed (category=empty_snapshot, exit=1): sqlite3 -readonly .backup produced an empty snapshot" >&2
     exit 1
 fi
 chmod 600 "$scratch/source-backup.db"
@@ -193,7 +199,9 @@ fi
 # 2. Run Rust import-snapshot INSIDE bwrap with host FS read-only and source_home
 #    read-only bound to our immutable companion snapshot (physically preventing any
 #    write to live ~/.ppm, including creating missing keyfiles).
-if ! bwrap \
+#    Never relay raw or regex-scrubbed importer stderr; emit only a fixed category + exit code.
+imp_rc=0
+bwrap \
     --unshare-net \
     --die-with-parent \
     --ro-bind / / \
@@ -208,9 +216,10 @@ if ! bwrap \
     "$rs_run_bin" import-snapshot \
         --from "$scratch/source-backup.db" \
         --source-home "$source_home" \
-        --json >"$scratch/import-report.json" 2>"$scratch/import.err"; then
-    echo "ERROR: import-snapshot failed inside read-only sandbox (sanitized diagnostic below):" >&2
-    bun "$repo/tests/contracts/cutover-compare.mjs" --phase scrub <"$scratch/import.err" >&2 || true
+        --json >"$scratch/import-report.json" 2>"$scratch/import.err" || imp_rc=$?
+if [ "$imp_rc" -ne 0 ]; then
+    bun "$repo/tests/contracts/cutover-compare.mjs" --phase classify-error --kind import-snapshot --exit-code "$imp_rc" <"$scratch/import.err" >&2 || \
+        echo "ERROR: import-snapshot failed (category=unknown_error, exit=$imp_rc)" >&2
     exit 1
 fi
 
@@ -307,7 +316,10 @@ bwrap \
         for i in $(seq 1 300); do
             if [ "$ts_ready" -eq 0 ]; then
                 if ! kill -0 "$ts_pid" 2>/dev/null; then
-                    echo "ERROR: TS server exited before becoming healthy" >&2
+                    ts_rc=0
+                    wait "$ts_pid" 2>/dev/null || ts_rc=$?
+                    bun "$PPM_COMPARE_SCRIPT" --phase classify-error --kind ts-server --exit-code "$ts_rc" <"$PPM_COMPARE_SCRATCH/ts.log" >&2 || \
+                        echo "ERROR: ts-server failed (category=unknown_error, exit=$ts_rc)" >&2
                     exit 1
                 fi
                 if curl -fsS "http://127.0.0.1:$PPM_TS_PORT/api/health" >/dev/null 2>&1; then
@@ -316,7 +328,10 @@ bwrap \
             fi
             if [ "$rs_ready" -eq 0 ]; then
                 if ! kill -0 "$rs_pid" 2>/dev/null; then
-                    echo "ERROR: Rust server exited before becoming healthy" >&2
+                    rs_rc=0
+                    wait "$rs_pid" 2>/dev/null || rs_rc=$?
+                    bun "$PPM_COMPARE_SCRIPT" --phase classify-error --kind rs-server --exit-code "$rs_rc" <"$PPM_COMPARE_SCRATCH/rs.log" >&2 || \
+                        echo "ERROR: rs-server failed (category=unknown_error, exit=$rs_rc)" >&2
                     exit 1
                 fi
                 if curl -fsS "http://127.0.0.1:$PPM_RS_PORT/api/health" >/dev/null 2>&1; then
