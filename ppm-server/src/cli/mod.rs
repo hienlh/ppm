@@ -6,6 +6,7 @@ pub(crate) mod direct;
 pub(crate) mod discovery;
 pub(crate) mod http_loopback;
 mod lifecycle;
+mod logs;
 pub(crate) mod profile_argv;
 mod projects;
 pub(crate) mod qr;
@@ -54,6 +55,7 @@ pub fn is_cli_invocation(args: &[String]) -> bool {
             | "upgrade"
             | "report"
             | "projects"
+            | "logs"
     ) || first.starts_with("--profile=")
         || first.starts_with("--instance=")
 }
@@ -77,6 +79,7 @@ fn print_root_help() {
          \x20 init [options]         Interactive setup wizard for PPM\n\
          \x20 upgrade [options]      Check for and install PPM updates\n\
          \x20 report                 Open GitHub issue form pre-filled with system info\n\
+         \x20 logs [options]         View PPM daemon logs, AI-sorted issues, and report drafts\n\
          \x20 config <get|set> ...   Get or set PPM configuration\n\
          \x20 projects ...           Manage registered projects\n\
          \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
@@ -227,6 +230,14 @@ pub async fn run(args: &[String]) -> storage::Result<()> {
                 Err(e) => fail(&e),
             };
             projects::cmd_projects(ctx, &cmd_args[1..]).await;
+            return Ok(());
+        }
+        "logs" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            logs::cmd_logs(ctx, &cmd_args[1..]).await;
             return Ok(());
         }
         other => {

@@ -1,0 +1,400 @@
+// Paired TS (b22b8718) == Rust contract for p15-cli Slice (b3) `logs` commands:
+//   logs [-n|--tail] [-f|--follow] [-l|--level] [--clear],
+//   logs issues [--dismissed] [--json], logs issues auto <on|off>,
+//   logs issues dismiss <id>, logs issues undismiss [id|--all],
+//   logs report draft (missing issue validation + offline refusal).
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const PORTS = {
+  ts: Number(process.env.PPM_TS_PORT || 8495),
+  rs: Number(process.env.PPM_RS_PORT || 8497),
+};
+const HOMES = {
+  ts: process.env.PPM_HOME || "/scratch/reference",
+  rs: process.env.PPM_RS_HOME || "/scratch/rust",
+};
+const SIDES = ["ts", "rs"];
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+
+let passed = 0;
+let failed = 0;
+function check(label, ok, detail) {
+  if (ok) {
+    passed++;
+    console.log(`PASS ${label}`);
+  } else {
+    failed++;
+    console.error(`FAIL ${label}`, detail === undefined ? "" : JSON.stringify(detail));
+  }
+}
+
+function stripAnsi(s) {
+  return String(s ?? "").replace(ANSI_RE, "");
+}
+
+function baseEnv(extra = {}) {
+  return {
+    PATH: process.env.PATH || "/tools:/usr/bin",
+    HOME: process.env.HOME || "/scratch/home",
+    SHELL: "/bin/bash",
+    PPM_HOME: HOMES.ts,
+    PPM_RS_HOME: HOMES.rs,
+    ...extra,
+  };
+}
+
+async function runCli(side, args, extraEnv = {}) {
+  const cmd =
+    side === "ts"
+      ? ["/tools/bun", "/oracle/src/index.ts", ...args]
+      : ["/tools/ppm-server", ...args];
+  const proc = Bun.spawn(cmd, {
+    env: baseEnv(extraEnv),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return {
+    exitCode,
+    stdout: stripAnsi(stdout),
+    stderr: stripAnsi(stderr),
+  };
+}
+
+function startLiveServer(side, port) {
+  const args = ["__serve__", String(port), "127.0.0.1"];
+  const cmd =
+    side === "ts"
+      ? ["/tools/bun", "/oracle/src/index.ts", ...args]
+      : ["/tools/ppm-server", ...args];
+  return Bun.spawn(cmd, {
+    env: baseEnv({ PPM_RS_WEB_DIST: "/scratch/web" }),
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+}
+
+async function waitFor(fn, timeoutMs = 10_000, stepMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch {}
+    await Bun.sleep(stepMs);
+  }
+  return null;
+}
+
+// =========================================================================
+// 1. Offline `ppm logs` (missing, empty, level filter, tail, follow, clear)
+//    + offline refusal for `logs issues` / `logs report draft`
+// =========================================================================
+for (const side of SIDES) {
+  const home = HOMES[side];
+  const logFile = join(home, "ppm.log");
+  rmSync(logFile, { force: true });
+
+  const missingRes = await runCli(side, ["logs"]);
+  check(
+    `${side}: logs reports missing log file`,
+    missingRes.exitCode === 0 && missingRes.stdout.includes("No log file found. Start PPM daemon first."),
+    missingRes,
+  );
+
+  writeFileSync(logFile, "   \n");
+  const emptyRes = await runCli(side, ["logs"]);
+  check(
+    `${side}: logs reports empty log file`,
+    emptyRes.exitCode === 0 && emptyRes.stdout.includes("Log file is empty."),
+    emptyRes,
+  );
+
+  const sampleLog = [
+    "orphan continuation line before first record",
+    "[2026-12-03T10:00:00.000Z] [DEBUG] [chat] debug detail",
+    "  debug continuation",
+    "[2026-12-03T10:00:01.000Z] [INFO] [server] info boot",
+    "[2026-12-03T10:00:02.000Z] [WARN] [server] warn slow query",
+    "  at query.ts:42",
+    "[2026-12-03T10:00:03.000Z] [ERROR] [tunnel] tunnel dropped",
+    "[2026-12-03T10:00:04.000Z] [FATAL] [server] fatal crash",
+  ].join("\n") + "\n";
+  writeFileSync(logFile, sampleLog);
+
+  const badLevel = await runCli(side, ["logs", "--level", "bogus"]);
+  check(
+    `${side}: logs --level bogus exits 1 with valid levels list`,
+    badLevel.exitCode !== 0 &&
+      badLevel.stderr.includes('Unknown level "bogus"') &&
+      badLevel.stderr.includes("debug, info, warn, error, fatal"),
+    badLevel,
+  );
+
+  const warnRes = await runCli(side, ["logs", "--level", "WARN"]);
+  check(
+    `${side}: logs --level WARN filters out orphan/debug/info and preserves warn continuation`,
+    warnRes.exitCode === 0 &&
+      !warnRes.stdout.includes("orphan continuation") &&
+      !warnRes.stdout.includes("debug detail") &&
+      !warnRes.stdout.includes("debug continuation") &&
+      !warnRes.stdout.includes("info boot") &&
+      warnRes.stdout.includes("warn slow query") &&
+      warnRes.stdout.includes("at query.ts:42") &&
+      warnRes.stdout.includes("tunnel dropped") &&
+      warnRes.stdout.includes("fatal crash"),
+    warnRes,
+  );
+
+  const tailRes = await runCli(side, ["logs", "-n", "3", "-l", "warn"]);
+  check(
+    `${side}: logs -n 3 -l warn shows the last 2 filtered records (plus trailing newline slot)`,
+    tailRes.exitCode === 0 &&
+      !tailRes.stdout.includes("warn slow query") &&
+      !tailRes.stdout.includes("at query.ts:42") &&
+      tailRes.stdout.includes("tunnel dropped") &&
+      tailRes.stdout.includes("fatal crash"),
+    tailRes,
+  );
+  const tailTwo = await runCli(side, ["logs", "-n", "2", "-l", "warn"]);
+  check(
+    `${side}: logs -n 2 -l warn matches trailing-newline split parity (fatal crash only)`,
+    tailTwo.exitCode === 0 &&
+      !tailTwo.stdout.includes("tunnel dropped") &&
+      tailTwo.stdout.includes("fatal crash"),
+    tailTwo,
+  );
+
+  // `--follow` with `--level error`: streams newly appended error + continuation, skips info
+  {
+    const cmd =
+      side === "ts"
+        ? ["/tools/bun", "/oracle/src/index.ts", "logs", "-f", "-l", "error"]
+        : ["/tools/ppm-server", "logs", "-f", "-l", "error"];
+    const proc = Bun.spawn(cmd, {
+      env: baseEnv(),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await Bun.sleep(350);
+    appendFileSync(
+      logFile,
+      "[2026-12-03T10:00:05.000Z] [INFO] [server] follow-skip-info\n" +
+        "[2026-12-03T10:00:06.000Z] [ERROR] [server] follow-hit-error\n" +
+        "  follow-stack-frame\n",
+    );
+    await Bun.sleep(450);
+    try {
+      proc.kill("SIGTERM");
+    } catch {}
+    const out = stripAnsi(await new Response(proc.stdout).text());
+    await Promise.race([proc.exited, Bun.sleep(2000)]);
+    check(
+      `${side}: logs -f -l error streams appended error + continuation and skips info`,
+      out.includes("Following logs") &&
+        !out.includes("follow-skip-info") &&
+        out.includes("follow-hit-error") &&
+        out.includes("follow-stack-frame"),
+      { out },
+    );
+  }
+
+  const clearRes = await runCli(side, ["logs", "--clear"]);
+  check(
+    `${side}: logs --clear truncates ppm.log`,
+    clearRes.exitCode === 0 &&
+      clearRes.stdout.includes("Logs cleared.") &&
+      readFileSync(logFile, "utf8") === "",
+    clearRes,
+  );
+
+  // Offline `logs issues` and `logs report draft` MUST refuse when no PPM runs
+  const offIssues = await runCli(side, ["logs", "issues"]);
+  check(
+    `${side}: offline logs issues refuses without running server`,
+    offIssues.exitCode !== 0 && offIssues.stderr.includes("The Logs window's issues live in the running PPM"),
+    offIssues,
+  );
+  const offDraft = await runCli(side, ["logs", "report", "draft", "iss-demo-1"]);
+  check(
+    `${side}: offline logs report draft refuses without running server`,
+    offDraft.exitCode !== 0 && offDraft.stderr.includes("The Logs window's issues live in the running PPM"),
+    offDraft,
+  );
+}
+
+// =========================================================================
+// 2. Live running-server `logs issues *` & `logs report draft`
+// =========================================================================
+for (const side of SIDES) {
+  const port = PORTS[side];
+  const home = HOMES[side];
+  mkdirSync(home, { recursive: true });
+  await runCli(side, ["config", "set", "host", "127.0.0.1"]);
+  await runCli(side, ["config", "set", "port", String(port)]);
+  await runCli(side, ["config", "set", "tunnel.enabled", "false"]);
+
+  // Seed ppm.log with a recent ERROR and matching logs-issues.json (auto: false -> zero AI calls)
+  const now = Date.now();
+  const iso = new Date(now).toISOString();
+  writeFileSync(
+    join(home, "ppm.log"),
+    `[${iso}] [ERROR] [server] database lock timeout\n[${iso}] [ERROR] [server] database lock timeout\n`,
+  );
+  writeFileSync(
+    join(home, "logs-issues.json"),
+    JSON.stringify(
+      {
+        version: 1,
+        auto: false,
+        issues: [
+          {
+            id: "iss-demo-1",
+            cls: "bug",
+            title: "Database lock timeout",
+            area: "Server",
+            why: "Repeated lock timeouts in fixture.",
+            fingerprints: ["server|server|error|database lock timeout"],
+            createdAt: now - 1000,
+            lastSeen: now,
+          },
+        ],
+        dismissed: {},
+        skipped: {},
+        analyzedAt: now,
+        attemptedAt: now,
+      },
+      null,
+      2,
+    ),
+  );
+
+  const srv = startLiveServer(side, port);
+  try {
+    const healthy = await waitFor(async () => {
+      const r = await fetch(`http://127.0.0.1:${port}/api/health`);
+      return r.ok;
+    }, 10_000);
+    check(`${side}: live server answers /api/health on ${port}`, Boolean(healthy));
+
+    const issuesJson = await runCli(side, ["logs", "issues", "--json"]);
+    let parsed = null;
+    try {
+      parsed = JSON.parse(issuesJson.stdout);
+    } catch {}
+    check(
+      `${side}: logs issues --json returns pure JSON with seeded iss-demo-1`,
+      issuesJson.exitCode === 0 &&
+        parsed?.auto === false &&
+        Array.isArray(parsed?.issues) &&
+        parsed.issues.some((i) => i.id === "iss-demo-1" && i.count >= 2 && i.dismissed === false),
+      { exitCode: issuesJson.exitCode, stdout: issuesJson.stdout.slice(0, 400), stderr: issuesJson.stderr },
+    );
+
+    const issuesTable = await runCli(side, ["logs", "issues"]);
+    check(
+      `${side}: logs issues prints table and summary line`,
+      issuesTable.exitCode === 0 &&
+        issuesTable.stdout.includes("iss-demo-1") &&
+        issuesTable.stdout.includes("Database lock timeout") &&
+        issuesTable.stdout.includes("auto off"),
+      issuesTable,
+    );
+
+    const autoBad = await runCli(side, ["logs", "issues", "auto", "maybe"]);
+    check(
+      `${side}: logs issues auto maybe exits 1`,
+      autoBad.exitCode !== 0 && autoBad.stderr.includes("Use on or off"),
+      autoBad,
+    );
+
+    const autoOn = await runCli(side, ["logs", "issues", "auto", "on"]);
+    const autoOff = await runCli(side, ["logs", "issues", "auto", "off"]);
+    check(
+      `${side}: logs issues auto on / off toggles cleanly`,
+      autoOn.exitCode === 0 &&
+        autoOn.stdout.includes("Automatic sorting on") &&
+        autoOff.exitCode === 0 &&
+        autoOff.stdout.includes("Automatic sorting off"),
+      { autoOn, autoOff },
+    );
+
+    const dismissMissing = await runCli(side, ["logs", "issues", "dismiss", "no-such-id"]);
+    check(
+      `${side}: logs issues dismiss missing returns error`,
+      dismissMissing.exitCode !== 0 && dismissMissing.stderr.includes("No such issue"),
+      dismissMissing,
+    );
+
+    const dismissOk = await runCli(side, ["logs", "issues", "dismiss", "iss-demo-1"]);
+    const afterDismissDefault = await runCli(side, ["logs", "issues"]);
+    const afterDismissAll = await runCli(side, ["logs", "issues", "--dismissed"]);
+    check(
+      `${side}: logs issues dismiss hides issue until --dismissed is passed`,
+      dismissOk.exitCode === 0 &&
+        dismissOk.stdout.includes("Issue iss-demo-1 dismissed") &&
+        afterDismissDefault.exitCode === 0 &&
+        afterDismissDefault.stdout.includes("No issues (dismissed ones are hidden; --dismissed shows them).") &&
+        afterDismissAll.exitCode === 0 &&
+        afterDismissAll.stdout.includes("iss-demo-1") &&
+        afterDismissAll.stdout.includes("bug (dismissed)"),
+      { dismissOk, afterDismissDefault, afterDismissAll },
+    );
+
+    const undismissNone = await runCli(side, ["logs", "issues", "undismiss"]);
+    const undismissBoth = await runCli(side, ["logs", "issues", "undismiss", "iss-demo-1", "--all"]);
+    check(
+      `${side}: logs issues undismiss validates mutually exclusive id / --all`,
+      undismissNone.exitCode !== 0 &&
+        undismissNone.stderr.includes("Name one issue, or pass --all") &&
+        undismissBoth.exitCode !== 0 &&
+        undismissBoth.stderr.includes("Name one issue, or pass --all"),
+      { undismissNone, undismissBoth },
+    );
+
+    const undismissOne = await runCli(side, ["logs", "issues", "undismiss", "iss-demo-1"]);
+    const afterUndismissOne = await runCli(side, ["logs", "issues"]);
+    check(
+      `${side}: logs issues undismiss <id> restores issue`,
+      undismissOne.exitCode === 0 &&
+        undismissOne.stdout.includes("Issue iss-demo-1 is back") &&
+        afterUndismissOne.stdout.includes("iss-demo-1"),
+      { undismissOne, afterUndismissOne },
+    );
+
+    await runCli(side, ["logs", "issues", "dismiss", "iss-demo-1"]);
+    const undismissAll = await runCli(side, ["logs", "issues", "undismiss", "--all"]);
+    const afterUndismissAll = await runCli(side, ["logs", "issues"]);
+    check(
+      `${side}: logs issues undismiss --all restores all dismissed issues`,
+      undismissAll.exitCode === 0 &&
+        undismissAll.stdout.includes("Every dismissed issue is back") &&
+        afterUndismissAll.stdout.includes("iss-demo-1"),
+      { undismissAll, afterUndismissAll },
+    );
+
+    const draftMissing = await runCli(side, ["logs", "report", "draft", "does-not-exist"]);
+    check(
+      `${side}: logs report draft rejects unknown issue ID`,
+      draftMissing.exitCode !== 0 &&
+        draftMissing.stderr.includes("No issue does-not-exist"),
+      draftMissing,
+    );
+  } finally {
+    try {
+      srv.kill("SIGTERM");
+    } catch {}
+    await Promise.race([srv.exited, Bun.sleep(3000)]);
+  }
+}
+
+console.log(`\nSUMMARY: ${passed} passed, ${failed} failed`);
+if (failed > 0) process.exit(1);
