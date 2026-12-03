@@ -378,7 +378,7 @@ struct RuntimeState {
     edge_death_streak: u32,
     edge_last_private_mb: Option<u64>,
     edge_replacing: Option<EdgeReplacingInfo>,
-    edge_recycle_watch_abort: Option<tokio::task::AbortHandle>,
+    edge_recycle_watch_abort: Option<(u32, tokio::task::AbortHandle)>,
     recycle_in_progress: bool,
     public_port: u16,
     soft_stop_running: bool,
@@ -427,6 +427,8 @@ struct TestHooks {
     before_startup: Option<Arc<BarrierPair>>,
     after_edge_spawn: Option<Arc<BarrierPair>>,
     after_server_spawn: Option<Arc<BarrierPair>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    edge_exe_override: Option<PathBuf>,
     edge_args_override: Option<Vec<String>>,
     skip_edge: bool,
     server_spawn_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -838,6 +840,14 @@ impl Supervisor {
             .create(true)
             .append(true)
             .open(log_file(&self.home))?;
+        #[cfg(test)]
+        let mut cmd = Command::new(
+            self.test_hooks
+                .edge_exe_override
+                .as_deref()
+                .unwrap_or(&self.exe_path),
+        );
+        #[cfg(not(test))]
         let mut cmd = Command::new(&self.exe_path);
         #[cfg(test)]
         if let Some(ref override_args) = self.test_hooks.edge_args_override {
@@ -858,6 +868,14 @@ impl Supervisor {
 
         let mut child = {
             let _gate = self.probe_spawn_gate.lock().await;
+            {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.hard_shutdown
+                    || (inner.shutting_down && inner.state != SupervisorState::Upgrading)
+                {
+                    return Ok(());
+                }
+            }
             cmd.spawn()?
         };
         let pid = child.id();
@@ -919,8 +937,11 @@ impl Supervisor {
             if let Ok(status) = child.wait().await {
                 if status.code() == Some(recycle::EDGE_RECYCLE_EXIT_CODE) {
                     if let (Some(sup), Some(spawned_pid)) = (sup_weak.upgrade(), pid) {
-                        sup.replace_recycled_edge(spawned_pid, public_port, host_owned)
-                            .await;
+                        if let Some(handle) =
+                            sup.replace_recycled_edge(spawned_pid, public_port, host_owned, true)
+                        {
+                            let _ = handle.await;
+                        }
                     }
                 }
             }
@@ -930,55 +951,71 @@ impl Supervisor {
 
     fn stop_edge_recycle_watch(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(h) = inner.edge_recycle_watch_abort.take() {
+        if let Some((_, h)) = inner.edge_recycle_watch_abort.take() {
             h.abort();
         }
     }
 
+    /// Claim replacement of a recycled edge and spawn its successor in a dedicated task.
+    /// Watch cancellation is decoupled from successor spawning: external callers pass
+    /// `cancel_watch = true` to abort any running watch task, while the watch task itself
+    /// passes `cancel_watch = false` so it clears its registration and exits cleanly without
+    /// cancelling the successor handoff.
     fn replace_recycled_edge(
         self: &Arc<Self>,
         old_pid: u32,
         public_port: u16,
         host: String,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
-        let sup = self.clone();
-        Box::pin(async move {
-            let should_spawn = {
-                let mut inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if inner.hard_shutdown
-                    || inner.shutting_down
-                    || inner.state == SupervisorState::Upgrading
-                    || inner.edge_pid != Some(old_pid)
-                {
-                    false
-                } else {
-                    inner.edge_pid = None;
-                    inner.edge_death_streak = 0;
-                    if let Some(h) = inner.edge_recycle_watch_abort.take() {
-                        h.abort();
-                    }
-                    let private_mb = inner.edge_last_private_mb;
-                    inner.edge_replacing = Some(EdgeReplacingInfo {
-                        old_pid,
-                        private_mb,
-                        reason: "recycled itself at a quiet moment",
-                    });
-                    true
-                }
-            };
-            if should_spawn {
-                if let Err(e) = sup.spawn_edge(public_port, &host).await {
-                    sup.log("ERROR", &format!("Edge respawn after recycle failed: {e}"));
-                }
+        cancel_watch: bool,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let watch_to_abort = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.hard_shutdown
+                || inner.shutting_down
+                || inner.state == SupervisorState::Upgrading
+                || inner.edge_pid != Some(old_pid)
+            {
+                return None;
             }
-        })
+            inner.edge_pid = None;
+            inner.edge_death_streak = 0;
+            let watch = inner.edge_recycle_watch_abort.take();
+            let private_mb = inner.edge_last_private_mb;
+            inner.edge_replacing = Some(EdgeReplacingInfo {
+                old_pid,
+                private_mb,
+                reason: "recycled itself at a quiet moment",
+            });
+            watch
+        };
+        if cancel_watch {
+            if let Some((_, h)) = watch_to_abort {
+                h.abort();
+            }
+        }
+        let sup = self.clone();
+        Some(tokio::spawn(async move {
+            if let Err(e) = sup.spawn_edge(public_port, &host).await {
+                sup.log("ERROR", &format!("Edge respawn after recycle failed: {e}"));
+            }
+        }))
     }
 
     fn read_edge_memory_and_watch(self: &Arc<Self>, pid: u32, public_port: u16, host: String) {
-        let Some(limit_mb) = recycle::edge_recycle_limit_mb() else {
-            return;
-        };
-        let Some(private_mb) = recycle::read_process_private_mb(pid) else {
+        let limit_mb = recycle::edge_recycle_limit_mb();
+        let private_mb = limit_mb.and_then(|_| recycle::read_process_private_mb(pid));
+        self.read_edge_memory_and_watch_with(pid, public_port, host, limit_mb, private_mb);
+    }
+
+    fn read_edge_memory_and_watch_with(
+        self: &Arc<Self>,
+        pid: u32,
+        public_port: u16,
+        host: String,
+        limit_mb: Option<u64>,
+        private_mb: Option<u64>,
+    ) {
+        let (Some(limit_mb), Some(private_mb)) = (limit_mb, private_mb) else {
             return;
         };
         let start_watch = {
@@ -988,11 +1025,20 @@ impl Supervisor {
             }
             inner.edge_last_private_mb = Some(private_mb);
             if !recycle::edge_over_limit(Some(private_mb), Some(limit_mb)) {
-                if let Some(h) = inner.edge_recycle_watch_abort.take() {
+                if let Some((_, h)) = inner.edge_recycle_watch_abort.take() {
                     h.abort();
                 }
                 false
             } else {
+                if inner
+                    .edge_recycle_watch_abort
+                    .as_ref()
+                    .is_some_and(|(watch_pid, _)| *watch_pid != pid)
+                {
+                    if let Some((_, old)) = inner.edge_recycle_watch_abort.take() {
+                        old.abort();
+                    }
+                }
                 inner.edge_recycle_watch_abort.is_none()
             }
         };
@@ -1006,24 +1052,32 @@ impl Supervisor {
                 tokio::time::sleep(tick).await;
                 let Some(sup) = sup_weak.upgrade() else { break };
                 let still_same = {
-                    let inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    !inner.shutting_down
+                    let mut inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let same = !inner.shutting_down
                         && inner.state != SupervisorState::Upgrading
-                        && inner.edge_pid == Some(pid)
+                        && inner.edge_pid == Some(pid);
+                    if !same
+                        && inner
+                            .edge_recycle_watch_abort
+                            .as_ref()
+                            .is_some_and(|(watch_pid, _)| *watch_pid == pid)
+                    {
+                        inner.edge_recycle_watch_abort = None;
+                    }
+                    same
                 };
                 if !still_same {
-                    sup.stop_edge_recycle_watch();
                     break;
                 }
                 if !is_pid_running(pid) {
-                    sup.replace_recycled_edge(pid, public_port, host.clone()).await;
+                    let _ = sup.replace_recycled_edge(pid, public_port, host.clone(), false);
                     break;
                 }
             }
         });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.edge_pid == Some(pid) && inner.edge_recycle_watch_abort.is_none() {
-            inner.edge_recycle_watch_abort = Some(handle.abort_handle());
+            inner.edge_recycle_watch_abort = Some((pid, handle.abort_handle()));
         } else {
             handle.abort();
         }
@@ -2218,21 +2272,26 @@ impl Supervisor {
                         inner.edge_last_private_mb
                     };
                     if recycle::edge_over_limit(last_mb, recycle::edge_recycle_limit_mb()) {
-                        sup.replace_recycled_edge(pid, port, host.clone()).await;
+                        if let Some(handle) =
+                            sup.replace_recycled_edge(pid, port, host.clone(), true)
+                        {
+                            let _ = handle.await;
+                        }
                         continue;
                     }
-                    let streak = {
+                    let (streak, watch) = {
                         let mut inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(h) = inner.edge_recycle_watch_abort.take() {
-                            h.abort();
-                        }
                         if inner.edge_pid != Some(pid) {
                             continue;
                         }
+                        let watch = inner.edge_recycle_watch_abort.take();
                         inner.edge_death_streak += 1;
                         inner.edge_pid = None;
-                        inner.edge_death_streak
+                        (inner.edge_death_streak, watch)
                     };
+                    if let Some((_, h)) = watch {
+                        h.abort();
+                    }
                     if streak == 1 {
                         sup.log("WARN", &format!("Edge forwarder (PID: {pid}) died — respawning"));
                     } else if streak == EDGE_DEATHS_BEFORE_ERROR {
@@ -4006,5 +4065,127 @@ mod tests {
         assert_eq!(dispatched, vec![104, 103, 100]);
         assert_eq!(via_handle, vec![(103, "fd-103")]);
         assert_eq!(via_pid, vec![104, 100]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adopted_edge_watch_spawns_listening_successor_when_probe_spawn_gate_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let listener_script = format!(
+            "import socket, time; \
+             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); \
+             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); \
+             s.bind(('127.0.0.1', {port})); \
+             s.listen(4); \
+             time.sleep(30)"
+        );
+        let (sup, _shutdown_done_rx) = test_supervisor(
+            dir.path().to_path_buf(),
+            port,
+            TestHooks {
+                edge_exe_override: Some(PathBuf::from("python3")),
+                edge_args_override: Some(vec!["-c".into(), listener_script]),
+                ..Default::default()
+            },
+        );
+
+        // Spawn an external process to stand in for an adopted edge (no supervisor child.wait()).
+        let mut adopted = Command::new("sleep").arg("30").spawn().unwrap();
+        let adopted_pid = adopted.id().expect("adopted edge must have a PID");
+        assert!(is_pid_running(adopted_pid));
+
+        {
+            let mut inner = sup.inner.lock().unwrap();
+            inner.edge_pid = Some(adopted_pid);
+        }
+
+        sup.read_edge_memory_and_watch_with(
+            adopted_pid,
+            port,
+            "127.0.0.1".into(),
+            Some(100),
+            Some(256),
+        );
+        assert!(
+            sup.inner.lock().unwrap().edge_recycle_watch_abort.is_some(),
+            "watch must be active while adopted edge is over limit"
+        );
+
+        // Hold probe_spawn_gate so spawn_edge yields before cmd.spawn().
+        let gate = sup.probe_spawn_gate.lock().await;
+
+        let _ = adopted.kill().await;
+        let _ = adopted.wait().await;
+        assert!(!is_pid_running(adopted_pid));
+
+        // Wait until the adopted-edge watch detects the exit and claims replacement.
+        let detect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let claimed = {
+                let inner = sup.inner.lock().unwrap();
+                inner.edge_pid.is_none()
+                    && inner.edge_recycle_watch_abort.is_none()
+                    && inner.edge_replacing.as_ref().map(|r| r.old_pid) == Some(adopted_pid)
+            };
+            if claimed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < detect_deadline,
+                "adopted-edge watch did not detect edge exit while gate was held"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Keep the gate held across a short yield so any self-aborted task would be cancelled now.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+            "no successor should be listening while probe_spawn_gate is still held"
+        );
+
+        // Release the gate and verify the successor spawns and listens on public_port.
+        drop(gate);
+
+        let listen_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let successor_pid = loop {
+            let maybe_pid = sup.inner.lock().unwrap().edge_pid;
+            if let Some(new_pid) = maybe_pid {
+                if new_pid != adopted_pid
+                    && tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+                {
+                    break new_pid;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < listen_deadline,
+                "successor edge did not spawn and listen after releasing probe_spawn_gate (edge_pid={:?})",
+                sup.inner.lock().unwrap().edge_pid
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let log_text = fs::read_to_string(log_file(dir.path())).unwrap_or_default();
+        assert!(
+            log_text.contains(&format!("Edge forwarder replaced: PID {adopted_pid}")),
+            "expected replacement log entry, got:\n{log_text}"
+        );
+
+        // Clean up the spawned listener process.
+        if let Some(pid_t) = parse_positive_pid(&json!(successor_pid)) {
+            let _ = platform::kill_pid(pid_t);
+        }
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while is_pid_running(successor_pid) && tokio::time::Instant::now() < kill_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !is_pid_running(successor_pid),
+            "test successor listener {successor_pid} should exit on cleanup"
+        );
     }
 }
