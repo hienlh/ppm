@@ -99,29 +99,78 @@ fn base_args() -> Vec<String> {
     args
 }
 
+/// Owns the spawned browser process and its temporary `--user-data-dir` from creation through
+/// completed teardown. Dropping it at any point (error, panic, or async cancellation) kills
+/// the child first and then removes the temporary profile directory via `TempDir::drop`.
+struct OwnedBrowserResources {
+    child: Option<Child>,
+    profile: Option<tempfile::TempDir>,
+}
+
+impl OwnedBrowserResources {
+    fn new(profile: tempfile::TempDir) -> Self {
+        Self {
+            child: None,
+            profile: Some(profile),
+        }
+    }
+
+    fn profile_path(&self) -> &Path {
+        self.profile
+            .as_ref()
+            .expect("temporary browser profile still owned")
+            .path()
+    }
+
+    async fn cleanup(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            stop_child_bounded(child).await;
+        }
+        self.child = None;
+        if let Some(profile) = self.profile.as_ref() {
+            let _ = tokio::fs::remove_dir_all(profile.path()).await;
+        }
+        self.profile = None;
+    }
+}
+
+impl Drop for OwnedBrowserResources {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            drop(child);
+        }
+        // Dropping `self.profile` invokes `TempDir::drop` after the child has been killed.
+        let _ = self.profile.take();
+    }
+}
+
 pub(crate) struct HeadlessBrowser {
     pub(crate) cdp: Arc<CdpConnection>,
-    child: Option<Child>,
-    profile: PathBuf,
+    owned: OwnedBrowserResources,
+    close_sent: bool,
     closed: bool,
 }
 
 impl HeadlessBrowser {
     /// Stops the browser and removes its temporary profile; never fails.
+    ///
+    /// Cancellation-safe: `closed` is set only after teardown finishes, so cancelling while
+    /// awaiting `Browser.close`, child exit, or profile removal still triggers `Drop` cleanup.
     pub(crate) async fn close(&mut self) {
         if self.closed {
             return;
         }
-        self.closed = true;
-        let _ = self
-            .cdp
-            .send_timeout("Browser.close", json!({}), None, Duration::from_secs(3))
-            .await;
-        self.cdp.close();
-        if let Some(mut child) = self.child.take() {
-            stop_child_bounded(&mut child).await;
+        if !self.close_sent {
+            self.close_sent = true;
+            let _ = self
+                .cdp
+                .send_timeout("Browser.close", json!({}), None, Duration::from_secs(3))
+                .await;
         }
-        let _ = tokio::fs::remove_dir_all(&self.profile).await;
+        self.cdp.close();
+        self.owned.cleanup().await;
+        self.closed = true;
     }
 }
 
@@ -132,10 +181,7 @@ impl Drop for HeadlessBrowser {
         }
         self.closed = true;
         self.cdp.close();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-        }
-        let _ = std::fs::remove_dir_all(&self.profile);
+        // `self.owned` drops immediately afterwards, killing the child and removing the TempDir.
     }
 }
 
@@ -152,19 +198,18 @@ async fn stop_child_bounded(child: &mut Child) {
     }
 }
 
-fn make_temp_profile() -> Result<PathBuf, String> {
+fn make_temp_profile() -> Result<tempfile::TempDir, String> {
     tempfile::Builder::new()
         .prefix("ppm-design-shot-")
         .tempdir()
-        .map(|d| d.keep())
         .map_err(|e| format!("Could not create temporary browser profile: {e}"))
 }
 
 #[cfg(unix)]
 async fn launch_over_pipe(binary: &Path) -> Option<HeadlessBrowser> {
-    let profile = make_temp_profile().ok()?;
+    let mut owned = OwnedBrowserResources::new(make_temp_profile().ok()?);
     let mut args = base_args();
-    args.push(format!("--user-data-dir={}", profile.display()));
+    args.push(format!("--user-data-dir={}", owned.profile_path().display()));
     args.push("--remote-debugging-pipe".to_owned());
     args.push("about:blank".to_owned());
 
@@ -176,15 +221,13 @@ async fn launch_over_pipe(binary: &Path) -> Option<HeadlessBrowser> {
         .kill_on_drop(true);
 
     let exe = binary.to_string_lossy().into_owned();
-    let Ok((child, cdp)) = crate::web_browser::cdp::spawn_pipe_cdp(&mut cmd, &exe) else {
-        let _ = tokio::fs::remove_dir_all(&profile).await;
-        return None;
-    };
+    let (child, cdp) = crate::web_browser::cdp::spawn_pipe_cdp(&mut cmd, &exe).ok()?;
+    owned.child = Some(child);
 
     let mut browser = HeadlessBrowser {
         cdp,
-        child: Some(child),
-        profile,
+        owned,
+        close_sent: false,
         closed: false,
     };
     if browser
@@ -201,9 +244,9 @@ async fn launch_over_pipe(binary: &Path) -> Option<HeadlessBrowser> {
 }
 
 async fn launch_over_port(binary: &Path) -> Result<HeadlessBrowser, String> {
-    let profile = make_temp_profile()?;
+    let mut owned = OwnedBrowserResources::new(make_temp_profile()?);
     let mut args = base_args();
-    args.push(format!("--user-data-dir={}", profile.display()));
+    args.push(format!("--user-data-dir={}", owned.profile_path().display()));
     args.push("--remote-debugging-port=0".to_owned());
     args.push("about:blank".to_owned());
 
@@ -214,26 +257,26 @@ async fn launch_over_port(binary: &Path) -> Result<HeadlessBrowser, String> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = tokio::fs::remove_dir_all(&profile).await;
-            return Err(format!("Could not start browser: {e}"));
-        }
-    };
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start browser: {e}"))?;
+    owned.child = Some(child);
 
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
-    let port_file = profile.join("DevToolsActivePort");
+    let port_file = owned.profile_path().join("DevToolsActivePort");
     let mut active: Option<(u16, String)> = None;
 
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = tokio::fs::remove_dir_all(&profile).await;
-            let code = status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "null".to_owned());
-            return Err(format!("The browser exited at start (code {code})"));
+        if let Some(child) = owned.child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                owned.child = None;
+                owned.cleanup().await;
+                let code = status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "null".to_owned());
+                return Err(format!("The browser exited at start (code {code})"));
+            }
         }
         if let Ok(text) = tokio::fs::read_to_string(&port_file).await {
             let mut lines = text.lines();
@@ -254,8 +297,7 @@ async fn launch_over_port(binary: &Path) -> Result<HeadlessBrowser, String> {
     }
 
     let Some((port, ws_path)) = active else {
-        stop_child_bounded(&mut child).await;
-        let _ = tokio::fs::remove_dir_all(&profile).await;
+        owned.cleanup().await;
         return Err("The browser did not open DevTools in time".to_owned());
     };
 
@@ -263,16 +305,15 @@ async fn launch_over_port(binary: &Path) -> Result<HeadlessBrowser, String> {
     let cdp = match connect_ws_cdp(&ws_url).await {
         Ok(c) => c,
         Err(e) => {
-            stop_child_bounded(&mut child).await;
-            let _ = tokio::fs::remove_dir_all(&profile).await;
+            owned.cleanup().await;
             return Err(e);
         }
     };
 
     Ok(HeadlessBrowser {
         cdp,
-        child: Some(child),
-        profile,
+        owned,
+        close_sent: false,
         closed: false,
     })
 }
@@ -284,4 +325,207 @@ pub(crate) async fn launch_headless_browser(binary: &Path) -> Result<HeadlessBro
         return Ok(piped);
     }
     launch_over_port(binary).await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn wait_for_marker(path: &Path) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(raw) = tokio::fs::read_to_string(path).await {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    return val;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("marker file {} did not appear in time", path.display());
+    }
+
+    async fn assert_pid_gone(pid: i32) {
+        let raw_pid = rustix::process::Pid::from_raw(pid).expect("valid pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match rustix::process::test_kill_process(raw_pid) {
+                Err(rustix::io::Errno::SRCH) => return,
+                _ => {
+                    // Check if Linux /proc reports zombie (reaping by Tokio orphan reaper is async).
+                    if let Ok(stat) = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await {
+                        if stat
+                            .rsplit_once(')')
+                            .and_then(|(_, rest)| rest.split_whitespace().next())
+                            == Some("Z")
+                        {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        panic!("process {pid} is still alive after cancellation");
+    }
+
+    fn write_exec(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        let mut perm = std::fs::metadata(path).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(path, perm).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_during_port_startup_wait_kills_process_and_removes_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("port-wait.json");
+        let script = dir.path().join("stall-port-file.py");
+        write_exec(
+            &script,
+            &r#"#!/usr/bin/python3
+import json, os, sys, time
+marker = __MARKER__
+profile = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--user-data-dir="))
+tmp = marker + ".tmp"
+with open(tmp, "w") as f:
+    json.dump({"pid": os.getpid(), "profile": profile}, f)
+os.replace(tmp, marker)
+time.sleep(60)
+"#
+            .replace("__MARKER__", &format!("{:?}", marker.to_str().unwrap())),
+        );
+
+        let task = tokio::spawn({
+            let script = script.clone();
+            async move { launch_over_port(&script).await }
+        });
+
+        let info = wait_for_marker(&marker).await;
+        let pid = info["pid"].as_i64().unwrap() as i32;
+        let profile = PathBuf::from(info["profile"].as_str().unwrap());
+        assert!(profile.is_dir(), "profile should exist while waiting");
+
+        task.abort();
+        let _ = task.await;
+
+        assert!(
+            !profile.exists(),
+            "profile dir {} leaked after port-startup cancellation",
+            profile.display()
+        );
+        assert_pid_gone(pid).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_during_port_ws_handshake_kills_process_and_removes_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ws-stall.json");
+        let script = dir.path().join("stall-ws-handshake.py");
+        write_exec(
+            &script,
+            &r#"#!/usr/bin/python3
+import json, os, socket, sys, time
+from pathlib import Path
+marker = __MARKER__
+profile = Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--user-data-dir=")))
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(4)
+port = srv.getsockname()[1]
+(profile / "DevToolsActivePort").write_text(f"{port}\n/devtools/browser/stall\n")
+conn, _ = srv.accept()
+# Read the client's upgrade request, then hold open without sending 101.
+conn.recv(4096)
+tmp = marker + ".tmp"
+with open(tmp, "w") as f:
+    json.dump({"pid": os.getpid(), "profile": str(profile)}, f)
+os.replace(tmp, marker)
+time.sleep(60)
+"#
+            .replace("__MARKER__", &format!("{:?}", marker.to_str().unwrap())),
+        );
+
+        let task = tokio::spawn({
+            let script = script.clone();
+            async move { launch_over_port(&script).await }
+        });
+
+        let info = wait_for_marker(&marker).await;
+        let pid = info["pid"].as_i64().unwrap() as i32;
+        let profile = PathBuf::from(info["profile"].as_str().unwrap());
+        assert!(profile.is_dir(), "profile should exist during WS handshake");
+
+        task.abort();
+        let _ = task.await;
+
+        assert!(
+            !profile.exists(),
+            "profile dir {} leaked after WS-handshake cancellation",
+            profile.display()
+        );
+        assert_pid_gone(pid).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_during_browser_close_kills_process_and_removes_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("close-stall.json");
+        let script = dir.path().join("stall-browser-close.py");
+        write_exec(
+            &script,
+            &r#"#!/usr/bin/python3
+import json, os, sys, time
+marker = __MARKER__
+profile = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--user-data-dir="))
+buf = b""
+while True:
+    chunk = os.read(3, 65536)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\0" in buf:
+        raw, buf = buf.split(b"\0", 1)
+        if not raw:
+            continue
+        msg = json.loads(raw.decode("utf-8"))
+        meth = msg.get("method")
+        if meth == "Browser.getVersion":
+            os.write(4, (json.dumps({"id": msg["id"], "result": {"product": "StallClose/1.0"}}) + "\0").encode())
+        elif meth == "Browser.close":
+            tmp = marker + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"pid": os.getpid(), "profile": profile}, f)
+            os.replace(tmp, marker)
+            time.sleep(60)
+"#
+            .replace("__MARKER__", &format!("{:?}", marker.to_str().unwrap())),
+        );
+
+        let mut browser = launch_over_pipe(&script)
+            .await
+            .expect("pipe launch should succeed");
+        let profile = browser.owned.profile_path().to_path_buf();
+        assert!(profile.is_dir(), "profile should exist before close");
+
+        let close_task = tokio::spawn(async move {
+            browser.close().await;
+        });
+
+        let info = wait_for_marker(&marker).await;
+        let pid = info["pid"].as_i64().unwrap() as i32;
+        assert_eq!(info["profile"].as_str().unwrap(), profile.to_str().unwrap());
+
+        close_task.abort();
+        let _ = close_task.await;
+
+        assert!(
+            !profile.exists(),
+            "profile dir {} leaked after Browser.close cancellation",
+            profile.display()
+        );
+        assert_pid_gone(pid).await;
+    }
 }
