@@ -384,7 +384,26 @@ async fn run() -> storage::Result<()> {
     if publish_server_port {
         let _ = std::fs::write(supervisor::state::server_port_file(&root.home), port.to_string());
     }
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    #[cfg(windows)]
+    {
+        use axum::serve::ListenerExt;
+        let listener = listener.tap_io(|stream| {
+            storage::platform_win::clear_socket_inherit(stream);
+        });
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
+    }
+    #[cfg(not(windows))]
+    {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
+    }
     Ok(())
 }
 

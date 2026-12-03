@@ -35,7 +35,7 @@ pub fn resolve_paths(custom_home: Option<&Path>, ppm_home: Option<&Path>) -> Ant
     let home = custom_home
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(crate::platform::user_home_dir)
         .unwrap_or_default();
     let gemini_dir = home.join(".gemini");
     let mut candidates = Vec::new();
@@ -78,20 +78,92 @@ pub fn resolve_paths(custom_home: Option<&Path>, ppm_home: Option<&Path>) -> Ant
     }
 }
 
-pub fn find_agy_executable(custom_home: Option<&Path>) -> Option<PathBuf> {
+const AGY_ENV_ALLOWLIST_UNIX: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SHELL",
+];
+
+const AGY_ENV_ALLOWLIST_WINDOWS: &[&str] = &[
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemRoot",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+];
+
+fn find_agy_executable_for(
+    custom_home: Option<&Path>,
+    env_exe: Option<&std::ffi::OsStr>,
+    default_home: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    win32: bool,
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
+    let probe = |p: &Path| -> Option<PathBuf> {
+        if win32 {
+            crate::storage::platform_win::find_file_with_pathext(p, pathext, false)
+        } else {
+            p.is_file().then(|| p.to_path_buf())
+        }
+    };
     let home = custom_home
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| default_home.map(Path::to_path_buf))
         .unwrap_or_default();
-    std::env::var_os("ANTIGRAVITY_AGY_EXE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    if let Some(exe) = env_exe.filter(|v| !v.is_empty()) {
+        if let Some(found) = probe(Path::new(exe)) {
+            return Some(found);
+        }
+    }
+    if !home.as_os_str().is_empty() {
+        if let Some(found) = probe(&home.join(".local").join("bin").join("agy")) {
+            return Some(found);
+        }
+    }
+    if let Some(dir) = default_home.filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(found) = probe(&dir.join(".local").join("bin").join("agy")) {
+            return Some(found);
+        }
+    }
+    if win32 {
+        if let Some(path_var) = path_env {
+            for dir in std::env::split_paths(path_var) {
+                if let Some(found) = probe(&dir.join("agy")) {
+                    return Some(found);
+                }
+            }
+        }
+        return None;
+    }
+    [PathBuf::from("/usr/local/bin/agy"), PathBuf::from("/usr/bin/agy")]
         .into_iter()
-        .chain([home.join(".local/bin/agy")])
-        .chain(std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".local/bin/agy")))
-        .chain([PathBuf::from("/usr/local/bin/agy"), PathBuf::from("/usr/bin/agy")])
         .find(|p| p.is_file())
+}
+
+pub fn find_agy_executable(custom_home: Option<&Path>) -> Option<PathBuf> {
+    let env_exe = std::env::var_os("ANTIGRAVITY_AGY_EXE");
+    let default_home = crate::platform::user_home_dir();
+    let path_env = std::env::var_os("PATH");
+    let pathext = std::env::var("PATHEXT").ok();
+    find_agy_executable_for(
+        custom_home,
+        env_exe.as_deref(),
+        default_home.as_deref(),
+        path_env.as_deref(),
+        cfg!(windows),
+        pathext.as_deref(),
+    )
 }
 
 pub fn is_available(ppm_home: Option<&Path>) -> bool {
@@ -104,30 +176,47 @@ pub fn is_available(ppm_home: Option<&Path>) -> bool {
         .any(|d| d.exists())
 }
 
-pub fn apply_agy_env(cmd: &mut Command, home: Option<&Path>, account_home: bool) {
-    cmd.env_clear().kill_on_drop(true);
-    for key in [
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "PATH",
-        "LANG",
-        "LC_ALL",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "SHELL",
-    ] {
-        if let Some(v) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-            cmd.env(key, v);
+fn build_agy_env_for<F>(
+    win32: bool,
+    mut lookup: F,
+    home: Option<&Path>,
+    account_home: bool,
+) -> Vec<(String, std::ffi::OsString)>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let mut pairs = Vec::new();
+    for &key in AGY_ENV_ALLOWLIST_UNIX {
+        if let Some(v) = lookup(key).filter(|v| !v.is_empty()) {
+            pairs.push((key.to_owned(), v));
+        }
+    }
+    if win32 {
+        for &key in AGY_ENV_ALLOWLIST_WINDOWS {
+            if let Some(v) = lookup(key).filter(|v| !v.is_empty()) {
+                pairs.push((key.to_owned(), v));
+            }
         }
     }
     if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
-        cmd.env("HOME", h);
+        pairs.retain(|(k, _)| k != "HOME" && !(win32 && k == "USERPROFILE"));
+        pairs.push(("HOME".to_owned(), h.as_os_str().to_owned()));
+        if win32 {
+            pairs.push(("USERPROFILE".to_owned(), h.as_os_str().to_owned()));
+        }
         if account_home {
-            cmd.env("WSL_DISTRO_NAME", "ppm");
+            pairs.push(("WSL_DISTRO_NAME".to_owned(), "ppm".into()));
         }
     }
-    cmd.env("PPM_AI_CHAT", "1");
+    pairs.push(("PPM_AI_CHAT".to_owned(), "1".into()));
+    pairs
+}
+
+pub fn apply_agy_env(cmd: &mut Command, home: Option<&Path>, account_home: bool) {
+    cmd.env_clear().kill_on_drop(true);
+    for (k, v) in build_agy_env_for(cfg!(windows), |key| std::env::var_os(key), home, account_home) {
+        cmd.env(k, v);
+    }
 }
 
 pub fn agy_command(home: Option<&Path>, account_home: bool) -> Option<Command> {
@@ -611,5 +700,111 @@ mod tests {
                    listening on random port at 40333 for HTTP\n";
         assert_eq!(parse_http_port_from_ls_log(log), Some(40333));
         assert_eq!(parse_http_port_from_ls_log("nothing here"), None);
+    }
+
+    #[test]
+    fn find_agy_executable_resolves_pathext_and_path_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let local_bin = home.join(".local").join("bin");
+        let path_bin = tmp.path().join("pathbin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&path_bin).unwrap();
+
+        let path_cmd = path_bin.join("agy.cmd");
+        std::fs::write(&path_cmd, b"@echo off\r\n").unwrap();
+        let joined = std::env::join_paths([&path_bin]).unwrap();
+
+        // Finds agy.cmd on PATH when win32=true.
+        assert_eq!(
+            find_agy_executable_for(None, None, Some(&home), Some(&joined), true, Some(".COM;.EXE;.BAT;.CMD")),
+            Some(path_cmd.clone())
+        );
+
+        // Prefers <home>/.local/bin/agy.exe over PATH.
+        let local_exe = local_bin.join("agy.exe");
+        std::fs::write(&local_exe, b"mz").unwrap();
+        assert_eq!(
+            find_agy_executable_for(None, None, Some(&home), Some(&joined), true, None),
+            Some(local_exe.clone())
+        );
+
+        // Explicit ANTIGRAVITY_AGY_EXE without extension resolves via PATHEXT on win32.
+        let env_base = path_bin.join("agy");
+        assert_eq!(
+            find_agy_executable_for(
+                None,
+                Some(env_base.as_os_str()),
+                Some(&home),
+                None,
+                true,
+                Some(".COM;.EXE;.BAT;.CMD")
+            ),
+            Some(path_cmd)
+        );
+
+        // Unix does not match .exe under <home>/.local/bin or PATH.
+        assert_ne!(
+            find_agy_executable_for(None, None, Some(&home), Some(&joined), false, Some(".EXE")),
+            Some(local_exe)
+        );
+    }
+
+    #[test]
+    fn agy_env_keeps_windows_vars_and_overrides_userprofile_for_custom_home() {
+        let fake_env: HashMap<&str, &str> = HashMap::from([
+            ("HOME", "/unix/home"),
+            ("PATH", "C:\\Windows\\System32"),
+            ("USERPROFILE", "C:\\Users\\alice"),
+            ("APPDATA", "C:\\Users\\alice\\AppData\\Roaming"),
+            ("LOCALAPPDATA", "C:\\Users\\alice\\AppData\\Local"),
+            ("SystemRoot", "C:\\Windows"),
+            ("COMSPEC", "C:\\Windows\\System32\\cmd.exe"),
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+            ("TEMP", "C:\\Users\\alice\\AppData\\Local\\Temp"),
+            ("TMP", "C:\\Users\\alice\\AppData\\Local\\Temp"),
+            ("PPM_AUTH_TOKEN", "secret-token"),
+        ]);
+        let lookup = |k: &str| fake_env.get(k).map(|v| std::ffi::OsString::from(*v));
+
+        let win_default: HashMap<String, String> = build_agy_env_for(true, lookup, None, false)
+            .into_iter()
+            .map(|(k, v)| (k, v.to_string_lossy().into_owned()))
+            .collect();
+        for key in [
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SystemRoot",
+            "COMSPEC",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "PATH",
+        ] {
+            assert_eq!(win_default.get(key).map(String::as_str), fake_env.get(key).copied(), "missing {key}");
+        }
+        assert_eq!(win_default.get("PPM_AI_CHAT").map(String::as_str), Some("1"));
+        assert!(!win_default.contains_key("PPM_AUTH_TOKEN"));
+
+        // Isolated account home overrides both HOME and USERPROFILE on Windows.
+        let iso = Path::new("C:\\Users\\alice\\.ppm\\antigravity-accounts\\acct1");
+        let win_iso: HashMap<String, String> = build_agy_env_for(true, lookup, Some(iso), true)
+            .into_iter()
+            .map(|(k, v)| (k, v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(win_iso.get("HOME").map(String::as_str), Some(iso.to_str().unwrap()));
+        assert_eq!(win_iso.get("USERPROFILE").map(String::as_str), Some(iso.to_str().unwrap()));
+        assert_eq!(win_iso.get("WSL_DISTRO_NAME").map(String::as_str), Some("ppm"));
+
+        // Unix allowlist does not pull Windows-only variables.
+        let unix_env: HashMap<String, String> = build_agy_env_for(false, lookup, None, false)
+            .into_iter()
+            .map(|(k, v)| (k, v.to_string_lossy().into_owned()))
+            .collect();
+        assert!(!unix_env.contains_key("USERPROFILE"));
+        assert!(!unix_env.contains_key("APPDATA"));
+        assert!(!unix_env.contains_key("COMSPEC"));
+        assert_eq!(unix_env.get("HOME").map(String::as_str), Some("/unix/home"));
     }
 }
