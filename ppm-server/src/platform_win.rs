@@ -201,7 +201,6 @@ pub(crate) fn mtime_ns_i128(meta: &fs::Metadata) -> i128 {
     }
 }
 
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WinVolume {
     Disk(u8),
@@ -211,7 +210,6 @@ enum WinVolume {
     Relative,
 }
 
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone)]
 struct WinPath {
     volume: WinVolume,
@@ -220,7 +218,6 @@ struct WinPath {
     folded_components: Vec<String>,
 }
 
-#[cfg(any(windows, test))]
 fn collect_win_segments<'a>(
     segments: impl Iterator<Item = &'a str>,
     is_verbatim: bool,
@@ -260,7 +257,6 @@ fn collect_win_segments<'a>(
     (raw_components, folded_components)
 }
 
-#[cfg(any(windows, test))]
 fn parse_win_path(raw: &str) -> WinPath {
     let is_sep = |b: u8| b == b'\\' || b == b'/';
     let bytes = raw.as_bytes();
@@ -357,7 +353,6 @@ fn parse_win_path(raw: &str) -> WinPath {
     }
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn win_path_starts_with_str(path: &str, root: &str) -> bool {
     let p = parse_win_path(path);
     let r = parse_win_path(root);
@@ -366,7 +361,6 @@ pub(crate) fn win_path_starts_with_str(path: &str, root: &str) -> bool {
         && p.folded_components.starts_with(&r.folded_components)
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn win_path_strip_prefix_str(path: &str, root: &str) -> Option<Vec<String>> {
     let p = parse_win_path(path);
     let r = parse_win_path(root);

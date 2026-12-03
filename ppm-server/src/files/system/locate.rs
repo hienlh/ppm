@@ -51,7 +51,10 @@ impl Scope {
         .iter()
         .map(|n| home.join(n))
         .collect();
+        #[cfg(target_os = "linux")]
         stores.extend(["/proc", "/sys", "/dev"].map(PathBuf::from));
+        #[cfg(target_os = "macos")]
+        stores.push(PathBuf::from("/dev"));
         for (var, children) in [
             (
                 "CLAUDE_CONFIG_DIR",
@@ -60,8 +63,9 @@ impl Scope {
             ("CODEX_HOME", &["auth.json"]),
             ("XDG_CONFIG_HOME", &["gcloud", "gh", "git/credentials"]),
             ("GNUPGHOME", &[""]),
+            ("APPDATA", &["gcloud", "GitHub CLI"]),
         ] {
-            if let Some(path) = std::env::var_os(var) {
+            if let Some(path) = std::env::var_os(var).filter(|v| !v.is_empty()) {
                 stores.extend(children.iter().map(|c| PathBuf::from(&path).join(c)));
             }
         }
@@ -82,7 +86,11 @@ impl Scope {
                 format!("{name} leads off this machine's drives through a link.")
             });
         }
-        if self.private.iter().any(|p| target.starts_with(p)) {
+        if self
+            .private
+            .iter()
+            .any(|p| crate::storage::platform_win::path_starts_with(target, p))
+        {
             return Some(format!(
                 "PPM does not open {name}: it is in a folder PPM keeps private."
             ));
@@ -90,15 +98,20 @@ impl Scope {
         let holders: Vec<_> = self
             .projects
             .iter()
-            .filter(|p| target.starts_with(p))
+            .filter(|p| crate::storage::platform_win::path_starts_with(target, p))
             .collect();
-        let state = target
-            .strip_prefix(&self.home)
-            .ok()
-            .and_then(|p| p.iter().next())
-            .is_some_and(|n| n.to_string_lossy().starts_with('.') || n == "Library");
-        if self.stores.iter().any(|p| target.starts_with(p))
-            || state && !holders.is_empty() && holders.iter().all(|p| self.home.starts_with(p))
+        let state = crate::storage::platform_win::path_strip_prefix_components(target, &self.home)
+            .and_then(|parts| parts.into_iter().next())
+            .is_some_and(|n| crate::assistant::private_paths::is_home_state_entry(&n));
+        if self
+            .stores
+            .iter()
+            .any(|p| crate::storage::platform_win::path_starts_with(target, p))
+            || state
+                && !holders.is_empty()
+                && holders
+                    .iter()
+                    .all(|p| crate::storage::platform_win::path_starts_with(&self.home, p))
         {
             return Some(format!("{name} is where logins or keys are kept; PPM does not open it from here. Open it yourself if you need it."));
         }
