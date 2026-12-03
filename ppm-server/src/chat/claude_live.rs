@@ -52,7 +52,7 @@ pub(crate) fn context_usage_view(answer: &Value) -> Option<Value> {
             _ if c["id"] == "free_space" => "free",
             _ => "used",
         };
-        let tokens = number(&c["tokens"]);
+        let tokens = member(c.get("tokens"));
         if !(tokens > 0.0) {
             continue;
         }
@@ -73,10 +73,10 @@ pub(crate) fn context_usage_view(answer: &Value) -> Option<Value> {
     rows.sort_by(|x, y| x.0.cmp(&y.0).then(y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal)));
     let mut view = Map::new();
     put(&mut view, "model", answer.get("model").cloned());
-    let pct = js_round(number(answer.get("percentage").unwrap_or(&Value::Null)));
+    let pct = js_round(member(answer.get("percentage")));
     view.insert("percentage".into(), js_number(if pct.is_nan() { pct } else { pct.clamp(0.0, 100.0) }));
-    view.insert("totalTokens".into(), js_number(js_round(number(answer.get("totalTokens").unwrap_or(&Value::Null)))));
-    view.insert("maxTokens".into(), js_number(js_round(number(answer.get("maxTokens").unwrap_or(&Value::Null)))));
+    view.insert("totalTokens".into(), js_number(js_round(member(answer.get("totalTokens")))));
+    view.insert("maxTokens".into(), js_number(js_round(member(answer.get("maxTokens")))));
     view.insert("rows".into(), Value::Array(rows.into_iter().map(|r| r.2).collect()));
     Some(Value::Object(view))
 }
@@ -98,16 +98,30 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// JS `Number(v)` for what a JSON value can be.
+/// JS `Number(v)` for a member that may be missing: `undefined` is NaN, `null` is 0.
+fn member(v: Option<&Value>) -> f64 {
+    v.map_or(f64::NAN, number)
+}
+
+/// JS `Number(v)` for what a JSON value can be (an array goes through its `join(",")`, as ToPrimitive does).
 fn number(v: &Value) -> f64 {
     match v {
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
         Value::Bool(b) => f64::from(u8::from(*b)),
-        Value::Null => f64::NAN,
-        Value::String(s) => crate::basic::settings_config::js_number(s).unwrap_or(f64::NAN),
-        _ => f64::NAN,
+        Value::Null => 0.0,
+        Value::String(s) => string_number(s),
+        Value::Array(_) => string_number(&crate::basic::settings_config::js_string(v)),
+        Value::Object(_) => f64::NAN,
     }
 }
+
+fn string_number(s: &str) -> f64 {
+    if crate::basic::appearance::js_trim(s).is_empty() {
+        return 0.0;
+    }
+    crate::basic::settings_config::js_number(s).unwrap_or(f64::NAN)
+}
+
 
 /// `Math.round`: halves go up.
 fn js_round(x: f64) -> f64 {
@@ -163,6 +177,13 @@ mod tests {
         let view = context_usage_view(&json!({"percentage": 140, "categories": null})).unwrap();
         assert_eq!(view, json!({"percentage":100,"totalTokens":null,"maxTokens":null,"rows":[]}));
         assert_eq!(context_usage_view(&json!({"categories": {"a": 1}})), None);
+        // Math.round(null) is 0 while a missing member is NaN, which JSON writes as null.
+        let nulls = context_usage_view(&json!({"percentage": null, "totalTokens": null, "maxTokens": "  ", "categories": []})).unwrap();
+        assert_eq!(nulls, json!({"percentage":0,"totalTokens":0,"maxTokens":0,"rows":[]}));
+        let coerced = context_usage_view(&json!({"percentage": "12.5", "totalTokens": [7], "maxTokens": [1, 2],
+            "categories": [{"name":"s","tokens":"40"},{"name":"t","tokens":[3]},{"name":"u","tokens":null},{"name":"v","tokens":{}}]})).unwrap();
+        assert_eq!(coerced, json!({"percentage":13,"totalTokens":7,"maxTokens":null,"rows":[
+            {"id":"s","name":"s","tokens":40,"kind":"used"},{"id":"t","name":"t","tokens":3,"kind":"used"}]}));
         assert_eq!(context_usage_view(&Value::Null), None);
         let ties = context_usage_view(&json!({"categories":[{"name":"b","tokens":5},{"name":"a","tokens":5}]})).unwrap();
         assert_eq!(ties["rows"][0]["name"], "b", "equal sizes keep the CLI's order");
