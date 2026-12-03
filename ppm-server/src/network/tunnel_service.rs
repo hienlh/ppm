@@ -280,6 +280,16 @@ impl TunnelService {
     }
 
     pub async fn start_tunnel(&self, home: &Path, port: u16) -> Result<String, String> {
+        self.start_tunnel_with_hooks(home, port, None, None).await
+    }
+
+    async fn start_tunnel_with_hooks(
+        &self,
+        home: &Path,
+        port: u16,
+        pre_spawn_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+        spawned_pid_out: Option<Arc<std::sync::atomic::AtomicU32>>,
+    ) -> Result<String, String> {
         let my_gen = {
             let mut g = self.inner.lock().unwrap();
             if g.shutting_down {
@@ -304,187 +314,194 @@ impl TunnelService {
         let bin = cloudflared::ensure_cloudflared(home).await?;
         let args = cloudflared::quick_tunnel_args_to(home, &format!("http://127.0.0.1:{port}"))?;
 
-        {
-            let g = self.inner.lock().unwrap();
+        if let Some((reached_tx, proceed_rx)) = pre_spawn_pause {
+            let _ = reached_tx.send(());
+            let _ = proceed_rx.await;
+        }
+
+        // Serialize the final shutdown/generation check, synchronous spawn, pending registration,
+        // and owner-task handoff under the same `Inner` lock so `shutdown()` can never observe an
+        // empty state and return while a child is about to spawn or unregistered.
+        let url_rx = {
+            let mut g = self.inner.lock().unwrap();
             if g.shutting_down || g.generation != my_gen {
                 cancel_guard.armed = false;
                 return Err("Tunnel start cancelled".to_owned());
             }
-        }
 
-        let mut child = Command::new(&bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-
-        let pid = child.id().unwrap_or(0);
-        let Some(mut stderr) = child.stderr.take() else {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            cancel_guard.armed = false;
-            return Err("cloudflared stderr unavailable".to_owned());
-        };
-
-        let (stop_tx, mut stop_rx) = oneshot::channel::<StopSignal>();
-        let (url_tx, url_rx) = oneshot::channel::<Result<String, String>>();
-        let registered_pending = {
-            let mut g = self.inner.lock().unwrap();
-            if g.shutting_down || g.generation != my_gen {
-                false
-            } else {
-                g.pending_pid = Some(pid);
-                g.pending_stop_tx = Some(stop_tx);
-                true
-            }
-        };
-        if !registered_pending {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            cancel_guard.armed = false;
-            return Err("Tunnel start cancelled".to_owned());
-        }
-
-        let inner_task = self.inner.clone();
-        let cloud_task = self.cloud.clone();
-        let home_task = home.to_path_buf();
-        tokio::spawn(async move {
-            // Phase 1: pending startup (awaiting quick-tunnel URL). Never detached for restart.
-            let url_res = tokio::select! {
-                res = tokio::time::timeout(Duration::from_secs(30), scan_app_stderr_for_url(&mut stderr)) => {
-                    match res {
-                        Ok(Ok(u)) => Ok(u),
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => Err("Tunnel timed out after 30s — no URL found".to_owned()),
-                    }
+            let mut child = match Command::new(&bin)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(false)
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    cancel_guard.armed = false;
+                    return Err(e.to_string());
                 }
-                sig = &mut stop_rx => {
-                    let _ = child.kill().await;
+            };
+
+            let pid = child.id().unwrap_or(0);
+            if let Some(slot) = spawned_pid_out {
+                slot.store(pid, std::sync::atomic::Ordering::SeqCst);
+            }
+            let Some(mut stderr) = child.stderr.take() else {
+                let _ = child.start_kill();
+                tokio::spawn(async move {
                     let _ = child.wait().await;
-                    {
-                        let mut g = inner_task.lock().unwrap();
-                        if g.generation == my_gen && g.pending_pid == Some(pid) {
-                            g.pending_pid = None;
-                            g.pending_stop_tx = None;
+                });
+                cancel_guard.armed = false;
+                return Err("cloudflared stderr unavailable".to_owned());
+            };
+
+            let (stop_tx, mut stop_rx) = oneshot::channel::<StopSignal>();
+            let (url_tx, url_rx) = oneshot::channel::<Result<String, String>>();
+            g.pending_pid = Some(pid);
+            g.pending_stop_tx = Some(stop_tx);
+
+            let inner_task = self.inner.clone();
+            let cloud_task = self.cloud.clone();
+            let home_task = home.to_path_buf();
+            tokio::spawn(async move {
+                // Phase 1: pending startup (awaiting quick-tunnel URL). Never detached for restart.
+                let url_res = tokio::select! {
+                    res = tokio::time::timeout(Duration::from_secs(30), scan_app_stderr_for_url(&mut stderr)) => {
+                        match res {
+                            Ok(Ok(u)) => Ok(u),
+                            Ok(Err(e)) => Err(e),
+                            Err(_) => Err("Tunnel timed out after 30s — no URL found".to_owned()),
                         }
                     }
-                    if let Ok(StopSignal::Kill(Some(done_tx))) = sig {
+                    sig = &mut stop_rx => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        {
+                            let mut g = inner_task.lock().unwrap();
+                            if g.generation == my_gen && g.pending_pid == Some(pid) {
+                                g.pending_pid = None;
+                                g.pending_stop_tx = None;
+                            }
+                        }
+                        if let Ok(StopSignal::Kill(Some(done_tx))) = sig {
+                            let _ = done_tx.send(());
+                        }
+                        let _ = url_tx.send(Err("Tunnel start cancelled".to_owned()));
+                        return;
+                    }
+                };
+
+                let url = match url_res {
+                    Ok(u) => u,
+                    Err(err) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        {
+                            let mut g = inner_task.lock().unwrap();
+                            if g.generation == my_gen && g.pending_pid == Some(pid) {
+                                g.pending_pid = None;
+                                g.pending_stop_tx = None;
+                            }
+                        }
+                        if let Ok(StopSignal::Kill(Some(done_tx))) = stop_rx.try_recv() {
+                            let _ = done_tx.send(());
+                        }
+                        let _ = url_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                // Coordinate URL publication with cancellation/stop/shutdown under the state lock.
+                let published = {
+                    let mut g = inner_task.lock().unwrap();
+                    if g.shutting_down || g.generation != my_gen || g.pending_pid != Some(pid) {
+                        false
+                    } else {
+                        g.pending_pid = None;
+                        let active_stop_tx = g.pending_stop_tx.take();
+                        if let Some(prev_tx) = g.stop_tx.take() {
+                            let _ = prev_tx.send(StopSignal::Kill(None));
+                        }
+                        g.child_generation = my_gen;
+                        g.child_pid = Some(pid);
+                        g.stop_tx = active_stop_tx;
+                        g.url = Some(url.clone());
+                        g.supervisor_managed = false;
+                        g.recorded_for_adoption =
+                            Self::persist_to_status_file(&home_task, Some(&url), Some(pid));
+                        cloud_task.sync_if_linked(&home_task, &url);
+                        true
+                    }
+                };
+
+                if !published {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Ok(StopSignal::Kill(Some(done_tx))) = stop_rx.try_recv() {
                         let _ = done_tx.send(());
                     }
                     let _ = url_tx.send(Err("Tunnel start cancelled".to_owned()));
                     return;
                 }
-            };
 
-            let url = match url_res {
-                Ok(u) => u,
-                Err(err) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    {
-                        let mut g = inner_task.lock().unwrap();
-                        if g.generation == my_gen && g.pending_pid == Some(pid) {
-                            g.pending_pid = None;
-                            g.pending_stop_tx = None;
+                // Drain remaining stderr so child never stalls.
+                tokio::spawn(async move {
+                    let mut sink = [0u8; 4096];
+                    while let Ok(n) = stderr.read(&mut sink).await {
+                        if n == 0 {
+                            break;
                         }
                     }
-                    if let Ok(StopSignal::Kill(Some(done_tx))) = stop_rx.try_recv() {
-                        let _ = done_tx.send(());
+                });
+
+                let _ = url_tx.send(Ok(url));
+
+                // Phase 2: published quick tunnel (adoptable across restart only when recorded).
+                tokio::select! {
+                    _ = child.wait() => {
+                        let lost = {
+                            let mut g = inner_task.lock().unwrap();
+                            if g.child_pid == Some(pid) && g.child_generation == my_gen {
+                                g.child_pid = None;
+                                g.child_generation = 0;
+                                g.stop_tx = None;
+                                g.url = None;
+                                g.recorded_for_adoption = false;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if lost {
+                            let _ = Self::persist_to_status_file(&home_task, None, None);
+                            cloud_task.stop_heartbeat();
+                        }
                     }
-                    let _ = url_tx.send(Err(err));
-                    return;
-                }
-            };
-
-            // Coordinate URL publication with cancellation/stop/shutdown under the state lock.
-            let published = {
-                let mut g = inner_task.lock().unwrap();
-                if g.shutting_down || g.generation != my_gen || g.pending_pid != Some(pid) {
-                    false
-                } else {
-                    g.pending_pid = None;
-                    let active_stop_tx = g.pending_stop_tx.take();
-                    if let Some(prev_tx) = g.stop_tx.take() {
-                        let _ = prev_tx.send(StopSignal::Kill(None));
-                    }
-                    g.child_generation = my_gen;
-                    g.child_pid = Some(pid);
-                    g.stop_tx = active_stop_tx;
-                    g.url = Some(url.clone());
-                    g.supervisor_managed = false;
-                    g.recorded_for_adoption =
-                        Self::persist_to_status_file(&home_task, Some(&url), Some(pid));
-                    cloud_task.sync_if_linked(&home_task, &url);
-                    true
-                }
-            };
-
-            if !published {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                if let Ok(StopSignal::Kill(Some(done_tx))) = stop_rx.try_recv() {
-                    let _ = done_tx.send(());
-                }
-                let _ = url_tx.send(Err("Tunnel start cancelled".to_owned()));
-                return;
-            }
-
-            // Drain remaining stderr so child never stalls.
-            tokio::spawn(async move {
-                let mut sink = [0u8; 4096];
-                while let Ok(n) = stderr.read(&mut sink).await {
-                    if n == 0 {
-                        break;
+                    sig = stop_rx => {
+                        match sig {
+                            Ok(StopSignal::DetachForRestart) => {
+                                // Recorded tunnel intentionally left running for the restarted process.
+                            }
+                            Ok(StopSignal::Kill(done_tx)) => {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                if let Some(tx) = done_tx {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            Err(_) => {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            }
+                        }
                     }
                 }
             });
 
-            let _ = url_tx.send(Ok(url));
-
-            // Phase 2: published quick tunnel (adoptable across restart only when recorded).
-            tokio::select! {
-                _ = child.wait() => {
-                    let lost = {
-                        let mut g = inner_task.lock().unwrap();
-                        if g.child_pid == Some(pid) && g.child_generation == my_gen {
-                            g.child_pid = None;
-                            g.child_generation = 0;
-                            g.stop_tx = None;
-                            g.url = None;
-                            g.recorded_for_adoption = false;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if lost {
-                        let _ = Self::persist_to_status_file(&home_task, None, None);
-                        cloud_task.stop_heartbeat();
-                    }
-                }
-                sig = stop_rx => {
-                    match sig {
-                        Ok(StopSignal::DetachForRestart) => {
-                            // Recorded tunnel intentionally left running for the restarted process.
-                        }
-                        Ok(StopSignal::Kill(done_tx)) => {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            if let Some(tx) = done_tx {
-                                let _ = tx.send(());
-                            }
-                        }
-                        Err(_) => {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                        }
-                    }
-                }
-            }
-        });
+            url_rx
+        };
 
         let result = match url_rx.await {
             Ok(r) => r,
@@ -821,6 +838,135 @@ mod tests {
             let status: Value =
                 serde_json::from_str(&std::fs::read_to_string(dir.path().join("status.json")).unwrap()).unwrap();
             assert!(status["shareUrl"].is_null());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_spawn_shutdown_interleaving_never_spawns_late_or_leaks_unregistered_child() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let install_fake = |home: &Path| {
+            let bin_dir = home.join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let fake = bin_dir.join("cloudflared");
+            let marker = home.join("spawned.pid");
+            let script = format!(
+                "#!/bin/sh\necho $$ > '{}'\necho 'INF https://late-race.trycloudflare.com' >&2\nexec sleep 30\n",
+                marker.display(),
+            );
+            std::fs::write(&fake, script).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(home.join("status.json"), r#"{"shareUrl":null,"tunnelPid":null}"#).unwrap();
+            marker
+        };
+
+        // 1. Deterministic pre-spawn interleaving: shutdown runs and returns BEFORE the starter
+        // enters the atomic check+spawn+register section. The starter must NOT spawn cloudflared.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = install_fake(dir.path());
+            let svc = TunnelService::default();
+            let spawned_pid = Arc::new(AtomicU32::new(0));
+            let (reached_tx, reached_rx) = oneshot::channel();
+            let (proceed_tx, proceed_rx) = oneshot::channel();
+
+            let svc_bg = svc.clone();
+            let home_bg = dir.path().to_path_buf();
+            let pid_bg = spawned_pid.clone();
+            let start_handle = tokio::spawn(async move {
+                svc_bg
+                    .start_tunnel_with_hooks(
+                        &home_bg,
+                        18080,
+                        Some((reached_tx, proceed_rx)),
+                        Some(pid_bg),
+                    )
+                    .await
+            });
+
+            // Starter has completed `ensure_cloudflared` and is paused right before spawn/register.
+            reached_rx.await.unwrap();
+            // Shutdown runs to completion in that exact window.
+            svc.shutdown(dir.path()).await;
+            // Release starter; it must observe `shutting_down` under the same lock and never spawn.
+            let _ = proceed_tx.send(());
+            let res = start_handle.await.unwrap();
+            assert!(res.is_err(), "expected start_tunnel to fail after pre-spawn shutdown, got {res:?}");
+            assert_eq!(
+                spawned_pid.load(Ordering::SeqCst),
+                0,
+                "cloudflared must never spawn after shutdown completed"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!marker.exists(), "fake cloudflared must never have been executed");
+            assert_eq!(svc.get_tunnel_url(dir.path()), None);
+            assert_eq!(svc.get_tunnel_pid(), None);
+            let status: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.path().join("status.json")).unwrap()).unwrap();
+            assert!(status["shareUrl"].is_null());
+            assert!(status["tunnelPid"].is_null());
+        }
+
+        // 2. Concurrent multithread contention right at the atomic spawn+register vs shutdown lock:
+        // whether shutdown or spawn acquires `Inner` first, once `shutdown().await` returns, either
+        // nothing ever spawned OR the spawned child is ALREADY killed and reaped, with no URL published.
+        for _ in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = install_fake(dir.path());
+            let svc = TunnelService::default();
+            let spawned_pid = Arc::new(AtomicU32::new(0));
+            let (reached_tx, reached_rx) = oneshot::channel();
+            let (proceed_tx, proceed_rx) = oneshot::channel();
+
+            let svc_bg = svc.clone();
+            let home_bg = dir.path().to_path_buf();
+            let pid_bg = spawned_pid.clone();
+            let start_handle = tokio::spawn(async move {
+                svc_bg
+                    .start_tunnel_with_hooks(
+                        &home_bg,
+                        18080,
+                        Some((reached_tx, proceed_rx)),
+                        Some(pid_bg),
+                    )
+                    .await
+            });
+
+            reached_rx.await.unwrap();
+            let svc_sd = svc.clone();
+            let home_sd = dir.path().to_path_buf();
+            let shutdown_handle = tokio::spawn(async move {
+                svc_sd.shutdown(&home_sd).await;
+            });
+            let _ = proceed_tx.send(());
+
+            shutdown_handle.await.unwrap();
+            // Immediately after `shutdown().await` returns, no spawned child may still exist.
+            let pid = spawned_pid.load(Ordering::SeqCst);
+            if pid != 0 {
+                assert!(
+                    !crate::platform::ProcessId::from_u32(pid).is_some_and(crate::platform::pid_exists),
+                    "shutdown returned while spawned child pid={pid} was still alive/unreaped"
+                );
+            }
+            let _ = start_handle.await.unwrap();
+            let pid_after = spawned_pid.load(Ordering::SeqCst);
+            if pid_after == 0 {
+                assert!(!marker.exists(), "child must not spawn after shutdown returned");
+            } else {
+                assert!(
+                    !crate::platform::ProcessId::from_u32(pid_after).is_some_and(crate::platform::pid_exists),
+                    "child pid={pid_after} still alive after start_tunnel + shutdown finished"
+                );
+            }
+            assert_eq!(svc.get_tunnel_url(dir.path()), None);
+            assert_eq!(svc.get_tunnel_pid(), None);
+            let status: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.path().join("status.json")).unwrap()).unwrap();
+            assert!(status["shareUrl"].is_null());
+            assert!(status["tunnelPid"].is_null());
         }
     }
 }
