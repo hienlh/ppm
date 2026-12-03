@@ -342,6 +342,30 @@ mod tests {
         );
     }
 
+    /// TS splits on `/\r?\n/`: a CR goes only where an LF follows, so a bare CR ending the proposal
+    /// is part of the line and shows as a hidden character; CRLF endings are plain line endings.
+    #[test]
+    fn review_keeps_a_bare_cr_ending_the_proposal_and_drops_crlf_endings() {
+        let (_dir, db) = scratch();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha','/p/alpha',0)", []).unwrap();
+        let hash = "c".repeat(64);
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at,rules_approved,rules_accepted,rules_proposed,rules_pending_hash)
+             VALUES('/p/alpha','/p/alpha','s1','claude','user',1,'Keep','Keep',?1,?2)",
+            params!["Keep\nAdded\r", &hash],
+        )
+        .unwrap();
+        let card = json!({"projectName": "alpha", "projectKey": "/p/alpha", "payload": {"rulesHash": hash}});
+        let bare = review_rules_change(&db, &card).unwrap();
+        assert_eq!(bare["changes"], json!([{"op": "add", "line": "Added⟨U+000D⟩"}]));
+        assert_eq!(bare["hiddenCharacters"], true);
+
+        db.execute("UPDATE manager_chats SET rules_proposed='Keep\r\nAdded\r\n' WHERE project_key='/p/alpha'", []).unwrap();
+        let crlf = review_rules_change(&db, &card).unwrap();
+        assert_eq!(crlf["changes"], json!([{"op": "add", "line": "Added"}]));
+        assert_eq!(crlf["hiddenCharacters"], false);
+    }
+
     #[test]
     fn sweep_closes_only_cards_whose_layer_no_longer_holds_their_hash() {
         let (_dir, mut db) = scratch();

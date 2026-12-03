@@ -144,13 +144,10 @@ fn parse_text(args: &Value) -> Result<ParsedText, ProposeError> {
 /// `accepted` with lines of `text` it does not hold yet appended, one per line.
 /// Returns `None` when nothing is left to add.
 fn appended(accepted: &str, text: &str) -> Option<String> {
-    let held: HashSet<String> = accepted
-        .split('\n')
-        .map(|l| diff::normalize_line(l.strip_suffix('\r').unwrap_or(l)))
+    let held: HashSet<String> = diff::split_lines(accepted)
+        .map(diff::normalize_line)
         .collect();
-    let fresh: Vec<&str> = text
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+    let fresh: Vec<&str> = diff::split_lines(text)
         .filter(|line| {
             let key = diff::normalize_line(line);
             !key.is_empty() && !held.contains(&key)

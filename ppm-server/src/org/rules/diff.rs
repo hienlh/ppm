@@ -36,9 +36,21 @@ pub(super) fn normalize_line(line: &str) -> String {
     super::propose::es_collapse_whitespace(&line.replace(['‘', '’'], "'"))
 }
 
+/// `text.split(/\r?\n/)`: a CR goes only where an LF follows it, so a bare CR ending the text stays.
+pub(super) fn split_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut parts = text.split('\n').peekable();
+    std::iter::from_fn(move || {
+        let part = parts.next()?;
+        Some(if parts.peek().is_some() {
+            part.strip_suffix('\r').unwrap_or(part)
+        } else {
+            part
+        })
+    })
+}
+
 fn lines(text: &str) -> Vec<(&str, String)> {
-    text.split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+    split_lines(text)
         .filter_map(|line| {
             let key = normalize_line(line);
             (!key.is_empty()).then_some((line, key))
@@ -248,17 +260,13 @@ pub(super) fn held_change_lines(base: &str, next: &str) -> Option<Vec<(&'static 
 
 /// Whether `text` holds at least one non-blank line (`rules-change-review.ts:hasRuleLines`).
 pub(super) fn has_rule_lines(text: &str) -> bool {
-    text.split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .any(|line| !super::propose::es_trim(line).is_empty())
+    split_lines(text).any(|line| !super::propose::es_trim(line).is_empty())
 }
 
 /// `approved` keeping only blank lines and rule lines still present in `next` (`org-rules-diff.ts:approvedLinesKept`).
 pub(super) fn approved_lines_kept(approved: &str, next: &str) -> String {
     let kept: std::collections::HashSet<String> = lines(next).into_iter().map(|(_, k)| k).collect();
-    approved
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+    split_lines(approved)
         .filter(|line| {
             let key = normalize_line(line);
             key.is_empty() || kept.contains(&key)
@@ -301,6 +309,12 @@ mod tests {
         assert_eq!(
             classify_rules_change("A\n", "A\n- Ask before pushing.\n"),
             RulesChange::Additions(vec!["- Ask before pushing.".into()])
+        );
+        assert_eq!(split_lines("A\r\nB\rC\r").collect::<Vec<_>>(), vec!["A", "B\rC\r"]);
+        assert_eq!(split_lines("A\r\r\nB\r\n").collect::<Vec<_>>(), vec!["A\r", "B", ""]);
+        assert_eq!(
+            held_change_lines("Keep", "Keep\nAdded\r"),
+            Some(vec![("add", "Added\r".into())])
         );
         assert_eq!(held_change_lines("A\n", "   \n"), None);
         assert_eq!(
