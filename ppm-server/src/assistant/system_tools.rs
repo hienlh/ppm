@@ -1286,6 +1286,479 @@ async fn read_darwin_processes() -> Option<Vec<ProcessRow>> {
     parse_darwin_ps_tick(&stdout, now_ms())
 }
 
+// ---- Windows memory, page files, uptime & processes (`assistant-system-windows-memory.ts`, `process-tree-memory.ts`)
+
+#[cfg(any(windows, test))]
+const WIN_PERF_SIZE: usize = 104;
+#[cfg(any(windows, test))]
+const WIN_PERF_COMMIT_TOTAL: usize = 8;
+#[cfg(any(windows, test))]
+const WIN_PERF_COMMIT_LIMIT: usize = 16;
+#[cfg(any(windows, test))]
+const WIN_PERF_COMMIT_PEAK: usize = 24;
+#[cfg(any(windows, test))]
+const WIN_PERF_PAGE_SIZE: usize = 80;
+
+#[cfg(any(windows, test))]
+const WIN_PF_NEXT: usize = 0;
+#[cfg(any(windows, test))]
+const WIN_PF_TOTAL: usize = 4;
+#[cfg(any(windows, test))]
+const WIN_PF_IN_USE: usize = 8;
+#[cfg(any(windows, test))]
+const WIN_PF_PEAK: usize = 12;
+#[cfg(any(windows, test))]
+const WIN_PF_NAME_LENGTH: usize = 16;
+#[cfg(any(windows, test))]
+const WIN_PF_NAME_BUFFER: usize = 24;
+#[cfg(any(windows, test))]
+const WIN_PF_SIZE: usize = 32;
+
+#[cfg(any(windows, test))]
+const WIN_PROC_NEXT: usize = 0x00;
+#[cfg(any(windows, test))]
+const WIN_PROC_CREATE_TIME: usize = 0x20;
+#[cfg(any(windows, test))]
+const WIN_PROC_IMAGE_NAME_LENGTH: usize = 0x38;
+#[cfg(any(windows, test))]
+const WIN_PROC_IMAGE_NAME_BUFFER: usize = 0x40;
+#[cfg(any(windows, test))]
+const WIN_PROC_PID: usize = 0x50;
+#[cfg(any(windows, test))]
+const WIN_PROC_PARENT_PID: usize = 0x58;
+#[cfg(any(windows, test))]
+const WIN_PROC_WORKING_SET: usize = 0x90;
+#[cfg(any(windows, test))]
+const WIN_PROC_PRIVATE_BYTES: usize = 0xc8;
+#[cfg(any(windows, test))]
+const WIN_PROC_SIZE: usize = 0x100;
+/// 100 ns ticks between 1601-01-01 and 1970-01-01.
+#[cfg(any(windows, test))]
+const WIN_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsCommit {
+    pub commit_used_mb: i64,
+    pub commit_limit_mb: i64,
+    pub commit_peak_mb: i64,
+    pub page_size: u64,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageFileUse {
+    pub name: Option<String>,
+    pub size_mb: i64,
+    pub in_use_mb: i64,
+    pub peak_mb: i64,
+}
+
+#[cfg(any(windows, test))]
+fn read_u16_le(buf: &[u8], at: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(at..at + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+#[cfg(any(windows, test))]
+fn read_u32_le(buf: &[u8], at: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(at..at + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+#[cfg(any(windows, test))]
+fn read_u64_le(buf: &[u8], at: usize) -> Option<u64> {
+    let bytes: [u8; 8] = buf.get(at..at + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+#[cfg(any(windows, test))]
+fn read_i64_le(buf: &[u8], at: usize) -> Option<i64> {
+    let bytes: [u8; 8] = buf.get(at..at + 8)?.try_into().ok()?;
+    Some(i64::from_le_bytes(bytes))
+}
+
+#[cfg(any(windows, test))]
+fn decode_utf16le(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_process_name(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    let stripped = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".com"))
+        .unwrap_or(&lower);
+    let trimmed: String = stripped.chars().take(40).collect();
+    if trimmed.is_empty() {
+        "unknown".into()
+    } else {
+        trimmed
+    }
+}
+
+/// Parses a 64-bit Windows `PERFORMANCE_INFORMATION` buffer (`parsePerformanceInformation`).
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_performance_info(buf: &[u8]) -> Option<WindowsCommit> {
+    if buf.len() < WIN_PERF_SIZE {
+        return None;
+    }
+    let page_size = read_u64_le(buf, WIN_PERF_PAGE_SIZE)?;
+    if page_size == 0 {
+        return None;
+    }
+    let mb = |offset: usize| -> Option<i64> {
+        let pages = read_u64_le(buf, offset)?;
+        Some(((pages as f64 * page_size as f64) / MB_F64).round() as i64)
+    };
+    Some(WindowsCommit {
+        commit_used_mb: mb(WIN_PERF_COMMIT_TOTAL)?,
+        commit_limit_mb: mb(WIN_PERF_COMMIT_LIMIT)?,
+        commit_peak_mb: mb(WIN_PERF_COMMIT_PEAK)?,
+        page_size,
+    })
+}
+
+/// Parses a 64-bit Windows `SystemPageFileInformation` buffer (`parsePageFileList`).
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_page_files(
+    buf: &[u8],
+    base: usize,
+    returned_len: usize,
+    page_size: u64,
+) -> Vec<PageFileUse> {
+    let mut out = Vec::new();
+    if page_size == 0 || returned_len == 0 {
+        return out;
+    }
+    let limit = returned_len.min(buf.len());
+    let mb = |pages: u32| ((pages as f64 * page_size as f64) / MB_F64).round() as i64;
+    let mut at = 0usize;
+    while at.saturating_add(WIN_PF_SIZE) <= limit {
+        let name_bytes = read_u16_le(buf, at + WIN_PF_NAME_LENGTH).unwrap_or(0) as usize;
+        let name_ptr = read_u64_le(buf, at + WIN_PF_NAME_BUFFER).unwrap_or(0);
+        let name = if name_bytes > 0 && name_bytes % 2 == 0 {
+            name_ptr
+                .checked_sub(base as u64)
+                .and_then(|off| usize::try_from(off).ok())
+                .and_then(|off| {
+                    let end = off.checked_add(name_bytes)?;
+                    (end <= limit).then(|| {
+                        let decoded = decode_utf16le(&buf[off..end]);
+                        decoded.strip_prefix(r"\??\").unwrap_or(&decoded).to_owned()
+                    })
+                })
+        } else {
+            None
+        };
+        let total = read_u32_le(buf, at + WIN_PF_TOTAL).unwrap_or(0);
+        let in_use = read_u32_le(buf, at + WIN_PF_IN_USE).unwrap_or(0);
+        let peak = read_u32_le(buf, at + WIN_PF_PEAK).unwrap_or(0);
+        out.push(PageFileUse {
+            name,
+            size_mb: mb(total),
+            in_use_mb: mb(in_use),
+            peak_mb: mb(peak),
+        });
+        let next = read_u32_le(buf, at + WIN_PF_NEXT).unwrap_or(0) as usize;
+        if next == 0 {
+            break;
+        }
+        let Some(next_at) = at.checked_add(next) else {
+            break;
+        };
+        at = next_at;
+    }
+    out
+}
+
+/// Parses a 64-bit Windows `SystemProcessInformation` buffer into `ProcessRow`s
+/// (`parseWindowsProcessList` + `parseWorkingSets`). Never reads command lines or environments.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_process_list(buf: &[u8], base: usize) -> Vec<ProcessRow> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at.saturating_add(WIN_PROC_SIZE) <= buf.len() {
+        let pid_u64 = read_u64_le(buf, at + WIN_PROC_PID).unwrap_or(0);
+        let ppid_u64 = read_u64_le(buf, at + WIN_PROC_PARENT_PID).unwrap_or(0);
+        let pid = i64::try_from(pid_u64).unwrap_or(i64::MAX);
+        let ppid = i64::try_from(ppid_u64).unwrap_or(i64::MAX);
+        let name_bytes = read_u16_le(buf, at + WIN_PROC_IMAGE_NAME_LENGTH).unwrap_or(0) as usize;
+        let name_ptr = read_u64_le(buf, at + WIN_PROC_IMAGE_NAME_BUFFER).unwrap_or(0);
+        let raw_name = if name_bytes > 0 && name_bytes % 2 == 0 {
+            name_ptr
+                .checked_sub(base as u64)
+                .and_then(|off| usize::try_from(off).ok())
+                .and_then(|off| {
+                    let end = off.checked_add(name_bytes)?;
+                    (end <= buf.len()).then(|| decode_utf16le(&buf[off..end]))
+                })
+        } else {
+            None
+        }
+        .unwrap_or_else(|| if pid == 0 { "idle".into() } else { "system".into() });
+
+        let created = read_i64_le(buf, at + WIN_PROC_CREATE_TIME).unwrap_or(0);
+        let started_ms = if created > WIN_EPOCH_TICKS {
+            (created - WIN_EPOCH_TICKS) / 10_000
+        } else {
+            0
+        };
+        let working_set_bytes = read_u64_le(buf, at + WIN_PROC_WORKING_SET).unwrap_or(0);
+        let private_bytes = read_u64_le(buf, at + WIN_PROC_PRIVATE_BYTES).unwrap_or(0);
+        out.push(ProcessRow {
+            name: windows_process_name(&raw_name),
+            pid,
+            ppid,
+            private_mb: Some((private_bytes as f64 / MB_F64).round() as i64),
+            working_set_mb: (working_set_bytes as f64 / MB_F64).round() as i64,
+            started_at: (started_ms > 0).then(|| iso_ms(started_ms)),
+        });
+
+        let next = read_u32_le(buf, at + WIN_PROC_NEXT).unwrap_or(0) as usize;
+        if next == 0 {
+            break;
+        }
+        let Some(next_at) = at.checked_add(next) else {
+            break;
+        };
+        at = next_at;
+    }
+    out
+}
+
+/// Formats Windows physical memory, optional commit charge, and optional page-file usage into the
+/// `system_resources.memory` JSON object (`assistant-system-resources-tool.ts`).
+#[cfg(any(windows, test))]
+pub(crate) fn memory_json_from_windows(
+    total_bytes: u64,
+    avail_bytes: u64,
+    commit: Option<&WindowsCommit>,
+    page_files: Option<&[PageFileUse]>,
+) -> Option<Value> {
+    if total_bytes == 0 {
+        return None;
+    }
+    let avail = avail_bytes.min(total_bytes);
+    let total_mb = round1(total_bytes as f64 / MB_F64);
+    let available_mb = round1(avail as f64 / MB_F64);
+    let used_mb = round1((total_mb - available_mb).max(0.0));
+    let used_percent = if total_mb > 0.0 {
+        round1((used_mb / total_mb) * 100.0)
+    } else {
+        0.0
+    };
+    let mut out = Map::new();
+    out.insert("totalMB".into(), js_number(total_mb));
+    out.insert("availableMB".into(), js_number(available_mb));
+    out.insert("usedMB".into(), js_number(used_mb));
+    out.insert("usedPercent".into(), js_number(used_percent));
+    if let Some(c) = commit {
+        out.insert("commitUsedMB".into(), json!(c.commit_used_mb));
+        out.insert("commitLimitMB".into(), json!(c.commit_limit_mb));
+        out.insert("commitPeakMB".into(), json!(c.commit_peak_mb));
+    }
+    if let Some(pfs) = page_files {
+        let rows: Vec<Value> = pfs
+            .iter()
+            .map(|pf| {
+                json!({
+                    "name": pf.name,
+                    "sizeMB": pf.size_mb,
+                    "inUseMB": pf.in_use_mb,
+                    "peakMB": pf.peak_mb,
+                })
+            })
+            .collect();
+        out.insert("pageFiles".into(), Value::Array(rows));
+    }
+    Some(Value::Object(out))
+}
+
+#[cfg(windows)]
+mod win_resources {
+    use super::*;
+    use std::ffi::c_void;
+
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const SYSTEM_PAGEFILE_INFORMATION: u32 = 18;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const MAX_PAGEFILE_BUF_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_PROCESS_BUF_BYTES: usize = 64 * 1024 * 1024;
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[repr(C, align(8))]
+    struct AlignedPerfBuf([u8; WIN_PERF_SIZE]);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+        fn K32GetPerformanceInfo(info: *mut u8, cb: u32) -> i32;
+        fn GetTickCount64() -> u64;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    fn read_physical_bytes() -> Option<(u64, u64)> {
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return None;
+        }
+        Some((status.ull_total_phys, status.ull_avail_phys))
+    }
+
+    fn read_commit() -> Option<WindowsCommit> {
+        let mut buf = AlignedPerfBuf([0u8; WIN_PERF_SIZE]);
+        buf.0[0..4].copy_from_slice(&(WIN_PERF_SIZE as u32).to_le_bytes());
+        if unsafe { K32GetPerformanceInfo(buf.0.as_mut_ptr(), WIN_PERF_SIZE as u32) } == 0 {
+            return None;
+        }
+        parse_windows_performance_info(&buf.0)
+    }
+
+    fn read_page_files(page_size: u64) -> Option<Vec<PageFileUse>> {
+        if page_size == 0 {
+            return None;
+        }
+        let mut size = 4096usize;
+        for _ in 0..4 {
+            let mut words = vec![0u64; size.div_ceil(8)];
+            let byte_len = words.len() * 8;
+            let len_u32 = u32::try_from(byte_len).ok()?;
+            let mut returned: u32 = 0;
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PAGEFILE_INFORMATION,
+                    words.as_mut_ptr().cast(),
+                    len_u32,
+                    &mut returned,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let needed = (returned as usize).saturating_add(1024);
+                size = size.saturating_mul(2).max(needed).min(MAX_PAGEFILE_BUF_BYTES);
+                continue;
+            }
+            if status != 0 {
+                return None;
+            }
+            let base = words.as_ptr() as usize;
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), byte_len) };
+            return Some(parse_windows_page_files(bytes, base, returned as usize, page_size));
+        }
+        None
+    }
+
+    pub(super) fn read_memory_and_uptime() -> (Option<Value>, Option<i64>) {
+        let uptime_ms = unsafe { GetTickCount64() };
+        let uptime_sec = ((uptime_ms as f64) / 1000.0).round() as i64;
+        let uptime = (uptime_sec > 0).then_some(uptime_sec);
+
+        let memory = read_physical_bytes().and_then(|(total, avail)| {
+            let commit = read_commit();
+            let page_files = commit.as_ref().and_then(|c| read_page_files(c.page_size));
+            memory_json_from_windows(total, avail, commit.as_ref(), page_files.as_deref())
+        });
+        (memory, uptime)
+    }
+
+    pub(super) fn read_processes() -> Option<Vec<ProcessRow>> {
+        let mut size = 2 * 1024 * 1024usize;
+        for _ in 0..4 {
+            let mut words = vec![0u64; size.div_ceil(8)];
+            let byte_len = words.len() * 8;
+            let len_u32 = u32::try_from(byte_len).ok()?;
+            let mut returned: u32 = 0;
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION,
+                    words.as_mut_ptr().cast(),
+                    len_u32,
+                    &mut returned,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let needed = (returned as usize).saturating_add(256 * 1024);
+                size = size.saturating_mul(2).max(needed).min(MAX_PROCESS_BUF_BYTES);
+                continue;
+            }
+            if status != 0 {
+                return None;
+            }
+            let valid_len = (returned as usize).min(byte_len);
+            if valid_len < WIN_PROC_SIZE {
+                return None;
+            }
+            let base = words.as_ptr() as usize;
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), valid_len) };
+            let list = parse_windows_process_list(bytes, base);
+            return if list.is_empty() { None } else { Some(list) };
+        }
+        None
+    }
+}
+
+fn read_windows_memory_and_uptime() -> (Option<Value>, Option<i64>) {
+    #[cfg(windows)]
+    {
+        win_resources::read_memory_and_uptime()
+    }
+    #[cfg(not(windows))]
+    {
+        (None, None)
+    }
+}
+
+fn read_windows_processes() -> Option<Vec<ProcessRow>> {
+    #[cfg(windows)]
+    {
+        win_resources::read_processes()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Parses one `/proc/<pid>/stat` line without ever reading `cmdline` or `environ`.
 /// Anchors on the first `(` and last `)` so names containing spaces or parentheses stay intact.
 pub(crate) fn parse_proc_stat(pid: i64, stat: &str, boot_time_ms: f64) -> Option<ProcessRow> {
@@ -1483,6 +1956,15 @@ async fn system_resources(args: &Value) -> Result<String, String> {
                 read_darwin_processes(),
             );
             (memory, uptime_sec, drives, procs)
+        }
+        "win32" => {
+            let (mem_and_up, drives, procs) = tokio::join!(
+                tokio::task::spawn_blocking(read_windows_memory_and_uptime),
+                basic::system_info::host_drives(),
+                tokio::task::spawn_blocking(read_windows_processes),
+            );
+            let (memory, uptime_sec) = mem_and_up.map_err(|e| format!("The tool failed: {e}."))?;
+            (memory, uptime_sec, drives, procs.ok().flatten())
         }
         _ => {
             let drives = basic::system_info::host_drives().await;
@@ -1968,6 +2450,210 @@ Pages occupied by compressor:             131072.
         assert_eq!(v["processes"]["top"][1]["name"], "Google Chrome");
         assert_eq!(v["processes"]["top"][1]["workingSetMB"], 512);
         assert_eq!(v["processes"]["top"][1]["startedAt"], "2023-11-14T22:13:20.000Z");
+    }
+
+    #[test]
+    fn system_resources_windows_binary_parsers_and_formatting_match_contract() {
+        // 1. PERFORMANCE_INFORMATION (104 bytes, page_size = 4096)
+        let mut perf = vec![0u8; WIN_PERF_SIZE];
+        perf[0..4].copy_from_slice(&(WIN_PERF_SIZE as u32).to_le_bytes());
+        // 4096 bytes/page -> 256 pages/MB
+        perf[WIN_PERF_COMMIT_TOTAL..WIN_PERF_COMMIT_TOTAL + 8]
+            .copy_from_slice(&(4096u64 * 256).to_le_bytes());
+        perf[WIN_PERF_COMMIT_LIMIT..WIN_PERF_COMMIT_LIMIT + 8]
+            .copy_from_slice(&(20480u64 * 256).to_le_bytes());
+        perf[WIN_PERF_COMMIT_PEAK..WIN_PERF_COMMIT_PEAK + 8]
+            .copy_from_slice(&(6144u64 * 256).to_le_bytes());
+        perf[WIN_PERF_PAGE_SIZE..WIN_PERF_PAGE_SIZE + 8]
+            .copy_from_slice(&4096u64.to_le_bytes());
+        let commit = parse_windows_performance_info(&perf).unwrap();
+        assert_eq!(commit.commit_used_mb, 4096);
+        assert_eq!(commit.commit_limit_mb, 20480);
+        assert_eq!(commit.commit_peak_mb, 6144);
+        assert_eq!(commit.page_size, 4096);
+
+        // Short buffer or zero page_size returns None (never fabricates zeroes).
+        assert!(parse_windows_performance_info(&[0u8; 32]).is_none());
+        let mut zero_page = perf.clone();
+        zero_page[WIN_PERF_PAGE_SIZE..WIN_PERF_PAGE_SIZE + 8].fill(0);
+        assert!(parse_windows_performance_info(&zero_page).is_none());
+
+        // 2. SYSTEM_PAGEFILE_INFORMATION (2 entries: valid \??\C:\pagefile.sys + out-of-bounds ptr -> name: None)
+        let base: usize = 0x1_0000_0000;
+        let pf1_name: Vec<u8> = r"\??\C:\pagefile.sys"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let mut pf_buf = vec![0u8; 256];
+        let name1_off = 128usize;
+        pf_buf[name1_off..name1_off + pf1_name.len()].copy_from_slice(&pf1_name);
+
+        // Entry 0 at 0 -> next = 64
+        pf_buf[WIN_PF_NEXT..WIN_PF_NEXT + 4].copy_from_slice(&64u32.to_le_bytes());
+        pf_buf[WIN_PF_TOTAL..WIN_PF_TOTAL + 4].copy_from_slice(&(4096u32 * 256).to_le_bytes());
+        pf_buf[WIN_PF_IN_USE..WIN_PF_IN_USE + 4].copy_from_slice(&(512u32 * 256).to_le_bytes());
+        pf_buf[WIN_PF_PEAK..WIN_PF_PEAK + 4].copy_from_slice(&(1024u32 * 256).to_le_bytes());
+        pf_buf[WIN_PF_NAME_LENGTH..WIN_PF_NAME_LENGTH + 2]
+            .copy_from_slice(&(pf1_name.len() as u16).to_le_bytes());
+        pf_buf[WIN_PF_NAME_BUFFER..WIN_PF_NAME_BUFFER + 8]
+            .copy_from_slice(&((base + name1_off) as u64).to_le_bytes());
+
+        // Entry 1 at 64 -> next = 0, name pointer points outside buffer (must yield None safely)
+        let e1 = 64usize;
+        pf_buf[e1 + WIN_PF_NEXT..e1 + WIN_PF_NEXT + 4].copy_from_slice(&0u32.to_le_bytes());
+        pf_buf[e1 + WIN_PF_TOTAL..e1 + WIN_PF_TOTAL + 4].copy_from_slice(&(2048u32 * 256).to_le_bytes());
+        pf_buf[e1 + WIN_PF_IN_USE..e1 + WIN_PF_IN_USE + 4].copy_from_slice(&(128u32 * 256).to_le_bytes());
+        pf_buf[e1 + WIN_PF_PEAK..e1 + WIN_PF_PEAK + 4].copy_from_slice(&(256u32 * 256).to_le_bytes());
+        pf_buf[e1 + WIN_PF_NAME_LENGTH..e1 + WIN_PF_NAME_LENGTH + 2].copy_from_slice(&16u16.to_le_bytes());
+        pf_buf[e1 + WIN_PF_NAME_BUFFER..e1 + WIN_PF_NAME_BUFFER + 8]
+            .copy_from_slice(&((base + 9999) as u64).to_le_bytes());
+
+        let page_files = parse_windows_page_files(&pf_buf, base, pf_buf.len(), 4096);
+        assert_eq!(page_files.len(), 2);
+        assert_eq!(page_files[0].name.as_deref(), Some(r"C:\pagefile.sys"));
+        assert_eq!(page_files[0].size_mb, 4096);
+        assert_eq!(page_files[0].in_use_mb, 512);
+        assert_eq!(page_files[0].peak_mb, 1024);
+        assert_eq!(page_files[1].name, None);
+        assert_eq!(page_files[1].size_mb, 2048);
+        assert!(parse_windows_page_files(&pf_buf, base, 0, 4096).is_empty());
+
+        // 3. SYSTEM_PROCESS_INFORMATION (3 entries: Idle pid=0, Bun.EXE, Chrome.exe with high working set)
+        let proc_stride = 0x140usize;
+        let mut pbuf = vec![0u8; proc_stride * 3];
+        let write_proc = |buf: &mut [u8],
+                          idx: usize,
+                          next: u32,
+                          pid: u64,
+                          ppid: u64,
+                          name: Option<&str>,
+                          created_unix_ms: i64,
+                          ws_mb: u64,
+                          priv_mb: u64| {
+            let at = idx * proc_stride;
+            buf[at + WIN_PROC_NEXT..at + WIN_PROC_NEXT + 4].copy_from_slice(&next.to_le_bytes());
+            buf[at + WIN_PROC_PID..at + WIN_PROC_PID + 8].copy_from_slice(&pid.to_le_bytes());
+            buf[at + WIN_PROC_PARENT_PID..at + WIN_PROC_PARENT_PID + 8]
+                .copy_from_slice(&ppid.to_le_bytes());
+            let filetime = if created_unix_ms > 0 {
+                WIN_EPOCH_TICKS + created_unix_ms * 10_000
+            } else {
+                0
+            };
+            buf[at + WIN_PROC_CREATE_TIME..at + WIN_PROC_CREATE_TIME + 8]
+                .copy_from_slice(&filetime.to_le_bytes());
+            buf[at + WIN_PROC_WORKING_SET..at + WIN_PROC_WORKING_SET + 8]
+                .copy_from_slice(&(ws_mb * 1024 * 1024).to_le_bytes());
+            buf[at + WIN_PROC_PRIVATE_BYTES..at + WIN_PROC_PRIVATE_BYTES + 8]
+                .copy_from_slice(&(priv_mb * 1024 * 1024).to_le_bytes());
+            if let Some(n) = name {
+                let utf16: Vec<u8> = n.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                let str_off = at + WIN_PROC_SIZE;
+                buf[str_off..str_off + utf16.len()].copy_from_slice(&utf16);
+                buf[at + WIN_PROC_IMAGE_NAME_LENGTH..at + WIN_PROC_IMAGE_NAME_LENGTH + 2]
+                    .copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+                buf[at + WIN_PROC_IMAGE_NAME_BUFFER..at + WIN_PROC_IMAGE_NAME_BUFFER + 8]
+                    .copy_from_slice(&((base + str_off) as u64).to_le_bytes());
+            }
+        };
+        write_proc(&mut pbuf, 0, proc_stride as u32, 0, 0, None, 0, 0, 0);
+        write_proc(
+            &mut pbuf,
+            1,
+            proc_stride as u32,
+            1001,
+            4,
+            Some("Bun.EXE"),
+            1_700_000_000_000,
+            256,
+            640,
+        );
+        write_proc(
+            &mut pbuf,
+            2,
+            0,
+            2002,
+            1001,
+            Some("Chrome.exe"),
+            1_700_000_060_000,
+            900,
+            300,
+        );
+
+        let procs = parse_windows_process_list(&pbuf, base);
+        assert_eq!(procs.len(), 3);
+        assert_eq!(procs[0].name, "idle");
+        assert_eq!(procs[0].started_at, None);
+        assert_eq!(procs[1].name, "bun");
+        assert_eq!(procs[1].private_mb, Some(640));
+        assert_eq!(procs[1].working_set_mb, 256);
+        assert_eq!(procs[1].started_at.as_deref(), Some("2023-11-14T22:13:20.000Z"));
+        assert_eq!(procs[2].name, "chrome");
+        assert_eq!(procs[2].private_mb, Some(300));
+        assert_eq!(procs[2].working_set_mb, 900);
+
+        // 4. Memory JSON + format_system_resources on win32 (sorting by private vs workingSet + lowMemoryEvents)
+        assert!(memory_json_from_windows(0, 0, Some(&commit), Some(&page_files)).is_none());
+        let mem = memory_json_from_windows(
+            16 * 1024 * 1024 * 1024,
+            6 * 1024 * 1024 * 1024,
+            Some(&commit),
+            Some(&page_files),
+        )
+        .unwrap();
+        assert_eq!(mem["totalMB"], 16384);
+        assert_eq!(mem["availableMB"], 6144);
+        assert_eq!(mem["usedMB"], 10240);
+        assert_eq!(mem["usedPercent"], 62.5);
+        assert_eq!(mem["commitUsedMB"], 4096);
+        assert_eq!(mem["commitLimitMB"], 20480);
+        assert_eq!(mem["commitPeakMB"], 6144);
+        assert_eq!(mem["pageFiles"][0]["name"], r"C:\pagefile.sys");
+        assert_eq!(mem["pageFiles"][1]["name"], Value::Null);
+
+        let by_priv: Value = serde_json::from_str(
+            &format_system_resources(
+                &json!({ "top": 2, "sortBy": "private" }),
+                ResourcesSnapshot {
+                    platform: "win32",
+                    uptime_sec: Some(7200),
+                    memory: Some(mem.clone()),
+                    disks: vec![json!({ "name": "C:", "mount": "C:\\", "kind": "fixed", "totalMB": 512000, "freeMB": 120000 })],
+                    processes: Some(procs.clone()),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(by_priv["platform"], "win32");
+        assert_eq!(by_priv["uptimeSec"], 7200);
+        assert_eq!(
+            by_priv["lowMemoryEvents"],
+            "not available: PPM does not read the Windows event log"
+        );
+        assert_eq!(by_priv["processes"]["sortedBy"], "private");
+        assert_eq!(by_priv["processes"]["top"][0]["name"], "bun");
+        assert_eq!(by_priv["processes"]["top"][0]["privateMB"], 640);
+        assert_eq!(by_priv["processes"]["top"][0]["workingSetMB"], 256);
+        assert_eq!(by_priv["processes"]["top"][1]["name"], "chrome");
+
+        let by_ws: Value = serde_json::from_str(
+            &format_system_resources(
+                &json!({ "top": 2, "sortBy": "workingSet" }),
+                ResourcesSnapshot {
+                    platform: "win32",
+                    uptime_sec: Some(7200),
+                    memory: Some(mem),
+                    disks: vec![],
+                    processes: Some(procs),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(by_ws["processes"]["sortedBy"], "workingSet");
+        assert_eq!(by_ws["processes"]["top"][0]["name"], "chrome");
+        assert_eq!(by_ws["processes"]["top"][1]["name"], "bun");
     }
 
     #[test]

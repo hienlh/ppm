@@ -28,6 +28,8 @@ const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const FETCH_TIMEOUT_SECS: u64 = 10;
 const ARCHIVE_TIMEOUT_SECS: u64 = 120;
 const ARCHIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const ZIP_MAX_ENTRIES: usize = 10_000;
+const ZIP_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const OLD_SUFFIX: &str = ".old";
 
 struct CacheEntry {
@@ -42,7 +44,8 @@ static UPGRADE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 pub fn routes() -> Router<Server> {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = EXEC_PATH.set(exe);
+        let _ = EXEC_PATH.set(exe.clone());
+        cleanup_stale_binary_upgrade_artifacts(&exe, cfg!(windows));
     }
     let upgrade = Router::new()
         .route("/", get(status))
@@ -363,6 +366,148 @@ fn copy_dir_staged(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn payload_bin_name(is_windows: bool) -> &'static str {
+    if is_windows {
+        "ppm.exe"
+    } else {
+        "ppm"
+    }
+}
+
+fn payload_walk_name(is_windows: bool) -> &'static str {
+    if is_windows {
+        "ppm-walk.exe"
+    } else {
+        "ppm-walk"
+    }
+}
+
+/// Best-effort removal of stale `*.old` artifacts a prior Windows upgrade left beside the binary.
+/// Runs at startup; locked or missing files never block boot. No-op off Windows.
+pub(crate) fn cleanup_stale_binary_upgrade_artifacts(exec_path: &Path, is_windows: bool) {
+    if !is_windows {
+        return;
+    }
+    let old_exec = PathBuf::from(format!("{}{OLD_SUFFIX}", exec_path.display()));
+    remove_path_any(&old_exec);
+    if let Some(bin_dir) = exec_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        remove_path_any(&bin_dir.join(format!("ppm.exe{OLD_SUFFIX}")));
+        remove_path_any(&bin_dir.join(format!("ppm-walk.exe{OLD_SUFFIX}")));
+        remove_path_any(&bin_dir.join(format!("web{OLD_SUFFIX}")));
+        cleanup_stale_stage_dirs(bin_dir, None);
+    }
+}
+
+pub(crate) fn extract_zip_archive(archive_path: &Path, extract_root: &Path) -> Result<(), String> {
+    use std::io::Read;
+    use std::path::Component;
+
+    let file =
+        fs::File::open(archive_path).map_err(|e| format!("extract failed (zip): {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("extract failed (zip): {e}"))?;
+    if archive.len() > ZIP_MAX_ENTRIES {
+        return Err(format!(
+            "extract failed (zip): too many entries ({} > {ZIP_MAX_ENTRIES})",
+            archive.len()
+        ));
+    }
+
+    let mut total_written: u64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("extract failed (zip): {e}"))?;
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|m| (m & 0o170000) == 0o120000)
+        {
+            return Err("extract failed (zip): archive must not contain symlinks".into());
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            return Err("extract failed (zip): unsafe path in archive".into());
+        };
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    if crate::platform::is_windows_reserved_device_name(&seg.to_string_lossy()) {
+                        return Err(format!(
+                            "extract failed (zip): reserved device name in path {}",
+                            rel.display()
+                        ));
+                    }
+                }
+                _ => {
+                    return Err("extract failed (zip): unsafe path component in archive".into());
+                }
+            }
+        }
+        let out_path = extract_root.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("extract failed (zip): {e}"))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("extract failed (zip): {e}"))?;
+            }
+            let mut out_file = fs::File::create(&out_path)
+                .map_err(|e| format!("extract failed (zip): {e}"))?;
+            let remaining = ZIP_MAX_TOTAL_BYTES.saturating_sub(total_written);
+            let mut limited = (&mut entry).take(remaining.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut out_file)
+                .map_err(|e| format!("extract failed (zip): {e}"))?;
+            if copied > remaining {
+                return Err(
+                    "extract failed (zip): uncompressed payload exceeds size limit".into(),
+                );
+            }
+            total_written = total_written.saturating_add(copied);
+        }
+    }
+    Ok(())
+}
+
+async fn extract_archive(
+    archive_path: &Path,
+    ext: &str,
+    extract_root: &Path,
+) -> Result<(), String> {
+    if ext == "zip" {
+        let archive = archive_path.to_path_buf();
+        let dest = extract_root.to_path_buf();
+        return tokio::task::spawn_blocking(move || extract_zip_archive(&archive, &dest))
+            .await
+            .map_err(|e| format!("extract failed (zip task): {e}"))?;
+    }
+    let mut cmd = tokio::process::Command::new("tar");
+    cmd.args(["-xzf"])
+        .arg(archive_path)
+        .args(["-C"])
+        .arg(extract_root)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("extract failed (tar): {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let snippet: String = stderr.chars().take(200).collect();
+        return Err(format!(
+            "extract failed (tar exit {}): {snippet}",
+            out.status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn swap_binary_and_web(
     payload_root: &Path,
     exec_path: &Path,
@@ -378,6 +523,21 @@ pub(crate) fn swap_binary_and_web_with<F>(
     payload_root: &Path,
     exec_path: &Path,
     web_dir: &Path,
+    on_step: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    swap_binary_and_web_for(payload_root, exec_path, web_dir, cfg!(windows), on_step)
+}
+
+/// Platform-parameterized implementation of `swap_binary_and_web_with` so cross-platform tests
+/// exercise both the Unix atomic-rename-over path and the Windows `.exe` rename-aside path.
+pub(crate) fn swap_binary_and_web_for<F>(
+    payload_root: &Path,
+    exec_path: &Path,
+    web_dir: &Path,
+    is_windows: bool,
     mut on_step: F,
 ) -> Result<(), String>
 where
@@ -419,8 +579,11 @@ where
         (dir.clone(), Some(RemoveDir(dir)))
     };
 
-    let staged_binary = bin_stage_dir.join("ppm");
-    stage_executable(&payload_root.join("ppm"), &staged_binary, "binary")?;
+    let bin_name = payload_bin_name(is_windows);
+    let walk_name = payload_walk_name(is_windows);
+
+    let staged_binary = bin_stage_dir.join(bin_name);
+    stage_executable(&payload_root.join(bin_name), &staged_binary, "binary")?;
 
     let staged_web = web_stage_root.join("web");
     copy_dir_staged(&payload_root.join("web"), &staged_web)?;
@@ -434,18 +597,18 @@ where
         return Err("payload web/index.html is empty".into());
     }
 
-    let src_walk = payload_root.join("ppm-walk");
-    let staged_walk = bin_stage_dir.join("ppm-walk");
+    let src_walk = payload_root.join(walk_name);
+    let staged_walk = bin_stage_dir.join(walk_name);
     let has_new_walk = match fs::symlink_metadata(&src_walk) {
         Ok(_) => {
-            stage_executable(&src_walk, &staged_walk, "ppm-walk")?;
+            stage_executable(&src_walk, &staged_walk, walk_name)?;
             true
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("payload ppm-walk check failed: {e}")),
+        Err(e) => return Err(format!("payload {walk_name} check failed: {e}")),
     };
 
-    let walk_path = bin_dir.join("ppm-walk");
+    let walk_path = bin_dir.join(walk_name);
     let old_web = PathBuf::from(format!("{}{OLD_SUFFIX}", web_dir.display()));
     let old_walk = PathBuf::from(format!("{}{OLD_SUFFIX}", walk_path.display()));
     let old_bin = PathBuf::from(format!("{}{OLD_SUFFIX}", exec_path.display()));
@@ -459,6 +622,7 @@ where
     let mut web_moved_in = false;
     let mut had_walk = false;
     let mut walk_moved_in = false;
+    let mut had_bin = false;
     let mut bin_moved_in = false;
 
     let rollback = |had_web: bool,
@@ -467,25 +631,49 @@ where
                     walk_moved_in: bool,
                     had_bin: bool,
                     bin_moved_in: bool| {
-        if bin_moved_in {
-            if had_bin && fs::symlink_metadata(&old_bin).is_ok() {
-                // Single atomic rename-over restores original inode with zero absent window.
-                let _ = fs::rename(&old_bin, exec_path);
-            } else {
+        if is_windows {
+            // Windows renames running `.exe` files aside to `.old` before moving the new file in,
+            // so rollback must clear any newly moved-in binary and restore `.old` back to live path.
+            if bin_moved_in && fs::rename(exec_path, &staged_binary).is_err() {
                 remove_path_any(exec_path);
             }
-        } else if had_bin {
-            remove_path_any(&old_bin);
-        }
+            if had_bin
+                && fs::symlink_metadata(&old_bin).is_ok()
+                && fs::symlink_metadata(exec_path).is_err()
+            {
+                let _ = fs::rename(&old_bin, exec_path);
+            }
 
-        if walk_moved_in {
-            if had_walk && fs::symlink_metadata(&old_walk).is_ok() {
-                let _ = fs::rename(&old_walk, &walk_path);
-            } else {
+            if walk_moved_in && fs::rename(&walk_path, &staged_walk).is_err() {
                 remove_path_any(&walk_path);
             }
-        } else if had_walk {
-            remove_path_any(&old_walk);
+            if had_walk
+                && fs::symlink_metadata(&old_walk).is_ok()
+                && fs::symlink_metadata(&walk_path).is_err()
+            {
+                let _ = fs::rename(&old_walk, &walk_path);
+            }
+        } else {
+            if bin_moved_in {
+                if had_bin && fs::symlink_metadata(&old_bin).is_ok() {
+                    // Single atomic rename-over restores original inode with zero absent window.
+                    let _ = fs::rename(&old_bin, exec_path);
+                } else {
+                    remove_path_any(exec_path);
+                }
+            } else if had_bin {
+                remove_path_any(&old_bin);
+            }
+
+            if walk_moved_in {
+                if had_walk && fs::symlink_metadata(&old_walk).is_ok() {
+                    let _ = fs::rename(&old_walk, &walk_path);
+                } else {
+                    remove_path_any(&walk_path);
+                }
+            } else if had_walk {
+                remove_path_any(&old_walk);
+            }
         }
 
         if web_moved_in && fs::rename(web_dir, &staged_web).is_err() {
@@ -499,22 +687,44 @@ where
         }
     };
 
-    // Create same-volume hardlink backups of live executables while keeping both at their live
-    // paths; process death before atomic rename-over leaves the existing executable intact.
-    let had_bin = backup_live_file(exec_path, &old_bin)?;
-    if has_new_walk {
-        match backup_live_file(&walk_path, &old_walk) {
-            Ok(existed) => had_walk = existed,
-            Err(e) => {
-                rollback(
-                    had_web,
-                    web_moved_in,
-                    had_walk,
-                    walk_moved_in,
-                    had_bin,
-                    bin_moved_in,
-                );
-                return Err(e);
+    if is_windows {
+        // Validate live executables before touching any live path.
+        if let Ok(meta) = fs::symlink_metadata(exec_path) {
+            if !meta.is_file() {
+                return Err(format!(
+                    "live target is not a regular file: {}",
+                    exec_path.display()
+                ));
+            }
+        }
+        if has_new_walk {
+            if let Ok(meta) = fs::symlink_metadata(&walk_path) {
+                if !meta.is_file() {
+                    return Err(format!(
+                        "live target is not a regular file: {}",
+                        walk_path.display()
+                    ));
+                }
+            }
+        }
+    } else {
+        // Create same-volume hardlink backups of live executables while keeping both at their live
+        // paths; process death before atomic rename-over leaves the existing executable intact.
+        had_bin = backup_live_file(exec_path, &old_bin)?;
+        if has_new_walk {
+            match backup_live_file(&walk_path, &old_walk) {
+                Ok(existed) => had_walk = existed,
+                Err(e) => {
+                    rollback(
+                        had_web,
+                        web_moved_in,
+                        had_walk,
+                        walk_moved_in,
+                        had_bin,
+                        bin_moved_in,
+                    );
+                    return Err(e);
+                }
             }
         }
     }
@@ -561,11 +771,26 @@ where
     }
     web_moved_in = true;
 
-    // 3. Atomically rename-over optional ppm-walk (never swallow errors; old_walk retains original).
+    // 3. Swap optional ppm-walk[.exe]. On Windows a running `.exe` cannot be overwritten in place,
+    //    so rename the live helper aside to `.old` first and restore it if move-in fails.
     if has_new_walk {
+        if is_windows && fs::symlink_metadata(&walk_path).is_ok() {
+            if let Err(e) = fs::rename(&walk_path, &old_walk) {
+                rollback(
+                    had_web,
+                    web_moved_in,
+                    had_walk,
+                    walk_moved_in,
+                    had_bin,
+                    bin_moved_in,
+                );
+                return Err(format!("failed to move aside {walk_name}: {e}"));
+            }
+            had_walk = true;
+        }
         if let Err(e) = on_step("walk").and_then(|()| {
             fs::rename(&staged_walk, &walk_path)
-                .map_err(|e| format!("failed to replace ppm-walk: {e}"))
+                .map_err(|e| format!("failed to replace {walk_name}: {e}"))
         }) {
             rollback(
                 had_web,
@@ -580,7 +805,23 @@ where
         walk_moved_in = true;
     }
 
-    // 4. Atomically rename-over main binary in a single syscall; exec_path stays live throughout.
+    // 4. Swap main binary. On Unix, single atomic rename-over keeps exec_path live throughout.
+    //    On Windows, rename the running `.exe` aside to `.old` first, then move the staged `.exe`
+    //    into place (restoring `.old` on failure so the install is never left without a binary).
+    if is_windows && fs::symlink_metadata(exec_path).is_ok() {
+        if let Err(e) = fs::rename(exec_path, &old_bin) {
+            rollback(
+                had_web,
+                web_moved_in,
+                had_walk,
+                walk_moved_in,
+                had_bin,
+                bin_moved_in,
+            );
+            return Err(format!("failed to move aside binary: {e}"));
+        }
+        had_bin = true;
+    }
     if let Err(e) = on_step("binary").and_then(|()| {
         fs::rename(&staged_binary, exec_path)
             .map_err(|e| format!("failed to replace binary: {e}"))
@@ -609,10 +850,14 @@ where
         return Err(e);
     }
 
-    // 5. Commit succeeded: remove retained backups and any stale stage dirs from prior crashes.
-    remove_path_any(&old_bin);
-    if has_new_walk {
-        remove_path_any(&old_walk);
+    // 5. Commit succeeded: remove retained backups and stale stage dirs.
+    //    On Windows, `old_bin` and `old_walk` may still be locked by the running process, so they
+    //    stay in place and are cleaned on next boot by `cleanup_stale_binary_upgrade_artifacts`.
+    if !is_windows {
+        remove_path_any(&old_bin);
+        if has_new_walk {
+            remove_path_any(&old_walk);
+        }
     }
     remove_path_any(&old_web);
     cleanup_stale_stage_dirs(bin_dir, Some(&bin_stage_dir));
@@ -683,26 +928,9 @@ async fn apply_binary_upgrade(home: &Path) -> Result<String, String> {
 
     let extract_root = tmp_dir.join("x");
     fs::create_dir_all(&extract_root).map_err(|e| e.to_string())?;
-    let out = tokio::process::Command::new("tar")
-        .args(["-xzf"])
-        .arg(&archive_path)
-        .args(["-C"])
-        .arg(&extract_root)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("extract failed (tar): {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let snippet: String = stderr.chars().take(200).collect();
-        return Err(format!(
-            "extract failed (tar exit {}): {snippet}",
-            out.status.code().unwrap_or(-1)
-        ));
-    }
+    extract_archive(&archive_path, ext, &extract_root).await?;
 
-    let payload_root = locate_payload_root(&extract_root, "ppm")?;
+    let payload_root = locate_payload_root(&extract_root, payload_bin_name(cfg!(windows)))?;
     if !payload_root.join("web").exists() {
         return Err("incomplete extract: web/ missing from payload".into());
     }
@@ -856,6 +1084,22 @@ mod tests {
         crate::platform::file_identity_from_path(path).unwrap()
     }
 
+    fn swap_unix(payload: &Path, exec_path: &Path, web_dir: &Path) -> Result<(), String> {
+        swap_binary_and_web_for(payload, exec_path, web_dir, false, |_| Ok(()))
+    }
+
+    fn swap_unix_with<F>(
+        payload: &Path,
+        exec_path: &Path,
+        web_dir: &Path,
+        on_step: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str) -> Result<(), String>,
+    {
+        swap_binary_and_web_for(payload, exec_path, web_dir, false, on_step)
+    }
+
     #[test]
     fn atomic_swap_replaces_binary_web_and_optional_walk() {
         let dir = tempfile::tempdir().unwrap();
@@ -871,7 +1115,7 @@ mod tests {
         fs::write(payload.join("web/index.html"), b"new-web").unwrap();
         fs::write(payload.join("ppm-walk"), b"new-walk").unwrap();
 
-        swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
+        swap_unix(&payload, &live_bin, &live_web).unwrap();
         assert_eq!(fs::read(&live_bin).unwrap(), b"new-bin");
         assert_test_mode(&live_bin, 0o755);
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"new-web");
@@ -921,7 +1165,7 @@ mod tests {
         };
 
         for fail_step in ["stage", "web", "walk", "binary", "commit"] {
-            let err = swap_binary_and_web_with(&payload, &live_bin, &live_web, |step| {
+            let err = swap_unix_with(&payload, &live_bin, &live_web, |step| {
                 if step == fail_step {
                     Err(format!("injected {fail_step} failure"))
                 } else {
@@ -953,7 +1197,7 @@ mod tests {
         }
 
         // Retry with the exact same payload succeeds cleanly after rollbacks.
-        swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
+        swap_unix(&payload, &live_bin, &live_web).unwrap();
         assert_eq!(fs::read(&live_bin).unwrap(), b"new-bin-v2");
         assert_test_mode(&live_bin, 0o755);
         assert_eq!(fs::read(&live_walk).unwrap(), b"new-walk-v2");
@@ -987,7 +1231,7 @@ mod tests {
         fs::write(payload.join("ppm-walk"), b"new-walk").unwrap();
         fs::write(payload.join("web/index.html"), b"new-web").unwrap();
 
-        let err = swap_binary_and_web_with(&payload, &live_bin, &live_web, |step| {
+        let err = swap_unix_with(&payload, &live_bin, &live_web, |step| {
             if step == "binary" {
                 Err("injected binary failure".into())
             } else {
@@ -1002,7 +1246,7 @@ mod tests {
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"orig-web");
         assert_test_mode(&live_web.join("index.html"), 0o640);
 
-        swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
+        swap_unix(&payload, &live_bin, &live_web).unwrap();
         assert_eq!(fs::read(&live_bin).unwrap(), b"new-bin");
         assert_eq!(fs::read(&live_walk).unwrap(), b"new-walk");
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"new-web");
@@ -1036,7 +1280,7 @@ mod tests {
         // 1. Abrupt interruption (simulated process death — rollback never runs) right before
         //    the single atomic rename-over of the main executable.
         let crashed_before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = swap_binary_and_web_with(&payload, &live_bin, &live_web, |step| {
+            let _ = swap_unix_with(&payload, &live_bin, &live_web, |step| {
                 if step == "binary" {
                     // Existing executable must remain live at its startup path and share identity with backup hardlink.
                     assert!(live_bin.exists());
@@ -1063,7 +1307,7 @@ mod tests {
         fs::write(stale_stage.join("leftover"), b"stale").unwrap();
 
         // Retry after interruption completes cleanly and cleans all backups + stale stage dirs.
-        swap_binary_and_web(&payload, &live_bin, &live_web).unwrap();
+        swap_unix(&payload, &live_bin, &live_web).unwrap();
         assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v2\n");
         assert_test_mode(&live_bin, 0o755);
         assert_eq!(fs::read(&live_walk).unwrap(), b"new-walk-v2");
@@ -1090,7 +1334,7 @@ mod tests {
 
         let v2_id = file_id(&live_bin);
         let crashed_after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = swap_binary_and_web_with(&payload_v3, &live_bin, &live_web, |step| {
+            let _ = swap_unix_with(&payload_v3, &live_bin, &live_web, |step| {
                 if step == "commit" {
                     assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v3\n");
                     assert_test_mode(&live_bin, 0o755);
@@ -1103,7 +1347,7 @@ mod tests {
         assert!(crashed_after.is_err());
         assert_eq!(fs::read(&live_bin).unwrap(), b"#!/bin/sh\necho new-bin-v3\n");
         assert_test_mode(&live_bin, 0o755);
-        swap_binary_and_web(&payload_v3, &live_bin, &live_web).unwrap();
+        swap_unix(&payload_v3, &live_bin, &live_web).unwrap();
         assert!(!old_bin.exists());
     }
 
@@ -1125,7 +1369,7 @@ mod tests {
         fs::write(bad_walk_dir.join("web/index.html"), b"<html>ok</html>").unwrap();
         fs::create_dir_all(bad_walk_dir.join("ppm-walk")).unwrap();
         fs::write(bad_walk_dir.join("ppm"), b"new-bin").unwrap();
-        assert!(swap_binary_and_web(&bad_walk_dir, &live_bin, &live_web)
+        assert!(swap_unix(&bad_walk_dir, &live_bin, &live_web)
             .unwrap_err()
             .contains("ppm-walk must be a regular file"));
 
@@ -1137,7 +1381,7 @@ mod tests {
             fs::write(bad_walk_link.join("web/index.html"), b"<html>ok</html>").unwrap();
             fs::write(bad_walk_link.join("ppm"), b"new-bin").unwrap();
             std::os::unix::fs::symlink(&live_bin, bad_walk_link.join("ppm-walk")).unwrap();
-            assert!(swap_binary_and_web(&bad_walk_link, &live_bin, &live_web)
+            assert!(swap_unix(&bad_walk_link, &live_bin, &live_web)
                 .unwrap_err()
                 .contains("ppm-walk must be a regular file"));
         }
@@ -1150,7 +1394,7 @@ mod tests {
             fs::write(bad_web_link.join("web/index.html"), b"<html>ok</html>").unwrap();
             fs::write(bad_web_link.join("ppm"), b"new-bin").unwrap();
             std::os::unix::fs::symlink(&live_bin, bad_web_link.join("web/leak")).unwrap();
-            assert!(swap_binary_and_web(&bad_web_link, &live_bin, &live_web)
+            assert!(swap_unix(&bad_web_link, &live_bin, &live_web)
                 .unwrap_err()
                 .contains("must not contain symlinks"));
         }
@@ -1160,7 +1404,7 @@ mod tests {
         fs::create_dir_all(bad_empty.join("web")).unwrap();
         fs::write(bad_empty.join("web/index.html"), b"<html>ok</html>").unwrap();
         fs::write(bad_empty.join("ppm"), b"").unwrap();
-        assert!(swap_binary_and_web(&bad_empty, &live_bin, &live_web)
+        assert!(swap_unix(&bad_empty, &live_bin, &live_web)
             .unwrap_err()
             .contains("is empty"));
 
@@ -1168,7 +1412,7 @@ mod tests {
         let bad_empty_web = dir.path().join("p-empty-web");
         fs::create_dir_all(bad_empty_web.join("web")).unwrap();
         fs::write(bad_empty_web.join("ppm"), b"new-bin").unwrap();
-        assert!(swap_binary_and_web(&bad_empty_web, &live_bin, &live_web)
+        assert!(swap_unix(&bad_empty_web, &live_bin, &live_web)
             .unwrap_err()
             .contains("web/index.html missing"));
 
@@ -1176,7 +1420,7 @@ mod tests {
         let bad_index_dir = dir.path().join("p-index-dir");
         fs::create_dir_all(bad_index_dir.join("web/index.html")).unwrap();
         fs::write(bad_index_dir.join("ppm"), b"new-bin").unwrap();
-        assert!(swap_binary_and_web(&bad_index_dir, &live_bin, &live_web)
+        assert!(swap_unix(&bad_index_dir, &live_bin, &live_web)
             .unwrap_err()
             .contains("web/index.html must be a regular file"));
 
@@ -1185,7 +1429,7 @@ mod tests {
         fs::create_dir_all(bad_index_empty.join("web")).unwrap();
         fs::write(bad_index_empty.join("web/index.html"), b"").unwrap();
         fs::write(bad_index_empty.join("ppm"), b"new-bin").unwrap();
-        assert!(swap_binary_and_web(&bad_index_empty, &live_bin, &live_web)
+        assert!(swap_unix(&bad_index_empty, &live_bin, &live_web)
             .unwrap_err()
             .contains("web/index.html is empty"));
 
@@ -1196,7 +1440,7 @@ mod tests {
             fs::create_dir_all(bad_index_link.join("web")).unwrap();
             fs::write(bad_index_link.join("ppm"), b"new-bin").unwrap();
             std::os::unix::fs::symlink(&live_bin, bad_index_link.join("web/index.html")).unwrap();
-            assert!(swap_binary_and_web(&bad_index_link, &live_bin, &live_web)
+            assert!(swap_unix(&bad_index_link, &live_bin, &live_web)
                 .unwrap_err()
                 .contains("must not contain symlinks"));
         }
@@ -1206,6 +1450,154 @@ mod tests {
         assert_test_mode(&live_bin, 0o750);
         assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"orig-web");
         assert_eq!(file_id(&live_web), orig_web_id);
+    }
+
+    #[test]
+    fn windows_swap_renames_running_exes_to_old_first_rolls_back_and_cleans_on_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_bin = dir.path().join("ppm.exe");
+        let live_walk = dir.path().join("ppm-walk.exe");
+        let live_web = dir.path().join("web");
+        let old_bin = dir.path().join("ppm.exe.old");
+        let old_walk = dir.path().join("ppm-walk.exe.old");
+        let old_web = dir.path().join("web.old");
+
+        fs::write(&live_bin, b"orig-win-bin").unwrap();
+        fs::write(&live_walk, b"orig-win-walk").unwrap();
+        fs::create_dir_all(&live_web).unwrap();
+        fs::write(live_web.join("index.html"), b"<html>orig-win-web</html>").unwrap();
+
+        let payload = dir.path().join("payload-win");
+        fs::create_dir_all(payload.join("web")).unwrap();
+        fs::write(payload.join("ppm.exe"), b"new-win-bin").unwrap();
+        fs::write(payload.join("ppm-walk.exe"), b"new-win-walk").unwrap();
+        fs::write(payload.join("web/index.html"), b"<html>new-win-web</html>").unwrap();
+
+        // Rollback at every step — including verifying that `live_bin` / `live_walk` were moved aside
+        // to `.old` BEFORE move-in, and restored back cleanly when move-in fails.
+        for fail_step in ["stage", "web", "walk", "binary", "commit"] {
+            let mut saw_aside = false;
+            let err = swap_binary_and_web_for(&payload, &live_bin, &live_web, true, |step| {
+                if step == "walk" {
+                    assert!(!live_walk.exists(), "Windows must rename live ppm-walk.exe aside first");
+                    assert_eq!(fs::read(&old_walk).unwrap(), b"orig-win-walk");
+                    saw_aside = true;
+                }
+                if step == "binary" {
+                    assert!(!live_bin.exists(), "Windows must rename live ppm.exe aside first");
+                    assert_eq!(fs::read(&old_bin).unwrap(), b"orig-win-bin");
+                    saw_aside = true;
+                }
+                if step == fail_step {
+                    Err(format!("injected win {fail_step} failure"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(err.contains(&format!("injected win {fail_step} failure")));
+            if matches!(fail_step, "walk" | "binary" | "commit") {
+                assert!(saw_aside);
+            }
+            assert_eq!(fs::read(&live_bin).unwrap(), b"orig-win-bin");
+            assert_eq!(fs::read(&live_walk).unwrap(), b"orig-win-walk");
+            assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"<html>orig-win-web</html>");
+            assert!(!old_bin.exists());
+            assert!(!old_walk.exists());
+            assert!(!old_web.exists());
+        }
+
+        // Successful Windows swap moves new `.exe`s in, removes `web.old`, and leaves `*.exe.old`
+        // in place (because Windows locks running `.exe` files until process exit).
+        swap_binary_and_web_for(&payload, &live_bin, &live_web, true, |_| Ok(())).unwrap();
+        assert_eq!(fs::read(&live_bin).unwrap(), b"new-win-bin");
+        assert_eq!(fs::read(&live_walk).unwrap(), b"new-win-walk");
+        assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"<html>new-win-web</html>");
+        assert_eq!(fs::read(&old_bin).unwrap(), b"orig-win-bin");
+        assert_eq!(fs::read(&old_walk).unwrap(), b"orig-win-walk");
+        assert!(!old_web.exists());
+
+        // Startup cleanup is a no-op off Windows, and removes all `.old` artifacts + stale stage dirs on Windows.
+        fs::create_dir_all(&old_web).unwrap();
+        fs::write(old_web.join("stale.html"), b"stale").unwrap();
+        let stale_stage = dir.path().join(".ppm-upgrade-stage-abcdef12");
+        fs::create_dir_all(&stale_stage).unwrap();
+
+        cleanup_stale_binary_upgrade_artifacts(&live_bin, false);
+        assert!(old_bin.exists());
+        assert!(old_walk.exists());
+        assert!(old_web.exists());
+        assert!(stale_stage.exists());
+
+        cleanup_stale_binary_upgrade_artifacts(&live_bin, true);
+        assert!(!old_bin.exists());
+        assert!(!old_walk.exists());
+        assert!(!old_web.exists());
+        assert!(!stale_stage.exists());
+        // Live files remain intact.
+        assert_eq!(fs::read(&live_bin).unwrap(), b"new-win-bin");
+        assert_eq!(fs::read(&live_walk).unwrap(), b"new-win-walk");
+        assert_eq!(fs::read(live_web.join("index.html")).unwrap(), b"<html>new-win-web</html>");
+    }
+
+    #[test]
+    fn windows_zip_extract_locates_nested_payload_and_rejects_unsafe_entries() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("ppm-windows-x64.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("ppm-windows-x64/ppm.exe", opts).unwrap();
+            w.write_all(b"MZ-new-ppm").unwrap();
+            w.start_file("ppm-windows-x64/ppm-walk.exe", opts).unwrap();
+            w.write_all(b"MZ-new-walk").unwrap();
+            w.start_file("ppm-windows-x64/web/index.html", opts).unwrap();
+            w.write_all(b"<html>win-zip</html>").unwrap();
+            w.finish().unwrap();
+        }
+
+        let extract_root = dir.path().join("x");
+        fs::create_dir_all(&extract_root).unwrap();
+        extract_zip_archive(&zip_path, &extract_root).unwrap();
+        let payload_root = locate_payload_root(&extract_root, payload_bin_name(true)).unwrap();
+        assert_eq!(payload_root, extract_root.join("ppm-windows-x64"));
+        assert_eq!(fs::read(payload_root.join("ppm.exe")).unwrap(), b"MZ-new-ppm");
+        assert_eq!(fs::read(payload_root.join("ppm-walk.exe")).unwrap(), b"MZ-new-walk");
+        assert_eq!(fs::read(payload_root.join("web/index.html")).unwrap(), b"<html>win-zip</html>");
+
+        // Reject zip-slip traversal.
+        let bad_zip = dir.path().join("slip.zip");
+        {
+            let f = fs::File::create(&bad_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            w.start_file("../escape.exe", opts).unwrap();
+            w.write_all(b"bad").unwrap();
+            w.finish().unwrap();
+        }
+        let bad_dest = dir.path().join("bad-x");
+        fs::create_dir_all(&bad_dest).unwrap();
+        assert!(extract_zip_archive(&bad_zip, &bad_dest)
+            .unwrap_err()
+            .contains("unsafe path"));
+
+        // Reject symlink entry.
+        let sym_zip = dir.path().join("sym.zip");
+        {
+            let f = fs::File::create(&sym_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            w.add_symlink("ppm-windows-x64/link", "/etc/passwd", opts).unwrap();
+            w.finish().unwrap();
+        }
+        assert!(extract_zip_archive(&sym_zip, &bad_dest)
+            .unwrap_err()
+            .contains("symlinks"));
     }
 
     #[test]
