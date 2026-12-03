@@ -70,6 +70,8 @@ impl EgressGuard {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                #[cfg(windows)]
+                crate::storage::platform_win::clear_socket_inherit(&stream);
                 let o = opts_c.clone();
                 let c = canary_c.clone();
                 let cs = canary_seen_c.clone();

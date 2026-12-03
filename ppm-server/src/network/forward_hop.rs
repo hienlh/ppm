@@ -1262,6 +1262,8 @@ impl ForwardHop {
                     res = listener.accept() => {
                         match res {
                             Ok((stream, _)) => {
+                                #[cfg(windows)]
+                                crate::storage::platform_win::clear_socket_inherit(&stream);
                                 let st = state.clone();
                                 let rx = stop_rx.clone();
                                 tokio::spawn(handle_connection(st, stream, rx));
