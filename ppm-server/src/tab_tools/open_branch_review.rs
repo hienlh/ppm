@@ -140,6 +140,20 @@ fn repos_of(project: &Path) -> (bool, Vec<Repo>) {
     (root_is_repo, repos)
 }
 
+fn summary_line(head: &str, base: &str, listed: u64, additions: u64, deletions: u64, omitted: u64) -> String {
+    if listed == 0 {
+        format!("{head} has no changes since it branched from {base}: the review is empty.")
+    } else {
+        format!(
+            "{} changed, +{} −{}{}",
+            plural(listed, "file"),
+            grouped(additions),
+            grouped(deletions),
+            if omitted > 0 { format!(" ({} past the tab's limit are not listed).", plural(omitted, "file")) } else { ".".to_owned() }
+        )
+    }
+}
+
 pub(super) async fn call(s: &Server, session: &str, args: &Value) -> Result<Value, Failure> {
     let Some(project) = project_of(s, session).await? else {
         return Ok(text_result("This chat is not in a PPM project, so there is no repository to review.", true));
@@ -215,17 +229,7 @@ pub(super) async fn call(s: &Server, session: &str, args: &Value) -> Result<Valu
     let merge_base = diff["mergeBase"].as_str().unwrap_or_default();
     let mut lines = vec![
         format!("Opened Branch Review{where_} on the user's device: {head} against {base} (merge base {}).", merge_base.chars().take(7).collect::<String>()),
-        if listed == 0 {
-            "The two have identical trees: the review is empty.".to_owned()
-        } else {
-            format!(
-                "{} changed, +{} −{}{}",
-                plural(listed, "file"),
-                grouped(additions),
-                grouped(deletions),
-                if omitted > 0 { format!(" ({} past the tab's limit are not listed).", plural(omitted, "file")) } else { ".".to_owned() }
-            )
-        },
+        summary_line(&head, &base, listed, additions, deletions, omitted),
     ];
     if checked_out.as_deref() == Some(head.as_str()) {
         let (ok, out) = git(&repo.path, &["status", "--porcelain=v1", "--untracked-files=normal"]).await;
@@ -281,5 +285,21 @@ mod tests {
         assert_eq!(pick_repo(vec![], project, &Value::Null).unwrap_err(), "The project folder holds no git repository.");
         assert_eq!(pick_repo(vec![], project, &json!("a")).unwrap_err(), "The project folder holds no git repository.");
         assert_eq!(pick_repo(two(), project, &json!(3)).unwrap_err(), "`repo` must be a folder path.");
+    }
+
+    #[test]
+    fn zero_change_review_names_head_and_base_like_ts_76b70b9d1() {
+        assert_eq!(
+            summary_line("feature/x", "main", 0, 0, 0, 0),
+            "feature/x has no changes since it branched from main: the review is empty."
+        );
+        assert_eq!(
+            summary_line("feature/x", "main", 3, 1200, 45, 0),
+            "3 files changed, +1,200 −45."
+        );
+        assert_eq!(
+            summary_line("feature/x", "main", 25, 10, 2, 5),
+            "25 files changed, +10 −2 (5 files past the tab's limit are not listed)."
+        );
     }
 }
