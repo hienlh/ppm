@@ -245,7 +245,7 @@ fn department_arg(
             "`department` must be a department's name, or null for none.".into(),
         ));
     };
-    let wanted = raw.trim().to_lowercase();
+    let wanted = propose::es_trim(raw).to_lowercase();
     let all = crate::org::active_departments(db, project_key)?;
     if let Some((id, _)) = all.iter().find(|(_, name)| name.to_lowercase() == wanted) {
         return Ok(Ok(Some(id.clone())));
@@ -262,7 +262,7 @@ fn department_arg(
             .join(", ");
         Ok(Err(format!(
             "{project_name} has no department \"{}\". Its departments: {names}.",
-            raw.trim().chars().take(60).collect::<String>()
+            propose::es_trim(raw).chars().take(60).collect::<String>()
         )))
     }
 }
@@ -307,7 +307,7 @@ async fn call_member_update(
     let Some(raw_session) = args
         .get("session")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(propose::es_trim)
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
     else {
@@ -363,7 +363,7 @@ async fn call_member_update(
                 if v.is_null() {
                     input.superior_session_id = Some(None);
                 } else if let Some(s) = v.as_str() {
-                    let trimmed = s.trim();
+                    let trimmed = propose::es_trim(s);
                     input.superior_session_id = if trimmed.is_empty() {
                         Some(None)
                     } else {

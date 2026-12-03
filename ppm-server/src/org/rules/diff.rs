@@ -33,10 +33,7 @@ pub(super) enum RulesChange {
 
 /// A line as compared: curly apostrophes straightened, runs of whitespace folded, ends trimmed.
 pub(super) fn normalize_line(line: &str) -> String {
-    line.replace(['‘', '’'], "'")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    super::propose::es_collapse_whitespace(&line.replace(['‘', '’'], "'"))
 }
 
 fn lines(text: &str) -> Vec<(&str, String)> {

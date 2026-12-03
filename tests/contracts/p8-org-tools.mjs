@@ -430,7 +430,8 @@ async function runScenario(label, port, home, dbFile, tokenSql) {
     member: { title: afterStale.title, icon: afterStale.icon },
   });
 
-  // ---- 7. org_rules_propose: scope and input refusals ----
+  // ---- 7. org_rules_propose: scope and input refusals (including ECMAScript U+FEFF whitespace) ----
+  const cardsBeforeRefusals = readCards().length;
   const proposeRefusals = await chatTurn(
     "alpha",
     worker,
@@ -440,7 +441,9 @@ async function runScenario(label, port, home, dbFile, tokenSql) {
       orgCall("org_rules_propose", { scope: "dept", department: "Engineering", text: "- Check twice", reason: "safety" }),
       orgCall("org_rules_propose", { scope: "team", text: "- Check twice", reason: "safety" }),
       orgCall("org_rules_propose", { scope: "self", text: "   ", reason: "safety" }),
+      orgCall("org_rules_propose", { scope: "self", text: "\uFEFF", reason: "bom text" }),
       orgCall("org_rules_propose", { scope: "self", text: "- Check twice", reason: "   " }),
+      orgCall("org_rules_propose", { scope: "self", text: "- Check twice", reason: "\uFEFF" }),
       orgCall("org_rules_propose", { scope: "self", text: "- Check twice", reason: "safety", mode: "prepend" }),
       orgCall("org_rules_propose", { scope: "self", text: "x".repeat(8193), reason: "too big" }),
     ].join("\n"),
@@ -450,9 +453,15 @@ async function runScenario(label, port, home, dbFile, tokenSql) {
     lead,
     orgCall("org_rules_propose", { scope: "dept", department: "Nope", text: "- Check twice", reason: "safety" }),
   );
+  const workerSelfAfterRefusals = (await call("GET", `/api/org/rules/layer?kind=self&id=${worker}`))[1].data.detail.layer;
+  assert.equal(readCards().length, cardsBeforeRefusals, `${label} refused proposals must create no cards`);
+  assert.equal(workerSelfAfterRefusals.accepted, "", `${label} refused proposals must leave self layer empty`);
+  assert.equal(workerSelfAfterRefusals.held, null, `${label} refused proposals must leave no held change`);
   rec("rules_propose: refusals", {
     worker: proposeRefusals.results,
     badDept: badDeptPropose.results,
+    noCardsAdded: readCards().length === cardsBeforeRefusals,
+    layerUnchanged: workerSelfAfterRefusals.accepted === "" && workerSelfAfterRefusals.held === null,
   });
 
   // ---- 8. org_rules_propose on `self`: reachesOthers === false, cautious line applies at once, repeat is unchanged ----

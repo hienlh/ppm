@@ -58,11 +58,45 @@ struct ParsedText {
     mode: &'static str,
 }
 
+/// Exact ECMAScript `WhiteSpace` + `LineTerminator` set (`String.prototype.trim` and RegExp `\s`).
+/// Differs from Rust `char::is_whitespace()`: includes U+FEFF (BOM) and excludes U+0085 (NEL).
+pub(crate) fn is_es_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+pub(crate) fn es_trim(s: &str) -> &str {
+    s.trim_matches(is_es_whitespace)
+}
+
+fn es_trim_end(s: &str) -> &str {
+    s.trim_end_matches(is_es_whitespace)
+}
+
+pub(super) fn es_collapse_whitespace(s: &str) -> String {
+    s.split(is_es_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn parse_text(args: &Value) -> Result<ParsedText, ProposeError> {
     let text = args
         .get("text")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !es_trim(s).is_empty())
         .ok_or_else(|| {
             ProposeError::Refusal(
                 "`text` is required: the lines to add, one rule per line.".into(),
@@ -74,13 +108,7 @@ fn parse_text(args: &Value) -> Result<ParsedText, ProposeError> {
             ORG_PROPOSE_TEXT_MAX_BYTES / 1024
         )));
     }
-    let reason = args
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let reason = es_collapse_whitespace(args.get("reason").and_then(Value::as_str).unwrap_or(""));
     if reason.is_empty() {
         return Err(ProposeError::Refusal(
             "`reason` is required: one sentence on why the rule is needed. The user reads it."
@@ -123,7 +151,7 @@ fn appended(accepted: &str, text: &str) -> Option<String> {
     if fresh.is_empty() {
         return None;
     }
-    let head = accepted.trim_end();
+    let head = es_trim_end(accepted);
     if head.is_empty() {
         Some(format!("{}\n", fresh.join("\n")))
     } else {
@@ -301,7 +329,7 @@ fn resolve_scope(
             let asked = args
                 .get("department")
                 .and_then(Value::as_str)
-                .map(str::trim)
+                .map(es_trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     ProposeError::Refusal(
@@ -564,7 +592,7 @@ async fn decide(
                     None => return Ok(Ok(Snapshot::Unchanged(label))),
                 }
             };
-            if next.trim() == accepted.trim() {
+            if es_trim(&next) == es_trim(&accepted) {
                 return Ok(Ok(Snapshot::Unchanged(label)));
             }
             if let Err(Failure(status, msg)) = write::check_limits(db, kind, &id, &next, &accepted) {
@@ -961,6 +989,18 @@ mod tests {
         assert_eq!(ok.mode, "append");
         let rep = parse_text(&json!({"text": "- A", "reason": "ok", "mode": "replace"})).unwrap();
         assert_eq!(rep.mode, "replace");
+        // ECMAScript whitespace semantics: U+FEFF is whitespace (refused when sole content, collapsed inside);
+        // U+0085 (NEL) is NOT ECMAScript whitespace.
+        assert!(parse_text(&json!({"text": "- A", "reason": "\u{FEFF}"})).is_err());
+        assert!(parse_text(&json!({"text": "- A", "reason": " \u{FEFF}\n\t "})).is_err());
+        assert!(parse_text(&json!({"text": "\u{FEFF}", "reason": "ok"})).is_err());
+        assert!(parse_text(&json!({"text": " \u{FEFF}\r\n ", "reason": "ok"})).is_err());
+        let bom_collapsed =
+            parse_text(&json!({"text": "- A", "reason": "\u{FEFF}keep\u{FEFF}safe\u{FEFF}"}))
+                .unwrap();
+        assert_eq!(bom_collapsed.reason, "keep safe");
+        assert!(!is_es_whitespace('\u{0085}'));
+        assert!(is_es_whitespace('\u{FEFF}'));
     }
 
     #[test]
