@@ -446,6 +446,11 @@ async fn run() -> storage::Result<()> {
     if publish_server_port {
         let _ = std::fs::write(supervisor::state::server_port_file(&root.home), port.to_string());
     }
+    let _activity_guard = if publish_server_port {
+        supervisor::recycle::start_server_activity_reporter((*root).clone())
+    } else {
+        None
+    };
     #[cfg(windows)]
     {
         use axum::serve::ListenerExt;

@@ -7,6 +7,7 @@
 pub mod autostart;
 pub mod cloud_ws;
 pub mod edge;
+pub mod recycle;
 pub mod sd_notify;
 pub mod self_replace;
 pub mod share_host;
@@ -47,12 +48,12 @@ use self::{
     sd_notify::{sd_notify, strip_notify_socket_tokio},
     self_replace::{service_manager_kind, wait_for_replacement, ReplacementOutcome},
     start_reason::{
-        decide_server_exit, drop_ordered_stop, drop_stale_restart_request, health_kill_applies,
-        health_probe_answered, initial_start_reason, now_ms, peek_restart_requester,
-        previous_supervisor_died, requester_note, restart_without_child_reason,
-        resume_after_pause_reason, resume_after_stop_reason, revive_reason, start_reason_env,
-        take_restart_request, upgrade_failed_reason, write_ordered_stop, HealthKillMark,
-        ServerExit, ServerExitDecision,
+        clear_restart_request, decide_server_exit, drop_ordered_stop, drop_stale_restart_request,
+        health_kill_applies, health_probe_answered, initial_start_reason, now_ms,
+        peek_restart_requester, previous_supervisor_died, requester_note,
+        restart_without_child_reason, resume_after_pause_reason, resume_after_stop_reason,
+        revive_reason, start_reason_env, take_restart_request, upgrade_failed_reason,
+        write_ordered_stop, write_restart_request, HealthKillMark, ServerExit, ServerExitDecision,
     },
     state::{
         log_file, pid_file, read_and_delete_cmd, read_status, restarting_flag, server_port_file,
@@ -101,14 +102,97 @@ pub trait MemoryGuardHook: Send + Sync {
 pub struct NoopMemoryGuardHook;
 impl MemoryGuardHook for NoopMemoryGuardHook {}
 
-/// Hook for the future process-recycle slice (`process-recycle-policy.ts`).
+/// Hook for the process-recycle slice (`process-recycle-policy.ts`).
 pub trait ProcessRecycleHook: Send + Sync {
-    fn on_tick(&self, _supervisor_pid: u32, _server_pid: Option<u32>) {}
+    fn limits(&self) -> recycle::RecycleLimits {
+        recycle::RecycleLimits {
+            supervisor_mb: None,
+            server_mb: None,
+        }
+    }
+    fn evaluate(
+        &self,
+        _now_ms: i64,
+        _supervisor_mb: Option<u64>,
+        _server_mb: Option<u64>,
+        _server_pid: Option<u32>,
+        _activity: Option<&recycle::ServerActivity>,
+    ) -> recycle::RecycleAction {
+        recycle::RecycleAction::None
+    }
+    /// Returns `true` when transitioning to a newly waited-on target so the wait log fires once.
+    fn note_waiting(&self, _target: Option<recycle::RecycleTarget>) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct NoopProcessRecycleHook;
 impl ProcessRecycleHook for NoopProcessRecycleHook {}
+
+/// Live OS-backed `ProcessRecycleHook` installed by `run_supervisor`.
+pub struct LiveProcessRecycleHook {
+    limits: recycle::RecycleLimits,
+    quiet_ms: i64,
+    cooldown_ms: i64,
+    state: Mutex<recycle::RecycleState>,
+    waiting_for: Mutex<Option<recycle::RecycleTarget>>,
+}
+
+impl LiveProcessRecycleHook {
+    pub fn from_env() -> Self {
+        Self {
+            limits: recycle::RecycleLimits {
+                supervisor_mb: recycle::supervisor_recycle_limit_mb(),
+                server_mb: recycle::server_recycle_limit_mb(),
+            },
+            quiet_ms: recycle::recycle_quiet_ms(),
+            cooldown_ms: recycle::recycle_cooldown_ms(),
+            state: Mutex::new(recycle::RecycleState::default()),
+            waiting_for: Mutex::new(None),
+        }
+    }
+}
+
+impl ProcessRecycleHook for LiveProcessRecycleHook {
+    fn limits(&self) -> recycle::RecycleLimits {
+        self.limits
+    }
+
+    fn evaluate(
+        &self,
+        now_ms: i64,
+        supervisor_mb: Option<u64>,
+        server_mb: Option<u64>,
+        server_pid: Option<u32>,
+        activity: Option<&recycle::ServerActivity>,
+    ) -> recycle::RecycleAction {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, action) = recycle::decide_recycle(
+            *st,
+            &recycle::RecycleReadings {
+                now_ms,
+                supervisor_mb,
+                server_mb,
+                server_pid,
+                activity,
+            },
+            self.limits,
+            self.quiet_ms,
+            self.cooldown_ms,
+        );
+        *st = next;
+        action
+    }
+
+    fn note_waiting(&self, target: Option<recycle::RecycleTarget>) -> bool {
+        let mut cur = self.waiting_for.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = target.is_some() && *cur != target;
+        *cur = target;
+        changed
+    }
+}
 
 /// Hook for tunnel / share-host lifecycle actions (`retunnel`, `reshare`).
 pub trait TunnelHook: Send + Sync {
@@ -271,6 +355,12 @@ pub(super) fn write_log_line(home: &Path, level: &str, msg: &str) {
 
 // ─── Runtime state & orchestrator ────────────────────────────────────────────
 
+struct EdgeReplacingInfo {
+    old_pid: u32,
+    private_mb: Option<u64>,
+    reason: &'static str,
+}
+
 struct RuntimeState {
     state: SupervisorState,
     shutting_down: bool,
@@ -286,6 +376,10 @@ struct RuntimeState {
     last_server_crash_ms: i64,
     edge_pid: Option<u32>,
     edge_death_streak: u32,
+    edge_last_private_mb: Option<u64>,
+    edge_replacing: Option<EdgeReplacingInfo>,
+    edge_recycle_watch_abort: Option<tokio::task::AbortHandle>,
+    recycle_in_progress: bool,
     public_port: u16,
     soft_stop_running: bool,
     self_replace_running: bool,
@@ -459,6 +553,10 @@ impl Supervisor {
                 last_server_crash_ms: 0,
                 edge_pid: None,
                 edge_death_streak: 0,
+                edge_last_private_mb: None,
+                edge_replacing: None,
+                edge_recycle_watch_abort: None,
+                recycle_in_progress: false,
                 public_port: 0,
                 soft_stop_running: false,
                 self_replace_running: false,
@@ -672,12 +770,46 @@ impl Supervisor {
                 &format!("adoptEdge: cannot identify the listener on {public_port}; port is occupied and PID {pid} is alive — adopting"),
             );
         }
+        let adopted_private_mb = if let Some(limit_mb) = recycle::edge_recycle_limit_mb() {
+            let private_mb = recycle::read_process_private_mb(pid);
+            if recycle::edge_over_limit(private_mb, Some(limit_mb)) && listener == pid {
+                self.log(
+                    "WARN",
+                    &format!(
+                        "adoptEdge: edge PID {pid} holds {}MB private (limit {limit_mb}MB) — replacing it instead of adopting",
+                        private_mb.unwrap_or(0)
+                    ),
+                );
+                if let Some(pid_t) = parse_positive_pid(&json!(pid)) {
+                    let _ = platform::kill_pid(pid_t);
+                }
+                {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.edge_replacing = Some(EdgeReplacingInfo {
+                        old_pid: pid,
+                        private_mb,
+                        reason: "over its limit at adoption",
+                    });
+                }
+                for _ in 0..20 {
+                    if self.is_port_bindable(public_port, host).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                return false;
+            }
+            private_mb
+        } else {
+            None
+        };
         let lost_to_shutdown = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.hard_shutdown || (inner.shutting_down && inner.state != SupervisorState::Upgrading) {
                 true
             } else {
                 inner.edge_pid = Some(pid);
+                inner.edge_last_private_mb = adopted_private_mb;
                 false
             }
         };
@@ -694,7 +826,7 @@ impl Supervisor {
         true
     }
 
-    async fn spawn_edge(&self, public_port: u16, host: &str) -> std::io::Result<()> {
+    async fn spawn_edge(self: &Arc<Self>, public_port: u16, host: &str) -> std::io::Result<()> {
         let streak = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.hard_shutdown || (inner.shutting_down && inner.state != SupervisorState::Upgrading) {
@@ -735,13 +867,14 @@ impl Supervisor {
             barrier.wait(pid).await;
         }
 
-        let lost_to_shutdown = {
+        let (lost_to_shutdown, replacing) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.hard_shutdown || (inner.shutting_down && inner.state != SupervisorState::Upgrading) {
-                true
+                (true, None)
             } else {
                 inner.edge_pid = pid;
-                false
+                inner.edge_last_private_mb = None;
+                (false, inner.edge_replacing.take())
             }
         };
         if lost_to_shutdown {
@@ -756,16 +889,254 @@ impl Supervisor {
         }
 
         self.update_status_fields(&[("edgePid", json!(pid))]);
-        let level = if streak > 1 { "DEBUG" } else { "INFO" };
-        self.log(
-            level,
-            &format!("Edge forwarder started on {host}:{public_port} (PID: {:?}, detached)", pid),
-        );
-        // Reap exit status asynchronously so the child never sits as a zombie while we run.
+        if let Some(info) = replacing {
+            let mem = match info.private_mb {
+                Some(mb) => format!("{mb}MB private"),
+                None => "private unknown".into(),
+            };
+            let lim = recycle::edge_recycle_limit_mb()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "null".into());
+            self.log(
+                "INFO",
+                &format!(
+                    "Edge forwarder replaced: PID {} ({mem}, limit {lim}MB, {}) \u{2192} PID {:?} on {host}:{public_port}",
+                    info.old_pid, info.reason, pid
+                ),
+            );
+        } else {
+            let level = if streak > 1 { "DEBUG" } else { "INFO" };
+            self.log(
+                level,
+                &format!("Edge forwarder started on {host}:{public_port} (PID: {:?}, detached)", pid),
+            );
+        }
+        // Reap exit status asynchronously; if the edge exited with EDGE_RECYCLE_EXIT_CODE,
+        // spawn its successor immediately rather than waiting for the 10s probe tick.
+        let sup_weak = Arc::downgrade(self);
+        let host_owned = host.to_owned();
         tokio::spawn(async move {
-            let _ = child.wait().await;
+            if let Ok(status) = child.wait().await {
+                if status.code() == Some(recycle::EDGE_RECYCLE_EXIT_CODE) {
+                    if let (Some(sup), Some(spawned_pid)) = (sup_weak.upgrade(), pid) {
+                        sup.replace_recycled_edge(spawned_pid, public_port, host_owned)
+                            .await;
+                    }
+                }
+            }
         });
         Ok(())
+    }
+
+    fn stop_edge_recycle_watch(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = inner.edge_recycle_watch_abort.take() {
+            h.abort();
+        }
+    }
+
+    fn replace_recycled_edge(
+        self: &Arc<Self>,
+        old_pid: u32,
+        public_port: u16,
+        host: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        let sup = self.clone();
+        Box::pin(async move {
+            let should_spawn = {
+                let mut inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.hard_shutdown
+                    || inner.shutting_down
+                    || inner.state == SupervisorState::Upgrading
+                    || inner.edge_pid != Some(old_pid)
+                {
+                    false
+                } else {
+                    inner.edge_pid = None;
+                    inner.edge_death_streak = 0;
+                    if let Some(h) = inner.edge_recycle_watch_abort.take() {
+                        h.abort();
+                    }
+                    let private_mb = inner.edge_last_private_mb;
+                    inner.edge_replacing = Some(EdgeReplacingInfo {
+                        old_pid,
+                        private_mb,
+                        reason: "recycled itself at a quiet moment",
+                    });
+                    true
+                }
+            };
+            if should_spawn {
+                if let Err(e) = sup.spawn_edge(public_port, &host).await {
+                    sup.log("ERROR", &format!("Edge respawn after recycle failed: {e}"));
+                }
+            }
+        })
+    }
+
+    fn read_edge_memory_and_watch(self: &Arc<Self>, pid: u32, public_port: u16, host: String) {
+        let Some(limit_mb) = recycle::edge_recycle_limit_mb() else {
+            return;
+        };
+        let Some(private_mb) = recycle::read_process_private_mb(pid) else {
+            return;
+        };
+        let start_watch = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.edge_pid != Some(pid) {
+                return;
+            }
+            inner.edge_last_private_mb = Some(private_mb);
+            if !recycle::edge_over_limit(Some(private_mb), Some(limit_mb)) {
+                if let Some(h) = inner.edge_recycle_watch_abort.take() {
+                    h.abort();
+                }
+                false
+            } else {
+                inner.edge_recycle_watch_abort.is_none()
+            }
+        };
+        if !start_watch {
+            return;
+        }
+        let sup_weak = Arc::downgrade(self);
+        let handle = tokio::spawn(async move {
+            let tick = Duration::from_millis(recycle::EDGE_RECYCLE_WATCH_MS);
+            loop {
+                tokio::time::sleep(tick).await;
+                let Some(sup) = sup_weak.upgrade() else { break };
+                let still_same = {
+                    let inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    !inner.shutting_down
+                        && inner.state != SupervisorState::Upgrading
+                        && inner.edge_pid == Some(pid)
+                };
+                if !still_same {
+                    sup.stop_edge_recycle_watch();
+                    break;
+                }
+                if !is_pid_running(pid) {
+                    sup.replace_recycled_edge(pid, public_port, host.clone()).await;
+                    break;
+                }
+            }
+        });
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.edge_pid == Some(pid) && inner.edge_recycle_watch_abort.is_none() {
+            inner.edge_recycle_watch_abort = Some(handle.abort_handle());
+        } else {
+            handle.abort();
+        }
+    }
+
+    async fn check_process_recycle(self: &Arc<Self>) {
+        let limits = self.process_recycle.limits();
+        if limits.supervisor_mb.is_none() && limits.server_mb.is_none() {
+            return;
+        }
+        let server_pid = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.recycle_in_progress
+                || inner.hard_shutdown
+                || inner.shutting_down
+                || inner.state != SupervisorState::Running
+            {
+                return;
+            }
+            inner.server_pid
+        };
+        let supervisor_mb = limits
+            .supervisor_mb
+            .and_then(|_| recycle::read_process_private_mb(std::process::id()));
+        let server_mb = limits
+            .server_mb
+            .and_then(|_| server_pid.and_then(recycle::read_process_private_mb));
+        let activity = server_pid.and_then(|pid| recycle::read_server_activity(&self.home, pid));
+        let action = self.process_recycle.evaluate(
+            now_ms(),
+            supervisor_mb,
+            server_mb,
+            server_pid,
+            activity.as_ref(),
+        );
+
+        match action {
+            recycle::RecycleAction::None => {
+                self.process_recycle.note_waiting(None);
+            }
+            recycle::RecycleAction::Wait { target, why } => {
+                if self.process_recycle.note_waiting(Some(target)) {
+                    self.log(
+                        "INFO",
+                        &format!(
+                            "The {} is over its memory limit; recycling it once PPM is quiet ({why})",
+                            target.as_str()
+                        ),
+                    );
+                }
+            }
+            recycle::RecycleAction::Server { detail } => {
+                self.process_recycle.note_waiting(None);
+                let Some(pid) = server_pid else { return };
+                let still_same = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.server_pid == Some(pid) && !inner.shutting_down {
+                        inner.server_restart_requested = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !still_same {
+                    return;
+                }
+                let _ = write_restart_request(
+                    &self.home,
+                    &StartReason {
+                        kind: "recycle".into(),
+                        detail: Some(detail.clone()),
+                        requested_by: None,
+                    },
+                    now_ms(),
+                );
+                self.log(
+                    "WARN",
+                    &format!("Memory recycle: restarting the server, {detail}, and PPM has been quiet"),
+                );
+                self.request_server_shutdown(pid, &format!("memory recycle: {detail}"), 2_000)
+                    .await;
+            }
+            recycle::RecycleAction::Supervisor { detail } => {
+                self.process_recycle.note_waiting(None);
+                {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.recycle_in_progress || inner.shutting_down {
+                        return;
+                    }
+                    inner.recycle_in_progress = true;
+                }
+                let _ = write_restart_request(
+                    &self.home,
+                    &StartReason {
+                        kind: "recycle".into(),
+                        detail: Some(detail.clone()),
+                        requested_by: None,
+                    },
+                    now_ms(),
+                );
+                self.log(
+                    "WARN",
+                    &format!("Memory recycle: replacing the supervisor, {detail}, and PPM has been quiet (tunnel and edge kept)"),
+                );
+                self.clone().self_replace().await;
+                // Only reached when self_replace failed and rolled back.
+                clear_restart_request(&self.home);
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recycle_in_progress = false;
+            }
+        }
     }
 
     async fn spawn_server_child(&self, start: &StartReason) -> std::io::Result<Child> {
@@ -1106,6 +1477,7 @@ impl Supervisor {
         self.tunnel.shutdown(&self);
         self.share_host.shutdown();
         self.cloud_ws.shutdown().await;
+        self.stop_edge_recycle_watch();
 
         if let Some(epid) = cur_edge {
             self.log("INFO", &format!("Killing edge forwarder (PID: {epid})"));
@@ -1839,9 +2211,24 @@ impl Supervisor {
                             &format!("Edge forwarder up again (PID: {pid}) after {prev_streak} deaths in a row"),
                         );
                     }
+                    sup.read_edge_memory_and_watch(pid, port, host);
                 } else {
+                    let last_mb = {
+                        let inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.edge_last_private_mb
+                    };
+                    if recycle::edge_over_limit(last_mb, recycle::edge_recycle_limit_mb()) {
+                        sup.replace_recycled_edge(pid, port, host.clone()).await;
+                        continue;
+                    }
                     let streak = {
                         let mut inner = sup.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(h) = inner.edge_recycle_watch_abort.take() {
+                            h.abort();
+                        }
+                        if inner.edge_pid != Some(pid) {
+                            continue;
+                        }
                         inner.edge_death_streak += 1;
                         inner.edge_pid = None;
                         inner.edge_death_streak
@@ -1866,7 +2253,23 @@ impl Supervisor {
             }
         });
 
-        // 3. Resume-from-sleep wall-clock gap detection + process recycle hook tick
+        // 2b. Process memory recycle loop (Windows / configured limits)
+        let limits = self.process_recycle.limits();
+        if limits.supervisor_mb.is_some() || limits.server_mb.is_some() {
+            let sup = self.clone();
+            tokio::spawn(async move {
+                let interval = Duration::from_millis(recycle::process_recycle_interval_ms());
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if sup.is_hard_shutdown() {
+                        break;
+                    }
+                    sup.check_process_recycle().await;
+                }
+            });
+        }
+
+        // 3. Resume-from-sleep wall-clock gap detection
         let sup = self.clone();
         tokio::spawn(async move {
             let mut last_tick = now_ms();
@@ -1882,7 +2285,8 @@ impl Supervisor {
                 if shutting_down {
                     break;
                 }
-                sup.process_recycle.on_tick(std::process::id(), srv_pid);
+                #[cfg(not(windows))]
+                let _ = srv_pid;
                 #[cfg(windows)]
                 if let Some(pid) = srv_pid {
                     let snap_home = sup.home.clone();
@@ -2310,6 +2714,10 @@ pub async fn run_supervisor(
             last_server_crash_ms: 0,
             edge_pid: None,
             edge_death_streak: 0,
+            edge_last_private_mb: None,
+            edge_replacing: None,
+            edge_recycle_watch_abort: None,
+            recycle_in_progress: false,
             public_port: opts.port,
             soft_stop_running: false,
             self_replace_running: false,
@@ -2321,7 +2729,7 @@ pub async fn run_supervisor(
         shutdown_done_tx,
         skip_backoff: Notify::new(),
         memory_guard: Arc::new(NoopMemoryGuardHook),
-        process_recycle: Arc::new(NoopProcessRecycleHook),
+        process_recycle: Arc::new(LiveProcessRecycleHook::from_env()),
         tunnel: Arc::new(TunnelController::from_env()),
         share_host: Arc::new(ShareHostController::new()),
         cloud_ws: Arc::new(CloudWsController::from_env()),
@@ -3285,6 +3693,10 @@ mod tests {
                 last_server_crash_ms: 0,
                 edge_pid: None,
                 edge_death_streak: 0,
+                edge_last_private_mb: None,
+                edge_replacing: None,
+                edge_recycle_watch_abort: None,
+                recycle_in_progress: false,
                 public_port: port,
                 soft_stop_running: false,
                 self_replace_running: false,

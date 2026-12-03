@@ -435,6 +435,25 @@ impl Chats {
         }
         None
     }
+    /// Count of chats with work that a server restart would cut (`busyChatCount`).
+    pub(crate) fn busy_chat_count(&self) -> usize {
+        let mut busy = 0usize;
+        for handle in self.handles() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            let working = state["phase"] != "idle"
+                || !state["pendingApproval"].is_null()
+                || preview.next_origin.is_some()
+                || !preview.running_tasks.is_empty()
+                || preview.background_followup_active;
+            drop(preview);
+            drop(state);
+            if working {
+                busy += 1;
+            }
+        }
+        busy
+    }
     /// Finds an active chat matching `session_id` (original or canonical thread id) and returns its
     /// canonical id along with any matching pending/queued approval card for `request_id`.
     pub(crate) fn find_pending_card(&self, session_id: &str, request_id: &str) -> Option<(String, Option<Value>)> {

@@ -4,33 +4,95 @@
 //! CRITICAL INVARIANT: this process MUST NEVER spawn any child process, so its listening socket
 //! handle can never be inherited and turned into a Windows zombie port.
 use crate::storage;
+use crate::supervisor::recycle::{
+    edge_over_limit, edge_recycle_check_ms, edge_recycle_limit_mb, read_process_private_mb,
+    should_recycle_edge, EDGE_RECYCLE_CONFIRM_READINGS, EDGE_RECYCLE_EXIT_CODE,
+    EDGE_RECYCLE_QUIET_CONNECTIONS,
+};
 use crate::supervisor::state::server_port_file;
 use std::{
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
+    sync::watch,
 };
 
 const CONNECT_RETRY_MS: u64 = 250;
 const CONNECT_WINDOW_MS: u64 = 5_000;
 
-/// Hook for future Windows edge memory-recycle policy (not implemented in this slice).
-#[allow(dead_code)]
+/// Edge memory-recycle hook (`edge-recycle-policy.ts`).
 pub trait EdgeRecycleHook: Send + Sync {
-    fn on_tick(&self, _open_connections: usize) -> bool {
-        false
+    /// Returns `Some(private_mb)` when the edge should release its port and recycle now.
+    fn on_tick(&self, open_connections: usize) -> Option<u64>;
+}
+
+/// Live OS-backed edge recycle policy (`watchForRecycle` in `edge-forwarder.ts`).
+pub struct LiveEdgeRecycleHook {
+    limit_mb: u64,
+    quiet_connections: usize,
+    confirm_readings: u32,
+    over_streak: AtomicU32,
+    read_private_mb: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+}
+
+impl LiveEdgeRecycleHook {
+    pub fn new(limit_mb: u64) -> Self {
+        Self::with_reader(
+            limit_mb,
+            EDGE_RECYCLE_QUIET_CONNECTIONS,
+            EDGE_RECYCLE_CONFIRM_READINGS,
+            Box::new(|| read_process_private_mb(std::process::id())),
+        )
+    }
+
+    pub fn with_reader(
+        limit_mb: u64,
+        quiet_connections: usize,
+        confirm_readings: u32,
+        read_private_mb: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+    ) -> Self {
+        Self {
+            limit_mb,
+            quiet_connections,
+            confirm_readings,
+            over_streak: AtomicU32::new(0),
+            read_private_mb,
+        }
     }
 }
 
-#[derive(Default)]
-#[allow(dead_code)]
-pub struct NoopEdgeRecycleHook;
-impl EdgeRecycleHook for NoopEdgeRecycleHook {}
+impl EdgeRecycleHook for LiveEdgeRecycleHook {
+    fn on_tick(&self, open_connections: usize) -> Option<u64> {
+        let private_mb = (self.read_private_mb)();
+        let streak = if edge_over_limit(private_mb, Some(self.limit_mb)) {
+            self.over_streak.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.over_streak.store(0, Ordering::Relaxed);
+            0
+        };
+        if streak >= self.confirm_readings
+            && should_recycle_edge(
+                private_mb,
+                open_connections,
+                Some(self.limit_mb),
+                self.quiet_connections,
+            )
+        {
+            private_mb
+        } else {
+            None
+        }
+    }
+}
 
 /// Read `<home>/.server-port` and validate it is a non-zero TCP port.
 pub fn resolve_target_port(home: &Path) -> Option<u16> {
@@ -62,14 +124,42 @@ async fn connect_target_with_retry(home: &Path, window: Duration) -> Option<TcpS
     }
 }
 
-async fn proxy_connection(mut client: TcpStream, home: PathBuf) {
+struct OpenConnGuard(Arc<AtomicUsize>);
+
+impl OpenConnGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for OpenConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn proxy_connection(
+    mut client: TcpStream,
+    home: PathBuf,
+    open_conns: Arc<AtomicUsize>,
+    mut close_rx: watch::Receiver<bool>,
+) {
+    let _guard = OpenConnGuard::acquire(open_conns);
     let _ = client.set_nodelay(true);
-    let Some(mut upstream) =
-        connect_target_with_retry(&home, Duration::from_millis(CONNECT_WINDOW_MS)).await
-    else {
+    let upstream = tokio::select! {
+        biased;
+        _ = close_rx.changed() => return,
+        res = connect_target_with_retry(&home, Duration::from_millis(CONNECT_WINDOW_MS)) => res,
+    };
+    let Some(mut upstream) = upstream else {
         return;
     };
-    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+    tokio::select! {
+        biased;
+        _ = close_rx.changed() => {}
+        _ = copy_bidirectional(&mut client, &mut upstream) => {}
+    }
 }
 
 /// Entry point for `<bin> __edge__ <publicPort> <host>`.
@@ -81,7 +171,37 @@ pub async fn run_edge(home: PathBuf, public_port: u16, host: String) -> storage:
     }
     let ip = parse_bind_ip(&host);
     let listener = TcpListener::bind(SocketAddr::new(ip, public_port)).await?;
-    eprintln!("[edge] Listening on {host}:{public_port}");
+    let limit_mb = edge_recycle_limit_mb();
+    match limit_mb {
+        Some(lim) => eprintln!("[edge] Listening on {host}:{public_port} (recycles above {lim}MB private)"),
+        None => eprintln!("[edge] Listening on {host}:{public_port}"),
+    }
+
+    let open_conns = Arc::new(AtomicUsize::new(0));
+    let (close_tx, close_rx) = watch::channel(false);
+    let (recycle_tx, mut recycle_rx) = watch::channel(false);
+
+    if let Some(lim) = limit_mb {
+        let hook = LiveEdgeRecycleHook::new(lim);
+        let conns = open_conns.clone();
+        let rtx = recycle_tx.clone();
+        let check_ms = edge_recycle_check_ms();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(check_ms));
+            interval.tick().await; // skip immediate tick
+            loop {
+                interval.tick().await;
+                let cur = conns.load(Ordering::Relaxed);
+                if let Some(private_mb) = hook.on_tick(cur) {
+                    eprintln!(
+                        "[edge] Recycling: private {private_mb}MB >= {lim}MB with {cur} open connection(s) — releasing the port for a fresh edge"
+                    );
+                    let _ = rtx.send(true);
+                    break;
+                }
+            }
+        });
+    }
 
     #[cfg(unix)]
     let shutdown = async {
@@ -109,15 +229,31 @@ pub async fn run_edge(home: PathBuf, public_port: u16, host: String) -> storage:
     };
 
     tokio::pin!(shutdown);
+    let mut should_recycle = false;
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
+            Ok(()) = recycle_rx.changed() => {
+                if *recycle_rx.borrow() {
+                    should_recycle = true;
+                    break;
+                }
+            }
             res = listener.accept() => {
                 let Ok((client, _)) = res else { continue };
                 let h = home.clone();
-                tokio::spawn(proxy_connection(client, h));
+                let c = open_conns.clone();
+                let rx = close_rx.clone();
+                tokio::spawn(proxy_connection(client, h, c, rx));
             }
         }
+    }
+    // Release the listening socket and drop open clients before exiting.
+    drop(listener);
+    let _ = close_tx.send(true);
+    if should_recycle {
+        tokio::task::yield_now().await;
+        std::process::exit(EDGE_RECYCLE_EXIT_CODE);
     }
     Ok(())
 }
@@ -149,8 +285,9 @@ mod tests {
         let edge_port = edge_listener.local_addr().unwrap().port();
         let home = dir.path().to_path_buf();
         let task = tokio::spawn(async move {
+            let (_tx, rx) = watch::channel(false);
             if let Ok((client, _)) = edge_listener.accept().await {
-                proxy_connection(client, home).await;
+                proxy_connection(client, home, Arc::new(AtomicUsize::new(0)), rx).await;
             }
         });
 
@@ -166,5 +303,28 @@ mod tests {
 
         let _ = task.await;
         stopped.stop().await;
+    }
+
+    #[test]
+    fn live_edge_recycle_hook_confirms_two_readings_and_respects_quiet_connections() {
+        let reading = Arc::new(std::sync::Mutex::new(Some(1600u64)));
+        let r = reading.clone();
+        let hook = LiveEdgeRecycleHook::with_reader(
+            1536,
+            2,
+            2,
+            Box::new(move || *r.lock().unwrap()),
+        );
+        // 1st over-limit reading: not yet confirmed.
+        assert_eq!(hook.on_tick(0), None);
+        // Dip below limit resets streak.
+        *reading.lock().unwrap() = Some(1500);
+        assert_eq!(hook.on_tick(0), None);
+        // 1st over-limit again, then 2nd with 3 open connections (busy -> defers).
+        *reading.lock().unwrap() = Some(1600);
+        assert_eq!(hook.on_tick(0), None);
+        assert_eq!(hook.on_tick(3), None);
+        // Now 2 open connections (quiet threshold) -> recycles!
+        assert_eq!(hook.on_tick(2), Some(1600));
     }
 }

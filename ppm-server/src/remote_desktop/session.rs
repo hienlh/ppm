@@ -1680,6 +1680,10 @@ impl RemoteDesktopSessionHub {
             });
     }
 
+    pub fn open_sockets_count(&self) -> usize {
+        self.open_sockets.load(Ordering::SeqCst)
+    }
+
     pub async fn start_session(
         &self,
         home: PathBuf,
