@@ -414,6 +414,25 @@ pub(crate) mod win {
             }
             unsafe { TerminateProcess(self.handle.as_raw(), 1) != 0 }
         }
+
+        /// Terminates the pinned process strictly through its owned handle, distinguishing
+        /// "already exited" (`Ok(false)`) from a live termination failure (`Err(os_error)`).
+        pub(crate) fn terminate_checked(&self) -> io::Result<bool> {
+            if !self.is_same_live() {
+                return Ok(false);
+            }
+            if unsafe { TerminateProcess(self.handle.as_raw(), 1) } != 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            let mut exit_code: u32 = 0;
+            if unsafe { GetExitCodeProcess(self.handle.as_raw(), &mut exit_code) } != 0
+                && exit_code != STILL_ACTIVE
+            {
+                return Ok(false);
+            }
+            Err(err)
+        }
     }
 
     pub(crate) struct JobObject(OwnedHandle);

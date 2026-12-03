@@ -96,12 +96,12 @@ try {
   same("signal STOP -> " + sg.ts.status, { s: sg.ts.status, b: unpid("ts", sg.ts) }, { s: sg.rs.status, b: unpid("rs", sg.rs) });
   await Bun.sleep(300);
   same("a stopped child", { s: await stateOf("ts", idv) }, { s: await stateOf("rs", idv) });
-  for (const side of ["ts", "rs"]) sg[side] = await post(side, "/api/system/resources/signal", { pid: idv[side].pid, startedAt: 0, signal: "CONT" });
-  same("signal CONT -> " + sg.ts.status, { s: sg.ts.status, b: unpid("ts", sg.ts) }, { s: sg.rs.status, b: unpid("rs", sg.rs) });
+  for (const side of ["ts", "rs"]) sg[side] = await post(side, "/api/system/resources/signal", { pid: idv[side].pid, startedAt: 0, signal: "CONT", expectName: "sleep.CMD" });
+  same("signal CONT with .CMD expectName -> " + sg.ts.status, { s: sg.ts.status, b: unpid("ts", sg.ts) }, { s: sg.rs.status, b: unpid("rs", sg.rs) });
   await Bun.sleep(300);
   same("a continued child", { s: await stateOf("ts", idv) }, { s: await stateOf("rs", idv) });
-  for (const side of ["ts", "rs"]) sg[side] = await post(side, "/api/system/resources/signal", { pid: idv[side].pid, startedAt: 0, signal: "TERM", tree: false });
-  same("signal TERM -> " + sg.ts.status, { s: sg.ts.status, b: unpid("ts", sg.ts) }, { s: sg.rs.status, b: unpid("rs", sg.rs) });
+  for (const side of ["ts", "rs"]) sg[side] = await post(side, "/api/system/resources/signal", { pid: idv[side].pid, startedAt: 0, signal: "TERM", tree: false, expectName: "SLEEP.bat" });
+  same("signal TERM with .bat expectName -> " + sg.ts.status, { s: sg.ts.status, b: unpid("ts", sg.ts) }, { s: sg.rs.status, b: unpid("rs", sg.rs) });
   check("TERM ended the children", (await exited(idv.ts)) && (await exited(idv.rs)), null);
 
   // a tree: a shell with a sleeping child

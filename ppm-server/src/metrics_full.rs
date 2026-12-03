@@ -1,25 +1,49 @@
 //! The full tier of the resources stream (`?processes=1`): the process table with its per-process rates, the app
-//! grouping, the guard's `protected` flag, and the whole-machine disk and network rates. Linux only, like the host.
+//! grouping, the guard's `protected` flag, and the whole-machine disk and network rates (Linux and Windows).
 //!
-//! Every rule here is the reference's (`system-metrics-tick.ts`, `process-collector-linux.ts`, `process-rows-builder.ts`,
-//! `process-grouping.ts`, `process-cpu-delta.ts`, `process-io-delta.ts`, `rate-delta.ts`). What this build does not
-//! collect — GPUs, per-drive and per-interface devices, fans, the Apps page — is left out of the snapshot rather than
-//! sent as an empty answer: the reference reads an absent `apps` as "this server does not list apps".
+//! Every rule here is the reference's (`system-metrics-tick.ts`, `process-collector-linux.ts`, `process-collector-windows.ts`,
+//! `process-rows-builder.ts`, `process-grouping.ts`, `process-cpu-delta.ts`, `process-io-delta.ts`, `rate-delta.ts`). What
+//! this build does not collect — GPUs, per-drive and per-interface devices, fans, the Apps page — is left out of the snapshot
+//! rather than sent as an empty answer: the reference reads an absent `apps` as "this server does not list apps".
+#[path = "metrics_full_win.rs"]
+pub(crate) mod win_collect;
+
 use crate::basic::appearance::js_trim;
 use crate::basic::system_procs::{allowed, descendants, protected, redact_secrets, Maps, Row};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(any(not(windows), test))]
+use std::fs;
 
 pub(crate) const INTERVAL_MS: u64 = 2000;
 const COMMAND_MAX_UNITS: usize = 160;
 const MAX_PLAUSIBLE_BPS: f64 = 100.0 * 1024.0 * 1024.0 * 1024.0;
-const SIGNALS: [&str; 8] = ["TERM", "KILL", "STOP", "CONT", "HUP", "INT", "USR1", "USR2"];
+const POSIX_SIGNALS: [&str; 8] = ["TERM", "KILL", "STOP", "CONT", "HUP", "INT", "USR1", "USR2"];
+const WIN32_SIGNALS: [&str; 2] = ["TERM", "KILL"];
+#[cfg_attr(windows, allow(dead_code))]
 const UNIT_SUFFIXES: [&str; 5] = [".service", ".scope", ".socket", ".mount", ".swap"];
+
+pub(crate) fn current_platform() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+pub(crate) fn supported_signals(platform: &str) -> &'static [&'static str] {
+    if platform == "win32" {
+        &WIN32_SIGNALS
+    } else {
+        &POSIX_SIGNALS
+    }
+}
 
 /// The last full snapshot any stream produced, which `GET /api/system/resources?processes=1` answers.
 static LATEST: Mutex<Option<Value>> = Mutex::new(None);
@@ -59,6 +83,7 @@ pub(crate) struct Raw {
     ram_mb: f64,
     swap_mb: Option<f64>,
     unit_key: Option<String>,
+    create_time_100ns: u64,
     started_at: i64,
     disk_read: Option<f64>,
     disk_write: Option<f64>,
@@ -66,11 +91,14 @@ pub(crate) struct Raw {
     gpu_mem_mb: Option<f64>,
 }
 
+#[cfg(any(not(windows), test))]
+#[cfg_attr(windows, allow(dead_code))]
 fn read(path: &str) -> Option<String> {
     fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// JS `parseInt(x, 10)`: the digits at the front, or `None` for NaN.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_int(text: &str) -> Option<i64> {
     let t = js_trim(text);
     let (negative, rest) = match t.strip_prefix('-') {
@@ -82,6 +110,7 @@ fn parse_int(text: &str) -> Option<i64> {
     Some(if negative { -n } else { n })
 }
 
+#[cfg(not(windows))]
 struct Stat {
     comm: String,
     ppid: i64,
@@ -92,6 +121,7 @@ struct Stat {
 }
 
 /// `/proc/<pid>/stat`, split on the LAST `)`: a name may hold spaces and parentheses.
+#[cfg(not(windows))]
 fn stat_of(pid: i64) -> Option<Stat> {
     let text = read(&format!("/proc/{pid}/stat"))?;
     let (open, close) = (text.find('(')?, text.rfind(')')?);
@@ -104,6 +134,7 @@ fn stat_of(pid: i64) -> Option<Stat> {
 }
 
 /// `read_bytes` / `write_bytes` from `/proc/<pid>/io`: `None` when neither is there (another user's process refuses).
+#[cfg(not(windows))]
 fn io_of(pid: i64) -> Option<(f64, f64)> {
     let text = read(&format!("/proc/{pid}/io"))?;
     let (mut r, mut w): (Option<f64>, Option<f64>) = (None, None);
@@ -129,6 +160,7 @@ fn io_of(pid: i64) -> Option<(f64, f64)> {
 }
 
 /// `VmSwap` in MB: a kernel thread has no such line, which is 0 swapped, not unknown; an unreadable process is `None`.
+#[cfg(not(windows))]
 fn swap_of(pid: i64) -> Option<f64> {
     let status = read(&format!("/proc/{pid}/status"))?;
     let kb = status
@@ -145,6 +177,7 @@ fn swap_of(pid: i64) -> Option<f64> {
 
 // ---- which Services row owns a pid (`app-cgroup-linux.ts`)
 
+#[cfg_attr(windows, allow(dead_code))]
 fn systemd_hierarchy(cgroup: &str) -> Option<String> {
     for line in cgroup.split('\n') {
         let Some(first) = line.find(':') else { continue };
@@ -158,12 +191,14 @@ fn systemd_hierarchy(cgroup: &str) -> Option<String> {
     None
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn unit_from_cgroup(cgroup: &str) -> Option<String> {
     let path = systemd_hierarchy(cgroup)?;
     path.split('/').filter(|s| !s.is_empty()).rev().find(|s| UNIT_SUFFIXES.iter().any(|suffix| s.ends_with(suffix))).map(str::to_string)
 }
 
 /// `<scope>:<unit>`, or `None` for a pid in no unit or in another user's manager.
+#[cfg_attr(windows, allow(dead_code))]
 fn service_key(cgroup: &str, self_uid: u64) -> Option<String> {
     let unit = unit_from_cgroup(cgroup)?;
     let path = systemd_hierarchy(cgroup).unwrap_or_default();
@@ -177,6 +212,7 @@ fn service_key(cgroup: &str, self_uid: u64) -> Option<String> {
 }
 
 /// The whole table, or `None` when `/proc` cannot be read.
+#[cfg(not(windows))]
 fn read_table() -> Option<Vec<Raw>> {
     let names: Vec<String> = fs::read_dir("/proc").ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let uptime: f64 = read("/proc/uptime")?.split_whitespace().next()?.parse().ok()?;
@@ -207,6 +243,7 @@ fn read_table() -> Option<Vec<Raw>> {
             ram_mb: stat.rss_pages * 4.0 / 1024.0,
             swap_mb: swap_of(pid),
             unit_key: service_key(&read(&format!("/proc/{pid}/cgroup")).unwrap_or_default(), uid),
+            create_time_100ns: 0,
             started_at: if started.is_finite() && started > 0.0 { js_round(started) as i64 } else { 0 },
             disk_read: io.map(|i| i.0),
             disk_write: io.map(|i| i.1),
@@ -220,8 +257,10 @@ fn read_table() -> Option<Vec<Raw>> {
 // ---- per-process GPU, from DRM fdinfo (`gpu-fdinfo-linux.ts`)
 
 /// How far apart the full `/proc` rescans are; in between only the pids already known to hold a DRM fd are re-read.
+#[cfg(not(windows))]
 const DRM_RESCAN_MS: i64 = 10_000;
 
+#[cfg_attr(windows, allow(dead_code))]
 struct DrmClient {
     pdev: String,
     client_id: String,
@@ -232,6 +271,7 @@ struct DrmClient {
 }
 
 /// "74920 KiB" (i915) or a bare byte count (amdgpu).
+#[cfg_attr(windows, allow(dead_code))]
 fn memory_value(value: &str) -> f64 {
     let mut parts = value.split_whitespace();
     let Some(n) = parts.next().and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()) else { return 0.0 };
@@ -244,6 +284,7 @@ fn memory_value(value: &str) -> f64 {
 }
 
 /// One fdinfo file: `None` when it is not a DRM fd, which is nearly all of them.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_drm_fdinfo(text: &str, pid: i64) -> Option<DrmClient> {
     let (mut pdev, mut client_id) = (String::new(), String::new());
     let (mut vram, mut shared) = (0.0, 0.0);
@@ -278,6 +319,7 @@ fn parse_drm_fdinfo(text: &str, pid: i64) -> Option<DrmClient> {
 }
 
 /// Every distinct DRM client, by (pdev, client id); the lowest pid holding one is its owner.
+#[cfg(not(windows))]
 fn collect_drm_clients(only: Option<&[i64]>) -> Vec<DrmClient> {
     let candidates: Vec<i64> = match only {
         Some(pids) => pids.to_vec(),
@@ -312,6 +354,7 @@ fn collect_drm_clients(only: Option<&[i64]>) -> Vec<DrmClient> {
 }
 
 /// Per-process GPU use: engine busy over the wall interval and the memory each process holds.
+#[cfg(not(windows))]
 #[derive(Default)]
 pub(crate) struct Drm {
     /// "<pdev>/<client id>" → engine → cumulative ns, and the clock they were read at.
@@ -320,6 +363,7 @@ pub(crate) struct Drm {
     last_full: i64,
 }
 
+#[cfg(not(windows))]
 impl Drm {
     /// pid → (gpuPct, vramMB + sharedMB). A client absent from the previous read adds no busy time, or a window opened
     /// a moment ago would read as thousands of percent.
@@ -398,6 +442,7 @@ fn sanitize(command: Option<&str>, fallback: &str) -> String {
     out
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct Counter {
     in_bytes: f64,
@@ -410,11 +455,22 @@ pub(crate) struct Counter {
 pub(crate) struct State {
     cpu: Option<(i64, HashMap<String, f64>)>,
     io: Option<(i64, HashMap<String, (Option<f64>, Option<f64>)>)>,
+    #[cfg(not(windows))]
     disk: Option<Counter>,
+    #[cfg(not(windows))]
     net: Option<Counter>,
     /// disk, gpu, net, swap: advertised once measured and never withdrawn.
     columns: [bool; 4],
+    #[cfg(not(windows))]
     drm: Drm,
+    #[cfg(windows)]
+    win_cmds: win_collect::WinCmdCache,
+    #[cfg(windows)]
+    win_gpu: win_collect::GpuUsageState,
+    #[cfg(windows)]
+    win_pdh: Option<win_collect::WinPdhState>,
+    #[cfg(windows)]
+    win_pdh_init: bool,
 }
 
 fn bps(before: Option<f64>, current: Option<f64>, wall_sec: f64) -> Option<f64> {
@@ -446,7 +502,7 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
         }
         kept.push(row);
     }
-    let maps = Maps::of(kept.iter().map(|r| Row { pid: r.pid, ppid: r.ppid, name: r.name.clone(), command: r.command.clone(), started_at: r.started_at }).collect());
+    let maps = Maps::of(kept.iter().map(|r| Row { pid: r.pid, ppid: r.ppid, name: r.name.clone(), command: r.command.clone(), create_time_100ns: r.create_time_100ns, started_at: r.started_at }).collect());
     let pids = protected(&maps);
     // Roots and the guard's set are the same here: this server and the parent that started it.
     let roots = pids.clone();
@@ -508,18 +564,28 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
 
 // ---- grouping
 
-fn is_boundary(p: &Proc) -> bool {
-    p.pid <= 1 || matches!(p.name.to_lowercase().as_str(), "launchd" | "systemd" | "init")
+fn is_boundary(p: &Proc, platform: &str) -> bool {
+    let lower = p.name.to_lowercase();
+    if platform == "win32" {
+        p.pid == 0
+            || p.pid == 4
+            || matches!(
+                lower.as_str(),
+                "services" | "svchost" | "explorer" | "wininit" | "winlogon" | "csrss" | "userinit" | "smss"
+            )
+    } else {
+        p.pid <= 1 || matches!(lower.as_str(), "launchd" | "systemd" | "init")
+    }
 }
 
 /// Climbs `ppid` until the parent is absent, a boundary, or started after the child; the chain runs from `p` upward.
-fn chain<'a>(p: &'a Proc, by_pid: &HashMap<i64, &'a Proc>) -> Vec<&'a Proc> {
+fn chain<'a>(p: &'a Proc, by_pid: &HashMap<i64, &'a Proc>, platform: &str) -> Vec<&'a Proc> {
     let mut out = vec![p];
     let mut visited = HashSet::from([p.pid]);
     let mut cur = p;
     loop {
         let Some(parent) = by_pid.get(&cur.ppid).copied() else { break };
-        if visited.contains(&parent.pid) || is_boundary(parent) {
+        if visited.contains(&parent.pid) || is_boundary(parent, platform) {
             break;
         }
         if parent.started_at != 0 && cur.started_at != 0 && parent.started_at > cur.started_at {
@@ -558,7 +624,12 @@ struct Group<'a> {
     procs: Vec<&'a Proc>,
 }
 
+#[cfg(test)]
 fn group(procs: &[Proc], roots: &HashSet<i64>, self_pid: i64) -> Vec<Value> {
+    group_for_platform(procs, "linux", roots, self_pid)
+}
+
+fn group_for_platform(procs: &[Proc], platform: &str, roots: &HashSet<i64>, self_pid: i64) -> Vec<Value> {
     let by_pid: HashMap<i64, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
     let mut order: Vec<String> = Vec::new();
     let mut members: HashMap<String, Group> = HashMap::new();
@@ -566,7 +637,7 @@ fn group(procs: &[Proc], roots: &HashSet<i64>, self_pid: i64) -> Vec<Value> {
         let (key, label, root_pid) = if p.ppid == -1 {
             (format!("exe:{}", p.name.to_lowercase()), p.name.clone(), None)
         } else {
-            let chain = chain(p, &by_pid);
+            let chain = chain(p, &by_pid, platform);
             // The topmost PPM root in the chain wins, so the supervisor, the server and its children form one group.
             let root = chain.iter().rev().find(|c| roots.contains(&c.pid)).copied().unwrap_or(chain[chain.len() - 1]);
             let label = if roots.contains(&root.pid) { format!("PPM (pid {})", root.pid) } else { root.name.clone() };
@@ -648,6 +719,7 @@ fn process_json(p: &Proc) -> Value {
 
 // ---- whole-machine disk and network counters (`disk-net-collector-linux.ts`, `rate-delta.ts`)
 
+#[cfg_attr(windows, allow(dead_code))]
 fn is_whole_device(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let letters = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase());
@@ -658,6 +730,7 @@ fn is_whole_device(name: &str) -> bool {
         || name.strip_prefix("nvme").and_then(|r| r.split_once('n')).is_some_and(|(c, n)| digits(c) && digits(n))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_diskstats(text: &str) -> Option<(f64, f64)> {
     let (mut read, mut written, mut matched) = (0.0, 0.0, false);
     for line in text.split('\n') {
@@ -673,6 +746,7 @@ fn parse_diskstats(text: &str) -> Option<(f64, f64)> {
     matched.then_some((read * 512.0, written * 512.0))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_net_dev(text: &str) -> Option<(f64, f64)> {
     let (mut rx, mut tx, mut matched) = (0.0, 0.0, false);
     for line in text.split('\n') {
@@ -693,6 +767,7 @@ fn parse_net_dev(text: &str) -> Option<(f64, f64)> {
     matched.then_some((rx, tx))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn delta_rate(delta: f64, dt: f64) -> Option<f64> {
     if !delta.is_finite() {
         return None;
@@ -706,6 +781,7 @@ fn delta_rate(delta: f64, dt: f64) -> Option<f64> {
     (rate <= MAX_PLAUSIBLE_BPS).then_some(rate)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn rate(prev: &Option<Counter>, next: &Counter) -> Value {
     let unavailable = json!({"inBps": 0, "outBps": 0, "available": false});
     let Some(prev) = prev else { return unavailable };
@@ -728,46 +804,116 @@ pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Valu
     let self_pid = std::process::id() as i64;
     let mut processes: Vec<Proc> = Vec::new();
     let mut groups: Vec<Value> = Vec::new();
-    match read_table() {
-        None => warnings.push("Process list unavailable: /proc is not readable".into()),
-        Some(mut rows) => {
-            // Both sources list only the processes using the GPU, so a pid they lack is measured and holds none.
-            let gpu = state.drm.usage(now);
-            for r in rows.iter_mut() {
-                let (pct, mem) = gpu.get(&r.pid).copied().unwrap_or((0.0, 0.0));
-                r.gpu_pct = Some(pct);
-                r.gpu_mem_mb = Some(mem);
-            }
-            state.columns[1] = true;
-            let any_io = rows.iter().any(|r| r.disk_read.is_some());
-            let any_swap = rows.iter().any(|r| r.swap_mb.is_some());
-            let built = build_rows(rows, now, cores, state);
-            warnings.extend(built.warnings);
-            state.columns[0] |= any_io;
-            state.columns[3] |= any_swap;
-            groups = group(&built.processes, &built.roots, self_pid);
-            processes = built.processes;
-        }
-    }
-    let at_sec = now as f64 / 1000.0;
     let mut disk = json!({"inBps": 0, "outBps": 0, "available": false});
     let mut net = disk.clone();
-    match read("/proc/diskstats").and_then(|t| parse_diskstats(&t)) {
-        Some((i, o)) => {
-            let counter = Counter { in_bytes: i, out_bytes: o, at_sec };
-            disk = rate(&state.disk, &counter);
-            state.disk = Some(counter);
+
+    #[cfg(windows)]
+    {
+        if !state.win_pdh_init {
+            state.win_pdh_init = true;
+            state.win_pdh = win_collect::WinPdhState::open();
         }
-        None => warnings.push("Disk throughput unavailable: /proc/diskstats has no whole-device rows".into()),
-    }
-    match read("/proc/net/dev").and_then(|t| parse_net_dev(&t)) {
-        Some((i, o)) => {
-            let counter = Counter { in_bytes: i, out_bytes: o, at_sec };
-            net = rate(&state.net, &counter);
-            state.net = Some(counter);
+        match win_collect::read_windows_full_process_list() {
+            None => warnings.push("Process list unavailable: Windows NtQuerySystemInformation failed".into()),
+            Some(win_rows) => {
+                let commands = win_collect::resolve_cached_commands(
+                    &win_rows,
+                    now,
+                    &mut state.win_cmds,
+                    win_collect::read_process_command_line,
+                );
+                let mut started_at_by_pid: HashMap<i64, i64> = HashMap::with_capacity(win_rows.len());
+                for w in &win_rows {
+                    started_at_by_pid.entry(w.pid).or_insert(w.started_at);
+                }
+                let pdh = match state.win_pdh.as_mut() {
+                    Some(pdh) => pdh.collect(&started_at_by_pid, &mut state.win_gpu),
+                    None => win_collect::WinPdhTick {
+                        disk: disk.clone(),
+                        net: net.clone(),
+                        gpu_present: false,
+                        gpu_pct: HashMap::new(),
+                        gpu_mem_mb: HashMap::new(),
+                        warnings: vec!["Windows performance counters unavailable (PdhOpenQueryW failed)".into()],
+                    },
+                };
+                disk = pdh.disk;
+                net = pdh.net;
+                warnings.extend(pdh.warnings);
+
+                let rows: Vec<Raw> = win_rows
+                    .into_iter()
+                    .zip(commands)
+                    .map(|(w, command)| Raw {
+                        pid: w.pid,
+                        ppid: w.ppid,
+                        name: w.name,
+                        command,
+                        cpu_ms: w.cpu_ms,
+                        ram_mb: w.ram_mb,
+                        swap_mb: None,
+                        unit_key: None,
+                        create_time_100ns: w.create_time_100ns,
+                        started_at: w.started_at,
+                        disk_read: Some(w.disk_read),
+                        disk_write: Some(w.disk_write),
+                        gpu_pct: pdh.gpu_present.then(|| pdh.gpu_pct.get(&w.pid).copied().unwrap_or(0.0)),
+                        gpu_mem_mb: pdh.gpu_present.then(|| pdh.gpu_mem_mb.get(&w.pid).copied().unwrap_or(0.0)),
+                    })
+                    .collect();
+                let any_io = rows.iter().any(|r| r.disk_read.is_some());
+                let built = build_rows(rows, now, cores, state);
+                warnings.extend(built.warnings);
+                state.columns[0] |= any_io;
+                state.columns[1] |= pdh.gpu_present;
+                groups = group_for_platform(&built.processes, "win32", &built.roots, self_pid);
+                processes = built.processes;
+            }
         }
-        None => warnings.push("Network throughput unavailable: /proc/net/dev unreadable".into()),
     }
+
+    #[cfg(not(windows))]
+    {
+        match read_table() {
+            None => warnings.push("Process list unavailable: /proc is not readable".into()),
+            Some(mut rows) => {
+                // Both sources list only the processes using the GPU, so a pid they lack is measured and holds none.
+                let gpu = state.drm.usage(now);
+                for r in rows.iter_mut() {
+                    let (pct, mem) = gpu.get(&r.pid).copied().unwrap_or((0.0, 0.0));
+                    r.gpu_pct = Some(pct);
+                    r.gpu_mem_mb = Some(mem);
+                }
+                state.columns[1] = true;
+                let any_io = rows.iter().any(|r| r.disk_read.is_some());
+                let any_swap = rows.iter().any(|r| r.swap_mb.is_some());
+                let built = build_rows(rows, now, cores, state);
+                warnings.extend(built.warnings);
+                state.columns[0] |= any_io;
+                state.columns[3] |= any_swap;
+                groups = group_for_platform(&built.processes, current_platform(), &built.roots, self_pid);
+                processes = built.processes;
+            }
+        }
+        let at_sec = now as f64 / 1000.0;
+        match read("/proc/diskstats").and_then(|t| parse_diskstats(&t)) {
+            Some((i, o)) => {
+                let counter = Counter { in_bytes: i, out_bytes: o, at_sec };
+                disk = rate(&state.disk, &counter);
+                state.disk = Some(counter);
+            }
+            None => warnings.push("Disk throughput unavailable: /proc/diskstats has no whole-device rows".into()),
+        }
+        match read("/proc/net/dev").and_then(|t| parse_net_dev(&t)) {
+            Some((i, o)) => {
+                let counter = Counter { in_bytes: i, out_bytes: o, at_sec };
+                net = rate(&state.net, &counter);
+                state.net = Some(counter);
+            }
+            None => warnings.push("Network throughput unavailable: /proc/net/dev unreadable".into()),
+        }
+    }
+
     let count = processes.len();
     snapshot["tier"] = json!("full");
     snapshot["intervalMs"] = json!(INTERVAL_MS);
@@ -779,7 +925,7 @@ pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Valu
     snapshot["processColumns"] = json!({"disk": state.columns[0], "gpu": state.columns[1], "net": state.columns[2], "swap": state.columns[3]});
     snapshot["total"]["processCount"] = json!(count);
     snapshot["warnings"] = json!(warnings);
-    snapshot["signals"] = json!(SIGNALS);
+    snapshot["signals"] = json!(supported_signals(current_platform()));
     *LATEST.lock().unwrap() = Some(snapshot.clone());
     snapshot
 }
@@ -903,5 +1049,292 @@ mod tests {
     fn an_empty_value_prints_like_json() {
         assert_eq!(num(5.0).to_string(), "5");
         assert_eq!(num(0.1).to_string(), "0.1");
+    }
+
+    #[test]
+    fn windows_supported_signals_and_grouping_boundaries_match_ts_oracle() {
+        assert_eq!(supported_signals("win32"), &["TERM", "KILL"]);
+        assert_eq!(supported_signals("linux"), &POSIX_SIGNALS);
+
+        // Explorer, svchost, services, PID 4 are grouping boundaries on Windows;
+        // WindowsTerminal is NOT a boundary, and PPM splits out of it.
+        let procs = vec![
+            proc(4, 0, "System", 0.0, 2.0, 1),
+            proc(100, 4, "services", 0.0, 10.0, 2),
+            proc(200, 100, "svchost", 0.1, 20.0, 3),
+            proc(300, 200, "explorer", 0.5, 40.0, 4),
+            proc(400, 300, "WindowsTerminal", 1.0, 50.0, 5),
+            proc(401, 400, "pwsh", 0.2, 15.0, 6),
+            proc(402, 401, "ppm-server", 3.0, 80.0, 7),
+            proc(403, 402, "node", 1.0, 30.0, 8),
+            proc(500, 300, "chrome", 2.0, 100.0, 9),
+            proc(501, 500, "chrome", 1.5, 60.0, 10),
+        ];
+        let roots = HashSet::from([402]);
+        let groups = group_for_platform(&procs, "win32", &roots, 402);
+        let by_label: HashMap<&str, &Value> = groups
+            .iter()
+            .map(|g| (g["label"].as_str().unwrap(), g))
+            .collect();
+        assert_eq!(by_label["PPM (this server)"]["pids"], json!([402, 403]));
+        assert_eq!(by_label["WindowsTerminal"]["pids"], json!([400, 401]));
+        assert_eq!(by_label["chrome"]["pids"], json!([500, 501]));
+        assert_eq!(by_label["chrome"]["rootPid"], json!(500));
+        assert_eq!(by_label["explorer"]["pids"], json!([300]));
+        assert_eq!(by_label["svchost"]["pids"], json!([200]));
+    }
+
+    #[test]
+    fn windows_full_process_list_parser_decodes_all_fields_and_skips_idle() {
+        use win_collect::*;
+        let base_addr: u64 = 0x2000_0000;
+        let name_node: Vec<u16> = "Node.EXE".encode_utf16().collect();
+        let name_node_bytes = name_node.len() * 2;
+        let s0 = SPI_MIN_SIZE; // PID 0 Idle (must be skipped)
+        let s1 = SPI_MIN_SIZE; // PID 4 System (empty image name -> "System")
+        let s2 = SPI_MIN_SIZE + name_node_bytes; // PID 42 Node.EXE
+        let mut buf = vec![0u8; s0 + s1 + s2];
+
+        // Entry 0: PID 0 (Idle)
+        buf[SPI_NEXT..SPI_NEXT + 4].copy_from_slice(&(s0 as u32).to_le_bytes());
+        buf[SPI_PID..SPI_PID + 8].copy_from_slice(&0u64.to_le_bytes());
+
+        // Entry 1: PID 4 (System, empty ImageName)
+        buf[s0 + SPI_NEXT..s0 + SPI_NEXT + 4].copy_from_slice(&(s1 as u32).to_le_bytes());
+        buf[s0 + SPI_PID..s0 + SPI_PID + 8].copy_from_slice(&4u64.to_le_bytes());
+        buf[s0 + SPI_WORKING_SET..s0 + SPI_WORKING_SET + 8]
+            .copy_from_slice(&(4 * 1024 * 1024u64).to_le_bytes());
+
+        // Entry 2: PID 42, PPID 10, "Node.EXE"
+        let at2 = s0 + s1;
+        let created = WIN_EPOCH_TICKS + 1_700_000_000_000i64 * 10_000;
+        buf[at2 + SPI_CREATE_TIME..at2 + SPI_CREATE_TIME + 8].copy_from_slice(&created.to_le_bytes());
+        buf[at2 + SPI_USER_TIME..at2 + SPI_USER_TIME + 8].copy_from_slice(&(250_000i64).to_le_bytes()); // 25 ms
+        buf[at2 + SPI_KERNEL_TIME..at2 + SPI_KERNEL_TIME + 8].copy_from_slice(&(750_000i64).to_le_bytes()); // 75 ms
+        buf[at2 + SPI_IMAGE_NAME_LENGTH..at2 + SPI_IMAGE_NAME_LENGTH + 2]
+            .copy_from_slice(&(name_node_bytes as u16).to_le_bytes());
+        let name_off = at2 + SPI_MIN_SIZE;
+        buf[at2 + SPI_IMAGE_NAME_BUFFER..at2 + SPI_IMAGE_NAME_BUFFER + 8]
+            .copy_from_slice(&(base_addr + name_off as u64).to_le_bytes());
+        buf[at2 + SPI_PID..at2 + SPI_PID + 8].copy_from_slice(&42u64.to_le_bytes());
+        buf[at2 + SPI_PARENT_PID..at2 + SPI_PARENT_PID + 8].copy_from_slice(&10u64.to_le_bytes());
+        buf[at2 + SPI_WORKING_SET..at2 + SPI_WORKING_SET + 8]
+            .copy_from_slice(&(128 * 1024 * 1024u64).to_le_bytes());
+        buf[at2 + SPI_PRIVATE_BYTES..at2 + SPI_PRIVATE_BYTES + 8]
+            .copy_from_slice(&(64 * 1024 * 1024u64).to_le_bytes());
+        buf[at2 + SPI_READ_TRANSFER..at2 + SPI_READ_TRANSFER + 8]
+            .copy_from_slice(&123_456u64.to_le_bytes());
+        buf[at2 + SPI_WRITE_TRANSFER..at2 + SPI_WRITE_TRANSFER + 8]
+            .copy_from_slice(&654_321u64.to_le_bytes());
+        for (i, u) in name_node.iter().enumerate() {
+            buf[name_off + i * 2..name_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+
+        let parsed = parse_windows_full_process_list(&buf, base_addr);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].pid, 4);
+        assert_eq!(parsed[0].name, "System");
+        assert_eq!(parsed[0].ram_mb, 4.0);
+        assert_eq!(parsed[1].pid, 42);
+        assert_eq!(parsed[1].ppid, 10);
+        assert_eq!(parsed[1].name, "Node"); // original case preserved, .EXE stripped
+        assert_eq!(parsed[1].cpu_ms, 100.0);
+        assert_eq!(parsed[1].ram_mb, 128.0);
+        assert_eq!(parsed[1].private_mb, 64.0);
+        assert_eq!(parsed[1].started_at, 1_700_000_000_000);
+        assert_eq!(parsed[1].create_time_100ns, created as u64);
+        assert_eq!(parsed[1].disk_read, 123_456.0);
+        assert_eq!(parsed[1].disk_write, 654_321.0);
+    }
+
+    #[test]
+    fn windows_unicode_string_nic_filter_gpu_percents_and_cmd_cache() {
+        use win_collect::*;
+
+        // UNICODE_STRING parser
+        let base: u64 = 0x3000_0000;
+        let cmd_u16: Vec<u16> = "node --token=secret app.js\0".encode_utf16().collect();
+        let byte_len = cmd_u16.len() * 2;
+        let mut ubuf = vec![0u8; 16 + byte_len];
+        ubuf[0..2].copy_from_slice(&(byte_len as u16).to_le_bytes());
+        ubuf[8..16].copy_from_slice(&(base + 16).to_le_bytes());
+        for (i, u) in cmd_u16.iter().enumerate() {
+            ubuf[16 + i * 2..16 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(parse_unicode_string_buf(&ubuf, base).as_deref(), Some("node --token=secret app.js"));
+        assert_eq!(parse_unicode_string_buf(&ubuf, base + 4096), None); // out-of-bounds pointer
+        assert_eq!(parse_unicode_string_buf(&[0u8; 8], base), None);
+
+        // NIC exclusions
+        assert!(is_excluded_windows_nic("Loopback Pseudo-Interface 1"));
+        assert!(is_excluded_windows_nic("isatap.{1234}"));
+        assert!(is_excluded_windows_nic("Teredo Tunneling Pseudo-Interface"));
+        assert!(!is_excluded_windows_nic("Red Hat VirtIO Ethernet Adapter"));
+        assert!(!is_excluded_windows_nic("Tailscale Tunnel"));
+
+        // GPU instance PID parsing and max-engine busy % delta
+        assert_eq!(
+            pid_from_gpu_instance_name("pid_29876_luid_0x00000000_0x0000A1B2_phys_0_eng_3_engtype_3D"),
+            Some(29876)
+        );
+        assert_eq!(pid_from_gpu_instance_name("luid_0x0_pid_42_phys_0"), Some(42));
+        assert_eq!(pid_from_gpu_instance_name("pid_0_luid_0x0"), None);
+        assert_eq!(pid_from_gpu_instance_name("no_pid_here"), None);
+
+        let e3d = "pid_100_luid_0_phys_0_eng_0_engtype_3D".to_string();
+        let ecopy = "pid_100_luid_0_phys_0_eng_1_engtype_Copy".to_string();
+        let (p1, s1) = compute_gpu_percents(
+            &GpuUsageState::default(),
+            &[
+                GpuEngineSample { pid: 100, engine: e3d.clone(), busy_100ns: 1_000_000.0, at_sec: 10.0 },
+                GpuEngineSample { pid: 100, engine: ecopy.clone(), busy_100ns: 2_000_000.0, at_sec: 10.0 },
+            ],
+            |pid| (pid == 100).then_some(5000),
+        );
+        assert_eq!(p1.get(&100), Some(&0.0)); // first observation is 0
+        let (p2, s2) = compute_gpu_percents(
+            &s1,
+            &[
+                // +5_000_000 100ns over 2s = 25%
+                GpuEngineSample { pid: 100, engine: e3d.clone(), busy_100ns: 6_000_000.0, at_sec: 12.0 },
+                // +12_000_000 100ns over 2s = 60% (busiest engine wins)
+                GpuEngineSample { pid: 100, engine: ecopy.clone(), busy_100ns: 14_000_000.0, at_sec: 12.0 },
+            ],
+            |pid| (pid == 100).then_some(5000),
+        );
+        assert_eq!(p2.get(&100), Some(&60.0));
+        // PID reuse (started_at changed) resets baseline to 0.
+        let (p3, _) = compute_gpu_percents(
+            &s2,
+            &[GpuEngineSample { pid: 100, engine: ecopy, busy_100ns: 20_000_000.0, at_sec: 14.0 }],
+            |pid| (pid == 100).then_some(9999),
+        );
+        assert_eq!(p3.get(&100), Some(&0.0));
+        // Zero baseline is preserved across the native PDH collector boundary:
+        // raw first_value 0 -> 5_000_000 busy ticks over 1 s = 50%.
+        let e0 = "pid_200_luid_0_phys_0_eng_0_engtype_3D".to_string();
+        let ts1: u64 = 1_000_000_000; // 100.0 s in 100 ns ticks
+        let ts2: u64 = 1_010_000_000; // 101.0 s in 100 ns ticks
+        let raw0 = win_collect::gpu_engine_sample_from_raw(
+            e0.clone(),
+            (ts1 >> 32) as u32,
+            ts1 as u32,
+            0,
+        )
+        .expect("busy == 0 raw PDH counter must retain baseline");
+        let raw1 = win_collect::gpu_engine_sample_from_raw(
+            e0.clone(),
+            (ts2 >> 32) as u32,
+            ts2 as u32,
+            5_000_000,
+        )
+        .expect("busy == 5_000_000 raw PDH counter");
+        assert!(win_collect::gpu_engine_sample_from_raw(e0.clone(), 0, 0, 0).is_none());
+        assert!(win_collect::gpu_engine_sample_from_raw(e0, (ts1 >> 32) as u32, ts1 as u32, -1).is_none());
+        let (z1, zs1) = compute_gpu_percents(
+            &GpuUsageState::default(),
+            &[raw0],
+            |pid| (pid == 200).then_some(7000),
+        );
+        assert_eq!(z1.get(&200), Some(&0.0));
+        let (z2, _) = compute_gpu_percents(
+            &zs1,
+            &[raw1],
+            |pid| (pid == 200).then_some(7000),
+        );
+        assert_eq!(z2.get(&200), Some(&50.0));
+
+        assert_eq!(gpu_mem_bytes_to_mb(512.0 * 1024.0 * 1024.0), 512.0);
+
+        // Command-line cache: caches hits and negative results, invalidates on reuse and after 30 s.
+        let make_row = |pid: i64, started_at: i64| WinRawProcess {
+            pid,
+            ppid: 1,
+            name: "app".into(),
+            cpu_ms: 0.0,
+            ram_mb: 1.0,
+            private_mb: 1.0,
+            create_time_100ns: started_at as u64,
+            started_at,
+            disk_read: 0.0,
+            disk_write: 0.0,
+        };
+        let mut cache = WinCmdCache::default();
+        let mut calls = Vec::new();
+        let rows1 = vec![make_row(10, 1000), make_row(20, 2000)];
+        let c1 = resolve_cached_commands(&rows1, 10_000, &mut cache, |pid, _| {
+            calls.push(pid);
+            (pid == 10).then(|| "app --flag".into())
+        });
+        assert_eq!(c1, vec![Some("app --flag".into()), None]);
+        assert_eq!(calls, vec![10, 20]);
+
+        // 2 s later: neither PID is re-probed (including access-denied PID 20).
+        calls.clear();
+        let c2 = resolve_cached_commands(&rows1, 12_000, &mut cache, |pid, _| {
+            calls.push(pid);
+            None
+        });
+        assert_eq!(c2, vec![Some("app --flag".into()), None]);
+        assert!(calls.is_empty());
+
+        // PID 10 recycled (started_at changed): re-probed immediately.
+        let rows_reused = vec![make_row(10, 9999), make_row(20, 2000)];
+        let c3 = resolve_cached_commands(&rows_reused, 14_000, &mut cache, |pid, _| {
+            calls.push(pid);
+            Some("new-app".into())
+        });
+        assert_eq!(c3, vec![Some("new-app".into()), None]);
+        assert_eq!(calls, vec![10]);
+
+        // After 30 s refresh window: all PIDs re-probed.
+        calls.clear();
+        let _ = resolve_cached_commands(&rows_reused, 45_000, &mut cache, |pid, _| {
+            calls.push(pid);
+            None
+        });
+        assert_eq!(calls, vec![10, 20]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_full_tick_collects_live_processes_commands_and_counters() {
+        let baseline = crate::metrics::cpus().expect("cpus");
+        let (light1, cpus1) = crate::metrics::sample(&baseline, "test-cpu").expect("sample 1");
+        let cores = cpus1.len().saturating_sub(1);
+        let mut state = State::default();
+        let snap1 = tick(light1, cores, &mut state);
+        assert_eq!(snap1["tier"], "full");
+        assert_eq!(snap1["signals"], json!(["TERM", "KILL"]));
+        let procs1 = snap1["processes"].as_array().expect("processes array");
+        assert!(procs1.len() > 5, "expected live Windows processes, got {}", procs1.len());
+        assert_eq!(snap1["system"]["processCount"], json!(procs1.len()));
+        assert_eq!(snap1["system"]["disk"]["available"], json!(false));
+        assert_eq!(snap1["system"]["net"]["available"], json!(false));
+        assert!(!procs1.iter().any(|p| p["pid"] == json!(0)), "PID 0 idle must be excluded");
+
+        let self_pid = i64::from(std::process::id());
+        let me = procs1
+            .iter()
+            .find(|p| p["pid"] == json!(self_pid))
+            .expect("self process in snapshot");
+        assert_eq!(me["protected"], json!(true));
+        assert_eq!(me["ppm"], json!(true));
+        assert!(me["ramMB"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(me["startedAt"].as_i64().unwrap_or(0) > 1_500_000_000_000);
+        assert!(!me["command"].as_str().unwrap_or("").is_empty());
+        if let Some(sys) = procs1.iter().find(|p| p["pid"] == json!(4)) {
+            assert_eq!(sys["protected"], json!(true));
+        }
+        assert_eq!(snap1["processColumns"]["disk"], json!(true));
+        assert_eq!(snap1["processColumns"]["net"], json!(false));
+        assert_eq!(snap1["processColumns"]["swap"], json!(false));
+        let groups1 = snap1["groups"].as_array().expect("groups");
+        assert!(groups1.iter().any(|g| g["label"] == json!("PPM (this server)")));
+
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let (light2, _) = crate::metrics::sample(&cpus1, "test-cpu").expect("sample 2");
+        let snap2 = tick(light2, cores, &mut state);
+        assert_eq!(snap2["system"]["disk"]["available"], json!(true), "snap2={}", snap2["system"]);
     }
 }
