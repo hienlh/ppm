@@ -280,6 +280,26 @@ pub(crate) fn pid_from_gpu_instance_name(name: &str) -> Option<i64> {
     None
 }
 
+/// Decodes a raw PDH GPU Engine counter item into a `GpuEngineSample`, retaining `first_value == 0`
+/// baselines (matching TS `gpu-process-usage-windows.ts::parseGpuLines`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn gpu_engine_sample_from_raw(
+    name: String,
+    time_stamp_high: u32,
+    time_stamp_low: u32,
+    first_value: i64,
+) -> Option<GpuEngineSample> {
+    let pid = pid_from_gpu_instance_name(&name)?;
+    let ts_100ns = ((u64::from(time_stamp_high) << 32) | u64::from(time_stamp_low)) as f64;
+    let busy = first_value as f64;
+    (ts_100ns > 0.0 && busy >= 0.0).then_some(GpuEngineSample {
+        pid,
+        engine: name,
+        busy_100ns: busy,
+        at_sec: ts_100ns / HUNDRED_NS_PER_SEC,
+    })
+}
+
 /// Cumulative GPU engine busy counters -> per-PID busy %, taking the busiest engine per PID
 /// clamped to `0.0..=100.0` (`computeGpuPercents` in `gpu-process-usage-windows.ts`).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -930,20 +950,13 @@ mod imp {
                     gpu_present = true;
                 }
                 for (name, raw) in items {
-                    let Some(pid) = pid_from_gpu_instance_name(&name) else {
-                        continue;
-                    };
-                    let ts_100ns =
-                        ((u64::from(raw.time_stamp_high) << 32) | u64::from(raw.time_stamp_low))
-                            as f64;
-                    let busy = raw.first_value as f64;
-                    if ts_100ns > 0.0 && busy > 0.0 {
-                        engines.push(GpuEngineSample {
-                            pid,
-                            engine: name,
-                            busy_100ns: busy,
-                            at_sec: ts_100ns / HUNDRED_NS_PER_SEC,
-                        });
+                    if let Some(sample) = gpu_engine_sample_from_raw(
+                        name,
+                        raw.time_stamp_high,
+                        raw.time_stamp_low,
+                        raw.first_value,
+                    ) {
+                        engines.push(sample);
                     }
                 }
             }

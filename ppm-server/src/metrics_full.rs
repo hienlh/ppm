@@ -1210,6 +1210,40 @@ mod tests {
             |pid| (pid == 100).then_some(9999),
         );
         assert_eq!(p3.get(&100), Some(&0.0));
+        // Zero baseline is preserved across the native PDH collector boundary:
+        // raw first_value 0 -> 5_000_000 busy ticks over 1 s = 50%.
+        let e0 = "pid_200_luid_0_phys_0_eng_0_engtype_3D".to_string();
+        let ts1: u64 = 1_000_000_000; // 100.0 s in 100 ns ticks
+        let ts2: u64 = 1_010_000_000; // 101.0 s in 100 ns ticks
+        let raw0 = win_collect::gpu_engine_sample_from_raw(
+            e0.clone(),
+            (ts1 >> 32) as u32,
+            ts1 as u32,
+            0,
+        )
+        .expect("busy == 0 raw PDH counter must retain baseline");
+        let raw1 = win_collect::gpu_engine_sample_from_raw(
+            e0.clone(),
+            (ts2 >> 32) as u32,
+            ts2 as u32,
+            5_000_000,
+        )
+        .expect("busy == 5_000_000 raw PDH counter");
+        assert!(win_collect::gpu_engine_sample_from_raw(e0.clone(), 0, 0, 0).is_none());
+        assert!(win_collect::gpu_engine_sample_from_raw(e0, (ts1 >> 32) as u32, ts1 as u32, -1).is_none());
+        let (z1, zs1) = compute_gpu_percents(
+            &GpuUsageState::default(),
+            &[raw0],
+            |pid| (pid == 200).then_some(7000),
+        );
+        assert_eq!(z1.get(&200), Some(&0.0));
+        let (z2, _) = compute_gpu_percents(
+            &zs1,
+            &[raw1],
+            |pid| (pid == 200).then_some(7000),
+        );
+        assert_eq!(z2.get(&200), Some(&50.0));
+
         assert_eq!(gpu_mem_bytes_to_mb(512.0 * 1024.0 * 1024.0), 512.0);
 
         // Command-line cache: caches hits and negative results, invalidates on reuse and after 30 s.

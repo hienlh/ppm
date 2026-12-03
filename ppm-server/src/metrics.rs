@@ -254,6 +254,49 @@ mod darwin_host {
         };
         Ok((total_bytes / 1024, avail_bytes / 1024))
     }
+
+    pub(super) fn uptime_sec() -> Option<u64> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Timeval {
+            tv_sec: i64,
+            tv_usec: i32,
+            _pad: i32,
+        }
+        let mut tv = Timeval::default();
+        let mut len = std::mem::size_of::<Timeval>();
+        let rc = unsafe {
+            sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&mut tv as *mut Timeval).cast::<c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len < std::mem::size_of::<i64>() {
+            return None;
+        }
+        let now_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_micros();
+        super::uptime_sec_from_boottime(tv.tv_sec, tv.tv_usec, now_us)
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn uptime_sec_from_boottime(boot_sec: i64, boot_usec: i32, now_us: u128) -> Option<u64> {
+    if boot_sec <= 0 {
+        return None;
+    }
+    let boot_us = u128::try_from(boot_sec)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(u128::try_from(boot_usec.max(0)).ok()?)?;
+    let elapsed_us = now_us.saturating_sub(boot_us);
+    let secs = u64::try_from(elapsed_us.saturating_add(500_000) / 1_000_000).ok()?;
+    (secs > 0).then_some(secs)
 }
 
 #[cfg(target_os = "macos")]
@@ -628,7 +671,11 @@ fn host_uptime_sec() -> Option<u64> {
     {
         win_host::uptime_sec()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        darwin_host::uptime_sec()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -948,6 +995,12 @@ Committed_AS:    6291456 kB
         let mut zero_ps = buf;
         zero_ps[PERF_PAGE_SIZE..PERF_PAGE_SIZE + 8].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(parse_performance_information(&zero_ps), None);
+
+        // macOS kern.boottime -> rounded uptime seconds (matches TS Math.round(os.uptime())).
+        assert_eq!(uptime_sec_from_boottime(1000, 0, 1_123_400_000), Some(123));
+        assert_eq!(uptime_sec_from_boottime(1000, 0, 1_123_600_000), Some(124));
+        assert_eq!(uptime_sec_from_boottime(0, 0, 1_123_600_000), None);
+        assert_eq!(uptime_sec_from_boottime(1000, 0, 1_000_200_000), None);
     }
 
     #[cfg(windows)]

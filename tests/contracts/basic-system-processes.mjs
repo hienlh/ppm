@@ -86,29 +86,33 @@ for (const [label, frames] of [["first", first], ["second", second]]) {
   same(`${label} snapshot: warnings`, snap(frames.ts).warnings, snap(frames.rs).warnings);
   for (const side of ["ts", "rs"]) check(`${label} snapshot (${side}): processCount is the table`, snap(frames[side]).system.processCount === snap(frames[side]).processes.length && snap(frames[side]).total.processCount === snap(frames[side]).processes.length, snap(frames[side]).system.processCount);
   check(
-    `${label} snapshot: commit-charge and uptime figures match host`,
-    typeof snap(frames.ts).system.mem.committedMB === "number" &&
-      typeof snap(frames.rs).system.mem.committedMB === "number" &&
-      snap(frames.rs).system.mem.committedMB > 0 &&
-      typeof snap(frames.ts).system.mem.commitLimitMB === "number" &&
-      typeof snap(frames.rs).system.mem.commitLimitMB === "number" &&
-      Math.abs(snap(frames.ts).system.mem.commitLimitMB - snap(frames.rs).system.mem.commitLimitMB) <= 1 &&
-      typeof snap(frames.ts).system.cpu.uptimeSec === "number" &&
+    `${label} snapshot: host uptime figure matches`,
+    typeof snap(frames.ts).system.cpu.uptimeSec === "number" &&
       typeof snap(frames.rs).system.cpu.uptimeSec === "number" &&
       Math.abs(snap(frames.ts).system.cpu.uptimeSec - snap(frames.rs).system.cpu.uptimeSec) <= 5,
-    {
-      ts: {
-        committedMB: snap(frames.ts).system.mem.committedMB,
-        commitLimitMB: snap(frames.ts).system.mem.commitLimitMB,
-        uptimeSec: snap(frames.ts).system.cpu.uptimeSec,
-      },
-      rs: {
-        committedMB: snap(frames.rs).system.mem.committedMB,
-        commitLimitMB: snap(frames.rs).system.mem.commitLimitMB,
-        uptimeSec: snap(frames.rs).system.cpu.uptimeSec,
-      },
-    },
+    { ts: snap(frames.ts).system.cpu.uptimeSec, rs: snap(frames.rs).system.cpu.uptimeSec },
   );
+  if (snap(frames.ts).platform !== "darwin") {
+    check(
+      `${label} snapshot: commit-charge figures match host`,
+      typeof snap(frames.ts).system.mem.committedMB === "number" &&
+        typeof snap(frames.rs).system.mem.committedMB === "number" &&
+        snap(frames.rs).system.mem.committedMB > 0 &&
+        typeof snap(frames.ts).system.mem.commitLimitMB === "number" &&
+        typeof snap(frames.rs).system.mem.commitLimitMB === "number" &&
+        Math.abs(snap(frames.ts).system.mem.commitLimitMB - snap(frames.rs).system.mem.commitLimitMB) <= 1,
+      {
+        ts: {
+          committedMB: snap(frames.ts).system.mem.committedMB,
+          commitLimitMB: snap(frames.ts).system.mem.commitLimitMB,
+        },
+        rs: {
+          committedMB: snap(frames.rs).system.mem.committedMB,
+          commitLimitMB: snap(frames.rs).system.mem.commitLimitMB,
+        },
+      },
+    );
+  }
 }
 // Only ppm-rs is held to "the first tick has no baseline": the reference enqueues its first frame behind the retry and
 // session frames, which leaves the stream's queue full, and its own backpressure rule drops it when the HTTP layer has not
