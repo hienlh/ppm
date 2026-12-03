@@ -84,6 +84,12 @@ fn print_root_help() {
          \x20 logs [options]         View PPM daemon logs, AI-sorted issues, and report drafts\n\
          \x20 config <get|set> ...   Get or set PPM configuration\n\
          \x20 projects ...           Manage registered projects\n\
+         \x20 theme ...              Show, pick, import or remove PPM's themes\n\
+         \x20 ai ...                 Show or change the AI provider settings\n\
+         \x20 keybindings ...        List or change PPM's keyboard shortcuts\n\
+         \x20 proxy ...              Show or change the API proxy that lends your accounts to other tools\n\
+         \x20 device-name <name>     Name this machine, as PPM's title and PPM Cloud show it (\"\" clears it)\n\
+         \x20 settings ...           PPM's file filters and how long it keeps its logs\n\
          \x20 backup [options]       Snapshot the PPM config database now\n\
          \x20 restore [options]      Restore the PPM config database from a snapshot\n\
          \x20 autostart ...          Manage auto-start on boot (enable/disable/status)\n\
