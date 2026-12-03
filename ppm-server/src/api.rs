@@ -8,6 +8,7 @@ use axum::{
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 pub type Reply = std::result::Result<Json<Value>, Failure>;
 #[derive(Debug)]
@@ -41,6 +42,29 @@ fn missing(name: &str) -> Failure {
 pub fn ok(v: Value) -> Json<Value> {
     Json(json!({"ok":true,"data":v}))
 }
+/// Maximum offered token length in UTF-16 code units, matching TS `tokensEqual` (`given.length > 4096`).
+const MAX_TOKEN_UTF16_LEN: usize = 4096;
+
+/// Whether `offered` matches `expected` in constant time (matching TS `src/services/token-equal.ts`).
+/// Both sides are SHA-256 hashed first so differing lengths never leak, and an empty token (on
+/// either side) or an offered token longer than 4096 UTF-16 code units never matches.
+pub fn tokens_equal(offered: Option<&str>, expected: &str) -> bool {
+    let Some(given) = offered else {
+        return false;
+    };
+    if given.is_empty() || expected.is_empty() || given.encode_utf16().count() > MAX_TOKEN_UTF16_LEN
+    {
+        return false;
+    }
+    let a: [u8; 32] = Sha256::digest(given.as_bytes()).into();
+    let b: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(&b) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// The access token as it stands now: a password change swaps it while the server runs, so every check reads it afresh.
 #[derive(Clone)]
 pub struct LiveToken(std::sync::Arc<std::sync::RwLock<String>>);
@@ -54,9 +78,14 @@ impl LiveToken {
     pub fn set(&self, token: String) {
         *self.0.write().unwrap() = token;
     }
-    /// True when `offered` is the token.
+    /// True when no token is configured (empty).
+    pub fn is_empty(&self) -> bool {
+        self.0.read().unwrap().is_empty()
+    }
+    /// True when `offered` matches the configured token (constant-time; empty tokens never match).
     pub fn is(&self, offered: Option<&str>) -> bool {
-        offered == Some(self.0.read().unwrap().as_str())
+        let expected = self.0.read().unwrap();
+        tokens_equal(offered, expected.as_str())
     }
 }
 pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Response {
@@ -585,3 +614,40 @@ mod repos_tests {
 }
 
 // Until a manager is assigned or Tasks explicitly enabled, project task lists stay disabled.
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn tokens_equal_matches_ts_constant_time_and_empty_or_oversized_rejection() {
+        assert!(tokens_equal(Some("secret-token"), "secret-token"));
+        assert!(!tokens_equal(Some("secret-tokeN"), "secret-token"));
+        assert!(!tokens_equal(Some("secret"), "secret-token"));
+        assert!(!tokens_equal(Some("secret-token-extra"), "secret-token"));
+        assert!(!tokens_equal(None, "secret-token"));
+        // Empty never matches on either side (even when both are empty).
+        assert!(!tokens_equal(Some(""), ""));
+        assert!(!tokens_equal(Some(""), "secret-token"));
+        assert!(!tokens_equal(Some("secret-token"), ""));
+        // Boundary: 4096 UTF-16 code units allowed, 4097 rejected.
+        let at_limit = "a".repeat(4096);
+        assert!(tokens_equal(Some(&at_limit), &at_limit));
+        let over_limit = "a".repeat(4097);
+        assert!(!tokens_equal(Some(&over_limit), &over_limit));
+        // Non-BMP characters count as 2 UTF-16 code units (matching JS String.length).
+        let emoji_ok = "🔑".repeat(2048);
+        assert!(tokens_equal(Some(&emoji_ok), &emoji_ok));
+        let emoji_over = "🔑".repeat(2049);
+        assert!(!tokens_equal(Some(&emoji_over), &emoji_over));
+
+        // LiveToken checks rotate live and report emptiness without relying on `is(Some(""))`.
+        let live = LiveToken::new(String::new());
+        assert!(live.is_empty());
+        assert!(!live.is(Some("")));
+        live.set("rotated-secret".into());
+        assert!(!live.is_empty());
+        assert!(live.is(Some("rotated-secret")));
+        assert!(!live.is(Some("wrong")));
+    }
+}
