@@ -10,10 +10,17 @@
 //! - Never prints tokens, passwords, keys, or other secrets in reports or logs.
 //! - Rewrites `<source-home>/...` paths to `<dest-home>/...` when copying
 //!   per-home directories.
+mod accounts;
+mod chat_sessions;
+mod connections_mcp;
+mod core_projects;
+mod disk_dirs;
+mod settings_config;
+
 use crate::storage::{self, platform_win, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -28,9 +35,9 @@ pub struct ImportOptions {
     pub dest_home: PathBuf,
     pub force: bool,
     pub json: bool,
+    pub include_large_dbs: bool,
 }
 
-#[allow(dead_code)]
 pub struct ImportCtx<'a> {
     pub source: &'a Connection,
     pub tx: &'a Transaction<'a>,
@@ -60,7 +67,6 @@ impl ImportReport {
         }
     }
 
-    #[allow(dead_code)]
     pub fn warn(&mut self, msg: impl Into<String>) {
         self.warnings.push(msg.into());
     }
@@ -75,6 +81,7 @@ pub fn parse_cli_args(args: &[String], home: &Path) -> Result<ImportOptions> {
     let mut source_home: Option<PathBuf> = None;
     let mut force = false;
     let mut json_out = false;
+    let mut include_large_dbs = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -91,9 +98,10 @@ pub fn parse_cli_args(args: &[String], home: &Path) -> Result<ImportOptions> {
             }
             "--force" => force = true,
             "--json" => json_out = true,
+            "--include-large-dbs" => include_large_dbs = true,
             other => {
                 return Err(format!(
-                    "unknown import-snapshot argument: {other}\nusage: ppm-server import-snapshot [--from <snapshot.db>] [--source-home <dir>] [--force] [--json]"
+                    "unknown import-snapshot argument: {other}\nusage: ppm-server import-snapshot [--from <snapshot.db>] [--source-home <dir>] [--force] [--json] [--include-large-dbs]"
                 )
                 .into());
             }
@@ -124,6 +132,7 @@ pub fn parse_cli_args(args: &[String], home: &Path) -> Result<ImportOptions> {
         dest_home: home.to_path_buf(),
         force,
         json: json_out,
+        include_large_dbs,
     })
 }
 
@@ -184,6 +193,7 @@ pub fn newest(backup_dir: &Path, home: &Path) -> Result<usize> {
         dest_home: home.to_path_buf(),
         force: false,
         json: false,
+        include_large_dbs: false,
     })?;
     Ok(report.counts.get("projects").copied().unwrap_or(0))
 }
@@ -200,7 +210,6 @@ pub(crate) fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<b
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn column_exists(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
     if !table_exists(conn, table)? {
         return Ok(false);
@@ -215,7 +224,6 @@ pub(crate) fn column_exists(conn: &Connection, table: &str, col: &str) -> rusqli
     Ok(false)
 }
 
-#[allow(dead_code)]
 pub(crate) fn source_config_raw(source: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     if !table_exists(source, "config")? {
         return Ok(None);
@@ -233,7 +241,6 @@ pub(crate) fn source_config_json(source: &Connection, key: &str) -> Result<Optio
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn put_setting_raw(tx: &Transaction<'_>, key: &str, value: &str) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -253,7 +260,6 @@ pub(crate) fn put_setting_json(
 
 /// Rewrites a path prefix `<source_home>/...` (or exact `<source_home>`) to
 /// `<dest_home>/...`. Leaves unrelated paths untouched.
-#[allow(dead_code)]
 pub(crate) fn rewrite_home_path(
     raw: &str,
     source_home: Option<&Path>,
@@ -322,9 +328,10 @@ pub(crate) fn copy_file_if_missing(src: &Path, dst: &Path, private: bool) -> Res
 }
 
 /// Recursively copies regular files from `src` into `dst` without following
-/// symlinks. Never modifies `src`. Overwrites existing regular files in `dst`
-/// so repeated `--force` imports stay idempotent. Returns count of copied files.
-#[allow(dead_code)]
+/// symlinks. Uses `std::fs::copy` (kernel `copy_file_range` / Btrfs CoW
+/// reflink) so large account/cache files never buffer into RAM. Never modifies
+/// `src`. Overwrites existing regular files in `dst` so repeated `--force`
+/// imports stay idempotent. Returns count of copied files.
 pub(crate) fn copy_dir_recursive(
     src: &Path,
     dst: &Path,
@@ -360,13 +367,13 @@ pub(crate) fn copy_dir_recursive(
                     continue;
                 }
             }
+            // Directory is already 0700 when `private_dirs` is true; `fs::copy` uses
+            // streaming kernel copy / Btrfs CoW without loading large files into RAM.
+            fs::copy(&child_src, &child_dst)?;
+            #[cfg(unix)]
             if private_dirs {
-                let bytes = fs::read(&child_src)?;
-                let _ = fs::remove_file(&child_dst);
-                let mut f = platform_win::open_private_create_new(&child_dst)?;
-                f.write_all(&bytes)?;
-            } else {
-                fs::copy(&child_src, &child_dst)?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&child_dst, fs::Permissions::from_mode(0o600));
             }
             copied += 1;
         }
@@ -488,7 +495,6 @@ pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
     ensure_account_key(opts.source_home.as_deref(), &opts.dest_home, &mut report)?;
 
     let mut dest = storage::open(&opts.dest_home)?;
-    // Ensure database saved-connections tables exist inside dest before empty check / import.
     crate::database::ensure_schema_for_import(&dest)?;
 
     let tx = dest.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -507,211 +513,383 @@ pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
         dest_home: &opts.dest_home,
     };
 
-    // Baseline core import (being replaced by per-family submodules on p15-cutover).
-    import_baseline(&ctx, &mut report)?;
+    // Core families (in FK dependency order)
+    core_projects::run(&ctx, &mut report)?;
+    settings_config::run(&ctx, &mut report)?;
+    chat_sessions::run(&ctx, &mut report)?;
+    accounts::run(&ctx, &mut report)?;
+    connections_mcp::run(&ctx, &mut report)?;
 
-    // Peer extension families (owned by ppm-server/src/import_ext/ on p15-cutover-b).
+    // Peer extension families (owned by ppm-server/src/import_ext/ on p15-cutover-b)
     crate::import_ext::run(&ctx, &mut report)?;
 
     record_intentionally_skipped(ctx.source, &mut report)?;
 
     // Verify no deferred foreign-key violation before committing.
-    let fk_errors: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    let fk_errors: i64 =
+        tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
     if fk_errors > 0 {
         return Err(format!("import aborted: {fk_errors} foreign key constraint violation(s)").into());
     }
 
     tx.commit()?;
+
+    // Copy on-disk account & runtime directories only after the DB transaction commits cleanly.
+    accounts::copy_dirs(opts.source_home.as_deref(), &opts.dest_home, &mut report)?;
+    disk_dirs::run(
+        opts.source_home.as_deref(),
+        &opts.dest_home,
+        opts.include_large_dbs,
+        &mut report,
+    )?;
+
     Ok(report)
-}
-
-// ---------------------------------------------------------------------------
-// Baseline core import (preserved from original import.rs until core families land)
-// ---------------------------------------------------------------------------
-
-fn select(v: &Value, keys: &[&str]) -> Value {
-    let mut out = json!({});
-    for key in keys {
-        if let Some(x) = v.get(key) {
-            if x.is_string() || x.is_boolean() || x.is_number() {
-                out[key] = x.clone();
-            }
-        }
-    }
-    out
-}
-
-fn strings(v: &Value) -> Value {
-    Value::Array(
-        v.as_array()
-            .into_iter()
-            .flatten()
-            .filter(|x| x.is_string())
-            .cloned()
-            .collect(),
-    )
-}
-
-fn filters(v: &Value) -> Value {
-    let mut out = select(v, &["useIgnoreFiles"]);
-    for k in ["filesExclude", "searchExclude"] {
-        if v[k].is_array() {
-            out[k] = strings(&v[k]);
-        }
-    }
-    out
-}
-
-fn panel(v: &Value) -> Value {
-    let mut p = select(v, &["id", "activeTabId"]);
-    if p.get("activeTabId").is_none() {
-        p["activeTabId"] = Value::Null;
-    }
-    p["tabHistory"] = strings(&v["tabHistory"]);
-    p["tabs"] = Value::Array(
-        v["tabs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|t| {
-                let mut tab = select(
-                    t,
-                    &["id", "type", "title", "projectId", "closable", "pinned"],
-                );
-                tab["metadata"] = select(
-                    &t["metadata"],
-                    &["filePath", "path", "sessionId", "projectName", "language"],
-                );
-                tab
-            })
-            .collect(),
-    );
-    p
-}
-
-fn layout(v: &Value) -> Value {
-    let mut out = select(v, &["focusedPanelId"]);
-    out["grid"] = Value::Array(
-        v["grid"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(strings)
-            .collect(),
-    );
-    out["panels"] = json!({});
-    if let Some(panels) = v["panels"].as_object() {
-        for (id, p) in panels {
-            out["panels"][id] = panel(p);
-        }
-    }
-    if v["dock"].is_object() {
-        out["dock"] = select(&v["dock"], &["visible", "height"]);
-    }
-    if v["dockPanel"].is_object() {
-        out["dockPanel"] = panel(&v["dockPanel"]);
-    }
-    out
-}
-
-fn import_baseline(ctx: &ImportCtx<'_>, report: &mut ImportReport) -> Result<()> {
-    if table_exists(ctx.source, "projects")? {
-        let mut stmt = ctx.source.prepare(
-            "SELECT name,path,sort_order,image,settings FROM projects ORDER BY sort_order,id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut count = 0;
-        while let Some(r) = rows.next()? {
-            let raw = r
-                .get::<_, Option<String>>(4)?
-                .unwrap_or_else(|| "{}".into());
-            let settings: Value = serde_json::from_str(&raw)?;
-            let f = filters(&settings["files"]);
-            let image = r.get::<_, Option<String>>(3)?.filter(|s| {
-                s.strip_suffix(".webp")
-                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-            });
-            ctx.tx.execute(
-                "INSERT INTO projects(name,path,sort_order,image,filters) VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    image,
-                    f.to_string()
-                ],
-            )?;
-            count += 1;
-        }
-        report.add_count("projects", count);
-    }
-
-    if table_exists(ctx.source, "workspace_state")? {
-        let mut stmt = ctx
-            .source
-            .prepare("SELECT project_name,layout_json,updated_at FROM workspace_state")?;
-        let mut rows = stmt.query([])?;
-        let mut count = 0;
-        while let Some(r) = rows.next()? {
-            let v = layout(&serde_json::from_str(&r.get::<_, String>(1)?)?);
-            let n = ctx.tx.execute(
-                "INSERT INTO workspace SELECT name,?2,?3 FROM projects WHERE name=?1",
-                params![
-                    r.get::<_, String>(0)?,
-                    v.to_string(),
-                    r.get::<_, String>(2)?
-                ],
-            )?;
-            count += n;
-        }
-        report.add_count("workspace", count);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{database::secret_box, protected::Protected, schedules::secrets};
+    use serde_json::json;
 
-    fn make_source_db(path: &Path) {
-        let conn = Connection::open(path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT, path TEXT, sort_order INTEGER, image TEXT, settings TEXT);
-             CREATE TABLE workspace_state(project_name TEXT PRIMARY KEY, layout_json TEXT, updated_at TEXT);
-             CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT);
-             CREATE TABLE turn_usage(id INTEGER PRIMARY KEY);
-             INSERT INTO projects VALUES(1, 'demo', '/tmp/demo', 0, NULL, '{}');
-             INSERT INTO workspace_state VALUES('demo', '{\"grid\":[],\"panels\":{}}', '2026-12-03T00:00:00Z');
-             INSERT INTO turn_usage VALUES(1), (2);",
+    fn make_full_source(src_db: &Path, src_home: &Path) {
+        fs::create_dir_all(src_home.join("codex-accounts/cx-1")).unwrap();
+        fs::create_dir_all(src_home.join("memory/global")).unwrap();
+        fs::create_dir_all(src_home.join("avatars")).unwrap();
+        fs::write(src_home.join("codex-accounts/cx-1/auth.json"), "{\"ok\":true}").unwrap();
+        fs::write(src_home.join("memory/global/m1.md"), "# mem\n").unwrap();
+        fs::write(src_home.join("approval-rules.json"), "{}").unwrap();
+
+        // Companion query-audit.db
+        {
+            let qdb = Connection::open(src_home.join("query-audit.db")).unwrap();
+            qdb.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE query_log(id INTEGER PRIMARY KEY, sql TEXT);
+                 INSERT INTO query_log VALUES(1, 'SELECT 1');",
+            )
+            .unwrap();
+        }
+
+        // Encrypt tokens/configs using TS account-crypto format (`account.key` in src_home)
+        let enc_access = secrets::encrypt(src_home, "sk-ant-oat-secret-access").unwrap();
+        let enc_refresh = secrets::encrypt(src_home, "sk-ant-ort-secret-refresh").unwrap();
+        let enc_pg = secrets::encrypt(
+            src_home,
+            &json!({"type":"postgres","host":"db.example.internal","port":5432,"database":"app","user":"ro","password":"pg-secret-pw"}).to_string(),
         )
         .unwrap();
+        let enc_sqlite = secrets::encrypt(
+            src_home,
+            &json!({"type":"sqlite","path":"/tmp/local.db"}).to_string(),
+        )
+        .unwrap();
+
+        let conn = Connection::open(src_db).unwrap();
+        let codex_home = src_home.join("codex-accounts/cx-1");
+        conn.execute_batch(
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY, path TEXT, name TEXT, color TEXT, sort_order INTEGER, created_at TEXT, default_tag_id INTEGER, settings TEXT, image TEXT);
+             CREATE TABLE workspace_state(project_name TEXT PRIMARY KEY, layout_json TEXT, updated_at TEXT);
+             CREATE TABLE project_tags(id INTEGER PRIMARY KEY, project_path TEXT, name TEXT, color TEXT, sort_order INTEGER, created_at TEXT);
+             CREATE TABLE slash_recents(project_path TEXT, item_name TEXT, item_type TEXT, used_at INTEGER, use_count INTEGER);
+             CREATE TABLE approval_rules(id TEXT PRIMARY KEY, project_key TEXT, project_name TEXT, kind TEXT, pattern TEXT, label TEXT, created_at INTEGER, created_via TEXT, last_used_at INTEGER, use_count INTEGER);
+             CREATE TABLE approval_pattern_tallies(project_key TEXT, kind TEXT, pattern TEXT, approvals INTEGER, last_at INTEGER);
+             CREATE TABLE themes(id TEXT PRIMARY KEY, name TEXT, mode TEXT, source TEXT, data_json TEXT, created_at INTEGER, updated_at INTEGER);
+             CREATE TABLE extensions(id TEXT PRIMARY KEY, version TEXT, display_name TEXT, description TEXT, icon TEXT, enabled INTEGER, manifest TEXT, installed_at TEXT, updated_at TEXT);
+             CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE session_metadata(session_id TEXT PRIMARY KEY, project_name TEXT, project_path TEXT, created_at TEXT, tag_id INTEGER, unread_count INTEGER, unread_type TEXT, last_known_title TEXT, model TEXT, provider_id TEXT, codex_account_id TEXT, effort TEXT, thinking_budget INTEGER, cleared_from TEXT, account_id TEXT, migrated_to TEXT, design_slug TEXT, permission_mode TEXT, spawned_by TEXT, spawn_depth INTEGER, assistant INTEGER, created_by_extension TEXT);
+             CREATE TABLE session_titles(session_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT);
+             CREATE TABLE session_pins(session_id TEXT PRIMARY KEY, pinned_at TEXT);
+             CREATE TABLE session_branches(child_id TEXT PRIMARY KEY, parent_id TEXT, fork_msg_id TEXT, root_id TEXT, created_at TEXT, fork_ordinal INTEGER, kind TEXT);
+             CREATE TABLE chat_drafts(project_path TEXT, session_id TEXT, content TEXT, attachments TEXT, updated_at TEXT, voice TEXT);
+             CREATE TABLE accounts(id TEXT PRIMARY KEY, label TEXT, email TEXT, access_token TEXT, refresh_token TEXT, expires_at INTEGER, status TEXT, cooldown_until INTEGER, priority INTEGER, total_requests INTEGER, last_used_at INTEGER, created_at INTEGER, profile_json TEXT, granted_at INTEGER, refresh_expires_at INTEGER, reauth_required INTEGER);
+             CREATE TABLE codex_accounts(id TEXT PRIMARY KEY, label TEXT, type TEXT, home TEXT, plan_type TEXT, creds_enc TEXT, added_at TEXT, status TEXT, daily_guard_enabled INTEGER);
+             CREATE TABLE antigravity_accounts(id TEXT PRIMARY KEY, label TEXT, email TEXT, plan_type TEXT, home TEXT, status TEXT, added_at TEXT);
+             CREATE TABLE connections(id INTEGER PRIMARY KEY, type TEXT, name TEXT, connection_config TEXT, group_name TEXT, color TEXT, sort_order INTEGER, created_at TEXT, updated_at TEXT, readonly INTEGER, ai_access INTEGER);
+             CREATE TABLE connection_table_cache(id INTEGER PRIMARY KEY, connection_id INTEGER, table_name TEXT, schema_name TEXT, row_count INTEGER, cached_at TEXT);
+             CREATE TABLE mcp_servers(name TEXT PRIMARY KEY, transport TEXT, config TEXT, created_at TEXT, updated_at TEXT);
+             CREATE TABLE turn_usage(id INTEGER PRIMARY KEY);
+             CREATE TABLE claude_limit_snapshots(id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO projects VALUES(1, '/work/demo', 'demo', '#3b82f6', 0, '2026-12-01', 10, '{\"files\":{\"useIgnoreFiles\":false},\"taskJiraSite\":\"acme\"}', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_state VALUES('demo', '{\"grid\":[[\"p1\"]],\"panels\":{\"p1\":{\"tabs\":[{\"id\":\"t1\",\"type\":\"chat\",\"metadata\":{\"providerId\":\"codex\",\"sessionId\":\"cx-live\"}}]}}}', '2026-12-03T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_state VALUES('deleted-proj', '{\"grid\":[],\"panels\":{}}', '2026-12-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_tags VALUES(10, '/work/demo', 'Backend', '#22c55e', 0, '2026-12-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_tags VALUES(11, '/work/deleted', 'Ghost', '#111111', 0, '2026-12-01')",
+            [],
+        )
+        .unwrap();
+        // Duplicate (project_path, item_name) with different item_type
+        conn.execute("INSERT INTO slash_recents VALUES('/work/demo', 'plan', 'cmd', 100, 1)", []).unwrap();
+        conn.execute("INSERT INTO slash_recents VALUES('/work/demo', 'plan', 'skill', 250, 2)", []).unwrap();
+        conn.execute(
+            "INSERT INTO approval_rules VALUES('11111111-1111-4111-8111-111111111111','/work/demo','demo','bash','git status','git status',1700,'ui',1800,3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO approval_pattern_tallies VALUES('/work/demo','bash','git status',5,1800)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO extensions VALUES('@ppm/ext-git-graph','1.0.0','Git Graph',NULL,NULL,1,'{}','2026-12-01','2026-12-01')",
+            [],
+        )
+        .unwrap();
+
+        // Config keys: auth, ai (with journal), raw string account_strategy, proxy, obsolete
+        conn.execute("INSERT INTO config VALUES('auth', '{\"enabled\":true,\"token\":\"super-secret-auth-tok\"}')", []).unwrap();
+        conn.execute("INSERT INTO config VALUES('ai', '{\"default_provider\":\"claude\",\"journal\":{\"daily_summary\":true,\"summary_time\":\"23:00\"}}')", []).unwrap();
+        conn.execute("INSERT INTO config VALUES('account_strategy', 'round-robin')", []).unwrap();
+        conn.execute("INSERT INTO config VALUES('port', '3210')", []).unwrap();
+        conn.execute("INSERT INTO config VALUES('proxy_enabled', 'true')", []).unwrap();
+        conn.execute("INSERT INTO config VALUES('ppmbot_migrated', '{\"done\":true}')", []).unwrap();
+
+        // Chat sessions: Claude, migrated Codex pair (cx-old -> cx-live), orphan project, assistant
+        conn.execute(
+            "INSERT INTO session_metadata VALUES('cl-1','demo','/work/demo','2026-12-01 10:00:00',10,0,NULL,'Claude Chat',NULL,'claude',NULL,NULL,NULL,NULL,'acc-1',NULL,'my-design','bypassPermissions',NULL,0,0,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata VALUES('cx-old','demo','/work/demo','2026-12-02 09:00:00',NULL,0,NULL,NULL,NULL,'codex','cx-1',NULL,NULL,NULL,NULL,'cx-live',NULL,'default','cl-1',1,0,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata VALUES('cx-live',NULL,'/work/demo','2026-12-02 09:00:05',10,2,'done','Codex Live',NULL,'codex','cx-1',NULL,NULL,NULL,NULL,NULL,NULL,'default',NULL,0,0,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata VALUES('orphan-1','deleted-proj','/work/deleted','2026-12-01 01:00:00',NULL,0,NULL,'Orphan',NULL,'claude',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,0,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata VALUES('asst-1','__assistant__',NULL,'2026-12-02 08:00:00',NULL,0,NULL,'Assistant Desk',NULL,'claude',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,1,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO session_titles VALUES('cx-live','Renamed Codex','2026-12-02')", []).unwrap();
+        conn.execute("INSERT INTO session_pins VALUES('cx-live','2026-12-02 10:00:00')", []).unwrap();
+        conn.execute("INSERT INTO session_branches VALUES('fork-1','cl-1','m1','cl-1','2026-12-02',1,'fork')", []).unwrap();
+        conn.execute("INSERT INTO chat_drafts VALUES('/work/demo','cl-1','draft text','[]','2026-12-02',NULL)", []).unwrap();
+
+        // Accounts
+        conn.execute(
+            "INSERT INTO accounts VALUES('acc-1','Main','u@example.com',?1,?2,1900000000,'active',NULL,0,42,1800000000,1700000000,'{\"account\":{\"email\":\"u@example.com\"}}',1700000000,1950000000,0)",
+            params![enc_access, enc_refresh],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_accounts VALUES('cx-1','Codex Pro','chatgpt',?1,'plus',NULL,'2026-12-01 00:00:00','active',1)",
+            params![codex_home.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO antigravity_accounts VALUES('default','Default AG','ag@example.com','pro','','active','2026-12-01 00:00:00')",
+            [],
+        )
+        .unwrap();
+
+        // Connections + cache + MCP
+        conn.execute(
+            "INSERT INTO connections VALUES(4,'postgres','Prod PG',?1,'Prod','#ef4444',0,'2026-12-01','2026-12-01',1,1)",
+            params![enc_pg],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connections VALUES(7,'sqlite','Local DB',?1,'Local',NULL,1,'2026-12-01','2026-12-01',1,1)",
+            params![enc_sqlite],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connection_table_cache VALUES(1, 4, 'users', 'public', 120, '2026-12-02')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES('github','stdio','{\"command\":\"npx\"}','2026-12-01','2026-12-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO turn_usage VALUES(1), (2)", []).unwrap();
+        conn.execute("INSERT INTO claude_limit_snapshots VALUES(1)", []).unwrap();
     }
 
     #[test]
-    fn import_refuses_non_empty_without_force_and_succeeds_with_force() {
+    fn full_core_import_maps_all_six_families_and_is_idempotent_with_force() {
         let tmp = tempfile::tempdir().unwrap();
         let src_db = tmp.path().join("src.db");
-        let dest_home = tmp.path().join("dest");
+        let src_home = tmp.path().join("src-home");
+        let dest_home = tmp.path().join("dest-home");
         fs::create_dir_all(&dest_home).unwrap();
-        make_source_db(&src_db);
+        make_full_source(&src_db, &src_home);
 
         let opts = ImportOptions {
             source_db: src_db.clone(),
-            source_home: None,
+            source_home: Some(src_home.clone()),
             dest_home: dest_home.clone(),
             force: false,
             json: false,
+            include_large_dbs: false,
         };
-        let first = run_import(&opts).expect("first import succeeds");
-        assert_eq!(first.counts.get("projects"), Some(&1));
-        assert_eq!(first.counts.get("workspace"), Some(&1));
-        assert_eq!(first.skipped.get("turn_usage"), Some(&2));
+        let report = run_import(&opts).expect("full core import succeeds");
 
-        let err = run_import(&opts).unwrap_err().to_string();
-        assert!(err.contains("empty destination"), "unexpected error: {err}");
+        // Report must never contain any secret values
+        let report_json = serde_json::to_string(&report).unwrap();
+        assert!(!report_json.contains("super-secret-auth-tok"));
+        assert!(!report_json.contains("sk-ant-oat-secret-access"));
+        assert!(!report_json.contains("pg-secret-pw"));
 
+        let db = storage::open(&dest_home).unwrap();
+
+        // 1. Auth & config/settings
+        let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0)).unwrap();
+        assert_eq!(token, "super-secret-auth-tok");
+        let strategy: Value = crate::basic::settings_store::get(&db, "account_strategy")
+            .unwrap()
+            .unwrap();
+        assert_eq!(strategy, json!("round-robin"));
+        let ai: Value = crate::basic::settings_store::get(&db, "ai").unwrap().unwrap();
+        assert_eq!(ai["journal"]["daily_summary"], json!(true));
+        let proxy_en: String = db
+            .query_row("SELECT value FROM config WHERE key='proxy_enabled'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(proxy_en, "true");
+
+        // 2. Projects, project_settings, workspace, tags, slash_recents, approvals
+        let (color, default_tag): (Option<String>, Option<i64>) = db
+            .query_row(
+                "SELECT color, default_tag_id FROM projects WHERE name='demo'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(color.as_deref(), Some("#3b82f6"));
+        assert_eq!(default_tag, Some(10));
+        let extra: String = db
+            .query_row("SELECT extra FROM project_settings WHERE name='demo'", [], |r| r.get(0))
+            .unwrap();
+        assert!(extra.contains("taskJiraSite"));
+        let ws: String = db
+            .query_row("SELECT layout FROM workspace WHERE project='demo'", [], |r| r.get(0))
+            .unwrap();
+        assert!(ws.contains("providerId"), "workspace metadata preserved");
+        let used: i64 = db
+            .query_row("SELECT used FROM slash_recents WHERE project='demo' AND name='plan'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(used, 250);
+
+        // 3. Chat sessions: migrated pair folded into 1 row, orphan NOT leaked into __assistant__
+        let total_sessions: i64 = db
+            .query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_sessions, 3); // cl-1, cx-old(->cx-live), asst-1
+        let asst_sessions: i64 = db
+            .query_row("SELECT count(*) FROM chat_sessions WHERE project IS NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(asst_sessions, 1); // ONLY asst-1, never orphan-1!
+        let cx_thread: String = db
+            .query_row("SELECT thread_id FROM codex_sessions WHERE id='cx-old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cx_thread, "cx-live");
+        let cx_title: String = db
+            .query_row("SELECT title FROM chat_sessions WHERE id='cx-old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cx_title, "Renamed Codex");
+        assert_eq!(report.skipped.get("orphan_sessions"), Some(&1));
+
+        // 4. Accounts + path rewriting + dir copy
+        let claude_creds_enc: String = db
+            .query_row(
+                "SELECT credentials FROM managed_accounts WHERE provider='claude' AND id='acc-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let claude_creds: Value =
+            serde_json::from_str(&secrets::decrypt(&dest_home, &claude_creds_enc).unwrap()).unwrap();
+        assert_eq!(claude_creds["accessToken"], json!("sk-ant-oat-secret-access"));
+        assert_eq!(claude_creds["refreshToken"], json!("sk-ant-ort-secret-refresh"));
+
+        let codex_meta: Value = serde_json::from_str(
+            &db.query_row(
+                "SELECT metadata FROM managed_accounts WHERE provider='codex' AND id='cx-1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_meta["home"],
+            json!(dest_home.join("codex-accounts/cx-1").to_string_lossy())
+        );
+        assert!(dest_home.join("codex-accounts/cx-1/auth.json").is_file());
+        // Source untouched
+        assert!(src_home.join("codex-accounts/cx-1/auth.json").is_file());
+
+        // 5. DB connections re-sealed with secret_box + sqlite_sequence synced + MCP
+        let sealed_pg: String = db
+            .query_row("SELECT config FROM saved_servers WHERE id=4", [], |r| r.get(0))
+            .unwrap();
+        assert!(sealed_pg.starts_with("ppmrs1:"));
+        let user_home = crate::platform::user_home_dir().unwrap();
+        let guard = Protected::new(&dest_home, &user_home).unwrap();
+        let db_key = secret_box::load_key(&dest_home, &guard).unwrap();
+        let plain_pg: Value =
+            serde_json::from_str(&secret_box::open(&db_key, &sealed_pg).unwrap()).unwrap();
+        assert_eq!(plain_pg["password"], json!("pg-secret-pw"));
+        let seq: i64 = db
+            .query_row("SELECT seq FROM sqlite_sequence WHERE name='saved_sqlite'", [], |r| r.get(0))
+            .unwrap();
+        assert!(seq >= 7);
+        let cached_tables: i64 = db
+            .query_row("SELECT count(*) FROM saved_server_tables WHERE connection_id=4", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached_tables, 1);
+        let mcp_count: i64 = db
+            .query_row("SELECT count(*) FROM mcp_servers WHERE name='github'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mcp_count, 1);
+
+        // 6. On-disk dirs & query-audit.db snapshot
+        assert!(dest_home.join("memory/global/m1.md").is_file());
+        assert!(dest_home.join("approval-rules.json").is_file());
+        assert!(dest_home.join("query-audit.db").is_file());
+        let qdb = Connection::open(dest_home.join("query-audit.db")).unwrap();
+        let qcount: i64 = qdb.query_row("SELECT count(*) FROM query_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(qcount, 1);
+
+        // Refusal without --force, idempotent re-run with --force
+        assert!(run_import(&opts).is_err());
         let forced = run_import(&ImportOptions { force: true, ..opts }).expect("--force succeeds");
         assert_eq!(forced.counts.get("projects"), Some(&1));
+        assert_eq!(forced.counts.get("chat_sessions"), Some(&3));
+        assert_eq!(forced.skipped.get("turn_usage"), Some(&2));
+        assert_eq!(forced.skipped.get("claude_limit_snapshots"), Some(&1));
     }
 
     #[test]
@@ -726,12 +904,14 @@ mod tests {
             sh.to_string_lossy().into_owned(),
             "--force".into(),
             "--json".into(),
+            "--include-large-dbs".into(),
         ];
         let opts = parse_cli_args(&args, tmp.path()).unwrap();
         assert_eq!(opts.source_db, PathBuf::from("/tmp/a.db"));
         assert_eq!(opts.source_home, Some(sh));
         assert!(opts.force);
         assert!(opts.json);
+        assert!(opts.include_large_dbs);
 
         let bad = parse_cli_args(&["--bogus".into()], tmp.path());
         assert!(bad.is_err());
