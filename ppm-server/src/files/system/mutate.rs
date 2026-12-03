@@ -178,8 +178,14 @@ async fn transfer(s: Server, v: Value, moving: bool) -> Response {
     .await
     .unwrap_or_else(failure)
 }
-fn ps_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+const WINDOWS_TRASH_PATH_ENV: &str = "PPM_TRASH_PATH";
+const WINDOWS_TRASH_FILE_SCRIPT: &str = "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:PPM_TRASH_PATH,'OnlyErrorDialogs','SendToRecycleBin')";
+const WINDOWS_TRASH_DIR_SCRIPT: &str = "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:PPM_TRASH_PATH,'OnlyErrorDialogs','SendToRecycleBin')";
+
+struct TrashCommand {
+    program: PathBuf,
+    args: Vec<std::ffi::OsString>,
+    env: Vec<(&'static str, std::ffi::OsString)>,
 }
 
 fn osa_literal(value: &str) -> String {
@@ -222,7 +228,7 @@ fn trash_command_for<F>(
     path: &FsPath,
     is_dir: bool,
     mut which: F,
-) -> Result<(PathBuf, Vec<std::ffi::OsString>), Failure>
+) -> Result<TrashCommand, Failure>
 where
     F: FnMut(&str) -> Option<PathBuf>,
 {
@@ -231,28 +237,29 @@ where
             let shell = which("powershell")
                 .or_else(|| which("pwsh"))
                 .ok_or_else(|| no_trash("powershell not found on PATH"))?;
-            let method = if is_dir {
-                "DeleteDirectory"
+            let script = if is_dir {
+                WINDOWS_TRASH_DIR_SCRIPT
             } else {
-                "DeleteFile"
+                WINDOWS_TRASH_FILE_SCRIPT
             };
-            let script = format!(
-                "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::{method}({},'OnlyErrorDialogs','SendToRecycleBin')",
-                ps_literal(&path.to_string_lossy())
-            );
-            Ok((
-                shell,
-                vec![
+            Ok(TrashCommand {
+                program: shell,
+                args: vec![
                     "-NoProfile".into(),
                     "-NonInteractive".into(),
                     "-Command".into(),
                     script.into(),
                 ],
-            ))
+                env: vec![(WINDOWS_TRASH_PATH_ENV, path.as_os_str().to_owned())],
+            })
         }
         "darwin" => {
             if let Some(trash) = which("trash") {
-                return Ok((trash, vec![path.as_os_str().to_owned()]));
+                return Ok(TrashCommand {
+                    program: trash,
+                    args: vec![path.as_os_str().to_owned()],
+                    env: Vec::new(),
+                });
             }
             let osascript = which("osascript")
                 .ok_or_else(|| no_trash("neither trash nor osascript found on PATH"))?;
@@ -260,18 +267,48 @@ where
                 "tell application \"Finder\" to delete POSIX file {}",
                 osa_literal(&path.to_string_lossy())
             );
-            Ok((osascript, vec!["-e".into(), script.into()]))
+            Ok(TrashCommand {
+                program: osascript,
+                args: vec!["-e".into(), script.into()],
+                env: Vec::new(),
+            })
         }
         _ => {
             if let Some(gio) = which("gio") {
-                return Ok((gio, vec!["trash".into(), path.as_os_str().to_owned()]));
+                return Ok(TrashCommand {
+                    program: gio,
+                    args: vec!["trash".into(), path.as_os_str().to_owned()],
+                    env: Vec::new(),
+                });
             }
             if let Some(trash_put) = which("trash-put") {
-                return Ok((trash_put, vec![path.as_os_str().to_owned()]));
+                return Ok(TrashCommand {
+                    program: trash_put,
+                    args: vec![path.as_os_str().to_owned()],
+                    env: Vec::new(),
+                });
             }
             Err(no_trash("neither gio nor trash-put found on PATH"))
         }
     }
+}
+
+fn build_trash_command<F>(
+    platform: &str,
+    path: &FsPath,
+    is_dir: bool,
+    which: F,
+) -> Result<Command, Failure>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    let trash = trash_command_for(platform, path, is_dir, which)?;
+    let mut command = Command::new(trash.program);
+    command.args(trash.args);
+    for (key, value) in trash.env {
+        command.env(key, value);
+    }
+    Ok(command)
 }
 
 async fn remove(State(s): State<Server>, body: axum::body::Bytes) -> Response {
@@ -291,14 +328,12 @@ async fn remove(State(s): State<Server>, body: axum::body::Bytes) -> Response {
             let relative = root.relative(&path.to_string_lossy())?;
             root.check_tree(&relative)?;
             let is_dir = is_directory_target(path)?;
-            let (program, args) = trash_command_for(
+            let mut command = build_trash_command(
                 current_trash_platform(),
                 path,
                 is_dir,
                 |name| crate::storage::platform_win::which_in_path(name, None),
             )?;
-            let mut command = Command::new(program);
-            command.args(args);
             run_command(&mut command, Duration::from_secs(10)).map_err(no_trash)?;
         }
         Ok(
@@ -315,71 +350,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_trash_command_uses_visual_basic_recycle_bin_and_escapes_quotes() {
+    fn windows_trash_command_passes_path_via_env_for_straight_and_curly_apostrophes() {
         let lookup = |name: &str| match name {
             "powershell" => Some(PathBuf::from("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")),
             _ => None,
         };
-        let (prog, args) = trash_command_for(
-            "win32",
-            FsPath::new("C:\\Users\\O'Brien\\notes.txt"),
-            false,
-            lookup,
-        )
-        .unwrap();
-        assert_eq!(prog, PathBuf::from("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
-        assert_eq!(args[0], "-NoProfile");
-        assert_eq!(args[1], "-NonInteractive");
-        assert_eq!(args[2], "-Command");
-        assert_eq!(
-            args[3].to_string_lossy(),
-            "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('C:\\Users\\O''Brien\\notes.txt','OnlyErrorDialogs','SendToRecycleBin')"
-        );
+        for file_path in [
+            "C:\\Users\\O'Brien\\notes.txt",
+            "C:\\Users\\O\u{2019}Brien\\notes.txt",
+            "C:\\Users\\\u{2018}quoted\u{2019}\\\u{201A}low\u{201B}high.txt",
+        ] {
+            let cmd = build_trash_command("win32", FsPath::new(file_path), false, lookup).unwrap();
+            assert_eq!(
+                cmd.get_program(),
+                std::ffi::OsStr::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+            );
+            let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+            assert_eq!(args.len(), 4);
+            assert_eq!(args[0], "-NoProfile");
+            assert_eq!(args[1], "-NonInteractive");
+            assert_eq!(args[2], "-Command");
+            let script = args[3].to_string_lossy();
+            assert_eq!(script, WINDOWS_TRASH_FILE_SCRIPT);
+            assert!(!script.contains(file_path));
+            assert!(!script.contains('"'));
+            let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+            assert_eq!(
+                envs,
+                vec![(
+                    std::ffi::OsStr::new(WINDOWS_TRASH_PATH_ENV),
+                    Some(std::ffi::OsStr::new(file_path)),
+                )]
+            );
+        }
 
-        // Directories use DeleteDirectory and fall back to pwsh when powershell is absent.
-        let pwsh_only = |name: &str| (name == "pwsh").then(|| PathBuf::from("C:\\Program Files\\PowerShell\\7\\pwsh.exe"));
-        let (pwsh, dir_args) = trash_command_for(
-            "win32",
-            FsPath::new("C:\\work\\dir"),
-            true,
-            pwsh_only,
-        )
-        .unwrap();
-        assert_eq!(pwsh, PathBuf::from("C:\\Program Files\\PowerShell\\7\\pwsh.exe"));
-        assert!(dir_args[3]
-            .to_string_lossy()
-            .contains("DeleteDirectory('C:\\work\\dir','OnlyErrorDialogs','SendToRecycleBin')"));
+        // Directories (including curly apostrophe names) use DeleteDirectory with constant script
+        // and fall back to pwsh when powershell is absent.
+        let pwsh_only = |name: &str| {
+            (name == "pwsh").then(|| PathBuf::from("C:\\Program Files\\PowerShell\\7\\pwsh.exe"))
+        };
+        for dir_path in [
+            "C:\\work\\O'Brien's dir",
+            "C:\\work\\O\u{2019}Brien\u{2019}s dir",
+            "C:\\work\\\u{2018}O\u{201A}Brien\u{201B}s dir",
+        ] {
+            let cmd = build_trash_command("win32", FsPath::new(dir_path), true, pwsh_only).unwrap();
+            assert_eq!(
+                cmd.get_program(),
+                std::ffi::OsStr::new("C:\\Program Files\\PowerShell\\7\\pwsh.exe")
+            );
+            let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+            let script = args[3].to_string_lossy();
+            assert_eq!(script, WINDOWS_TRASH_DIR_SCRIPT);
+            assert!(!script.contains(dir_path));
+            assert!(!script.contains('"'));
+            let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+            assert_eq!(
+                envs,
+                vec![(
+                    std::ffi::OsStr::new(WINDOWS_TRASH_PATH_ENV),
+                    Some(std::ffi::OsStr::new(dir_path)),
+                )]
+            );
+        }
 
         // Missing powershell and pwsh surfaces 409 NO_TRASH.
-        let err = trash_command_for("win32", FsPath::new("C:\\work\\a.txt"), false, |_| None).unwrap_err();
+        let err = match build_trash_command("win32", FsPath::new("C:\\work\\a.txt"), false, |_| None) {
+            Ok(_) => panic!("expected NO_TRASH error when powershell and pwsh are absent"),
+            Err(err) => err,
+        };
         assert_eq!(err.0, StatusCode::CONFLICT);
         assert_eq!(err.1, "No OS trash backend available: powershell not found on PATH");
     }
 
     #[test]
     fn posix_trash_commands_match_platform_defaults() {
-        let (gio, gio_args) = trash_command_for(
+        let gio = build_trash_command(
             "linux",
             FsPath::new("/tmp/a.txt"),
             false,
             |n| (n == "gio").then(|| PathBuf::from("/usr/bin/gio")),
         )
         .unwrap();
-        assert_eq!(gio, PathBuf::from("/usr/bin/gio"));
-        assert_eq!(gio_args, vec![std::ffi::OsString::from("trash"), std::ffi::OsString::from("/tmp/a.txt")]);
+        assert_eq!(gio.get_program(), std::ffi::OsStr::new("/usr/bin/gio"));
+        assert_eq!(
+            gio.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("trash"), std::ffi::OsStr::new("/tmp/a.txt")]
+        );
+        assert_eq!(gio.get_envs().count(), 0);
 
-        let (osa, osa_args) = trash_command_for(
+        let osa = build_trash_command(
             "darwin",
             FsPath::new("/tmp/a\"b.txt"),
             false,
             |n| (n == "osascript").then(|| PathBuf::from("/usr/bin/osascript")),
         )
         .unwrap();
-        assert_eq!(osa, PathBuf::from("/usr/bin/osascript"));
-        assert_eq!(osa_args[0], "-e");
+        assert_eq!(osa.get_program(), std::ffi::OsStr::new("/usr/bin/osascript"));
+        let args: Vec<&std::ffi::OsStr> = osa.get_args().collect();
+        assert_eq!(args[0], "-e");
         assert_eq!(
-            osa_args[1].to_string_lossy(),
+            args[1].to_string_lossy(),
             "tell application \"Finder\" to delete POSIX file \"/tmp/a\\\"b.txt\""
         );
+        assert_eq!(osa.get_envs().count(), 0);
     }
 }
