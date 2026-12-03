@@ -174,8 +174,110 @@ fn import_sessions_and_main(src: &Connection, tx: &Connection) -> Result<(usize,
              FROM session_metadata
              WHERE {where_clause}"
         );
-        let mut stmt = src.prepare(&sql)?;
-        let mut rows = stmt.query([])?;
+        struct AsstSrcRow {
+            session_id: String,
+            provider_id: Option<String>,
+            last_known_title: Option<String>,
+            created_at: String,
+        }
+        let mut src_rows: Vec<AsstSrcRow> = Vec::new();
+        {
+            let mut stmt = src.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                src_rows.push(AsstSrcRow {
+                    session_id: r.get(0)?,
+                    provider_id: r
+                        .get::<_, Option<String>>(1)?
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    last_known_title: r
+                        .get::<_, Option<String>>(2)?
+                        .filter(|s| !s.is_empty()),
+                    created_at: normalize_timestamp(r.get::<_, Option<String>>(3)?.as_deref()),
+                });
+            }
+        }
+
+        let mut find_folded = tx.prepare(
+            "SELECT id FROM codex_sessions WHERE thread_id=?1
+             UNION SELECT id FROM antigravity_sessions WHERE acp_id=?1
+             UNION SELECT id FROM cursor_sessions WHERE cli_id=?1
+             LIMIT 1",
+        )?;
+        let mut core_provider_stmt = tx.prepare(
+            "SELECT coalesce(
+                (SELECT provider FROM other_chat_providers WHERE id=?1),
+                CASE WHEN EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1) THEN 'codex'
+                     WHEN EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?1) THEN 'antigravity'
+                     WHEN EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?1) THEN 'cursor'
+                     ELSE NULL END
+            )",
+        )?;
+        let mut existing_chat_stmt =
+            tx.prepare("SELECT title, created FROM chat_sessions WHERE id=?1")?;
+
+        let migration_targets: std::collections::HashSet<&str> =
+            migrations.values().map(String::as_str).collect();
+
+        // Group source rows by resolved live ID (`orig -> live` chains share one `resolved_live`)
+        // so iteration order never alters `assistant_sessions.id`, `provider`, `title`, or `created`.
+        struct GroupedAsst {
+            first_orig: Option<String>,
+            first_orig_is_root: bool,
+            live_provider: Option<String>,
+            alias_provider: Option<String>,
+            live_title: Option<String>,
+            alias_title: Option<String>,
+            orig_created: Option<String>,
+            live_created: Option<String>,
+        }
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, GroupedAsst> = HashMap::new();
+        for row in src_rows {
+            let resolved_live = resolve_migrated(&migrations, &row.session_id);
+            let is_live_row = resolved_live == row.session_id;
+            let entry = grouped.entry(resolved_live.clone()).or_insert_with(|| {
+                order.push(resolved_live.clone());
+                GroupedAsst {
+                    first_orig: None,
+                    first_orig_is_root: false,
+                    live_provider: None,
+                    alias_provider: None,
+                    live_title: None,
+                    alias_title: None,
+                    orig_created: None,
+                    live_created: None,
+                }
+            });
+            if is_live_row {
+                if entry.live_provider.is_none() {
+                    entry.live_provider = row.provider_id;
+                }
+                if entry.live_title.is_none() {
+                    entry.live_title = row.last_known_title;
+                }
+                if entry.live_created.is_none() {
+                    entry.live_created = Some(row.created_at);
+                }
+            } else {
+                let is_root = !migration_targets.contains(row.session_id.as_str());
+                if entry.first_orig.is_none() || (is_root && !entry.first_orig_is_root) {
+                    entry.first_orig = Some(row.session_id);
+                    entry.first_orig_is_root = is_root;
+                }
+                if entry.alias_provider.is_none() {
+                    entry.alias_provider = row.provider_id;
+                }
+                if entry.alias_title.is_none() {
+                    entry.alias_title = row.last_known_title;
+                }
+                if entry.orig_created.is_none() && row.created_at != "1970-01-01T00:00:00.000Z" {
+                    entry.orig_created = Some(row.created_at);
+                }
+            }
+        }
+
         let mut ins_asst = tx.prepare(
             "INSERT OR IGNORE INTO assistant_sessions(id, provider, title, created)
              VALUES(?1, ?2, ?3, ?4)",
@@ -184,21 +286,51 @@ fn import_sessions_and_main(src: &Connection, tx: &Connection) -> Result<(usize,
             "INSERT OR IGNORE INTO chat_sessions(id, project, title, created)
              VALUES(?1, NULL, ?2, ?3)",
         )?;
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            let provider = r
-                .get::<_, Option<String>>(1)?
-                .filter(|s| !s.is_empty())
+        for resolved_live in order {
+            let g = &grouped[&resolved_live];
+            let folded_from_core: Option<String> = find_folded
+                .query_row([&resolved_live], |r| r.get(0))
+                .optional()?;
+            let core_lookup_id = folded_from_core.as_deref().unwrap_or(&resolved_live);
+            let core_provider: Option<String> = core_provider_stmt
+                .query_row([core_lookup_id], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten()
+                .filter(|s| !s.is_empty());
+            let provider = core_provider
+                .or_else(|| g.live_provider.clone())
+                .or_else(|| g.alias_provider.clone())
                 .unwrap_or_else(|| "claude".into());
-            let title = r
-                .get::<_, Option<String>>(2)?
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "New Chat".into());
-            let created = normalize_timestamp(r.get::<_, Option<String>>(3)?.as_deref());
-            if ins_asst.execute(params![id, provider, title, created])? > 0 {
+            // Only providers with a mapping table (`codex`, `antigravity`, `cursor`) fold onto
+            // `orig`; unmapped providers like `claude` must keep `resolved_live` so import, list,
+            // `assistant_main`, and runtime lookup all resolve the public live ID.
+            let canonical_id = if let Some(orig_id) = folded_from_core {
+                orig_id
+            } else if matches!(provider.as_str(), "codex" | "antigravity" | "cursor") {
+                g.first_orig.clone().unwrap_or_else(|| resolved_live.clone())
+            } else {
+                resolved_live.clone()
+            };
+            let existing_chat: Option<(String, String)> = existing_chat_stmt
+                .query_row([&canonical_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let (title, created) = match existing_chat {
+                Some((t, c)) => (t, c),
+                None => (
+                    g.live_title
+                        .clone()
+                        .or_else(|| g.alias_title.clone())
+                        .unwrap_or_else(|| "New Chat".into()),
+                    g.orig_created
+                        .clone()
+                        .or_else(|| g.live_created.clone())
+                        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into()),
+                ),
+            };
+            if ins_asst.execute(params![canonical_id, provider, title, created])? > 0 {
                 sessions += 1;
             }
-            ins_chat.execute(params![id, title, created])?;
+            ins_chat.execute(params![canonical_id, title, created])?;
         }
     }
 
@@ -216,7 +348,23 @@ fn import_sessions_and_main(src: &Connection, tx: &Connection) -> Result<(usize,
             .filter(|s| !s.is_empty())
         {
             let resolved = resolve_migrated(&migrations, &sid);
-            for candidate in [resolved.as_str(), sid.as_str()] {
+            let folded_resolved: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM codex_sessions WHERE thread_id=?1
+                     UNION SELECT id FROM antigravity_sessions WHERE acp_id=?1
+                     UNION SELECT id FROM cursor_sessions WHERE cli_id=?1
+                     LIMIT 1",
+                    [&resolved],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut candidates: Vec<&str> = Vec::new();
+            if let Some(ref f) = folded_resolved {
+                candidates.push(f.as_str());
+            }
+            candidates.push(resolved.as_str());
+            candidates.push(sid.as_str());
+            for candidate in candidates {
                 let is_claude: Option<bool> = tx
                     .query_row(
                         "SELECT provider = 'claude' FROM assistant_sessions WHERE id=?1",
@@ -395,5 +543,324 @@ mod tests {
 
         assert_eq!(std::fs::read(dst_dir.path().join("card-files/abc.bin")).unwrap(), b"payload");
         assert_eq!(std::fs::read(dst_dir.path().join("assistant/ppm/notes.txt")).unwrap(), b"note");
+    }
+
+    #[test]
+    fn import_db_does_not_duplicate_migrated_codex_assistant_rows() {
+        let dst_dir = tempfile::tempdir().unwrap();
+        let src = Connection::open_in_memory().unwrap();
+        src.execute_batch(include_str!("../assistant/schema.sql")).unwrap();
+        src.execute_batch(
+            "CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE session_metadata(
+               session_id TEXT PRIMARY KEY, project_name TEXT, project_path TEXT,
+               created_at TEXT, last_known_title TEXT, provider_id TEXT,
+               migrated_to TEXT, assistant INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO session_metadata VALUES('cx-orig','__assistant__','/old/assistant/ppm','2026-12-01 00:02:00','Old','codex','cx-live',1)",
+            [],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO session_metadata VALUES('cx-live','__assistant__','/old/assistant/ppm','2026-12-01 00:02:05','Live','codex',NULL,1)",
+            [],
+        )
+        .unwrap();
+
+        let mut dst = storage::open(dst_dir.path()).unwrap();
+        let tx = dst.transaction().unwrap();
+        // Simulate core `import::chat_sessions::run` having already folded `cx-orig -> cx-live`.
+        tx.execute(
+            "INSERT INTO chat_sessions(id,project,title,created) VALUES('cx-orig',NULL,'Rollout Title','2026-12-01T00:02:00.000Z')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO codex_sessions(id,thread_id) VALUES('cx-orig','cx-live')",
+            [],
+        )
+        .unwrap();
+
+        let counts = import_db(&src, &tx).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(counts.sessions, 1);
+        let chat_count: i64 = dst
+            .query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chat_count, 1, "must not insert duplicate chat_sessions row for cx-live");
+        let (asst_id, asst_title): (String, String) = dst
+            .query_row("SELECT id, title FROM assistant_sessions", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(asst_id, "cx-orig");
+        assert_eq!(asst_title, "Rollout Title");
+    }
+
+    #[test]
+    fn folded_provider_derives_from_core_and_live_in_both_iteration_orders_and_blocks_codex_main() {
+        use crate::import::{run_import, ImportOptions};
+
+        for orig_first in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src_db = tmp.path().join("src.db");
+            let src_home = tmp.path().join("src-home");
+            let dest_home = tmp.path().join("dest-home");
+            std::fs::create_dir_all(&src_home).unwrap();
+
+            let conn = Connection::open(&src_db).unwrap();
+            conn.execute_batch(include_str!("../assistant/schema.sql")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, path TEXT NOT NULL, sort_order INTEGER DEFAULT 0);
+                 CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE session_metadata(
+                   session_id TEXT PRIMARY KEY, project_name TEXT, project_path TEXT,
+                   created_at TEXT, tag_id INTEGER, unread_count INTEGER, unread_type TEXT,
+                   last_known_title TEXT, provider_id TEXT, codex_account_id TEXT,
+                   account_id TEXT, migrated_to TEXT, design_slug TEXT,
+                   permission_mode TEXT, spawned_by TEXT, assistant INTEGER
+                 );
+                 CREATE TABLE session_titles(session_id TEXT PRIMARY KEY, title TEXT);",
+            )
+            .unwrap();
+
+            let insert_orig = "INSERT INTO session_metadata VALUES('cx-orig','__assistant__','/src/assistant/ppm','2026-12-01 00:02:00',NULL,0,NULL,'Orig',NULL,NULL,NULL,'cx-live',NULL,NULL,NULL,1)";
+            let insert_live = "INSERT INTO session_metadata VALUES('cx-live','__assistant__','/src/assistant/ppm','2026-12-01 00:02:05',NULL,0,NULL,'Live','codex',NULL,NULL,NULL,NULL,NULL,NULL,1)";
+            if orig_first {
+                conn.execute(insert_orig, []).unwrap();
+                conn.execute(insert_live, []).unwrap();
+            } else {
+                conn.execute(insert_live, []).unwrap();
+                conn.execute(insert_orig, []).unwrap();
+            }
+            // Point main_session at cx-live: because the folded session is Codex (NOT Claude),
+            // assistant_main must NOT adopt it in either iteration order.
+            conn.execute(
+                "INSERT INTO config VALUES('assistant','{\"main_session\":{\"provider_id\":\"claude\",\"session_id\":\"cx-live\"}}')",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            run_import(&ImportOptions {
+                source_db: src_db,
+                source_home: Some(src_home),
+                dest_home: dest_home.clone(),
+                json: false,
+                include_large_dbs: false,
+            })
+            .unwrap();
+
+            let db = storage::open(&dest_home).unwrap();
+            let (asst_id, provider): (String, String) = db
+                .query_row("SELECT id, provider FROM assistant_sessions", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(asst_id, "cx-orig", "orig_first={orig_first}");
+            assert_eq!(provider, "codex", "orig_first={orig_first}");
+
+            let main_count: i64 = db
+                .query_row("SELECT count(*) FROM assistant_main", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                main_count, 0,
+                "Codex Assistant session must not become assistant_main (orig_first={orig_first})"
+            );
+        }
+    }
+
+    #[test]
+    fn migrated_claude_assistant_preserves_live_id_across_import_list_and_main_resolution() {
+        use crate::import::{run_import, ImportOptions};
+
+        let cl_orig = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+        let cl_live = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+        let proj_orig = "cccccccc-cccc-4ccc-8ccc-ccccccccccc3";
+        let proj_live = "dddddddd-dddd-4ddd-8ddd-ddddddddddd4";
+
+        for orig_first in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src_db = tmp.path().join("src.db");
+            let src_home = tmp.path().join("source-alpha");
+            let dest_home = tmp.path().join("dest-beta");
+            let proj_dir = tmp.path().join("proj-demo");
+            let claude_base = tmp.path().join("claude-base");
+            let src_asst_dir = crate::api::assistant_work_dir(&src_home);
+            std::fs::create_dir_all(&src_asst_dir).unwrap();
+            std::fs::create_dir_all(&proj_dir).unwrap();
+
+            // Write real Claude JSONL transcripts ONLY under the live IDs (no orig .jsonl).
+            let asst_jsonl = crate::chat::history::project_transcript_dir_in(
+                &claude_base,
+                &src_asst_dir.to_string_lossy(),
+            )
+            .join(format!("{cl_live}.jsonl"));
+            std::fs::create_dir_all(asst_jsonl.parent().unwrap()).unwrap();
+            std::fs::write(
+                &asst_jsonl,
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type":"user","message":{"role":"user","content":"Migrated Claude Main"}})
+                ),
+            )
+            .unwrap();
+
+            let proj_jsonl = crate::chat::history::project_transcript_dir_in(
+                &claude_base,
+                &proj_dir.to_string_lossy(),
+            )
+            .join(format!("{proj_live}.jsonl"));
+            std::fs::create_dir_all(proj_jsonl.parent().unwrap()).unwrap();
+            std::fs::write(
+                &proj_jsonl,
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type":"user","message":{"role":"user","content":"Migrated Project Claude"}})
+                ),
+            )
+            .unwrap();
+
+            let conn = Connection::open(&src_db).unwrap();
+            conn.execute_batch(include_str!("../assistant/schema.sql")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, path TEXT NOT NULL, sort_order INTEGER DEFAULT 0);
+                 CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE session_metadata(
+                   session_id TEXT PRIMARY KEY, project_name TEXT, project_path TEXT,
+                   created_at TEXT, tag_id INTEGER, unread_count INTEGER, unread_type TEXT,
+                   last_known_title TEXT, provider_id TEXT, codex_account_id TEXT,
+                   account_id TEXT, migrated_to TEXT, design_slug TEXT,
+                   permission_mode TEXT, spawned_by TEXT, assistant INTEGER
+                 );
+                 CREATE TABLE session_titles(session_id TEXT PRIMARY KEY, title TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects(id, name, path, sort_order) VALUES(1, 'demo', ?1, 0)",
+                [proj_dir.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+
+            let insert_asst_orig = |c: &Connection| {
+                c.execute(
+                    "INSERT INTO session_metadata VALUES(?1,'__assistant__',?2,'2026-12-01 00:01:00',NULL,0,NULL,'Old Orig',NULL,NULL,NULL,?3,NULL,NULL,NULL,1)",
+                    params![cl_orig, src_asst_dir.to_string_lossy().as_ref(), cl_live],
+                )
+                .unwrap();
+            };
+            let insert_asst_live = |c: &Connection| {
+                c.execute(
+                    "INSERT INTO session_metadata VALUES(?1,'__assistant__',?2,'2026-12-01 00:01:05',NULL,0,NULL,'Live Meta','claude',NULL,NULL,NULL,NULL,NULL,NULL,1)",
+                    params![cl_live, src_asst_dir.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            };
+            if orig_first {
+                insert_asst_orig(&conn);
+                insert_asst_live(&conn);
+            } else {
+                insert_asst_live(&conn);
+                insert_asst_orig(&conn);
+            }
+            conn.execute(
+                "INSERT INTO session_metadata VALUES(?1,'demo',?2,'2026-12-01 00:02:00',NULL,0,NULL,'Proj Orig','claude',NULL,NULL,?3,NULL,NULL,NULL,0)",
+                params![proj_orig, proj_dir.to_string_lossy().as_ref(), proj_live],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_metadata VALUES(?1,'demo',?2,'2026-12-01 00:02:05',NULL,0,NULL,'Proj Live','claude',NULL,NULL,NULL,NULL,NULL,NULL,0)",
+                params![proj_live, proj_dir.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            // Explicitly point assistant.main_session.session_id at cl_live.
+            conn.execute(
+                "INSERT INTO config VALUES('assistant', ?1)",
+                [serde_json::json!({"main_session":{"provider_id":"claude","session_id":cl_live}}).to_string()],
+            )
+            .unwrap();
+            drop(conn);
+
+            run_import(&ImportOptions {
+                source_db: src_db,
+                source_home: Some(src_home),
+                dest_home: dest_home.clone(),
+                json: false,
+                include_large_dbs: false,
+            })
+            .unwrap();
+
+            let db = storage::open(&dest_home).unwrap();
+            let asst_rows: Vec<(String, String)> = {
+                let mut st = db.prepare("SELECT id, provider FROM assistant_sessions").unwrap();
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            assert_eq!(
+                asst_rows,
+                vec![(cl_live.to_string(), "claude".to_string())],
+                "Claude Assistant must preserve live ID (orig_first={orig_first})"
+            );
+
+            let chat_asst_ids: Vec<String> = {
+                let mut st = db
+                    .prepare("SELECT id FROM chat_sessions WHERE project IS NULL")
+                    .unwrap();
+                st.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            assert_eq!(chat_asst_ids, vec![cl_live.to_string()], "orig_first={orig_first}");
+
+            assert_eq!(
+                crate::assistant::sessions::main_id(&db).unwrap().as_deref(),
+                Some(cl_live),
+                "assistant_main must import and return live ID (orig_first={orig_first})"
+            );
+            assert_eq!(
+                crate::assistant::sessions::resolve_assistant(&db, cl_live).unwrap(),
+                Some((cl_live.to_string(), cl_live.to_string(), "claude".to_string())),
+                "runtime resolver must resolve live ID (orig_first={orig_first})"
+            );
+
+            let asst_list = crate::chat::sessions::list_sessions_inner(
+                &db,
+                &dest_home,
+                crate::assistant::sessions::PROJECT,
+                None,
+                "",
+                50,
+                0,
+                Some(&claude_base),
+            )
+            .unwrap();
+            let asst_sessions = asst_list["sessions"].as_array().unwrap();
+            assert_eq!(asst_sessions.len(), 1, "orig_first={orig_first}: {asst_sessions:?}");
+            assert_eq!(asst_sessions[0]["id"], cl_live);
+            assert_eq!(asst_sessions[0]["title"], "Migrated Claude Main");
+
+            let proj_list = crate::chat::sessions::list_sessions_inner(
+                &db,
+                &dest_home,
+                "demo",
+                None,
+                "",
+                50,
+                0,
+                Some(&claude_base),
+            )
+            .unwrap();
+            let proj_sessions = proj_list["sessions"].as_array().unwrap();
+            assert_eq!(proj_sessions.len(), 1, "orig_first={orig_first}: {proj_sessions:?}");
+            assert_eq!(proj_sessions[0]["id"], proj_live);
+            assert_eq!(proj_sessions[0]["title"], "Migrated Project Claude");
+        }
     }
 }

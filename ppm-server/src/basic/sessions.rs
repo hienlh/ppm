@@ -638,11 +638,7 @@ fn verify_assistant_delete_guards_in_tx(
             ),
         ));
     }
-    let is_assistant: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)",
-        [id],
-        |r| r.get(0),
-    )?;
+    let is_assistant = crate::assistant::sessions::resolve_assistant(tx, id)?.is_some();
     if is_assistant {
         return Err(Failure(
             StatusCode::CONFLICT,

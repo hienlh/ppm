@@ -2050,4 +2050,80 @@ mod tests {
         assert_eq!(title_of(ag_utf8_id), "Antigravity 1234567é");
         assert_eq!(title_of("cx-ctx"), "Clean Live Title");
     }
+
+    #[test]
+    fn orphan_migrated_claude_parent_resolves_child_spawned_by_to_live_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_db = tmp.path().join("src.db");
+        let src_home = tmp.path().join("src-home");
+        let dest_home = tmp.path().join("dest-home");
+        fs::create_dir_all(&src_home).unwrap();
+
+        let cl_orig = "11111111-1111-4111-8111-111111111111";
+        let cl_live = "22222222-2222-4222-8222-222222222222";
+        let cl_child = "33333333-3333-4333-8333-333333333333";
+
+        let conn = Connection::open(&src_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, path TEXT NOT NULL, sort_order INTEGER DEFAULT 0);
+             CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE session_metadata(session_id TEXT PRIMARY KEY, project_name TEXT, project_path TEXT, created_at TEXT, tag_id INTEGER, unread_count INTEGER, unread_type TEXT, last_known_title TEXT, provider_id TEXT, codex_account_id TEXT, account_id TEXT, migrated_to TEXT, design_slug TEXT, permission_mode TEXT, spawned_by TEXT, assistant INTEGER);
+             CREATE TABLE session_titles(session_id TEXT PRIMARY KEY, title TEXT);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projects VALUES(1,'demo','/work/demo',0)", [])
+            .unwrap();
+        // Only `cl_orig` exists in session_metadata (migrated_to = cl_live; no separate cl_live row).
+        conn.execute(
+            "INSERT INTO session_metadata VALUES(?1,'demo','/work/demo','2026-12-01 00:01:00',NULL,0,NULL,'Parent','claude',NULL,NULL,?2,NULL,NULL,NULL,0)",
+            rusqlite::params![cl_orig, cl_live],
+        )
+        .unwrap();
+        // Child's spawned_by points at `cl_orig`.
+        conn.execute(
+            "INSERT INTO session_metadata VALUES(?1,'demo','/work/demo','2026-12-01 00:02:00',NULL,0,NULL,'Child','claude',NULL,NULL,NULL,NULL,NULL,?2,0)",
+            rusqlite::params![cl_child, cl_orig],
+        )
+        .unwrap();
+        drop(conn);
+
+        run_import(&ImportOptions {
+            source_db: src_db,
+            source_home: Some(src_home),
+            dest_home: dest_home.clone(),
+            json: false,
+            include_large_dbs: false,
+        })
+        .unwrap();
+
+        let db = storage::open(&dest_home).unwrap();
+        let has_live: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)",
+                [cl_live],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_orig: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)",
+                [cl_orig],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_live, "migrated Claude parent must be imported under live ID");
+        assert!(!has_orig, "migrated Claude parent must not be stored under orig ID");
+
+        let stored_parent: String = db
+            .query_row(
+                "SELECT parent FROM chat_spawns WHERE child=?1",
+                [cl_child],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored_parent, cl_live,
+            "child spawned_by=orig must resolve to imported parent live ID"
+        );
+    }
 }
