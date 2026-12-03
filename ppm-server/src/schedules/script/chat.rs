@@ -303,7 +303,7 @@ pub async fn chat(s: &Server, schedule: &Value, key: &str, prompt: &str, opts: &
                 (session, project, false, bound, assistant_provider)
             }
             None => {
-                let (session, _) = crate::chat::sessions::insert_session(db, &requested.name, &create_title, false)?;
+                let (session, _) = crate::chat::sessions::insert_claude_session(db, &requested.name, &create_title)?;
                 (session, requested, true, bound, None)
             }
         }))

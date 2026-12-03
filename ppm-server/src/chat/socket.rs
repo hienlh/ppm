@@ -4142,14 +4142,7 @@ impl Turn {
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            let is_manager = crate::assistant::report_tools::is_reporting_manager(db, &id).unwrap_or(false);
-            let sessions_on = is_manager
-                || crate::org::enabled(db).unwrap_or(false)
-                || crate::collab::any_enabled(&ai)
-                || (project != "__assistant__" && crate::collab::schedules::any_enabled(&ai))
-                || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound)
-                || crate::tasks::mcp_create::attach_for(db, &ai, &project, design, ext_bound)
-                || crate::memory_guard::config::memory_wait_tool_on(&ai);
+            let sessions_on = super::claude_spawn::sessions_on(db, &ai, &project, &id, design, ext_bound);
             let assistant_cfg = if project == "__assistant__" {
                 crate::assistant::settings::current(db)?
             } else {
@@ -4235,85 +4228,12 @@ impl Turn {
                 self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":"error_session_missing"}));return Ok(());
             }
         }
-        let mut args = vec![
-            "--include-partial-messages",
-            if self.started {
-                "--resume"
-            } else {
-                "--session-id"
-            },
-            &self.id,
-            "--permission-mode",
-            mode,
-            "--model",
-            effective_model.as_str(),
-        ];
-        if let Some(effort) = effective_effort.as_deref() {
-            args.extend(["--effort", effort]);
-        }
-        let extension_access=if binding["toolsets"].as_array().is_some_and(|v|!v.is_empty()){
-            Some(crate::extensions::mcp::Access::new(&self.server,&self.id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?,if msg["_extension"].is_string(){"extension"}else{"ws"})?)
-        }else{None};
-        let spec_access = if restricted {
-            Some(crate::specs::mcp::Access::new_scoped(&self.server,&self.project,&self.id,false,true)?)
-        } else if !design && binding.is_null() {
-            Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id,sessions_on)?)
-        } else { None };
-        let db_access = if spec_access.as_ref().is_some_and(|a| a.has_specs()) { crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await? } else {None};
-        let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
-        if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--append-system-prompt",&access.instructions]);}
-        if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
-        let tab_access=if tabs_on && !restricted && !design && binding.is_null(){Some(crate::tab_tools::Access::new(&self.server,&self.id)?)}else{None};
-        if let Some(access)=&tab_access{args.extend(["--mcp-config",access.path()]);}
-        if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
-        let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new_with_servers(&self.server,&self.id,&assistant_cfg)?)}else{None};
-        let design_policy = !restricted && policy.is_none() && design && mode == "acceptEdits";
-        let design_check_tool = (!restricted && policy.is_none() && design && design_access.is_some())
-            .then_some(super::allowed_tools::CLAUDE_DESIGN_CHECK_TOOL);
-        let allowed_tools_csv = super::allowed_tools::allowed_tools_for(super::allowed_tools::AllowedToolsParams {
-            is_bypass: mode == "bypassPermissions",
-            agent_teams: provider["agent_teams"] == true,
-            design_policy,
-            design_check_tool,
-            assistant_policy: restricted,
-            extension_policy: policy.is_some(),
-        })
-        .join(",");
-        if !allowed_tools_csv.is_empty() {
-            args.extend(["--allowedTools", allowed_tools_csv.as_str()]);
-        }
-        let attached_ppm_mcp = super::allowed_tools::AttachedPpmMcp {
-            design_check: design_check_tool.is_some(),
-            tab_tools: !restricted && policy.is_none() && !design && tab_access.is_some(),
-            db_tools: !restricted && policy.is_none() && !design && db_access.is_some(),
-            session_collab: !restricted && policy.is_none() && !design && spec_access.as_ref().is_some_and(|a| a.has_sessions()),
-            spec_tools: !restricted && policy.is_none() && !design && spec_access.as_ref().is_some_and(|a| a.has_specs()),
-        };
-        let disallowed_csv = super::allowed_tools::disallowed_tools_for(
-            &ai,
-            attached_ppm_mcp.session_collab,
-            restricted,
-            &assistant_cfg,
-        )
-        .join(",");
-        let assistant_instructions = if restricted {
-            Some(crate::assistant::persona::build_instructions(
-                &assistant_cfg,
-                assistant_access.is_some(),
-            ))
-        } else {
-            None
-        };
-        if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
-        if !disallowed_csv.is_empty() {
-            args.extend(["--disallowedTools", disallowed_csv.as_str()]);
-        }
-        if let Some(instructions) = assistant_instructions.as_deref() {
-            args.extend(["--append-system-prompt", instructions]);
-        }
-        if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
-        if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
-        if limit!="0"{args.extend(["--max-turns",&limit]);}
+        let spawn_plan=super::claude_spawn::plan(super::claude_spawn::Inputs{server:&self.server,project:&self.project,id:&self.id,started:self.started,
+            mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
+            restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit}).await?;
+        let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
+        let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_policy,design_check_tool}=spawn_plan;
+        let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
         if let Some((account_id,_))=account.as_ref().filter(|_|opened_run){
             // A new stream picks its account as the reference's does, and its trace says so: routing, the token check, the account.
@@ -4327,20 +4247,21 @@ impl Turn {
         }
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
-        let mut claude_env = self.server.chat_child_env(&self.project);
-        claude_env.push(("CLAUDE_CODE_ENTRYPOINT", "ppm".to_owned()));
+        let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
-        let warm_paths:Vec<&str>=[extension_access.as_ref().map(|a|a.path()),spec_access.as_ref().map(|a|a.path()),db_access.as_ref().map(|a|a.path()),
-            design_access.as_ref().map(|a|a.path()),tab_access.as_ref().map(|a|a.path()),assistant_access.as_ref().map(|a|a.path())].into_iter().flatten().collect();
         // Bypass's hard-limit hook is installed only while the switch is on when the CLI starts, and the
         // hooks are part of what a kept CLI must match, so a switch change never reuses one with the old set.
         let limits_in_bypass = mode == "bypassPermissions" && super::smart::limits_in_bypass(&self.server);
         let hooks_init = crate::basic::file_changes::capture::hooks(mode=="bypassPermissions",limits_in_bypass);
-        let warm_facts=json!({"cwd":self.cwd,"env":claude_env,"restricted":restricted,"assistant":assistant_cfg,"binding":binding,"design":design,
-            "specs":spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),"configDir":login.config_dir,
-            "init":hooks_init});
-        let warm_print=super::claude_warm::SpawnPrint::new(&args,&warm_paths,warm_facts);
-        let adopted=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_print.digest(login.token.as_deref()),&retry_args);
+        let warm_print=super::claude_spawn::print(&args,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&claude_env,restricted,
+            assistant_cfg:&assistant_cfg,binding:&binding,design,specs:spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),
+            config_dir:&login.config_dir,init:&hooks_init});
+        let warm_digest=warm_print.digest(login.token.as_deref());
+        let adopted=match Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.id,&warm_digest,&retry_args) {
+            // A new chat's first turn takes over the CLI prewarmed for it, if that is exactly the process it would spawn.
+            None if !self.started && !restricted => super::claude_spare::spares().adopt(&self.id,&warm_digest).await,
+            kept => kept,
+        };
         let reused=adopted.is_some();
         // A kept CLI calls the extension's tools with the token it was started with: that token must name this turn's origin.
         if reused && extension_access.is_some() {

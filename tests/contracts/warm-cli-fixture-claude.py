@@ -25,7 +25,8 @@ if sys.argv[1:3] == ["auth", "status"]:
     print(json.dumps({"loggedIn": True, "authMethod": "api_key", "email": "warm-fixture@example.invalid"}), flush=True)
     sys.exit(0)
 
-args = sys.argv[1:]
+# The SDK passes some flags as `--flag=value` (a TS spare does, for every flag): read both forms.
+args = [part for a in sys.argv[1:] for part in (a.split("=", 1) if a.startswith("--") and "=" in a else [a])]
 session = next((args[args.index(k) + 1] for k in ("--session-id", "--resume") if k in args), "")
 pid = os.getpid()
 out_lock = threading.Lock()
