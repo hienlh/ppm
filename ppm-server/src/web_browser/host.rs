@@ -1025,11 +1025,12 @@ impl WebBrowserState {
             }
             check_live()?;
 
+            let ram_mb = chrome_memory_mb(&cdp, chrome_pid).await;
             {
                 let mut g = self.inner.lock().unwrap();
                 g.active_tab_id = probe.or_else(|| g.tabs.first().map(|t| t.info.id.clone()));
                 g.last_input_at = now_ms();
-                g.ram_mb = chrome_memory_mb(chrome_pid);
+                g.ram_mb = ram_mb;
             }
             self.set_state("running", None);
             let tabs_msg = self.tabs_message();
