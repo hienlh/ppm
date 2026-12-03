@@ -586,6 +586,28 @@ impl Chats {
         }
         None
     }
+    /// Activity snapshot for the Linux leftover-process sweeper (`leftoverSessionActivity` in TS).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn leftover_activity(&self, session_id: &str) -> crate::chat_session_processes::SessionActivity {
+        for handle in &self.handles() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            if state["sessionId"] != session_id && preview.canonical.as_deref() != Some(session_id) {
+                continue;
+            }
+            let busy = state["phase"] != "idle"
+                || !state["pendingApproval"].is_null()
+                || !preview.running_tasks.is_empty()
+                || preview.background_followup_active;
+            let last_active_at = preview
+                .ended
+                .as_deref()
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                .map(|t| t.as_millisecond());
+            return crate::chat_session_processes::SessionActivity { busy, last_active_at };
+        }
+        crate::chat_session_processes::SessionActivity::default()
+    }
     pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return false};
         let ticket = h.reserve_unread();
@@ -661,24 +683,31 @@ impl Chats {
             });
             key.and_then(|k| map.remove(&k))
         };
-        let Some(handle) = handle else { return };
-        handle.mark_deleted();
-        // Fail every in-flight approval ack immediately so HTTP/Telegram waiters never mistake a
-        // dropped queued decision for answered or hang waiting on a dying actor.
-        for (_, tx) in handle.acks.lock().unwrap().drain() {
-            let _ = tx.send(ApprovalAck::Failed);
+        let mut canonical = None;
+        if let Some(handle) = handle {
+            canonical = handle.preview.lock().unwrap().canonical.clone();
+            handle.mark_deleted();
+            // Fail every in-flight approval ack immediately so HTTP/Telegram waiters never mistake a
+            // dropped queued decision for answered or hang waiting on a dying actor.
+            for (_, tx) in handle.acks.lock().unwrap().drain() {
+                let _ = tx.send(ApprovalAck::Failed);
+            }
+            {
+                // A card whose decision is in flight is left to its owner, which says how it really ended (`Cards::close`).
+                let closing = Closing { state: handle.state.clone(), events: handle.events.clone(), reason: "cancelled" };
+                let mut state = handle.state.lock().unwrap();
+                handle.cards.lock().unwrap().close(&mut state, &handle.events, closing);
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handle.commands.closed(),
+            )
+            .await;
         }
-        {
-            // A card whose decision is in flight is left to its owner, which says how it really ended (`Cards::close`).
-            let closing = Closing { state: handle.state.clone(), events: handle.events.clone(), reason: "cancelled" };
-            let mut state = handle.state.lock().unwrap();
-            handle.cards.lock().unwrap().close(&mut state, &handle.events, closing);
+        crate::chat_session_processes::stop_chat_session_processes(id);
+        if let Some(canon) = canonical.as_deref().filter(|c| *c != id) {
+            crate::chat_session_processes::stop_chat_session_processes(canon);
         }
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            handle.commands.closed(),
-        )
-        .await;
     }
     /// Stops whichever live chat owns `id` (original or canonical) on behalf of `by`; false when idle or unknown.
     pub(crate) fn cancel_session_by(&self, id: &str, by: &str) -> bool {
