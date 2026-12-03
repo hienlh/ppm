@@ -3271,7 +3271,10 @@ mod tests {
 
         let user_voice = json!({
             "role": "user",
-            "content": "[Voice message (0:12): /tmp/uploads/a.ogg]\n(Transcribed from voice — some words may be misheard.)\nCheck ZephyrGateway"
+            "content": format!(
+                "[Voice message (0:12), transcribed below; the audio needs no opening: /tmp/uploads/a.ogg]\n{}\nCheck ZephyrGateway",
+                crate::speech::voice_hints::VOICE_NOTE
+            )
         });
         assert_eq!(context_line_of(&user_voice).as_deref(), Some("User: Check ZephyrGateway"));
 

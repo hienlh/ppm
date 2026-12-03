@@ -625,7 +625,7 @@ mod tests {
                 project: "voicedemo".into(),
                 provider: "claude".into(),
                 session: "11111111-2222-3333-4444-555555555555".into(),
-                turn: "t1".into(),
+                turn: "u:turn-00000001".into(),
                 n: 1,
                 title: "Chat".into(),
                 prompt: "hello".into(),
