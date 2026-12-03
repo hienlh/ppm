@@ -126,6 +126,8 @@ export function parseVoiceSettings(raw: unknown): VoiceSettingsView {
     learnFromChat: v.learnFromChat !== false,
     weeklySummary: v.weeklySummary !== false,
     vietnameseFixes: v.vietnameseFixes !== false,
+    // A server from before the setting always listened for Vietnamese.
+    language: typeof v.language === "string" && /^(auto|[a-z]{2})$/.test(v.language) ? v.language : "vi",
     words: strings(v.words),
     projectWords: strings(v.projectWords),
     projectLearned: learned,
