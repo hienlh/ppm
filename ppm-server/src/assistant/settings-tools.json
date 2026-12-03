@@ -116,5 +116,77 @@
       "destructiveHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "settings_install",
+    "title": "Install or remove software PPM offers",
+    "description": "Install (or remove) what Settings installs on request: Whisper with a speech model, a language server, a database driver, the WebRTC relay. Always shows the user a card, Full mode included, saying what is downloaded and from where. Whisper and the relay download in the background: the answer is `installing`, the user sees the progress, and settings_install_status reads it. Call settings_install_status first to see the options.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "component": {
+          "type": "string",
+          "enum": [
+            "whisper",
+            "language_server",
+            "database_driver",
+            "webrtc_relay"
+          ],
+          "description": "What Settings installs on request."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "install",
+            "uninstall"
+          ],
+          "description": "Default install."
+        },
+        "option": {
+          "type": "string",
+          "description": "Whisper: the model id. Language server and database driver: their id."
+        }
+      },
+      "required": [
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "settings_install_status",
+    "title": "Check an install",
+    "description": "Whether a component is installed, an install's progress, and the options it can be installed with. Asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "component": {
+          "type": "string",
+          "enum": [
+            "whisper",
+            "language_server",
+            "database_driver",
+            "webrtc_relay"
+          ],
+          "description": "What Settings installs on request."
+        },
+        "option": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
   }
 ]

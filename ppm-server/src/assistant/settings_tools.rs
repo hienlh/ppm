@@ -138,7 +138,7 @@ pub fn get(db: &Connection, args: &Value) -> Result<Value, String> {
     Ok(json!({
         "areas": areas.iter().map(|(id, changeable, refused)| json!({"id":id,"changeable":changeable,"refused":refused})).collect::<Vec<_>>(),
         "elsewhere": UNCOVERED_CATEGORIES.iter().map(|u| json!({"category":u.category,"reason":u.reason})).collect::<Vec<_>>(),
-        "installs": [],
+        "installs": super::settings_install_tools::INSTALL_COMPONENTS,
         "howTo": "Call settings_get with `area` to see an area's settings and values, then settings_set with their keys.",
     }))
 }

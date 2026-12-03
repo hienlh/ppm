@@ -162,7 +162,14 @@ impl Drop for UninstallGuard<'_> {
     }
 }
 
-pub fn uninstall_whisper(state: &SpeechState, home: &Path) -> Result<(), String> {
+/// Remove everything PPM downloaded. When `expected_model` is `Some(id)`, verifies under the
+/// install/transcription mutation guard that `id` is still the sole installed catalog model before
+/// removing `whisper/`, so an approval card naming an earlier model cannot delete a replacement.
+pub fn uninstall_whisper_expected(
+    state: &SpeechState,
+    home: &Path,
+    expected_model: Option<&str>,
+) -> Result<(), String> {
     let _held = {
         let mut slot = state.install.lock().unwrap();
         if slot.uninstalling || slot.job.as_ref().is_some_and(|j| !j.done) {
@@ -178,6 +185,25 @@ pub fn uninstall_whisper(state: &SpeechState, home: &Path) -> Result<(), String>
         state,
         active: true,
     };
+
+    if let Some(expected) = expected_model {
+        let model_dir = whisper_model_dir(home);
+        let present: Vec<&str> = WHISPER_MODELS
+            .iter()
+            .filter(|m| model_dir.join(m.file).exists())
+            .map(|m| m.id)
+            .collect();
+        if present.as_slice() != [expected] {
+            let found = if present.is_empty() {
+                "none".to_owned()
+            } else {
+                present.join(", ")
+            };
+            return Err(format!(
+                "The installed Whisper model changed while approval was pending (expected {expected}, found {found}); nothing was removed."
+            ));
+        }
+    }
 
     let dir = whisper_dir(home);
     if let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -862,7 +888,7 @@ mod tests {
         while !counter.exists() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(uninstall_whisper(&state, home).unwrap_err(), "An install is running");
+        assert_eq!(uninstall_whisper_expected(&state, home, None).unwrap_err(), "An install is running");
         let st_mid = get_whisper_status(&state, home);
         assert_eq!(st_mid["install"]["done"], false);
 
@@ -882,7 +908,7 @@ mod tests {
         assert_eq!(invocations, 1, "only one background installer must have run");
 
         // Uninstall succeeds once install is done and resets install status
-        uninstall_whisper(&state, home).expect("uninstall after completion");
+        uninstall_whisper_expected(&state, home, None).expect("uninstall after completion");
         assert!(get_whisper_status(&state, home)["install"].is_null());
     }
 
@@ -939,7 +965,7 @@ mod tests {
         }
         let restore = RestorePerm(locked_dir.clone());
 
-        let err = uninstall_whisper(&state, home).expect_err("uninstall must fail on EACCES");
+        let err = uninstall_whisper_expected(&state, home, None).expect_err("uninstall must fail on EACCES");
         assert!(err.contains("Failed to remove"), "unexpected err: {err}");
         assert!(!is_busy(&state), "busy flag must be released on failure");
         let st_after_fail = get_whisper_status(&state, home);
@@ -949,7 +975,7 @@ mod tests {
 
         // Restoring permissions lets the retry succeed and clear install status.
         drop(restore);
-        uninstall_whisper(&state, home).expect("retry uninstall must succeed");
+        uninstall_whisper_expected(&state, home, None).expect("retry uninstall must succeed");
         assert!(!whisper_dir(home).exists(), "whisper dir should be removed");
         assert!(get_whisper_status(&state, home)["install"].is_null());
     }

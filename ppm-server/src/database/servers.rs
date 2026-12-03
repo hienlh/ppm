@@ -467,12 +467,12 @@ fn driver_status(db: &Connection, id: &str) -> Value {
             "installed":if installed {json!({"version":"0.65.4","installedAt":"built in","bytes":0,"sha256":"","builtIn":true})} else {Value::Null},"installing":false,"removing":false})
     }
 }
+pub(crate) fn list_drivers(db: &Connection) -> Result<Vec<Value>, Failure> {
+    schema(db)?;
+    Ok(vec![driver_status(db, "mysql"), driver_status(db, "ssh")])
+}
 pub(super) async fn drivers(State(s): State<Server>) -> Reply {
-    api::db(s, |db| {
-        schema(db)?;
-        Ok(api::ok(json!([driver_status(db, "mysql"), driver_status(db, "ssh")])))
-    })
-    .await
+    api::db(s, |db| Ok(api::ok(json!(list_drivers(db)?)))).await
 }
 pub(super) async fn uninstall_driver(State(s): State<Server>, Param(id): Param<String>) -> Result<Response, Failure> {
     api::db(s, move |db| {

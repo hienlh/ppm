@@ -245,6 +245,19 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
         }
+        Some("tools/call") if p["name"] == super::settings_install_tools::INSTALL_STATUS_TOOL => {
+            match super::settings_install_tools::call_status(&s, &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"] == super::settings_install_tools::INSTALL_TOOL => {
+            match super::settings_install_tools::call_install(&s, &caller, &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
         Some("tools/call") if p["name"].as_str().is_some_and(|n|super::ui_tools::UI_TOOLS.contains(&n))=>{
             // A round trip to the device chatting in this session; it answers `no-device` at once when there is none.
             super::ui_tools::call(&s,&super::ui_env::LiveEnv{s:s.clone()},&caller,p["name"].as_str().unwrap_or_default(),&p["arguments"]).await

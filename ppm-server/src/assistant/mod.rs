@@ -47,6 +47,7 @@ pub(crate) mod settings_apply;
 #[allow(dead_code)]
 pub(crate) mod settings_tools;
 pub(crate) mod settings_write;
+pub(crate) mod settings_install_tools;
 // The Assistant's tool families (project, schedule, git): one confined route caller, one card vocabulary, one private-folder rule.
 pub(crate) mod route_call;
 pub(crate) mod private_paths;
