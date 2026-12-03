@@ -249,12 +249,24 @@ for (const side of SIDES) {
     { iconClear, rowAfterIconClear },
   );
 
-  // `settings set` + `settings get --json` + invalid key
+  // `settings set` + `settings get --json` + invalid key (including non-ASCII Unicode letters)
   const badKey = await runCli(side, ["projects", "settings", "set", "repo-a", "123bad", "true"]);
   check(
     `${side}: projects settings set rejects invalid key`,
     badKey.exitCode !== 0 && badKey.stderr.includes('"123bad" is not a settings key'),
     badKey,
+  );
+  const badUnicodeKey = await runCli(side, ["projects", "settings", "set", "repo-a", "files.aé", "true"]);
+  check(
+    `${side}: projects settings set rejects non-ASCII key files.aé`,
+    badUnicodeKey.exitCode !== 0 && badUnicodeKey.stderr.includes('"files.aé" is not a settings key'),
+    badUnicodeKey,
+  );
+  const asciiUnderscoreDigit = await runCli(side, ["projects", "settings", "set", "repo-a", "custom_1.flag_2", "true"]);
+  check(
+    `${side}: projects settings set accepts ASCII digits and underscores`,
+    asciiUnderscoreDigit.exitCode === 0 && asciiUnderscoreDigit.stdout.includes("Updated: repo-a custom_1.flag_2"),
+    asciiUnderscoreDigit,
   );
   const setIgnore = await runCli(side, ["projects", "settings", "set", "repo-a", "files.useIgnoreFiles", "false"]);
   const setExclude = await runCli(side, ["projects", "settings", "set", "repo-a", "files.filesExclude", '["dist","tmp"]']);

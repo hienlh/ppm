@@ -131,10 +131,11 @@ pub(crate) fn parse_project_color(raw: &str) -> Result<Option<String>, String> {
     Err(format!("\"{raw}\" is not a colour: give #rrggbb, or none"))
 }
 
-/// Matches TS settings key regex `/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)*$/` and `settingsValue`.
+/// Matches TS settings key regex `/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)*$/` (JS ASCII `\w`) and `settingsValue`.
 pub(crate) fn build_settings_patch(key: &str, raw_value: &str) -> Result<Value, String> {
     static KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let re = KEY_RE.get_or_init(|| Regex::new(r"^[A-Za-z]\w*(\.[A-Za-z]\w*)*$").unwrap());
+    let re = KEY_RE
+        .get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$").unwrap());
     if !re.is_match(key) {
         return Err(format!("\"{key}\" is not a settings key"));
     }
@@ -1037,9 +1038,14 @@ mod tests {
         let p3 = build_settings_patch("custom.label", "plain text").unwrap();
         assert_eq!(p3, json!({ "custom": { "label": "plain text" } }));
 
+        let p4 = build_settings_patch("files.exclude_2.item_0", "true").unwrap();
+        assert_eq!(p4, json!({ "files": { "exclude_2": { "item_0": true } } }));
+
         assert!(build_settings_patch("123bad", "true").is_err());
         assert!(build_settings_patch("files..bad", "true").is_err());
         assert!(build_settings_patch("files.a-b", "true").is_err());
+        assert!(build_settings_patch("files.aé", "true").is_err());
+        assert!(build_settings_patch("files.a_é", "true").is_err());
     }
 
     #[test]
